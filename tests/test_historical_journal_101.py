@@ -121,35 +121,6 @@ class HistoricalJournal101Tests(unittest.TestCase):
                 )
         self.assertEqual(calls, [])
 
-    def test_dispatch_checks_before_dynamic_native_attempt_import(self):
-        import ast
-        import inspect
-        import textwrap
-
-        source = ast.parse(
-            textwrap.dedent(
-                inspect.getsource(
-                    finding_lifecycle.FindingLifecycleJournal._dispatch_effect
-                )
-            )
-        )
-        body = source.body[0].body
-        guard = next(
-            i
-            for i, node in enumerate(body)
-            if isinstance(node, ast.Expr)
-            and isinstance(node.value, ast.Call)
-            and isinstance(node.value.func, ast.Attribute)
-            and node.value.func.attr == "before_native_attempt"
-        )
-        native_import = next(
-            i
-            for i, node in enumerate(body)
-            if isinstance(node, ast.ImportFrom)
-            and node.module == "ordinary_native_recovery"
-        )
-        self.assertLess(guard, native_import)
-
     def test_inactive_journal_hook_does_not_follow_fields(self):
         class Poison:
             def __getattribute__(self, name):

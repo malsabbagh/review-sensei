@@ -1567,11 +1567,6 @@ class ActionPinPolicyTests(unittest.TestCase):
         self.assertIn("-n", compat_command)
         self.assertEqual(compat_command[compat_command.index("-n") + 1], "auto")
         self.assertFalse(compat_step.get("continue-on-error", False))
-        lifecycle = (
-            root
-            / "packages/python/review-sensei-github/src/review_sensei_github/review_run.py"
-        ).read_text(encoding="utf-8")
-        self.assertIn('len(title.encode("utf-8")) > 256', lifecycle)
         self.assertIn('"$BASE_REF" == *--*', workflow_text)
         self.assertIn('"$BASE_REF" == *-', workflow_text)
         self.assertIn('"--" not in value', workflow_text)

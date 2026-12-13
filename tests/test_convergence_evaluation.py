@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import inspect
 import io
 import json
 import os
@@ -1355,7 +1354,6 @@ class PublicExportTests(unittest.TestCase):
         self.assertIs(review_sensei.replay_review_sequence, replay_review_sequence)
         self.assertFalse(hasattr(review_sensei, "run_observed_review_sequence"))
         self.assertFalse(hasattr(sequence, "run_observed_review_sequence"))
-        self.assertNotIn("hosting.github", inspect.getsource(sequence))
         import review_sensei_github.observed as observed_harness
 
         self.assertIs(

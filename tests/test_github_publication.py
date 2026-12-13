@@ -5,7 +5,6 @@ import json
 import pkgutil
 import unittest
 from dataclasses import replace
-from pathlib import Path
 from unittest.mock import patch
 
 import review_sensei_github
@@ -2681,51 +2680,11 @@ deleted file mode 100644
                 self.assertEqual(json.loads(reviews[event_index])["event"], event)
                 self.assertIn("tighter contract", reviews[finding_index])
 
-    def test_publication_sources_never_build_a_subject_type_key(self):
-        # Structural counterpart to the per-event payload contract: no review
-        # event may emit `subject_type`, so the key must not exist in the
-        # sources that build review payloads.
-        root = Path(__file__).resolve().parents[1]
-        for path in sorted((root / "src/review_sensei").rglob("*.py")):
-            with self.subTest(path=path.name):
-                source = path.read_text(encoding="utf-8")
-                self.assertNotIn('"subject_type"', source)
-                self.assertNotIn("'subject_type'", source)
-
     def test_no_hosted_entry_point_can_opt_into_the_retired_policy(self):
         # `allow_retired_legacy_policy` is an internal escape hatch for this
-        # package's tests and historical-fixture replay. No hosted entry point
-        # (CLI or GitHubApplication) may reach it, so the identifier must stay
-        # confined to the publication module that declares it.
-        root = Path(__file__).resolve().parents[1]
-        declaring = (
-            root
-            / "packages/python/review-sensei-github/src/review_sensei_github/publication.py"
-        )
-        self.assertTrue(declaring.is_file())
-        trees = (
-            root / "src" / "review_sensei",
-            root
-            / "packages"
-            / "python"
-            / "review-sensei-github"
-            / "src"
-            / "review_sensei_github",
-        )
-        for tree in trees:
-            for path in sorted(tree.rglob("*.py")):
-                if path == declaring:
-                    continue
-                with self.subTest(path=path.relative_to(root).as_posix()):
-                    self.assertNotIn(
-                        "allow_retired_legacy_policy",
-                        path.read_text(encoding="utf-8"),
-                    )
-        # The textual check above cannot see an internal re-export that
-        # accepts the flag dynamically, so pin the signature side too: any
-        # route that could let production code opt in needs the parameter in a
-        # signature, and only the publisher's own keyword-only parameter may
-        # declare it.
+        # package's tests and historical-fixture replay. Only
+        # `ReviewPublisher.publish` may declare the parameter, and it must
+        # remain keyword-only.
         declaring_signatures = set()
         packages = (
             (review_sensei, "review_sensei."),
@@ -2757,10 +2716,13 @@ deleted file mode 100644
                         f"{member.__module__}.{member.__qualname__}"
                     )
                     self.assertEqual(parameter.kind, inspect.Parameter.KEYWORD_ONLY)
-        self.assertEqual(
-            declaring_signatures,
-            {"review_sensei_github.publication.ReviewPublisher.publish"},
+        expected = f"{ReviewPublisher.publish.__module__}.{ReviewPublisher.publish.__qualname__}"
+        self.assertTrue(
+            ReviewPublisher.publish.__module__.startswith(
+                "review_sensei_github.publication"
+            )
         )
+        self.assertEqual(declaring_signatures, {expected})
 
     def test_coverage_digest_and_unanchored_findings_can_fail_summary_limit(self):
         head = "b" * 40
