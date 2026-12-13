@@ -697,11 +697,7 @@ class ReviewService:
                 output_tokens=provider_output_tokens(provider),
             )
             ceiling = effective.effective_prompt_ceiling_bytes()
-            caps.append(
-                route_input_ceiling(
-                    provider, min(ceiling, effective.max_total_prompt_bytes)
-                )
-            )
+            caps.append(route_input_ceiling(provider, ceiling))
         live_decision = self.decision_configuration
         if live_decision.verdict_mode == "shadow":
             live_decision = live_decision.legacy_configuration()
@@ -1401,7 +1397,6 @@ class ReviewService:
             settings=self.decision_configuration,
             tracker=tracker,
             incremental=kwargs.get("incremental"),
-            total_input_limit=self.work_budgets.max_total_prompt_bytes,
             total_output_limit=self.work_budgets.max_total_output_bytes,
             analysis_complete=analysis_complete,
             wall_clock_ms=wall_clock_ms,
@@ -1910,7 +1905,6 @@ class ReviewService:
                             stage_provider,
                             provider_request,
                             tracker,
-                            max_total_input_bytes=self.work_budgets.max_total_prompt_bytes,
                             max_total_output_bytes=self.work_budgets.max_total_output_bytes,
                             legacy_callback=True,
                             # Transport retries repeat the same correction.

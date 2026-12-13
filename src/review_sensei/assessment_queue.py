@@ -766,15 +766,18 @@ class AssessmentCheckpoint:
             ):
                 raise ValueError("tracker")
             counters = value["counters"]
+            max_persisted_prompt_bytes = tracker.budget.max_provider_calls * max(
+                budgets.batch_prompt_bytes, tracker.budget.max_prompt_bytes
+            )
             maxima = {
                 "provider_calls": tracker.budget.max_provider_calls,
                 "transport_retries": tracker.budget.max_retry_attempts,
                 "structural_retries": tracker.budget.max_retry_attempts,
-                "prompt_bytes": budgets.max_total_prompt_bytes,
+                "prompt_bytes": max_persisted_prompt_bytes,
                 "response_bytes": budgets.max_total_output_bytes,
             }
             if isinstance(counters, dict) and "request_body_bytes" in counters:
-                maxima["request_body_bytes"] = budgets.max_total_prompt_bytes
+                maxima["request_body_bytes"] = max_persisted_prompt_bytes
             if (
                 not isinstance(counters, dict)
                 or set(counters) != set(maxima)

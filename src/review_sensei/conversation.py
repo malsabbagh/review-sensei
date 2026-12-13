@@ -88,7 +88,6 @@ class ConversationService:
             batch_diff_bytes=0,
             batch_prompt_bytes=min(max_prompt_bytes, tracker.budget.max_prompt_bytes),
             batch_output_bytes=min(16 * 1024, tracker.budget.max_output_bytes),
-            max_total_prompt_bytes=tracker.budget.max_prompt_bytes,
             max_total_output_bytes=tracker.budget.max_output_bytes,
             max_findings_per_batch=0,
             provider_qualified=False,

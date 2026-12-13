@@ -448,8 +448,8 @@ class HistoricalRecoveryMatrixG03Tests(unittest.TestCase):
 
     def setUp(self) -> None:
         # The entry points deliberately use the real session parser and its
-        # expiry check. Freeze only their implicit time, not explicit controls,
-        # other clock consumers, or the ledger decisions that use this clock.
+        # expiry check. Freeze implicit time across both the session parser and
+        # hosted command entry points while keeping explicit controls live.
         self.session_now = FIXTURE_NOW
         fixture = self
 
@@ -467,9 +467,13 @@ class HistoricalRecoveryMatrixG03Tests(unittest.TestCase):
                 current = fixture.session_now.astimezone(tz)
                 return current.replace(tzinfo=None) if tz is None else current
 
-        clock = patch.object(session, "datetime", FixtureDateTime)
-        clock.start()
-        self.addCleanup(clock.stop)
+        for clock in (
+            patch.object(session, "datetime", FixtureDateTime),
+            patch("review_sensei_github.application.datetime", FixtureDateTime),
+            patch("review_sensei_github.trust_disposition.datetime", FixtureDateTime),
+        ):
+            clock.start()
+            self.addCleanup(clock.stop)
         for target in ("socket.create_connection", "socket.socket.connect"):
             guard = patch(target, side_effect=AssertionError("unexpected network"))
             guard.start()

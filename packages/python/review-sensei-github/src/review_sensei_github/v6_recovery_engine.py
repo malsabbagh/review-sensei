@@ -31,11 +31,7 @@ from review_sensei.bounded_evidence import (
     partition_evidence,
     read_partitioned_evidence,
 )
-from review_sensei.budgets import (
-    MAX_TOTAL_OUTPUT_BYTES,
-    MAX_TOTAL_PROMPT_BYTES,
-    ReviewWorkBudgets,
-)
+from review_sensei.budgets import MAX_TOTAL_OUTPUT_BYTES, ReviewWorkBudgets
 from review_sensei.configuration import default_configuration
 from review_sensei.diff import DiffFileRecord, analyze_diff
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
@@ -1566,6 +1562,9 @@ def _held_mention_calls(
 # and confers no authority to submit, clear a finding, retry or approve.
 _POST_BATCH_CALLS = "v6:post_batch_provider_calls:"
 _POST_BATCH_PRIMARY_CALLS = "v6:post_batch_primary_calls:"
+# Storage digit-width bound for serialized deferred + verify post-batch call counts
+# (Decision API calls are not capped by primary_limit).
+_MAX_POST_BATCH_CALL_COUNT_DIGITS = 7
 _POST_BATCH_COST_WITNESSES = {
     f"{_POST_BATCH_CALLS}{n}": n
     for n in range(RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING + 1)
@@ -1668,7 +1667,7 @@ def _retained_post_batch_cost(
                 or len(primary_tags) != 1
                 # Every admitted request has at least one wire byte. Use a
                 # storage bound, not a second call cap for the Decision API.
-                or len(raw_total) > len(str(MAX_TOTAL_PROMPT_BYTES))
+                or len(raw_total) > _MAX_POST_BATCH_CALL_COUNT_DIGITS
                 or not re.fullmatch(r"0|[1-9][0-9]*", raw_total)
                 or not re.fullmatch(r"0|[1-9][0-9]?", primary_tags[0])
             ):
@@ -9919,13 +9918,10 @@ class V6RecoveryEngine:
         )
         deferred_total_calls = 0
         deferred_primary_calls = 0
-        deferred_input_bytes = 0
         deferred_output_liability = 0
         work_budgets = getattr(context.service, "work_budgets", None)
-        total_input_limit = MAX_TOTAL_PROMPT_BYTES
         total_output_limit = MAX_TOTAL_OUTPUT_BYTES
         if isinstance(work_budgets, ReviewWorkBudgets):
-            total_input_limit = work_budgets.max_total_prompt_bytes
             total_output_limit = work_budgets.max_total_output_bytes
         if context.planned_batches and plan_sha256_for_deferred:
             def_prefix = deferred_decision_prefix(scoped_request.operation_id)
@@ -10033,7 +10029,6 @@ class V6RecoveryEngine:
                 existing_parts=verified_deferred_parts,
                 persist_part=_persist_deferred_part,
                 on_primary_usage=record_primary_usage,
-                total_input_limit=total_input_limit,
                 total_output_limit=total_output_limit,
                 primary_usage=(
                     batch_accounting.usage
@@ -10080,7 +10075,6 @@ class V6RecoveryEngine:
             ordered_batch_results = list(deferred_outcome.batch_results)
             deferred_total_calls = deferred_outcome.total_calls
             deferred_primary_calls = deferred_outcome.primary_calls
-            deferred_input_bytes = deferred_outcome.input_bytes
             deferred_output_liability = deferred_outcome.output_liability
 
         merged_result = merge_and_admit_v6_batch_results(context, ordered_batch_results)
@@ -10121,16 +10115,13 @@ class V6RecoveryEngine:
             verification_tracker = None
             if batch_accounting is not None:
                 usage = batch_accounting.usage
-                total_input_limit = max(
-                    0, total_input_limit - usage.input_bytes - deferred_input_bytes
-                )
                 total_output_limit = max(
                     0,
                     total_output_limit
                     - usage.output_liability
                     - deferred_output_liability,
                 )
-                if total_input_limit == 0 or total_output_limit == 0:
+                if total_output_limit == 0:
                     remaining_verify_calls = 0
                     verify_timeout_seconds = None
                 service_budget = getattr(context.service, "budget", None)
@@ -10169,7 +10160,6 @@ class V6RecoveryEngine:
                         "deadline_ms": verify_deadline_ms,
                         "remaining_calls": remaining_verify_calls,
                         **({"primary_call_budget": True} if primary_only else {}),
-                        "remaining_input_bytes": total_input_limit,
                         "remaining_output_bytes": total_output_limit,
                     }
                     binding = canonical_sha256(claim)
@@ -10230,7 +10220,6 @@ class V6RecoveryEngine:
                 remaining_provider_calls=remaining_verify_calls,
                 timeout_seconds=verify_timeout_seconds,
                 tracker=verification_tracker,
-                total_input_limit=total_input_limit,
                 total_output_limit=total_output_limit,
             )
             if verification_tracker is not None and primary_only:

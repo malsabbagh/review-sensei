@@ -135,7 +135,7 @@ class ReserveTransportTests(unittest.TestCase):
                 )
                 budgets = ReviewWorkBudgets(
                     mode="unified",
-                    max_total_prompt_bytes=2 * len(body) - shortfall,
+                    batch_prompt_bytes=len(body) - shortfall,
                 ).effective(limits=request.limits, resource=resource, mode="discovery")
                 result = execute_call(
                     request,
@@ -148,10 +148,10 @@ class ReserveTransportTests(unittest.TestCase):
                     result.diagnostic,
                     "prompt_budget" if shortfall else "provider_call_limit",
                 )
-                self.assertEqual(bodies, [body] * (2 - shortfall))
+                self.assertEqual(bodies, [] if shortfall else [body, body])
                 self.assertEqual(tracker.charged_input_bytes, sum(map(len, bodies)))
                 self.assertEqual(waits, [] if shortfall else [5.0])
-                self.assertEqual(tracker.transport_retries, 1 - shortfall)
+                self.assertEqual(tracker.transport_retries, 0 if shortfall else 1)
 
     def test_backoff_cannot_consume_the_entire_remaining_deadline(self):
         tracker = ResourceBudgetTracker(

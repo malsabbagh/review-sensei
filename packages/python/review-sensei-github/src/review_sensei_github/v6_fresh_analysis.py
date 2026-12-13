@@ -20,7 +20,6 @@ from typing import Any, Literal
 import review_sensei
 from review_sensei.budgets import (
     MAX_TOTAL_OUTPUT_BYTES,
-    MAX_TOTAL_PROMPT_BYTES,
     EffectiveWorkBudget,
     ProviderCapabilities,
     ReviewWorkBudgets,
@@ -4885,7 +4884,7 @@ def verify_context_carried_forward_fixes(
     batch_results: Sequence[ReviewResult] = (),
     remaining_provider_calls: int,
     timeout_seconds: float | None = None,
-    total_input_limit: int = MAX_TOTAL_PROMPT_BYTES,
+    total_input_limit: int | None = None,
     total_output_limit: int = MAX_TOTAL_OUTPUT_BYTES,
     tracker: ResourceBudgetTracker | None = None,
 ) -> tuple[dict[str, PriorFindingResolution], int]:

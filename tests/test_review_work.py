@@ -313,7 +313,7 @@ class SharedWorkTests(unittest.TestCase):
         first = plan_work(
             "reassessment", bundle, requirements, budgets=budgets, render=render
         )
-        changed = replace(budgets, max_total_prompt_bytes=1000)
+        changed = replace(budgets, max_total_output_bytes=1000)
         second = plan_work(
             "reassessment", bundle, requirements, budgets=changed, render=render
         )
@@ -464,11 +464,11 @@ class SharedWorkTests(unittest.TestCase):
             def complete(self, request):
                 raise AssertionError("No dispatch is permitted")
 
-        for timeout, limit in ((0, 1000), (120000, 1)):
-            with self.subTest(timeout=timeout, limit=limit):
+        for timeout, batch_limit in ((0, 1000), (120000, 1)):
+            with self.subTest(timeout=timeout, batch_limit=batch_limit):
                 effective = replace(
                     budgets,
-                    max_total_prompt_bytes=limit,
+                    batch_prompt_bytes=batch_limit,
                     resource_budget=replace(resource, timeout_ms=timeout),
                 )
                 plan = plan_work(
@@ -508,9 +508,9 @@ class SharedWorkTests(unittest.TestCase):
 
         requested_correction = "Return strict JSON."
         witness = "a" * 64
-        for per_request, aggregate in ((48, 1024), (1024, 80)):
-            with self.subTest(per_request=per_request, aggregate=aggregate):
-                effective = replace(budgets, max_total_prompt_bytes=aggregate)
+        for per_request, batch_limit in ((48, 1024), (1024, 80)):
+            with self.subTest(per_request=per_request, batch_limit=batch_limit):
+                effective = replace(budgets, batch_prompt_bytes=batch_limit)
 
                 def bounded_render(batch):
                     return replace(render(batch), max_prompt_bytes=per_request)
@@ -540,6 +540,65 @@ class SharedWorkTests(unittest.TestCase):
                 self.assertEqual(provider.calls, 1)
                 self.assertEqual(tracker.provider_calls, 1)
                 self.assertEqual(tracker.structural_retries, 0)
+
+    def test_cumulative_prompt_bytes_above_2mib_succeeds_within_call_and_batch_caps(
+        self,
+    ):
+        resource = ResourceBudget.create(max_provider_calls=12)
+        budgets = ReviewWorkBudgets(mode="unified").effective(
+            limits=ReviewLimits(),
+            resource=resource,
+            mode="discovery",
+        )
+        # 10 batches * 240 KiB = 2.4 MiB (> legacy 2 MiB cumulative ceiling),
+        # while each batch fits within the 256 KiB per-batch window and 12 calls.
+        snapshot = EvidenceSnapshot(base_sha="a" * 40, head_sha="b" * 40)
+        records = tuple(
+            EvidenceRecord(f"f{i}.py", f"@@ -1 +1 @@\n-old\n+new{i}", snapshot)
+            for i in range(10)
+        )
+        bundle = EvidenceBundle(snapshot, records)
+        requirements = tuple(
+            WorkRequirement(f"r{i}", (records[i].evidence_id,)) for i in range(10)
+        )
+
+        def large_render(batch):
+            return ProviderRequest(
+                prompt="x" * (240 * 1024 * len(batch.requirements)),
+                model="fixture",
+                max_prompt_bytes=budgets.batch_prompt_bytes,
+                max_response_bytes=4096,
+            )
+
+        class LargeBatchProvider:
+            name = "fixture"
+            model = "fixture"
+
+            def complete(self, _request):
+                return ProviderResponse("{}", self.name, self.model)
+
+        plan = plan_work(
+            "discovery",
+            bundle,
+            requirements,
+            budgets=budgets,
+            render=large_render,
+            max_batches=10,
+        )
+        self.assertEqual(len(plan.batches), 10)
+        tracker = ResourceBudgetTracker(resource)
+        run = execute_plan(
+            plan,
+            provider=LargeBatchProvider(),
+            render=large_render,
+            validate=lambda response, _batch: response.text,
+            tracker=tracker,
+            budgets=budgets,
+        )
+        self.assertEqual(len(run.completed), 10)
+        self.assertEqual(run.pending, ())
+        self.assertEqual(tracker.provider_calls, 10)
+        self.assertGreater(tracker.prompt_bytes, 2 * 1024 * 1024)
 
     def test_correction_context_checks_wire_bytes_before_charging_retry(self):
         _, _, resource, budgets, _ = self.fixture()
