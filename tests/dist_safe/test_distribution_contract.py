@@ -55,11 +55,11 @@ class DistributionContractTests(unittest.TestCase):
             lanes["dist_safe"]["discover"], ["tests/dist_safe", "tests/downstream"]
         )
         self.assertIn(
-            "tests/fake_github_http.py",
+            "tests/support/fake_github_http.py",
             lanes["dist_safe"]["helpers"],
         )
         self.assertIn(
-            "tests/test_ci_policy.py",
+            "tests/workflows_and_release/test_ci_policy.py",
             lanes["checkout_only"]["modules"],
         )
         reproduction = contract["reproduction"]
@@ -75,7 +75,7 @@ class DistributionContractTests(unittest.TestCase):
     def test_contract_file_is_available_with_dist_safe_helpers(self) -> None:
         self.assertTrue(CONTRACT_PATH.is_file())
         self.assertTrue((_TESTS_ROOT / "packaging_guard.py").is_file())
-        self.assertTrue((_TESTS_ROOT / "fake_github_http.py").is_file())
+        self.assertTrue((_TESTS_ROOT / "support" / "fake_github_http.py").is_file())
         self.assertTrue((_TESTS_ROOT / "downstream").is_dir())
 
     def test_import_guard_detects_checkout_src_layout(self) -> None:

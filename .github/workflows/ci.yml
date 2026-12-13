@@ -289,7 +289,7 @@ jobs:
           suite="$GITHUB_WORKSPACE/tests"
           test -d "$suite/dist_safe"
           test -d "$suite/downstream"
-          test -f "$suite/fake_github_http.py"
+          test -f "$suite/support/fake_github_http.py"
           export REVIEWSENSEI_CHECKOUT_ROOT="$GITHUB_WORKSPACE"
           export REVIEWSENSEI_DIST_SAFE_LANE=1
           REVIEWSENSEI_EXPECTED_VERSION="$(cd "$GITHUB_WORKSPACE" && python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')"
@@ -316,7 +316,7 @@ jobs:
         env:
           SOURCE_SHA: ${{ github.sha }}
         run: |
-          "$RUNNER_TEMP/review-sensei-wheel-venv/bin/python" -m tests.test_v6_operation_provider_routes \
+          "$RUNNER_TEMP/review-sensei-wheel-venv/bin/python" -m tests.github.test_v6_operation_provider_routes \
             "$SOURCE_SHA" "$GITHUB_WORKSPACE"/dist/review_sensei-*.whl \
             "$GITHUB_WORKSPACE"/dist/github/review_sensei_github-*.whl
 
@@ -344,7 +344,7 @@ jobs:
           core_sha=$(sha256sum "${core[0]}")
           hosted_sha=$(sha256sum "${hosted[0]}")
           for scope in --finding-lifecycle-only --cold-write-recovery-only; do
-            "$RUNNER_TEMP/review-sensei-wheel-venv/bin/python" -m tests.qualify_v6_installed_candidate \
+            "$RUNNER_TEMP/review-sensei-wheel-venv/bin/python" -m tests.qualification.qualify_v6_installed_candidate \
               --source "$SOURCE_SHA" --check-contract ledger "$scope" \
               --core-sha256 "${core_sha%% *}" --hosted-sha256 "${hosted_sha%% *}"
           done
@@ -374,7 +374,7 @@ jobs:
           cd "$RUNNER_TEMP"
           suite="$GITHUB_WORKSPACE/tests"
           test -d "$suite/dist_safe"
-          test -f "$suite/fake_github_http.py"
+          test -f "$suite/support/fake_github_http.py"
           export REVIEWSENSEI_CHECKOUT_ROOT="$GITHUB_WORKSPACE"
           export REVIEWSENSEI_DIST_SAFE_LANE=1
           export REVIEWSENSEI_REQUIRE_INSTALLED=1
@@ -415,7 +415,7 @@ jobs:
       - name: Run launcher tests
         run: node --test packages/npm/cli/test/launcher.test.js
       - name: Validate npm manifests and synthetic package cases
-        run: python -m unittest tests.test_npm_distribution -v
+        run: python -m unittest tests.workflows_and_release.test_npm_distribution -v
       - name: Pack launcher without lifecycle hooks
         run: npm pack --ignore-scripts --dry-run --json packages/npm/cli
       - name: Validate publication boundary

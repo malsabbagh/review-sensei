@@ -75,5 +75,13 @@ fail_under = 80
 
 [tool.pytest.ini_options]
 addopts = "-q"
-pythonpath = ["tests"]
+pythonpath = [
+  "tests",
+  "tests/support",
+  "tests/qualification",
+  "tests/core",
+  "tests/github",
+  "tests/cli",
+  "tests/workflows_and_release",
+]
 testpaths = ["tests"]

@@ -153,9 +153,9 @@ def main() -> int:
 
     import review_sensei.models as current_core
     from review_sensei.session import LocalSessionLedger, SessionRecord
-    from tests import test_review_transaction as fixture
-    from tests.test_assessment_queue_storage import activate
-    from tests.test_authenticated_partitions import checkpoint
+    from tests.core.test_assessment_queue_storage import activate
+    from tests.github import test_review_transaction as fixture
+    from tests.github.test_authenticated_partitions import checkpoint
 
     assert_archived_origins(ROOT / "src", current_core)
     assert_archived_origins(

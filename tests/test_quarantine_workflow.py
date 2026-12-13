@@ -86,7 +86,7 @@ class QuarantineWorkflowTests(unittest.TestCase):
             ),
             2,
         )
-        from tests.test_ci_policy import _job_section
+        from tests.workflows_and_release.test_ci_policy import _job_section
 
         for job in ("command", "hosted", "local"):
             self.assertIn("concurrency:", _job_section(runner, job))

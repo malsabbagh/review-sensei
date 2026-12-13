@@ -9,6 +9,19 @@ from pathlib import Path
 ALLOW_CHECKOUT_IMPORT = "REVIEWSENSEI_ALLOW_CHECKOUT_IMPORT"
 CHECKOUT_ROOT = "REVIEWSENSEI_CHECKOUT_ROOT"
 
+_TESTS_ROOT = Path(__file__).resolve().parent
+for _subdir in (
+    "support",
+    "qualification",
+    "core",
+    "github",
+    "cli",
+    "workflows_and_release",
+):
+    _subdir_path = str(_TESTS_ROOT / _subdir)
+    if _subdir_path not in sys.path:
+        sys.path.insert(0, _subdir_path)
+
 
 def is_disarmed() -> bool:
     """Return whether the deliberate opt-out is set."""

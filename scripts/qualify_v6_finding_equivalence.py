@@ -42,9 +42,13 @@ def main() -> None:
     harness = importlib.util.module_from_spec(spec)
     sys.modules["tests"] = harness
     spec.loader.exec_module(harness)
-    wave2b = import_module("tests.test_v6_wave2b_integration")
-    cases = import_module("tests.test_v6_prior_disposition_delivery")
-    for fixture in (wave2b, cases, import_module("tests.test_v6_one_writer_runner")):
+    wave2b = import_module("tests.github.test_v6_wave2b_integration")
+    cases = import_module("tests.github.test_v6_prior_disposition_delivery")
+    for fixture in (
+        wave2b,
+        cases,
+        import_module("tests.github.test_v6_one_writer_runner"),
+    ):
         if Path(fixture.__file__).resolve().parent != fixtures:
             raise SystemExit(
                 f"{fixture.__name__} must come from the checkout test harness"

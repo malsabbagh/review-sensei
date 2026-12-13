@@ -33,7 +33,7 @@ def child(case: str, report: Path, wheel: Path) -> None:
     from review_sensei import cli
     from review_sensei.hosting import github
     from review_sensei.human_assessment import MAX_HUMAN_SOURCE_BYTES
-    from tests.test_human_assessment import (
+    from tests.github.test_human_assessment import (
         APP,
         HEAD,
         HUMAN,
@@ -43,7 +43,7 @@ def child(case: str, report: Path, wheel: Path) -> None:
         prior,
         response_for,
     )
-    from tests.test_reply_ingress_pending import state_with_inventory
+    from tests.github.test_reply_ingress_pending import state_with_inventory
 
     package = Path(review_sensei.__file__).resolve().parent
     assert "site-packages" in package.parts and package != root / "src/review_sensei"
