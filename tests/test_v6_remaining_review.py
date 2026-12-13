@@ -53,6 +53,8 @@ from review_sensei.bounded_evidence import evidence_manifest, partition_evidence
 from review_sensei.configuration import default_configuration
 from review_sensei.errors import ReviewInputError
 from review_sensei.models import ReviewComment, ReviewResult
+from review_sensei.outcomes import RunOutcome
+from review_sensei.service import ReviewRun
 from tests.test_v6_one_writer_runner import (
     APP_ID,
     BOT_LOGIN,
@@ -1777,3 +1779,289 @@ class V6RemainingReviewTests(unittest.TestCase):
         adv_body = next(c["body"] for c in pr.comments if c["id"] == adv_cid)
         self.assertIn("rerun `@reviewsensei review remaining`", adv_body)
         self.assertNotIn("@reviewsensei verify", adv_body)
+
+    def test_require_retained_coverage_adopts_decision_partial_primary_complete_outputs(
+        self,
+    ) -> None:
+        (
+            policy_digest,
+            config_digest,
+            inv_sha,
+            batches,
+            _hunk_ids,
+            _inventory,
+            _combined_diff,
+        ) = _build_three_batch_fixture()
+        op1 = f"v6:{REPO_ID}:{PR_NUMBER}:pull_request:91"
+        plan1, plan1_sha, in_dig = _make_batch_plan(
+            operation_id=op1,
+            head_sha=HEAD_A,
+            inv_sha=inv_sha,
+            policy_digest=policy_digest,
+            config_digest=config_digest,
+            batches=batches,
+            max_provider_calls=4,
+        )
+        finding_row = {
+            "path": "src/a.py",
+            "line": 1,
+            "side": "RIGHT",
+            "body": "Batch 0 finding needing human review",
+            "severity": "medium",
+        }
+        decision_partial = {
+            "schema_version": "1.2",
+            "policy_digest": "a" * 64,
+            "input_sha256": "b" * 64,
+            "inventory_sha256": "c" * 64,
+            "head_sha": HEAD_A,
+            "primary_complete": True,
+            "candidate_inventory_changed": False,
+            "partial_reasons": ["human_review_required"],
+            "unprocessed_reasons": {},
+            "status": "incomplete",
+            "provider": "cloud-ollama",
+            "model": "clef",
+            "models": [],
+            "candidates": [
+                {
+                    "candidate_id": "c0000",
+                    "fingerprint": "fp-0000",
+                    "action": "human_review",
+                    "status": "assessed",
+                    "assessments": {
+                        "kind": "behavioral_defect",
+                        "evidence": "supported",
+                        "next": "human_review",
+                        "duplicate": "different_concern",
+                    },
+                    "suspected_duplicate": False,
+                    "verification": "not_requested",
+                }
+            ],
+            "calls": 1,
+            "input_bytes": 1024,
+            "output_bytes": 256,
+            "output_reserved": 0,
+            "elapsed_ms": 10,
+            "verification_called": False,
+        }
+        out0_decision_partial = BatchOutputRecord(
+            record_id=f"batch-output:{op1}:{HEAD_A[:12]}:{in_dig}:batch-000:1",
+            operation_id=op1,
+            batch_id="batch-000",
+            plan_sha256=plan1_sha,
+            hunk_ids_reviewed=batches[0].primary_hunk_ids,
+            findings=(finding_row,),
+            summary="Batch 0 summary",
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="partial",
+            attempt=1,
+            provider_calls=1,
+            decision_pass=decision_partial,
+        )
+        summary = require_retained_coverage(
+            pr_head_sha=HEAD_A,
+            policy_digest=policy_digest,
+            configuration_digest=config_digest,
+            inventory_sha256=inv_sha,
+            plan_sha256=plan1_sha,
+            batch_plans=(plan1,),
+            batch_outputs=(out0_decision_partial,),
+        )
+        self.assertTrue(summary.has_retained_coverage)
+        self.assertEqual(summary.completed_batch_ids, ("batch-000",))
+        self.assertEqual(summary.remaining_batch_ids, ("batch-001", "batch-002"))
+
+        out0_unsettled = BatchOutputRecord(
+            record_id=f"batch-output:{op1}:{HEAD_A[:12]}:{in_dig}:batch-000:1",
+            operation_id=op1,
+            batch_id="batch-000",
+            plan_sha256=plan1_sha,
+            hunk_ids_reviewed=batches[0].primary_hunk_ids,
+            findings=(finding_row,),
+            summary="Batch 0 incomplete without decision receipt",
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="partial",
+            attempt=1,
+            provider_calls=1,
+            decision_pass=None,
+        )
+        unsettled_summary = require_retained_coverage(
+            pr_head_sha=HEAD_A,
+            policy_digest=policy_digest,
+            configuration_digest=config_digest,
+            inventory_sha256=inv_sha,
+            plan_sha256=plan1_sha,
+            batch_plans=(plan1,),
+            batch_outputs=(out0_unsettled,),
+        )
+        self.assertEqual(unsettled_summary.completed_batch_ids, ())
+        self.assertEqual(
+            unsettled_summary.remaining_batch_ids,
+            ("batch-000", "batch-001", "batch-002"),
+        )
+
+    def test_review_remaining_clears_resumable_hold_and_adopts_decision_partial_batches(
+        self,
+    ) -> None:
+        (
+            policy_digest,
+            config_digest,
+            inv_sha,
+            batches,
+            hunk_ids,
+            inventory,
+            combined_diff,
+        ) = _build_three_batch_fixture()
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        decision_partial = {
+            "schema_version": "1.2",
+            "policy_digest": "a" * 64,
+            "input_sha256": "b" * 64,
+            "inventory_sha256": "c" * 64,
+            "head_sha": HEAD_A,
+            "primary_complete": True,
+            "candidate_inventory_changed": False,
+            "partial_reasons": ["unclassified_partial"],
+            "unprocessed_reasons": {},
+            "status": "incomplete",
+            "provider": "cloud-ollama",
+            "model": "clef",
+            "models": [],
+            "candidates": [],
+            "calls": 1,
+            "input_bytes": 512,
+            "output_bytes": 128,
+            "output_reserved": 0,
+            "elapsed_ms": 5,
+            "verification_called": False,
+        }
+        seen_diffs: list[str] = []
+        fail_batch_one = [True]
+
+        class _PartialThenRemainingSvc:
+            def run(self, req: Any, budget: Any = None, **_: Any) -> ReviewRun:
+                seen_diffs.append(req.diff)
+                if "src/a.py" in req.diff:
+                    if not fail_batch_one[0]:
+                        raise AssertionError("batch-000 should be adopted, not re-run")
+                    return ReviewRun(
+                        RunOutcome(status="reviewed", provider_calls=1),
+                        ReviewResult(
+                            summary="Batch 0 primary complete, decision incomplete",
+                            comments=(),
+                            provider="openai-compatible",
+                            model="gpt-4o-mini",
+                            review_status="partial",
+                            decision_pass=decision_partial,
+                        ),
+                    )
+                if fail_batch_one[0] and "src/b.py" in req.diff:
+                    return ReviewRun(
+                        RunOutcome(status="partial", provider_calls=1),
+                        ReviewResult(
+                            summary="Batch 1 validation failure",
+                            comments=(),
+                            provider="openai-compatible",
+                            model="gpt-4o-mini",
+                            review_status="partial",
+                        ),
+                        pending_reasons=("invalid_provider_output",),
+                    )
+                return ReviewRun(
+                    RunOutcome(status="reviewed", provider_calls=1),
+                    ReviewResult(
+                        summary="Remaining batch clean",
+                        comments=(),
+                        provider="openai-compatible",
+                        model="gpt-4o-mini",
+                        review_status="complete",
+                    ),
+                )
+
+        def _make_ctx() -> V6FreshAnalysisContext:
+            return V6FreshAnalysisContext(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                pr_title="Adopt decision-partial batch on resume PR",
+                base_sha=BASE_SHA,
+                merge_base_sha=BASE_SHA,
+                head_sha=HEAD_A,
+                inventory_sha256=inv_sha,
+                inventory=inventory,
+                non_text_changes=(),
+                policy_digest=policy_digest,
+                configuration_digest=config_digest,
+                max_provider_calls=4,
+                planned_batches=batches,
+                all_expected_hunk_ids=hunk_ids,
+                sub_hunks_by_parent={},
+                combined_diff_sha256=canonical_sha256(combined_diff),
+                provider_name="openai-compatible",
+                model_name="gpt-4o-mini",
+                service=_PartialThenRemainingSvc(),
+                review_deadline_seconds=300,
+            )
+
+        engine = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                broker_app_transport=_ScriptedTransport(pr.handle_app),
+            ),
+            now_fn=lambda: 1_700_000_000.0,
+            sleeper=lambda _s: None,
+            broker_fence_verifier=_fence_verifier,
+            mutation_bound=MutationSanityBound(max_writes=64),
+        )
+        op1 = f"v6:{REPO_ID}:{PR_NUMBER}:pull_request:92"
+        owner1 = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=1,
+            lease_epoch=1,
+            operation_id=op1,
+            pr_head_sha=HEAD_A,
+        )
+        hold = engine.recover_and_publish(
+            _make_recovery_request(
+                operation_id=op1,
+                event=GitHubEventKind.PULL_REQUEST,
+                review_remaining=False,
+                context_loader=_make_ctx,
+                generation=1,
+                owner_marker=owner1,
+            )
+        )
+        self.assertIsInstance(hold, RecoveryHold)
+        assert isinstance(hold, RecoveryHold)
+        self.assertEqual(hold.blocker, "v6_batch_unverified:invalid_provider_output")
+        self.assertEqual(len(seen_diffs), 2)
+
+        fail_batch_one[0] = False
+        seen_diffs.clear()
+        op2 = f"v6:{REPO_ID}:{PR_NUMBER}:remaining:93"
+        owner2 = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=2,
+            lease_epoch=2,
+            operation_id=op2,
+            pr_head_sha=HEAD_A,
+        )
+        completed = engine.recover_and_publish(
+            _make_recovery_request(
+                operation_id=op2,
+                event=GitHubEventKind.ISSUE_COMMENT,
+                review_remaining=True,
+                context_loader=_make_ctx,
+                generation=2,
+                owner_marker=owner2,
+            )
+        )
+        self.assertIsInstance(completed, RecoveryCompleted)
+        self.assertEqual(len(seen_diffs), 2)
+        self.assertTrue(all("src/a.py" not in d for d in seen_diffs))
+        self.assertTrue(any("src/b.py" in d for d in seen_diffs))
+        self.assertTrue(any("src/c.py" in d for d in seen_diffs))
