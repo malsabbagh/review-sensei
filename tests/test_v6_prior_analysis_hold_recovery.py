@@ -193,6 +193,7 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         old_lease_epoch: int = 1,
         fresh_pull_request_review: bool = True,
         allow_same_head_rescan: bool = False,
+        allow_same_head_review_remaining: bool = False,
     ) -> TakeoverReconciliationResult:
         ro_client = DualCredentialGitHubClient(
             workflow_token_transport=_ScriptedTransport(pr.handle_wf),
@@ -222,6 +223,7 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             current_head_sha=current_head_sha,
             fresh_pull_request_review=fresh_pull_request_review,
             allow_same_head_rescan=allow_same_head_rescan,
+            allow_same_head_review_remaining=allow_same_head_review_remaining,
         )
 
     def test_v6_batch_continuation_unverified_zero_call_hold_clears_on_new_head(
@@ -2090,6 +2092,252 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
                 self.assertEqual(recon.blocker, "unresolved_durable_hold")
                 self.assertIsNone(recon.prior_analysis_hold_comment_id)
                 self.assertEqual(len(recon.unresolved_holds), 1)
+
+    def test_review_remaining_clears_planning_deadline_hold_and_resumes_pilot_runner(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_fresh_analysis import (
+            V6FreshAnalysisContext,
+            V6PlannedBatch,
+            compute_trusted_policy_and_config_digests,
+        )
+
+        from review_sensei.configuration import default_configuration
+        from review_sensei.models import ReviewRequest, ReviewResult
+
+        now = 1_764_200_000.0
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        config_obj = default_configuration()
+        policy_digest, config_digest = compute_trusted_policy_and_config_digests(
+            config_obj, provider_name="openai-compatible", model_name="gpt-4o-mini"
+        )
+        batches: list[V6PlannedBatch] = []
+        hunk_ids: list[str] = []
+        inventory: list[dict[str, Any]] = []
+        combined_diff = ""
+        for idx, path in enumerate(("src/a.py", "src/b.py")):
+            diff_text = (
+                f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+                f"@@ -1 +1 @@\n-v = {idx}\n+v = {idx + 1}\n"
+            )
+            combined_diff += diff_text
+            hunk_id = canonical_sha256({"path": path, "idx": idx})[:16]
+            hunk_ids.append(hunk_id)
+            batches.append(
+                V6PlannedBatch(
+                    batch_id=f"batch-{idx:03d}-{hunk_id[:12]}",
+                    diff_text=diff_text,
+                    diff_sha256=canonical_sha256(diff_text),
+                    prompt_bytes=512,
+                    paths=(path,),
+                    primary_hunk_ids=(hunk_id,),
+                    parent_hunk_ids=(hunk_id,),
+                )
+            )
+            inventory.append(
+                {
+                    "path": path,
+                    "status": "modified",
+                    "disposition": "text",
+                    "hunk_ids": [hunk_id],
+                }
+            )
+        inv_sha = canonical_sha256(["src/a.py", "src/b.py"])
+        dispatched_diffs: list[str] = []
+        stop_batch_one = [True]
+
+        class _PlanningDeadlineSvc:
+            def run(
+                self, req: ReviewRequest, budget: Any = None, **_: Any
+            ) -> ReviewRun:
+                dispatched_diffs.append(req.diff)
+                if stop_batch_one[0] and "src/b.py" in req.diff:
+                    return ReviewRun(
+                        RunOutcome(status="partial", provider_calls=0),
+                        ReviewResult(
+                            summary="Planning deadline expired.",
+                            comments=(),
+                            provider="openai-compatible",
+                            model="gpt-4o-mini",
+                            review_status="partial",
+                        ),
+                        pending_reasons=("planning-deadline-exceeded",),
+                    )
+                return ReviewRun(
+                    RunOutcome(status="reviewed", provider_calls=1),
+                    ReviewResult(
+                        summary="Batch clean.",
+                        comments=(),
+                        provider="openai-compatible",
+                        model="gpt-4o-mini",
+                        review_status="complete",
+                    ),
+                )
+
+        def _make_ctx() -> V6FreshAnalysisContext:
+            return V6FreshAnalysisContext(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                pr_title="PR #731 planning deadline repro",
+                base_sha="1" * 40,
+                merge_base_sha="1" * 40,
+                head_sha=HEAD_A,
+                inventory_sha256=inv_sha,
+                inventory=tuple(inventory),
+                non_text_changes=(),
+                policy_digest=policy_digest,
+                configuration_digest=config_digest,
+                max_provider_calls=4,
+                planned_batches=tuple(batches),
+                all_expected_hunk_ids=tuple(hunk_ids),
+                sub_hunks_by_parent={},
+                combined_diff_sha256=canonical_sha256(combined_diff),
+                provider_name="openai-compatible",
+                model_name="gpt-4o-mini",
+                service=_PlanningDeadlineSvc(),
+                review_deadline_seconds=1800,
+            )
+
+        store = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr)
+        runner = V6PilotRunner(
+            coordinator=V6CoordinatorClient(
+                base_url="https://coordinator.invalid",
+                oidc_token_provider=lambda: "fixture",
+                opener=store.opener,
+                clock=lambda: now,
+            ),
+            workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+            app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
+            clock=lambda: now,
+        )
+
+        op1 = f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A[:12]}:pr_review_publish"
+        step_summaries: list[str] = []
+        cfg1 = V6PilotRunConfig(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            operation_id=op1,
+            run_id=pr.run_id,
+            run_attempt=pr.run_attempt,
+            workflow_sha=WORKFLOW_SHA,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            event=GitHubEventKind.PULL_REQUEST,
+            analyze_fresh_pr=True,
+            step_summary_sink=step_summaries.append,
+            fresh_analysis_context_loader=_make_ctx,
+            workflow_operation=WorkflowOperation(HEAD_A, "review", lambda: None),
+        )
+        out1 = runner.run(cfg1)
+        self.assertEqual(out1.status, "hold")
+        self.assertEqual(
+            out1.diagnostic, "v6_batch_unverified:planning-deadline-exceeded"
+        )
+        self.assertEqual(len(dispatched_diffs), 2)
+        self.assertEqual(pr.reviews, [])
+        self.assertTrue(
+            any(
+                "The review deadline expired during planning." in s
+                and f"`@reviewsensei review remaining commit {HEAD_A[:12]}`" in s
+                for s in step_summaries
+            ),
+            step_summaries,
+        )
+
+        hold_comments = [
+            (c["body"], r)
+            for c in pr.comments
+            for r in extract_v6_record_markers(c["body"])
+            if isinstance(r, DurableHoldRecord)
+        ]
+        self.assertEqual(len(hold_comments), 1)
+        hold_body, hold_rec = hold_comments[0]
+        self.assertEqual(
+            hold_rec.reason_code, "v6_batch_unverified:planning-deadline-exceeded"
+        )
+        self.assertIn("The review deadline expired during planning.", hold_body)
+        self.assertIn(
+            f"`@reviewsensei review remaining commit {HEAD_A[:12]}`", hold_body
+        )
+
+        # Negative: ordinary same-head takeover without review_remaining or rescan stays held.
+        recon_blocked = self._reconcile_takeover(
+            pr,
+            slot_key=store.slot_key,
+            current_head_sha=HEAD_A,
+            fresh_pull_request_review=False,
+            allow_same_head_rescan=False,
+            allow_same_head_review_remaining=False,
+        )
+        self.assertEqual(recon_blocked.blocker, "unresolved_durable_hold")
+
+        # Negative: ambiguous_batch_inference_outcome must NOT clear under allow_same_head_review_remaining=True.
+        pr_ambig, slot_ambig, _, _, _ = self._setup_prior_hold_pr(
+            attempt_status="failed",
+            include_attempt=False,
+            hold_reason_code="ambiguous_batch_inference_outcome",
+            hold_missing_evidence=("batch_dispatch:batch-001-de3a16b316e9:attempt:1",),
+            live_head_sha=HEAD_A,
+        )
+        recon_ambig = self._reconcile_takeover(
+            pr_ambig,
+            slot_key=slot_ambig,
+            current_head_sha=HEAD_A,
+            fresh_pull_request_review=False,
+            allow_same_head_rescan=False,
+            allow_same_head_review_remaining=True,
+        )
+        self.assertEqual(recon_ambig.blocker, "unresolved_durable_hold")
+
+        # Simulate coordinator HOLD state after gen-1 stop (as in production PR #731).
+        store.state = "HOLD"
+        store.last_reason_code = "v6_lease_hold"
+
+        # Positive: @reviewsensei review remaining commit <sha> clears the hold,
+        # adopts batch-000 with zero duplicate calls, runs only batch-001, and publishes!
+        stop_batch_one[0] = False
+        pr.run_id = 5003
+        pr.run_attempt = 1
+        op2 = f"v6:{REPO_ID}:{PR_NUMBER}:remaining:5001"
+        cfg2 = V6PilotRunConfig(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            operation_id=op2,
+            run_id=pr.run_id,
+            run_attempt=pr.run_attempt,
+            workflow_sha=WORKFLOW_SHA,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            analyze_fresh_pr=True,
+            review_remaining=True,
+            fresh_analysis_context_loader=_make_ctx,
+            workflow_operation=WorkflowOperation(
+                HEAD_A,
+                "review",
+                lambda: None,
+                source_id="5001",
+                review_remaining=True,
+                full_rescan=False,
+            ),
+        )
+        out2 = runner.run(cfg2)
+        self.assertEqual(out2.status, "completed", out2.diagnostic)
+        self.assertEqual(len(dispatched_diffs), 3)
+        self.assertIn("src/b.py", dispatched_diffs[2])
+        self.assertNotIn("src/a.py", dispatched_diffs[2])
+        self.assertEqual(len(pr.reviews), 1)
+        self.assertEqual(pr.reviews[0]["commit_id"], HEAD_A)
 
 
 class FreshHeadWorkflowTests(_Wave2BHarness):

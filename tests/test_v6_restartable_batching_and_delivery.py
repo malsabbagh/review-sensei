@@ -2484,6 +2484,153 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
             with self.assertRaises(ReviewInputError):
                 BatchAttemptRecord(**kwargs)
 
+    def test_hold_and_incomplete_attempt_comments_render_actionable_guidance(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_recovery_ledger import (
+            MAX_MARKER_ENCODED_BYTES,
+            DurableHoldRecord,
+            format_v6_record_comment,
+        )
+
+        short_sha = HEAD_A[:12]
+        for reason_code, expected_reason in (
+            (
+                "v6_batch_unverified:planning-deadline-exceeded",
+                "The review deadline expired during planning.",
+            ),
+            ("deadline_exceeded", "The review deadline expired."),
+            ("provider_call_limit", "The provider call budget was exhausted."),
+            (
+                "provider-call-budget",
+                "The batch reached its allocation of provider calls.",
+            ),
+            ("discovery-chunk-limit", "The batch reached its discovery chunk limit."),
+            ("output_budget", "The output budget was exhausted."),
+            ("transport_retry_exhausted", "The transport retry budget was exhausted."),
+            ("provider_failed", "The provider request failed."),
+            (
+                "invalid_provider_output",
+                "The provider response could not be validated.",
+            ),
+            (
+                "review_provider_call_budget_exhausted",
+                "The review provider call budget was exhausted.",
+            ),
+        ):
+            with self.subTest(reason_code=reason_code):
+                hold = DurableHoldRecord(
+                    record_id="hold:op-1:1:1",
+                    slot_key=SLOT_B,
+                    generation=1,
+                    lease_epoch=1,
+                    operation_id="op-1",
+                    pr_head_sha=HEAD_A,
+                    reason_code=reason_code,
+                    missing_evidence=(
+                        "batch_attempt:batch-000:attempt:1:calls:0:status:partial",
+                    ),
+                    held_at="2026-12-13T00:00:00Z",
+                )
+                body = format_v6_record_comment(hold)
+                self.assertEqual(extract_v6_record_markers(body), (hold,))
+                self.assertIn(expected_reason, body)
+                self.assertIn(
+                    f"`@reviewsensei review remaining commit {short_sha}`", body
+                )
+                self.assertIn(f"`@reviewsensei rescan commit {short_sha}`", body)
+
+        for reason_code in (
+            "ambiguous_batch_inference_outcome",
+            "v6_batch_continuation_unverified",
+        ):
+            hold = DurableHoldRecord(
+                record_id="hold:op-rescan:1:1",
+                slot_key=SLOT_B,
+                generation=1,
+                lease_epoch=1,
+                operation_id="op-rescan",
+                pr_head_sha=HEAD_A,
+                reason_code=reason_code,
+                missing_evidence=("batch_dispatch:batch-000:attempt:1",),
+                held_at="2026-12-13T00:00:00Z",
+            )
+            body = format_v6_record_comment(hold)
+            self.assertEqual(extract_v6_record_markers(body), (hold,))
+            self.assertIn(f"`@reviewsensei rescan commit {short_sha}`", body)
+            self.assertNotIn("@reviewsensei review remaining", body)
+
+        for reason_code in (
+            "lost_write_outcome_unverified",
+            "v6_batch_unverified:unknown",
+        ):
+            hold = DurableHoldRecord(
+                record_id="hold:op-other:1:1",
+                slot_key=SLOT_B,
+                generation=1,
+                lease_epoch=1,
+                operation_id="op-other",
+                pr_head_sha=HEAD_A,
+                reason_code=reason_code,
+                missing_evidence=("unresolved_evidence",),
+                held_at="2026-12-13T00:00:00Z",
+            )
+            body = format_v6_record_comment(hold)
+            self.assertEqual(extract_v6_record_markers(body), (hold,))
+            self.assertEqual(
+                body.split("-->", 1)[1].strip(),
+                "ReviewSensei put this review on hold. Open the review workflow for details.",
+            )
+
+        # Oversized DurableHoldRecord near MAX_MARKER_ENCODED_BYTES never exceeds limit.
+        base_hold = DurableHoldRecord(
+            record_id="hold:max",
+            slot_key=SLOT_B,
+            generation=1,
+            lease_epoch=1,
+            operation_id="op-max",
+            pr_head_sha=HEAD_A,
+            reason_code="v6_batch_unverified:planning-deadline-exceeded",
+            missing_evidence=("e",),
+            held_at="2026-12-13T00:00:00Z",
+        )
+        headroom = MAX_MARKER_ENCODED_BYTES - len(
+            format_v6_record_marker(base_hold).encode("utf-8")
+        )
+        full_hold = replace(base_hold, record_id="hold:max" + "a" * headroom)
+        full_marker = format_v6_record_marker(full_hold)
+        self.assertEqual(len(full_marker.encode("utf-8")), MAX_MARKER_ENCODED_BYTES)
+        self.assertEqual(format_v6_record_comment(full_hold), full_marker)
+
+        # BatchAttemptRecord renders bare and prefixed diagnostics and partial resume hints.
+        bare_attempt = BatchAttemptRecord(
+            record_id="batch-attempt:op-1:aaaaaaaaaaaa:111111111111:batch-000:1",
+            operation_id="op-1",
+            batch_id="batch-000",
+            attempt=1,
+            plan_sha256="a" * 64,
+            status="partial",
+            provider_calls=0,
+            diagnostic="v6_batch_unverified:planning-deadline-exceeded",
+        )
+        self.assertIn(
+            "The review deadline expired during planning.",
+            format_v6_record_comment(bare_attempt),
+        )
+        self.assertIn(
+            "`@reviewsensei review remaining`",
+            format_v6_record_comment(bare_attempt, legacy_checkpoint_guidance=True),
+        )
+        self.assertNotIn(
+            "`@reviewsensei review remaining`",
+            format_v6_record_comment(bare_attempt, legacy_checkpoint_guidance=False),
+        )
+        unprefixed_attempt = replace(bare_attempt, diagnostic="deadline_exceeded")
+        self.assertIn(
+            "The review deadline expired.",
+            format_v6_record_comment(unprefixed_attempt),
+        )
+
     def test_incomplete_batch_persists_durable_provider_calls_and_rerun_holds_with_count(
         self,
     ) -> None:

@@ -2805,6 +2805,102 @@ PARTIAL_BATCH_REASONS = {
     "unknown": "The cause of the incomplete review is unknown.",
 }
 
+RESUMABLE_ANALYSIS_HOLD_REASON_CODES = frozenset(
+    {
+        *(
+            f"v6_batch_unverified:{reason}"
+            for reason in PARTIAL_BATCH_REASONS
+            if reason != "unknown"
+        ),
+        *(
+            f"v6_batch_partial:{reason}"
+            for reason in PARTIAL_BATCH_REASONS
+            if reason != "unknown"
+        ),
+        "v6_batch_incomplete_coverage",
+        "review_provider_call_budget_exhausted",
+        "v6_batch_inference_failed",
+        "provider_failed",
+        "invalid_provider_output",
+        "review_provider_format_invalid",
+        "provider_identity_changed",
+        "prompt_budget",
+        "output_budget",
+        "deadline_exceeded",
+        "stage_failed",
+        "no-progress",
+        "transport_retry_exhausted",
+        "provider-call-budget",
+        "provider_call_limit",
+        "discovery-chunk-limit",
+        "planning-deadline-exceeded",
+        "mandatory-context-and-evidence-oversized",
+        "required-evidence-oversized",
+        "required-evidence-missing",
+        "host-context-output-oversized",
+        "host-context-diagnostics-oversized",
+        "scope-expansion-pending",
+    }
+)
+
+_RESCAN_ONLY_ANALYSIS_HOLD_REASONS = {
+    "ambiguous_batch_inference_outcome": "An in-flight batch outcome could not be verified.",
+    "v6_batch_continuation_unverified": "A saved batch checkpoint could not be verified.",
+}
+
+_HOLD_REASON_DESCRIPTIONS = {
+    **PARTIAL_BATCH_REASONS,
+    "review_provider_call_budget_exhausted": "The review provider call budget was exhausted.",
+    "review_provider_format_invalid": "The provider response did not pass validation.",
+    "v6_batch_inference_failed": "A review batch failed during provider execution.",
+    "v6_batch_incomplete_coverage": "The batch review ended with incomplete diff coverage.",
+    "stage_failed": "A review stage failed.",
+    "v6_batch_accounting_unverified": "The batch accounting state could not be verified.",
+    "v6_diff_inventory_incomplete": "The pull request diff inventory could not be retrieved completely.",
+    "v6_fresh_analysis_failed": "Preparing the pull request analysis context failed.",
+    **_RESCAN_ONLY_ANALYSIS_HOLD_REASONS,
+}
+
+
+def _partial_reason_key(diagnostic: str) -> str:
+    prefix, sep, suffix = diagnostic.partition(":")
+    if sep and prefix in {"v6_batch_unverified", "v6_batch_partial"}:
+        return suffix
+    return diagnostic
+
+
+def format_hold_guidance(
+    reason_code: str, *, pr_head_sha: str | None = None
+) -> str | None:
+    """Return human-readable reason and exact resume command for hold summaries/comments."""
+    short_sha = (
+        pr_head_sha[:12]
+        if isinstance(pr_head_sha, str) and _SHA1_40_RE.fullmatch(pr_head_sha)
+        else None
+    )
+    if reason_code in RESUMABLE_ANALYSIS_HOLD_REASON_CODES:
+        reason_text = _HOLD_REASON_DESCRIPTIONS.get(
+            _partial_reason_key(reason_code),
+            "The review stopped before covering all batches.",
+        )
+        cmd_suffix = f" commit {short_sha}" if short_sha else ""
+        return (
+            f"{reason_text} To resume unfinished work on this commit, post "
+            f"`@reviewsensei review remaining{cmd_suffix}` "
+            f"(or `@reviewsensei rescan{cmd_suffix}` to start over)."
+        )
+    if reason_code in _RESCAN_ONLY_ANALYSIS_HOLD_REASONS:
+        reason_text = _RESCAN_ONLY_ANALYSIS_HOLD_REASONS[reason_code]
+        cmd_suffix = f" commit {short_sha}" if short_sha else ""
+        return (
+            f"{reason_text} To start a fresh review on this commit, post "
+            f"`@reviewsensei rescan{cmd_suffix}`."
+        )
+    description = _HOLD_REASON_DESCRIPTIONS.get(reason_code)
+    if description:
+        return description
+    return None
+
 
 def _count_label(count: int, singular: str, plural: str) -> str:
     return f"{count} {singular if count == 1 else plural}"
@@ -2840,13 +2936,35 @@ def format_v6_record_comment(
         caption = (
             f"ReviewSensei recorded {calls} for this batch. Its review is incomplete."
         )
-        reason = PARTIAL_BATCH_REASONS.get(record.diagnostic.partition(":")[2])
+        reason_key = _partial_reason_key(record.diagnostic)
+        reason = PARTIAL_BATCH_REASONS.get(reason_key)
         if reason:
             caption += f" {reason}"
         if record.has_checkpoint:
             caption += " Verified coverage is saved."
             if legacy_checkpoint_guidance:
                 caption += " A maintainer can resume unfinished work with `@reviewsensei review remaining`."
+        elif (
+            legacy_checkpoint_guidance
+            and record.status == "partial"
+            and record.diagnostic.startswith(
+                ("v6_batch_partial:", "v6_batch_unverified:")
+            )
+            and reason_key in PARTIAL_BATCH_REASONS
+            and reason_key != "unknown"
+        ):
+            caption += " A maintainer can resume unfinished work with `@reviewsensei review remaining`."
+    elif isinstance(record, DurableHoldRecord):
+        guidance = format_hold_guidance(
+            record.reason_code, pr_head_sha=record.pr_head_sha
+        )
+        if guidance is not None:
+            caption = (
+                f"ReviewSensei put this review on hold: {guidance} "
+                "Open the review workflow for details."
+            )
+        else:
+            caption = "ReviewSensei put this review on hold. Open the review workflow for details."
     else:
         caption = {
             BATCH_DISPATCH_SCHEMA: "ReviewSensei is starting a batch of changes.",
