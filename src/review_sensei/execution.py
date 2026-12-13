@@ -590,13 +590,8 @@ def execute_call(
         """Probe under the dispatch lock, before backoff and again before charging."""
         if reason := tracker.admit_call(request.prompt):
             return reason, 0
-        if (
-            plan.input_bytes > window
-            or not budgets.fits_prompt(
-                request.prompt, output_tokens=request.max_output_tokens
-            )
-            or tracker.charged_input_bytes + plan.input_bytes
-            > budgets.max_total_prompt_bytes
+        if plan.input_bytes > window or not budgets.fits_prompt(
+            request.prompt, output_tokens=request.max_output_tokens
         ):
             return "prompt_budget", 0
         output_limit = min(
@@ -835,11 +830,6 @@ def execute_call(
                         evidence_ids=evidence_ids,
                         require_wire=budgets.primary_wire_admission,
                     )
-                    if (
-                        tracker.charged_input_bytes + planned_request.input_bytes
-                        > budgets.max_total_prompt_bytes
-                    ):
-                        raise RequestHeld("prompt_budget")
                 except RequestHeld:
                     stop_reason = "prompt_budget"
                     correction_unfit = True

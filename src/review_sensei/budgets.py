@@ -16,7 +16,6 @@ from .validation import DEFAULT_REVIEW_LIMITS, ReviewLimits, utf8_size
 WORK_MODES = frozenset({"discovery", "reassessment"})
 MIN_PROMPT_BYTES = 256 * 1024
 ASSESSMENT_OUTPUT_BYTES = 16 * 1024
-MAX_TOTAL_PROMPT_BYTES = 2 * 1024 * 1024
 MAX_TOTAL_OUTPUT_BYTES = 1024 * 1024
 COMPLETE_TEXT_CONTRACT = "bounded-complete-text-v1"
 
@@ -180,7 +179,6 @@ class EffectiveWorkBudget:
     batch_diff_bytes: int
     batch_prompt_bytes: int
     batch_output_bytes: int
-    max_total_prompt_bytes: int
     max_total_output_bytes: int
     max_findings_per_batch: int
     provider_qualified: bool
@@ -194,7 +192,6 @@ class EffectiveWorkBudget:
             ("batch_diff_bytes", DEFAULT_REVIEW_LIMITS.max_diff_bytes),
             ("batch_prompt_bytes", DEFAULT_REVIEW_LIMITS.max_prompt_bytes),
             ("batch_output_bytes", DEFAULT_REVIEW_LIMITS.max_provider_response_bytes),
-            ("max_total_prompt_bytes", MAX_TOTAL_PROMPT_BYTES),
             ("max_total_output_bytes", MAX_TOTAL_OUTPUT_BYTES),
             ("max_findings_per_batch", 20),
         ):
@@ -277,7 +274,6 @@ class ReviewWorkBudgets:
     mode: str = "legacy"
     batch_diff_bytes: int = MIN_PROMPT_BYTES
     batch_prompt_bytes: int = MIN_PROMPT_BYTES
-    max_total_prompt_bytes: int = MAX_TOTAL_PROMPT_BYTES
     max_total_output_bytes: int = MAX_TOTAL_OUTPUT_BYTES
 
     def __post_init__(self) -> None:
@@ -286,7 +282,6 @@ class ReviewWorkBudgets:
         for label, maximum in (
             ("batch_diff_bytes", DEFAULT_REVIEW_LIMITS.max_diff_bytes),
             ("batch_prompt_bytes", DEFAULT_REVIEW_LIMITS.max_prompt_bytes),
-            ("max_total_prompt_bytes", MAX_TOTAL_PROMPT_BYTES),
             ("max_total_output_bytes", MAX_TOTAL_OUTPUT_BYTES),
         ):
             _positive(getattr(self, label), maximum, f"review work {label}")
@@ -332,7 +327,6 @@ class ReviewWorkBudgets:
             batch_diff_bytes=min(self.batch_diff_bytes, limits.max_diff_bytes),
             batch_prompt_bytes=prompt,
             batch_output_bytes=output,
-            max_total_prompt_bytes=self.max_total_prompt_bytes,
             max_total_output_bytes=self.max_total_output_bytes,
             max_findings_per_batch=findings,
             provider_qualified=qualified,

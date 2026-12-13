@@ -26,11 +26,7 @@ from typing import Any, Mapping, Sequence
 from urllib.parse import urlsplit
 
 from .api_work import DEFAULT_API_REQUEST_LIMIT, MAX_API_REQUEST_LIMIT
-from .budgets import (
-    MAX_TOTAL_OUTPUT_BYTES,
-    MAX_TOTAL_PROMPT_BYTES,
-    ReviewWorkBudgets,
-)
+from .budgets import MAX_TOTAL_OUTPUT_BYTES, ReviewWorkBudgets
 from .decision_configuration import DecisionConfiguration
 from .errors import ReviewInputError
 from .outcomes import (
@@ -175,7 +171,6 @@ REVIEW_WORK_FIELDS = (
     "mode",
     "batch_diff_bytes",
     "batch_prompt_bytes",
-    "max_total_prompt_bytes",
     "max_total_output_bytes",
 )
 
@@ -1633,7 +1628,6 @@ def _build_review_work(
         for name, ceiling in (
             ("batch_diff_bytes", 1_048_576),
             ("batch_prompt_bytes", 4_194_304),
-            ("max_total_prompt_bytes", MAX_TOTAL_PROMPT_BYTES),
             ("max_total_output_bytes", MAX_TOTAL_OUTPUT_BYTES),
         )
     }

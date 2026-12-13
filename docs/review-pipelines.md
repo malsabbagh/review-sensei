@@ -465,7 +465,7 @@ content or environment interpolation.
 | `advanced.egress` | `allow_data_egress` | Parsed default false; **normal inference does not consume this YAML field**. Explicit endpoint/profile gates still apply |
 | `advanced.large_changes` | `orchestrate` | Parsed default false; **normal CLI requires `--orchestrate-large-changes` or unified mode**, not this YAML value |
 | `advanced.resources` | `timeout_seconds`, `max_provider_calls`, `review_deadline_seconds`, `provider_call_reserve` | Backend timeout. The call limit defaults to 8 in both the direct CLI and hosted v6, with a base ceiling of 64. The [hosted reserve](shared-review-work.md#optional-hosted-call-reserve) defaults to zero and accepts up to 32 extra calls. New packed v6 plans limit LLM calls, including fallback verification. Decision API calls still share bytes and deadline. The direct normal/reply CLI applies the combined YAML call cap only in unified routes and raises the chunk cap to match. Whole-review deadline defaults to 600 seconds, ceiling 1,800, planning included |
-| `advanced.review_work` | `mode`, `batch_diff_bytes`, `batch_prompt_bytes`, `max_total_prompt_bytes`, `max_total_output_bytes` | `legacy`, 262144, 262144, 2097152, 1048576 |
+| `advanced.review_work` | `mode`, `batch_diff_bytes`, `batch_prompt_bytes`, `max_total_output_bytes` | `legacy`, 262144, 262144, 1048576 |
 
 Packaged backend defaults (not this repository's explicit YAML selection):
 
@@ -576,7 +576,6 @@ advanced:
     mode: unified
     batch_diff_bytes: 32768
     batch_prompt_bytes: 262144
-    max_total_prompt_bytes: 524288
     max_total_output_bytes: 262144
   resources:
     max_provider_calls: 6

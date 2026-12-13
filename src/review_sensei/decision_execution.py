@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from .budgets import MAX_TOTAL_OUTPUT_BYTES, MAX_TOTAL_PROMPT_BYTES
+from .budgets import MAX_TOTAL_OUTPUT_BYTES
 from .decision_configuration import DecisionConfiguration
 from .decision_diagnostics import DecisionReason, DecisionUnavailable
 from .errors import ReviewInputError
@@ -24,7 +24,7 @@ class DecisionExecution:
     output_reserved: int = 0
     _output_bound_exceeded: bool = field(default=False, init=False)
     started_ms: int = 0
-    total_input_limit: int = MAX_TOTAL_PROMPT_BYTES
+    total_input_limit: int | None = None
     total_output_limit: int = MAX_TOTAL_OUTPUT_BYTES
 
     # Original absolute deadline, when this is a qualified exception pass.
@@ -53,11 +53,13 @@ class DecisionExecution:
 
     def remaining_input_bytes(self) -> int:
         """Maximum UTF-8 payload at this point, without spending or resetting a budget."""
-        return min(
+        candidates = [
             self.tracker.input_window(),
             self.settings.max_input_bytes - self.input_bytes,
-            self.total_input_limit - self.tracker.charged_input_bytes,
-        )
+        ]
+        if self.total_input_limit is not None:
+            candidates.append(self.total_input_limit - self.tracker.charged_input_bytes)
+        return min(candidates)
 
     def remaining_response_bytes(self) -> int:
         """Maximum UTF-8 response reservation available for one next call."""

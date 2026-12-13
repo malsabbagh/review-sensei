@@ -770,19 +770,27 @@ class AssessmentCheckpoint:
                 "provider_calls": tracker.budget.max_provider_calls,
                 "transport_retries": tracker.budget.max_retry_attempts,
                 "structural_retries": tracker.budget.max_retry_attempts,
-                "prompt_bytes": budgets.max_total_prompt_bytes,
                 "response_bytes": budgets.max_total_output_bytes,
             }
-            if isinstance(counters, dict) and "request_body_bytes" in counters:
-                maxima["request_body_bytes"] = budgets.max_total_prompt_bytes
+            unbounded_non_negative = ("prompt_bytes",) + (
+                ("request_body_bytes",)
+                if isinstance(counters, dict) and "request_body_bytes" in counters
+                else ()
+            )
             if (
                 not isinstance(counters, dict)
-                or set(counters) != set(maxima)
+                or set(counters) != set(maxima) | set(unbounded_non_negative)
                 or any(
                     isinstance(counters[name], bool)
                     or not isinstance(counters[name], int)
                     or not 0 <= counters[name] <= maximum
                     for name, maximum in maxima.items()
+                )
+                or any(
+                    isinstance(counters[name], bool)
+                    or not isinstance(counters[name], int)
+                    or counters[name] < 0
+                    for name in unbounded_non_negative
                 )
             ):
                 raise ValueError("counters")

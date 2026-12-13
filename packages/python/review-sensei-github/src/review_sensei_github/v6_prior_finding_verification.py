@@ -12,11 +12,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from review_sensei.budgets import (
-    MAX_TOTAL_OUTPUT_BYTES,
-    MAX_TOTAL_PROMPT_BYTES,
-    MIN_PROMPT_BYTES,
-)
+from review_sensei.budgets import MAX_TOTAL_OUTPUT_BYTES, MIN_PROMPT_BYTES
 from review_sensei.diff import analyze_diff
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
 from review_sensei.human_assessment import finding_instance_fingerprint
@@ -491,7 +487,7 @@ def verify_carried_forward_prior_findings(
     max_response_bytes: int = MAX_VERIFICATION_RESPONSE_BYTES,
     exact_partial_thread_fixes: bool = False,
     tracker: ResourceBudgetTracker | None = None,
-    total_input_limit: int = MAX_TOTAL_PROMPT_BYTES,
+    total_input_limit: int | None = None,
     total_output_limit: int = MAX_TOTAL_OUTPUT_BYTES,
 ) -> tuple[dict[str, PriorFindingResolution], int]:
     """Verify complete original claims in bounded batches under one call/time window."""
@@ -688,7 +684,7 @@ def _plan_prior_batch(
     timeout_seconds: float | None,
     exact_current: Mapping[str, Sequence[ReviewComment]] | None = None,
     tracker: ResourceBudgetTracker,
-    total_input_limit: int,
+    total_input_limit: int | None,
     total_output_limit: int,
 ) -> _PriorBatch | None:
     bounded_diff, covered = _bound_incremental_diff_with_paths(
@@ -810,12 +806,15 @@ def _plan_prior_batch(
             max_output_tokens=max_output_tokens,
             timeout_seconds=bounded_timeout,
         )
+        window = (
+            tracker.input_window(total_input_limit - tracker.charged_input_bytes)
+            if total_input_limit is not None
+            else tracker.input_window()
+        )
         plan = pack_primary(
             provider,
             request,
-            window=tracker.input_window(
-                total_input_limit - tracker.charged_input_bytes
-            ),
+            window=window,
             evidence_ids=tuple(pf.instance for pf in candidates),
             require_wire=tracker.request_window_bytes is not None,
         )

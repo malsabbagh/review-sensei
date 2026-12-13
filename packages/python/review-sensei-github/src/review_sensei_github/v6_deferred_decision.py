@@ -10,7 +10,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from review_sensei.budgets import MAX_TOTAL_OUTPUT_BYTES, MAX_TOTAL_PROMPT_BYTES
+from review_sensei.budgets import MAX_TOTAL_OUTPUT_BYTES
 from review_sensei.decision_configuration import DecisionConfiguration
 from review_sensei.decision_diagnostics import (
     DecisionAnswerError,
@@ -608,7 +608,7 @@ def run_deferred_decision_pass(
     now_fn: Callable[[], float],
     existing_parts: Sequence[ReassessmentPartRecord],
     persist_part: Callable[[ReassessmentPartRecord], int],
-    total_input_limit: int = MAX_TOTAL_PROMPT_BYTES,
+    total_input_limit: int | None = None,
     total_output_limit: int = MAX_TOTAL_OUTPUT_BYTES,
     primary_usage: BatchUsage | None = None,
     on_primary_usage: Callable[[int], None] | None = None,
@@ -1435,15 +1435,17 @@ def run_deferred_decision_pass(
         pre_input = orig_input + deferred_input
         pre_output = orig_output + deferred_output
         pre_reserved = orig_reserved + deferred_reserved
-        batch_input_limit = total_input_limit
+        batch_input_limit: int | None = total_input_limit
         batch_output_limit = total_output_limit
         if primary_usage is not None:
             # The replay scan has reserved spend from every batch. Add the
             # remainder to this batch's receipt baseline so original Decision
             # counters can still be reported independently of operation bytes.
-            batch_input_limit = pre_input + max(
-                0, total_input_limit - primary_usage.input_bytes - deferred_input_used
-            )
+            if total_input_limit is not None:
+                batch_input_limit = pre_input + max(
+                    0,
+                    total_input_limit - primary_usage.input_bytes - deferred_input_used,
+                )
             batch_output_limit = max(pre_reserved, pre_output) + max(
                 0,
                 total_output_limit

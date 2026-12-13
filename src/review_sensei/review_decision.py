@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from .budgets import MAX_TOTAL_OUTPUT_BYTES, MAX_TOTAL_PROMPT_BYTES
+from .budgets import MAX_TOTAL_OUTPUT_BYTES
 from .context import finding_lifecycle_for_comment
 from .decision_configuration import DecisionConfiguration
 from .decision_diagnostics import (
@@ -104,15 +104,17 @@ class DecisionRequestMeasurement:
 def decision_route_input_limit(
     settings: DecisionConfiguration,
     tracker: ResourceBudgetTracker,
-    total_input_limit: int = MAX_TOTAL_PROMPT_BYTES,
+    total_input_limit: int | None = None,
 ) -> int:
     """Static single-request UTF-8 byte cap for authenticated exact-evidence triage."""
-    return min(
+    candidates = [
         settings.max_input_bytes,
         tracker.budget.max_prompt_bytes,
-        total_input_limit,
         MAX_AUTHENTICATED_TRIAGE_STATE_BYTES,
-    )
+    ]
+    if total_input_limit is not None:
+        candidates.append(total_input_limit)
+    return min(candidates)
 
 
 def build_decision_context(
@@ -1053,7 +1055,7 @@ def run_decisions(
     settings: DecisionConfiguration,
     tracker: ResourceBudgetTracker,
     incremental: IncrementalReviewPlan | None = None,
-    total_input_limit: int = MAX_TOTAL_PROMPT_BYTES,
+    total_input_limit: int | None = None,
     total_output_limit: int = MAX_TOTAL_OUTPUT_BYTES,
     analysis_complete: bool = True,
     wall_clock_ms: Callable[[], int] | None = None,

@@ -320,19 +320,21 @@ class PartialBatchProgressTests(unittest.TestCase):
         service, request, budget = self.discovery_request(8)
         first = service.run(request, budget=budget)
         self.assertIsNotNone(first.result.bounded_work_receipt)
-        service.work_budgets = replace(
-            service.work_budgets, max_total_prompt_bytes=first.outcome.prompt_bytes
-        )
+        # Tightening per-batch batch_prompt_bytes below the smallest single-file
+        # prompt stops cleanly with prompt_budget before dispatching a call.
+        service.work_budgets = replace(service.work_budgets, batch_prompt_bytes=1200)
         self.prompts.clear()
         run = _run_budgeted_discovery(service, request, budget)
         self.assertEqual(
             (run.outcome.diagnostic, run.result.review_status),
-            ("no-progress", "partial"),
+            ("partial_coverage", "partial"),
         )
         self.assertTrue(run.analysis_accounted)
         self.assertIsNone(run.result.bounded_work_receipt)
-        self.assertEqual(run.pending_reasons, ("prompt_budget",))
-        self.assertEqual((run.outcome.provider_calls, len(self.prompts)), (3, 3))
+        self.assertEqual(
+            run.pending_reasons, ("mandatory-context-and-evidence-oversized",)
+        )
+        self.assertEqual((run.outcome.provider_calls, len(self.prompts)), (0, 0))
 
     def test_continuation_shares_one_joint_context_expansion(self):
         request = ReviewRequest(

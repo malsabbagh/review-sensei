@@ -7,7 +7,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from review_sensei.budgets import MAX_TOTAL_OUTPUT_BYTES, MAX_TOTAL_PROMPT_BYTES
+from review_sensei.budgets import MAX_TOTAL_OUTPUT_BYTES
 from review_sensei.decision_configuration import DecisionConfiguration
 from review_sensei.decision_execution import DecisionExecution
 from review_sensei.decision_provider import canonical
@@ -163,7 +163,7 @@ def assess_associations(
     timeout_seconds: float,
     partial_link_only: bool = False,
     tracker: ResourceBudgetTracker | None = None,
-    total_input_limit: int = MAX_TOTAL_PROMPT_BYTES,
+    total_input_limit: int | None = None,
     total_output_limit: int = MAX_TOTAL_OUTPUT_BYTES,
 ) -> tuple[dict[str, PriorFindingResolution], int]:
     prior = context.prior_findings

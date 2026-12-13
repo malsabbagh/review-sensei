@@ -88,8 +88,7 @@
             },
             "prompt_bytes": {
               "type": "integer",
-              "minimum": 0,
-              "maximum": 2097152
+              "minimum": 0
             },
             "response_bytes": {
               "type": "integer",
@@ -98,8 +97,7 @@
             },
             "request_body_bytes": {
               "type": "integer",
-              "minimum": 0,
-              "maximum": 2097152
+              "minimum": 0
             }
           }
         },

@@ -23,7 +23,6 @@ advanced:
     mode: unified
     batch_diff_bytes: 262144
     batch_prompt_bytes: 262144
-    max_total_prompt_bytes: 2097152
     max_total_output_bytes: 1048576
   resources:
     max_provider_calls: 8
@@ -52,7 +51,8 @@ allowances within the original review budget. See [Decision budget defaults](rev
 to 1,800 seconds; planning counts against it. Adapter output limits and remaining deadline are tightened per request;
 adapter settings never expand. Deploy a runner that supports the new ceiling
 before raising a GitHub repository's trusted policy above 900 seconds; older
-runners reject it. Total prompt/output accounting is separate from
+runners reject it. Total prompt volume is bounded by `max_provider_calls`,
+`review_deadline_seconds`, and per-batch `batch_prompt_bytes`; output accounting is separate from
 per-batch admission, GitHub transport and durable ledger capacity.
 
 Discovery prefers complete file records and may split oversized files into
