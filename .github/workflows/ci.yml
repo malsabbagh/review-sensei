@@ -279,7 +279,7 @@ jobs:
           # YAML/signature tools as the frozen post-hold release verifier.
           "$wheel_venv/bin/python" -m pip install -r "$GITHUB_WORKSPACE/requirements/major-tag-validation.txt"
           # Publication proof tests also require these optional verifiers.
-          "$wheel_venv/bin/python" -I -m unittest discover -s "$suite" -p 'test_quarantine_v3*.py' -v
+          "$wheel_venv/bin/python" -I -c "import pathlib, sys, unittest; suite = pathlib.Path(sys.argv[1]); sys.path[:0] = [str(suite), str(suite / 'support'), str(suite / 'github')]; result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.discover(str(suite), pattern='test_quarantine_v3*.py')); sys.exit(0 if result.wasSuccessful() else 1)" "$suite"
           "$wheel_venv/bin/python" -I -m unittest discover -s "$suite/launcher_qualification" -v
       - name: Qualify provider routing with installed v6 wheels
         working-directory: ${{ github.workspace }}
