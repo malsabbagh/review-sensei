@@ -1427,15 +1427,12 @@ class PreparationWorkflowTests(unittest.TestCase):
         aggregate = jobs["required-checks"]
         families = {
             "compatibility",
-            "compatibility-shard",
             "quality",
             "static-quality",
-            "coverage-shard",
             "schemas",
             "package",
             "package-build",
             "package-verify",
-            "installed-shard",
             "workers",
             "codeql",
             "npm",

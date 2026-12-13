@@ -91,8 +91,8 @@ class DistributionLaneTests(unittest.TestCase):
         self.assertIn(command["build"], ci)
         self.assertIn(command["record_digests"], ci)
         self.assertIn("pip install dist/*.whl", ci)
-        self.assertIn('-I "$GITHUB_WORKSPACE/scripts/run_installed_test_suites.py"', ci)
-        self.assertIn('--start-directory "$suite/dist_safe"', ci)
+        self.assertIn("REVIEWSENSEI_REQUIRE_INSTALLED=1", ci)
+        self.assertIn('-I -m pytest -n auto -o addopts="-q" "$suite/dist_safe"', ci)
         self.assertIn('unittest discover -s "$suite/downstream" -v', ci)
         for excluded in (
             "docs",
@@ -138,7 +138,7 @@ class DistributionLaneTests(unittest.TestCase):
         invocations = [
             shlex.split(line.strip())
             for line in ci.replace("\\\n", " ").splitlines()
-            if "scripts/run_installed_test_suites.py" in line
+            if '"$suite/dist_safe"' in line and "pytest" in line
         ]
         self.assertEqual(len(invocations), 1)
         self.assertEqual(
@@ -146,33 +146,13 @@ class DistributionLaneTests(unittest.TestCase):
             [
                 "python",
                 "-I",
-                "$GITHUB_WORKSPACE/scripts/run_installed_test_suites.py",
-                "--start-directory",
+                "-m",
+                "pytest",
+                "-n",
+                "auto",
+                "-o",
+                "addopts=-q",
                 "$suite/dist_safe",
-                "--workers",
-                "4",
-                "--pattern",
-                "test*.py",
-                "--split-module",
-                "test_quarantine_contract.py",
-                "--reviewed-local-hook",
-                "test_approval_lifecycle_contract",
-                "--reviewed-local-hook",
-                "test_controlled_restart_contract",
-                "--reviewed-local-hook",
-                "test_default_human_inventory_contract",
-                "--reviewed-local-hook",
-                "test_native_group_contract",
-                "--reviewed-local-hook",
-                "test_provider_common_flow_contract",
-                "--reviewed-local-hook",
-                "test_quarantine_contract",
-                "--costs",
-                "$GITHUB_WORKSPACE/tests/fixtures/installed-unit-seconds.json",
-                "--shard",
-                "${{ matrix.shard }}/6",
-                "--report",
-                "$RUNNER_TEMP/installed-suite-timings.json",
             ],
         )
         invocations = [

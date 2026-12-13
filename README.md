@@ -894,9 +894,8 @@ python -m ruff format --check setup.py src tests scripts
 python -m ruff check setup.py src tests scripts
 python -m mypy src
 python -m compileall -q src
-python -m coverage run --source=review_sensei --branch -m unittest discover -s tests -v
-python -m coverage report --precision=2 --show-missing --fail-under=80
-python -m unittest discover -s tests -v
+python -m pytest -n auto --cov=review_sensei --cov-branch --cov-report=term-missing --cov-fail-under=80
+python -m pytest -n auto
 python -m build
 git diff --check
 review-sensei --help

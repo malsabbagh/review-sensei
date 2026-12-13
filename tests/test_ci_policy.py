@@ -9,7 +9,6 @@ import textwrap
 import unittest
 from pathlib import Path
 
-from installed_accounting_cases import InstalledAccountingChecks
 from review_sensei_github.setup import _tagged_workflow
 
 from review_sensei.configuration import parse_configuration_text
@@ -50,8 +49,7 @@ def _run_blocks(text: str) -> list[str]:
 REQUIRED_CHECKS_NEEDS = (
     "needs: [compatibility, quality, schemas, package, npm, linux-standalone, "
     "intel-standalone, native-candidate, candidate-npm, candidate-consumer, "
-    "workers, codeql, compatibility-shard, static-quality, coverage-shard, "
-    "package-build, package-verify, installed-shard]"
+    "workers, codeql, static-quality, package-build, package-verify]"
 )
 
 
@@ -292,7 +290,7 @@ def _hosted_provider_group(
     )
 
 
-class ActionPinPolicyTests(InstalledAccountingChecks, unittest.TestCase):
+class ActionPinPolicyTests(unittest.TestCase):
     def test_pinned_actions_with_release_comments_pass(self):
         text = """
         steps:
@@ -622,22 +620,15 @@ class ActionPinPolicyTests(InstalledAccountingChecks, unittest.TestCase):
                 self.assertIn(
                     f'require_success "${{{{ needs.{name}.result }}}}"', script
                 )
-        for aggregate, shards in (
-            ("compatibility", "compatibility-shard"),
-            ("quality", "coverage-shard"),
-            ("package", "installed-shard"),
+        for aggregate, expected_needs in (
+            ("quality", ["static-quality"]),
+            ("package", ["package-build", "package-verify"]),
         ):
             with self.subTest(aggregate=aggregate):
-                self.assertIn(shards, jobs[aggregate]["needs"])
+                self.assertEqual(jobs[aggregate]["needs"], expected_needs)
                 self.assertEqual(jobs[aggregate]["if"], "${{ !cancelled() }}")
-                self.assertTrue(
-                    any(
-                        "scripts/verify_test_shards.py" in step.get("run", "")
-                        for step in jobs[aggregate]["steps"]
-                    )
-                )
 
-    def test_shard_matrices_match_the_counts_their_aggregates_verify(self):
+    def test_compatibility_matrix_and_pytest_xdist_gates(self):
         import shlex
 
         import yaml
@@ -646,65 +637,41 @@ class ActionPinPolicyTests(InstalledAccountingChecks, unittest.TestCase):
             Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
         )
         jobs = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]
-        matrix = jobs["compatibility-shard"]["strategy"]["matrix"]
-        excluded = {(item["lane"], item["shard"]) for item in matrix["exclude"]}
-        lanes = {item["lane"]: item for item in matrix["include"]}
-        self.assertEqual(set(lanes), set(matrix["lane"]))
-        expanded = {}
-        for lane, item in lanes.items():
-            owned = [s for s in matrix["shard"] if (lane, s) not in excluded]
-            self.assertEqual(owned, list(range(1, item["shards"] + 1)), lane)
-            expanded[(item["os"], item["python-version"])] = item["shards"]
-        aggregate = {
-            (item["os"], item["python-version"]): item["shards"]
+        expanded = {
+            (item["os"], item["python-version"])
             for item in jobs["compatibility"]["strategy"]["matrix"]["include"]
         }
-        self.assertEqual(aggregate, expanded)
         self.assertEqual(
-            sorted(expanded),
-            sorted(
-                [
-                    ("ubuntu-latest", "3.11"),
-                    ("windows-latest", "3.12"),
-                    ("macos-latest", "3.13"),
-                    ("ubuntu-latest", "3.14"),
-                ]
-            ),
+            expanded,
+            {
+                ("ubuntu-latest", "3.11"),
+                ("windows-latest", "3.12"),
+                ("macos-latest", "3.13"),
+                ("ubuntu-latest", "3.14"),
+            },
         )
-
-        def shard_arguments(job, marker):
-            runs = "\n".join(step.get("run", "") for step in jobs[job]["steps"])
-            commands = [
-                shlex.split(line)
-                for line in runs.replace("\\\n", " ").splitlines()
-                if marker in line
-            ]
-            self.assertTrue(commands, job)
-            return [command[command.index("--shard") + 1] for command in commands]
-
-        self.assertEqual(
-            shard_arguments("compatibility-shard", "scripts/run_checkout_tests.py"),
-            ["${{ matrix.shard }}/${{ matrix.shards }}"] * 3,
+        compat_runs = "\n".join(
+            step.get("run", "") for step in jobs["compatibility"]["steps"]
         )
-        for shard_job, aggregate_job, marker in (
-            ("coverage-shard", "quality", "scripts/run_checkout_tests.py"),
-            ("installed-shard", "package", "scripts/run_installed_test_suites.py"),
-        ):
-            count = len(jobs[shard_job]["strategy"]["matrix"]["shard"])
-            self.assertEqual(
-                jobs[shard_job]["strategy"]["matrix"]["shard"],
-                list(range(1, count + 1)),
-            )
-            self.assertEqual(
-                shard_arguments(shard_job, marker), [f"${{{{ matrix.shard }}}}/{count}"]
-            )
-            verify = next(
-                shlex.split(line)
-                for step in jobs[aggregate_job]["steps"]
-                for line in step.get("run", "").splitlines()
-                if "scripts/verify_test_shards.py" in line
-            )
-            self.assertEqual(verify[verify.index("--shards") + 1], str(count))
+        self.assertIn("python -m pytest -n auto", compat_runs)
+        for job_name in ("compatibility", "quality"):
+            runs = "\n".join(step.get("run", "") for step in jobs[job_name]["steps"])
+            self.assertNotIn("scripts/run_checkout_tests.py", runs)
+            self.assertNotIn("scripts/verify_test_shards.py", runs)
+        pkg_runs = "\n".join(step.get("run", "") for step in jobs["package"]["steps"])
+        self.assertIn("pytest -n auto", pkg_runs)
+        self.assertNotIn("scripts/run_installed_test_suites.py", pkg_runs)
+        self.assertNotIn("scripts/verify_test_shards.py", pkg_runs)
+        quality_cov = next(
+            step
+            for step in jobs["quality"]["steps"]
+            if step.get("name") == "Branch coverage"
+        )
+        cov_cmd = shlex.split(quality_cov["run"])
+        self.assertIn("pytest", cov_cmd)
+        self.assertIn("--cov=review_sensei", cov_cmd)
+        self.assertIn("--cov-branch", cov_cmd)
+        self.assertIn("--cov-fail-under=80", cov_cmd)
 
     def test_codeql_job_is_read_only_and_not_pull_request_target(self):
         workflow = (
@@ -1558,64 +1525,48 @@ class ActionPinPolicyTests(InstalledAccountingChecks, unittest.TestCase):
         workflow_text = (
             root / ".github" / "workflows" / "review-sensei-run.yml"
         ).read_text(encoding="utf-8")
-        self.assertIn("--fail-under=80", ci_text)
+        self.assertIn("--cov-fail-under=80", ci_text)
         self.assertNotIn("--fail-under=75", ci_text)
+        self.assertNotIn("--cov-fail-under=75", ci_text)
         jobs = yaml.safe_load(ci_text)["jobs"]
-        shard_coverage = next(
-            step
-            for step in jobs["coverage-shard"]["steps"]
-            if step.get("name") == "Branch coverage"
-        )
-        commands = [
-            shlex.split(line) for line in shard_coverage["run"].splitlines() if line
-        ]
-        command = next(c for c in commands if "scripts/run_checkout_tests.py" in c)
-        self.assertIn("--coverage", command)
-        self.assertEqual(command[command.index("--workers") + 1], "4")
-        coverage_costs = command[command.index("--costs") + 1]
-        self.assertEqual(
-            coverage_costs,
-            "tests/fixtures/checkout-class-seconds-coverage.json",
-        )
-        self.assertFalse(shard_coverage.get("continue-on-error", False))
-        self.assertEqual(shard_coverage["env"], {"COVERAGE_CORE": "sysmon"})
-        # Branch data is measured and reported by the same interpreter.
-        for job in ("coverage-shard", "quality"):
-            setup = next(
-                step
-                for step in jobs[job]["steps"]
-                if "actions/setup-python@" in step.get("uses", "")
-            )
-            self.assertEqual(setup["with"]["python-version"], "3.14", job)
-        self.assertIn(
-            ("ubuntu-latest", "3.11"),
-            [
-                (item["os"], item["python-version"])
-                for item in jobs["compatibility-shard"]["strategy"]["matrix"]["include"]
-            ],
-        )
         coverage = next(
             step
             for step in jobs["quality"]["steps"]
             if step.get("name") == "Branch coverage"
         )
         commands = [shlex.split(line) for line in coverage["run"].splitlines() if line]
-        self.assertTrue(any("scripts/verify_test_shards.py" in c for c in commands))
-        self.assertTrue(any(c[2:4] == ["coverage", "combine"] for c in commands))
-        self.assertTrue(any("--fail-under=80" in c for c in commands))
+        command = next(c for c in commands if "pytest" in c)
+        self.assertIn("-n", command)
+        self.assertEqual(command[command.index("-n") + 1], "auto")
+        self.assertIn("--cov=review_sensei", command)
+        self.assertIn("--cov-branch", command)
+        self.assertIn("--cov-fail-under=80", command)
         self.assertFalse(coverage.get("continue-on-error", False))
-        windows = next(
+        self.assertEqual(coverage["env"], {"COVERAGE_CORE": "sysmon"})
+        # Branch data is measured and reported by the same interpreter.
+        setup = next(
             step
-            for step in jobs["compatibility-shard"]["steps"]
-            if step.get("if") == "runner.os == 'Windows'"
+            for step in jobs["quality"]["steps"]
+            if "actions/setup-python@" in step.get("uses", "")
         )
-        windows_command = shlex.split(windows["run"])
-        windows_costs = windows_command[windows_command.index("--costs") + 1]
-        self.assertNotEqual(windows_costs, coverage_costs)
-        self.assertTrue((root / windows_costs).is_file())
-        self.assertNotIn("--coverage", windows_command)
-        self.assertEqual(windows_command[windows_command.index("--workers") + 1], "4")
-        self.assertFalse(windows.get("continue-on-error", False))
+        self.assertEqual(setup["with"]["python-version"], "3.14", "quality")
+        self.assertIn(
+            ("ubuntu-latest", "3.11"),
+            [
+                (item["os"], item["python-version"])
+                for item in jobs["compatibility"]["strategy"]["matrix"]["include"]
+            ],
+        )
+        compat_step = next(
+            step
+            for step in jobs["compatibility"]["steps"]
+            if "pytest" in step.get("run", "")
+        )
+        compat_command = shlex.split(compat_step["run"])
+        self.assertNotIn("--cov=review_sensei", compat_command)
+        self.assertIn("-n", compat_command)
+        self.assertEqual(compat_command[compat_command.index("-n") + 1], "auto")
+        self.assertFalse(compat_step.get("continue-on-error", False))
         lifecycle = (
             root
             / "packages/python/review-sensei-github/src/review_sensei_github/review_run.py"
@@ -2274,25 +2225,10 @@ class ActionPinPolicyTests(InstalledAccountingChecks, unittest.TestCase):
         text = workflow.read_text(encoding="utf-8")
         self.assertIn("sha256sum dist/*.tar.gz dist/*.whl", text)
         self.assertIn("REVIEWSENSEI_DIST_SAFE_LANE=1", text)
+        self.assertIn("REVIEWSENSEI_REQUIRE_INSTALLED=1", text)
         self.assertIn('REVIEWSENSEI_CHECKOUT_ROOT="$GITHUB_WORKSPACE"', text)
         self.assertIn("pip install dist/*.whl", text)
-        self.assertIn(
-            '-I "$GITHUB_WORKSPACE/scripts/run_installed_test_suites.py"', text
-        )
-        self.assertIn('--start-directory "$suite/dist_safe" --workers 4', text)
-        self.assertIn("--split-module test_quarantine_contract.py", text)
-        self.assertEqual(
-            re.findall(r"--reviewed-local-hook ([a-z_]+)", text),
-            [
-                "test_approval_lifecycle_contract",
-                "test_controlled_restart_contract",
-                "test_default_human_inventory_contract",
-                "test_native_group_contract",
-                "test_provider_common_flow_contract",
-                "test_quarantine_contract",
-            ],
-        )
-        self.assertIn("tests/fixtures/installed-unit-seconds.json", text)
+        self.assertIn('-I -m pytest -n auto -o addopts="-q" "$suite/dist_safe"', text)
         self.assertIn('unittest discover -s "$suite/downstream" -v', text)
         self.assertNotIn(
             'unittest discover -s "$GITHUB_WORKSPACE/tests" -v',
@@ -2308,580 +2244,10 @@ class ActionPinPolicyTests(InstalledAccountingChecks, unittest.TestCase):
             self.assertNotIn("requirements/ci.txt", block)
             self.assertIn('suite="$GITHUB_WORKSPACE/tests"', block)
             self.assertNotIn("tar -xzf", block)
-        installed = _run_block_containing(text, "run_installed_test_suites.py")
+        installed = _run_block_containing(text, "REVIEWSENSEI_REQUIRE_INSTALLED=1")
         self.assertEqual(
             installed.strip().splitlines()[0], "sha256sum -c dist/SHA256SUMS"
         )
-
-    def test_installed_suite_runner_preserves_wrappers_fixtures_and_failures(self):
-        runner = (
-            Path(__file__).resolve().parents[1]
-            / "scripts"
-            / "run_installed_test_suites.py"
-        )
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            suite = root / "suite"
-            suite.mkdir()
-            (suite / "test_a.py").write_text(
-                textwrap.dedent(
-                    """\
-                    import socket
-                    import unittest
-                    from unittest.mock import patch
-
-                    active = False
-                    ready = False
-                    calls = 0
-
-                    def setUpModule():
-                        global ready
-                        ready = True
-
-                    class Wrapped(unittest.TestSuite):
-                        def run(self, result, debug=False):
-                            global active
-                            active = True
-                            try:
-                                with patch.object(socket.socket, "connect", side_effect=RuntimeError("blocked")):
-                                    return super().run(result, debug)
-                            finally:
-                                active = False
-
-                    def load_tests(loader, tests, pattern):
-                        global calls
-                        calls += 1
-                        if calls != 1 or pattern != "test*.py":
-                            raise AssertionError("load_tests changed")
-                        return Wrapped(tests)
-
-                    class Tests(unittest.TestCase):
-                        def test_wrapper_and_module_fixture(self):
-                            self.assertTrue(active and ready)
-                            with socket.socket() as sock:
-                                with self.assertRaisesRegex(RuntimeError, "blocked"):
-                                    sock.connect(("127.0.0.1", 1))
-
-                    class Skipped(unittest.TestCase):
-                        @classmethod
-                        def setUpClass(cls):
-                            raise unittest.SkipTest("fixture skipped")
-                        def test_skipped(self):
-                            raise AssertionError("unreachable")
-                    """
-                ),
-                encoding="utf-8",
-            )
-            (suite / "test_b.py").write_text(
-                "import os, unittest\n"
-                "class Tests(unittest.TestCase):\n"
-                "    def test_condition(self):\n"
-                "        self.assertNotEqual(os.environ.get('SHARD_TEST_FAIL'), '1')\n",
-                encoding="utf-8",
-            )
-            (suite / "test_c.py").write_text(
-                "import unittest\n"
-                "def setUpModule(): raise unittest.SkipTest('module skipped')\n"
-                "class Tests(unittest.TestCase):\n"
-                "    def test_one(self): pass\n"
-                "    def test_two(self): pass\n",
-                encoding="utf-8",
-            )
-            report = root / "report.json"
-            command = [
-                sys.executable,
-                "-I",
-                str(runner),
-                "--start-directory",
-                str(suite),
-                "--workers",
-                "2",
-                "--split-module",
-                "test_a.py",
-                "--report",
-                str(report),
-            ]
-            environment = dict(os.environ)
-            environment.pop("SHARD_TEST_FAIL", None)
-            completed = subprocess.run(
-                command,
-                cwd=root,
-                env=environment,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertEqual(
-                completed.returncode, 0, completed.stdout + completed.stderr
-            )
-            self.assertIn("test_wrapper_and_module_fixture", completed.stderr)
-            data = json.loads(report.read_text(encoding="utf-8"))
-            self.assertTrue(data["complete"])
-            self.assertEqual(data["discovered"], 5)
-            # The custom outer wrapper remains one whole scheduling unit.
-            self.assertEqual(data["units"], 3)
-            self.assertEqual(sum(worker["started"] for worker in data["workers"]), 2)
-            self.assertEqual(
-                sum(worker["fixture_skipped"] for worker in data["workers"]), 3
-            )
-            self.assertEqual(
-                sum(worker["skip_events"] for worker in data["workers"]), 2
-            )
-            environment["SHARD_TEST_FAIL"] = "1"
-            failed = subprocess.run(
-                command,
-                cwd=root,
-                env=environment,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertNotEqual(failed.returncode, 0)
-            self.assertIn("FAIL: test_condition", failed.stderr)
-            self.assertFalse(json.loads(report.read_text(encoding="utf-8"))["complete"])
-
-    def test_installed_suite_splits_only_at_fixture_boundaries_and_uses_costs(self):
-        runner = (
-            Path(__file__).resolve().parents[1]
-            / "scripts"
-            / "run_installed_test_suites.py"
-        )
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            suite = root / "suite"
-            suite.mkdir()
-            for label in ("a", "b", "c"):
-                source = f"""\
-import os, pathlib, unittest
-ready = False
-def setUpModule():
-    global ready
-    ready = True
-    with (pathlib.Path(os.environ['SHARD_EVIDENCE_DIR']) / '{label}-setup').open('x') as out:
-        out.write(str(os.getpid()))
-class First(unittest.TestCase):
-    def test_first(self):
-        self.assertTrue(ready)
-        (pathlib.Path(os.environ['SHARD_EVIDENCE_DIR']) / '{label}-first').write_text(str(os.getpid()))
-"""
-                if label == "a":
-                    source += """\
-class Second(unittest.TestCase):
-    def test_second(self):
-        self.assertTrue(ready)
-        (pathlib.Path(os.environ['SHARD_EVIDENCE_DIR']) / 'a-second').write_text(str(os.getpid()))
-"""
-                (suite / f"support_{label}.py").write_text(source, encoding="utf-8")
-            (suite / "test_split.py").write_text(
-                textwrap.dedent(
-                    """\
-                    import os, pathlib, unittest
-                    from support_a import First as A1, Second as A2
-                    from support_b import First as B
-                    from support_c import First as C
-                    class Wrapped(unittest.TestSuite):
-                        def run(self, result, debug=False):
-                            (pathlib.Path(os.environ['SHARD_EVIDENCE_DIR']) / 'wrapped').write_text(str(os.getpid()))
-                            return super().run(result, debug)
-                    def load_tests(loader, tests, pattern):
-                        if pattern != 'test*.py': raise AssertionError('wrong pattern')
-                        first = loader.loadTestsFromTestCase(A1)
-                        if os.environ.get('SHARD_NESTED_WRAPPER') == '1': first = Wrapped(first)
-                        if os.environ.get('SHARD_NESTED_WRAPPER') == '2':
-                            original = first.run
-                            def custom_run(result, debug=False):
-                                (pathlib.Path(os.environ['SHARD_EVIDENCE_DIR']) / 'wrapped').write_text(str(os.getpid()))
-                                return original(result, debug)
-                            first.run = custom_run
-                        return unittest.TestSuite([
-                            first,
-                            loader.loadTestsFromTestCase(A2),
-                            loader.loadTestsFromTestCase(B),
-                            loader.loadTestsFromTestCase(C),
-                        ])
-                    """
-                ),
-                encoding="utf-8",
-            )
-            costs = root / "costs.json"
-            report = root / "report.json"
-            command = [
-                sys.executable,
-                "-I",
-                str(runner),
-                "--start-directory",
-                str(suite),
-                "--workers",
-                "2",
-                "--split-module",
-                "test_split.py",
-                "--costs",
-                str(costs),
-                "--report",
-                str(report),
-            ]
-            prefix = "test_split.py::support_"
-            for iteration, weights in enumerate(((10, 2, 1), (1, 10, 2))):
-                costs.write_text(
-                    json.dumps(
-                        {
-                            prefix + label: weight
-                            for label, weight in zip("abc", weights)
-                        }
-                    ),
-                    encoding="utf-8",
-                )
-                evidence = root / f"evidence-{iteration}"
-                evidence.mkdir()
-                environment = dict(os.environ, SHARD_EVIDENCE_DIR=str(evidence))
-                environment.pop("SHARD_NESTED_WRAPPER", None)
-                result = subprocess.run(
-                    command,
-                    cwd=root,
-                    env=environment,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                data = json.loads(report.read_text(encoding="utf-8"))
-                self.assertTrue(data["complete"])
-                self.assertEqual((data["discovered"], data["units"]), (4, 3))
-                self.assertEqual(data["uncosted_units"], [])
-                self.assertEqual(data["unused_costs"], [])
-                pids = {
-                    name: (evidence / name).read_text()
-                    for name in (
-                        "a-setup",
-                        "a-first",
-                        "a-second",
-                        "b-setup",
-                        "b-first",
-                        "c-setup",
-                        "c-first",
-                    )
-                }
-                self.assertEqual(pids["a-setup"], pids["a-first"])
-                self.assertEqual(pids["a-setup"], pids["a-second"])
-                self.assertEqual(pids["b-setup"], pids["b-first"])
-                self.assertEqual(pids["c-setup"], pids["c-first"])
-                # Hook discovery executes the original suite once in the parent.
-                self.assertEqual(len(data["workers"]), 1)
-                self.assertEqual(pids["a-first"], pids["b-first"])
-                self.assertEqual(pids["a-first"], pids["c-first"])
-            for mode in ("1", "2"):
-                evidence = root / f"evidence-nested-{mode}"
-                evidence.mkdir()
-                environment = dict(
-                    os.environ,
-                    SHARD_EVIDENCE_DIR=str(evidence),
-                    SHARD_NESTED_WRAPPER=mode,
-                )
-                result = subprocess.run(
-                    command,
-                    cwd=root,
-                    env=environment,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                data = json.loads(report.read_text(encoding="utf-8"))
-                self.assertEqual(data["units"], 1)
-                self.assertEqual(data["uncosted_units"], ["test_split.py"])
-                self.assertEqual(
-                    (evidence / "wrapped").read_text(),
-                    (evidence / "a-first").read_text(),
-                )
-                self.assertEqual(
-                    (evidence / "a-first").read_text(),
-                    (evidence / "b-first").read_text(),
-                )
-            costs.write_text('{"invalid": NaN}', encoding="utf-8")
-            invalid = subprocess.run(
-                command, cwd=root, capture_output=True, text=True, timeout=30
-            )
-            self.assertNotEqual(invalid.returncode, 0)
-            self.assertIn("finite nonnegative weights", invalid.stderr)
-            self.assertNotIn("installed worker", invalid.stdout)
-
-    def test_installed_suite_runner_rejects_unfinished_tests(self):
-        runner = (
-            Path(__file__).resolve().parents[1]
-            / "scripts"
-            / "run_installed_test_suites.py"
-        )
-        cases = {
-            "missing stop": "        return result\n",
-            "wrong stop": (
-                "        class Other(unittest.TestCase):\n"
-                "            def test_other(self): pass\n"
-                "        result.stopTest(Other('test_other'))\n"
-                "        return result\n"
-            ),
-        }
-        for label, end_of_run in cases.items():
-            with self.subTest(label=label):
-                self._assert_installed_suite_rejects_unfinished(runner, end_of_run)
-
-    def _assert_installed_suite_rejects_unfinished(self, runner, end_of_run):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            suite = root / "suite"
-            suite.mkdir()
-            (suite / "test_unfinished.py").write_text(
-                "import unittest\n"
-                "class Unfinished(unittest.TestCase):\n"
-                "    def run(self, result):\n"
-                "        result.startTest(self)\n"
-                + end_of_run
-                + "    def test_never_run(self): self.fail('body was not run')\n",
-                encoding="utf-8",
-            )
-            report = root / "report.json"
-            completed = subprocess.run(
-                [
-                    sys.executable,
-                    "-I",
-                    str(runner),
-                    "--start-directory",
-                    str(suite),
-                    "--workers",
-                    "1",
-                    "--report",
-                    str(report),
-                ],
-                cwd=root,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertNotEqual(completed.returncode, 0)
-            self.assertIn(
-                "did not account for its exact test inventory", completed.stderr
-            )
-            data = json.loads(report.read_text(encoding="utf-8"))
-            self.assertFalse(data["complete"])
-            self.assertFalse(data["workers"][0]["execution_complete"])
-
-    def test_installed_suite_runner_accepts_proxy_class_fixture_skip(self):
-        runner = (
-            Path(__file__).resolve().parents[1]
-            / "scripts"
-            / "run_installed_test_suites.py"
-        )
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            suite = root / "suite"
-            suite.mkdir()
-            (suite / "test_proxy.py").write_text(
-                "import unittest\n"
-                "class Fixture(unittest.TestCase):\n"
-                "    @classmethod\n"
-                "    def setUpClass(cls): raise unittest.SkipTest('fixture skipped')\n"
-                "class ProxyCase(unittest.TestCase):\n"
-                "    @property\n"
-                "    def __class__(self): return Fixture\n"
-                "    def test_skipped(self): self.fail('unreachable')\n"
-                "def load_tests(loader, tests, pattern):\n"
-                "    return unittest.TestSuite([ProxyCase('test_skipped')])\n",
-                encoding="utf-8",
-            )
-            baseline = subprocess.run(
-                [sys.executable, "-I", "-m", "unittest", "discover", "-s", str(suite)],
-                cwd=root,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertEqual(baseline.returncode, 0, baseline.stderr)
-            report = root / "report.json"
-            completed = subprocess.run(
-                [
-                    sys.executable,
-                    "-I",
-                    str(runner),
-                    "--start-directory",
-                    str(suite),
-                    "--workers",
-                    "1",
-                    "--report",
-                    str(report),
-                ],
-                cwd=root,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertEqual(completed.returncode, 0, completed.stderr)
-            self.assertIn("fixture skipped", completed.stderr)
-            data = json.loads(report.read_text(encoding="utf-8"))
-            self.assertTrue(data["complete"])
-            self.assertEqual(data["discovered"], 1)
-            self.assertEqual(data["workers"][0]["started"], 0)
-            self.assertEqual(data["workers"][0]["fixture_skipped"], 1)
-
-    def test_installed_suite_runner_rejects_omitted_tests(self):
-        runner = (
-            Path(__file__).resolve().parents[1]
-            / "scripts"
-            / "run_installed_test_suites.py"
-        )
-        with tempfile.TemporaryDirectory() as temporary:
-            suite = Path(temporary) / "suite"
-            suite.mkdir()
-            (suite / "test_omitted.py").write_text(
-                "import unittest\n"
-                "class Omit(unittest.TestSuite):\n"
-                "    def run(self, result, debug=False): return result\n"
-                "def load_tests(loader, tests, pattern): return Omit(tests)\n"
-                "class Tests(unittest.TestCase):\n"
-                "    def test_never_run(self): pass\n",
-                encoding="utf-8",
-            )
-            completed = subprocess.run(
-                [sys.executable, "-I", str(runner), "--start-directory", str(suite)],
-                cwd=temporary,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertNotEqual(completed.returncode, 0)
-            self.assertIn(
-                "did not account for its exact test inventory", completed.stderr
-            )
-
-    def test_installed_suite_class_skip_cannot_mask_another_class_omission(self):
-        runner = (
-            Path(__file__).resolve().parents[1]
-            / "scripts"
-            / "run_installed_test_suites.py"
-        )
-        with tempfile.TemporaryDirectory() as temporary:
-            suite = Path(temporary) / "suite"
-            suite.mkdir()
-            (suite / "test_skip_and_omit.py").write_text(
-                "import unittest\n"
-                "class Skipped(unittest.TestCase):\n"
-                "    @classmethod\n"
-                "    def setUpClass(cls): raise unittest.SkipTest('class skipped')\n"
-                "    def test_skipped(self): pass\n"
-                "class Omitted(unittest.TestCase):\n"
-                "    def test_omitted(self): pass\n"
-                "class Incomplete(unittest.TestSuite):\n"
-                "    def run(self, result, debug=False):\n"
-                "        self._tests[0](result)\n"
-                "        return result\n"
-                "def load_tests(loader, tests, pattern):\n"
-                "    return Incomplete([loader.loadTestsFromTestCase(Skipped), loader.loadTestsFromTestCase(Omitted)])\n",
-                encoding="utf-8",
-            )
-            completed = subprocess.run(
-                [sys.executable, "-I", str(runner), "--start-directory", str(suite)],
-                cwd=temporary,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertNotEqual(completed.returncode, 0)
-            self.assertIn("class skipped", completed.stderr)
-            self.assertIn(
-                "did not account for its exact test inventory", completed.stderr
-            )
-
-    def test_installed_suite_runner_rejects_worker_without_report(self):
-        runner = (
-            Path(__file__).resolve().parents[1]
-            / "scripts"
-            / "run_installed_test_suites.py"
-        )
-        with tempfile.TemporaryDirectory() as temporary:
-            suite = Path(temporary) / "suite"
-            suite.mkdir()
-            report = Path(temporary) / "report.json"
-            (suite / "test_exit.py").write_text(
-                "import os, unittest\n"
-                "class Tests(unittest.TestCase):\n"
-                "    def test_exit(self): os._exit(0)\n",
-                encoding="utf-8",
-            )
-            completed = subprocess.run(
-                [
-                    sys.executable,
-                    "-I",
-                    str(runner),
-                    "--start-directory",
-                    str(suite),
-                    "--report",
-                    str(report),
-                ],
-                cwd=temporary,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertNotEqual(completed.returncode, 0)
-            self.assertIn("Worker 1:", completed.stderr)
-            data = json.loads(report.read_text(encoding="utf-8"))
-            self.assertFalse(data["complete"])
-            self.assertFalse(data["workers"][0]["execution_complete"])
-
-    def test_installed_suite_runner_rejects_shared_fixture_scope_before_workers(self):
-        runner = (
-            Path(__file__).resolve().parents[1]
-            / "scripts"
-            / "run_installed_test_suites.py"
-        )
-        with tempfile.TemporaryDirectory() as temporary:
-            suite = Path(temporary) / "suite"
-            suite.mkdir()
-            (suite / "support.py").write_text(
-                "import unittest\nclass Shared(unittest.TestCase):\n    def test_shared(self): pass\n",
-                encoding="utf-8",
-            )
-            for name in ("test_a.py", "test_b.py"):
-                (suite / name).write_text(
-                    "from support import Shared\n", encoding="utf-8"
-                )
-            completed = subprocess.run(
-                [sys.executable, "-I", str(runner), "--start-directory", str(suite)],
-                cwd=temporary,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertNotEqual(completed.returncode, 0)
-            self.assertIn(
-                "fixture scope spans multiple discovered modules", completed.stderr
-            )
-            self.assertNotIn("installed worker", completed.stdout)
-
-    def test_installed_suite_hook_preserves_repeated_fixture_blocks(self):
-        runner = (
-            Path(__file__).resolve().parents[1]
-            / "scripts"
-            / "run_installed_test_suites.py"
-        )
-        with tempfile.TemporaryDirectory() as temporary:
-            suite = Path(temporary) / "suite"
-            suite.mkdir()
-            (suite / "test_blocks.py").write_text(
-                "import unittest\n"
-                "class A(unittest.TestCase):\n    def test_a(self): pass\n"
-                "class B(unittest.TestCase):\n    def test_b(self): pass\n"
-                "def load_tests(loader, tests, pattern):\n"
-                "    return unittest.TestSuite([A('test_a'), B('test_b'), A('test_a')])\n",
-                encoding="utf-8",
-            )
-            completed = subprocess.run(
-                [sys.executable, "-I", str(runner), "--start-directory", str(suite)],
-                cwd=temporary,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertEqual(completed.returncode, 0, completed.stderr)
-            self.assertIn("Ran 3 tests", completed.stderr)
 
     def test_downstream_canary_is_operator_gated_and_excluded_from_required_checks(
         self,

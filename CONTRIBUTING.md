@@ -44,8 +44,7 @@ python -m ruff format --check setup.py src tests scripts packages/python/review-
 python -m ruff check setup.py src tests scripts packages/python/review-sensei-github
 python -m mypy src packages/python/review-sensei-github/src
 python -m compileall -q src packages/python/review-sensei-github/src
-python scripts/run_checkout_tests.py --workers 4 --coverage --costs tests/fixtures/checkout-class-seconds.json --report /tmp/review-sensei-checkout-timings.json
-python -m coverage report --precision=2 --show-missing --fail-under=80
+python -m pytest -n auto --cov=review_sensei --cov-branch --cov-report=term-missing --cov-fail-under=80
 python -m build --outdir dist
 python -m build --outdir dist/github packages/python/review-sensei-github
 git diff --check
@@ -115,49 +114,11 @@ skips `tests/dist_safe` and `tests/downstream` because they are not packages;
 only run outside the checkout against an installed wheel.
 
 Linux, macOS and Windows CI run that same discovered checkout inventory through
-`python scripts/run_checkout_tests.py --workers 4`. It partitions sorted test IDs
-into disjoint processes with intact test classes, verifies each worker loaded
-its exact inventory, and
-waits for every worker even when a test fails. Separate worker logs are replayed
-in worker order with inventory counts and exit codes so failures are attributable.
-Discovery errors, empty inventories
-and failed workers fail the lane. CI splits each lane's plan across runners
-with `--shard INDEX/COUNT`: every shard computes the same complete plan and runs
-only its own worker buckets (the controller phase runs in shard 1), and the lane
-job runs `scripts/verify_test_shards.py` to prove that the shards agreed on one
-inventory and plan, ran every bucket exactly once, accounted for every test and
-passed. Sharded plans may split a class with no class or module fixtures across
-workers. If hooks force original-root execution, shard 1 runs the original root
-and the other shards run nothing. Module/class fixtures run inside each worker;
-cross-class mutable state must not be shared. Release-preparation fixtures clone
-one precommitted, normalized source seed into independent object stores instead
-of repeatedly copying, hashing and committing the same tree. No live repository
-or production release preparation is cached. The coverage shards run the same complete inventory in four processes each with
-isolated branch-coverage data; Quality gates verifies the shards, combines every
-shard's data, and retains the 80% floor. Missing worker coverage or incomplete
-execution fails the lane.
-Measured class costs in `tests/fixtures/checkout-class-seconds.json` affect only
-scheduling; unknown classes receive a conservative per-method estimate. Refresh
-these estimates from archived per-worker timing receipts, never by excluding
-tests. Receipts include the discovered inventory hash, assigned/executed counts,
-worker exits and elapsed times. `execution_complete` records exact inventory
-execution; `coverage_ok` is null when coverage was not requested and otherwise
-records whether it combined successfully. `complete` remains their aggregate
-compatibility field. A damaged worker timing report fails the lane and is
-recorded as a per-worker `timing_error`, without hiding subprocess exit codes.
-Unreadable counts are explicit `executed: null` with empty `class_seconds`; a
-valid zero count remains distinguishable and cannot match a nonempty assignment.
-Combined checkout coverage is saved as `.coverage` in the runner working
-directory, the public handoff consumed by the next `coverage report` command.
-
-Use `scripts/refresh_checkout_costs.py` to refresh scheduling hints from a complete
-checkout timing receipt and a JSON list of currently discovered class names.
-It does not discover or run tests. The helper rejects damaged or incomplete
-accounting; failed-but-fully-executed receipts require `--allow-failing-tests`
-and are explicitly reported as failures. Such timings can understate successful
-paths and never qualify a candidate. Obsolete cost hints are reported and omitted;
-unmeasured classes remain in normal discovery with the runner's fallback estimate.
-Keep the artifact, source, platform and inventory provenance with a refresh.
+`python -m pytest -n auto`, and Quality gates measures branch coverage with
+`python -m pytest -n auto --cov=review_sensei --cov-branch --cov-report=term-missing --cov-fail-under=80`
+(with `COVERAGE_CORE=sysmon` on Python 3.14). Installed-wheel verification runs
+`pytest -n auto` on `tests/dist_safe` with `REVIEWSENSEI_REQUIRE_INSTALLED=1`,
+which activates the `tests/conftest.py` session-start import guard.
 
 The installed v6 provider-routing check uses synthetic PRs and credentials.
 It checks the destination, model and credential on automatic and manual reviews
