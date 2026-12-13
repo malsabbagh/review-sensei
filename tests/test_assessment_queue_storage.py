@@ -129,6 +129,7 @@ class RootParserTests(unittest.TestCase):
             ("provider_calls", 65),
             ("prompt_bytes", -1),
             ("prompt_bytes", True),
+            ("prompt_bytes", 67_108_865),
             ("execution_identity", "e" * 64),
             ("deadline_at", "2026-10-10T00:02:00+01:00"),
             ("deadline_at", "2026-10-10T00:02:00"),

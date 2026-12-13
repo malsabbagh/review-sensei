@@ -766,31 +766,26 @@ class AssessmentCheckpoint:
             ):
                 raise ValueError("tracker")
             counters = value["counters"]
+            max_persisted_prompt_bytes = tracker.budget.max_provider_calls * max(
+                budgets.batch_prompt_bytes, tracker.budget.max_prompt_bytes
+            )
             maxima = {
                 "provider_calls": tracker.budget.max_provider_calls,
                 "transport_retries": tracker.budget.max_retry_attempts,
                 "structural_retries": tracker.budget.max_retry_attempts,
+                "prompt_bytes": max_persisted_prompt_bytes,
                 "response_bytes": budgets.max_total_output_bytes,
             }
-            unbounded_non_negative = ("prompt_bytes",) + (
-                ("request_body_bytes",)
-                if isinstance(counters, dict) and "request_body_bytes" in counters
-                else ()
-            )
+            if isinstance(counters, dict) and "request_body_bytes" in counters:
+                maxima["request_body_bytes"] = max_persisted_prompt_bytes
             if (
                 not isinstance(counters, dict)
-                or set(counters) != set(maxima) | set(unbounded_non_negative)
+                or set(counters) != set(maxima)
                 or any(
                     isinstance(counters[name], bool)
                     or not isinstance(counters[name], int)
                     or not 0 <= counters[name] <= maximum
                     for name, maximum in maxima.items()
-                )
-                or any(
-                    isinstance(counters[name], bool)
-                    or not isinstance(counters[name], int)
-                    or counters[name] < 0
-                    for name in unbounded_non_negative
                 )
             ):
                 raise ValueError("counters")

@@ -1562,7 +1562,8 @@ def _held_mention_calls(
 # and confers no authority to submit, clear a finding, retry or approve.
 _POST_BATCH_CALLS = "v6:post_batch_provider_calls:"
 _POST_BATCH_PRIMARY_CALLS = "v6:post_batch_primary_calls:"
-# Bound the decimal digit width of serialized post-batch call counts.
+# Storage digit-width bound for serialized deferred + verify post-batch call counts
+# (Decision API calls are not capped by primary_limit).
 _MAX_POST_BATCH_CALL_COUNT_DIGITS = 7
 _POST_BATCH_COST_WITNESSES = {
     f"{_POST_BATCH_CALLS}{n}": n

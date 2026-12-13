@@ -321,7 +321,7 @@ class PartialBatchProgressTests(unittest.TestCase):
         first = service.run(request, budget=budget)
         self.assertIsNotNone(first.result.bounded_work_receipt)
         # Tightening per-batch batch_prompt_bytes below the smallest single-file
-        # prompt stops cleanly with prompt_budget before dispatching a call.
+        # prompt stops cleanly with mandatory-context-and-evidence-oversized before dispatching a call.
         service.work_budgets = replace(service.work_budgets, batch_prompt_bytes=1200)
         self.prompts.clear()
         run = _run_budgeted_discovery(service, request, budget)
