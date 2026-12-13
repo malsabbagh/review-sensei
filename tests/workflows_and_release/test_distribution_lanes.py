@@ -193,6 +193,13 @@ class DistributionLaneTests(unittest.TestCase):
             index
             for index, command in enumerate(commands)
             if ["python", *command[1:]] == canonical
+            or (
+                any(
+                    arg.endswith("scripts/ci/verify_installed_wheel_surface.py")
+                    for arg in command
+                )
+                and "--check-engine-wheel" in command
+            )
         )
         hosted_install = next(
             index

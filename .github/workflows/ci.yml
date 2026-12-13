@@ -253,38 +253,8 @@ jobs:
           python -m venv "$wheel_venv"
           "$wheel_venv/bin/python" -m pip install dist/*.whl
           cd "$RUNNER_TEMP"
-          "$wheel_venv/bin/python" - <<'PY'
-          import importlib.resources
-          import pathlib
-          import sys
-
-          import review_sensei
-
-          package_path = pathlib.Path(review_sensei.__file__).resolve()
-          prefix = pathlib.Path(sys.prefix).resolve()
-          assert prefix in package_path.parents, (package_path, prefix)
-          for name in (
-              "review-category.schema.json",
-              "review-stage.schema.json",
-              "learning-entry.schema.json",
-              "evaluation-corpus.schema.json",
-              "evaluation-report.schema.json",
-              "promotion-record.schema.json",
-          ):
-              assert importlib.resources.files("review_sensei").joinpath("schemas", name).is_file()
-          PY
+          "$wheel_venv/bin/python" -I "$GITHUB_WORKSPACE/scripts/ci/verify_installed_wheel_surface.py" --check-engine-wheel
           "$wheel_venv/bin/python" -I -m review_sensei --help
-          "$wheel_venv/bin/python" -I -c "import importlib.util; assert importlib.util.find_spec('review_sensei_github') is None"
-          "$wheel_venv/bin/python" - <<'PY'
-          import subprocess
-          import sys
-
-          help_text = subprocess.check_output(
-              [sys.executable, "-m", "review_sensei", "--help"], text=True
-          )
-          if "--github-session-ledger" in help_text or " resolve-hosted-openrouter" in help_text:
-              raise SystemExit("engine help still exposes hosted commands")
-          PY
           "$wheel_venv/bin/python" -m pip install --disable-pip-version-check "$GITHUB_WORKSPACE"/dist/*.whl "$GITHUB_WORKSPACE"/dist/github/*.whl
           suite="$GITHUB_WORKSPACE/tests"
           test -d "$suite/dist_safe"
@@ -292,7 +262,7 @@ jobs:
           test -f "$suite/support/fake_github_http.py"
           export REVIEWSENSEI_CHECKOUT_ROOT="$GITHUB_WORKSPACE"
           export REVIEWSENSEI_DIST_SAFE_LANE=1
-          REVIEWSENSEI_EXPECTED_VERSION="$(cd "$GITHUB_WORKSPACE" && python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')"
+          REVIEWSENSEI_EXPECTED_VERSION="$(python "$GITHUB_WORKSPACE/scripts/ci/verify_installed_wheel_surface.py" --print-project-version "$GITHUB_WORKSPACE/pyproject.toml")"
           export REVIEWSENSEI_EXPECTED_VERSION
           # The dist-safe suite runs from these exact distributions in the
           # installed shards below.
@@ -378,7 +348,7 @@ jobs:
           export REVIEWSENSEI_CHECKOUT_ROOT="$GITHUB_WORKSPACE"
           export REVIEWSENSEI_DIST_SAFE_LANE=1
           export REVIEWSENSEI_REQUIRE_INSTALLED=1
-          REVIEWSENSEI_EXPECTED_VERSION="$(cd "$GITHUB_WORKSPACE" && python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')"
+          REVIEWSENSEI_EXPECTED_VERSION="$(python "$GITHUB_WORKSPACE/scripts/ci/verify_installed_wheel_surface.py" --print-project-version "$GITHUB_WORKSPACE/pyproject.toml")"
           export REVIEWSENSEI_EXPECTED_VERSION
           "$wheel_venv/bin/python" -I -m pytest -n auto -o addopts="-q" "$suite/dist_safe"
       - name: Require built and verified distributions
