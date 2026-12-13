@@ -17,7 +17,6 @@ from ..baseline import (
     RECOVERABLE_FALLBACK_REASONS,
     BaselinePersistenceError,
     admission_context_document,
-    baseline_history_document,
 )
 from ..configuration import (
     load_configuration,
@@ -60,7 +59,6 @@ from ..outcomes import (
 from ..planning import DEFAULT_TOTAL_WORK_BUDGET, related_paths_for_change
 from ..presentation import render_review
 from ..providers.profiles import get_provider_profile
-from ..providers.routing import bind_stage_providers
 from ..service import ReviewRun, same_admitted_primary
 from ..session import (
     SessionRecord,
@@ -636,7 +634,7 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                     _facade().emit_host_outcome(outcome, output_path=args.outcome)
                     return _review_exit_status(args, outcome)
 
-        provider, stage_providers = bind_stage_providers(
+        provider, stage_providers = _facade().bind_stage_providers(
             registry=_facade().default_registry(),
             settings=provider_settings,
             stages=stages if stages is not None else _facade().DEFAULT_STAGES,
@@ -1820,7 +1818,7 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                     )
                     if checkpoint_baseline is not None and checkpoint_baseline.complete:
                         try:
-                            baseline_history_document(
+                            _facade().baseline_history_document(
                                 checkpoint_baseline,
                                 max_bytes=checkpoint_baseline_capacity(
                                     prepared_round.record
