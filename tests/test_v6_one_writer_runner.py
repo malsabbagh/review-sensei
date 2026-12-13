@@ -6193,10 +6193,11 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 },
             )
 
-        # 1 & 2. Positive recovery on HEAD_B for both pull_request push and @reviewsensei rescan (issue_comment).
+        # 1 & 2. Positive recovery on HEAD_B for pull_request push, @reviewsensei rescan (issue_comment), and manual workflow_dispatch.
         for trigger_mode, event, full_rescan in (
             ("pull_request_push", GitHubEventKind.PULL_REQUEST, False),
             ("explicit_full_rescan", GitHubEventKind.ISSUE_COMMENT, True),
+            ("workflow_dispatch_full_rescan", GitHubEventKind.WORKFLOW_DISPATCH, True),
         ):
             with self.subTest(trigger_mode=trigger_mode):
                 pr, coord, owner_cid, intent = _setup_held_orphaned_pr(
@@ -6454,6 +6455,218 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             ],
             "adopted_effect",
         )
+
+    def test_workflow_dispatch_full_rescan_clears_prior_head_analysis_hold(
+        self,
+    ) -> None:
+        from unittest import mock
+
+        now = 1_764_250_000.0
+
+        def _setup_held_prior_head_analysis_hold() -> tuple[
+            _SimulatedPRSurface, _SimulatedCoordinatorStore
+        ]:
+            pr = _SimulatedPRSurface(head_sha=HEAD_B)
+            coord = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr)
+            coord.state = "HOLD"
+            coord.last_reason_code = "v6_lease_hold"
+            coord.token_cleared = True
+            coord.generation = 1
+            coord.lease_epoch = 1
+            coord.owner_head_sha = HEAD_A
+            coord.live_head_sha = HEAD_B
+            prior_op = f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A[:12]}:pr_review_publish"
+            owner = _make_owner_record(
+                slot_key=coord.slot_key,
+                operation_id=prior_op,
+                generation=1,
+                lease_epoch=1,
+                pr_head_sha=HEAD_A,
+            )
+            coord.owner_comment_id = pr.add_comment(
+                format_v6_record_marker(owner), is_app=True
+            )["id"]
+            plan = BatchPlanRecord(
+                record_id=f"batch-plan:{prior_op}",
+                operation_id=prior_op,
+                base_sha="0" * 40,
+                merge_base_sha="0" * 40,
+                pr_head_sha=HEAD_A,
+                inventory_sha256="d" * 64,
+                policy_digest="e" * 64,
+                configuration_digest="f" * 64,
+                batches=({"batch_id": "old", "primary_hunk_ids": ["hunk"]},),
+                max_provider_calls=3,
+            )
+            plan_sha = canonical_sha256(record_to_dict(plan))
+            pr.add_comment(format_v6_record_marker(plan), is_app=True)
+            dispatch = BatchDispatchRecord(
+                record_id=f"batch-dispatch:{prior_op}:old:1",
+                operation_id=prior_op,
+                generation=1,
+                batch_id="old",
+                attempt=1,
+                plan_sha256=plan_sha,
+                prompt_sha256=canonical_sha256(dict(plan.batches[0])),
+            )
+            pr.add_comment(format_v6_record_marker(dispatch), is_app=True)
+            attempt = BatchAttemptRecord(
+                record_id=f"batch-attempt:{prior_op}:old:1",
+                operation_id=prior_op,
+                batch_id="old",
+                attempt=1,
+                plan_sha256=plan_sha,
+                status="partial",
+                provider_calls=1,
+                diagnostic="v6_batch_unverified:mandatory-context-and-evidence-oversized",
+            )
+            pr.add_comment(format_v6_record_marker(attempt), is_app=True)
+            hold = DurableHoldRecord(
+                record_id=f"hold:{prior_op}:1:1",
+                operation_id=prior_op,
+                slot_key=coord.slot_key,
+                generation=1,
+                lease_epoch=1,
+                pr_head_sha=HEAD_A,
+                held_at=owner.acquired_at,
+                reason_code="v6_batch_unverified:mandatory-context-and-evidence-oversized",
+                missing_evidence=(
+                    "batch_attempt:old:attempt:1:calls:1:status:partial",
+                ),
+            )
+            pr.add_comment(format_v6_record_marker(hold), is_app=True)
+            return pr, coord
+
+        def _make_runner(
+            pr: _SimulatedPRSurface, coord: _SimulatedCoordinatorStore
+        ) -> V6PilotRunner:
+            return V6PilotRunner(
+                coordinator=V6CoordinatorClient(
+                    base_url="https://coordinator.invalid",
+                    oidc_token_provider=lambda: "oidc-jwt-token",
+                    opener=coord.opener,
+                    clock=lambda: now,
+                ),
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
+                clock=lambda: now,
+                sleeper=lambda _sec: None,
+                broker_fence_verifier=lambda _proof: {
+                    "repository_id": REPO_ID,
+                    "pull_request": PR_NUMBER,
+                    "pr_head_sha": pr.head_sha,
+                    "pr_state": "open",
+                    "active_writer_epoch": coord.lease_epoch,
+                    "active_run_id": pr.run_id,
+                    "active_run_attempt": pr.run_attempt,
+                    "run_status": "in_progress",
+                    "verified_by_broker": True,
+                },
+            )
+
+        # 1. Negative: workflow_dispatch with review_remaining=True on a moved head stays held.
+        pr_rem, coord_rem = _setup_held_prior_head_analysis_hold()
+        out_rem = _make_runner(pr_rem, coord_rem).run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_B,
+                operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:dispatch:9001",
+                event=GitHubEventKind.WORKFLOW_DISPATCH,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+                analyze_fresh_pr=True,
+                review_remaining=True,
+                workflow_operation=WorkflowOperation(
+                    HEAD_B,
+                    "review",
+                    lambda: None,
+                    review_remaining=True,
+                    full_rescan=False,
+                ),
+            )
+        )
+        self.assertEqual(out_rem.status, "hold")
+        self.assertEqual(out_rem.diagnostic, "v6_lease_hold")
+
+        # 2. Positive: full manual workflow_dispatch clears the prior-head analysis hold.
+        pr_full, coord_full = _setup_held_prior_head_analysis_hold()
+
+        def _fake_recover(_self: Any, req: Any, **_kwargs: Any) -> RecoveryCompleted:
+            g2_owner = _make_owner_record(
+                slot_key=req.slot_key,
+                operation_id=req.operation_id,
+                generation=req.generation,
+                lease_epoch=req.ownership_proof.writer_epoch,
+                pr_head_sha=HEAD_B,
+            )
+            g2_owner_cid = pr_full.add_comment(
+                format_v6_record_marker(g2_owner), is_app=True
+            )["id"]
+            receipt = CompletionReceiptRecord(
+                record_id=f"receipt:{req.operation_id}:1",
+                operation_id=req.operation_id,
+                writer_epoch=req.ownership_proof.writer_epoch,
+                github_effect_id="rev-301",
+                payload_sha256="1" * 64,
+                completed_at="2026-12-12T23:45:00Z",
+            )
+            receipt_cid = pr_full.add_comment(
+                format_v6_record_marker(receipt), is_app=True
+            )["id"]
+            return RecoveryCompleted(
+                operation_id=req.operation_id,
+                pr_head_sha=HEAD_B,
+                receipt=receipt,
+                github_effect_id="rev-301",
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                owner_comment_id=g2_owner_cid,
+                receipt_comment_id=receipt_cid,
+                model_calls_started=1,
+            )
+
+        with mock.patch.object(
+            V6RecoveryEngine, "recover_and_publish", new=_fake_recover
+        ):
+            out_full = _make_runner(pr_full, coord_full).run(
+                V6PilotRunConfig(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    head_sha=HEAD_B,
+                    operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:dispatch:9002",
+                    event=GitHubEventKind.WORKFLOW_DISPATCH,
+                    workflow_sha=WORKFLOW_SHA,
+                    expected_app_id=APP_ID,
+                    expected_bot_login=BOT_LOGIN,
+                    expected_bot_user_id=BOT_USER_ID,
+                    analyze_fresh_pr=True,
+                    workflow_operation=WorkflowOperation(
+                        HEAD_B,
+                        "review",
+                        lambda: None,
+                        review_remaining=False,
+                        full_rescan=True,
+                    ),
+                    initial_result_loader=lambda: (
+                        _make_unresolved(
+                            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:dispatch:9002",
+                            head_sha=HEAD_B,
+                        ).findings_payload,
+                        (),
+                    ),
+                )
+            )
+        self.assertEqual(out_full.status, "completed")
+        self.assertTrue(out_full.lease_released)
+        self.assertEqual(coord_full.state, "IDLE")
+        self.assertEqual(coord_full.generation, 2)
 
 
 if __name__ == "__main__":

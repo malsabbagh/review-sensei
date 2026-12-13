@@ -1935,7 +1935,8 @@ class V6PilotRunner:
             and not config.review_remaining
         )
         explicit_full_rescan = (
-            config.event == GitHubEventKind.ISSUE_COMMENT
+            config.event
+            in {GitHubEventKind.ISSUE_COMMENT, GitHubEventKind.WORKFLOW_DISPATCH}
             and config.analyze_fresh_pr
             and resume is None
             and operation is not None
@@ -1946,7 +1947,8 @@ class V6PilotRunner:
             and not config.review_remaining
         )
         same_head_review_remaining = (
-            config.event == GitHubEventKind.ISSUE_COMMENT
+            config.event
+            in {GitHubEventKind.ISSUE_COMMENT, GitHubEventKind.WORKFLOW_DISPATCH}
             and config.analyze_fresh_pr
             and resume is None
             and operation is not None

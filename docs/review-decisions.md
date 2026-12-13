@@ -111,6 +111,10 @@ LLM all draw from the same LLM quota. Actual Decision API requests do not
 consume that quota and have no separate review-wide call cap. This applies
 even if the Decision API and LLM are served by the same vendor.
 `decision.max_calls` and `decision.timeout_ms` still bound each Decision pass.
+`decision.max_input_bytes` keeps its 64 KiB (`65536`) default unless configured;
+repositories packing 256 KiB unified primary batches with Decision enabled can
+set `decision.max_input_bytes` up to `262144` to cover Decision triage plus
+verification within the same review budget.
 Both routes use the same original review deadline and cumulative byte budgets;
 the per-request transport timeout is unchanged. An unverified finding remains
 pending when its evidence or LLM verifier cannot be funded.

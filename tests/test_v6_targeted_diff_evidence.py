@@ -1057,6 +1057,8 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
             rc, outcome = self.run_review([malformed])
         self.assertEqual((rc, outcome["status"]), (1, "hold"), outcome)
         self.assertEqual(len(self.prompts), 1, outcome)
+        self.assertIn("Use exact keys only: reference", self.prompts[0])
+        self.assertIn("one per unique reference", self.prompts[0])
         self.assertFalse(self.pr.reviews)
         self.assertFalse(self.decisions)
         self.assertIn('"reason":"scope_request_fields_invalid"', str(logs.output))
