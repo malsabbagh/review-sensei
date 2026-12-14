@@ -132,6 +132,7 @@ from .models import (
     _COMMAND_OWNER_OPERATION_RE,
     _MENTION_EFFECT,
     _SHA1_40_RE,
+    ZERO_CALL_MENTION_HOLD_REASON_CODES,
     MutationSanityBound,
     MutationSanityBoundError,
     RecoveryHold,
@@ -2879,7 +2880,7 @@ class _V6TakeoverBase:
                     ):
                         prior_analysis_hold_cid = cid
                     if (
-                        hold.reason_code == "v6_mention_binding_invalid"
+                        hold.reason_code in ZERO_CALL_MENTION_HOLD_REASON_CODES
                         and cid is not None
                         and len(same_gen_owners) == 1
                         and same_gen_owners[0].operation_id == hold.operation_id

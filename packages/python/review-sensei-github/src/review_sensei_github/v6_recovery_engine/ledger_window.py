@@ -62,6 +62,7 @@ from .models import (
     _MENTION_EFFECT,
     _NON_ANALYSIS_HOLD_BLOCKERS,
     _RESCAN_OWNER_OPERATION_RE,
+    ZERO_CALL_MENTION_HOLD_REASON_CODES,
     RecoveryRequest,
     _facade,
     _NativeReviewWriter,
@@ -196,7 +197,7 @@ class _CollectedLedger:
             for owner in self.owners
         )
         zero_call_mention_hold = (
-            hold.reason_code == "v6_mention_binding_invalid"
+            hold.reason_code in ZERO_CALL_MENTION_HOLD_REASON_CODES
             and hold.generation == generation
             and self._zero_call_mention_binding_hold(hold)
         )
@@ -237,7 +238,7 @@ class _CollectedLedger:
             return False
         if zero_call_mention_hold:
             return True
-        if hold.reason_code == "v6_mention_binding_invalid":
+        if hold.reason_code in ZERO_CALL_MENTION_HOLD_REASON_CODES:
             return False
         if hold.reason_code in _ACCOUNTED_UNVERIFIED_BATCH_HOLD_REASONS:
             return self._accounted_unverified_batch_hold(hold)
@@ -451,7 +452,7 @@ class _CollectedLedger:
 
         op_id = hold.operation_id
         if (
-            hold.reason_code != "v6_mention_binding_invalid"
+            hold.reason_code not in ZERO_CALL_MENTION_HOLD_REASON_CODES
             or hold.resolved_by_record_id is not None
             or _MENTION_EFFECT.fullmatch(op_id) is None
         ):
