@@ -1,4 +1,4 @@
-"""Unit and integration tests for attested zero-call v6_mention_binding_invalid recovery."""
+"""Unit and integration tests for attested zero-call mention and reassessment hold recovery."""
 
 from __future__ import annotations
 
@@ -1628,6 +1628,191 @@ class ZeroCallMentionHoldRunnerIntegrationTests(unittest.TestCase):
                 for path, _ in store_paid_non_mention.calls
             )
         )
+
+    def test_zero_call_reassessment_target_rejections_reconcile_while_inventory_errors_fail_closed(
+        self,
+    ) -> None:
+        unit_suite = ZeroCallMentionHoldRecoveryUnitTests()
+        slot_key = _slot_key()
+
+        for reason_code in (
+            "v6_reassessment_target_not_pending",
+            "v6_reassessment_target_ambiguous",
+            "v6_reassessment_target_request_invalid",
+        ):
+            with self.subTest(recoverable_reason=reason_code):
+                pr, store, owner_cid, hold_cid = self._setup_mention_hold_pr(
+                    slot_state="HOLD",
+                    last_reason_code=reason_code,
+                    hold_reason_code=reason_code,
+                )
+                runner = self._make_runner(pr, store)
+                with patch.object(
+                    runner,
+                    "_execute_maintainer_command",
+                    return_value=self._fake_cmd_return(),
+                ) as cmd_mock:
+                    out = runner.run(self._command_config())
+
+                self.assertEqual(out.status, "completed", out)
+                cmd_mock.assert_called_once()
+                resolve_calls = [
+                    payload
+                    for path, payload in store.calls
+                    if path == "/github/v6/lease/resolve-hold"
+                ]
+                self.assertEqual(len(resolve_calls), 1)
+                self.assertEqual(resolve_calls[0]["hold_record_comment_id"], hold_cid)
+                self.assertEqual(resolve_calls[0]["anchor_comment_id"], owner_cid)
+
+        # Matches PR #742 slot state: last_reason_code="v6_lease_hold" wrapping a
+        # current-generation zero-call v6_reassessment_target_not_pending hold.
+        pr_wrapped, store_wrapped, owner_cid_w, hold_cid_w = (
+            self._setup_mention_hold_pr(
+                slot_state="HOLD",
+                last_reason_code="v6_lease_hold",
+                hold_reason_code="v6_reassessment_target_not_pending",
+            )
+        )
+        runner_wrapped = self._make_runner(pr_wrapped, store_wrapped)
+        with patch.object(
+            runner_wrapped,
+            "_execute_maintainer_command",
+            return_value=self._fake_cmd_return(),
+        ) as cmd_mock:
+            out_wrapped = runner_wrapped.run(self._command_config())
+        self.assertEqual(out_wrapped.status, "completed", out_wrapped)
+        cmd_mock.assert_called_once()
+        resolve_calls_w = [
+            payload
+            for path, payload in store_wrapped.calls
+            if path == "/github/v6/lease/resolve-hold"
+        ]
+        self.assertEqual(len(resolve_calls_w), 1)
+        self.assertEqual(resolve_calls_w[0]["hold_record_comment_id"], hold_cid_w)
+        self.assertEqual(resolve_calls_w[0]["anchor_comment_id"], owner_cid_w)
+
+        # Inventory integrity failure stays strictly fail-closed end-to-end.
+        pr_inv, store_inv, _, _ = self._setup_mention_hold_pr(
+            slot_state="HOLD",
+            last_reason_code="v6_reassessment_target_inventory_unverified",
+            hold_reason_code="v6_reassessment_target_inventory_unverified",
+        )
+        runner_inv = self._make_runner(pr_inv, store_inv)
+        with patch.object(runner_inv, "_execute_maintainer_command") as cmd_mock:
+            out_inv = runner_inv.run(self._command_config())
+        self.assertEqual(out_inv.status, "hold")
+        cmd_mock.assert_not_called()
+        self.assertFalse(
+            any(path == "/github/v6/lease/resolve-hold" for path, _ in store_inv.calls)
+        )
+
+        # Unit-level fail-closed guards on v6_reassessment_target_not_pending:
+        # wrong missing_evidence, after_provider_calls, reassessment part, older gen.
+        for label, hold_kwargs, extra in [
+            (
+                "wrong_missing_evidence",
+                {
+                    "reason_code": "v6_reassessment_target_not_pending",
+                    "missing_evidence": ("current_targeted_reassessment",),
+                },
+                None,
+            ),
+            (
+                "after_provider_calls",
+                {
+                    "reason_code": "v6_reassessment_target_not_pending",
+                    "missing_evidence": (
+                        "retained_mention_result:after_provider_calls:1",
+                    ),
+                },
+                None,
+            ),
+            (
+                "inventory_unverified_unit",
+                {
+                    "reason_code": "v6_reassessment_target_inventory_unverified",
+                    "missing_evidence": ("retained_mention_result",),
+                },
+                None,
+            ),
+            (
+                "reassessment_part_present",
+                {
+                    "reason_code": "v6_reassessment_target_not_pending",
+                    "missing_evidence": ("retained_mention_result",),
+                },
+                ReassessmentPartRecord(
+                    record_id=f"reassessment-part:{_MENTION_OP_ISSUE}:0",
+                    operation_id=_MENTION_OP_ISSUE,
+                    pr_head_sha=HEAD_A,
+                    binding="c" * 64,
+                    part_payload={"step": "anchor"},
+                ),
+            ),
+        ]:
+            with self.subTest(fail_closed=label):
+                pr_case = _SimulatedPRSurface(head_sha=HEAD_A)
+                owner = _make_owner_record(
+                    slot_key=slot_key,
+                    operation_id=_MENTION_OP_ISSUE,
+                    generation=1,
+                    lease_epoch=1,
+                    pr_head_sha=HEAD_A,
+                )
+                o_cid = pr_case.add_comment(
+                    format_v6_record_marker(owner), is_app=True
+                )["id"]
+                hold = _make_mention_hold(
+                    slot_key=slot_key,
+                    operation_id=_MENTION_OP_ISSUE,
+                    **hold_kwargs,
+                )
+                pr_case.add_comment(format_v6_record_marker(hold), is_app=True)
+                if extra is not None:
+                    pr_case.add_comment(format_v6_record_marker(extra), is_app=True)
+                recon = _make_takeover_recon(
+                    hold=hold, owner=owner, old_owner_comment_id=o_cid
+                )
+                out_u = unit_suite._call_reconcile(
+                    pr=pr_case, recon=recon, slot_key=slot_key
+                )
+                self.assertEqual(out_u, recon)
+
+        # Older-generation v6_reassessment_target_not_pending must also fail closed.
+        pr_old = _SimulatedPRSurface(head_sha=HEAD_A)
+        owner_gen1 = _make_owner_record(
+            slot_key=slot_key,
+            operation_id=_MENTION_OP_ISSUE,
+            generation=1,
+            lease_epoch=1,
+            pr_head_sha=HEAD_A,
+        )
+        o1_cid = pr_old.add_comment(format_v6_record_marker(owner_gen1), is_app=True)[
+            "id"
+        ]
+        hold_gen1 = _make_mention_hold(
+            slot_key=slot_key,
+            operation_id=_MENTION_OP_ISSUE,
+            generation=1,
+            lease_epoch=1,
+            reason_code="v6_reassessment_target_not_pending",
+        )
+        pr_old.add_comment(format_v6_record_marker(hold_gen1), is_app=True)
+        recon_old = _make_takeover_recon(
+            hold=hold_gen1,
+            owner=owner_gen1,
+            old_owner_comment_id=o1_cid,
+            reconciliation_evidence={"old_generation": 2, "intent_resolutions": []},
+        )
+        out_old = unit_suite._call_reconcile(
+            pr=pr_old,
+            recon=recon_old,
+            slot_key=slot_key,
+            current_generation=2,
+            current_epoch=2,
+        )
+        self.assertEqual(out_old, recon_old)
 
 
 if __name__ == "__main__":

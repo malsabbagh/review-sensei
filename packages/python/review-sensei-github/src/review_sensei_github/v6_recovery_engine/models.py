@@ -525,6 +525,15 @@ _TARGETED_REASSESSMENT_PLAN_DIAGNOSTICS = frozenset(
     }
 )
 
+ZERO_CALL_MENTION_HOLD_REASON_CODES = frozenset(
+    {
+        "v6_mention_binding_invalid",
+        "v6_reassessment_target_not_pending",
+        "v6_reassessment_target_ambiguous",
+        "v6_reassessment_target_request_invalid",
+    }
+)
+
 _ANALYSIS_STOP_HOLD_REASON_CODES = frozenset(
     {
         *_ACCOUNTED_UNVERIFIED_BATCH_HOLD_REASONS,
@@ -535,7 +544,7 @@ _ANALYSIS_STOP_HOLD_REASON_CODES = frozenset(
         "v6_batch_inference_failed",
         "v6_secret_in_ledger",
         "v6_event_binding_invalid",
-        "v6_mention_binding_invalid",
+        *ZERO_CALL_MENTION_HOLD_REASON_CODES,
         "provider_failed",
         "invalid_provider_output",
         "review_provider_format_invalid",
