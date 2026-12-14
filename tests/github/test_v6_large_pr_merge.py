@@ -217,6 +217,24 @@ def _eng(store: Any, bounds: list[int], adopted: tuple[Any, ...]):
 
 
 class V6LargePRAndBoundedMergeTests(unittest.TestCase):
+    def test_nonlegacy_receipt_error_is_not_a_capacity_fallback(self) -> None:
+        from review_sensei_github.v6_fresh_analysis import decision_scoping
+
+        # The v2 size error has the same message, but no legacy diagnostic.
+        error = rse.ReviewInputError("decision receipt exceeds its byte bound")
+        with mock.patch.object(
+            decision_scoping, "build_result_with_legacy_diagnostics", side_effect=error
+        ) as build:
+            with self.assertRaises(rse.ReviewInputError) as raised:
+                fa._merge_batch_results(
+                    (_r("Reviewed", ()),),
+                    provider_name=_P,
+                    model_name=_M,
+                    has_unsupported=False,
+                )
+        self.assertIsNone(build.call_args.args[0])
+        self.assertIs(raised.exception, error)
+
     def test_oversize_legacy_decision_merge_preserves_findings_and_capacity_hold(
         self,
     ) -> None:
