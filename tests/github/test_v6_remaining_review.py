@@ -2069,7 +2069,13 @@ class V6RemainingReviewTests(unittest.TestCase):
     def test_multi_hop_deferred_pause_clears_zero_dispatch_hold_and_replays_chronologically(
         self,
     ) -> None:
-        for case in ("complete", "later_replay_hold", "different_partition"):
+        for case in (
+            "complete",
+            "later_replay_hold",
+            "different_partition",
+            "reversed_results",
+            "different_head",
+        ):
             with self.subTest(case=case):
                 self._exercise_multi_hop(case)
 
@@ -2078,12 +2084,20 @@ class V6RemainingReviewTests(unittest.TestCase):
 
         from review_sensei_github.v6_deferred_decision import (
             DeferredDecisionPassOutcome,
-            deferred_decision_prefix,
+            build_deferred_origin_record,
+            replay_prior_deferred_checkpoints,
+            run_deferred_decision_pass,
         )
         from review_sensei_github.v6_recovery_engine import _CollectedLedger
-        from review_sensei_github.v6_recovery_ledger import (
-            DurableHoldRecord,
-            ReassessmentPartRecord,
+        from review_sensei_github.v6_recovery_ledger import DurableHoldRecord
+
+        from review_sensei.review_decision_receipt import with_legacy_completeness
+        from tests.github.test_v6_decision_evidence_and_deferred_pass import (
+            _decision_settings,
+            _DummyReviewProvider,
+            _make_origin_provenance,
+            _make_sample_dp,
+            _RecordingClefAdapter,
         )
 
         (
@@ -2132,6 +2146,43 @@ class V6RemainingReviewTests(unittest.TestCase):
             operation_id=op2,
             pr_head_sha=HEAD_A,
         )
+        settings = _decision_settings()
+
+        class _NoPrimaryRunSvc:
+            decision_configuration = settings
+            decision_provider = _RecordingClefAdapter(settings)
+            provider = _DummyReviewProvider()
+
+            def run(self, req: Any) -> Any:
+                raise AssertionError("all batches should be adopted")
+
+        def _make_ctx() -> V6FreshAnalysisContext:
+            return V6FreshAnalysisContext(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                pr_title="Multi-hop deferred",
+                base_sha=BASE_SHA,
+                merge_base_sha=BASE_SHA,
+                head_sha=HEAD_A,
+                inventory_sha256=inv_sha,
+                inventory=inventory,
+                non_text_changes=(),
+                policy_digest=policy_digest,
+                configuration_digest=config_digest,
+                max_provider_calls=4,
+                planned_batches=batches,
+                all_expected_hunk_ids=tuple(
+                    hid for b in batches for hid in b.primary_hunk_ids
+                ),
+                sub_hunks_by_parent={},
+                combined_diff_sha256=canonical_sha256(combined_diff),
+                provider_name="openai-compatible",
+                model_name="gpt-4o-mini",
+                service=_NoPrimaryRunSvc(),
+                review_deadline_seconds=300,
+            )
+
         outputs_op1 = tuple(
             BatchOutputRecord(
                 record_id=f"batch-output:{op1}:{HEAD_A[:12]}:{inv_sha[:8]}:{b.batch_id}:1",
@@ -2146,23 +2197,48 @@ class V6RemainingReviewTests(unittest.TestCase):
                 review_status="complete",
                 attempt=1,
                 provider_calls=1,
+                decision_pass=_make_sample_dp(
+                    (),
+                    summary=f"Done {b.batch_id}",
+                    status="complete",
+                    calls=0,
+                    input_bytes=0,
+                    output_bytes=0,
+                    output_reserved=0,
+                    elapsed_ms=0,
+                ),
             )
             for b in batches
         )
-        part_op1 = ReassessmentPartRecord(
-            record_id=f"{deferred_decision_prefix(op1)}origin:batch-000",
-            operation_id=op1,
-            pr_head_sha=HEAD_A,
-            binding="b" * 64,
-            part_payload={"kind": "origin", "schema_version": "1.0"},
-        )
-        part_op2 = ReassessmentPartRecord(
-            record_id=f"{deferred_decision_prefix(op2)}origin:batch-000",
-            operation_id=op2,
-            pr_head_sha=HEAD_A,
-            binding="c" * 64,
-            part_payload={"kind": "origin", "schema_version": "1.0"},
-        )
+
+        def origin(op, plan_sha, output):
+            part = build_deferred_origin_record(
+                context=_make_ctx(),
+                settings=settings,
+                operation_id=op,
+                plan_sha256=plan_sha,
+                batch_id=output.batch_id,
+                batch_result=ReviewResult(
+                    output.summary,
+                    (),
+                    output.provider,
+                    model=output.model,
+                    review_status="complete",
+                    decision_pass=output.decision_pass,
+                    decision_origin_provenance=_make_origin_provenance(
+                        (), deadline_ms=1_700_000_060_000
+                    ),
+                ),
+                output_record=output,
+            )
+            assert part is not None
+            return part
+
+        # The first operation owns batch 0's origin. The next leaves its
+        # markers in reverse batch order. Reads must still track the plan.
+        part_op1 = origin(op1, plan1_sha, outputs_op1[0])
+        part_op2 = origin(op2, plan2_sha, outputs_op1[1])
+        part_op2_last = origin(op2, plan2_sha, outputs_op1[2])
         # Blocking #2: op2 paused in deferred with ZERO primary dispatches (adopted from op1).
         hold_op2 = DurableHoldRecord(
             record_id=f"hold:{op2}:2:2",
@@ -2194,11 +2270,12 @@ class V6RemainingReviewTests(unittest.TestCase):
                 part_op1.record_id: 10,
                 owner2.record_id: 11,
                 plan2.record_id: 12,
-                part_op2.record_id: 13,
-                hold_op2.record_id: 14,
+                part_op2_last.record_id: 13,
+                part_op2.record_id: 14,
+                hold_op2.record_id: 15,
             },
             owner_comment_ids_by_generation={1: 1, 2: 11},
-            assessment_parts=(part_op1, part_op2),
+            assessment_parts=(part_op1, part_op2_last, part_op2),
             batch_plans=(plan1, plan2),
             batch_outputs=outputs_op1,
         )
@@ -2253,6 +2330,7 @@ class V6RemainingReviewTests(unittest.TestCase):
             part_op1,
             owner2,
             plan2,
+            part_op2_last,
             part_op2,
             hold_op2,
         ):
@@ -2267,37 +2345,6 @@ class V6RemainingReviewTests(unittest.TestCase):
             pr_head_sha=HEAD_A,
         )
 
-        class _NoPrimaryRunSvc:
-            def run(self, req: Any) -> Any:
-                raise AssertionError("all batches should be adopted")
-
-        def _make_ctx() -> V6FreshAnalysisContext:
-            return V6FreshAnalysisContext(
-                owner=OWNER,
-                repo=REPO,
-                pull_request=PR_NUMBER,
-                pr_title="Multi-hop deferred",
-                base_sha=BASE_SHA,
-                merge_base_sha=BASE_SHA,
-                head_sha=HEAD_A,
-                inventory_sha256=inv_sha,
-                inventory=inventory,
-                non_text_changes=(),
-                policy_digest=policy_digest,
-                configuration_digest=config_digest,
-                max_provider_calls=4,
-                planned_batches=batches,
-                all_expected_hunk_ids=tuple(
-                    hid for b in batches for hid in b.primary_hunk_ids
-                ),
-                sub_hunks_by_parent={},
-                combined_diff_sha256=canonical_sha256(combined_diff),
-                provider_name="openai-compatible",
-                model_name="gpt-4o-mini",
-                service=_NoPrimaryRunSvc(),
-                review_deadline_seconds=300,
-            )
-
         engine = V6RecoveryEngine(
             DualCredentialGitHubClient(
                 workflow_token_transport=_ScriptedTransport(pr.handle_wf),
@@ -2310,11 +2357,12 @@ class V6RemainingReviewTests(unittest.TestCase):
         )
         replayed_ops: list[str] = []
 
-        def _fake_replay(**kwargs: Any) -> DeferredDecisionPassOutcome:
+        def _observe_replay(**kwargs: Any) -> DeferredDecisionPassOutcome:
             op = kwargs["operation_id"]
             self.assertEqual(op, (op1, op2)[len(replayed_ops)])
             self.assertEqual(
-                kwargs["existing_parts"], [part_op1 if op == op1 else part_op2]
+                kwargs["existing_parts"],
+                [part_op1] if op == op1 else [part_op2_last, part_op2],
             )
             self.assertEqual(
                 kwargs["plan_sha256"], plan1_sha if op == op1 else plan2_sha
@@ -2323,9 +2371,12 @@ class V6RemainingReviewTests(unittest.TestCase):
                 kwargs["outputs_by_id"], {o.batch_id: o for o in outputs_op1}
             )
             rows = kwargs["batch_results"]
-            self.assertEqual(
-                rows[0].summary, outputs_op1[0].summary if op == op1 else op1
-            )
+            if op == op1:
+                self.assertIsNone(rows[0].decision_origin_provenance)
+            else:
+                self.assertEqual(
+                    rows[0].decision_origin_provenance, part_op1.part_payload
+                )
             replayed_ops.append(op)
             if op == op2 and case == "later_replay_hold":
                 return DeferredDecisionPassOutcome(
@@ -2333,19 +2384,44 @@ class V6RemainingReviewTests(unittest.TestCase):
                     hold_blocker="v6_deferred_decision_checkpoint_unverified",
                     hold_missing_evidence=(part_op2.record_id,),
                 )
-            return DeferredDecisionPassOutcome(
-                (replace(rows[0], summary=op), *rows[1:])
+            result = replay_prior_deferred_checkpoints(**kwargs)
+            self.assertIsNone(result.hold_blocker)
+            self.assertEqual(result.new_calls, 0)
+            self.assertEqual(
+                [r.summary for r in result.batch_results],
+                [o.summary for o in outputs_op1],
             )
+            if op == op2 and case == "reversed_results":
+                return replace(
+                    result, batch_results=tuple(reversed(result.batch_results))
+                )
+            if op == op2 and case == "different_head":
+                first, *rest = result.batch_results
+                stale = with_legacy_completeness(
+                    first.decision_pass, head_sha=HEAD_B, primary_complete=True
+                )
+                self.assertEqual(stale["head_sha"], HEAD_B)
+                return replace(
+                    result, batch_results=(replace(first, decision_pass=stale), *rest)
+                )
+            return result
 
         def _finish(**kwargs: Any) -> DeferredDecisionPassOutcome:
-            self.assertEqual(kwargs["batch_results"][0].summary, op2)
+            self.assertEqual(
+                [r.decision_origin_provenance for r in kwargs["batch_results"]],
+                [
+                    part_op1.part_payload,
+                    part_op2.part_payload,
+                    part_op2_last.part_payload,
+                ],
+            )
             self.assertTrue(kwargs["reset_window_allowance"])
-            return DeferredDecisionPassOutcome(tuple(kwargs["batch_results"]))
+            return run_deferred_decision_pass(**kwargs)
 
         with (
             mock.patch(
                 "review_sensei_github.v6_recovery_engine.replay_prior_deferred_checkpoints",
-                side_effect=_fake_replay,
+                side_effect=_observe_replay,
             ),
             mock.patch(
                 "review_sensei_github.v6_recovery_engine.run_deferred_decision_pass",

@@ -3035,6 +3035,27 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             valid_res,
             decision_pass={**valid_res.decision_pass, "calls": 1},
         )
+        # Keep 40 review calls available in both runs. Without a fresh grant
+        # the already spent Decision call must prevent another dispatch.
+        no_reset_parts = [p for p in pause_parts if p.part_payload["kind"] == "origin"]
+        no_reset = run_deferred_decision_pass(
+            context=ctx_pause,
+            plan_sha256=plan_pause,
+            operation_id="op-pause-prior",
+            batch_results=(b0_res, orig_calls_eq_max_res),
+            outputs_by_id=outputs_map,
+            remaining_review_calls=40,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_011.0,
+            existing_parts=no_reset_parts,
+            persist_part=lambda r: no_reset_parts.append(r) or len(no_reset_parts),
+            reset_window_allowance=False,
+        )
+        self.assertEqual((no_reset.new_calls, no_reset.replayed_calls), (0, 0))
+        self.assertEqual(no_reset.batch_results[1].decision_pass["calls"], 1)
+        self.assertEqual(
+            [p.part_payload["kind"] for p in no_reset_parts], ["origin", "window"]
+        )
         reset_parts: list[ReassessmentPartRecord] = []
         reset_out = run_deferred_decision_pass(
             context=ctx_pause,
@@ -3095,6 +3116,11 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
         )
         self.assertEqual((repeat.new_calls, repeat.replayed_calls), (0, 1))
         self.assertIsNone(repeat.hold_blocker)
+        assert_charges(original, repeat, reset_parts)
+        self.assertEqual(
+            repeat.batch_results[1].decision_pass,
+            reset_out.batch_results[1].decision_pass,
+        )
         self.assertEqual(repeat.batch_results[1].decision_pass["status"], "incomplete")
         # Only verification is still due after a cold replay. Its own fresh
         # window must not dispatch the paid decision a second time.
@@ -3132,6 +3158,24 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
         self.assertEqual(verified.batch_results[1].decision_pass["status"], "complete")
         self.assertEqual(verified.batch_results[1].decision_pass["calls"], 3)
         assert_charges(recovered.batch_results, verified, verify_parts)
+        # Marker order does not determine batch order or operation scope. The
+        # second operation must only replay the verification, not the Decision.
+        replayed_verification = replay_prior_deferred_checkpoints(
+            context=ctx_pause,
+            plan_sha256=plan_pause,
+            operation_id="op-next-verification",
+            batch_results=recovered.batch_results,
+            outputs_by_id=outputs_map,
+            existing_parts=list(reversed(reset_parts + verify_parts)),
+            now_fn=lambda: 1_011.9,
+            allow_resumed_budget_or_deadline=True,
+        )
+        self.assertIsNone(replayed_verification.hold_blocker)
+        self.assertEqual(
+            (replayed_verification.new_calls, replayed_verification.replayed_calls),
+            (0, 1),
+        )
+        self.assertEqual(replayed_verification.batch_results, verified.batch_results)
 
         # 9) Blocking #7: reset_window_allowance=True with remaining_review_calls=0 never infinite-loops.
         zero_budget_parts: list[ReassessmentPartRecord] = []
@@ -3301,6 +3345,26 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             ]["reason"],
             "budget_exhausted",
         )
+        # A missing candidate is an incomplete origin, not an invitation
+        # to assume that the candidate was never dispatched.
+        incomplete_origin = replace(
+            v2_origin, part_payload={**v2_origin.part_payload, "candidates": {}}
+        )
+        refused = replay_prior_deferred_checkpoints(
+            context=ctx_v2,
+            plan_sha256=plan_v2,
+            operation_id="op-v2-prior",
+            batch_results=(b0_res, v2_res),
+            outputs_by_id=v2_out_map,
+            existing_parts=[incomplete_origin],
+            now_fn=lambda: 1_013.0,
+            allow_resumed_budget_or_deadline=True,
+        )
+        self.assertEqual(
+            refused.hold_blocker, "v6_deferred_decision_checkpoint_unverified"
+        )
+        self.assertEqual(refused.hold_missing_evidence, (v2_origin.record_id,))
+        self.assertEqual((refused.new_calls, refused.replayed_calls), (0, 0))
         v2_resumed_parts: list[ReassessmentPartRecord] = []
         v2_resumed = run_deferred_decision_pass(
             context=ctx_v2,

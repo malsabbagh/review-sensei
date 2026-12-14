@@ -17,6 +17,7 @@ from review_sensei.budgets import (
     ReviewWorkBudgets,
 )
 from review_sensei.errors import ReviewInputError
+from review_sensei.models import ReviewResult
 from review_sensei.outcomes import (
     DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS,
     RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING,
@@ -141,6 +142,46 @@ from .models import (
     _ThrottlePausedSignal,
     write_v6_step_summary,
 )
+
+
+def _replay_preserves_batch_inputs(
+    context: V6FreshAnalysisContext,
+    before: Sequence[ReviewResult],
+    after: Sequence[ReviewResult],
+) -> bool:
+    """Replay can update decisions, not substitute or reorder primary results."""
+    if len(after) != len(before) or len(after) != len(context.planned_batches):
+        return False
+    for batch, source, replayed in zip(
+        context.planned_batches, before, after, strict=True
+    ):
+        if (
+            replayed.summary != source.summary
+            or replayed.comments != source.comments
+            or replayed.provider != source.provider
+            or replayed.model != source.model
+        ):
+            return False
+        # Legacy receipts have no head field. Their identity is bound by
+        # the head-specific plan and the authenticated origin checkpoint.
+        origin = replayed.decision_origin_provenance
+        if (
+            origin is not None
+            and "originating_batch_id" in origin
+            and origin["originating_batch_id"] != batch.batch_id
+        ):
+            return False
+        old, new = source.decision_pass, replayed.decision_pass
+        if old is None or new is None:
+            if old is not new or source.review_status != replayed.review_status:
+                return False
+            continue
+        if ("head_sha" in new and new["head_sha"] != context.head_sha) or any(
+            new.get(key) != old.get(key)
+            for key in ("input_sha256", "inventory_sha256", "policy_digest")
+        ):
+            return False
+    return True
 
 
 class _V6BatchRunnerMixin(_V6TakeoverBase):
@@ -1423,8 +1464,6 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                 and scoped_request.generation >= 1
                 else max(1, scoped_request.ownership_proof.writer_epoch)
             )
-
-            from review_sensei.models import ReviewResult
 
             checkpoint_binding = _evidence_binding_for_request(
                 scoped_request, pr_head_sha=context.head_sha
@@ -3045,6 +3084,20 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                             now_fn=self.now_fn,
                             allow_resumed_budget_or_deadline=True,
                         )
+                        if (
+                            replayed_prior.hold_blocker is None
+                            and not _replay_preserves_batch_inputs(
+                                context,
+                                ordered_batch_results,
+                                replayed_prior.batch_results,
+                            )
+                        ):
+                            replayed_prior = replace(
+                                replayed_prior,
+                                hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                                hold_missing_evidence=(prior_parts[0].record_id,),
+                                hold_calls_unknown=True,
+                            )
                         if replayed_prior.hold_blocker is not None:
                             if replayed_prior.hold_calls_unknown:
                                 op_calls_unknown = True
