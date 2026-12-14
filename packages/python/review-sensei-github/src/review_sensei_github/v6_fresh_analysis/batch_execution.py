@@ -1553,8 +1553,13 @@ def _attach_authenticated_coverage(
 ) -> ReviewResult:
     """Attach inventory coverage proven by completed batch hunk ids."""
 
+    if len(batch_results) > len(context.planned_batches):
+        return _coverage_construction_failure(
+            result,
+            ReviewInputError("batch results exceed planned batches"),
+        )
     reviewed: list[str] = []
-    for batch, batch_result in zip(context.planned_batches, batch_results, strict=True):
+    for batch, batch_result in zip(context.planned_batches, batch_results):
         if batch_result.persistence_status is not None:
             continue
         if not batch_has_complete_analysis_coverage(batch_result):

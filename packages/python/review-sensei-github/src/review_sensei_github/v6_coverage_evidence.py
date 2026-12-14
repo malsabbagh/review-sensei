@@ -137,14 +137,14 @@ def restore_coverage_from_authenticated_records(
     for batch_id, proven in proven_by_batch.items():
         del batch_id
         reviewed.extend(proven)
-    parent_ids: list[str] = []
-    for batch in plan.batches:
-        if not isinstance(batch, Mapping):
-            continue
-        for hunk_id in _id_sequence(batch.get("parent_hunk_ids")):
-            if hunk_id not in parent_ids:
-                parent_ids.append(hunk_id)
     try:
+        parent_ids: list[str] = []
+        for batch in plan.batches:
+            if not isinstance(batch, Mapping):
+                continue
+            for hunk_id in _id_sequence(batch.get("parent_hunk_ids")):
+                if hunk_id not in parent_ids:
+                    parent_ids.append(hunk_id)
         return build_authenticated_coverage_manifest(
             inventory=inventory_rows,
             reviewed_unit_ids=reviewed,
@@ -157,9 +157,16 @@ def restore_coverage_from_authenticated_records(
 
 
 def _id_sequence(raw: object) -> tuple[str, ...]:
-    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
+    if raw is None:
         return ()
-    return tuple(item for item in raw if isinstance(item, str) and item)
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
+        raise ReviewInputError("invalid coverage hunk id sequence")
+    items: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item:
+            raise ReviewInputError("invalid coverage hunk id entry")
+        items.append(item)
+    return tuple(items)
 
 
 def _inventory_in_batch_hunk_space(
@@ -266,10 +273,11 @@ def _parent_proven(
             pieces, (str, bytes, bytearray)
         ):
             return False
-        units = tuple(unit for unit in pieces if isinstance(unit, str) and unit)
-        if not units or any(unit in gap_ids for unit in units):
+        if not pieces or any(not isinstance(unit, str) or not unit for unit in pieces):
             return False
-        return all(unit in reviewed for unit in units)
+        if any(unit in gap_ids for unit in pieces):
+            return False
+        return all(unit in reviewed for unit in pieces)
     return parent in reviewed
 
 
@@ -287,13 +295,7 @@ def _coverage_for_entry(
     disposition = disposition_value if isinstance(disposition_value, str) else ""
     reason_value = entry.get("reason")
     raw_reason = reason_value if isinstance(reason_value, str) else ""
-    raw_hunks = entry.get("hunk_ids")
-    hunk_ids: list[str] = (
-        [item for item in raw_hunks if isinstance(item, str) and item]
-        if isinstance(raw_hunks, Sequence)
-        and not isinstance(raw_hunks, (str, bytes, bytearray))
-        else []
-    )
+    hunk_ids = list(_id_sequence(entry.get("hunk_ids")))
     if disposition == "binary" or raw_reason == "binary_blob":
         return FileCoverage(path, "unsupported", "binary"), []
     if disposition == "rename_only":

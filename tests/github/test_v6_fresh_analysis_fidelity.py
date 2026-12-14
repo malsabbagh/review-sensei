@@ -49,6 +49,10 @@ from review_sensei_github.v6_fresh_analysis import (
     require_classified_review_findings,
     scope_v6_batch_result_to_paths,
 )
+from review_sensei_github.v6_fresh_analysis.batch_execution import (
+    _attach_authenticated_coverage,
+    _merge_and_admit_batch_results,
+)
 from review_sensei_github.v6_fresh_analysis.decision_scoping import (
     V6_REVIEW_ENVELOPE_VERSION,
 )
@@ -1288,6 +1292,165 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
         )
         self.assertFalse(mode_envelope)
         self.assertEqual(mode_result.summary, "Review incomplete.")
+
+    def test_malformed_hunk_ids_and_short_batch_results_fail_closed(self) -> None:
+        """Malformed hunk_ids fail closed and short batch_results stay incomplete."""
+
+        left = "src/left.py#h1"
+        right = "src/right.py#h1"
+        for bad_hunk_ids in (["ok", 1], ["ok", ""], "not-a-sequence"):
+            malformed_inventory = (
+                {
+                    "path": "src/left.py",
+                    "status": "modified",
+                    "disposition": "text",
+                    "reason": "compare_reconciled",
+                    "hunk_ids": bad_hunk_ids,
+                },
+            )
+            with self.assertRaises(ReviewInputError):
+                build_authenticated_coverage_manifest(
+                    inventory=malformed_inventory,
+                    reviewed_unit_ids=("ok",),
+                )
+            malformed_sha = canonical_sha256(
+                tuple(dict(row) for row in malformed_inventory)
+            )
+            malformed_plan = BatchPlanRecord(
+                record_id="plan-bad",
+                operation_id="op-bad",
+                base_sha="a" * 40,
+                merge_base_sha="a" * 40,
+                pr_head_sha="c" * 40,
+                inventory_sha256=malformed_sha,
+                policy_digest="b" * 64,
+                configuration_digest="d" * 64,
+                max_provider_calls=4,
+                batches=({"batch_id": "b1", "primary_hunk_ids": ["ok"]},),
+            )
+            malformed_plan_sha = canonical_sha256(record_to_dict(malformed_plan))
+            self.assertIsNone(
+                restore_coverage_from_authenticated_records(
+                    file_inventory=malformed_inventory,
+                    inventory_sha256=malformed_sha,
+                    plans=(malformed_plan,),
+                    outputs=(
+                        BatchOutputRecord(
+                            record_id="out-bad",
+                            operation_id="op-bad",
+                            batch_id="b1",
+                            plan_sha256=malformed_plan_sha,
+                            hunk_ids_reviewed=("ok",),
+                            findings=(),
+                            summary="Batch reviewed",
+                            provider="openai-compatible",
+                            model="gpt-4o-mini",
+                            review_status="complete",
+                            provider_calls=1,
+                        ),
+                    ),
+                )
+            )
+
+        inventory = (
+            {
+                "path": "src/left.py",
+                "status": "modified",
+                "disposition": "text",
+                "reason": "compare_reconciled",
+                "hunk_ids": [left],
+            },
+            {
+                "path": "src/right.py",
+                "status": "modified",
+                "disposition": "text",
+                "reason": "compare_reconciled",
+                "hunk_ids": [right],
+            },
+            {
+                "path": "assets/logo.gif",
+                "status": "binary",
+                "disposition": "binary",
+                "reason": "binary_blob",
+                "hunk_ids": [],
+            },
+        )
+        context = SimpleNamespace(
+            planned_batches=(
+                SimpleNamespace(
+                    batch_id="b-left",
+                    paths=("src/left.py",),
+                    alias_paths=(),
+                    diff_text="@@ -1 +1 @@\n+a\n",
+                    primary_hunk_ids=(left,),
+                    parent_hunk_ids=(left,),
+                ),
+                SimpleNamespace(
+                    batch_id="b-right",
+                    paths=("src/right.py",),
+                    alias_paths=(),
+                    diff_text="@@ -1 +1 @@\n+b\n",
+                    primary_hunk_ids=(right,),
+                    parent_hunk_ids=(right,),
+                ),
+            ),
+            inventory=inventory,
+            sub_hunks_by_parent={},
+            non_text_changes=inventory[2:],
+            service=SimpleNamespace(limits=None),
+            review_quality="standard",
+            review_mode="enforcing",
+            provider_name="openai-compatible",
+            model_name="gpt-4o-mini",
+            has_unsupported=True,
+        )
+        partial_result = ReviewResult(
+            summary="Partial review.",
+            comments=(),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="partial",
+        )
+        batch_ok = ReviewResult(
+            summary="Reviewed left.",
+            comments=(),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+        )
+        attached = _attach_authenticated_coverage(
+            partial_result,
+            context,  # type: ignore[arg-type]
+            (batch_ok,),
+        )
+        assert attached.coverage is not None
+        self.assertFalse(attached.coverage_only_partial)
+        by_path = {row.path: row for row in attached.coverage.files}
+        self.assertEqual(by_path["src/left.py"].outcome, "reviewed")
+        self.assertEqual(by_path["src/right.py"].outcome, "partially-reviewed")
+        self.assertEqual(
+            check_outcome_for_result(
+                attached,
+                policy="auto-approve",
+                mixed_coverage_satisfied=False,
+            ).conclusion,
+            "action_required",
+        )
+
+        too_many = _attach_authenticated_coverage(
+            partial_result,
+            context,  # type: ignore[arg-type]
+            (batch_ok, batch_ok, batch_ok),
+        )
+        self.assertIsNone(too_many.coverage)
+        self.assertFalse(too_many.coverage_only_partial)
+
+        with self.assertRaises(V6FreshAnalysisError) as err:
+            _merge_and_admit_batch_results(
+                context,  # type: ignore[arg-type]
+                (batch_ok,),
+            )
+        self.assertEqual(err.exception.diagnostic, "v6_batch_incomplete_coverage")
 
     def test_compare_ordinals_use_the_per_file_batch_hunk_ids(self) -> None:
         """A later file's Compare hunk index is not the batch's per-file index."""
