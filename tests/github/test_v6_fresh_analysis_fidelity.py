@@ -49,12 +49,19 @@ from review_sensei_github.v6_fresh_analysis import (
     require_classified_review_findings,
     scope_v6_batch_result_to_paths,
 )
+from review_sensei_github.v6_fresh_analysis.decision_scoping import (
+    V6_REVIEW_ENVELOPE_VERSION,
+)
 from review_sensei_github.v6_maintainer_commands import (
     V6MaintainerState,
     execute_v6_maintainer_command,
     format_maintainer_state_comment,
 )
-from review_sensei_github.v6_post_delivery import run_v6_post_delivery
+from review_sensei_github.v6_post_delivery import (
+    _is_malformed_coverage_evidence,
+    _reconstruct_review_envelope_details,
+    run_v6_post_delivery,
+)
 from review_sensei_github.v6_recovery_engine import (
     RecoveryCompleted,
     RecoveryRequest,
@@ -1232,6 +1239,55 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
             policy="auto-approve",
         )
         self.assertEqual(exact.summary, MALFORMED_COVERAGE_EVIDENCE_SUMMARY)
+        self.assertTrue(
+            _is_malformed_coverage_evidence(
+                ReviewInputError("coverage files must be unique")
+            )
+        )
+        self.assertFalse(
+            _is_malformed_coverage_evidence(
+                ReviewInputError(
+                    "review source_context_coverage must be a SourceContextCoverage"
+                )
+            )
+        )
+        self.assertFalse(
+            _is_malformed_coverage_evidence(
+                ReviewInputError(
+                    "coverage_mode must be full, incremental, or fallback-full"
+                )
+            )
+        )
+        malformed_result, malformed_envelope, _, _ = (
+            _reconstruct_review_envelope_details(
+                (
+                    {
+                        "_v6_review_envelope": V6_REVIEW_ENVELOPE_VERSION,
+                        "review_body": "Saved review.",
+                        "review_summary": "Saved review.",
+                        "provider": "openai-compatible",
+                        "review_status": "partial",
+                        "coverage": {"schema_version": "nope"},
+                    },
+                )
+            )
+        )
+        self.assertFalse(malformed_envelope)
+        self.assertEqual(malformed_result.summary, MALFORMED_COVERAGE_EVIDENCE_SUMMARY)
+        mode_result, mode_envelope, _, _ = _reconstruct_review_envelope_details(
+            (
+                {
+                    "_v6_review_envelope": V6_REVIEW_ENVELOPE_VERSION,
+                    "review_body": "Saved review.",
+                    "review_summary": "Saved review.",
+                    "provider": "openai-compatible",
+                    "review_status": "partial",
+                    "coverage_mode": "sideways",
+                },
+            )
+        )
+        self.assertFalse(mode_envelope)
+        self.assertEqual(mode_result.summary, "Review incomplete.")
 
     def test_incident_scale_coverage_survives_multipart_reload(self) -> None:
         """Three batches, 69 text files, 392 hunks, and three binaries round-trip."""

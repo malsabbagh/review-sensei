@@ -360,6 +360,22 @@ def _utc_iso(epoch_seconds: float) -> str:
     )
 
 
+_COVERAGE_EVIDENCE_ERROR_PREFIXES = (
+    "coverage ",
+    "coverage-",
+    "file coverage",
+    "hunk coverage",
+    "review coverage ",
+    "review result coverage must",
+)
+
+
+def _is_malformed_coverage_evidence(exc: ReviewInputError) -> bool:
+    """Return whether a parser error is about saved file and hunk coverage."""
+
+    return str(exc).startswith(_COVERAGE_EVIDENCE_ERROR_PREFIXES)
+
+
 def _reconstruct_review_envelope_details(
     published_payloads: Sequence[Mapping[str, Any]],
 ) -> tuple[ReviewResult, bool, list[dict[str, Any]], str | None]:
@@ -442,7 +458,7 @@ def _reconstruct_review_envelope_details(
                 parsed = ReviewResult.from_dict(result_doc)
             except ReviewInputError as exc:
                 summary = "Review incomplete."
-                if "coverage" in str(exc):
+                if _is_malformed_coverage_evidence(exc):
                     summary = MALFORMED_COVERAGE_EVIDENCE_SUMMARY
                 return (
                     ReviewResult(
