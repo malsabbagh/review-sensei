@@ -2849,6 +2849,367 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
         self.assertEqual(len(verification_requests), 1)
         self.assertEqual(out_tight.batch_results[1].decision_pass["status"], "complete")
 
+        # 5) total_input_limit=None never falsely starves Decision API due to primary prompt bytes.
+        non_starved_parts = list(dec_parts_only)
+        verification_requests.clear()
+        out_non_starved = run_deferred_decision_pass(
+            context=ctx_vf,
+            plan_sha256=plan_vf,
+            operation_id="op-verify-binding",
+            batch_results=(b0_res, valid_res),
+            outputs_by_id=None,
+            remaining_review_calls=39,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_007.0,
+            existing_parts=non_starved_parts,
+            persist_part=lambda r: (
+                non_starved_parts.append(r) or len(non_starved_parts)
+            ),
+            total_input_limit=None,
+            primary_usage=BatchUsage(
+                provider_calls=4,
+                input_bytes=200_000,
+                output_bytes=2_000,
+                output_reserved=500,
+            ),
+        )
+        self.assertEqual(out_non_starved.new_calls, 1)
+        self.assertEqual(
+            out_non_starved.batch_results[1].decision_pass["status"], "complete"
+        )
+
+        # 6) verification="unavailable" retries cleanly in a resumed deferred window
+        # on the subsequent operation (with reset_window_allowance=True).
+        retried_parts: list[ReassessmentPartRecord] = []
+        verification_requests.clear()
+        out_retried = run_deferred_decision_pass(
+            context=ctx_vf,
+            plan_sha256=plan_vf,
+            operation_id="op-verify-retry-next",
+            batch_results=out_vfail.batch_results,
+            outputs_by_id=None,
+            remaining_review_calls=39,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_008.0,
+            existing_parts=retried_parts,
+            persist_part=lambda r: retried_parts.append(r) or len(retried_parts),
+            reset_window_allowance=True,
+        )
+        self.assertEqual(out_retried.new_calls, 1)
+        self.assertEqual(
+            out_retried.batch_results[1].decision_pass["status"], "complete"
+        )
+
+        # 7) Large PR resumable pause on Decision budget exhaustion + checkpoint replay.
+        from review_sensei_github.v6_deferred_decision import (
+            replay_prior_deferred_checkpoints,
+        )
+
+        one_call_svc = ReviewService(
+            rev_vf,
+            stages=(Stage("review", "Review {diff}", ("summary", "comments")),),
+            budget=ResourceBudget.create(max_provider_calls=64),
+            decision_provider=clef_vf,
+            decision_configuration=replace(settings, max_calls=1),
+        )
+        ctx_pause, plan_pause = _build_two_batch_split_context(service=one_call_svc)
+        outputs_map = {
+            ctx_pause.planned_batches[0].batch_id: BatchOutputRecord(
+                record_id="out:b0",
+                operation_id="op-pause-prior",
+                batch_id=ctx_pause.planned_batches[0].batch_id,
+                plan_sha256=plan_pause,
+                hunk_ids_reviewed=ctx_pause.planned_batches[0].primary_hunk_ids,
+                findings=(),
+                summary="b0",
+                provider="ollama",
+                review_status="complete",
+                decision_pass=b0_res.decision_pass,
+            ),
+            ctx_pause.planned_batches[1].batch_id: BatchOutputRecord(
+                record_id="out:b1",
+                operation_id="op-pause-prior",
+                batch_id=ctx_pause.planned_batches[1].batch_id,
+                plan_sha256=plan_pause,
+                hunk_ids_reviewed=ctx_pause.planned_batches[1].primary_hunk_ids,
+                findings=(),
+                summary="b1",
+                provider="ollama",
+                review_status="partial",
+                decision_pass=valid_res.decision_pass,
+            ),
+        }
+        pause_parts: list[ReassessmentPartRecord] = []
+        for b, br in zip(ctx_pause.planned_batches, (b0_res, valid_res), strict=True):
+            o_rec = build_deferred_origin_record(
+                plan_sha256=plan_pause,
+                context=ctx_pause,
+                settings=replace(settings, max_calls=1),
+                operation_id="op-pause-prior",
+                batch_id=b.batch_id,
+                batch_result=br,
+                output_record=outputs_map[b.batch_id],
+            )
+            if o_rec is not None:
+                pause_parts.append(o_rec)
+        paused_out = run_deferred_decision_pass(
+            context=ctx_pause,
+            plan_sha256=plan_pause,
+            operation_id="op-pause-prior",
+            batch_results=(b0_res, valid_res),
+            outputs_by_id=outputs_map,
+            remaining_review_calls=0,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_009.0,
+            existing_parts=pause_parts,
+            persist_part=lambda r: pause_parts.append(r) or len(pause_parts),
+        )
+        self.assertEqual(
+            paused_out.hold_blocker, "v6_deferred_decision_budget_exhausted"
+        )
+        self.assertEqual(paused_out.new_calls, 0)
+
+        replayed = replay_prior_deferred_checkpoints(
+            context=ctx_pause,
+            plan_sha256=plan_pause,
+            operation_id="op-pause-prior",
+            batch_results=(b0_res, valid_res),
+            outputs_by_id=outputs_map,
+            existing_parts=pause_parts,
+            now_fn=lambda: 1_009.5,
+        )
+        self.assertIsNone(replayed.hold_blocker)
+        replayed_parts: list[ReassessmentPartRecord] = []
+        resumed_out = run_deferred_decision_pass(
+            context=ctx_vf,
+            plan_sha256=plan_vf,
+            operation_id="op-pause-resumed",
+            batch_results=replayed.batch_results,
+            outputs_by_id=outputs_map,
+            remaining_review_calls=39,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_010.0,
+            existing_parts=replayed_parts,
+            persist_part=lambda r: replayed_parts.append(r) or len(replayed_parts),
+            reset_window_allowance=True,
+        )
+        self.assertIsNone(resumed_out.hold_blocker)
+        self.assertEqual(
+            resumed_out.batch_results[1].decision_pass["status"], "complete"
+        )
+
+        # 8) Blocking #1: reset_window_allowance=True resets pre_calls even when orig_calls == max_calls.
+        # Construct valid_res copy where orig_calls == 1 (== one_call_svc.decision_configuration.max_calls).
+        orig_calls_eq_max_res = replace(
+            valid_res,
+            decision_pass={**valid_res.decision_pass, "calls": 1},
+        )
+        reset_parts: list[ReassessmentPartRecord] = []
+        reset_out = run_deferred_decision_pass(
+            context=ctx_pause,
+            plan_sha256=plan_pause,
+            operation_id="op-reset-pre-calls",
+            batch_results=(b0_res, orig_calls_eq_max_res),
+            outputs_by_id=outputs_map,
+            remaining_review_calls=40,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_011.0,
+            existing_parts=reset_parts,
+            persist_part=lambda r: reset_parts.append(r) or len(reset_parts),
+            reset_window_allowance=True,
+        )
+        self.assertGreaterEqual(reset_out.new_calls, 1)
+        self.assertGreaterEqual(reset_out.batch_results[1].decision_pass["calls"], 2)
+
+        # 9) Blocking #7: reset_window_allowance=True with remaining_review_calls=0 never infinite-loops.
+        zero_budget_parts: list[ReassessmentPartRecord] = []
+        zero_budget_out = run_deferred_decision_pass(
+            context=ctx_pause,
+            plan_sha256=plan_pause,
+            operation_id="op-reset-zero-budget",
+            batch_results=(b0_res, valid_res),
+            outputs_by_id=outputs_map,
+            remaining_review_calls=0,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_012.0,
+            existing_parts=zero_budget_parts,
+            persist_part=lambda r: (
+                zero_budget_parts.append(r) or len(zero_budget_parts)
+            ),
+            reset_window_allowance=True,
+        )
+        self.assertIsNone(zero_budget_out.hold_blocker)
+        self.assertEqual(zero_budget_out.new_calls, 0)
+
+        # 10) Blocking #4: v2 enforce mode replay preserves budget_exhausted reason and resumes cleanly.
+        from review_sensei.decision_provider import digest
+        from review_sensei.human_assessment import finding_instance_fingerprint
+        from review_sensei.review_decision_receipt import canonical_decision_receipt
+
+        v2_settings = DecisionConfiguration(
+            enabled=True,
+            provider="cloud-ollama",
+            model="clef",
+            allow_remote=True,
+            api_key_env="OLLAMA_API_KEY",
+            verdict_mode="enforce",
+            max_calls=1,
+        )
+        v2_clef = OllamaCloudDecisionProvider(
+            v2_settings, key="offline-clef-key", opener=decide
+        )
+        v2_svc = ReviewService(
+            rev_vf,
+            stages=(Stage("review", "Review {diff}", ("summary", "comments")),),
+            budget=ResourceBudget.create(max_provider_calls=64),
+            decision_provider=v2_clef,
+            decision_configuration=v2_settings,
+        )
+        ctx_v2, plan_v2 = _build_two_batch_split_context(service=v2_svc)
+        b1_comment = valid_res.comments[0]
+        v2_claim = finding_instance_fingerprint(b1_comment)
+        v2_dp = canonical_decision_receipt(
+            {
+                "schema_version": "2.0",
+                "policy_digest": v2_settings.digest(),
+                "input_sha256": digest(
+                    {
+                        "summary": valid_res.summary,
+                        "comments": [b1_comment.to_dict()],
+                    }
+                ),
+                "inventory_sha256": digest([b1_comment.to_dict()]),
+                "status": "incomplete",
+                "head_sha": ctx_v2.head_sha,
+                "primary_complete": True,
+                "provider": "cloud-ollama",
+                "model": "clef",
+                "models": [],
+                "candidates": [
+                    {
+                        "candidate_id": "c0000",
+                        "fingerprint": v2_claim,
+                        "claim_digest": v2_claim,
+                        "status": "unprocessed",
+                        "action": "human_review",
+                        "reason": "budget_exhausted",
+                        "settlement": "needs_human",
+                        "settled_at_round": 0,
+                        "attempt_ids": [],
+                        "proof": None,
+                        "dispatch_state": "never_sent",
+                        "dispatch_reason": "budget_exhausted",
+                        "open_thread_id": None,
+                        "optional_by_policy": False,
+                        "assessments": {},
+                        "excerpts": [],
+                        "suspected_duplicate": False,
+                        "verification": "not_requested",
+                    }
+                ],
+                "calls": 0,
+                "input_bytes": 0,
+                "output_bytes": 0,
+                "output_reserved": 0,
+                "elapsed_ms": 0,
+                "verification_called": False,
+                "evidence_fetch_calls": 0,
+                "evidence_fetch_bytes": 0,
+                "unprocessed_reasons": {"budget_exhausted": 1},
+            }
+        )
+        v2_prov = {
+            "schema_version": "2.0",
+            "absolute_deadline_ms": 1_800_000,
+            "deferred_absolute_deadline_ms": 1_900_000,
+            "candidates": {
+                "c0000": {
+                    "dispatch_state": "never_sent",
+                    "reason": "budget_exhausted",
+                }
+            },
+        }
+        v2_res = replace(
+            valid_res,
+            decision_pass=v2_dp,
+            decision_origin_provenance=v2_prov,
+        )
+        v2_out_map = {
+            ctx_v2.planned_batches[0].batch_id: BatchOutputRecord(
+                record_id="out:v2-b0",
+                operation_id="op-v2-prior",
+                batch_id=ctx_v2.planned_batches[0].batch_id,
+                plan_sha256=plan_v2,
+                hunk_ids_reviewed=ctx_v2.planned_batches[0].primary_hunk_ids,
+                findings=(),
+                summary="b0",
+                provider="ollama",
+                review_status="complete",
+                decision_pass=b0_res.decision_pass,
+            ),
+            ctx_v2.planned_batches[1].batch_id: BatchOutputRecord(
+                record_id="out:v2-b1",
+                operation_id="op-v2-prior",
+                batch_id=ctx_v2.planned_batches[1].batch_id,
+                plan_sha256=plan_v2,
+                hunk_ids_reviewed=ctx_v2.planned_batches[1].primary_hunk_ids,
+                findings=(),
+                summary="b1",
+                provider="ollama",
+                review_status="partial",
+                decision_pass=v2_dp,
+            ),
+        }
+        v2_parts = []
+        v2_origin = build_deferred_origin_record(
+            plan_sha256=plan_v2,
+            context=ctx_v2,
+            settings=v2_settings,
+            operation_id="op-v2-prior",
+            batch_id=ctx_v2.planned_batches[1].batch_id,
+            batch_result=v2_res,
+            output_record=v2_out_map[ctx_v2.planned_batches[1].batch_id],
+        )
+        assert v2_origin is not None
+        v2_parts.append(v2_origin)
+        v2_replayed = replay_prior_deferred_checkpoints(
+            context=ctx_v2,
+            plan_sha256=plan_v2,
+            operation_id="op-v2-prior",
+            batch_results=(b0_res, v2_res),
+            outputs_by_id=v2_out_map,
+            existing_parts=v2_parts,
+            now_fn=lambda: 1_013.0,
+            allow_resumed_budget_or_deadline=True,
+        )
+        self.assertIsNone(v2_replayed.hold_blocker)
+        self.assertEqual(
+            v2_replayed.batch_results[1].decision_origin_provenance["candidates"][
+                "c0000"
+            ]["reason"],
+            "budget_exhausted",
+        )
+        v2_resumed_parts: list[ReassessmentPartRecord] = []
+        v2_resumed = run_deferred_decision_pass(
+            context=ctx_v2,
+            plan_sha256=plan_v2,
+            operation_id="op-v2-resumed",
+            batch_results=v2_replayed.batch_results,
+            outputs_by_id=v2_out_map,
+            remaining_review_calls=20,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_013.5,
+            existing_parts=v2_resumed_parts,
+            persist_part=lambda r: v2_resumed_parts.append(r) or len(v2_resumed_parts),
+            reset_window_allowance=True,
+        )
+        self.assertIsNone(v2_resumed.hold_blocker)
+        self.assertGreaterEqual(v2_resumed.new_calls, 1)
+        self.assertEqual(
+            v2_resumed.batch_results[1].decision_pass["candidates"][0]["status"],
+            "assessed",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -48,7 +48,7 @@ from review_sensei_github.v6_recovery_ledger import (
 from review_sensei_github.v6_transport import DualCredentialGitHubClient
 from review_sensei_github.v6_workflow_event import WorkflowOperation
 
-from tests.test_v6_one_writer_runner import (
+from tests.github.test_v6_one_writer_runner import (
     APP_ID,
     BOT_LOGIN,
     BOT_USER_ID,

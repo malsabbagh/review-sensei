@@ -31,6 +31,11 @@ if TYPE_CHECKING:
         ReviewDecisionResponse,
     )
 
+from .request_gateway import (
+    DEFAULT_REQUEST_GATEWAY,
+    ChannelLimits,
+)
+
 PRIMARY_WIRE_ADMISSION_POLICY = "primary-wire-admission-v1"
 PACKING_POLICY = "serialized-review-request-v1"
 T = TypeVar("T")
@@ -377,6 +382,192 @@ def primary_adapter(
     return primary_wire_adapter(guarded)
 
 
+def _canonical_json_digest(value: object) -> str:
+    import json
+
+    raw = json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    return sha256(raw).hexdigest()
+
+
+def _serialize_primary_response(
+    response: ProviderResponse,
+) -> tuple[dict[str, object], int]:
+    from .models import ProviderResponse as _ProviderResponse
+
+    if not isinstance(response, _ProviderResponse) or not isinstance(
+        response.text, str
+    ):
+        raise ReviewInputError("provider response is not cacheable")
+    text_bytes = utf8_size(response.text, label="provider response")
+    usage_dict: dict[str, int | None] | None = None
+    if response.token_usage is not None:
+        usage_dict = {
+            "prompt_tokens": response.token_usage.prompt_tokens,
+            "completion_tokens": response.token_usage.completion_tokens,
+            "total_tokens": response.token_usage.total_tokens,
+        }
+    return (
+        {
+            "text": response.text,
+            "provider": response.provider,
+            "model": response.model,
+            "revision": response.revision,
+            "observed_model": response.observed_model,
+            "observed_upstream": response.observed_upstream,
+            "revision_source": response.revision_source,
+            "token_usage": usage_dict,
+        },
+        text_bytes,
+    )
+
+
+def _validate_cached_primary_response(
+    payload: object,
+    *,
+    expected_provider: str,
+    request: ProviderRequest,
+) -> ProviderResponse:
+    from .models import (
+        ProviderResponse as _ProviderResponse,
+    )
+    from .models import (
+        ProviderTokenUsage as _ProviderTokenUsage,
+    )
+
+    if not isinstance(payload, dict):
+        raise ReviewInputError("cached provider response is invalid")
+    if payload.get("provider") != expected_provider:
+        raise ReviewInputError("cached provider response identity mismatch")
+    text = payload.get("text")
+    if not isinstance(text, str):
+        raise ReviewInputError("cached provider response text is invalid")
+    if utf8_size(text, label="provider response") > request.max_response_bytes:
+        raise ReviewInputError("cached provider response exceeds ceiling")
+    raw_usage = payload.get("token_usage")
+    token_usage: _ProviderTokenUsage | None = None
+    if raw_usage is not None:
+        if not isinstance(raw_usage, dict):
+            raise ReviewInputError("cached provider token usage is invalid")
+        token_usage = _ProviderTokenUsage(
+            prompt_tokens=raw_usage.get("prompt_tokens"),
+            completion_tokens=raw_usage.get("completion_tokens"),
+            total_tokens=raw_usage.get("total_tokens"),
+        )
+    return _ProviderResponse(
+        text=text,
+        provider=expected_provider,
+        model=payload.get("model"),
+        limits=request.limits,
+        revision=payload.get("revision"),
+        observed_model=payload.get("observed_model"),
+        observed_upstream=payload.get("observed_upstream"),
+        revision_source=payload.get("revision_source"),
+        token_usage=token_usage,
+    )
+
+
+def _serialize_decision_response(
+    response: ReviewDecisionResponse,
+    *,
+    request: ReviewDecisionRequest,
+) -> tuple[dict[str, object], int]:
+    from .review_decision_contract import ReviewDecisionResponse as _DecisionResponse
+
+    if not isinstance(response, _DecisionResponse):
+        raise ReviewInputError("decision response is not cacheable")
+    response.validate(request)
+    payload: dict[str, object] = {
+        "request_sha256": response.request_sha256,
+        "provider": response.provider,
+        "requested_model": response.requested_model,
+        "actual_model": response.actual_model,
+        "actual_provider": response.actual_provider,
+        "input_tokens": response.input_tokens,
+        "output_tokens": response.output_tokens,
+        "answers": [
+            {
+                "name": ans.name,
+                "choice": ans.choice,
+                "probabilities": [[label, prob] for label, prob in ans.probabilities]
+                if ans.probabilities is not None
+                else None,
+                "confidence": ans.confidence,
+            }
+            for ans in response.answers
+        ],
+    }
+    import json
+
+    size = len(
+        json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    )
+    return payload, size
+
+
+def _validate_cached_decision_response(
+    payload: object,
+    *,
+    request: ReviewDecisionRequest,
+) -> ReviewDecisionResponse:
+    from .review_decision_contract import (
+        ReviewDecisionAnswer as _DecisionAnswer,
+    )
+    from .review_decision_contract import (
+        ReviewDecisionResponse as _DecisionResponse,
+    )
+
+    if not isinstance(payload, dict):
+        raise ReviewInputError("cached decision response is invalid")
+    raw_answers = payload.get("answers")
+    if not isinstance(raw_answers, list):
+        raise ReviewInputError("cached decision answers are invalid")
+    answers: list[_DecisionAnswer] = []
+    for item in raw_answers:
+        if not isinstance(item, dict):
+            raise ReviewInputError("cached decision answer is invalid")
+        raw_probs = item.get("probabilities")
+        probs: tuple[tuple[str, float], ...] | None = None
+        if raw_probs is not None:
+            if not isinstance(raw_probs, list) or any(
+                not isinstance(pair, (list, tuple)) or len(pair) != 2
+                for pair in raw_probs
+            ):
+                raise ReviewInputError("cached decision probabilities are invalid")
+            probs = tuple((str(label), float(prob)) for label, prob in raw_probs)
+        answers.append(
+            _DecisionAnswer(
+                name=str(item.get("name", "")),
+                choice=str(item.get("choice", "")),
+                probabilities=probs,
+                confidence=item.get("confidence"),
+            )
+        )
+    response = _DecisionResponse(
+        request_sha256=str(payload.get("request_sha256", "")),
+        provider=str(payload.get("provider", "")),
+        requested_model=str(payload.get("requested_model", "")),
+        actual_model=str(payload.get("actual_model", "")),
+        actual_provider=payload.get("actual_provider"),
+        input_tokens=payload.get("input_tokens"),
+        output_tokens=payload.get("output_tokens"),
+        answers=tuple(answers),
+    )
+    response.validate(request)
+    return response
+
+
 def dispatch_primary(
     provider: ReviewProvider,
     request: ProviderRequest,
@@ -399,66 +590,127 @@ def dispatch_primary(
     )
     if require_wire and plan.wire is None:
         raise RequestHeld("request_encoding_unavailable")
-    if plan.input_bytes > route_input_ceiling(provider, window):
+    route_ceiling = route_input_ceiling(provider, window)
+    if plan.input_bytes > route_ceiling:
         raise RequestHeld("prompt_budget")
     if plan.source_bytes != utf8_size(request.prompt, label="review prompt"):
         raise RequestHeld("request_admission_mismatch")
-    with tracker.dispatch_lock:
-        reason = tracker.admit_call(request.prompt)
-        if reason is not None:
-            raise RequestHeld(reason)
-        if (
-            max_total_input_bytes is not None
-            and tracker.charged_input_bytes + plan.input_bytes > max_total_input_bytes
-        ):
-            raise RequestHeld("prompt_budget")
-        if max_total_output_bytes is not None and (
-            tracker.response_bytes
-            + tracker.response_bytes_reserved
-            + request.max_response_bytes
-            > max_total_output_bytes
-        ):
-            raise RequestHeld("output_budget")
-        if tracker.remaining_seconds() <= 0:
-            raise RequestHeld("deadline_exceeded")
-        tracker.record_packed_request(
-            plan.source_bytes, plan.input_bytes if plan.wire is not None else None
+
+    provider_name = (
+        plan.wire.provider
+        if plan.wire is not None
+        else (getattr(provider, "name", None) or type(provider).__name__)
+    )
+    model_name = (
+        plan.wire.model
+        if plan.wire is not None
+        else (request.model or getattr(provider, "model", None) or "")
+    )
+    endpoint = (
+        plan.wire.endpoint
+        if plan.wire is not None
+        else (getattr(provider, "endpoint", "") or "")
+    )
+    payload_sha = (
+        plan.wire.digest
+        if plan.wire is not None
+        else _canonical_json_digest(
+            {
+                "prompt": request.prompt,
+                "model": model_name,
+                "json_mode": request.json_mode,
+                "max_output_tokens": request.max_output_tokens,
+                "max_response_bytes": request.max_response_bytes,
+            }
         )
-        if structural_retry:
-            tracker.structural_retries += 1
-        tracker.response_bytes_reserved += request.max_response_bytes
-    try:
-        response = complete_primary(provider, request, plan, tracker.remaining_seconds)
-    except RequestHeld:
-        raise
-    except (ProviderError, ReviewFormatError, ReviewInputError) as exc:
-        # The built-in HTTP adapters turn rejected HTTP status responses into
-        # ProviderError without reading or decoding their error body. A network
-        # failure, timeout, truncated body or unclassified wire failure does
-        # not supply this evidence, so its whole reservation remains held.
-        rejected_http = plan.wire is not None and isinstance(exc, ProviderHTTPRejected)
-        # Legacy embedded callbacks supply response text or a terminal typed
-        # exception, not a durable wire receipt. Preserve that original local
-        # correction/retry contract, never refund a chained transport error.
-        callback_no_text = (
-            legacy_callback and plan.wire is None and exc.__cause__ is None
-        )
-        if rejected_http or callback_no_text:
-            with tracker.dispatch_lock:
-                tracker.response_bytes_reserved -= request.max_response_bytes
-        raise
-    text = getattr(response, "text", None)
-    with tracker.dispatch_lock:
-        tracker.response_bytes_reserved -= request.max_response_bytes
-        if isinstance(text, str):
-            try:
-                tracker.record_response(text)
-            except ReviewInputError:
-                # Preserve direct structural correction for invalid text, but
-                # do not turn a returned malformed string into a zero charge.
-                tracker.response_bytes += len(text.encode("utf-8", "surrogatepass"))
-                raise
-    return response
+    )
+    channel_limits = ChannelLimits(
+        channel="primary_llm",
+        max_input_bytes=max(1, route_ceiling),
+        max_output_bytes=max(
+            1, min(tracker.budget.max_output_bytes, request.max_response_bytes)
+        ),
+        timeout_seconds=request.timeout_seconds,
+    )
+
+    def _admit_and_send() -> ProviderResponse:
+        with tracker.dispatch_lock:
+            reason = tracker.admit_call(request.prompt)
+            if reason is not None:
+                raise RequestHeld(reason)
+            if (
+                max_total_input_bytes is not None
+                and tracker.charged_input_bytes + plan.input_bytes
+                > max_total_input_bytes
+            ):
+                raise RequestHeld("prompt_budget")
+            if max_total_output_bytes is not None and (
+                tracker.response_bytes
+                + tracker.response_bytes_reserved
+                + request.max_response_bytes
+                > max_total_output_bytes
+            ):
+                raise RequestHeld("output_budget")
+            if tracker.remaining_seconds() <= 0:
+                raise RequestHeld("deadline_exceeded")
+            tracker.record_packed_request(
+                plan.source_bytes, plan.input_bytes if plan.wire is not None else None
+            )
+            if structural_retry:
+                tracker.structural_retries += 1
+            tracker.response_bytes_reserved += request.max_response_bytes
+        try:
+            response = complete_primary(
+                provider, request, plan, tracker.remaining_seconds
+            )
+        except RequestHeld:
+            raise
+        except (ProviderError, ReviewFormatError, ReviewInputError) as exc:
+            # The built-in HTTP adapters turn rejected HTTP status responses into
+            # ProviderError without reading or decoding their error body. A network
+            # failure, timeout, truncated body or unclassified wire failure does
+            # not supply this evidence, so its whole reservation remains held.
+            rejected_http = plan.wire is not None and isinstance(
+                exc, ProviderHTTPRejected
+            )
+            # Legacy embedded callbacks supply response text or a terminal typed
+            # exception, not a durable wire receipt. Preserve that original local
+            # correction/retry contract, never refund a chained transport error.
+            callback_no_text = (
+                legacy_callback and plan.wire is None and exc.__cause__ is None
+            )
+            if rejected_http or callback_no_text:
+                with tracker.dispatch_lock:
+                    tracker.response_bytes_reserved -= request.max_response_bytes
+            raise
+        text = getattr(response, "text", None)
+        with tracker.dispatch_lock:
+            tracker.response_bytes_reserved -= request.max_response_bytes
+            if isinstance(text, str):
+                try:
+                    tracker.record_response(text)
+                except ReviewInputError:
+                    # Preserve direct structural correction for invalid text, but
+                    # do not turn a returned malformed string into a zero charge.
+                    tracker.response_bytes += len(text.encode("utf-8", "surrogatepass"))
+                    raise
+        return response
+
+    return DEFAULT_REQUEST_GATEWAY.execute(
+        channel_limits=channel_limits,
+        provider=str(provider_name),
+        model=model_name,
+        endpoint=str(endpoint),
+        payload_sha256=payload_sha,
+        input_bytes=plan.input_bytes,
+        policy_version=PRIMARY_WIRE_ADMISSION_POLICY,
+        admit_and_send=_admit_and_send,
+        allow_cache=not legacy_callback and not structural_retry,
+        validate_cached=lambda payload: _validate_cached_primary_response(
+            payload, expected_provider=str(provider_name), request=request
+        ),
+        serialize_for_cache=_serialize_primary_response,
+    )
 
 
 def encode_decision(
@@ -503,11 +755,13 @@ def dispatch_decision(
     *,
     plan: PlannedRequest | None = None,
     require_wire: bool = False,
+    allow_cache: bool = True,
 ) -> ReviewDecisionResponse:
     """The adapter's DecisionExecution boundary owns the debit."""
     from .decision_diagnostics import DecisionReason, DecisionUnavailable
 
     window = work.remaining_input_bytes()
+    work._last_dispatch_cached = False
     try:
         if work.remaining_seconds() <= 0:
             raise RequestHeld("deadline_exceeded")
@@ -516,10 +770,45 @@ def dispatch_decision(
         )
         if require_wire and plan.wire is None:
             raise RequestHeld("request_encoding_unavailable")
-        if plan.input_bytes > route_input_ceiling(provider, min(window, plan.window)):
+        route_ceiling = route_input_ceiling(provider, min(window, plan.window))
+        if window <= 0 or plan.input_bytes > route_ceiling:
             raise RequestHeld("prompt_budget")
-        return dispatch(
-            plan, work.remaining_seconds, lambda _: provider.evaluate(request, work)
+
+        endpoint = (
+            plan.wire.endpoint
+            if plan.wire is not None
+            else (getattr(provider, "endpoint", "") or "")
+        )
+        payload_sha = plan.wire.digest if plan.wire is not None else request.digest()
+        channel_limits = ChannelLimits(
+            channel="decision_api",
+            max_input_bytes=max(1, route_ceiling),
+            max_output_bytes=max(1, work.settings.max_output_bytes),
+            timeout_seconds=max(0.001, work.settings.timeout_ms / 1000.0),
+        )
+
+        def _mark_cache_hit() -> None:
+            work._last_dispatch_cached = True
+
+        return DEFAULT_REQUEST_GATEWAY.execute(
+            channel_limits=channel_limits,
+            provider=request.provider,
+            model=request.model,
+            endpoint=str(endpoint),
+            payload_sha256=payload_sha,
+            input_bytes=plan.input_bytes,
+            policy_version=PACKING_POLICY,
+            admit_and_send=lambda: dispatch(
+                plan, work.remaining_seconds, lambda _: provider.evaluate(request, work)
+            ),
+            allow_cache=allow_cache,
+            validate_cached=lambda payload: _validate_cached_decision_response(
+                payload, request=request
+            ),
+            serialize_for_cache=lambda resp: _serialize_decision_response(
+                resp, request=request
+            ),
+            on_cache_hit=_mark_cache_hit,
         )
     except RequestHeld as exc:
         reason = {
@@ -561,24 +850,92 @@ def verify_primary(
     work: DecisionExecution,
     *,
     plan: PlannedRequest | None = None,
+    allow_cache: bool = True,
 ) -> str:
     """Run verification with one LLM debit and the original Decision work limits."""
-    plan = plan or pack_primary(provider, request, window=work.tracker.input_window())
+    window = work.tracker.input_window()
+    plan = plan or pack_primary(provider, request, window=window)
     payload = (
         plan.wire.body.decode("utf-8") if plan.wire is not None else request.prompt
     )
-    return work.execute_primary(
-        payload,
-        lambda timeout, maximum: (
-            complete_primary(
-                provider,
-                replace(
-                    request,
-                    timeout_seconds=timeout,
-                    max_response_bytes=min(request.max_response_bytes, maximum),
-                ),
-                plan,
-                work.remaining_seconds,
-            ).text
+    provider_name = (
+        plan.wire.provider
+        if plan.wire is not None
+        else (getattr(provider, "name", None) or type(provider).__name__)
+    )
+    model_name = (
+        plan.wire.model
+        if plan.wire is not None
+        else (request.model or getattr(provider, "model", None) or "")
+    )
+    endpoint = (
+        plan.wire.endpoint
+        if plan.wire is not None
+        else (getattr(provider, "endpoint", "") or "")
+    )
+    payload_sha = (
+        plan.wire.digest
+        if plan.wire is not None
+        else _canonical_json_digest(
+            {
+                "prompt": request.prompt,
+                "model": model_name,
+                "json_mode": request.json_mode,
+                "max_output_tokens": request.max_output_tokens,
+                "max_response_bytes": request.max_response_bytes,
+            }
+        )
+    )
+    max_output = min(
+        8192,
+        work.tracker.budget.max_output_bytes,
+        work.settings.max_output_bytes,
+        request.max_response_bytes,
+    )
+    channel_limits = ChannelLimits(
+        channel="decision_verify_llm",
+        max_input_bytes=max(1, route_input_ceiling(provider, window)),
+        max_output_bytes=max(1, max_output),
+        timeout_seconds=request.timeout_seconds
+        or max(0.001, work.settings.timeout_ms / 1000.0),
+    )
+
+    def _validate_cached_text(cached_payload: object) -> str:
+        if not isinstance(cached_payload, str):
+            raise ReviewInputError("cached verification response is invalid")
+        if utf8_size(cached_payload, label="provider response") > max_output:
+            raise ReviewInputError("cached verification response exceeds ceiling")
+        return cached_payload
+
+    def _serialize_text(text: str) -> tuple[str, int]:
+        if not isinstance(text, str):
+            raise ReviewInputError("verification response is not cacheable")
+        return text, utf8_size(text, label="provider response")
+
+    return DEFAULT_REQUEST_GATEWAY.execute(
+        channel_limits=channel_limits,
+        provider=str(provider_name),
+        model=model_name,
+        endpoint=str(endpoint),
+        payload_sha256=payload_sha,
+        input_bytes=plan.input_bytes,
+        policy_version=PRIMARY_WIRE_ADMISSION_POLICY,
+        admit_and_send=lambda: work.execute_primary(
+            payload,
+            lambda timeout, maximum: (
+                complete_primary(
+                    provider,
+                    replace(
+                        request,
+                        timeout_seconds=timeout,
+                        max_response_bytes=min(request.max_response_bytes, maximum),
+                    ),
+                    plan,
+                    work.remaining_seconds,
+                ).text
+            ),
         ),
+        allow_cache=allow_cache,
+        validate_cached=_validate_cached_text,
+        serialize_for_cache=_serialize_text,
     )

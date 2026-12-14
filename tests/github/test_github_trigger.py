@@ -813,12 +813,16 @@ class InlineCallerResolverTests(unittest.TestCase):
         }
         # Preserve each raw handle in the snapshot. Rewriting actual bodies to
         # @sensei would conceal which alias introduced an unexpected shape.
-        expected = legacy_expected | {
-            body.replace("@sensei", alias)
-            for body in legacy_expected
-            if "@sensei" in body
-            for alias in ("@reviewsensei", "@ReviewSensei", "@REVIEWSENSEI")
-        }
+        expected = (
+            legacy_expected
+            | {
+                body.replace("@sensei", alias)
+                for body in legacy_expected
+                if "@sensei" in body
+                for alias in ("@reviewsensei", "@ReviewSensei", "@REVIEWSENSEI")
+            }
+            | {'@reviewsensei override RS-ABCDEF --reason ""'}
+        )
         self.assertEqual(over_accepted, expected)
 
     def test_command_corpus_covers_every_maintainer_action(self):

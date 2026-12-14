@@ -43,7 +43,6 @@ from ..v6_deferred_decision import (
     build_deferred_origin_record,
     deferred_decision_prefix,
     has_defer_eligible_candidates,
-    run_deferred_decision_pass,
 )
 from ..v6_finding_history import (
     PriorFindingResolution,
@@ -2635,7 +2634,9 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                     dec_settings is not None
                     and bool(getattr(dec_settings, "enabled", False))
                     and has_defer_eligible_candidates(
-                        batch_res.decision_pass, batch_res.decision_origin_provenance
+                        batch_res.decision_pass,
+                        batch_res.decision_origin_provenance,
+                        allow_budget_or_deadline=scoped_request.review_remaining,
                     )
                 ):
                     origin_rec = build_deferred_origin_record(
@@ -2884,26 +2885,204 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                 comment_ids_by_record_id[part_rec.record_id] = pcid
                 return pcid
 
-            deferred_outcome: DeferredDecisionPassOutcome = run_deferred_decision_pass(
-                context=context,
-                plan_sha256=plan_sha256_for_deferred,
-                operation_id=scoped_request.operation_id,
-                batch_results=ordered_batch_results,
-                outputs_by_id=outputs_by_id,
-                remaining_review_calls=remaining_deferred_calls,
-                verify_deadline_ms=verify_deadline_ms,
-                now_fn=self.now_fn,
-                existing_parts=verified_deferred_parts,
-                persist_part=_persist_deferred_part,
-                on_primary_usage=record_primary_usage,
-                total_output_limit=total_output_limit,
-                primary_usage=(
-                    batch_accounting.usage
-                    if batch_accounting
-                    and not accounting_unverified
-                    and not op_calls_unknown
-                    else None
-                ),
+            def _prior_op_chronology_key(op_id: str) -> tuple[int, int, int, str]:
+                gens = [
+                    o.generation
+                    for o in collected.owners
+                    if o.operation_id == op_id and o.pr_head_sha == context.head_sha
+                ]
+                min_gen = min(gens) if gens else 0
+                op_record_ids: list[str] = [
+                    *(
+                        o.record_id
+                        for o in collected.owners
+                        if o.operation_id == op_id and o.pr_head_sha == context.head_sha
+                    ),
+                    *(
+                        p.record_id
+                        for p in collected.batch_plans
+                        if p.operation_id == op_id and p.pr_head_sha == context.head_sha
+                    ),
+                    *(
+                        m.record_id
+                        for m in collected.batch_plan_manifests
+                        if m.operation_id == op_id and m.pr_head_sha == context.head_sha
+                    ),
+                    *(
+                        out.record_id
+                        for out in outputs_by_id.values()
+                        if out.operation_id == op_id
+                    ),
+                    *(
+                        dp.record_id
+                        for dp in collected.assessment_parts
+                        if dp.operation_id == op_id
+                        and dp.pr_head_sha == context.head_sha
+                    ),
+                ]
+                cids = [
+                    comment_ids_by_record_id[rid]
+                    for rid in op_record_ids
+                    if rid in comment_ids_by_record_id
+                ]
+                return (0 if cids else 1, min_gen, min(cids) if cids else 0, op_id)
+
+            prior_source_op_candidates = {
+                out.operation_id
+                for out in outputs_by_id.values()
+                if out.operation_id != scoped_request.operation_id
+            } | {
+                dpart.operation_id
+                for dpart in collected.assessment_parts
+                if dpart.record_id.startswith("deferred-decision:")
+                and dpart.pr_head_sha == context.head_sha
+                and dpart.operation_id != scoped_request.operation_id
+            }
+            prior_source_ops = sorted(
+                prior_source_op_candidates, key=_prior_op_chronology_key
+            )
+            if scoped_request.review_remaining and prior_source_ops:
+                for prior_op in prior_source_ops:
+                    prior_prefix = deferred_decision_prefix(prior_op)
+                    prior_parts: list[ReassessmentPartRecord] = []
+                    for dpart in collected.assessment_parts:
+                        if not dpart.record_id.startswith(prior_prefix):
+                            continue
+                        dpart_cid = comment_ids_by_record_id.get(dpart.record_id)
+                        if not dpart_cid or not _exact_ledger_marker_at(
+                            collected.app_marker_comments,
+                            request=scoped_request,
+                            record=dpart,
+                            comment_id=dpart_cid,
+                        ):
+                            return (
+                                scoped_request,
+                                None,
+                                calls_started_this_run,
+                                owners,
+                                owner_cid,
+                                unresolved_results,
+                                result_parts,
+                                result_manifests,
+                                comment_ids_by_record_id,
+                                self._finalize_hold(
+                                    request=scoped_request,
+                                    guard=guard,
+                                    prior_hint=prior_hint,
+                                    blocker="v6_deferred_decision_checkpoint_unverified",
+                                    missing_evidence=(dpart.record_id,),
+                                    model_calls_started=calls_started_this_run,
+                                    operation_model_calls_total=(
+                                        None if op_calls_unknown else known_op_calls
+                                    ),
+                                    operation_model_calls_unknown=op_calls_unknown,
+                                ),
+                            )
+                        prior_parts.append(dpart)
+                    if prior_parts:
+                        prior_plan_sha = next(
+                            (
+                                out.plan_sha256
+                                for out in outputs_by_id.values()
+                                if out.operation_id == prior_op
+                            ),
+                            None,
+                        )
+                        if prior_plan_sha is None:
+                            prior_plan_info = collected.verified_plan_and_prompts(
+                                operation_id=prior_op,
+                                pr_head_sha=context.head_sha,
+                            )
+                            if prior_plan_info is not None:
+                                prior_plan_sha = prior_plan_info[1]
+                        if prior_plan_sha is None:
+                            return (
+                                scoped_request,
+                                None,
+                                calls_started_this_run,
+                                owners,
+                                owner_cid,
+                                unresolved_results,
+                                result_parts,
+                                result_manifests,
+                                comment_ids_by_record_id,
+                                self._finalize_hold(
+                                    request=scoped_request,
+                                    guard=guard,
+                                    prior_hint=prior_hint,
+                                    blocker="v6_deferred_decision_checkpoint_unverified",
+                                    missing_evidence=(prior_parts[0].record_id,),
+                                    model_calls_started=calls_started_this_run,
+                                    operation_model_calls_total=(
+                                        None if op_calls_unknown else known_op_calls
+                                    ),
+                                    operation_model_calls_unknown=op_calls_unknown,
+                                ),
+                            )
+                        replayed_prior = _facade().replay_prior_deferred_checkpoints(
+                            context=context,
+                            plan_sha256=prior_plan_sha,
+                            operation_id=prior_op,
+                            batch_results=ordered_batch_results,
+                            outputs_by_id=outputs_by_id,
+                            existing_parts=prior_parts,
+                            now_fn=self.now_fn,
+                            allow_resumed_budget_or_deadline=True,
+                        )
+                        if replayed_prior.hold_blocker is not None:
+                            if replayed_prior.hold_calls_unknown:
+                                op_calls_unknown = True
+                                pause_accounting["op_calls_unknown"] = True
+                            return (
+                                scoped_request,
+                                None,
+                                calls_started_this_run,
+                                owners,
+                                owner_cid,
+                                unresolved_results,
+                                result_parts,
+                                result_manifests,
+                                comment_ids_by_record_id,
+                                self._finalize_hold(
+                                    request=scoped_request,
+                                    guard=guard,
+                                    prior_hint=prior_hint,
+                                    blocker=replayed_prior.hold_blocker,
+                                    missing_evidence=replayed_prior.hold_missing_evidence,
+                                    model_calls_started=calls_started_this_run,
+                                    operation_model_calls_total=(
+                                        None if op_calls_unknown else known_op_calls
+                                    ),
+                                    operation_model_calls_unknown=op_calls_unknown,
+                                ),
+                            )
+                        ordered_batch_results = list(replayed_prior.batch_results)
+
+            deferred_outcome: DeferredDecisionPassOutcome = (
+                _facade().run_deferred_decision_pass(
+                    context=context,
+                    plan_sha256=plan_sha256_for_deferred,
+                    operation_id=scoped_request.operation_id,
+                    batch_results=ordered_batch_results,
+                    outputs_by_id=outputs_by_id,
+                    remaining_review_calls=remaining_deferred_calls,
+                    verify_deadline_ms=verify_deadline_ms,
+                    now_fn=self.now_fn,
+                    existing_parts=verified_deferred_parts,
+                    persist_part=_persist_deferred_part,
+                    on_primary_usage=record_primary_usage,
+                    total_output_limit=total_output_limit,
+                    primary_usage=(
+                        batch_accounting.usage
+                        if batch_accounting
+                        and not accounting_unverified
+                        and not op_calls_unknown
+                        else None
+                    ),
+                    reset_window_allowance=bool(
+                        scoped_request.review_remaining and prior_source_ops
+                    ),
+                )
             )
             if deferred_outcome.new_calls > 0:
                 calls_started_this_run += deferred_outcome.new_calls

@@ -1,0 +1,507 @@
+"""Tests for single-entry RequestExecutionGateway, channel limits, and scoped cache."""
+
+from __future__ import annotations
+
+import json
+import threading
+import unittest
+from dataclasses import replace
+
+from review_sensei.decision_configuration import DecisionConfiguration
+from review_sensei.decision_diagnostics import DecisionReason, DecisionUnavailable
+from review_sensei.decision_execution import DecisionExecution
+from review_sensei.models import (
+    DEFAULT_REVIEW_LIMITS,
+    ProviderRequest,
+    ProviderResponse,
+)
+from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+from review_sensei.request_gateway import (
+    BoundedInMemoryRequestCache,
+    ChannelLimits,
+    NullRequestCache,
+    RequestCacheEntry,
+    RequestExecutionGateway,
+    active_request_cache,
+    build_request_cache_key,
+    with_request_cache,
+)
+from review_sensei.request_packing import (
+    RequestHeld,
+    dispatch_decision,
+    dispatch_primary,
+    verify_primary,
+)
+from review_sensei.review_decision_contract import (
+    ReviewDecisionAnswer,
+    ReviewDecisionQuestion,
+    ReviewDecisionRequest,
+    ReviewDecisionResponse,
+)
+
+
+class _StubLLMProvider:
+    name = "stub-llm"
+    model = "stub-model"
+    endpoint = "https://user:secret@api.example.com/v1/chat?api_key=RAW_SECRET#frag"
+
+    def __init__(self, *, text: str = '{"comments": []}') -> None:
+        self.calls = 0
+        self.text = text
+
+    def complete(self, request: ProviderRequest) -> ProviderResponse:
+        self.calls += 1
+        return ProviderResponse(
+            text=self.text,
+            provider=self.name,
+            model=self.model,
+            limits=request.limits,
+        )
+
+
+class _StubDecisionProvider:
+    name = "openai"
+    model = "gpt-5-mini"
+    endpoint = "https://token:secret@decision.example.com/v1/eval?key=RAW#section"
+
+    def __init__(self, *, raise_exc: Exception | None = None) -> None:
+        self.calls = 0
+        self.raise_exc = raise_exc
+
+    def serialize_request(self, request: ReviewDecisionRequest) -> str:
+        return json.dumps(
+            {
+                "digest": request.digest(),
+                "questions": [q.name for q in request.questions],
+            },
+            sort_keys=True,
+        )
+
+    def evaluate(
+        self, request: ReviewDecisionRequest, execution: DecisionExecution
+    ) -> ReviewDecisionResponse:
+        self.calls += 1
+        if self.raise_exc is not None:
+            raise self.raise_exc
+        wire = self.serialize_request(request)
+        execution.execute(wire, lambda _t, _m: '{"ok": true}')
+        answers = tuple(
+            ReviewDecisionAnswer(q.name, "supported") for q in request.questions
+        )
+        return ReviewDecisionResponse(
+            request.digest(),
+            self.name,
+            self.model,
+            self.model,
+            answers,
+        )
+
+
+def _sample_decision_request(
+    question_name: str = "c1_evidence",
+) -> ReviewDecisionRequest:
+    return ReviewDecisionRequest(
+        state=json.dumps({"prompt": "verify finding"}),
+        questions=(
+            ReviewDecisionQuestion(
+                question_name,
+                "candidate",
+                "verify finding",
+                ("supported", "unsupported"),
+            ),
+        ),
+        provider="openai",
+        model="gpt-5-mini",
+    )
+
+
+class RequestGatewayTests(unittest.TestCase):
+    def test_cache_key_strips_secrets_and_isolates_channels_and_inputs(self) -> None:
+        payload_sha = "a" * 64
+        k1 = build_request_cache_key(
+            "primary_llm",
+            provider="openai",
+            model="gpt-5-mini",
+            endpoint="https://user:supersecret@api.example.com:8443/v1/responses?api_key=123#frag",
+            payload_sha256=payload_sha,
+            policy_version="v1",
+        )
+        k2 = build_request_cache_key(
+            "primary_llm",
+            provider="openai",
+            model="gpt-5-mini",
+            endpoint="https://api.example.com:8443/v1/responses",
+            payload_sha256=payload_sha,
+            policy_version="v1",
+        )
+        self.assertEqual(k1.digest, k2.digest)
+        self.assertEqual(k1.endpoint, "https://api.example.com:8443/v1/responses")
+        self.assertNotIn("supersecret", k1.endpoint)
+        self.assertNotIn("123", k1.endpoint)
+
+        k_decision = build_request_cache_key(
+            "decision_api",
+            provider="openai",
+            model="gpt-5-mini",
+            endpoint="https://api.example.com:8443/v1/responses",
+            payload_sha256=payload_sha,
+            policy_version="v1",
+        )
+        k_verify = build_request_cache_key(
+            "decision_verify_llm",
+            provider="openai",
+            model="gpt-5-mini",
+            endpoint="https://api.example.com:8443/v1/responses",
+            payload_sha256=payload_sha,
+            policy_version="v1",
+        )
+        self.assertEqual(len({k1.digest, k_decision.digest, k_verify.digest}), 3)
+
+    def test_gateway_enforces_channel_limits_before_cache_and_dispatch(self) -> None:
+        cache = BoundedInMemoryRequestCache()
+        gateway = RequestExecutionGateway(cache)
+        limits = ChannelLimits(
+            channel="decision_api",
+            max_input_bytes=64,
+            max_output_bytes=128,
+            timeout_seconds=1.0,
+        )
+        called = 0
+
+        def _send() -> str:
+            nonlocal called
+            called += 1
+            return "ok"
+
+        with self.assertRaises(RequestHeld) as ctx:
+            gateway.execute(
+                channel_limits=limits,
+                provider="openai",
+                model="gpt-5-mini",
+                endpoint="https://api.example.com/eval",
+                payload_sha256="b" * 64,
+                input_bytes=65,
+                policy_version="v1",
+                admit_and_send=_send,
+            )
+        self.assertEqual(ctx.exception.diagnostic, "prompt_budget")
+        self.assertEqual(called, 0)
+
+    def test_fail_closed_on_corrupt_cross_channel_and_unvalidated_entries(self) -> None:
+        cache = BoundedInMemoryRequestCache(max_entries=8, max_total_bytes=4096)
+        gateway = RequestExecutionGateway(cache)
+        limits = ChannelLimits(
+            channel="decision_api", max_input_bytes=1024, max_output_bytes=64
+        )
+        key = build_request_cache_key(
+            "decision_api",
+            provider="openai",
+            model="gpt-5-mini",
+            endpoint="https://api.example.com/eval",
+            payload_sha256="c" * 64,
+            policy_version="v1",
+        )
+        # 1) Wrong channel on entry -> miss.
+        cache.put(
+            RequestCacheEntry(
+                key_digest=key.digest,
+                channel="primary_llm",
+                payload={"answer": "wrong-channel"},
+                response_bytes=16,
+                created_monotonic=1.0,
+            )
+        )
+        # 2) Valid key/channel, but validate_cached is None -> miss (fail closed).
+        live_calls = 0
+
+        def _send() -> dict[str, str]:
+            nonlocal live_calls
+            live_calls += 1
+            return {"answer": f"live-{live_calls}"}
+
+        res1 = gateway.execute(
+            channel_limits=limits,
+            provider="openai",
+            model="gpt-5-mini",
+            endpoint="https://api.example.com/eval",
+            payload_sha256="c" * 64,
+            input_bytes=32,
+            policy_version="v1",
+            admit_and_send=_send,
+            validate_cached=None,
+            serialize_for_cache=lambda val: (val, 16),
+        )
+        self.assertEqual(res1, {"answer": "live-1"})
+        self.assertEqual(live_calls, 1)
+
+        # 3) Stored entry present, but validate_cached raises -> treat as miss and call live.
+        def _reject(_payload: object) -> dict[str, str]:
+            raise ValueError("schema corrupt")
+
+        res2 = gateway.execute(
+            channel_limits=limits,
+            provider="openai",
+            model="gpt-5-mini",
+            endpoint="https://api.example.com/eval",
+            payload_sha256="c" * 64,
+            input_bytes=32,
+            policy_version="v1",
+            admit_and_send=_send,
+            validate_cached=_reject,
+            serialize_for_cache=lambda val: (val, 16),
+        )
+        self.assertEqual(res2, {"answer": "live-2"})
+        self.assertEqual(live_calls, 2)
+
+        # 4) Valid validator accepts cached entry without live call.
+        res3 = gateway.execute(
+            channel_limits=limits,
+            provider="openai",
+            model="gpt-5-mini",
+            endpoint="https://api.example.com/eval",
+            payload_sha256="c" * 64,
+            input_bytes=32,
+            policy_version="v1",
+            admit_and_send=_send,
+            validate_cached=lambda payload: dict(payload),
+            serialize_for_cache=lambda val: (val, 16),
+        )
+        self.assertEqual(res3, {"answer": "live-2"})
+        self.assertEqual(live_calls, 2)
+
+    def test_errors_are_never_cached_and_lru_bounds_evict_thread_safely(self) -> None:
+        cache = BoundedInMemoryRequestCache(max_entries=2, max_total_bytes=40)
+        gateway = RequestExecutionGateway(cache)
+        limits = ChannelLimits(channel="primary_llm", max_input_bytes=1024)
+
+        def _failing() -> str:
+            raise RequestHeld("rate_limited")
+
+        with self.assertRaises(RequestHeld):
+            gateway.execute(
+                channel_limits=limits,
+                provider="openai",
+                model="gpt-5-mini",
+                endpoint="https://api.example.com/chat",
+                payload_sha256="d" * 64,
+                input_bytes=10,
+                policy_version="v1",
+                admit_and_send=_failing,
+                validate_cached=lambda p: str(p),
+                serialize_for_cache=lambda s: (s, len(s)),
+            )
+        self.assertEqual(cache.stats()["entries"], 0)
+
+        # Concurrent puts enforce max_entries=2 and max_total_bytes=40.
+        def _worker(idx: int) -> None:
+            for j in range(10):
+                digest_hex = f"{(idx * 10 + j):064x}"
+                cache.put(
+                    RequestCacheEntry(
+                        key_digest=digest_hex,
+                        channel="primary_llm",
+                        payload=f"val-{idx}-{j}",
+                        response_bytes=18,
+                        created_monotonic=float(idx * 10 + j),
+                    )
+                )
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        stats = cache.stats()
+        self.assertLessEqual(stats["entries"], 2)
+        self.assertLessEqual(stats["bytes"], 40)
+
+    def test_contextvar_scope_resets_cleanly(self) -> None:
+        self.assertIsInstance(active_request_cache(), NullRequestCache)
+        scoped = BoundedInMemoryRequestCache()
+        with self.assertRaises(RuntimeError):
+            with with_request_cache(scoped):
+                self.assertIs(active_request_cache(), scoped)
+                raise RuntimeError("boom")
+        self.assertIsInstance(active_request_cache(), NullRequestCache)
+
+    def test_dispatch_primary_decision_and_verify_route_through_gateway_with_distinct_limits(
+        self,
+    ) -> None:
+        budget = ResourceBudget(
+            max_provider_calls=4, max_prompt_bytes=65_536, max_output_bytes=8_192
+        )
+        tracker = ResourceBudgetTracker(budget=budget)
+        tracker.count_decision_api_against_call_limit = False
+        primary_provider = _StubLLMProvider()
+        primary_req = ProviderRequest(
+            prompt="Review diff body",
+            model="stub-model",
+            max_prompt_bytes=4096,
+            max_response_bytes=4096,
+            limits=DEFAULT_REVIEW_LIMITS,
+        )
+
+        # Without cache scope: pass-through always calls provider.
+        r1 = dispatch_primary(primary_provider, primary_req, tracker)
+        r2 = dispatch_primary(primary_provider, primary_req, tracker)
+        self.assertEqual(r1.text, r2.text)
+        self.assertEqual(primary_provider.calls, 2)
+
+        # With scoped cache: primary_llm, decision_api, and decision_verify_llm all hit cleanly.
+        scoped_cache = BoundedInMemoryRequestCache()
+        dec_cfg = DecisionConfiguration(
+            enabled=True,
+            provider="openai",
+            model="gpt-5-mini",
+            allow_remote=True,
+            api_key_env="OPENAI_API_KEY",
+            max_input_bytes=32_768,
+            max_output_bytes=4096,
+            max_calls=6,
+        )
+        dec_tracker = ResourceBudgetTracker(
+            budget=ResourceBudget(
+                max_provider_calls=8, max_prompt_bytes=65_536, max_output_bytes=8_192
+            )
+        )
+        dec_tracker.count_decision_api_against_call_limit = False
+        work = DecisionExecution(dec_tracker, dec_cfg, 6)
+        dec_provider = _StubDecisionProvider()
+        dec_req = _sample_decision_request()
+        verify_provider = _StubLLMProvider(text="VERIFIED")
+        verify_req = replace(primary_req, prompt="Verify finding payload")
+
+        with with_request_cache(scoped_cache):
+            p1 = dispatch_primary(primary_provider, primary_req, tracker)
+            p2 = dispatch_primary(primary_provider, primary_req, tracker)
+            self.assertEqual(p1.text, p2.text)
+            self.assertEqual(primary_provider.calls, 3)
+
+            d1 = dispatch_decision(dec_provider, dec_req, work)
+            self.assertFalse(work._last_dispatch_cached)
+            d2 = dispatch_decision(dec_provider, dec_req, work)
+            self.assertTrue(work._last_dispatch_cached)
+            self.assertEqual(d1.request_sha256, d2.request_sha256)
+            self.assertEqual(dec_provider.calls, 1)
+            self.assertEqual(work.calls, 1)
+
+            # allow_cache=False bypasses cache hit (e.g. exception batch 1:1 accounting).
+            d3 = dispatch_decision(dec_provider, dec_req, work, allow_cache=False)
+            self.assertFalse(work._last_dispatch_cached)
+            self.assertEqual(d3.request_sha256, d1.request_sha256)
+            self.assertEqual(dec_provider.calls, 2)
+            self.assertEqual(work.calls, 2)
+
+            v1 = verify_primary(verify_provider, verify_req, work)
+            v2 = verify_primary(verify_provider, verify_req, work)
+            self.assertEqual(v1, "VERIFIED")
+            self.assertEqual(v2, "VERIFIED")
+            self.assertEqual(verify_provider.calls, 1)
+
+            # verify_primary allow_cache=False bypasses cache hit for call accounting.
+            v3 = verify_primary(verify_provider, verify_req, work, allow_cache=False)
+            self.assertEqual(v3, "VERIFIED")
+            self.assertEqual(verify_provider.calls, 2)
+
+            # Non-wire fallback key separates json_mode=True (default) vs json_mode=False.
+            verify_text = replace(verify_req, json_mode=False)
+            v4 = verify_primary(verify_provider, verify_text, work)
+            self.assertEqual(v4, "VERIFIED")
+            self.assertEqual(verify_provider.calls, 3)
+
+        stats = scoped_cache.stats()
+        self.assertGreaterEqual(stats["hits"], 3)
+        self.assertEqual(stats["entries"], 4)
+
+    def test_verification_callers_disable_gateway_cache_for_charge_accounting(
+        self,
+    ) -> None:
+        from review_sensei.models import ReviewComment
+        from review_sensei.request_packing import pack_primary
+        from review_sensei.review_verification import (
+            VerificationRequest,
+            execute_verification,
+        )
+
+        budget = ResourceBudget(
+            max_provider_calls=4, max_prompt_bytes=65_536, max_output_bytes=8_192
+        )
+        tracker = ResourceBudgetTracker(budget=budget)
+        cfg = DecisionConfiguration(
+            enabled=True,
+            provider="openai",
+            model="gpt-5-mini",
+            allow_remote=True,
+            api_key_env="OPENAI_API_KEY",
+            max_calls=4,
+        )
+        work = DecisionExecution(tracker, cfg, 4)
+        verify_provider = _StubLLMProvider(
+            text=json.dumps(
+                {
+                    "c0000": {
+                        "outcome": "supported",
+                        "evidence_sha256": ["a" * 64],
+                    }
+                }
+            )
+        )
+        req = ProviderRequest(
+            prompt='{"candidates": []}',
+            model="stub-model",
+            max_prompt_bytes=4096,
+            max_response_bytes=4096,
+            limits=DEFAULT_REVIEW_LIMITS,
+        )
+        pkt = {
+            "candidate_id": "c0000",
+            "comment": ReviewComment("src/a.py", 1, "Issue", blocking=True),
+            "evidence": [{"sha256": "a" * 64}],
+        }
+        vitem1 = VerificationRequest(
+            candidates=(pkt,),
+            request=req,
+            plan=pack_primary(verify_provider, req, window=4096),
+        )
+        vitem2 = VerificationRequest(
+            candidates=(pkt,),
+            request=req,
+            plan=pack_primary(verify_provider, req, window=4096),
+        )
+        records = {"c0000": {"status": "assessed", "action": "verify_further"}}
+        with with_request_cache(BoundedInMemoryRequestCache()):
+            self.assertIsNone(
+                execute_verification(vitem1, verify_provider, work, records)
+            )
+            self.assertIsNone(
+                execute_verification(vitem2, verify_provider, work, records)
+            )
+        self.assertEqual(verify_provider.calls, 2)
+        self.assertEqual(work.calls, 2)
+
+    def test_decision_api_failure_is_never_cached(self) -> None:
+        scoped_cache = BoundedInMemoryRequestCache()
+        dec_cfg = DecisionConfiguration(
+            enabled=True,
+            provider="openai",
+            model="gpt-5-mini",
+            allow_remote=True,
+            api_key_env="OPENAI_API_KEY",
+            max_calls=2,
+        )
+        fail_tracker = ResourceBudgetTracker(
+            budget=ResourceBudget(max_provider_calls=4),
+        )
+        fail_tracker.count_decision_api_against_call_limit = False
+        work = DecisionExecution(fail_tracker, dec_cfg, 4)
+        failing = _StubDecisionProvider(
+            raise_exc=DecisionUnavailable(DecisionReason.TRANSPORT_ERROR, "boom")
+        )
+        req = _sample_decision_request("c_err")
+        with with_request_cache(scoped_cache), self.assertRaises(DecisionUnavailable):
+            dispatch_decision(failing, req, work)
+        self.assertEqual(scoped_cache.stats()["entries"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

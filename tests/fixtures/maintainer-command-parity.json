@@ -218,5 +218,10 @@
   {"body": "@reviewsensei accept-coverage-uncertainty --reason remaining slices manually audited", "accepted": true},
   {"body": "@sensei review accept-coverage-uncertainty --reason large generated protobuf diff", "accepted": true},
   {"body": "> @reviewsensei accept-coverage-uncertainty --reason quoted example", "accepted": false},
-  {"body": "@reviewsensei accept-coverage-uncertainty", "accepted": false}
+  {"body": "@reviewsensei accept-coverage-uncertainty", "accepted": false},
+  {"body": "@reviewsensei override RS-ABCDEF --reason mitigated in caller", "accepted": true, "references": ["RS-ABCDEF"]},
+  {"body": "@sensei override RS-ABCDEF acceptable risk --reason \"accepted after review\"", "accepted": true, "references": ["RS-ABCDEF"]},
+  {"body": "@reviewsensei override RS-AAAAAA, RS-BBBBBB acceptable risk --reason tracked in follow-up", "accepted": true, "references": ["RS-AAAAAA", "RS-BBBBBB"]},
+  {"body": "@reviewsensei override RS-ABCDEF --reason \"\"", "accepted": false},
+  {"body": "@reviewsensei override RS-ABCDEF --reason \u2003", "accepted": false}
 ]

@@ -168,7 +168,7 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
                 )
                 self.assertEqual(canonical_decision_receipt(legacy), legacy)
 
-    def test_scope_and_merge_propagate_candidate_loss(self):
+    def test_scope_and_merge_distinguish_deterministic_pruning_from_drift(self):
         fixture = decision_engine.ReviewDecisionEngineTests()
         origin = (
             fixture.service(ReviewFixture(), DecisionFixture())
@@ -181,25 +181,34 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
         )
         scoped = scope_v6_batch_result_to_paths(origin, ("src/a.py",))
         self.assertEqual(len(scoped.comments), 1)
-        self.assertEqual(
-            scoped.decision_pass["partial_reasons"], ["candidate_inventory_changed"]
-        )
+        self.assertFalse(scoped.decision_pass["candidate_inventory_changed"])
+        self.assertEqual(scoped.decision_pass["partial_reasons"], [])
         self.assertEqual(
             canonical_decision_receipt(scoped.decision_pass), scoped.decision_pass
         )
-        kept = (
-            *scoped.decision_pass["candidates"],
-            *origin.decision_pass["candidates"],
-        )
+        kept = tuple(origin.decision_pass["candidates"])
         merged = _merge_decision_passes(
             (scoped, origin),
             kept_candidates=kept,
-            merged_comments=(*scoped.comments, *origin.comments),
+            merged_comments=origin.comments,
             merged_summary="Reviewed.",
             all_candidates=kept,
         )
-        self.assertEqual(merged["partial_reasons"], ["candidate_inventory_changed"])
+        self.assertFalse(merged["candidate_inventory_changed"])
+        self.assertEqual(merged["partial_reasons"], [])
         self.assertEqual(canonical_decision_receipt(merged), merged)
+
+        # Unaccounted loss of surviving candidates STILL fails closed.
+        drifted = _merge_decision_passes(
+            (scoped, origin),
+            kept_candidates=kept[:1],
+            merged_comments=origin.comments,
+            merged_summary="Reviewed.",
+            all_candidates=kept,
+        )
+        self.assertTrue(drifted["candidate_inventory_changed"])
+        self.assertEqual(drifted["partial_reasons"], ["candidate_inventory_changed"])
+        self.assertEqual(canonical_decision_receipt(drifted), drifted)
 
     def test_missing_primary_or_unknown_partial_is_preserved(self):
         receipt = strip_legacy_completeness(self._run().decision_pass)

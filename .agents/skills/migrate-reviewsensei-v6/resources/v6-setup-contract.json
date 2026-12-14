@@ -5,7 +5,7 @@
   "stable_installation": "exact-published-python-pair/v1",
   "caller_sha256": "5a998a6413429999db474ef2c390a26ffbe6dc888d8ab93a20a8c081c3cda499",
   "managed_predecessors": {
-    "review-sensei-review.yml": "1e2384242e4e43ee78d4eab5261808648ee476a5666e0c28a5bef2c20e24bac3",
+    "review-sensei-review.yml": "8e8207cc69f65fa65436c2d5e9a413488c1f0d4deb5194cc6373a63050e33321",
     "merge-focused-v4-caller.yml": "ce69d43119e2573853545edf90e595cda93fc0f4a018ede87aa5b604f6ab7742",
     "released-v5-keyword-rescan-caller.yml": "cea8cc8e3905d30c973a76ec42afb1e999032f63c678e8f78e208ac110e7bbaf",
     "released-v5-pre-recovery-caller.yml": "a1728c81138d371c66b2d2693c3f09972f2e305aa23d16aa7d09e53ca82d9b8f",

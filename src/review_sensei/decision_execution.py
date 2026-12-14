@@ -26,6 +26,9 @@ class DecisionExecution:
     started_ms: int = 0
     total_input_limit: int | None = None
     total_output_limit: int = MAX_TOTAL_OUTPUT_BYTES
+    _last_dispatch_cached: bool = field(
+        default=False, init=False, repr=False, compare=False
+    )
 
     # Original absolute deadline, when this is a qualified exception pass.
     # Legacy execution keeps its existing monotonic admission unchanged.

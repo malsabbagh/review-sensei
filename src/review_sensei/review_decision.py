@@ -680,9 +680,11 @@ def dispatch_exception_batch(
             raise ReviewInputError("decision candidate is not eligible for redispatch")
     refused = None
     try:
-        response = dispatch_decision(provider, decision_request, work, plan=plan)
+        response = dispatch_decision(
+            provider, decision_request, work, plan=plan, allow_cache=False
+        )
         response.validate(decision_request)
-        if work.calls != before + 1:
+        if work.calls != before + 1 and not work._last_dispatch_cached:
             raise ReviewInputError("decision adapter did not use one admitted dispatch")
     except (DecisionAnswerError, DecisionUnavailable) as exc:
         reason = exc.reason.value
@@ -796,7 +798,7 @@ def _verify_exception_once(
             request=request,
             output_tokens=512,
         )
-        raw = verify_primary(review_provider, verify_request, work)
+        raw = verify_primary(review_provider, verify_request, work, allow_cache=False)
         answer = strict_json(raw)
         proof = verify_claim_answer(
             answer,
@@ -1202,7 +1204,7 @@ def run_decisions(
         try:
             response = dispatch_decision(provider, decision_request, work, plan=packed)
             response.validate(decision_request)
-            if work.calls != before + 1:
+            if work.calls != before + 1 and not work._last_dispatch_cached:
                 raise ReviewInputError(
                     "decision adapter did not use one admitted dispatch"
                 )

@@ -2665,6 +2665,71 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
         assert other_instructions is not None
         self.assertNotIn("<prior-finding-history", other_instructions)
 
+    def test_cross_batch_structural_manifest_only_emits_for_large_prs(self) -> None:
+        inventory = (
+            {"path": "pkg/mod.py", "disposition": "text", "review_mode": "inline"},
+            {
+                "path": "pkg/mod/__init__.py",
+                "disposition": "text",
+                "review_mode": "inline",
+            },
+            {
+                "path": "pkg/new_name.py",
+                "previous_path": "pkg/old_name.py",
+                "disposition": "rename_only",
+                "review_mode": "none",
+            },
+        )
+        single_batch = V6PlannedBatch(
+            batch_id="batch-001",
+            diff_text="diff --git a/pkg/mod.py b/pkg/mod.py",
+            diff_sha256="a" * 64,
+            prompt_bytes=120,
+            paths=("pkg/mod.py", "pkg/mod/__init__.py"),
+            alias_paths=(),
+            primary_hunk_ids=("h1",),
+            parent_hunk_ids=("h1",),
+        )
+        std_block = format_batch_inventory_instructions(
+            inventory=inventory,
+            planned_batches=(single_batch,),
+            batch=single_batch,
+            batch_index=0,
+        )
+        assert std_block is not None
+        self.assertNotIn("Cross-batch structural replacements & moves", std_block)
+
+        b1 = V6PlannedBatch(
+            batch_id="batch-001",
+            diff_text="diff --git a/pkg/mod.py b/pkg/mod.py",
+            diff_sha256="b" * 64,
+            prompt_bytes=120,
+            paths=("pkg/mod.py", "pkg/old_name.py"),
+            alias_paths=(),
+            primary_hunk_ids=("h1",),
+            parent_hunk_ids=("h1",),
+        )
+        b2 = V6PlannedBatch(
+            batch_id="batch-002",
+            diff_text="diff --git a/pkg/mod/__init__.py b/pkg/mod/__init__.py",
+            diff_sha256="c" * 64,
+            prompt_bytes=120,
+            paths=("pkg/mod/__init__.py", "pkg/new_name.py"),
+            alias_paths=(),
+            primary_hunk_ids=("h2",),
+            parent_hunk_ids=("h2",),
+        )
+        large_block = format_batch_inventory_instructions(
+            inventory=inventory,
+            planned_batches=(b1, b2),
+            batch=b1,
+            batch_index=0,
+        )
+        assert large_block is not None
+        self.assertIn("Cross-batch structural replacements & moves", large_block)
+        self.assertIn("pkg/mod.py -> pkg/mod/ (1 file(s))", large_block)
+        self.assertIn("pkg/old_name.py -> pkg/new_name.py", large_block)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3364,6 +3364,41 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         self.assertFalse(alias_blk)
         self.assertFalse(alias_hum)
 
+    def test_status_comment_surfaces_partial_decision_triage_guidance(self) -> None:
+        from review_sensei_github.v6_maintainer_commands import (
+            V6MaintainerState,
+            _format_status_reply,
+            _LedgerHeadSnapshot,
+        )
+
+        snap = _LedgerHeadSnapshot(
+            head_sha=HEAD_A,
+            findings_on_head=(),
+            target_history=(),
+            targets_other_heads=(),
+            has_complete_review=False,
+            inventory_sha256="a" * 64,
+            batch_plans=(),
+            completed_batch_ids=frozenset(),
+            non_text_changes=(),
+            batch_outputs=(),
+            progress_hints=(),
+            unresolved_records=(),
+            review_statuses=("partial",),
+            excluded_manifests=0,
+            excluded_plan_manifests=0,
+            latest_decision_pass={
+                "schema_version": "2.0",
+                "status": "incomplete",
+                "primary_complete": True,
+                "partial_reasons": ["budget_exhausted"],
+            },
+        )
+        reply = _format_status_reply(snapshot=snap, state=V6MaintainerState())
+        self.assertIn("Decision triage**: incomplete (`primary_complete=true`", reply)
+        self.assertIn(f"@reviewsensei review remaining commit {HEAD_A}", reply)
+        self.assertIn("@reviewsensei accept-coverage-uncertainty --reason", reply)
+
 
 if __name__ == "__main__":
     unittest.main()
