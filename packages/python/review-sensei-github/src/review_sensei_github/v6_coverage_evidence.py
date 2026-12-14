@@ -183,8 +183,10 @@ def _inventory_in_batch_hunk_space(
     parents_by_path: dict[str, list[str]] = {}
     for hunk_id in batch_parent_hunk_ids:
         if not isinstance(hunk_id, str) or "#h" not in hunk_id:
-            continue
+            raise ReviewInputError("invalid batch parent hunk id")
         path = hunk_id.rpartition("#h")[0]
+        if not path:
+            raise ReviewInputError("invalid batch parent hunk id")
         bucket = parents_by_path.setdefault(path, [])
         if hunk_id not in bucket:
             bucket.append(hunk_id)

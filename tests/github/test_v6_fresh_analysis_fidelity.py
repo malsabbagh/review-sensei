@@ -1452,6 +1452,14 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
             )
         self.assertEqual(err.exception.diagnostic, "v6_batch_incomplete_coverage")
 
+        for bad_parents in (("src/left.py#h1", 123), ("#h1",), ("src/left.py",)):
+            with self.assertRaises(ReviewInputError):
+                build_authenticated_coverage_manifest(
+                    inventory=inventory[:1],
+                    reviewed_unit_ids=(left,),
+                    batch_parent_hunk_ids=bad_parents,  # type: ignore[arg-type]
+                )
+
     def test_compare_ordinals_use_the_per_file_batch_hunk_ids(self) -> None:
         """A later file's Compare hunk index is not the batch's per-file index."""
 
