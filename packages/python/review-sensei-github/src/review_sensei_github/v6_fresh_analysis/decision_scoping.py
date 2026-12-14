@@ -1225,24 +1225,51 @@ def _merge_batch_results(
     else:
         coverage_mode = "full"
 
-    return build_result_with_legacy_diagnostics(
-        merged_decision_pass,
-        lambda receipt: ReviewResult(
-            summary=merged_summary,
+    def build(
+        receipt: Mapping[str, object] | None,
+        *,
+        summary: str = merged_summary,
+        review_status: str = "complete" if all_complete else "partial",
+        persistence_status_value: str | None = persistence_status,
+    ) -> ReviewResult:
+        return ReviewResult(
+            summary=summary,
             comments=merged_comments_tuple,
             provider=provider_name,
             model=model_name,
             learning_proposals=sel.kept_proposals,
-            review_status="complete" if all_complete else "partial",
+            review_status=review_status,
             evidence_policy=evidence_policy,
             coverage_mode=coverage_mode,
             finding_lifecycles=sel.merged_lifecycles,
             review_verdict=merged_verdict,
             decision_pass=receipt,
-            persistence_status=persistence_status,
+            persistence_status=persistence_status_value,
             limits=limits,
-        ),
-    )
+        )
+
+    try:
+        return build_result_with_legacy_diagnostics(merged_decision_pass, build)
+    except ReviewInputError as exc:
+        if exc.diagnostic != "legacy_decision_receipt_capacity_exceeded":
+            raise
+        # Only the validated aggregate is too large. Keep all selected
+        # findings and the original per-batch receipts, never a subset of
+        # assessments that could make pending work look complete.
+        fallback_summary = bound_merged_summary(
+            sel.summaries,
+            max_bytes=limits.max_summary_bytes,
+            capacity_note=(
+                "The merged Decision receipt exceeded its byte limit. "
+                "Approval is withheld. " + capacity_note
+            ).rstrip(),
+        )
+        return build(
+            None,
+            summary=fallback_summary,
+            review_status="partial",
+            persistence_status_value="capacity-exceeded",
+        )
 
 
 def _load_trusted_configuration(policy_root: Path | None) -> ProductConfiguration:
@@ -1498,6 +1525,8 @@ def _review_result_to_unresolved_payload(
         envelope["review_verdict"] = result.review_verdict.to_dict()
     if result.decision_pass is not None:
         envelope["decision_pass"] = dict(result.decision_pass)
+    if result.persistence_status is not None:
+        envelope["persistence_status"] = result.persistence_status
     digests: list[str] = [f"diff:sha256:{diff_sha256}"]
     if binding_metadata is not None:
         for key in (
