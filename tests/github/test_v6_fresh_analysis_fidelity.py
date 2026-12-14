@@ -1460,6 +1460,78 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
                     batch_parent_hunk_ids=bad_parents,  # type: ignore[arg-type]
                 )
 
+        valid_sha = canonical_sha256(tuple(dict(row) for row in inventory[:1]))
+        dup_plan = BatchPlanRecord(
+            record_id="plan-dup",
+            operation_id="op-dup",
+            base_sha="a" * 40,
+            merge_base_sha="a" * 40,
+            pr_head_sha="c" * 40,
+            inventory_sha256=valid_sha,
+            policy_digest="b" * 64,
+            configuration_digest="d" * 64,
+            max_provider_calls=4,
+            batches=({"batch_id": "b1", "primary_hunk_ids": [left, left]},),
+        )
+        dup_plan_sha = canonical_sha256(record_to_dict(dup_plan))
+        self.assertIsNone(
+            restore_coverage_from_authenticated_records(
+                file_inventory=inventory[:1],
+                inventory_sha256=valid_sha,
+                plans=(dup_plan,),
+                outputs=(
+                    BatchOutputRecord(
+                        record_id="out-dup",
+                        operation_id="op-dup",
+                        batch_id="b1",
+                        plan_sha256=dup_plan_sha,
+                        hunk_ids_reviewed=(left,),
+                        findings=(),
+                        summary="Batch reviewed",
+                        provider="openai-compatible",
+                        model="gpt-4o-mini",
+                        review_status="complete",
+                        provider_calls=1,
+                    ),
+                ),
+            )
+        )
+        mismatched_op_plan = BatchPlanRecord(
+            record_id="plan-op",
+            operation_id="op-expected",
+            base_sha="a" * 40,
+            merge_base_sha="a" * 40,
+            pr_head_sha="c" * 40,
+            inventory_sha256=valid_sha,
+            policy_digest="b" * 64,
+            configuration_digest="d" * 64,
+            max_provider_calls=4,
+            batches=({"batch_id": "b1", "primary_hunk_ids": [left]},),
+        )
+        mismatched_op_plan_sha = canonical_sha256(record_to_dict(mismatched_op_plan))
+        self.assertIsNone(
+            restore_coverage_from_authenticated_records(
+                file_inventory=inventory[:1],
+                inventory_sha256=valid_sha,
+                plans=(mismatched_op_plan,),
+                outputs=(
+                    BatchOutputRecord(
+                        record_id="out-other-op",
+                        operation_id="op-other",
+                        batch_id="b1",
+                        plan_sha256=mismatched_op_plan_sha,
+                        hunk_ids_reviewed=(left,),
+                        findings=(),
+                        summary="Batch reviewed",
+                        provider="openai-compatible",
+                        model="gpt-4o-mini",
+                        review_status="complete",
+                        provider_calls=1,
+                    ),
+                ),
+            )
+        )
+
     def test_compare_ordinals_use_the_per_file_batch_hunk_ids(self) -> None:
         """A later file's Compare hunk index is not the batch's per-file index."""
 

@@ -117,7 +117,7 @@ def restore_coverage_from_authenticated_records(
     plan_sha = canonical_sha256(record_to_dict(plan))
     proven_by_batch: dict[str, tuple[str, ...]] = {}
     for output in outputs:
-        if output.plan_sha256 != plan_sha:
+        if output.plan_sha256 != plan_sha or output.operation_id != plan.operation_id:
             continue
         if not batch_output_has_complete_analysis_coverage(output):
             continue
@@ -227,7 +227,11 @@ def _batch_hunk_ids(plan: BatchPlanRecord, batch_id: str) -> set[str] | None:
     raw = matches[0].get("primary_hunk_ids")
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
         return None
-    if not raw or any(not isinstance(item, str) or not item for item in raw):
+    if (
+        not raw
+        or any(not isinstance(item, str) or not item for item in raw)
+        or len(set(raw)) != len(raw)
+    ):
         return None
     return set(raw)
 
