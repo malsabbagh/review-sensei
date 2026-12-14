@@ -528,6 +528,7 @@ _TARGETED_REASSESSMENT_PLAN_DIAGNOSTICS = frozenset(
 ZERO_CALL_MENTION_HOLD_REASON_CODES = frozenset(
     {
         "v6_mention_binding_invalid",
+        "v6_reassessment_context_failed",
         "v6_reassessment_target_not_pending",
         "v6_reassessment_target_ambiguous",
         "v6_reassessment_target_request_invalid",

@@ -2140,6 +2140,186 @@ class ZeroCallMentionHoldRunnerIntegrationTests(unittest.TestCase):
             any(path == "/github/v6/lease/resolve-hold" for path, _ in store_hold.calls)
         )
 
+    def test_zero_call_v6_reassessment_context_failed_reconciles_and_fails_closed_with_calls_or_intent(
+        self,
+    ) -> None:
+        slot_key = _slot_key()
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        pr.add_comment(
+            format_v6_record_marker(
+                _make_owner_record(
+                    slot_key=slot_key,
+                    operation_id=_MENTION_OP_INLINE,
+                    generation=1,
+                    lease_epoch=1,
+                    pr_head_sha=HEAD_A,
+                )
+            ),
+            is_app=True,
+        )
+        pr.add_comment(
+            format_v6_record_marker(
+                _make_mention_hold(
+                    slot_key=slot_key,
+                    operation_id=_MENTION_OP_INLINE,
+                    generation=1,
+                    lease_epoch=1,
+                    reason_code="v6_reassessment_context_failed",
+                )
+            ),
+            is_app=True,
+        )
+        engine = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                broker_app_transport=_ScriptedTransport(pr.handle_app),
+            )
+        )
+        recon = engine.reconcile_takeover_read_only(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            slot_key=slot_key,
+            old_generation=1,
+            old_lease_epoch=1,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:rescan:901",
+            current_head_sha=HEAD_A,
+            fresh_pull_request_review=False,
+        )
+        self.assertIsNone(recon.blocker)
+        self.assertEqual(recon.reconciliation_outcome, "clean_receipts")
+        self.assertEqual(recon.operation_model_calls_total, 0)
+
+        # Negative 1: retained_mention_result:after_provider_calls:1 stays fail-closed.
+        pr_paid = _SimulatedPRSurface(head_sha=HEAD_A)
+        pr_paid.add_comment(
+            format_v6_record_marker(
+                _make_owner_record(
+                    slot_key=slot_key,
+                    operation_id=_MENTION_OP_INLINE,
+                    generation=1,
+                    lease_epoch=1,
+                    pr_head_sha=HEAD_A,
+                )
+            ),
+            is_app=True,
+        )
+        pr_paid.add_comment(
+            format_v6_record_marker(
+                _make_mention_hold(
+                    slot_key=slot_key,
+                    operation_id=_MENTION_OP_INLINE,
+                    generation=1,
+                    lease_epoch=1,
+                    reason_code="v6_reassessment_context_failed",
+                    missing_evidence=(
+                        "retained_mention_result:after_provider_calls:1",
+                    ),
+                )
+            ),
+            is_app=True,
+        )
+        engine_paid = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(pr_paid.handle_wf),
+                broker_app_transport=_ScriptedTransport(pr_paid.handle_app),
+            )
+        )
+        recon_paid = engine_paid.reconcile_takeover_read_only(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            slot_key=slot_key,
+            old_generation=1,
+            old_lease_epoch=1,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:rescan:902",
+            current_head_sha=HEAD_A,
+            fresh_pull_request_review=False,
+        )
+        self.assertEqual(recon_paid.blocker, "unresolved_durable_hold")
+
+        # Negative 2: WriteIntentRecord on the held operation stays fail-closed.
+        pr_intent = _SimulatedPRSurface(head_sha=HEAD_A)
+        pr_intent.add_comment(
+            format_v6_record_marker(
+                _make_owner_record(
+                    slot_key=slot_key,
+                    operation_id=_MENTION_OP_INLINE,
+                    generation=1,
+                    lease_epoch=1,
+                    pr_head_sha=HEAD_A,
+                )
+            ),
+            is_app=True,
+        )
+        pr_intent.add_comment(
+            format_v6_record_marker(
+                WriteIntentRecord(
+                    record_id=f"intent:{_MENTION_OP_INLINE}:1",
+                    operation_id=_MENTION_OP_INLINE,
+                    effect_kind="inline_reply",
+                    payload_sha256="a" * 64,
+                    pr_head_sha=HEAD_A,
+                    writer_epoch=1,
+                    generation=1,
+                    target_location=f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/comments/456/replies",
+                    target_digest="b" * 64,
+                )
+            ),
+            is_app=True,
+        )
+        pr_intent.add_comment(
+            format_v6_record_marker(
+                _make_mention_hold(
+                    slot_key=slot_key,
+                    operation_id=_MENTION_OP_INLINE,
+                    generation=1,
+                    lease_epoch=1,
+                    reason_code="v6_reassessment_context_failed",
+                )
+            ),
+            is_app=True,
+        )
+        engine_intent = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(pr_intent.handle_wf),
+                broker_app_transport=_ScriptedTransport(pr_intent.handle_app),
+            )
+        )
+        recon_intent = engine_intent.reconcile_takeover_read_only(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            slot_key=slot_key,
+            old_generation=1,
+            old_lease_epoch=1,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:rescan:903",
+            current_head_sha=HEAD_A,
+            fresh_pull_request_review=False,
+        )
+        self.assertEqual(recon_intent.blocker, "unresolved_durable_hold")
+
 
 if __name__ == "__main__":
     unittest.main()
