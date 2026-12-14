@@ -611,30 +611,6 @@ def plan_authenticated_decision_requests(
     )
 
 
-def plan_authenticated_decision_batches(
-    packets: list[dict],
-    withheld: dict[str, DecisionReason],
-    context: dict,
-    provider: ReviewDecisionProvider,
-    work: DecisionExecution,
-    reasons: Counter[str],
-    *,
-    skipped_by_id: dict[str, str] | None = None,
-) -> Iterator[tuple[list[dict], ReviewDecisionRequest]]:
-    """Compatibility view for callers that only need the request, not its POST."""
-    for batch, request, _ in plan_authenticated_decision_requests(
-        packets,
-        withheld,
-        context,
-        provider,
-        work,
-        reasons,
-        skipped_by_id=skipped_by_id,
-        require_wire=False,
-    ):
-        yield batch, request
-
-
 def apply_decision_response_to_records(
     batch: Sequence[Mapping[str, Any]],
     response: ReviewDecisionResponse,

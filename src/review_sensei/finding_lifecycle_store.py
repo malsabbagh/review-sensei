@@ -264,23 +264,6 @@ def _inline_checkpoint_read_free(record):
     return True
 
 
-def _inline_cas_pricing_eligible(record: Any) -> bool:
-    """True when plain CAS root replacement itself performs zero evidence reads."""
-    if (
-        getattr(record, "assessment_queue", None) is not None
-        or getattr(record, "historical_assessments", None) is not None
-    ):
-        return False
-    history = getattr(record, "convergence_history", None)
-    baseline = history.get("baseline") if isinstance(history, Mapping) else None
-    if (
-        isinstance(baseline, Mapping)
-        and baseline.get("encoding") == "partitioned-json-v1"
-    ):
-        return False
-    return True
-
-
 def _caller_allocation_summary(
     ledger: Any,
     remaining: int,

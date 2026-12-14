@@ -7,8 +7,7 @@ or authority. Callbacks receive classifications only, never exception objects.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from contextvars import ContextVar
 
 from .errors import ReviewSenseiError
@@ -33,18 +32,6 @@ def exception_kind(error: BaseException) -> str:
         if isinstance(error, SystemExit)
         else "unexpected"
     )
-
-
-@contextmanager
-def observe_cli_failures(
-    observer: Callable[[str, str | None], None],
-) -> Iterator[None]:
-    """Host-owned observation only; no diagnostic value controls business work."""
-    token = _CLI_FAILURE_OBSERVER.set(observer)
-    try:
-        yield
-    finally:
-        _CLI_FAILURE_OBSERVER.reset(token)
 
 
 def notify_cli_failure(

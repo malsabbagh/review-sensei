@@ -426,37 +426,6 @@ def _override_command(
     )
 
 
-def resolve_finding_reference(reference: str, fingerprints: Sequence[str]) -> str:
-    """Resolve one displayed finding id to exactly one current fingerprint."""
-
-    if (
-        not isinstance(reference, str)
-        or _FINDING_REFERENCE.fullmatch(reference) is None
-    ):
-        raise ReviewInputError("finding id is invalid")
-    body = reference[3:] if reference.lower().startswith("rs-") else reference
-    from .presentation import assign_finding_identifiers
-
-    assigned = assign_finding_identifiers(fingerprints)
-    wanted = f"RS-{body.upper()}"
-    matches = [
-        fingerprint
-        for fingerprint, identifier in assigned.items()
-        if identifier.upper() == wanted
-    ]
-    if len(matches) == 1:
-        return matches[0]
-    exact = [
-        fingerprint
-        for fingerprint in fingerprints
-        if fingerprint.lower() == body.lower()
-        and _FINGERPRINT.fullmatch(fingerprint.lower())
-    ]
-    if len(exact) == 1:
-        return exact[0]
-    raise ReviewInputError("finding id does not match one current finding")
-
-
 def resolve_finding_identity(
     reference: str, inventory: Sequence[FindingIdentity]
 ) -> FindingIdentity:
@@ -1456,20 +1425,6 @@ def _evolve_dispositions(
     )
 
 
-def _evolve_disposition(
-    record: SessionRecord,
-    disposition: FindingDisposition,
-    *,
-    now: datetime | None,
-) -> SessionRecord:
-    return _evolve_dispositions(
-        record,
-        (disposition,),
-        head_sha=disposition.head_sha,
-        now=now,
-    )
-
-
 def _set_operator_paused(
     ledger: SessionLedger,
     identity: SessionIdentity,
@@ -1513,24 +1468,6 @@ def _append_dispositions(
         )
 
     return replace(identity, mutate, now=now)
-
-
-def _append_disposition(
-    ledger: SessionLedger,
-    identity: SessionIdentity,
-    record: SessionRecord,
-    disposition: FindingDisposition,
-    *,
-    now: datetime | None,
-) -> SessionRecord:
-    return _append_dispositions(
-        ledger,
-        identity,
-        record,
-        (disposition,),
-        head_sha=disposition.head_sha,
-        now=now,
-    )
 
 
 def disposition_honors_fingerprint(
