@@ -994,6 +994,8 @@ class _LedgerHeadSnapshot:
     excluded_plan_manifests: int
     rename_lookup_failed: bool = False
     unverified_current_batch_scope: bool = False
+    latest_decision_pass: Mapping[str, Any] | None = None
+    checkpoint_decision_incomplete: bool = False
 
     @property
     def manifest_warning(self) -> str:
@@ -1415,6 +1417,7 @@ def _collect_ledger_snapshot(
                 current=is_current,
             )
 
+    latest_decision_pass: Mapping[str, Any] | None = None
     for u in unresolved_all:
         for entry in u.findings_payload:
             if not isinstance(entry, Mapping):
@@ -1424,6 +1427,9 @@ def _collect_ledger_snapshot(
                     rs = entry.get("review_status")
                     if isinstance(rs, str) and rs.strip():
                         review_statuses.append(rs.strip())
+                    raw_dp = entry.get("decision_pass")
+                    if isinstance(raw_dp, Mapping):
+                        latest_decision_pass = dict(raw_dp)
                     if inventory_sha256 is None and isinstance(
                         entry.get("inventory_sha256"), str
                     ):
@@ -1534,6 +1540,16 @@ def _collect_ledger_snapshot(
         excluded_plan_manifests=plan_history.count(None),
         rename_lookup_failed=rename_lookup_failed,
         unverified_current_batch_scope=unverified_current_batch_scope,
+        latest_decision_pass=latest_decision_pass,
+        checkpoint_decision_incomplete=(
+            latest_result is None
+            and not unverified_current_batch_scope
+            and any(
+                isinstance(out.decision_pass, Mapping)
+                and out.decision_pass.get("status") == "incomplete"
+                for out in current_checkpoints.values()
+            )
+        ),
     )
 
 
@@ -1767,6 +1783,32 @@ def _format_status_reply(
     if not coverage_acc:
         if guidance := unsupported_hunk_guidance(snapshot.non_text_changes):
             lines.extend(["", guidance])
+    dp = snapshot.latest_decision_pass
+    result_decision_incomplete = (
+        bool(snapshot.review_statuses)
+        and snapshot.review_statuses[-1] == "partial"
+        and isinstance(dp, Mapping)
+        and dp.get("status") == "incomplete"
+    )
+    if result_decision_incomplete or snapshot.checkpoint_decision_incomplete:
+        primary_complete = (
+            isinstance(dp, Mapping) and dp.get("primary_complete") is True
+            if result_decision_incomplete
+            else total_batches > 0 and completed_batches == total_batches
+        )
+        if primary_complete:
+            lines.append(
+                "- **Decision triage**: incomplete (`primary_complete=true`; primary code review finished)"
+            )
+        else:
+            lines.append("- **Decision triage**: incomplete")
+        if not coverage_acc:
+            lines.append(
+                f"- **Next steps**: Comment `@reviewsensei review remaining commit {snapshot.head_sha}` "
+                "to resume remaining decision checks, or resolve/override open findings "
+                '(`@reviewsensei override <id> --reason "..."`) and '
+                '`@reviewsensei accept-coverage-uncertainty --reason "..."`.'
+            )
     if latest_hint is not None:
         lines.append(
             f"- **Recovery phase**: `{escape_markdown_text(phase_text)}` "

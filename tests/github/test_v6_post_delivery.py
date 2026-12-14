@@ -4428,6 +4428,119 @@ class V6PostDeliveryTests(unittest.TestCase):
         self.assertEqual(proofs[0].proof_kind, "pre_dispatch_terminal_abort")
         self.assertEqual(proofs[0].diagnostic, "v6_pr_head_mismatch")
 
+    def test_partial_decision_check_summary_guidance_and_fail_closed_approval(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_finding_targets import FindingTargets
+        from review_sensei_github.v6_post_delivery import (
+            _PreparedReview,
+            _publish_check_run,
+        )
+
+        from review_sensei.decision_provider import digest as decision_digest
+
+        captured_checks: list[dict[str, Any]] = []
+
+        class _NativeCheckStub:
+            def reconcile(
+                self, payload: dict[str, Any]
+            ) -> tuple[int, str, tuple[str, ...]]:
+                captured_checks.append(payload)
+                return 9101, str(payload["conclusion"]), ()
+
+        inv_sha = decision_digest([])
+        partial_dp_result = ReviewResult(
+            summary="Reviewed code.",
+            comments=(),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="partial",
+            decision_pass={
+                "schema_version": "2.0",
+                "status": "incomplete",
+                "primary_complete": True,
+                "candidates": [],
+                "calls": 1,
+                "input_bytes": 100,
+                "output_bytes": 50,
+                "output_reserved": 0,
+                "elapsed_ms": 10,
+                "verification_called": False,
+                "models": [],
+                "provider": "cloud-ollama",
+                "model": "clef",
+                "policy_digest": "a" * 64,
+                "input_sha256": decision_digest(
+                    {"summary": "Reviewed code.", "comments": []}
+                ),
+                "inventory_sha256": inv_sha,
+                "head_sha": HEAD_A,
+                "evidence_fetch_calls": 0,
+                "evidence_fetch_bytes": 0,
+                "unprocessed_reasons": {},
+            },
+        )
+        prepared = _PreparedReview(
+            result=partial_dp_result,
+            targets=FindingTargets(()),
+            has_envelope=True,
+            inventory_sha256=inv_sha,
+        )
+        check_id, conclusion, diags = _publish_check_run(
+            native=_NativeCheckStub(),  # type: ignore[arg-type]
+            head_sha=HEAD_A,
+            outcome_status="completed",
+            recovery_outcome=None,
+            configuration=_config_with_reviews("auto-approve"),
+            review=prepared,
+            maintainer_state=None,
+        )
+        self.assertEqual(check_id, 9101)
+        self.assertEqual(conclusion, "action_required")
+        self.assertEqual(diags, ())
+        self.assertEqual(len(captured_checks), 1)
+        summary = captured_checks[0]["output"]["summary"]
+        self.assertIn(f"@reviewsensei review remaining commit {HEAD_A}", summary)
+        self.assertIn("@reviewsensei override <id> --reason", summary)
+        self.assertIn("@reviewsensei accept-coverage-uncertainty --reason", summary)
+
+        # Automated approval remains strictly fail-closed on incomplete Decision passes.
+        gh = _FakeGitHub()
+        client, _, _ = gh.client()
+        out = run_v6_post_delivery(
+            approval_writer=None,
+            dual_client=client,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish",),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-partial-dp-no-approve",
+                pr_head_sha=HEAD_A,
+                receipt=_receipt("op-partial-dp-no-approve"),
+                github_effect_id=7100,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=(
+                    {
+                        **_review_envelope(review_status="partial"),
+                        "decision_pass": partial_dp_result.decision_pass,
+                    },
+                ),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertIsNone(out.approval_review_id)
+
 
 if __name__ == "__main__":
     unittest.main()

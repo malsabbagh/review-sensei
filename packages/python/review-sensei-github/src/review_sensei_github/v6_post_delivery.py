@@ -1283,29 +1283,45 @@ def _publish_check_run(
                 required_decisions=required_decisions,
                 mixed_coverage_satisfied=mixed_satisfied,
             )
+
+        def _append_summary_hint(outcome: CheckOutcome, hint: str) -> CheckOutcome:
+            summary = outcome.summary
+            if not summary:
+                summary = hint.lstrip()
+            elif len(summary) + len(hint) <= MAX_CHECK_SUMMARY_CHARS:
+                summary = f"{summary}{hint}"
+            else:
+                avail = max(0, MAX_CHECK_SUMMARY_CHARS - len(hint))
+                summary = (
+                    f"{summary[:avail].rstrip()}{hint}" if avail else hint.lstrip()
+                )
+            return replace(outcome, summary=summary[:MAX_CHECK_SUMMARY_CHARS])
+
         if (
             review.approval_evidence_diagnostic == "v6_batch_findings_unverified"
             and check_outcome.conclusion in {"failure", "action_required"}
         ):
-            rescan_hint = (
+            check_outcome = _append_summary_hint(
+                check_outcome,
                 " Saved review evidence could not be verified "
                 "(`v6_batch_findings_unverified`, for example from an older workflow version). "
-                "Comment `@reviewsensei rescan` to run a fresh verified review on this head."
+                "Comment `@reviewsensei rescan` to run a fresh verified review on this head.",
             )
-            summary = check_outcome.summary
-            if not summary:
-                summary = rescan_hint.lstrip()
-            elif len(summary) + len(rescan_hint) <= MAX_CHECK_SUMMARY_CHARS:
-                summary = f"{summary}{rescan_hint}"
-            else:
-                avail = max(0, MAX_CHECK_SUMMARY_CHARS - len(rescan_hint))
-                summary = (
-                    f"{summary[:avail].rstrip()}{rescan_hint}"
-                    if avail
-                    else rescan_hint.lstrip()
-                )
-            check_outcome = replace(
-                check_outcome, summary=summary[:MAX_CHECK_SUMMARY_CHARS]
+        dp = effective_result.decision_pass
+        if (
+            effective_result.review_status == "partial"
+            and isinstance(dp, Mapping)
+            and dp.get("status") == "incomplete"
+            and dp.get("primary_complete") is True
+            and not cov_accepted
+            and check_outcome.conclusion in {"failure", "action_required"}
+        ):
+            check_outcome = _append_summary_hint(
+                check_outcome,
+                f" Decision triage for `{head_sha[:12]}` is incomplete (`partial`; primary code review finished). "
+                f"Comment `@reviewsensei review remaining commit {head_sha}` to resume remaining decision checks, "
+                'or resolve/override open findings (`@reviewsensei override <id> --reason "..."`) '
+                'and `@reviewsensei accept-coverage-uncertainty --reason "..."`.',
             )
     elif outcome_status == "paused" and isinstance(recovery_outcome, RecoveryPaused):
         check_outcome = _paused_check_outcome(

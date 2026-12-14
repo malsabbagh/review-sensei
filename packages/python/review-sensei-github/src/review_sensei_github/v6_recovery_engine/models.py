@@ -277,6 +277,7 @@ class TakeoverReconciliationResult:
     operation_model_calls_total: int | None = None
     operation_model_calls_unknown: bool = False
     verified_lost_write_hold_comment_id: int | None = None
+    reconciled_zero_call_mention_hold: bool = False
 
     def __post_init__(self) -> None:
         if self.reconciliation_outcome not in {
@@ -501,6 +502,14 @@ def _owner_matches_prior_analysis_hold_operation(
     return hold.operation_id == f"{prefix}:{owner.pr_head_sha[:12]}:pr_review_publish"
 
 
+_DEFERRED_DECISION_HOLD_REASON_CODES = frozenset(
+    {
+        "v6_deferred_decision_budget_exhausted",
+        "v6_deferred_decision_deadline_exceeded",
+    }
+)
+
+
 _TARGETED_REASSESSMENT_PLAN_DIAGNOSTICS = frozenset(
     {
         "v6_reassessment_target_result_unverified",
@@ -526,6 +535,7 @@ _ANALYSIS_STOP_HOLD_REASON_CODES = frozenset(
         "v6_batch_inference_failed",
         "v6_secret_in_ledger",
         "v6_event_binding_invalid",
+        "v6_mention_binding_invalid",
         "provider_failed",
         "invalid_provider_output",
         "review_provider_format_invalid",
@@ -546,6 +556,8 @@ _ANALYSIS_STOP_HOLD_REASON_CODES = frozenset(
         "host-context-output-oversized",
         "host-context-diagnostics-oversized",
         "scope-expansion-pending",
+        "v6_deferred_decision_budget_exhausted",
+        "v6_deferred_decision_deadline_exceeded",
         *(
             f"v6_batch_partial:{reason}"
             for reason in PARTIAL_BATCH_REASONS

@@ -2841,10 +2841,18 @@ class _V6TakeoverBase:
             return items
 
         unresolved_holds = []
-        prior_analysis_hold_cid = None
+        prior_analysis_hold_cid: int | None = None
+        reconciled_zero_call_mention_hold = False
         superseded_analysis_operations: set[str] = set()
         candidate_lost_write_holds: list[DurableHoldRecord] = []
         older_lost_write_holds: list[DurableHoldRecord] = []
+        same_gen_owners = [
+            o
+            for o in validated_owners
+            if o.slot_key == slot_key
+            and o.generation == effective_old_gen
+            and (old_lease_epoch is None or o.lease_epoch == old_lease_epoch)
+        ]
         for hold in holds:
             if hold.resolved_by_record_id is not None:
                 continue
@@ -2865,9 +2873,21 @@ class _V6TakeoverBase:
             ):
                 if same_generation:
                     superseded_analysis_operations.add(hold.operation_id)
-                    prior_analysis_hold_cid = collected.comment_ids_by_record_id.get(
-                        hold.record_id
-                    )
+                    cid = collected.comment_ids_by_record_id.get(hold.record_id)
+                    if cid is not None and (
+                        prior_analysis_hold_cid is None or cid > prior_analysis_hold_cid
+                    ):
+                        prior_analysis_hold_cid = cid
+                    if (
+                        hold.reason_code == "v6_mention_binding_invalid"
+                        and cid is not None
+                        and len(same_gen_owners) == 1
+                        and same_gen_owners[0].operation_id == hold.operation_id
+                        and same_gen_owners[0].pr_head_sha == hold.pr_head_sha
+                        and same_gen_owners[0].lease_epoch == hold.lease_epoch
+                        and _MENTION_EFFECT.fullmatch(hold.operation_id) is not None
+                    ):
+                        reconciled_zero_call_mention_hold = True
                 continue
             if (
                 expected_app_id is not None
@@ -3490,4 +3510,5 @@ class _V6TakeoverBase:
             operation_model_calls_total=op_calls_total,
             operation_model_calls_unknown=op_calls_unknown,
             verified_lost_write_hold_comment_id=verified_lost_write_hold_cid,
+            reconciled_zero_call_mention_hold=reconciled_zero_call_mention_hold,
         )

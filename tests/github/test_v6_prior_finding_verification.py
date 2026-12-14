@@ -86,6 +86,10 @@ from review_sensei.models import (
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker, RunOutcome
 from review_sensei.providers.decision import OllamaDecisionProvider
 from review_sensei.providers.ollama import OllamaProvider
+from review_sensei.request_gateway import (
+    BoundedInMemoryRequestCache,
+    with_request_cache,
+)
 from review_sensei.review_decision_contract import (
     ReviewDecisionAnswer,
     ReviewDecisionRequest,
@@ -3105,6 +3109,21 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             finding_instance_fingerprint(new_comment),
         )
         self.assertEqual(res_dup[dup_a.fingerprint].status, "uncertain")
+
+        # Association receipts require one admitted call per comparison even
+        # when a surrounding consumer supplies a scoped request cache.
+        repeated = _StubDecisionProvider(_same_witness)
+        ctx = _make_ctx((prior_unique,), repeated)
+        with with_request_cache(BoundedInMemoryRequestCache()):
+            for _ in range(2):
+                resolutions, calls = assess_associations(
+                    ctx, merged, {}, remaining_calls=4, timeout_seconds=10.0
+                )
+                self.assertEqual(calls, 1)
+                self.assertEqual(
+                    resolutions[prior_unique.fingerprint].status, "still_present"
+                )
+        self.assertEqual(repeated.calls, 2)
 
         # "uncertain" choice keeps finding open as uncertain.
         dp_unc = _StubDecisionProvider(lambda q, req: "uncertain")

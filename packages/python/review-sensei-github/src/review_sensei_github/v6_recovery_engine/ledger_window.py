@@ -17,6 +17,7 @@ from review_sensei.outcomes import (
 from ..v6_batch_usage import BatchAccounting
 from ..v6_deferred_decision import (
     deferred_decision_call_summary,
+    deferred_decision_prefix,
 )
 from ..v6_fresh_analysis import (
     V6_FINDING_CLASSIFICATION,
@@ -26,6 +27,7 @@ from ..v6_fresh_analysis import (
 from ..v6_pagination import (
     PaginatedRecord,
 )
+from ..v6_reassessment_parts import PartJournal
 from ..v6_reassessment_progress import is_zero_call_deferral
 from ..v6_recovery_ledger import (
     RESUMABLE_ANALYSIS_HOLD_REASON_CODES,
@@ -56,6 +58,7 @@ from ..v6_remaining_review import (
 from .models import (
     _ACCOUNTED_UNVERIFIED_BATCH_HOLD_REASONS,
     _ANALYSIS_STOP_HOLD_REASON_CODES,
+    _DEFERRED_DECISION_HOLD_REASON_CODES,
     _MENTION_EFFECT,
     _NON_ANALYSIS_HOLD_BLOCKERS,
     _RESCAN_OWNER_OPERATION_RE,
@@ -192,11 +195,17 @@ class _CollectedLedger:
             and owner.operation_id not in {hold.operation_id, operation_id}
             for owner in self.owners
         )
+        zero_call_mention_hold = (
+            hold.reason_code == "v6_mention_binding_invalid"
+            and hold.generation == generation
+            and self._zero_call_mention_binding_hold(hold)
+        )
         if (
             hold.pr_head_sha == head_sha
             and not allow_same_head_rescan
             and not same_head_resumable
             and not superseded_by_same_head_rescan
+            and not zero_call_mention_hold
         ):
             return False
         if not any(
@@ -217,6 +226,7 @@ class _CollectedLedger:
             and not allow_same_head_rescan
             and not same_head_resumable
             and not superseded_by_same_head_rescan
+            and not zero_call_mention_hold
             and not any(
                 owner.slot_key == slot_key
                 and hold.generation < owner.generation <= generation
@@ -224,6 +234,10 @@ class _CollectedLedger:
                 for owner in self.owners
             )
         ):
+            return False
+        if zero_call_mention_hold:
+            return True
+        if hold.reason_code == "v6_mention_binding_invalid":
             return False
         if hold.reason_code in _ACCOUNTED_UNVERIFIED_BATCH_HOLD_REASONS:
             return self._accounted_unverified_batch_hold(hold)
@@ -246,7 +260,10 @@ class _CollectedLedger:
             ):
                 return False
             dispatched[key] = d
-        if not dispatched:
+        if (
+            not dispatched
+            and hold.reason_code not in _DEFERRED_DECISION_HOLD_REASON_CODES
+        ):
             return False
         if len(hold.missing_evidence) == 2:
             evidence, diag_evidence = hold.missing_evidence
@@ -344,7 +361,179 @@ class _CollectedLedger:
             return evidence.startswith(
                 "missing reviewed coverage for expected hunk(s):"
             )
+        if hold.reason_code in _DEFERRED_DECISION_HOLD_REASON_CODES:
+            expected_hunks = {
+                b["batch_id"]: frozenset(b["primary_hunk_ids"]) for b in plan.batches
+            }
+            if not expected_hunks:
+                return False
+            def_charges: tuple[BatchOutputRecord | BatchAttemptRecord, ...] = (
+                *self.batch_outputs,
+                *self.batch_attempts,
+            )
+            outcomes_by_key: dict[
+                tuple[str, int], BatchOutputRecord | BatchAttemptRecord
+            ] = {}
+            for charge in def_charges:
+                if (
+                    charge.operation_id != hold.operation_id
+                    or charge.plan_sha256 != plan_sha
+                ):
+                    continue
+                key = (charge.batch_id, charge.attempt)
+                if key in outcomes_by_key and outcomes_by_key[key] != charge:
+                    return False
+                outcomes_by_key[key] = charge
+            last_dispatch: dict[str, int] = {}
+            for key in dispatched:
+                outcome = outcomes_by_key.get(key)
+                if outcome is None or outcome.batch_id not in expected_hunks:
+                    return False
+                if isinstance(outcome, BatchOutputRecord):
+                    if frozenset(outcome.hunk_ids_reviewed) != expected_hunks[
+                        outcome.batch_id
+                    ] or not _batch_output_has_complete_analysis_coverage(outcome):
+                        return False
+                elif not outcome.confirmed_analysis_stop:
+                    return False
+                last_dispatch[outcome.batch_id] = max(
+                    outcome.attempt, last_dispatch.get(outcome.batch_id, 0)
+                )
+            # A confirmed stop accounts for a paid retry, not primary coverage.
+            # Only batches not dispatched here can use a retained output instead.
+            if any(
+                not isinstance(outcomes_by_key[key], BatchOutputRecord)
+                for key in last_dispatch.items()
+            ):
+                return False
+            retained = expected_hunks.keys() - last_dispatch.keys()
+            if retained:
+                allowed_ops = {hold.operation_id} | {
+                    o.operation_id
+                    for o in self.owners
+                    if o.slot_key == slot_key
+                    and o.generation <= hold.generation
+                    and o.pr_head_sha == hold.pr_head_sha
+                }
+                covered_batches = {
+                    out.batch_id
+                    for out in self.batch_outputs
+                    if out.batch_id in retained
+                    and out.operation_id in allowed_ops
+                    and (
+                        out.operation_id != hold.operation_id
+                        or out.plan_sha256 == plan_sha
+                    )
+                    and frozenset(out.hunk_ids_reviewed) == expected_hunks[out.batch_id]
+                    and _batch_output_has_complete_analysis_coverage(out)
+                }
+                if covered_batches != retained:
+                    return False
+            _, deferred_unknown, _ = deferred_decision_call_summary(
+                self.assessment_parts, hold.operation_id
+            )
+            if deferred_unknown:
+                return False
+            def_prefix = deferred_decision_prefix(hold.operation_id)
+            if evidence.startswith(def_prefix):
+                return any(
+                    part.record_id == evidence and part.pr_head_sha == hold.pr_head_sha
+                    for part in self.assessment_parts
+                )
+            return any(
+                evidence == f"deferred_decision:{batch['batch_id']}"
+                for batch in plan.batches
+            )
         return False
+
+    def _zero_call_mention_binding_hold(self, hold: DurableHoldRecord) -> bool:
+        """Return True only when a mention binding hold is proved zero-call and zero-intent."""
+
+        op_id = hold.operation_id
+        if (
+            hold.reason_code != "v6_mention_binding_invalid"
+            or hold.resolved_by_record_id is not None
+            or _MENTION_EFFECT.fullmatch(op_id) is None
+        ):
+            return False
+        if any(
+            item.startswith(_MISSING_MENTION_AFTER_CALLS)
+            for item in hold.missing_evidence
+        ):
+            return False
+        if any(
+            other.operation_id == op_id
+            and any(
+                item.startswith(_MISSING_MENTION_AFTER_CALLS)
+                for item in other.missing_evidence
+            )
+            for other in self.holds
+        ):
+            return False
+        if hold.missing_evidence != ("retained_mention_result",):
+            return False
+        op_prefix = f"{op_id}:"
+        part_prefix = PartJournal.prefix(op_id)
+        if any(
+            i.operation_id == op_id
+            or i.operation_id.startswith(op_prefix)
+            or (i.generation is not None and i.generation == hold.generation)
+            for i in self.intents
+        ):
+            return False
+        if any(
+            r.operation_id == op_id or r.operation_id.startswith(op_prefix)
+            for r in self.receipts
+        ) or any(
+            ns.operation_id == op_id or ns.operation_id.startswith(op_prefix)
+            for ns in self.non_submissions
+        ):
+            return False
+        if any(
+            u.operation_id == op_id or u.operation_id.startswith(op_prefix)
+            for u in self.unresolved_results
+        ):
+            return False
+        if (
+            any(
+                p.operation_id == op_id or p.operation_id.startswith(op_prefix)
+                for p in self.result_parts
+            )
+            or any(
+                m.operation_id == op_id or m.operation_id.startswith(op_prefix)
+                for m in self.result_manifests
+            )
+            or any(
+                bp.operation_id == op_id or bp.operation_id.startswith(op_prefix)
+                for bp in self.batch_plans
+            )
+            or any(
+                bpp.operation_id == op_id or bpp.operation_id.startswith(op_prefix)
+                for bpp in self.batch_plan_parts
+            )
+            or any(
+                bpm.operation_id == op_id or bpm.operation_id.startswith(op_prefix)
+                for bpm in self.batch_plan_manifests
+            )
+        ):
+            return False
+        if any(
+            a.operation_id == op_id
+            or a.operation_id.startswith(op_prefix)
+            or a.record_id.startswith(part_prefix)
+            for a in self.assessment_parts
+        ):
+            return False
+        if (
+            any(
+                d.operation_id == op_id or d.generation == hold.generation
+                for d in self.batch_dispatches
+            )
+            or any(att.operation_id == op_id for att in self.batch_attempts)
+            or any(out.operation_id == op_id for out in self.batch_outputs)
+        ):
+            return False
+        return True
 
     def _accounted_unverified_batch_hold(self, hold: DurableHoldRecord) -> bool:
         """Prove the old dispatches stopped without granting credit for partial coverage."""
@@ -1110,6 +1299,16 @@ def _summarize_operation_provider_calls(
             and all(type(count) is int and count == counts[0] for count in counts)
         ):
             return counts[0], False, counts[0]
+        if (
+            not counts
+            and (
+                mention_holds := [
+                    h for h in collected.holds if h.operation_id == operation_id
+                ]
+            )
+            and all(collected._zero_call_mention_binding_hold(h) for h in mention_holds)
+        ):
+            return 0, False, 0
         if (
             counts
             or any(o.operation_id == operation_id for o in collected.owners)

@@ -112,6 +112,7 @@ class TriggerCoverageG01Tests(unittest.TestCase):
             "merge-focused-v4-caller.yml",
             "sensei-only-v5-caller.yml",
             "released-v5-keyword-rescan-caller.yml",
+            "released-v5-pre-override-reason-caller.yml",
             "released-v5-pre-recovery-caller.yml",
         ):
             with self.subTest(migrated_fixture=fixture_name):
