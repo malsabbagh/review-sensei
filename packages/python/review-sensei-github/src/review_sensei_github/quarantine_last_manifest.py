@@ -329,11 +329,12 @@ def _failed_size_data(error, document, input_bytes):
     if trace is None:
         raise error
     original_input = False
+    session_record_globals = vars(sys.modules[session.SessionRecord.__module__])
     while trace is not None:
         if (
             trace.tb_frame.f_code
             is cast(MethodType, session.SessionRecord.from_dict).__func__.__code__
-            and trace.tb_frame.f_globals is vars(session)
+            and trace.tb_frame.f_globals is session_record_globals
             and trace.tb_frame.f_locals.get("value") is document
         ):
             original_input = True
@@ -343,7 +344,7 @@ def _failed_size_data(error, document, input_bytes):
     if (
         not original_input
         or trace.tb_frame.f_code is not session.SessionRecord.__post_init__.__code__
-        or trace.tb_frame.f_globals is not vars(session)
+        or trace.tb_frame.f_globals is not session_record_globals
     ):
         raise error
     failed = trace.tb_frame.f_locals.get("self")

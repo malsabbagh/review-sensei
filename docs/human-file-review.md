@@ -176,7 +176,7 @@ Public schemas are `human-file-review.schema.json`,
 canonical paths, exact change/blob relationships, real timestamps and byte
 bounds. Tests use synthetic HTTP only, retain original budgets, exercise full
 and selected coverage, replay/invalidation and permission/content fences, and
-leave AI coverage partial. See [ADR 0077](adr/0077-explicit-human-file-review.md)
+leave AI coverage partial. See [ADR 0077](adr/archive/0077-explicit-human-file-review.md)
 for rollout and rollback.
 
 ## Mixed coverage decision
@@ -213,7 +213,7 @@ It admits the native write/readback tail before POST. Unknown responses and
 exhausted allowances remain failures; an explicit retry of the original command
 reconciles owned publications and repeats current authorization. No human
 assessment is repeated or invocation budget silently renewed. See
-[ADR 0103](adr/0103-bounded-hosted-media-confirmation.md).
+[ADR 0103](adr/archive/0103-bounded-hosted-media-confirmation.md).
 
 Nested media reads prove the shared directory from complete shallow Git trees
 and then read its bounded recursive subtree. Oversized or truncated evidence

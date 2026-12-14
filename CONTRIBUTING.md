@@ -44,8 +44,7 @@ python -m ruff format --check setup.py src tests scripts packages/python/review-
 python -m ruff check setup.py src tests scripts packages/python/review-sensei-github
 python -m mypy src packages/python/review-sensei-github/src
 python -m compileall -q src packages/python/review-sensei-github/src
-python scripts/run_checkout_tests.py --workers 4 --coverage --costs tests/fixtures/checkout-class-seconds.json --report /tmp/review-sensei-checkout-timings.json
-python -m coverage report --precision=2 --show-missing --fail-under=80
+python -m pytest -n auto --cov=review_sensei --cov-branch --cov-report=term-missing --cov-fail-under=80
 python -m build --outdir dist
 python -m build --outdir dist/github packages/python/review-sensei-github
 git diff --check
@@ -74,8 +73,8 @@ repository context, configuration, and model output as untrusted input.
 The clean-wheel check is also required for package changes. It must run outside
 the checkout so the smoke test cannot import `src/`. After building
 distributions, first install only the core wheel to check the engine boundary,
-then install the matching hosted wheel before running the packaged dist-safe suite
-extracted from the sdist:
+then install the matching hosted wheel before running the dist-safe suite from
+the checkout's `tests/` directory:
 
 ```bash
 repository_root="$PWD"
@@ -85,11 +84,7 @@ sha256sum dist/*.tar.gz dist/*.whl dist/github/*.tar.gz dist/github/*.whl
 python -m venv /tmp/review-sensei-wheel-venv
 /tmp/review-sensei-wheel-venv/bin/python -m pip install dist/*.whl
 cd /tmp
-sdist_root=/tmp/review-sensei-sdist
-rm -rf "$sdist_root"
-mkdir -p "$sdist_root"
-tar -xzf "$repository_root"/dist/*.tar.gz -C "$sdist_root"
-suite="$(printf '%s\n' "$sdist_root"/review_sensei-*/tests | head -n 1)"
+suite="$repository_root/tests"
 export REVIEWSENSEI_CHECKOUT_ROOT="$repository_root"
 export REVIEWSENSEI_DIST_SAFE_LANE=1
 /tmp/review-sensei-wheel-venv/bin/python -I -m review_sensei --help
@@ -102,11 +97,9 @@ export REVIEWSENSEI_DIST_SAFE_LANE=1
 ```
 
 The supported command, archive SHA-256 identification, required sdist entries,
-and checkout-only lane are recorded in
+excluded repository prefixes, and lane metadata are recorded in
 `tests/fixtures/distribution-contract.json`, which
-`scripts/check_sdist_contract.py` enforces against the built sdist. Declaring a
-new lane helper or fixture means editing that contract and `MANIFEST.in`; CI and
-the checkout lane tests read the contract rather than repeating the allowlist.
+`scripts/check_sdist_contract.py` enforces against the built lean sdist.
 
 Do not make the clean-wheel environment import the checkout. The import guard is
 armed by default rather than by environment variable: `review_sensei.__file__`
@@ -117,55 +110,15 @@ readable through `importlib.resources`.
 
 Broad checkout tests remain `python -m unittest discover -s tests -v`, which
 skips `tests/dist_safe` and `tests/downstream` because they are not packages;
-`tests/conftest.py` makes `pytest` skip them too, so the packaged lanes only run
-the documented way, from an unpacked sdist against an installed wheel.
+`tests/conftest.py` makes `pytest` skip them too, so the installed-wheel lanes
+only run outside the checkout against an installed wheel.
 
 Linux, macOS and Windows CI run that same discovered checkout inventory through
-`python scripts/run_checkout_tests.py --workers 4`. It partitions sorted test IDs
-into disjoint processes with intact test classes, verifies each worker loaded
-its exact inventory, and
-waits for every worker even when a test fails. Separate worker logs are replayed
-in worker order with inventory counts and exit codes so failures are attributable.
-Discovery errors, empty inventories
-and failed workers fail the lane. CI splits each lane's plan across runners
-with `--shard INDEX/COUNT`: every shard computes the same complete plan and runs
-only its own worker buckets (the controller phase runs in shard 1), and the lane
-job runs `scripts/verify_test_shards.py` to prove that the shards agreed on one
-inventory and plan, ran every bucket exactly once, accounted for every test and
-passed. Sharded plans may split a class with no class or module fixtures across
-workers. If hooks force original-root execution, shard 1 runs the original root
-and the other shards run nothing. Module/class fixtures run inside each worker;
-cross-class mutable state must not be shared. Release-preparation fixtures clone
-one precommitted, normalized source seed into independent object stores instead
-of repeatedly copying, hashing and committing the same tree. No live repository
-or production release preparation is cached. The coverage shards run the same complete inventory in four processes each with
-isolated branch-coverage data; Quality gates verifies the shards, combines every
-shard's data, and retains the 80% floor. Missing worker coverage or incomplete
-execution fails the lane.
-Measured class costs in `tests/fixtures/checkout-class-seconds.json` affect only
-scheduling; unknown classes receive a conservative per-method estimate. Refresh
-these estimates from archived per-worker timing receipts, never by excluding
-tests. Receipts include the discovered inventory hash, assigned/executed counts,
-worker exits and elapsed times. `execution_complete` records exact inventory
-execution; `coverage_ok` is null when coverage was not requested and otherwise
-records whether it combined successfully. `complete` remains their aggregate
-compatibility field. A damaged worker timing report fails the lane and is
-recorded as a per-worker `timing_error`, without hiding subprocess exit codes.
-Unreadable counts are explicit `executed: null` with empty `class_seconds`; a
-valid zero count remains distinguishable and cannot match a nonempty assignment.
-Combined checkout coverage is saved as `.coverage` in the runner working
-directory, the public handoff consumed by the next `coverage report` command.
-
-Use `scripts/refresh_checkout_costs.py` to refresh scheduling hints from a complete
-checkout timing receipt and a JSON list of currently discovered class names.
-It does not discover or run tests. The helper rejects damaged or incomplete
-accounting; failed-but-fully-executed receipts require `--allow-failing-tests`
-and are explicitly reported as failures. Such timings can understate successful
-paths and never qualify a candidate. Obsolete cost hints are reported and omitted;
-unmeasured classes remain in normal discovery with the runner's fallback estimate.
-Keep the artifact, source, platform and inventory provenance with a refresh.
-See [the November 14 runtime audit](docs/ci-runtime-audit-2026-11-14.md) for the
-current measurement limits and preserved CI contracts.
+`python -m pytest -n auto`, and Quality gates measures branch coverage with
+`python -m pytest -n auto --cov=review_sensei --cov-branch --cov-report=term-missing --cov-fail-under=80`
+(with `COVERAGE_CORE=sysmon` on Python 3.14). Installed-wheel verification runs
+`pytest -n auto` on `tests/dist_safe` with `REVIEWSENSEI_REQUIRE_INSTALLED=1`,
+which activates the `tests/conftest.py` session-start import guard.
 
 The installed v6 provider-routing check uses synthetic PRs and credentials.
 It checks the destination, model and credential on automatic and manual reviews

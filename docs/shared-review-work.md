@@ -284,7 +284,7 @@ by this implementation.
 
 Provider quality/capacity qualification, hosted pilots and any default or
 consumer rollout remain separate phases. Broader publication and recovery need
-the explicit trusted opt-ins described above. See [ADR 0067](adr/0067-shared-review-work-mechanics.md).
+the explicit trusted opt-ins described above. See [ADR 0067](adr/archive/0067-shared-review-work-mechanics.md).
 
 ## Optional hosted call reserve
 

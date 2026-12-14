@@ -100,7 +100,7 @@ Hosted `v6` runs use GitHub-governed, PR-resident recovery
 `advanced.resources` limits (`max_provider_calls`, `review_deadline_seconds`,
 `timeout_seconds`) rather than a fixed caller HTTP allowance. Legacy `v5`
 (`caller-requests-v2`) callers still honor `api_request_limit` (default `512`;
-see [the accounting decision](docs/adr/0111-caller-api-work-allowance.md)).
+see [the accounting decision](docs/adr/archive/0111-caller-api-work-allowance.md)).
 
 Select a backend on the command line when one run needs a different one:
 
@@ -235,83 +235,6 @@ The package also includes the repository contract schemas
 and [`learning-entry.schema.json`](src/review_sensei/schemas/learning-entry.schema.json)
 used by the repository contract validator. Runtime loaders remain the semantic
 authority after structural validation.
-
-## GitHub App identity
-
-Optional App-identity publication is documented in
-[`docs/github-app-auth.md`](docs/github-app-auth.md). It is a narrow
-authentication adapter for GitHub App JWTs and installation access tokens; it
-is not a hosted review service, webhook receiver, or durable delivery store.
-
-### GitHub App v6 integration (standard)
-
-The production V6 caller is
-`malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6-stable`.
-Use it once the App operator has activated the qualified stable channel. Existing
-bare `@v6` callers keep running source-built wheels from the latest qualified
-`main` commit. The two refs are promoted independently.
-Under `v6`, the pull request holds the durable review and recovery ledger
-(findings, intents, receipts, and holds; Actions artifacts remain optional)
-([ADR 0144](docs/adr/0144-github-governed-recovery.md)), bulk reads run on the
-workflow's read-only `GITHUB_TOKEN`, and GitHub mutations plus narrow `O(1)`
-checks stay behind the narrow per-PR `V6PrCoordinator` writer fence
-([ADR 0145](docs/adr/0145-v6-one-writer-per-pr-coordinator.md)), which stores
-only per-PR lease-fencing state, without fixed `v5` read/page ceilings.
-
-### GitHub App setup-v5 integration (legacy compatibility)
-
-Existing `setup-v5` callers and receipt-gated migrations continue using the
-operator-managed `v5` git tag as a legacy compatibility channel:
-`malsabbagh/review-sensei/.github/workflows/review-sensei-run.yml@v5`.
-The Worker validates the tag before writing the caller, and the Cloudflare
-broker resolves the same tag at capability exchange time and checks the
-executing workflow SHA. Moving `v5` is therefore the public cutoff action.
-The selected provider mode applies consistently to automatic pull-request
-reviews, manual reviews, learning proposals, artifacts, and authorized
-`@reviewsensei` conversations. Cloud runs use GitHub-hosted compute; local runs use
-the operator-controlled labeled self-hosted runner. Every generated write
-switch except automatic approval defaults to `false`; automatic approval
-defaults to `true` and requires automatic review and GitHub writes as separate
-gates.
-
-Cloud mode may pass the existing customer-owned `OLLAMA_API_KEY` secret by
-name (`secrets.OLLAMA_API_KEY`) to the public reusable workflow. The App
-does not create, read, persist, log, or reveal that secret value. The Worker
-broker issues a short-lived, capability-scoped installation token for each
-authorized exchange after verifying
-the signed Actions OIDC identity, exact `v5` workflow ref and runtime SHA,
-repository identity, fork status, installation, replay state, and rate limit.
-For each write operation, the workflow obtains a separate short-lived token for
-the requested capability: `review_publish` for review publication,
-`inline_reply` or `issue_reply` for replies, and `learning_write` for learning
-pull requests. The broker-issued token grants the workflow the capability to
-make the corresponding GitHub API write; Cloudflare does not perform that
-write. Review and reply capabilities grant `pull_requests: write`;
-`learning_write` additionally grants `contents: write`. A review-publication
-token cannot write repository contents.
-The proposed [repository-bound cleanup capability](docs/adr/0110-repository-bound-thread-cleanup.md)
-is separate from those ordinary grants. It is an unreleased implementation
-candidate requiring qualified broker/hosted rollout and explicit live issuance
-approval; hosted 0.3.15 does not enable it. See the
-[cleanup recovery instructions](docs/approval-recovery.md#separate-cleanup-capability-unreleased-candidate)
-before using a new capability to recover a permission denial.
-Cloudflare does not run the review engine or send prompts to the model provider;
-the GitHub Actions job performs those operations in the configured provider
-environment.
-
-During installation or migration, the Worker separately uses GitHub App
-authentication to obtain a repository-scoped installation token for the setup
-branch and pull request.
-
-Installation, reinstall, permission-acceptance, and repository-added events
-reconcile absent or older generated clients through at most one setup-v5 PR.
-Current tag-following setup-v5 is a no-op; managed v3/v4 and older generated clients are migrated
-through a setup PR, while custom, malformed, and future setup files are no-write
-cases. See [`docs/installation.md`](docs/installation.md),
-[`docs/github-app-registration.md`](docs/github-app-registration.md), and the
-proposed [`docs/adr/0025-cloud-local-feature-parity-and-conversation-reactions.md`](docs/adr/0025-cloud-local-feature-parity-and-conversation-reactions.md).
-The optional OIDC broker documented there is a hosted issuance-only backend
-that never distributes the App private key.
 
 ## Offline evaluation
 
@@ -644,7 +567,7 @@ review-sensei evaluate --mode fixture --corpus evaluation/v1/corpus.json \
   --compare-learnings --learning-root /path/to/target-branch
 ```
 
-See [ADR 0036](docs/adr/0036-learning-lifecycle-diagnostics-and-feedback.md).
+See [ADR 0036](docs/adr/archive/0036-learning-lifecycle-diagnostics-and-feedback.md).
 
 ## Local Ollama
 
@@ -716,28 +639,50 @@ network egress path for Ollama deployments.
 
 ## GitHub integration
 
+### GitHub App v6 integration (standard)
+
 Production uses the signed `v6-stable` runner
-(`.github/workflows/review-sensei-v6.yml@v6-stable`), which installs only the
-verified packages published from its executing workflow commit. Bare `v6`
-builds from source and remains supported for existing callers and integration
-testing. The legacy `setup-v5`
-caller follows the operator-managed `v5` public git tag (`@v5`), requires the
-exact core package from PyPI, and falls back to its own source only on
-package-not-found. See the
-[workflow installation contract](docs/installation.md#github-workflow-example).
-Setup creates no repository variables and
-manages 3 generated files: the caller, the uninstall workflow, and the root
-`.reviewsensei.yml` that lists the initial review settings and belongs to the
-operator from the first install on. The
-only two optional Actions overrides the product consumes are
+(`malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6-stable`),
+which installs only the verified packages published from its executing workflow
+commit. Existing bare `@v6` callers continue running source-built wheels from
+the latest qualified `main` commit; the two refs are promoted independently.
+
+Under `v6`, the pull request holds the durable review and recovery ledger
+(findings, intents, receipts, and holds; Actions artifacts remain optional)
+([ADR 0144](docs/adr/0144-github-governed-recovery.md)). Bulk reads run on the
+workflow's read-only `GITHUB_TOKEN`, while GitHub mutations and narrow `O(1)`
+checks stay behind the per-PR `V6PrCoordinator` writer fence
+([ADR 0145](docs/adr/0145-v6-one-writer-per-pr-coordinator.md)), which stores
+only per-PR lease-fencing state without fixed `v5` read/page ceilings.
+
+Optional App-identity publication is documented in
+[`docs/github-app-auth.md`](docs/github-app-auth.md): it is a narrow
+authentication adapter for GitHub App JWTs and installation access tokens, not
+a hosted review service, webhook receiver, or durable delivery store.
+
+### Legacy `@v5` / `setup-v5` compatibility
+
+Existing `setup-v5` callers and receipt-gated migrations continue using the
+operator-managed `v5` git tag as a legacy compatibility channel:
+`malsabbagh/review-sensei/.github/workflows/review-sensei-run.yml@v5` (which
+requires the exact core package from PyPI and falls back to its own source only
+on package-not-found). See [`docs/installation.md`](docs/installation.md) and
+[`docs/github-app-registration.md`](docs/github-app-registration.md) for full
+`@v5` setup, migration, and broker details.
+
+Setup creates no repository variables and manages 3 generated files: the
+caller, the uninstall workflow, and the root `.reviewsensei.yml` that lists the
+initial review settings and belongs to the operator from the first install on.
+The only two optional Actions overrides the product consumes are
 `REVIEWSENSEI_PROVIDER` (`inference.backend`) and `REVIEWSENSEI_MODEL`
 (`inference.model`); the reusable workflow maps them once from the trusted
 policy commit. Every other policy decision is a field of `.reviewsensei.yml`:
 `github.automatic_reviews` defaults to `true`, `github.writes` to `false`,
 `github.reviews` to `auto-approve`, `github.mentions` to `true`,
 `github.learning` to `disabled`, and `github.artifacts` to `none`. The App
-requests no Variables permission and never creates the customer-owned
-`OLLAMA_API_KEY` secret.
+requests no Variables permission and never creates or persists the customer-owned
+`OLLAMA_API_KEY` secret (Cloudflare does not run the review engine or send
+prompts to the model provider).
 
 The optional `review.quality` field accepts `current`, `balanced`, or
 `high-signal`. Omission keeps `current` behavior; `balanced` currently retains
@@ -827,7 +772,7 @@ or an unclassified canonical `critical`/`high` severity, blocks approval.
 Resolving a thread manually does not start GitHub Actions, so rerun the review
 workflow (or push a new head) if a manually resolved blocking root was the last
 blocker. See
-[ADR 0032](docs/adr/0032-blocking-finding-classification-for-approvals.md)
+[ADR 0032](docs/adr/archive/0032-blocking-finding-classification-for-approvals.md)
 for the criteria and rollback path.
 
 Manual review and authorized `@reviewsensei` replies use the same selected provider
@@ -877,6 +822,25 @@ its version applicability distinguishes released behavior from pending repairs.
 create a separate version artifact. See
 [installation and migration](docs/installation.md) and the reviewable
 [`setup-v5 example`](examples/github-actions/review-sensei-review.yml).
+
+### Retry a published incomplete review
+
+After resolving the cause of incomplete analysis, a maintainer can request a new
+manual workflow dispatch for the PR or comment `@reviewsensei rescan` (optionally
+`commit <current-head-sha>`). The hosted runtime verifies the current human
+authorization and publication, then admits one fresh full analysis on that same
+head. Re-running the same Actions run or delivering the same comment again does
+not authorize another attempt. A failed analysis requires a new explicit request
+and still consumes the existing per-head failure budget. A publication failure
+requires recovery of its original result and contexts.
+
+A rescan never marks policy-excluded files reviewed. If the same exclusion or
+provider limit remains, the result can remain partial and approval stays withheld.
+`review continue` unpauses; `verify` rechecks an authenticated complete current
+review without inference, but can start bounded fresh analysis otherwise. Use
+`review status` for inspection only. `review reenroll` is only for expired or
+missing sessions. Complete reviews retain ordinary duplicate suppression. See
+[ADR 0080](docs/adr/archive/0080-explicit-incomplete-review-rescans.md).
 
 ## Concurrency policy
 
@@ -930,9 +894,8 @@ python -m ruff format --check setup.py src tests scripts
 python -m ruff check setup.py src tests scripts
 python -m mypy src
 python -m compileall -q src
-python -m coverage run --source=review_sensei --branch -m unittest discover -s tests -v
-python -m coverage report --precision=2 --show-missing --fail-under=80
-python -m unittest discover -s tests -v
+python -m pytest -n auto --cov=review_sensei --cov-branch --cov-report=term-missing --cov-fail-under=80
+python -m pytest -n auto
 python -m build
 git diff --check
 review-sensei --help
@@ -950,22 +913,3 @@ Community / Managed / Enterprise boundary, see
 [`docs/ownership-and-licensing.md`](docs/ownership-and-licensing.md),
 [`TRADEMARKS.md`](TRADEMARKS.md), [`CONTRIBUTING.md`](CONTRIBUTING.md), and
 [ADR 0040](docs/adr/0040-community-managed-enterprise-boundary.md).
-
-### Retry a published incomplete review
-
-After resolving the cause of incomplete analysis, a maintainer can request a new
-manual workflow dispatch for the PR or comment `@reviewsensei rescan` (optionally
-`commit <current-head-sha>`). The hosted runtime verifies the current human
-authorization and publication, then admits one fresh full analysis on that same
-head. Re-running the same Actions run or delivering the same comment again does
-not authorize another attempt. A failed analysis requires a new explicit request
-and still consumes the existing per-head failure budget. A publication failure
-requires recovery of its original result and contexts.
-
-A rescan never marks policy-excluded files reviewed. If the same exclusion or
-provider limit remains, the result can remain partial and approval stays withheld.
-`review continue` unpauses; `verify` rechecks an authenticated complete current
-review without inference, but can start bounded fresh analysis otherwise. Use
-`review status` for inspection only. `review reenroll` is only for expired or
-missing sessions. Complete reviews retain
-ordinary duplicate suppression. See [ADR 0080](docs/adr/0080-explicit-incomplete-review-rescans.md).

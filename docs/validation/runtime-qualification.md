@@ -1,7 +1,7 @@
 # Runtime qualification binding acceptance (#115)
 
 This candidate extends base `ce18fbb46ba0eae997bbab00e8bd66423f8d7e5d`
-(PR #316). It implements [ADR 0083](../adr/0083-trusted-runtime-openrouter-qualification.md).
+(PR #316). It implements [ADR 0083](../adr/archive/0083-trusted-runtime-openrouter-qualification.md).
 All reports and HTTP in the controls are synthetic. This is deterministic API
 acceptance, not live provider or deployed qualification.
 
@@ -56,7 +56,8 @@ source compatibility (201 tests), Ruff formatting/lint, mypy (112 source files),
 JSON contracts and `git diff --check`. The new runtime boundary class has 20
 public-seam methods. The package-safe test has also run against source with the
 explicit checkout-import opt-out; that is not an installed-wheel receipt.
-The [exact-source receipt](runtime-qualification-candidate.json) binds frozen
+The historical exact-source receipt (`runtime-qualification-candidate.json`,
+purged in repository cleanup) bound frozen
 source `93fcb75653bb6c252e58ba05570f009809ab4dd5`: all 16 local gates,
 3,781 normal tests, four complete coverage workers and 82.83% coverage pass.
 The exact installed engine/adapter pass 237 distribution tests, 11 downstream

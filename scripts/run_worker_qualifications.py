@@ -32,21 +32,41 @@ QUALIFICATIONS = (
         ),
         {},
     ),
-    ("feedback", ("tests.epic238_feedback_broker_qualification",), {}),
-    ("broker-control", ("tests.epic238_broker_control_qualification",), {}),
+    ("feedback", ("tests.qualification.epic238_feedback_broker_qualification",), {}),
+    (
+        "broker-control",
+        ("tests.qualification.epic238_broker_control_qualification",),
+        {},
+    ),
     (
         "media",
         (
             "unittest",
-            "tests.test_media_cli_activation",
-            "tests.test_hosted_disposition_snapshots",
+            "tests.cli.test_media_cli_activation",
+            "tests.github.test_hosted_disposition_snapshots",
         ),
         {"REVIEWSENSEI_MEDIA_BROKER_QUALIFICATION": "1"},
     ),
-    ("initial-admission", ("tests.epic238_initial_tail_qualification",), {}),
-    ("review-caller", ("unittest", "tests.api_work_worker_qualification"), {}),
-    ("command-caller", ("unittest", "tests.action_run_worker_qualification"), {}),
-    ("v6-one-writer", ("unittest", "tests.v6_one_writer_worker_qualification"), {}),
+    (
+        "initial-admission",
+        ("tests.qualification.epic238_initial_tail_qualification",),
+        {},
+    ),
+    (
+        "review-caller",
+        ("unittest", "tests.qualification.api_work_worker_qualification"),
+        {},
+    ),
+    (
+        "command-caller",
+        ("unittest", "tests.qualification.action_run_worker_qualification"),
+        {},
+    ),
+    (
+        "v6-one-writer",
+        ("unittest", "tests.qualification.v6_one_writer_worker_qualification"),
+        {},
+    ),
 )
 
 

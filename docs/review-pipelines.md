@@ -1,11 +1,9 @@
 # Review pipelines, limits, lenses, and customization
 
 **Historical snapshot:** the diagrams and limit tables on this page describe
-`a598d4a`, not latest main or a deployed reader inventory. For the independent
-current-source claim matrix and Epic238 integration/release gaps, see the
-[architecture review](epic238-architecture-review.md), pinned to `7030520`.
-The PR236 proposal linked below was unmerged when inspected and later merged;
-its historical status and measurements are preserved separately.
+`a598d4a`, not latest main or a deployed reader inventory. The PR236 proposal
+linked below was unmerged when inspected and later merged; its historical status
+and measurements are preserved separately.
 
 This guide describes the implementation inspected at
 [`a598d4ae47892d243ce67333bcc5c182da95637a`](https://github.com/malsabbagh/review-sensei/tree/a598d4ae47892d243ce67333bcc5c182da95637a)
@@ -172,8 +170,8 @@ complete current eligibility, no required blockers/human obligations, complete
 blocking-thread lookup, applicable qualification and PR state checks. `blocking`
 and `advisory` do not auto-approve. For the design contracts, see
 [ADR 0057](adr/0057-one-check-run-as-the-single-merge-authority.md),
-[ADR 0032](adr/0032-blocking-finding-classification-for-approvals.md) and
-[ADR 0056 host facts](adr/0056-host-fact-placement-and-honest-approval-presentation.md).
+[ADR 0032](adr/archive/0032-blocking-finding-classification-for-approvals.md) and
+[ADR 0056 host facts](adr/archive/0056-host-fact-placement-and-honest-approval-presentation.md).
 Reconcile any disagreement with those decisions and the pinned runtime source
 before treating this guide as approval policy.
 Only unresolved **blocking ReviewSensei** threads enter the blocking-thread gate.

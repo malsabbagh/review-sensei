@@ -177,7 +177,7 @@ retention decision.
 ## Links
 
 - Related issue: #37
-- Related ADR: [0014 - GitHub App Setup Bootstrap](0014-github-app-setup-bootstrap.md)
+- Related ADR: [0014 - GitHub App Setup Bootstrap](archive/0014-github-app-setup-bootstrap.md)
 - Package: [`deploy/cloudflare/`](../../deploy/cloudflare/)
 - Cloudflare Workers pricing: https://developers.cloudflare.com/workers/platform/pricing/
 - Cloudflare Durable Objects pricing: https://developers.cloudflare.com/durable-objects/platform/pricing/

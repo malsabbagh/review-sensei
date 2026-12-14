@@ -49,17 +49,17 @@ class DistributionContractTests(unittest.TestCase):
             "python -I -m unittest discover -s tests/downstream -v",
         )
         lanes = contract["lanes"]
-        self.assertTrue(lanes["dist_safe"]["packaged"])
+        self.assertFalse(lanes["dist_safe"]["packaged"])
         self.assertFalse(lanes["checkout_only"]["packaged"])
         self.assertEqual(
             lanes["dist_safe"]["discover"], ["tests/dist_safe", "tests/downstream"]
         )
         self.assertIn(
-            "tests/fake_github_http.py",
+            "tests/support/fake_github_http.py",
             lanes["dist_safe"]["helpers"],
         )
         self.assertIn(
-            "tests/test_ci_policy.py",
+            "tests/workflows_and_release/test_ci_policy.py",
             lanes["checkout_only"]["modules"],
         )
         reproduction = contract["reproduction"]
@@ -72,14 +72,11 @@ class DistributionContractTests(unittest.TestCase):
         self.assertFalse(canary["secrets"])
         self.assertEqual(canary["environment"], "downstream-canary")
 
-    def test_contract_file_is_packaged_with_the_dist_safe_helpers(self) -> None:
+    def test_contract_file_is_available_with_dist_safe_helpers(self) -> None:
         self.assertTrue(CONTRACT_PATH.is_file())
         self.assertTrue((_TESTS_ROOT / "packaging_guard.py").is_file())
-        self.assertTrue((_TESTS_ROOT / "fake_github_http.py").is_file())
+        self.assertTrue((_TESTS_ROOT / "support" / "fake_github_http.py").is_file())
         self.assertTrue((_TESTS_ROOT / "downstream").is_dir())
-        if os.environ.get("REVIEWSENSEI_DIST_SAFE_LANE") == "1":
-            self.assertFalse((_TESTS_ROOT / "test_ci_policy.py").exists())
-            self.assertFalse((_TESTS_ROOT / "test_npm_distribution.py").exists())
 
     def test_import_guard_detects_checkout_src_layout(self) -> None:
         checkout = Path("/tmp/review-sensei-checkout")

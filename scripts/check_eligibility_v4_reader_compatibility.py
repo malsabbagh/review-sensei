@@ -137,7 +137,7 @@ def main() -> int:
 
     import review_sensei.models as current_core
     from review_sensei.models import ReviewResult
-    from tests.test_partitioned_eligibility_reader import Bundle
+    from tests.github.test_partitioned_eligibility_reader import Bundle
 
     assert_archived_origins(ROOT / "src", current_core)
     assert_archived_origins(

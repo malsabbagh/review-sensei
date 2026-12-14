@@ -55,7 +55,7 @@ The `evaluation_control` block retains the distinct fixture identity, full
 case inventory and every unchanged threshold. Live rows record whether work
 completed. The overall verdict requires both controls and nonempty complete
 live quality work with provider attempts. Fixture calls never enter live usage.
-See proposed [ADR 0082](adr/0082-separate-live-quality-from-deterministic-conformance.md).
+See proposed [ADR 0082](adr/archive/0082-separate-live-quality-from-deterministic-conformance.md).
 
 The corpus is a four-category regression sentinel plus an acceptable clean case
 and malformed-output rejection. It cannot establish broad model quality, and

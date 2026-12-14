@@ -60,9 +60,10 @@ def main():
     assert args.expected_version in version.stdout, version.stdout
 
     tests = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(tests / "support"))
     sys.path.insert(0, str(tests))
     spec = importlib.util.spec_from_file_location(
-        "test_openai_configuration", tests / "test_openai_configuration.py"
+        "test_openai_configuration", tests / "github" / "test_openai_configuration.py"
     )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)

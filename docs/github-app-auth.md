@@ -7,7 +7,7 @@ Python auth module is not a hosted review service, queue, webhook receiver, or
 durable delivery store. Installation-time setup bootstrap is documented
 separately in
 [`docs/github-app-registration.md`](github-app-registration.md) and
-[`docs/adr/0014-github-app-setup-bootstrap.md`](adr/0014-github-app-setup-bootstrap.md).
+[`docs/adr/0014-github-app-setup-bootstrap.md`](adr/archive/0014-github-app-setup-bootstrap.md).
 For a deployable webhook ingress, use
 [`deploy/cloudflare`](../deploy/cloudflare/README.md), which implements the
 same narrow setup boundary in the Worker runtime without a Python Container.
@@ -194,7 +194,7 @@ after authenticating an eligible unresolved App thread; only resolution and its
 bounded readback use it. Ordinary review scopes and exact returned-grant
 validation stay unchanged. Contents write also permits repository-content
 writes; it is not a thread-only GitHub grant. See
-[ADR 0110](adr/0110-repository-bound-thread-cleanup.md) for the generic scope,
+[ADR 0110](adr/archive/0110-repository-bound-thread-cleanup.md) for the generic scope,
 qualification and separate rollout/installation-acceptance gates.
 
 The `review_publish` capability covers `COMMENT`, `REQUEST_CHANGES`, and

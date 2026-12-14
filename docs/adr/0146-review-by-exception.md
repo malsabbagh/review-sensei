@@ -2,7 +2,7 @@
 
 Status: Proposed. This decision does not activate or qualify any repository.
 Date: 2026-12-07
-Extends: [ADR 0124: decision providers](0124-review-engine-decision-providers.md) and
+Extends: [ADR 0124: decision providers](archive/0124-review-engine-decision-providers.md) and
 [ADR 0144: GitHub-governed recovery](0144-github-governed-recovery.md).
 
 ## Context

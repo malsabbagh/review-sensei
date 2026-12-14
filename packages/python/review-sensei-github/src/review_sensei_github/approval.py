@@ -1028,7 +1028,9 @@ def qualification_state_for_configuration(
     cannot authorize approval.
     """
 
-    from review_sensei.openrouter_qualification import PUBLISHED_QUALIFICATION_SLICES
+    from review_sensei_github.openrouter_qualification import (
+        PUBLISHED_QUALIFICATION_SLICES,
+    )
 
     if not isinstance(provider, str) or provider.strip().lower() != "openrouter":
         return "not-required"

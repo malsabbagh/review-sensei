@@ -1,6 +1,6 @@
 # Writer Fencing, Concurrency Interleavings, and Source-Comment Lifecycle
 
-This document specifies the qualified source contracts for session-ledger writer containment (`G02`), command/event concurrency barriers (`G08`), narrow unstarted-action recovery (`G32`), and five-phase source-comment mutation handling (`G27`). See [ADR 0128](adr/0128-unconnected-recovery-authority-candidate.md) and [ADR 0132](adr/0132-writer-fencing-and-unstarted-action-recovery.md) for architectural rationale.
+This document specifies the qualified source contracts for session-ledger writer containment (`G02`), command/event concurrency barriers (`G08`), narrow unstarted-action recovery (`G32`), and five-phase source-comment mutation handling (`G27`). See [ADR 0128](adr/archive/0128-unconnected-recovery-authority-candidate.md) and [ADR 0132](adr/archive/0132-writer-fencing-and-unstarted-action-recovery.md) for architectural rationale.
 
 ## 1. Writer Containment and Stale-PATCH Fencing (`G02`)
 

@@ -23,7 +23,7 @@ from review_sensei.errors import ReviewInputError
 from review_sensei.finding_lifecycle import decode_lifecycle_state
 from review_sensei.finding_lifecycle_store import _decode_selected_lifecycle
 from tests import test_quarantine_evidence as fixtures
-from tests import test_review_run as entry
+from tests.github import test_review_run as entry
 
 
 class LifecycleOriginTests(unittest.TestCase):

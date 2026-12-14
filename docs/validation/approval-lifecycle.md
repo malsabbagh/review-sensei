@@ -69,10 +69,9 @@ rows. The lifecycle suite failed 17 of 30 result rows (failing subcases are
 individual rows): the release lacks the required-decision check behavior,
 generated-file mixed coverage behavior and five-disposition ledger reader
 compatibility present in merged PR308. These are preserved failures, not expected
-failures or skips. Exact distribution hashes and suite totals are in
-[published-0.7.1-lifecycle.json](published-0.7.1-lifecycle.json).
-No claim is made that unpublished changes work in that release. Future release
-qualification runs the same assertions against its own exact versions.
+failures or skips. The original `published-0.7.1-lifecycle.json` snapshot was
+removed during repository cleanup; future release qualification runs the same
+assertions against its own exact versions.
 
 ## Candidate execution and local scheduling evidence
 

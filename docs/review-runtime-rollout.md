@@ -21,7 +21,7 @@ request before using this admission result for a different source identity.
 
 ## Next-release publication policy
 
-For the next release, [ADR 0095](adr/0095-pypi-qualified-major-channel.md) and
+For the next release, [ADR 0095](adr/archive/0095-pypi-qualified-major-channel.md) and
 [the PyPI promotion runbook](releasing.md#pypi-publication-and-v5-promotion)
 supersede this dated plan’s all-channel prerequisites. For current preparation,
 signing and Python publication, apply the Python/platform CI and registry

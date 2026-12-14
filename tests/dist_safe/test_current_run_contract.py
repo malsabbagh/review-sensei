@@ -240,4 +240,19 @@ def setUpModule():
             side_effect=AssertionError("live network forbidden"),
         )
     )
-    unittest.enterModuleContext(patch.dict(os.environ, {"PYTHONPATH": str(_TESTS)}))
+    unittest.enterModuleContext(
+        patch.dict(
+            os.environ,
+            {
+                "PYTHONPATH": os.pathsep.join(
+                    [
+                        str(_TESTS),
+                        str(_TESTS / "support"),
+                        str(_TESTS / "github"),
+                        str(_TESTS / "cli"),
+                        str(_TESTS / "core"),
+                    ]
+                )
+            },
+        )
+    )

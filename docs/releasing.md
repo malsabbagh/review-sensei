@@ -14,7 +14,7 @@ Both qualify the prepared receipt, signed tag object, exact source/CI and
 their channel’s required checks. The npm publisher also checks all six manifests
 against the signed core version. The hosted adapter retains its independent version
 and `release-github.yml` / `pypi-github` identity. There is no new dispatcher,
-App permission or signing credential. See [ADR 0100](adr/0100-independent-release-channel-runs.md).
+App permission or signing credential. See [ADR 0100](adr/archive/0100-independent-release-channel-runs.md).
 
 This process applies only to newly prepared releases containing the split.
 Existing signed tags retain their original workflows. Package publication and
@@ -96,13 +96,13 @@ version. Preparation emits an empty `engine_tag` and only the hosted tag;
 core/npm manifests stay unchanged and no npm tag push occurs. Qualification
 binds core and hosted artifacts to their own signed sources. The hosted source
 equals the workflow source; reusing an older core requires the conservative
-recognized build-input proof in [ADR 0105](adr/0105-hosted-only-python-release-sources.md).
+recognized build-input proof in [ADR 0105](adr/archive/0105-hosted-only-python-release-sources.md).
 Changed core inputs or an unrecognized build graph hold this path rather than
 silently substituting unpublished fallback code. Recover a failed later job
 with its existing prepared receipt/original run; do not prepare another version
 solely to avoid a retry or source mismatch.
 
-The next-release policy in [ADR 0095](adr/0095-pypi-qualified-major-channel.md)
+The next-release policy in [ADR 0095](adr/archive/0095-pypi-qualified-major-channel.md)
 requires verified publication of both `review-sensei` and `review-sensei-github`
 before v5 qualifies. It does not change the active 0.8.4 / 0.3.4 release or its
 promotion procedure. Merge and exact-head CI precede the next prepared release;
@@ -191,7 +191,7 @@ No rebuild, overwrite, replacement artifact or moved tag repairs partial npm.
 
 ### Published npm consumer verification
 
-Future signed releases containing [Proposed ADR 0104](adr/0104-published-npm-consumer-verification.md)
+Future signed releases containing [Proposed ADR 0104](adr/archive/0104-published-npm-consumer-verification.md)
 add a separate read-only `verify-published` matrix after `qualify-source` and
 `publish-npm`. Its checks are named `Verify published npm consumer (TARGET)` for
 `linux-x64-gnu`, `linux-arm64-gnu`, `darwin-x64`, `darwin-arm64` and `win32-x64`.
@@ -478,7 +478,7 @@ frozen release candidate and use an already-authorized existing PR when availabl
    its nonempty `engine_tag` and `github_tag`. A hosted-only handoff retains the
    existing core/npm versions; paired handoffs still check both selected releases.
    Empty selections, unavailable/conflicting registry evidence and final main/CI
-   drift refuse signing. App permissions are unchanged. See [ADR 0071](adr/0071-generated-release-notes.md).
+   drift refuse signing. App permissions are unchanged. See [ADR 0071](adr/archive/0071-generated-release-notes.md).
    Historical examples outside markers and the `@v5` channel stay unchanged.
    `PAYLOAD_PATHS` in `scripts/prepare_release.py` lists the complete allowlist.
    Runtime source, configs, tests, workflows, credentials and protection policy

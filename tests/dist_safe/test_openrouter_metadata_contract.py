@@ -20,15 +20,16 @@ from packaging_guard import assert_distribution_import  # noqa: E402
 
 assert_distribution_import()
 
-from review_sensei import ProviderRequest, ProviderTokenUsage  # noqa: E402
-from review_sensei.cli import main  # noqa: E402
-from review_sensei.errors import ReviewInputError  # noqa: E402
-from review_sensei.evaluation import load_corpus  # noqa: E402
-from review_sensei.openrouter_qualification import (  # noqa: E402
+from review_sensei_github.openrouter_qualification import (  # noqa: E402
     CURRENT_HOSTED_OPENROUTER_QUALIFICATION_TARGET,
     load_supported_openrouter_qualification,
     qualification_record_from_reports,
 )
+
+from review_sensei import ProviderRequest, ProviderTokenUsage  # noqa: E402
+from review_sensei.cli import main  # noqa: E402
+from review_sensei.errors import ReviewInputError  # noqa: E402
+from review_sensei.evaluation import load_corpus  # noqa: E402
 from review_sensei.provider_config import hosted_openrouter_upstream  # noqa: E402
 from review_sensei.providers.openrouter import (  # noqa: E402
     OpenRouterProvider,

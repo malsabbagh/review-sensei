@@ -103,7 +103,6 @@ readback or an explicit durable hold at every interruption point.
 Relevant source fixtures include `test_no_transaction_abort_g29`,
 `test_review_run`, `test_ordinary_native_recovery_cold`,
 `test_ordinary_native_recovery_crash`, `test_historical_recovery_matrix_g03`,
-`test_pending_reassessment_g30`, `test_publication_overflow_recovery_g31`,
 `test_hosted_disposition_snapshots`, `test_recovery_context_g17`,
 `test_durable_finding_lifecycle_restart`, `test_source_lifecycle_process_matrix`,
 `test_writer_epoch_contention`, and `test_invocation_provenance_g11`.
@@ -118,7 +117,7 @@ trigger subscriptions, background polling, authority for synthetic queue SHAs,
 or even more attempts at a permanently indivisible operation are not recovery
 of the existing bounded PR operation.
 
-For historical counterexamples, see [ADR 0133](adr/0133-historical-review-recovery-and-nonterminal-boundaries.md).
+For historical counterexamples, see [ADR 0133](adr/archive/0133-historical-review-recovery-and-nonterminal-boundaries.md).
 Its #443, SiteVault #142/#153, #408 and TaskAlong #41 examples are distinct.
 Neither fixture success nor fixing a forward-looking guard establishes the
 cause or outcome of any old attempt.
