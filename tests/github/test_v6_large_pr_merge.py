@@ -224,7 +224,7 @@ class V6LargePRAndBoundedMergeTests(unittest.TestCase):
         error = rse.ReviewInputError("decision receipt exceeds its byte bound")
         with mock.patch.object(
             decision_scoping, "build_result_with_legacy_diagnostics", side_effect=error
-        ) as build:
+        ) as build_result_mock:
             with self.assertRaises(rse.ReviewInputError) as raised:
                 fa._merge_batch_results(
                     (_r("Reviewed", ()),),
@@ -232,8 +232,8 @@ class V6LargePRAndBoundedMergeTests(unittest.TestCase):
                     model_name=_M,
                     has_unsupported=False,
                 )
-        build.assert_called_once()
-        self.assertIsNone(build.call_args.args[0])
+        build_result_mock.assert_called_once()
+        self.assertIsNone(build_result_mock.call_args.args[0])
         self.assertIs(raised.exception, error)
 
         # Unrelated ReviewInputError with a non-None merged receipt also re-raises.
