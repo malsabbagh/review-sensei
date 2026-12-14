@@ -2069,6 +2069,11 @@ class V6RemainingReviewTests(unittest.TestCase):
     def test_multi_hop_deferred_pause_clears_zero_dispatch_hold_and_replays_chronologically(
         self,
     ) -> None:
+        for case in ("complete", "later_replay_hold", "different_partition"):
+            with self.subTest(case=case):
+                self._exercise_multi_hop(case)
+
+    def _exercise_multi_hop(self, case: str) -> None:
         from unittest import mock
 
         from review_sensei_github.v6_deferred_decision import (
@@ -2090,10 +2095,10 @@ class V6RemainingReviewTests(unittest.TestCase):
             inventory,
             combined_diff,
         ) = _build_three_batch_fixture()
-        op1 = f"v6:{REPO_ID}:{PR_NUMBER}:pull_request:901"
+        op1 = f"v6:{REPO_ID}:{PR_NUMBER}:remaining:999"
         op2 = f"v6:{REPO_ID}:{PR_NUMBER}:remaining:902"
         op10 = f"v6:{REPO_ID}:{PR_NUMBER}:remaining:100"
-        self.assertLess(op10, op2)  # lexicographically smaller than op2!
+        self.assertLess(op2, op1)  # Sorting prior IDs would reverse the replay.
 
         plan1, plan1_sha, _ = _make_batch_plan(
             operation_id=op1,
@@ -2209,7 +2214,21 @@ class V6RemainingReviewTests(unittest.TestCase):
             )
         )
         # Missing primary BatchOutputRecord coverage still fails closed even for deferred holds.
-        incomplete_ledger = replace(ledger, batch_outputs=outputs_op1[:2])
+        missing_batch = batches[1].batch_id
+        incomplete_ledger = replace(
+            ledger,
+            batch_outputs=tuple(o for o in outputs_op1 if o.batch_id != missing_batch),
+        )
+        coverage = inspect_retained_batch_coverage(
+            pr_head_sha=HEAD_A,
+            policy_digest=policy_digest,
+            configuration_digest=config_digest,
+            inventory_sha256=inv_sha,
+            planned_batches=batches,
+            batch_plans=ledger.batch_plans,
+            batch_outputs=incomplete_ledger.batch_outputs,
+        )
+        self.assertEqual(coverage.remaining_batch_ids, (missing_batch,))
         self.assertFalse(
             incomplete_ledger.prior_analysis_hold(
                 hold_op2,
@@ -2222,8 +2241,10 @@ class V6RemainingReviewTests(unittest.TestCase):
             )
         )
 
-        # Blocking #3: op10 (smaller lexicographically than op2, but later chronologically)
-        # discovers and replays op1 -> op2 in chronological order on real ledger records.
+        # A checkpoint-only operation has no batch output of its own to bind
+        # its partition. Its published plan must still match the current one.
+        if case == "different_partition":
+            plan2 = replace(plan2, batches=tuple(reversed(plan2.batches)))
         pr = _SimulatedPRSurface(head_sha=HEAD_A)
         for rec in (
             owner1,
@@ -2290,7 +2311,35 @@ class V6RemainingReviewTests(unittest.TestCase):
         replayed_ops: list[str] = []
 
         def _fake_replay(**kwargs: Any) -> DeferredDecisionPassOutcome:
-            replayed_ops.append(str(kwargs["operation_id"]))
+            op = kwargs["operation_id"]
+            self.assertEqual(op, (op1, op2)[len(replayed_ops)])
+            self.assertEqual(
+                kwargs["existing_parts"], [part_op1 if op == op1 else part_op2]
+            )
+            self.assertEqual(
+                kwargs["plan_sha256"], plan1_sha if op == op1 else plan2_sha
+            )
+            self.assertEqual(
+                kwargs["outputs_by_id"], {o.batch_id: o for o in outputs_op1}
+            )
+            rows = kwargs["batch_results"]
+            self.assertEqual(
+                rows[0].summary, outputs_op1[0].summary if op == op1 else op1
+            )
+            replayed_ops.append(op)
+            if op == op2 and case == "later_replay_hold":
+                return DeferredDecisionPassOutcome(
+                    tuple(rows),
+                    hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                    hold_missing_evidence=(part_op2.record_id,),
+                )
+            return DeferredDecisionPassOutcome(
+                (replace(rows[0], summary=op), *rows[1:])
+            )
+
+        def _finish(**kwargs: Any) -> DeferredDecisionPassOutcome:
+            self.assertEqual(kwargs["batch_results"][0].summary, op2)
+            self.assertTrue(kwargs["reset_window_allowance"])
             return DeferredDecisionPassOutcome(tuple(kwargs["batch_results"]))
 
         with (
@@ -2300,19 +2349,8 @@ class V6RemainingReviewTests(unittest.TestCase):
             ),
             mock.patch(
                 "review_sensei_github.v6_recovery_engine.run_deferred_decision_pass",
-                return_value=DeferredDecisionPassOutcome(
-                    tuple(
-                        ReviewResult(
-                            summary=f"Done {b.batch_id}",
-                            comments=(),
-                            provider="openai-compatible",
-                            model="gpt-4o-mini",
-                            review_status="complete",
-                        )
-                        for b in batches
-                    )
-                ),
-            ),
+                side_effect=_finish,
+            ) as finish,
         ):
             completed = engine.recover_and_publish(
                 _make_recovery_request(
@@ -2324,5 +2362,16 @@ class V6RemainingReviewTests(unittest.TestCase):
                     owner_marker=owner3,
                 )
             )
-        self.assertIsInstance(completed, RecoveryCompleted)
-        self.assertEqual(replayed_ops, [op1, op2])
+        self.assertEqual(
+            replayed_ops, [] if case == "different_partition" else [op1, op2]
+        )
+        if case == "complete":
+            self.assertIsInstance(completed, RecoveryCompleted)
+            finish.assert_called_once()
+        else:
+            self.assertIsInstance(completed, RecoveryHold)
+            self.assertEqual(
+                completed.blocker, "v6_deferred_decision_checkpoint_unverified"
+            )
+            finish.assert_not_called()
+            self.assertEqual(pr.reviews, [])

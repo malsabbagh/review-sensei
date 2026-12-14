@@ -578,6 +578,8 @@ def _compute_initial_window(
     orig_elapsed = parsed_counters["elapsed_ms"]
 
     if reset_window_allowance:
+        # The new clock and caps govern admission. Keep the frozen origin's
+        # cumulative spend for receipt reconstruction, not as a fresh charge.
         absolute_deadline_ms = verify_deadline_ms
         entitlement = {
             "remaining_calls": settings.max_calls,
@@ -651,6 +653,7 @@ def replay_prior_deferred_checkpoints(
     existing_parts: Sequence[ReassessmentPartRecord],
     now_fn: Callable[[], float],
     allow_resumed_budget_or_deadline: bool = False,
+    verified_output_plans: Mapping[str, str] | None = None,
 ) -> DeferredDecisionPassOutcome:
     """Verify and replay a prior operation's deferred checkpoints onto adopted batch results."""
     return run_deferred_decision_pass(
@@ -666,6 +669,7 @@ def replay_prior_deferred_checkpoints(
         persist_part=lambda _rec: 0,
         replay_only=True,
         allow_resumed_budget_or_deadline=allow_resumed_budget_or_deadline,
+        verified_output_plans=verified_output_plans,
     )
 
 
@@ -688,6 +692,7 @@ def run_deferred_decision_pass(
     reset_window_allowance: bool = False,
     replay_only: bool = False,
     allow_resumed_budget_or_deadline: bool = False,
+    verified_output_plans: Mapping[str, str] | None = None,
 ) -> DeferredDecisionPassOutcome:
     """Authenticate cross-batch evidence and run/replay deferred Decision triage."""
     scale_policy = resolve_scale_policy(
@@ -722,6 +727,7 @@ def run_deferred_decision_pass(
             reset_window_allowance=reset_window_allowance,
             replay_only=replay_only,
             allow_resumed_budget_or_deadline=allow_resumed_budget_or_deadline,
+            verified_output_plans=verified_output_plans,
             enable_resumable_pause=scale_policy.enable_resumable_deferred_decision_pause,
         )
 
@@ -745,6 +751,7 @@ def _run_deferred_decision_pass_impl(
     reset_window_allowance: bool = False,
     replay_only: bool = False,
     allow_resumed_budget_or_deadline: bool = False,
+    verified_output_plans: Mapping[str, str] | None = None,
     enable_resumable_pause: bool = False,
 ) -> DeferredDecisionPassOutcome:
     prefix = deferred_decision_prefix(operation_id)
@@ -1095,6 +1102,15 @@ def _run_deferred_decision_pass_impl(
         if outputs_by_id is not None:
             out_rec = outputs_by_id.get(b.batch_id)
             cov_plan_sha = out_rec.plan_sha256 if out_rec is not None else ""
+            # Operation IDs change the record digest. Only the engine can
+            # attest that another operation has the identical snapshot and
+            # partition. Preserve the original record for checkpoint proofs.
+            if (
+                out_rec is not None
+                and verified_output_plans is not None
+                and verified_output_plans.get(out_rec.operation_id) == cov_plan_sha
+            ):
+                cov_plan_sha = plan_sha256
             cov_head_sha = context.head_sha if out_rec is not None else ""
             cov_reviewed = (
                 tuple(out_rec.hunk_ids_reviewed) if out_rec is not None else ()
@@ -1124,16 +1140,9 @@ def _run_deferred_decision_pass_impl(
     new_calls_total = 0
     deferred_primary_total = sum(replayed_primary_charges.values())
     calls_remaining = max(0, remaining_review_calls)
-    any_checkpoint_persisted = bool(intents_by_batch or outcomes_by_batch)
     last_checkpoint_record_id: str | None = None
-    last_stopped_batch_id: str | None = None
-    saw_budget_stop = False
-    saw_deadline_stop = False
-    has_resumable_pending = False
-    if outcomes_by_batch:
-        for b_outcomes_map in outcomes_by_batch.values():
-            for seq_idx in sorted(b_outcomes_map):
-                last_checkpoint_record_id = b_outcomes_map[seq_idx].record_id
+    resumable_budget_stop = False
+    resumable_deadline_stop = False
     if primary_only:
         if deferred_primary_total > calls_remaining and not replay_only:
             return DeferredDecisionPassOutcome(
@@ -1145,6 +1154,8 @@ def _run_deferred_decision_pass_impl(
         calls_remaining = max(0, calls_remaining - deferred_primary_total)
 
     for b, res in zip(context.planned_batches, batch_results, strict=True):
+        saw_budget_stop = False
+        saw_deadline_stop = False
         orig_dp = res.decision_pass
         if not isinstance(orig_dp, Mapping):
             updated_results.append(res)
@@ -1260,15 +1271,19 @@ def _run_deferred_decision_pass_impl(
                     hold_calls_unknown=True,
                 )
 
+        if replay_only and b.batch_id not in windows_by_batch and not b_intents:
+            # An origin can be the last durable write before interruption.
+            # The reconstructed primary output does not include provenance.
+            if origin_rec is not None:
+                res = replace(res, decision_origin_provenance=origin_rec.part_payload)
+            updated_results.append(res)
+            continue
         if (
             not eligible_cids
             and not unavailable_verify_cids
             and b.batch_id not in windows_by_batch
             and not b_intents
         ):
-            updated_results.append(res)
-            continue
-        if replay_only and b.batch_id not in windows_by_batch and not b_intents:
             updated_results.append(res)
             continue
 
@@ -1318,6 +1333,7 @@ def _run_deferred_decision_pass_impl(
                         hold_calls_unknown=bool(new_calls_total),
                     )
         win_rec = windows_by_batch.get(b.batch_id)
+        opened_window = win_rec is None
         if win_rec is None:
             computed_window = _compute_initial_window(
                 orig_dp=orig_dp,
@@ -1423,6 +1439,7 @@ def _run_deferred_decision_pass_impl(
         deferred_output = 0
         deferred_reserved = 0
         deferred_elapsed = 0
+        newly_charged_ms = 0
         replayed_fetch_calls = 0
         replayed_fetch_bytes = 0
         verification_called = bool(orig_dp.get("verification_called"))
@@ -1432,6 +1449,7 @@ def _run_deferred_decision_pass_impl(
 
         unpaid_failed_cids: set[str] = set()
         paid_failed_cids: set[str] = set()
+        replayed_failures: dict[str, tuple[bool, str]] = {}
         for seq in sorted(b_intents):
             intent = b_intents[seq]
             outcome = b_outcomes[seq]
@@ -1555,6 +1573,8 @@ def _run_deferred_decision_pass_impl(
                     saw_budget_stop = True
                 if req_kind == "decision":
                     replay_reasons[reason_str] += len(cids)
+                    for cid in cids:
+                        replayed_failures[cid] = (c_calls > 0, reason_str)
                     if c_calls == 0 and reason_str in {
                         "budget_exhausted",
                         "deadline_exceeded",
@@ -1653,10 +1673,6 @@ def _run_deferred_decision_pass_impl(
             if reset_window_allowance
             else (orig_reserved + deferred_reserved)
         )
-        receipt_base_calls = orig_calls if reset_window_allowance else 0
-        receipt_base_input = orig_input if reset_window_allowance else 0
-        receipt_base_output = orig_output if reset_window_allowance else 0
-        receipt_base_reserved = orig_reserved if reset_window_allowance else 0
         batch_input_limit: int | None = total_input_limit
         batch_output_limit = total_output_limit
         if primary_usage is not None:
@@ -2079,8 +2095,8 @@ def _run_deferred_decision_pass_impl(
                     hold_missing_evidence=(outcome_rec.record_id,),
                     hold_calls_unknown=True,
                 )
-            any_checkpoint_persisted = True
             last_checkpoint_record_id = outcome_rec.record_id
+            newly_charged_ms += outcome_rec.part_payload["actual_charge"]["elapsed_ms"]
             if status == "failed":
                 if failure_reason == "deadline_exceeded":
                     saw_deadline_stop = True
@@ -2105,6 +2121,14 @@ def _run_deferred_decision_pass_impl(
                         VerificationHold(pkt, DecisionReason.ANALYSIS), records_by_id
                     )
             verify_queue = filtered_verify_queue
+        if replay_only:
+            # A paid Decision can exhaust admission before verification has
+            # an intent. Keep verification pending for the next grant, without
+            # paying for the same Decision again.
+            for pkt in verify_queue:
+                row = records_by_id[pkt["candidate_id"]]
+                row["action"] = "human_review"
+                row["verification"] = "unavailable"
         if verify_queue and not replay_only:
             prompt_context = build_verification_prompt_context(context_doc)
             verify_provider_name = str(getattr(review_provider, "name", res.provider))
@@ -2269,8 +2293,10 @@ def _run_deferred_decision_pass_impl(
                         hold_missing_evidence=(v_outcome.record_id,),
                         hold_calls_unknown=True,
                     )
-                any_checkpoint_persisted = True
                 last_checkpoint_record_id = v_outcome.record_id
+                newly_charged_ms += v_outcome.part_payload["actual_charge"][
+                    "elapsed_ms"
+                ]
                 if v_status == "failed":
                     if v_reason == "deadline_exceeded":
                         saw_deadline_stop = True
@@ -2320,7 +2346,8 @@ def _run_deferred_decision_pass_impl(
             (
                 c.get("status") == "unprocessed"
                 and (
-                    c.get("dispatch_reason")
+                    c.get("dispatch_state") == "never_sent"
+                    and c.get("dispatch_reason")
                     in {"budget_exhausted", "deadline_exceeded"}
                     if v2
                     else (
@@ -2344,22 +2371,37 @@ def _run_deferred_decision_pass_impl(
             for c in updated_candidates
         )
         if batch_has_resumable_pending:
-            has_resumable_pending = True
-            last_stopped_batch_id = b.batch_id
+            resumable_budget_stop |= saw_budget_stop
+            resumable_deadline_stop |= saw_deadline_stop
+            # Only a newly opened, initially exhausted window can hand off
+            # verified primary coverage without a fresh Decision outcome.
+            if (
+                opened_window
+                and saw_budget_stop
+                and not reset_window_allowance
+                and remaining_review_calls == 0
+            ):
+                last_checkpoint_record_id = win_rec.record_id
 
+        # Receipts are cumulative across authorized windows. Add confirmed
+        # outcomes once, then only this pass's delta from its admission base.
         new_dp: dict[str, object] = {
             **strip_legacy_completeness(orig_dp),
             "schema_version": "1.0",
             "status": "complete" if decisions_complete else "incomplete",
             "models": orig_models[:8],
             "candidates": updated_candidates,
-            "calls": receipt_base_calls + work.calls,
-            "input_bytes": receipt_base_input + work.input_bytes,
-            "output_bytes": receipt_base_output + work.output_bytes,
-            "output_reserved": receipt_base_reserved + work.output_reserved,
-            "elapsed_ms": orig_elapsed
+            "calls": orig_calls + deferred_calls + (work.calls - pre_calls),
+            "input_bytes": orig_input + deferred_input + (work.input_bytes - pre_input),
+            "output_bytes": orig_output
+            + deferred_output
+            + (work.output_bytes - pre_output),
+            "output_reserved": orig_reserved
+            + deferred_reserved
+            + (work.output_reserved - pre_reserved),
+            "elapsed_ms": _bound_counter(orig_dp["elapsed_ms"])
             + deferred_elapsed
-            + max(0, tracker.elapsed_ms()),
+            + newly_charged_ms,
             "verification_called": verification_called,
         }
         new_dp.pop("unprocessed_reasons", None)
@@ -2438,9 +2480,9 @@ def _run_deferred_decision_pass_impl(
             new_review_status = "partial"
         updated_prov = res.decision_origin_provenance
         base_prov = (
-            res.decision_origin_provenance
-            if isinstance(res.decision_origin_provenance, Mapping)
-            else (origin_rec.part_payload if origin_rec is not None else None)
+            origin_rec.part_payload
+            if origin_rec is not None
+            else res.decision_origin_provenance
         )
         if replay_only and isinstance(base_prov, Mapping):
             prov_copy = {
@@ -2459,36 +2501,32 @@ def _run_deferred_decision_pass_impl(
             cand_prov: dict[str, dict[str, Any]] = {}
             for cand in updated_candidates:
                 cid = str(cand["candidate_id"])
-                if cand.get("status") == "assessed":
-                    cand_prov[cid] = (
-                        {"dispatch_state": "completed", "reason": None}
-                        if v2
-                        else {"dispatched": True, "reason": None}
-                    )
-                elif v2:
-                    d_state = cand.get("dispatch_state")
-                    d_reason = cand.get("dispatch_reason")
+                if v2:
                     cand_prov[cid] = {
-                        "dispatch_state": str(d_state or "never_sent"),
-                        "reason": d_reason,
+                        "dispatch_state": cand["dispatch_state"],
+                        "reason": cand["dispatch_reason"],
                     }
+                elif cid in replayed_failures:
+                    dispatched, reason = replayed_failures[cid]
+                    cand_prov[cid] = {"dispatched": dispatched, "reason": reason}
+                elif (
+                    cid in attempted_decision_cids and cand.get("status") == "assessed"
+                ):
+                    cand_prov[cid] = {"dispatched": True, "reason": None}
                 else:
-                    if cid in unpaid_failed_cids or (
-                        cid in eligible_set and cid not in paid_failed_cids
-                    ):
-                        cand_prov[cid] = {
-                            "dispatched": False,
-                            "reason": DecisionReason.ANALYSIS.value,
-                        }
-                    else:
-                        orig_state, orig_reason = origin_cand_map.get(
-                            cid, ("never_sent", DecisionReason.UNKNOWN.value)
-                        )
-                        cand_prov[cid] = {
-                            "dispatched": orig_state != "never_sent",
-                            "reason": orig_reason,
-                        }
+                    orig_state, orig_reason = origin_cand_map[cid]
+                    cand_prov[cid] = {
+                        "dispatched": orig_state != "never_sent",
+                        "reason": orig_reason,
+                    }
             prov_copy["candidates"] = cand_prov
+            if _validate_origin_provenance(validated_dp, prov_copy) is None:
+                return DeferredDecisionPassOutcome(
+                    tuple(batch_results),
+                    hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                    hold_missing_evidence=(win_rec.record_id,),
+                    hold_calls_unknown=True,
+                )
             updated_prov = prov_copy
 
         def _apply_updated(
@@ -2511,33 +2549,17 @@ def _run_deferred_decision_pass_impl(
             build_result_with_legacy_diagnostics(validated_dp, _apply_updated)
         )
 
-    has_checkpoint_progress = (
-        new_calls_total > 0
-        or replayed_calls_total > 0
-        or any_checkpoint_persisted
-        or (
-            outputs_by_id is not None
-            and calls_remaining == 0
-            and saw_budget_stop
-            and not reset_window_allowance
-        )
-    )
     if (
         enable_resumable_pause
         and not replay_only
         and outputs_by_id is not None
-        and has_resumable_pending
-        and (saw_budget_stop or saw_deadline_stop)
-        and has_checkpoint_progress
+        and (resumable_budget_stop or resumable_deadline_stop)
+        and last_checkpoint_record_id is not None
     ):
         hold_blocker = (
             "v6_deferred_decision_deadline_exceeded"
-            if saw_deadline_stop and not saw_budget_stop
+            if resumable_deadline_stop and not resumable_budget_stop
             else "v6_deferred_decision_budget_exhausted"
-        )
-        evidence_ref = (
-            last_checkpoint_record_id
-            or f"deferred_decision:{last_stopped_batch_id or 'batch'}"
         )
         return DeferredDecisionPassOutcome(
             tuple(updated_results),
@@ -2545,7 +2567,7 @@ def _run_deferred_decision_pass_impl(
             replayed_calls=replayed_calls_total,
             total_calls=replayed_calls_total + new_calls_total,
             hold_blocker=hold_blocker,
-            hold_missing_evidence=(evidence_ref,),
+            hold_missing_evidence=(last_checkpoint_record_id,),
             hold_calls_unknown=False,
             input_bytes=deferred_input_used,
             output_liability=deferred_output_liability,

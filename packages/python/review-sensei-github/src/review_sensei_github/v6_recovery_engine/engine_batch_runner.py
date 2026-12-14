@@ -2941,7 +2941,61 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
             prior_source_ops = sorted(
                 prior_source_op_candidates, key=_prior_op_chronology_key
             )
+            # The per-operation plan digest includes operation ID and budget.
+            # Authenticate the complete snapshot and partition before treating
+            # distinct plan records as the same evidence inventory on replay.
+            verified_output_plans = {
+                scoped_request.operation_id: plan_sha256_for_deferred
+            }
             if scoped_request.review_remaining and prior_source_ops:
+                for prior_op in prior_source_ops:
+                    info = collected.verified_plan_and_prompts(
+                        operation_id=prior_op, pr_head_sha=context.head_sha
+                    )
+                    if info is not None:
+                        prior_plan, prior_sha, _ = info
+                        prior_content = compute_plan_content_sha256(
+                            base_sha=prior_plan.base_sha,
+                            merge_base_sha=prior_plan.merge_base_sha,
+                            pr_head_sha=prior_plan.pr_head_sha,
+                            inventory_sha256=prior_plan.inventory_sha256,
+                            policy_digest=prior_plan.policy_digest,
+                            configuration_digest=prior_plan.configuration_digest,
+                            batches=prior_plan.batches,
+                            non_text_changes=prior_plan.non_text_changes,
+                        )
+                        if prior_content == expected_plan_content_sha and all(
+                            out.plan_sha256 == prior_sha
+                            for out in outputs_by_id.values()
+                            if out.operation_id == prior_op
+                        ):
+                            verified_output_plans[prior_op] = prior_sha
+                            continue
+                    return (
+                        scoped_request,
+                        None,
+                        calls_started_this_run,
+                        owners,
+                        owner_cid,
+                        unresolved_results,
+                        result_parts,
+                        result_manifests,
+                        comment_ids_by_record_id,
+                        self._finalize_hold(
+                            request=scoped_request,
+                            guard=guard,
+                            prior_hint=prior_hint,
+                            blocker="v6_deferred_decision_checkpoint_unverified",
+                            missing_evidence=(
+                                f"batch_plan:{prior_op}:{context.head_sha[:12]}",
+                            ),
+                            model_calls_started=calls_started_this_run,
+                            operation_model_calls_total=(
+                                None if op_calls_unknown else known_op_calls
+                            ),
+                            operation_model_calls_unknown=op_calls_unknown,
+                        ),
+                    )
                 for prior_op in prior_source_ops:
                     prior_prefix = deferred_decision_prefix(prior_op)
                     prior_parts: list[ReassessmentPartRecord] = []
@@ -2980,48 +3034,10 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                             )
                         prior_parts.append(dpart)
                     if prior_parts:
-                        prior_plan_sha = next(
-                            (
-                                out.plan_sha256
-                                for out in outputs_by_id.values()
-                                if out.operation_id == prior_op
-                            ),
-                            None,
-                        )
-                        if prior_plan_sha is None:
-                            prior_plan_info = collected.verified_plan_and_prompts(
-                                operation_id=prior_op,
-                                pr_head_sha=context.head_sha,
-                            )
-                            if prior_plan_info is not None:
-                                prior_plan_sha = prior_plan_info[1]
-                        if prior_plan_sha is None:
-                            return (
-                                scoped_request,
-                                None,
-                                calls_started_this_run,
-                                owners,
-                                owner_cid,
-                                unresolved_results,
-                                result_parts,
-                                result_manifests,
-                                comment_ids_by_record_id,
-                                self._finalize_hold(
-                                    request=scoped_request,
-                                    guard=guard,
-                                    prior_hint=prior_hint,
-                                    blocker="v6_deferred_decision_checkpoint_unverified",
-                                    missing_evidence=(prior_parts[0].record_id,),
-                                    model_calls_started=calls_started_this_run,
-                                    operation_model_calls_total=(
-                                        None if op_calls_unknown else known_op_calls
-                                    ),
-                                    operation_model_calls_unknown=op_calls_unknown,
-                                ),
-                            )
                         replayed_prior = _facade().replay_prior_deferred_checkpoints(
                             context=context,
-                            plan_sha256=prior_plan_sha,
+                            plan_sha256=verified_output_plans[prior_op],
+                            verified_output_plans=verified_output_plans,
                             operation_id=prior_op,
                             batch_results=ordered_batch_results,
                             outputs_by_id=outputs_by_id,
@@ -3062,6 +3078,7 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                 _facade().run_deferred_decision_pass(
                     context=context,
                     plan_sha256=plan_sha256_for_deferred,
+                    verified_output_plans=verified_output_plans,
                     operation_id=scoped_request.operation_id,
                     batch_results=ordered_batch_results,
                     outputs_by_id=outputs_by_id,
