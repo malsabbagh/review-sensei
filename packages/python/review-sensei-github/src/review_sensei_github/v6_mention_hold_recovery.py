@@ -100,12 +100,9 @@ def reconcile_zero_call_mention_binding_hold(
             or hold.missing_evidence != _ZERO_CALL_MISSING_EVIDENCE
             or _MENTION_EFFECT_RE.fullmatch(hold.operation_id) is None
             or hold.slot_key != slot_key
-            or hold.generation > current_generation
+            or hold.generation != current_generation
+            or hold.lease_epoch != current_epoch
             or hold.operation_id == current_operation_id
-            or (
-                hold.generation == current_generation
-                and hold.lease_epoch != current_epoch
-            )
             or not any(
                 owner_rec.slot_key == slot_key
                 and owner_rec.generation == hold.generation
@@ -116,16 +113,6 @@ def reconcile_zero_call_mention_binding_hold(
             )
         ):
             return takeover_recon
-
-    if any(
-        hold.generation < current_generation for hold in takeover_recon.unresolved_holds
-    ) and not any(
-        owner_rec.slot_key == slot_key
-        and owner_rec.generation == current_generation
-        and owner_rec.lease_epoch == current_epoch
-        for owner_rec in takeover_recon.owner_lineage
-    ):
-        return takeover_recon
 
     try:
         comments = read_maintainer_surface(
@@ -260,20 +247,15 @@ def reconcile_zero_call_mention_binding_hold(
         ):
             return takeover_recon
 
-    latest_hold = max(
-        takeover_recon.unresolved_holds,
-        key=lambda hold: (
-            hold.generation,
-            hold.lease_epoch,
-            comment_ids_by_record_id[hold.record_id],
-        ),
+    same_gen_hold_cid = max(
+        comment_ids_by_record_id[hold.record_id]
+        for hold in takeover_recon.unresolved_holds
     )
-    latest_matched_hold_cid = comment_ids_by_record_id[latest_hold.record_id]
     return replace(
         takeover_recon,
         reconciliation_outcome="clean_receipts",
         unresolved_holds=(),
         blocker=None,
         missing_evidence=(),
-        prior_analysis_hold_comment_id=latest_matched_hold_cid,
+        prior_analysis_hold_comment_id=same_gen_hold_cid,
     )

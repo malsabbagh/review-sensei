@@ -266,7 +266,7 @@ class ZeroCallMentionHoldRecoveryUnitTests(unittest.TestCase):
                 self.assertEqual(updated.prior_analysis_hold_comment_id, hold_cid)
                 self.assertEqual(updated.old_owner_comment_id, owner_cid)
 
-    def test_older_generation_zero_call_hold_selects_latest_hold_cid(self) -> None:
+    def test_older_generation_zero_call_hold_fails_closed(self) -> None:
         slot_key = _slot_key()
         pr = _SimulatedPRSurface(head_sha=HEAD_A)
         owner_gen1 = _make_owner_record(
@@ -283,9 +283,7 @@ class ZeroCallMentionHoldRecoveryUnitTests(unittest.TestCase):
             generation=1,
             lease_epoch=1,
         )
-        hold_gen1_cid = pr.add_comment(format_v6_record_marker(hold_gen1), is_app=True)[
-            "id"
-        ]
+        pr.add_comment(format_v6_record_marker(hold_gen1), is_app=True)
         owner_gen2 = _make_owner_record(
             slot_key=slot_key,
             operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A[:12]}:pr_review_publish",
@@ -310,43 +308,17 @@ class ZeroCallMentionHoldRecoveryUnitTests(unittest.TestCase):
             prior_analysis_hold_comment_id=None,
         )
 
+        calls: list[str] = []
         updated = self._call_reconcile(
             pr=pr,
             recon=recon,
             slot_key=slot_key,
             current_generation=2,
             current_epoch=2,
+            call_counter=calls,
         )
-        self.assertEqual(updated.reconciliation_outcome, "clean_receipts")
-        self.assertIsNone(updated.blocker)
-        self.assertEqual(updated.unresolved_holds, ())
-        self.assertEqual(updated.prior_analysis_hold_comment_id, hold_gen1_cid)
-
-        # Older hold without current-generation lineage in owner_lineage fails closed.
-        recon_missing_cur_lineage = replace(recon, owner_lineage=(owner_gen1,))
-        self.assertEqual(
-            self._call_reconcile(
-                pr=pr,
-                recon=recon_missing_cur_lineage,
-                slot_key=slot_key,
-                current_generation=2,
-                current_epoch=2,
-            ),
-            recon_missing_cur_lineage,
-        )
-
-        # Older hold not matched in owner_lineage fails closed even when current-gen owner is present.
-        recon_missing_hold_lineage = replace(recon, owner_lineage=(owner_gen2,))
-        self.assertEqual(
-            self._call_reconcile(
-                pr=pr,
-                recon=recon_missing_hold_lineage,
-                slot_key=slot_key,
-                current_generation=2,
-                current_epoch=2,
-            ),
-            recon_missing_hold_lineage,
-        )
+        self.assertEqual(updated, recon)
+        self.assertEqual(calls, [])
 
     def test_noop_passthrough_makes_zero_github_api_calls(self) -> None:
         slot_key = _slot_key()
@@ -1497,6 +1469,34 @@ class ZeroCallMentionHoldRunnerIntegrationTests(unittest.TestCase):
                     anchor_comment_id=owner_cid,
                 ),
             ),
+            (
+                "owner_lineage_wrong_generation",
+                TakeoverReconciliationResult(
+                    reconciliation_outcome="ambiguous_hold",
+                    adopted_effects=(),
+                    unsubmitted_intents=(),
+                    pending_unresolved_results=(),
+                    owner_lineage=(replace(owner, generation=2),),
+                    unresolved_holds=(
+                        _make_mention_hold(
+                            slot_key=store.slot_key,
+                            operation_id=_MENTION_OP_ISSUE,
+                            generation=1,
+                            lease_epoch=1,
+                        ),
+                    ),
+                    completed_operations=(),
+                    reconciliation_evidence={
+                        "old_generation": 1,
+                        "intent_resolutions": [],
+                        "old_owner_comment_id": owner_cid,
+                    },
+                    old_owner_comment_id=owner_cid,
+                    blocker="unresolved_durable_hold",
+                    missing_evidence=(f"hold:{_MENTION_OP_ISSUE}:1:1",),
+                    anchor_comment_id=owner_cid,
+                ),
+            ),
         ]
 
         for label, bad_recon in bad_recons:
@@ -1522,7 +1522,6 @@ class ZeroCallMentionHoldRunnerIntegrationTests(unittest.TestCase):
                     out = runner.run(self._command_config())
 
                 self.assertEqual(out.status, "hold")
-                self.assertEqual(out.diagnostic, "v6_lease_hold")
                 cmd_mock.assert_not_called()
                 self.assertFalse(
                     any(
@@ -1530,6 +1529,105 @@ class ZeroCallMentionHoldRunnerIntegrationTests(unittest.TestCase):
                         for path, _ in store_case.calls
                     )
                 )
+
+    def test_same_head_command_v6_lease_hold_fails_closed_without_attested_mention_hold(
+        self,
+    ) -> None:
+        now = 1_765_000_000.0
+        review_op = f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A[:12]}:pr_review_publish"
+
+        # (a) Non-mention review op in v6_lease_hold with zero batch records stays fail-closed.
+        pr_review = _SimulatedPRSurface(head_sha=HEAD_A)
+        store_review = _HoldResolvableStore(clock=lambda: now, pr=pr_review)
+        store_review.state = "HOLD"
+        store_review.last_reason_code = "v6_lease_hold"
+        store_review.token_cleared = True
+        store_review.generation = 1
+        store_review.lease_epoch = 1
+        store_review.owner_head_sha = HEAD_A
+        store_review.live_head_sha = HEAD_A
+        store_review.owner_comment_id = pr_review.add_comment(
+            format_v6_record_marker(
+                _make_owner_record(
+                    slot_key=store_review.slot_key,
+                    operation_id=review_op,
+                    generation=1,
+                    lease_epoch=1,
+                    pr_head_sha=HEAD_A,
+                )
+            ),
+            is_app=True,
+        )["id"]
+        runner_review = self._make_runner(pr_review, store_review)
+        with patch.object(runner_review, "_execute_maintainer_command") as cmd_mock:
+            out_review = runner_review.run(self._command_config())
+        self.assertEqual(out_review.status, "hold")
+        self.assertEqual(out_review.diagnostic, "v6_lease_hold")
+        cmd_mock.assert_not_called()
+        self.assertFalse(
+            any(
+                path == "/github/v6/lease/resolve-hold"
+                for path, _ in store_review.calls
+            )
+        )
+
+        # (b) Mention op that wrote OwnerMarkerRecord and crashed without DurableHoldRecord stays fail-closed.
+        pr_no_hold = _SimulatedPRSurface(head_sha=HEAD_A)
+        store_no_hold = _HoldResolvableStore(clock=lambda: now, pr=pr_no_hold)
+        store_no_hold.state = "HOLD"
+        store_no_hold.last_reason_code = "v6_lease_hold"
+        store_no_hold.token_cleared = True
+        store_no_hold.generation = 1
+        store_no_hold.lease_epoch = 1
+        store_no_hold.owner_head_sha = HEAD_A
+        store_no_hold.live_head_sha = HEAD_A
+        store_no_hold.owner_comment_id = pr_no_hold.add_comment(
+            format_v6_record_marker(
+                _make_owner_record(
+                    slot_key=store_no_hold.slot_key,
+                    operation_id=_MENTION_OP_ISSUE,
+                    generation=1,
+                    lease_epoch=1,
+                    pr_head_sha=HEAD_A,
+                )
+            ),
+            is_app=True,
+        )["id"]
+        runner_no_hold = self._make_runner(pr_no_hold, store_no_hold)
+        with patch.object(runner_no_hold, "_execute_maintainer_command") as cmd_mock:
+            out_no_hold = runner_no_hold.run(self._command_config())
+        self.assertEqual(out_no_hold.status, "hold")
+        self.assertEqual(out_no_hold.diagnostic, "v6_lease_hold")
+        cmd_mock.assert_not_called()
+        self.assertFalse(
+            any(
+                path == "/github/v6/lease/resolve-hold"
+                for path, _ in store_no_hold.calls
+            )
+        )
+
+        # (c) Non-mention op with after_provider_calls: in v6_lease_hold stays fail-closed.
+        pr_paid_non_mention, store_paid_non_mention, _, _ = self._setup_mention_hold_pr(
+            slot_state="HOLD",
+            last_reason_code="v6_lease_hold",
+            hold_op=review_op,
+            hold_missing_evidence=("retained_mention_result:after_provider_calls:1",),
+        )
+        runner_paid_non_mention = self._make_runner(
+            pr_paid_non_mention, store_paid_non_mention
+        )
+        with patch.object(
+            runner_paid_non_mention, "_execute_maintainer_command"
+        ) as cmd_mock:
+            out_paid_non_mention = runner_paid_non_mention.run(self._command_config())
+        self.assertEqual(out_paid_non_mention.status, "hold")
+        cmd_mock.assert_not_called()
+        self.assertFalse(
+            any(
+                path == "/github/v6/lease/resolve-hold"
+                for path, _ in store_paid_non_mention.calls
+            )
+        )
 
 
 if __name__ == "__main__":

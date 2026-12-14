@@ -2228,6 +2228,7 @@ class V6PilotRunner:
                         coordinator_state=current_state,
                     ),
                 )
+            zero_call_mention_cleared = False
             if (
                 takeover_recon.blocker == "unresolved_durable_hold"
                 and takeover_recon.unresolved_holds
@@ -2250,6 +2251,10 @@ class V6PilotRunner:
                     expected_bot_login=config.expected_bot_login,
                     expected_bot_user_id=config.expected_bot_user_id,
                     now_epoch=self.clock(),
+                )
+                zero_call_mention_cleared = (
+                    takeover_recon.blocker is None
+                    and takeover_recon.prior_analysis_hold_comment_id is not None
                 )
             reconcile_anchor_comment_id = takeover_recon.old_owner_comment_id
             if takeover_recon.old_owner_comment_id is not None:
@@ -2403,7 +2408,9 @@ class V6PilotRunner:
                     operation.verify()
                 if inspect_held_predecessor:
                     same_head_command_lease_hold_verified = (
-                        hold_cid is not None
+                        zero_call_mention_cleared
+                        and hold_cid is not None
+                        and hold_cid == takeover_recon.prior_analysis_hold_comment_id
                         and type(recon_evidence.get("old_generation")) is int
                         and recon_evidence.get("old_generation") == current_generation
                         and len(gen_owners) == 1
@@ -2411,6 +2418,8 @@ class V6PilotRunner:
                         and gen_owners[0].generation == current_generation
                         and gen_owners[0].lease_epoch == current_epoch
                         and gen_owners[0].pr_head_sha == config.head_sha
+                        and _MENTION_EFFECT_RE.fullmatch(gen_owners[0].operation_id)
+                        is not None
                         and takeover_recon.reconciliation_outcome
                         in {
                             "clean_receipts",
