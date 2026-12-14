@@ -10,6 +10,7 @@
 import v6NewInstallCaller from "../fixtures/v6-new-install-caller.yml";
 import senseiOnlyV5CallerFixture from "../fixtures/sensei-only-v5-caller.yml";
 import keywordRescanV5CallerFixture from "../fixtures/released-v5-keyword-rescan-caller.yml";
+import preOverrideReasonV5CallerFixture from "../fixtures/released-v5-pre-override-reason-caller.yml";
 import preRecoveryV5CallerFixture from "../fixtures/released-v5-pre-recovery-caller.yml";
 import {
   historicalV4UninstallBytes,
@@ -804,6 +805,10 @@ jobs:
 /** Frozen released bytes are recognized exactly; operator edits stay owned. */
 export function keywordRescanV5WorkflowTemplate(publicWorkflowTag: string): string {
   return retagFrozenCaller(keywordRescanV5CallerFixture, publicWorkflowTag);
+}
+
+export function preOverrideReasonV5WorkflowTemplate(publicWorkflowTag: string): string {
+  return retagFrozenCaller(preOverrideReasonV5CallerFixture, publicWorkflowTag);
 }
 
 export function preRecoveryV5WorkflowTemplate(publicWorkflowTag: string): string {

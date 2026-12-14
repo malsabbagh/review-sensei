@@ -858,6 +858,7 @@ class InlineCallerResolverTests(unittest.TestCase):
             {
                 "deploy/cloudflare/fixtures/merge-focused-v4-caller.yml",
                 "deploy/cloudflare/fixtures/released-v5-keyword-rescan-caller.yml",
+                "deploy/cloudflare/fixtures/released-v5-pre-override-reason-caller.yml",
                 "deploy/cloudflare/fixtures/released-v5-pre-recovery-caller.yml",
                 "deploy/cloudflare/fixtures/sensei-only-v5-caller.yml",
                 "deploy/cloudflare/src/setup-content.ts",
@@ -865,6 +866,7 @@ class InlineCallerResolverTests(unittest.TestCase):
                 "examples/github-actions/review-sensei-review.yml",
                 "packages/python/review-sensei-github/src/review_sensei_github/fixtures/merge-focused-v4-caller.yml",
                 "packages/python/review-sensei-github/src/review_sensei_github/fixtures/released-v5-keyword-rescan-caller.yml",
+                "packages/python/review-sensei-github/src/review_sensei_github/fixtures/released-v5-pre-override-reason-caller.yml",
                 "packages/python/review-sensei-github/src/review_sensei_github/fixtures/released-v5-pre-recovery-caller.yml",
                 "packages/python/review-sensei-github/src/review_sensei_github/fixtures/sensei-only-v5-caller.yml",
                 "packages/python/review-sensei-github/src/review_sensei_github/setup.py",

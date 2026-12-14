@@ -514,6 +514,11 @@ class V6SetupContractTests(unittest.TestCase):
         unrelated = "name: CI\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n"
         for content in (
             PREDECESSOR.read_text() + "# customization\n",
+            (
+                ROOT
+                / "deploy/cloudflare/fixtures/released-v5-pre-override-reason-caller.yml"
+            ).read_text()
+            + "# customization\n",
             "name: future\n",
             unrelated,
             mutated_id,
