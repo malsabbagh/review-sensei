@@ -1580,6 +1580,10 @@ def _run_deferred_decision_pass_impl(
                         replayed_failures[cid] = (c_calls > 0, reason_str)
                 else:
                     for cid in cids:
+                        if c_calls > 0:
+                            # Preserve the paid verifier failure across grants,
+                            # just as for a failed Decision above.
+                            replayed_failures[cid] = (True, reason_str)
                         if cid in records_by_id:
                             records_by_id[cid]["action"] = "human_review"
                             records_by_id[cid]["verification"] = "unavailable"
@@ -2333,13 +2337,24 @@ def _run_deferred_decision_pass_impl(
         batch_budget_stop = DecisionReason.BUDGET.value in pending_reasons
         resumable_budget_stop |= batch_budget_stop
         resumable_deadline_stop |= DecisionReason.DEADLINE.value in pending_reasons
-        # Only a newly opened, initially exhausted window can hand off
-        # verified primary coverage without a fresh Decision outcome.
+        # Inline Decisions can consume the batch's call allowance even when
+        # the PR has calls left. The first authenticated window can hand off
+        # a presend verification stop, but replay and fresh grants cannot
+        # keep renewing that zero-progress hold.
         if (
             opened_window
             and batch_budget_stop
             and not reset_window_allowance
-            and remaining_review_calls == 0
+            and (
+                remaining_review_calls == 0
+                or (
+                    entitlement["remaining_calls"] == 0
+                    and any(
+                        unpaid_by_id.get(cid) == DecisionReason.BUDGET.value
+                        for cid in unavailable_verify_cids
+                    )
+                )
+            )
         ):
             last_checkpoint_record_id = win_rec.record_id
 

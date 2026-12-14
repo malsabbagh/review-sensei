@@ -1273,7 +1273,15 @@ def run_decisions(
             else:
                 verification_budget_held += 1
         else:
-            execute_verification(item, review_provider, work, records)
+            before_verify = work.calls
+            failed = execute_verification(item, review_provider, work, records)
+            if failed is not None and work.calls > before_verify:
+                # "unavailable" also covers a verifier never admitted. Keep a
+                # paid failure distinct so another row's grant cannot retry it.
+                for packet in item.candidates:
+                    candidate_provenance[packet["candidate_id"]]["reason"] = (
+                        failed.value
+                    )
     verification_called = verified_exception or work.calls > verification_start
     decisions_complete = all(
         r["action"] in {"continue", "optional_suggestion"} for r in records

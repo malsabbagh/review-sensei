@@ -445,6 +445,153 @@ def _make_origin_provenance(
 
 
 class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
+    def test_inline_decision_limit_pauses_only_unpaid_verification(self) -> None:
+        from review_sensei_github.v6_deferred_decision import (
+            replay_prior_deferred_checkpoints,
+        )
+
+        from review_sensei.outcomes import ResourceBudgetTracker
+        from review_sensei.review_decision import run_decisions
+
+        class Verifier(_DummyReviewProvider):
+            def complete(self, request):
+                consume_transport(self.encode_request(request), request.timeout_seconds)
+                answer = super().complete(request)
+                # The first verifier was paid, but returned invalid JSON.
+                return replace(answer, text="bad") if len(self.calls) == 1 else answer
+
+        # Two separate Decisions and one verifier fit within this batch.
+        # The PR-wide allowance is not exhausted.
+        settings = _decision_settings(max_calls=3)
+        clef = _RecordingClefAdapter(settings, next_choice="verify_further")
+        verifier = Verifier()
+        service = ReviewService(
+            verifier,
+            stages=(Stage("review", "Review {diff}", ("summary", "comments")),),
+            budget=ResourceBudget.create(max_provider_calls=64, max_prompt_bytes=4000),
+            decision_provider=clef,
+            decision_configuration=settings,
+        )
+        ctx, plan = _build_two_batch_split_context(service=service)
+        batch = ctx.planned_batches[0]
+        first = run_decisions(
+            ReviewRequest(
+                diff=batch.diff_text,
+                repository="o/r",
+                pull_request_number=699,
+                base_sha=ctx.merge_base_sha,
+                head_sha=ctx.head_sha,
+                decision_whole_diff_paths=(),
+            ),
+            ReviewResult(
+                "First",
+                tuple(
+                    ReviewComment(
+                        path=batch.paths[0],
+                        side="RIGHT",
+                        line=line,
+                        body=f"Check line {line}.",
+                        blocking=False,
+                    )
+                    for line in (2, 42)
+                ),
+                "cloud-ollama",
+                review_status="complete",
+            ),
+            provider=clef,
+            review_provider=verifier,
+            settings=settings,
+            tracker=ResourceBudgetTracker(service.budget, monotonic=lambda: 1000.0),
+            wall_clock_ms=lambda: 1_000_000,
+            outer_deadline_ms=1_600_000,
+        )
+        self.assertEqual((len(clef.requests), len(verifier.calls)), (2, 1))
+        self.assertEqual(first.decision_pass["calls"], 3)
+        rows = first.decision_pass["candidates"]
+        self.assertEqual([r["verification"] for r in rows], ["unavailable"] * 2)
+        results = (
+            first,
+            ReviewResult("Second", (), "cloud-ollama", review_status="complete"),
+        )
+        outputs = {
+            b.batch_id: BatchOutputRecord(
+                record_id=f"out:{b.batch_id}",
+                operation_id="op-inline",
+                batch_id=b.batch_id,
+                plan_sha256=plan,
+                hunk_ids_reviewed=b.primary_hunk_ids,
+                findings=tuple(serialize_v6_finding(c) for c in result.comments),
+                summary=result.summary,
+                provider=result.provider,
+                review_status=result.review_status,
+                decision_pass=result.decision_pass,
+            )
+            for b, result in zip(ctx.planned_batches, results, strict=True)
+        }
+        origin = build_deferred_origin_record(
+            plan_sha256=plan,
+            context=ctx,
+            settings=settings,
+            operation_id="op-inline",
+            batch_id=batch.batch_id,
+            batch_result=first,
+            output_record=outputs[batch.batch_id],
+        )
+        self.assertIsNotNone(origin)
+        parts = [origin]
+
+        def run(op, source, records, *, reset=False):
+            return run_deferred_decision_pass(
+                context=ctx,
+                plan_sha256=plan,
+                operation_id=op,
+                batch_results=source,
+                outputs_by_id=outputs,
+                remaining_review_calls=40,
+                verify_deadline_ms=1_900_000,
+                now_fn=lambda: 1002.0,
+                existing_parts=records,
+                persist_part=lambda p: records.append(p) or len(records),
+                primary_usage=BatchUsage(provider_calls=5, decision_api_calls=2),
+                reset_window_allowance=reset,
+            )
+
+        initial = run("op-inline", results, parts)
+        self.assertEqual(initial.new_calls, 0)
+        self.assertEqual([p.part_payload["kind"] for p in parts], ["origin", "window"])
+        self.assertEqual(initial.hold_blocker, "v6_deferred_decision_budget_exhausted")
+        self.assertEqual(initial.hold_missing_evidence, (parts[-1].record_id,))
+        self.assertIsNone(run("op-inline", results, parts).hold_blocker)
+        recovered = replay_prior_deferred_checkpoints(
+            context=ctx,
+            plan_sha256=plan,
+            operation_id="op-inline",
+            batch_results=results,
+            outputs_by_id=outputs,
+            existing_parts=parts,
+            now_fn=lambda: 1002.0,
+        )
+        self.assertIsNone(recovered.hold_blocker)
+        self.assertEqual(recovered.new_calls, 0)
+        continued = run("op-grant", recovered.batch_results, [], reset=True)
+        self.assertEqual((continued.new_calls, continued.primary_calls), (1, 1))
+        self.assertEqual(len(clef.requests), 2)
+        self.assertEqual(
+            [
+                [c["candidate_id"] for c in json.loads(r.prompt)["candidates"]]
+                for r in verifier.calls
+            ],
+            [["c0000"], ["c0001"]],
+        )
+        receipt = continued.batch_results[0].decision_pass
+        self.assertEqual(receipt["calls"], 4)
+        self.assertEqual(
+            [r["verification"] for r in receipt["candidates"]],
+            ["unavailable", "supported"],
+        )
+        self.assertEqual(receipt["status"], "incomplete")
+        self.assertIsNone(continued.hold_blocker)
+
     def test_pr651_cases_under_real_allowances_and_budgeted_deferred_dispatch(
         self,
     ) -> None:
