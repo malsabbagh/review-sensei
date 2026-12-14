@@ -3460,6 +3460,528 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
                 any(path == "/github/v6/lease/resolve-hold" for path, _ in store.calls)
             )
 
+    def test_pre_plan_ambiguous_batch_hold_clears_on_rescan_and_new_head_only(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_recovery_engine import _CollectedLedger
+
+        slot_key = build_v6_slot_key(
+            host="github.com",
+            app_id=APP_ID,
+            installation_id=INSTALLATION_ID,
+            base_repo_id=REPO_ID,
+            pr_number=PR_NUMBER,
+        )
+        prior_op = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:801"
+        hold_op = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:802"
+        plan, plan_sha, _ = _build_batch_plan(operation_id=prior_op, head_sha=HEAD_A)
+        prior_out = BatchOutputRecord(
+            record_id=f"batch-output:{prior_op}:{HEAD_A[:12]}:1",
+            operation_id=prior_op,
+            plan_sha256=plan_sha,
+            batch_id="batch-001-de3a16b316e9",
+            attempt=1,
+            provider="openai-compatible",
+            provider_calls=1,
+            hunk_ids_reviewed=("src/batch-001-de3a16b316e9.py#h0",),
+            review_status="complete",
+            summary="Done.",
+            findings=(),
+        )
+        owner_hold = _make_owner_record(
+            slot_key=slot_key,
+            operation_id=hold_op,
+            generation=2,
+            lease_epoch=2,
+            pr_head_sha=HEAD_A,
+        )
+        hold_rec = DurableHoldRecord(
+            record_id=f"hold:{hold_op}:2:2",
+            slot_key=slot_key,
+            generation=2,
+            lease_epoch=2,
+            operation_id=hold_op,
+            pr_head_sha=HEAD_A,
+            reason_code="ambiguous_batch_inference_outcome",
+            missing_evidence=(prior_out.record_id,),
+            held_at="2026-10-09T00:00:02Z",
+            resolved_by_record_id=None,
+        )
+        ledger = _CollectedLedger(
+            owners=(owner_hold,),
+            intents=(),
+            receipts=(),
+            non_submissions=(),
+            holds=(hold_rec,),
+            unresolved_results=(),
+            hints=(),
+            app_marker_comments=(),
+            review_writers={},
+            anchor_comment_id=20,
+            comment_ids_by_record_id={
+                plan.record_id: 10,
+                prior_out.record_id: 11,
+                owner_hold.record_id: 20,
+                hold_rec.record_id: 21,
+            },
+            owner_comment_ids_by_generation={2: 20},
+            batch_plans=(plan,),
+            batch_outputs=(prior_out,),
+        )
+
+        # Positive 1: same-head rescan clears pre-plan ambiguous hold.
+        self.assertTrue(
+            ledger.prior_analysis_hold(
+                hold_rec,
+                slot_key=slot_key,
+                generation=2,
+                head_sha=HEAD_A,
+                operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:rescan:803",
+                fresh_pull_request_review=False,
+                allow_same_head_rescan=True,
+            )
+        )
+        # Positive 2: new head review clears pre-plan ambiguous hold.
+        self.assertTrue(
+            ledger.prior_analysis_hold(
+                hold_rec,
+                slot_key=slot_key,
+                generation=2,
+                head_sha=HEAD_B,
+                operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_B[:12]}:pr_review_publish",
+                fresh_pull_request_review=True,
+            )
+        )
+        # Check-run intent on hold generation does not block clearing.
+        check_intent = WriteIntentRecord(
+            record_id=f"intent:{hold_op}:check:2",
+            operation_id=hold_op,
+            effect_kind="check_run",
+            payload_sha256="c" * 64,
+            pr_head_sha=HEAD_A,
+            writer_epoch=2,
+            generation=2,
+            target_location=f"/repos/{OWNER}/{REPO}/check-runs/1",
+            target_digest="d" * 64,
+        )
+        self.assertTrue(
+            replace(ledger, intents=(check_intent,)).prior_analysis_hold(
+                hold_rec,
+                slot_key=slot_key,
+                generation=2,
+                head_sha=HEAD_A,
+                operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:rescan:803",
+                fresh_pull_request_review=False,
+                allow_same_head_rescan=True,
+            )
+        )
+
+        # Negative 1: allow_same_head_review_remaining=True stays fail-closed on same head.
+        self.assertFalse(
+            ledger.prior_analysis_hold(
+                hold_rec,
+                slot_key=slot_key,
+                generation=2,
+                head_sha=HEAD_A,
+                operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:rescan:803",
+                fresh_pull_request_review=False,
+                allow_same_head_review_remaining=True,
+            )
+        )
+        # Negative 2: normal same-head takeover stays fail-closed.
+        self.assertFalse(
+            ledger.prior_analysis_hold(
+                hold_rec,
+                slot_key=slot_key,
+                generation=2,
+                head_sha=HEAD_A,
+                operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:command:803",
+                fresh_pull_request_review=False,
+            )
+        )
+        # Negative 3: unattested / nonexistent missing_evidence fails closed.
+        bad_hold = replace(
+            hold_rec,
+            missing_evidence=("batch-output:nonexistent",),
+        )
+        self.assertFalse(
+            replace(
+                ledger,
+                holds=(bad_hold,),
+                comment_ids_by_record_id={
+                    **ledger.comment_ids_by_record_id,
+                    bad_hold.record_id: 21,
+                },
+            ).prior_analysis_hold(
+                bad_hold,
+                slot_key=slot_key,
+                generation=2,
+                head_sha=HEAD_A,
+                operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:rescan:803",
+                fresh_pull_request_review=False,
+                allow_same_head_rescan=True,
+            )
+        )
+        # Negative 4: dispatch or non-check WriteIntentRecord on hold_op fails closed.
+        hold_dispatch = BatchDispatchRecord(
+            record_id=f"batch-dispatch:{hold_op}:batch-001:1",
+            operation_id=hold_op,
+            plan_sha256="a" * 64,
+            batch_id="batch-001-de3a16b316e9",
+            attempt=1,
+            prompt_sha256="b" * 64,
+            generation=2,
+        )
+        self.assertFalse(
+            replace(ledger, batch_dispatches=(hold_dispatch,)).prior_analysis_hold(
+                hold_rec,
+                slot_key=slot_key,
+                generation=2,
+                head_sha=HEAD_A,
+                operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:rescan:803",
+                fresh_pull_request_review=False,
+                allow_same_head_rescan=True,
+            )
+        )
+        review_intent = replace(
+            check_intent,
+            record_id=f"intent:{hold_op}:pr_review_publish:2",
+            effect_kind="pr_review_publish",
+        )
+        self.assertFalse(
+            replace(ledger, intents=(review_intent,)).prior_analysis_hold(
+                hold_rec,
+                slot_key=slot_key,
+                generation=2,
+                head_sha=HEAD_A,
+                operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:rescan:803",
+                fresh_pull_request_review=False,
+                allow_same_head_rescan=True,
+            )
+        )
+
+    def test_retain_prior_window_skips_rescan_superseded_orphaned_and_held_operations(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_fresh_analysis import (
+            V6FreshAnalysisContext,
+            V6PlannedBatch,
+        )
+        from review_sensei_github.v6_recovery_engine import _CollectedLedger
+        from review_sensei_github.v6_recovery_engine.ledger_window import (
+            _PriorBatchWindow,
+            _retain_prior_window,
+        )
+
+        slot_key = build_v6_slot_key(
+            host="github.com",
+            app_id=APP_ID,
+            installation_id=INSTALLATION_ID,
+            base_repo_id=REPO_ID,
+            pr_number=PR_NUMBER,
+        )
+        b0 = "batch-000-111111111111"
+        b1 = "batch-001-222222222222"
+        planned_batches = (
+            V6PlannedBatch(
+                batch_id=b0,
+                diff_text="",
+                diff_sha256="1" * 64,
+                prompt_bytes=100,
+                paths=(f"src/{b0}.py",),
+                primary_hunk_ids=(f"src/{b0}.py#h0",),
+                parent_hunk_ids=(f"src/{b0}.py#h0",),
+            ),
+            V6PlannedBatch(
+                batch_id=b1,
+                diff_text="",
+                diff_sha256="2" * 64,
+                prompt_bytes=100,
+                paths=(f"src/{b1}.py",),
+                primary_hunk_ids=(f"src/{b1}.py#h0",),
+                parent_hunk_ids=(f"src/{b1}.py#h0",),
+            ),
+        )
+        context = V6FreshAnalysisContext(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            pr_title="PR #732 rescan window test",
+            base_sha="0" * 40,
+            merge_base_sha="0" * 40,
+            head_sha=HEAD_A,
+            inventory_sha256="d" * 64,
+            inventory=(),
+            non_text_changes=(),
+            policy_digest="e" * 64,
+            configuration_digest="f" * 64,
+            max_provider_calls=4,
+            planned_batches=planned_batches,
+            all_expected_hunk_ids=(f"src/{b0}.py#h0", f"src/{b1}.py#h0"),
+            sub_hunks_by_parent={},
+            combined_diff_sha256="3" * 64,
+            provider_name="openai-compatible",
+            model_name="gpt-4o-mini",
+            service=None,  # type: ignore[arg-type]
+        )
+
+        broken_op = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:9001"
+        hold_op = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:9002"
+        new_rescan_op = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:9003"
+        rem_op = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:9004"
+
+        def _make_plan(op_id: str) -> tuple[BatchPlanRecord, str, dict[str, str]]:
+            raw_batches = tuple(b.to_plan_dict() for b in planned_batches)
+            rec = BatchPlanRecord(
+                record_id=f"batch-plan:{op_id}:{HEAD_A[:12]}",
+                operation_id=op_id,
+                base_sha="0" * 40,
+                merge_base_sha="0" * 40,
+                pr_head_sha=HEAD_A,
+                inventory_sha256="d" * 64,
+                policy_digest="e" * 64,
+                configuration_digest="f" * 64,
+                batches=raw_batches,
+                max_provider_calls=4,
+            )
+            return (
+                rec,
+                canonical_sha256(record_to_dict(rec)),
+                {
+                    entry["batch_id"]: canonical_sha256(dict(entry))
+                    for entry in rec.batches
+                },
+            )
+
+        broken_plan, broken_sha, broken_prompts = _make_plan(broken_op)
+        hold_plan, hold_sha, hold_prompts = _make_plan(hold_op)
+        rescan_plan, rescan_sha, rescan_prompts = _make_plan(new_rescan_op)
+
+        broken_owner = _make_owner_record(
+            slot_key=slot_key,
+            operation_id=broken_op,
+            generation=23,
+            lease_epoch=23,
+            pr_head_sha=HEAD_A,
+        )
+        hold_owner = _make_owner_record(
+            slot_key=slot_key,
+            operation_id=hold_op,
+            generation=24,
+            lease_epoch=24,
+            pr_head_sha=HEAD_A,
+        )
+        rescan_owner = _make_owner_record(
+            slot_key=slot_key,
+            operation_id=new_rescan_op,
+            generation=25,
+            lease_epoch=25,
+            pr_head_sha=HEAD_A,
+        )
+
+        broken_d0 = BatchDispatchRecord(
+            record_id=f"batch-dispatch:{broken_op}:{b0}:1",
+            operation_id=broken_op,
+            plan_sha256=broken_sha,
+            batch_id=b0,
+            attempt=1,
+            prompt_sha256=broken_prompts[b0],
+            generation=23,
+        )
+        broken_out0 = BatchOutputRecord(
+            record_id=f"batch-output:{broken_op}:{b0}:1",
+            operation_id=broken_op,
+            plan_sha256=broken_sha,
+            batch_id=b0,
+            attempt=1,
+            provider="openai-compatible",
+            provider_calls=1,
+            hunk_ids_reviewed=(f"src/{b0}.py#h0",),
+            review_status="complete",
+            summary="Done.",
+            findings=(),
+        )
+        broken_d1 = BatchDispatchRecord(
+            record_id=f"batch-dispatch:{broken_op}:{b1}:1",
+            operation_id=broken_op,
+            plan_sha256=broken_sha,
+            batch_id=b1,
+            attempt=1,
+            prompt_sha256=broken_prompts[b1],
+            generation=23,
+        )
+
+        # Older op before a rescan-only hold (hold_op paused at b1 -> later hold at cid 250).
+        hold_d0 = BatchDispatchRecord(
+            record_id=f"batch-dispatch:{hold_op}:{b0}:1",
+            operation_id=hold_op,
+            plan_sha256=hold_sha,
+            batch_id=b0,
+            attempt=1,
+            prompt_sha256=hold_prompts[b0],
+            generation=24,
+        )
+        hold_out0 = BatchOutputRecord(
+            record_id=f"batch-output:{hold_op}:{b0}:1",
+            operation_id=hold_op,
+            plan_sha256=hold_sha,
+            batch_id=b0,
+            attempt=1,
+            provider="openai-compatible",
+            provider_calls=1,
+            hunk_ids_reviewed=(f"src/{b0}.py#h0",),
+            review_status="complete",
+            summary="Done.",
+            findings=(),
+        )
+        rescan_only_hold = DurableHoldRecord(
+            record_id=f"hold:{hold_op}:24:24",
+            slot_key=slot_key,
+            generation=24,
+            lease_epoch=24,
+            operation_id=hold_op,
+            pr_head_sha=HEAD_A,
+            reason_code="ambiguous_batch_inference_outcome",
+            missing_evidence=(broken_out0.record_id,),
+            held_at="2026-10-09T00:00:05Z",
+            resolved_by_record_id=None,
+        )
+
+        rescan_d0 = BatchDispatchRecord(
+            record_id=f"batch-dispatch:{new_rescan_op}:{b0}:1",
+            operation_id=new_rescan_op,
+            plan_sha256=rescan_sha,
+            batch_id=b0,
+            attempt=1,
+            prompt_sha256=rescan_prompts[b0],
+            generation=25,
+        )
+        rescan_out0 = BatchOutputRecord(
+            record_id=f"batch-output:{new_rescan_op}:{b0}:1",
+            operation_id=new_rescan_op,
+            plan_sha256=rescan_sha,
+            batch_id=b0,
+            attempt=1,
+            provider="openai-compatible",
+            provider_calls=1,
+            hunk_ids_reviewed=(f"src/{b0}.py#h0",),
+            review_status="complete",
+            summary="Done.",
+            findings=(),
+        )
+        rescan_d1 = BatchDispatchRecord(
+            record_id=f"batch-dispatch:{new_rescan_op}:{b1}:1",
+            operation_id=new_rescan_op,
+            plan_sha256=rescan_sha,
+            batch_id=b1,
+            attempt=1,
+            prompt_sha256=rescan_prompts[b1],
+            generation=25,
+        )
+        rescan_att1 = BatchAttemptRecord(
+            record_id=f"batch-attempt:{new_rescan_op}:{b1}:1",
+            operation_id=new_rescan_op,
+            plan_sha256=rescan_sha,
+            batch_id=b1,
+            attempt=1,
+            status="partial",
+            provider_calls=1,
+            diagnostic="v6_batch_partial:deadline_exceeded",
+        )
+
+        cids = {
+            broken_owner.record_id: 100,
+            broken_plan.record_id: 101,
+            broken_d0.record_id: 102,
+            broken_out0.record_id: 103,
+            broken_d1.record_id: 104,
+            hold_owner.record_id: 200,
+            hold_plan.record_id: 201,
+            hold_d0.record_id: 202,
+            hold_out0.record_id: 203,
+            rescan_only_hold.record_id: 250,
+            rescan_owner.record_id: 300,
+            rescan_plan.record_id: 301,
+            rescan_d0.record_id: 302,
+            rescan_out0.record_id: 303,
+            rescan_d1.record_id: 304,
+            rescan_att1.record_id: 305,
+        }
+        ledger = _CollectedLedger(
+            owners=(broken_owner, hold_owner, rescan_owner),
+            intents=(),
+            receipts=(),
+            non_submissions=(),
+            holds=(rescan_only_hold,),
+            unresolved_results=(),
+            hints=(),
+            app_marker_comments=(),
+            review_writers={},
+            anchor_comment_id=300,
+            comment_ids_by_record_id=cids,
+            owner_comment_ids_by_generation={23: 100, 24: 200, 25: 300},
+            batch_plans=(broken_plan, hold_plan, rescan_plan),
+            batch_dispatches=(broken_d0, broken_d1, hold_d0, rescan_d0, rescan_d1),
+            batch_outputs=(broken_out0, hold_out0, rescan_out0),
+            batch_attempts=(rescan_att1,),
+        )
+
+        # Positive: review_remaining=True skips broken_op and hold_op superseded by new_rescan_op.
+        win = _PriorBatchWindow(base_calls=4)
+        blocker = _retain_prior_window(
+            ledger, context, rem_op, win, review_remaining=True
+        )
+        self.assertIsNone(blocker)
+        self.assertEqual(win.remaining_operations, frozenset({new_rescan_op}))
+        self.assertEqual(win.latest, {b0: rescan_out0, b1: rescan_att1})
+
+        # Negative 1: without a strictly later attested rescan owner, orphaned op fails closed.
+        no_rescan_ledger = replace(
+            ledger,
+            owners=(broken_owner,),
+            holds=(),
+            batch_plans=(broken_plan,),
+            batch_dispatches=(broken_d0, broken_d1),
+            batch_outputs=(broken_out0,),
+            batch_attempts=(),
+        )
+        self.assertIsNotNone(
+            _retain_prior_window(
+                no_rescan_ledger,
+                context,
+                rem_op,
+                _PriorBatchWindow(base_calls=4),
+                review_remaining=True,
+            )
+        )
+
+        # Negative 2: if the later rescan op itself has an unmatched dispatch, fail closed.
+        broken_later_ledger = replace(
+            ledger,
+            batch_attempts=(),
+        )
+        self.assertIsNotNone(
+            _retain_prior_window(
+                broken_later_ledger,
+                context,
+                rem_op,
+                _PriorBatchWindow(base_calls=4),
+                review_remaining=True,
+            )
+        )
+
+        # Negative 3: review_remaining=False still inspects the earlier broken op and fails closed.
+        self.assertIsNotNone(
+            _retain_prior_window(
+                ledger,
+                context,
+                rem_op,
+                _PriorBatchWindow(base_calls=4),
+                review_remaining=False,
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
