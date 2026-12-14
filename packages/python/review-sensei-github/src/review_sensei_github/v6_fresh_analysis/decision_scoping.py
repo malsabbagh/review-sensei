@@ -1138,20 +1138,26 @@ def _merge_batch_results(
     else:
         coverage_mode = "full"
 
-    def build(receipt: Mapping[str, object] | None) -> ReviewResult:
+    def build(
+        receipt: Mapping[str, object] | None,
+        *,
+        summary: str = merged_summary,
+        review_status: str = "complete" if all_complete else "partial",
+        persistence_status_value: str | None = persistence_status,
+    ) -> ReviewResult:
         return ReviewResult(
-            summary=merged_summary,
+            summary=summary,
             comments=merged_comments_tuple,
             provider=provider_name,
             model=model_name,
             learning_proposals=sel.kept_proposals,
-            review_status="complete" if all_complete else "partial",
+            review_status=review_status,
             evidence_policy=evidence_policy,
             coverage_mode=coverage_mode,
             finding_lifecycles=sel.merged_lifecycles,
             review_verdict=merged_verdict,
             decision_pass=receipt,
-            persistence_status=persistence_status,
+            persistence_status=persistence_status_value,
             limits=limits,
         )
 
@@ -1163,9 +1169,7 @@ def _merge_batch_results(
         # Only the validated aggregate is too large. Keep all selected
         # findings and the original per-batch receipts, never a subset of
         # assessments that could make pending work look complete.
-        all_complete = False
-        persistence_status = "capacity-exceeded"
-        merged_summary = bound_merged_summary(
+        fallback_summary = bound_merged_summary(
             sel.summaries,
             max_bytes=limits.max_summary_bytes,
             capacity_note=(
@@ -1173,7 +1177,12 @@ def _merge_batch_results(
                 "Approval is withheld. " + capacity_note
             ).rstrip(),
         )
-        return build(None)
+        return build(
+            None,
+            summary=fallback_summary,
+            review_status="partial",
+            persistence_status_value="capacity-exceeded",
+        )
 
 
 def _load_trusted_configuration(policy_root: Path | None) -> ProductConfiguration:
