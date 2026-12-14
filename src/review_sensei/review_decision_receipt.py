@@ -389,7 +389,10 @@ def validate_decision_receipt(value: object) -> None:
     # do not lose all 250 dispatch receipts just because v1 was smaller.
     byte_limit = DEFAULT_REVIEW_LIMITS.max_result_bytes if v2 else MAX_RECEIPT_BYTES
     if utf8_size(canonical(dict(value))) > byte_limit:
-        raise ReviewInputError("decision receipt exceeds its byte bound")
+        raise ReviewInputError(
+            "decision receipt exceeds its byte bound",
+            diagnostic=None if v2 else "legacy_decision_receipt_capacity_exceeded",
+        )
 
 
 def canonical_decision_receipt(value: Mapping[str, object]) -> dict[str, object]:

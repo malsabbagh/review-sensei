@@ -77,6 +77,7 @@ from .v6_reassessment_parts import PartJournal
 from .v6_recovery_engine import (
     DEFAULT_CLOCK_MARGIN_MS,
     DEFAULT_MUTATION_SANITY_MAX_WRITES,
+    ZERO_CALL_MENTION_HOLD_REASON_CODES,
     MutationSanityBound,
     RecoveryCompleted,
     RecoveryHold,
@@ -1983,7 +1984,7 @@ class V6PilotRunner:
                 "v6_lease_hold",
                 "v6_lease_reconciliation_evidence_invalid",
                 "v6_lease_slot_continuity_unproved",
-                "v6_mention_binding_invalid",
+                *ZERO_CALL_MENTION_HOLD_REASON_CODES,
             }
             and slot_status.owner_head_sha is not None
             and (
@@ -2006,11 +2007,11 @@ class V6PilotRunner:
                         "v6_lease_hold",
                         "v6_lease_reconciliation_evidence_invalid",
                         "v6_lease_slot_continuity_unproved",
-                        "v6_mention_binding_invalid",
+                        *ZERO_CALL_MENTION_HOLD_REASON_CODES,
                     }
                 )
                 or (
-                    slot_status.last_reason_code == "v6_mention_binding_invalid"
+                    slot_status.last_reason_code in ZERO_CALL_MENTION_HOLD_REASON_CODES
                     and slot_status.owner_head_sha == config.head_sha
                 )
             )
@@ -2410,7 +2411,8 @@ class V6PilotRunner:
                     or same_head_review_remaining
                     or same_head_maintainer_command
                     or stale_head_orphaned_recovery
-                    or slot_status.last_reason_code == "v6_mention_binding_invalid"
+                    or slot_status.last_reason_code
+                    in ZERO_CALL_MENTION_HOLD_REASON_CODES
                 ) and operation is not None:
                     operation.verify()
                 if inspect_held_predecessor:
@@ -2469,7 +2471,8 @@ class V6PilotRunner:
                             }
                         )
                         or (
-                            slot_status.last_reason_code == "v6_mention_binding_invalid"
+                            slot_status.last_reason_code
+                            in ZERO_CALL_MENTION_HOLD_REASON_CODES
                             and verified_zero_call_mention_hold
                         )
                     )
@@ -2500,7 +2503,8 @@ class V6PilotRunner:
                         and current_gen_intent_anchor_cid is not None
                     )
                     require_durable_hold_cid = (
-                        slot_status.last_reason_code == "v6_mention_binding_invalid"
+                        slot_status.last_reason_code
+                        in ZERO_CALL_MENTION_HOLD_REASON_CODES
                         or same_head_command_lease_hold_only
                     )
                     resolve_cid = (

@@ -2172,6 +2172,158 @@ class V6PostDeliveryTests(unittest.TestCase):
         )
         self.assertEqual(out_media_nocov.check_conclusion, "action_required")
         self.assertIsNone(out_media_nocov.approval_review_id)
+        self.assertIn(
+            "lacks file and hunk coverage evidence",
+            gh_media_nocov.check_runs[-1]["output"]["summary"],
+        )
+
+    def test_media_confirmation_preserves_independent_holds(self) -> None:
+        inv = "1" * 64
+        media = V6MaintainerState(head_sha=HEAD_A, accepted_media=(f"{HEAD_A}:{inv}",))
+        binary = {
+            **_review_envelope(review_status="partial"),
+            "coverage": {
+                "schema_version": "1.0",
+                "enumeration_complete": True,
+                "fully_reviewed": False,
+                "enumerated_paths": ["src/a.py", "assets/logo.png"],
+                "files": [
+                    {"path": "src/a.py", "outcome": "reviewed"},
+                    {
+                        "path": "assets/logo.png",
+                        "outcome": "unsupported",
+                        "reason": "binary",
+                    },
+                ],
+                "hunks": [],
+            },
+        }
+
+        def deliver(envelope, *, configuration=None, state=None, operation="op-hold"):
+            github = _FakeGitHub()
+            client, _, _ = github.client()
+            outcome = run_v6_post_delivery(
+                approval_writer=V6ApprovalWriter(1, 1, lambda *_args: None),
+                dual_client=client,
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                capabilities=("review_publish", "check_publish"),
+                outcome_status="completed",
+                recovery_outcome=RecoveryCompleted(
+                    operation_id=operation,
+                    pr_head_sha=HEAD_A,
+                    receipt=_receipt(operation),
+                    github_effect_id=7400,
+                    reconciled_from_existing_effect=False,
+                    used_pr_resident_result=False,
+                    published_payloads=(envelope,),
+                ),
+                configuration=configuration or _config_with_reviews("auto-approve"),
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+                maintainer_state=media if state is None else state,
+                inventory_sha256=inv,
+            )
+            return github, outcome
+
+        mismatched = {
+            **binary,
+            "coverage": {**binary["coverage"], "fully_reviewed": True},
+        }
+        malformed_github, malformed = deliver(mismatched, operation="op-malformed")
+        self.assertEqual(malformed.check_conclusion, "action_required")
+        self.assertIsNone(malformed.approval_review_id)
+        self.assertEqual(malformed_github.reviews, [])
+        self.assertIn(
+            "malformed",
+            malformed_github.check_runs[-1]["output"]["summary"],
+        )
+
+        capacity_github, capacity = deliver(
+            {**binary, "persistence_status": "capacity-exceeded"},
+            operation="op-capacity",
+        )
+        self.assertIsNone(capacity.approval_review_id)
+        self.assertEqual(capacity_github.reviews, [])
+        self.assertIn(
+            "capacity",
+            capacity_github.check_runs[-1]["output"]["title"].lower(),
+        )
+
+        advisory_github, advisory = deliver(
+            binary,
+            configuration=_config_with_reviews("advisory"),
+            operation="op-advisory",
+        )
+        self.assertEqual(advisory.check_conclusion, "neutral")
+        self.assertIsNone(advisory.approval_review_id)
+        self.assertEqual(advisory_github.reviews, [])
+
+        disabled_github, disabled = deliver(
+            binary,
+            configuration=_config_with_reviews("blocking"),
+            operation="op-disabled",
+        )
+        self.assertIsNone(disabled.approval_review_id)
+        self.assertEqual(disabled_github.reviews, [])
+
+        blocking_github, blocking = deliver(
+            {
+                **binary,
+                "findings": [
+                    {
+                        "path": "src/a.py",
+                        "line": 10,
+                        "body": "Bug",
+                        "blocking": True,
+                        "effective_blocking": True,
+                        "needs_human": False,
+                    }
+                ],
+            },
+            operation="op-blocker",
+        )
+        self.assertEqual(blocking.check_conclusion, "failure")
+        self.assertIsNone(blocking.approval_review_id)
+        self.assertEqual(blocking_github.reviews, [])
+
+        from tests.core.test_review_decision_engine import (
+            DecisionFixture,
+            ReviewDecisionEngineTests,
+            ReviewFixture,
+        )
+
+        decision = (
+            ReviewDecisionEngineTests()
+            .service(ReviewFixture(), DecisionFixture(answers={"next": "human_review"}))
+            .run(ReviewDecisionEngineTests().request("src/a.py", base_sha=BASE_A))
+            .result.decision_pass
+        )
+        decided = {
+            **binary,
+            "decision_pass": dict(decision),
+            "coverage_only_partial": True,
+        }
+        both = V6MaintainerState(
+            head_sha=HEAD_A,
+            accepted_media=(f"{HEAD_A}:{inv}",),
+            accepted_coverage=(f"{HEAD_A}:{inv}",),
+        )
+        decided_github, decided_outcome = deliver(
+            decided,
+            state=both,
+            operation="op-decision",
+        )
+        self.assertEqual(decided_outcome.check_conclusion, "action_required")
+        self.assertIsNone(decided_outcome.approval_review_id)
+        self.assertEqual(decided_github.reviews, [])
 
     def test_uncertain_lifecycle_requires_each_member_disposition(self) -> None:
         from review_sensei_github.v6_fresh_analysis import (

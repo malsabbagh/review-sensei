@@ -1,4 +1,4 @@
-"""Fail-closed recovery for attested zero-call ``v6_mention_binding_invalid`` holds."""
+"""Fail-closed recovery for attested zero-call mention and reassessment holds."""
 
 from __future__ import annotations
 
@@ -12,7 +12,10 @@ from review_sensei.errors import ReviewSenseiError
 from .errors import GitHubHTTPError
 from .v6_credential_matrix import GitHubEventKind, RepositoryVisibility
 from .v6_maintainer_commands import read_maintainer_surface
-from .v6_recovery_engine import TakeoverReconciliationResult
+from .v6_recovery_engine import (
+    ZERO_CALL_MENTION_HOLD_REASON_CODES,
+    TakeoverReconciliationResult,
+)
 from .v6_recovery_ledger import (
     BatchAttemptRecord,
     BatchDispatchRecord,
@@ -58,12 +61,12 @@ def reconcile_zero_call_mention_binding_hold(
     expected_bot_user_id: int | None = None,
     now_epoch: float | None = None,
 ) -> TakeoverReconciliationResult:
-    """Reconcile an attested zero-call ``v6_mention_binding_invalid`` hold to ``clean_receipts``.
+    """Reconcile an attested zero-call mention hold to ``clean_receipts``.
 
     Fails closed by returning ``takeover_recon`` unchanged unless every
     unresolved hold is an authenticated App-authored zero-call, zero-intent
-    ``v6_mention_binding_invalid`` mention hold and ``current_generation`` has
-    no write intents or batch dispatches.
+    mention/reassessment hold in ``ZERO_CALL_MENTION_HOLD_REASON_CODES`` and
+    ``current_generation`` has no write intents or batch dispatches.
     """
 
     if (
@@ -96,7 +99,7 @@ def reconcile_zero_call_mention_binding_hold(
     for hold in takeover_recon.unresolved_holds:
         if (
             not isinstance(hold, DurableHoldRecord)
-            or hold.reason_code != "v6_mention_binding_invalid"
+            or hold.reason_code not in ZERO_CALL_MENTION_HOLD_REASON_CODES
             or hold.missing_evidence != _ZERO_CALL_MISSING_EVIDENCE
             or _MENTION_EFFECT_RE.fullmatch(hold.operation_id) is None
             or hold.slot_key != slot_key

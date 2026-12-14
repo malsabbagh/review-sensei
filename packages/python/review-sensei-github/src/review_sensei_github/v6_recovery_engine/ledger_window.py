@@ -62,6 +62,7 @@ from .models import (
     _MENTION_EFFECT,
     _NON_ANALYSIS_HOLD_BLOCKERS,
     _RESCAN_OWNER_OPERATION_RE,
+    ZERO_CALL_MENTION_HOLD_REASON_CODES,
     RecoveryRequest,
     _facade,
     _NativeReviewWriter,
@@ -195,11 +196,26 @@ class _CollectedLedger:
             and owner.operation_id not in {hold.operation_id, operation_id}
             for owner in self.owners
         )
-        zero_call_mention_hold = (
-            hold.reason_code == "v6_mention_binding_invalid"
-            and hold.generation == generation
+        # A historical zero-call mention hold is safe to clear only when the
+        # immediately-preceding generation ``generation`` already wrote an
+        # attested owner marker on the same slot (proving takeover progressed
+        # cleanly past the hold) and the hold itself had zero calls/intents.
+        superseded_zero_call_mention_hold = (
+            hold.reason_code in ZERO_CALL_MENTION_HOLD_REASON_CODES
+            and hold.generation < generation
+            and any(
+                owner.slot_key == slot_key
+                and owner.generation == generation
+                and owner.operation_id not in {hold.operation_id, operation_id}
+                for owner in self.owners
+            )
             and self._zero_call_mention_binding_hold(hold)
         )
+        zero_call_mention_hold = (
+            hold.reason_code in ZERO_CALL_MENTION_HOLD_REASON_CODES
+            and hold.generation == generation
+            and self._zero_call_mention_binding_hold(hold)
+        ) or superseded_zero_call_mention_hold
         if (
             hold.pr_head_sha == head_sha
             and not allow_same_head_rescan
@@ -237,7 +253,7 @@ class _CollectedLedger:
             return False
         if zero_call_mention_hold:
             return True
-        if hold.reason_code == "v6_mention_binding_invalid":
+        if hold.reason_code in ZERO_CALL_MENTION_HOLD_REASON_CODES:
             return False
         if hold.reason_code in _ACCOUNTED_UNVERIFIED_BATCH_HOLD_REASONS:
             return self._accounted_unverified_batch_hold(hold)
@@ -451,7 +467,7 @@ class _CollectedLedger:
 
         op_id = hold.operation_id
         if (
-            hold.reason_code != "v6_mention_binding_invalid"
+            hold.reason_code not in ZERO_CALL_MENTION_HOLD_REASON_CODES
             or hold.resolved_by_record_id is not None
             or _MENTION_EFFECT.fullmatch(op_id) is None
         ):

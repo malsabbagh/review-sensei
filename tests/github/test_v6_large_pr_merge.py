@@ -217,6 +217,103 @@ def _eng(store: Any, bounds: list[int], adopted: tuple[Any, ...]):
 
 
 class V6LargePRAndBoundedMergeTests(unittest.TestCase):
+    def test_nonlegacy_receipt_error_is_not_a_capacity_fallback(self) -> None:
+        from review_sensei_github.v6_fresh_analysis import decision_scoping
+
+        # The v2 size error has the same message, but no legacy diagnostic.
+        error = rse.ReviewInputError("decision receipt exceeds its byte bound")
+        with mock.patch.object(
+            decision_scoping, "build_result_with_legacy_diagnostics", side_effect=error
+        ) as build_result_mock:
+            with self.assertRaises(rse.ReviewInputError) as raised:
+                fa._merge_batch_results(
+                    (_r("Reviewed", ()),),
+                    provider_name=_P,
+                    model_name=_M,
+                    has_unsupported=False,
+                )
+        build_result_mock.assert_called_once()
+        self.assertIsNone(build_result_mock.call_args.args[0])
+        self.assertIs(raised.exception, error)
+
+        # Unrelated ReviewInputError with a non-None merged receipt also re-raises.
+        other_error = rse.ReviewInputError("unexpected receipt validation error")
+        batch_comment = _c("src/a.py", "Check", eff=False)
+        with mock.patch.object(
+            decision_scoping,
+            "build_result_with_legacy_diagnostics",
+            side_effect=other_error,
+        ) as other_build:
+            with self.assertRaises(rse.ReviewInputError) as other_raised:
+                fa._merge_batch_results(
+                    (
+                        _r(
+                            "Reviewed",
+                            (batch_comment,),
+                            decision_pass=ff._sample_decision_pass(
+                                comments=(batch_comment,)
+                            ),
+                        ),
+                    ),
+                    provider_name=_P,
+                    model_name=_M,
+                    has_unsupported=False,
+                )
+        other_build.assert_called_once()
+        self.assertIsNotNone(other_build.call_args.args[0])
+        self.assertIs(other_raised.exception, other_error)
+
+    def test_oversize_legacy_decision_merge_preserves_findings_and_capacity_hold(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_post_delivery import (
+            _reconstruct_review_envelope_details,
+        )
+
+        # The 222 findings fit the selection limit; each individual legacy
+        # receipt fits too. Only the merged Decision receipt is too large.
+        comments = tuple(_c(f"file{i}.py", f"Note {i}", eff=False) for i in range(222))
+        batches = tuple(
+            _r(
+                "Reviewed",
+                group,
+                decision_pass=ff._sample_decision_pass(comments=group),
+            )
+            for group in (comments[:111], comments[111:])
+        )
+        originals = [batch.content_digest() for batch in batches]
+        options: dict[str, Any] = dict(
+            provider_name=_P, model_name=_M, has_unsupported=False
+        )
+        merged = fa._merge_batch_results(batches, **options)
+        self.assertEqual([batch.content_digest() for batch in batches], originals)
+        self.assertIn("Decision receipt", merged.summary)
+        payload, _ = fa._review_result_to_unresolved_payload(
+            merged, diff_sha256="a" * 64
+        )
+        restored, has_envelope, _, _ = _reconstruct_review_envelope_details(payload)
+        self.assertTrue(has_envelope)
+        self.assertEqual(restored.content_digest(), merged.content_digest())
+        for result in (merged, restored):
+            self.assertEqual(result.comments, comments)
+            self.assertIsNone(result.decision_pass)
+            self.assertEqual(result.review_status, "partial")
+            self.assertEqual(result.persistence_status, "capacity-exceeded")
+            self.assertEqual(result.coverage_mode, "full")
+            self.assertEqual(result.evidence_policy, "legacy")
+            facts = ap.approval_facts_from_result(
+                result, enabled=True, app_authored=False, has_open_review_threads=False
+            )
+            self.assertFalse(
+                ap.evaluate_approval_facts(
+                    facts, coverage_uncertainty_accepted=True
+                ).approved
+            )
+        small = fa._merge_batch_results(batches[:1], **options)
+        self.assertEqual(small.decision_pass, batches[0].decision_pass)
+        self.assertEqual(small.review_status, "complete")
+        self.assertIsNone(small.persistence_status)
+
     def test_large_pr_rename_pairing_gating_and_errors(self) -> None:
         eq = self.assertEqual
         cmp_t = [

@@ -760,3 +760,50 @@ class V6SetupContractTests(unittest.TestCase):
                     required_inputs=set(runner["required"]),
                     secrets=dict.fromkeys(runner["secrets"]),
                 )
+
+    def test_windows_checkout_keeps_package_caller_fixtures_lf(self):
+        fixtures_dir = (
+            ROOT
+            / "packages/python/review-sensei-github/src/review_sensei_github/fixtures"
+        )
+        caller_paths = sorted(fixtures_dir.glob("*caller.yml"))
+        self.assertTrue(
+            any(
+                p.name == "released-v5-pre-override-reason-caller.yml"
+                for p in caller_paths
+            )
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            temporary = Path(directory)
+            (temporary / ".gitattributes").write_bytes(
+                (ROOT / ".gitattributes").read_bytes()
+            )
+            relatives: list[tuple[str, bytes]] = []
+            for path in caller_paths:
+                relative = path.relative_to(ROOT).as_posix()
+                target = temporary / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                raw = path.read_bytes()
+                target.write_bytes(raw)
+                relatives.append((relative, raw))
+            git = ["git", "-C", directory, "-c", "core.autocrlf=true"]
+            for args in (
+                ["init", "--quiet"],
+                ["add", "."],
+                [
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.test",
+                    "commit",
+                    "--quiet",
+                    "-m",
+                    "fixture",
+                ],
+            ):
+                subprocess.run(git + args, check=True, capture_output=True, timeout=10)
+            for relative, raw in relatives:
+                filtered = subprocess.check_output(
+                    git + ["cat-file", "--filters", f"HEAD:{relative}"], timeout=10
+                )
+                self.assertEqual(filtered, raw, relative)
