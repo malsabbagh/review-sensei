@@ -3236,6 +3236,20 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
             (0, False, 0),
         )
 
+        # An explicitly unknown provider count is not a zero-call attestation.
+        unknown_hold = replace(
+            hold_rec,
+            missing_evidence=("retained_mention_result:after_provider_calls:unknown",),
+        )
+        unknown_ledger = replace(ledger, holds=(unknown_hold,))
+        self.assertFalse(unknown_ledger._zero_call_mention_binding_hold(unknown_hold))
+        self.assertEqual(
+            _summarize_operation_provider_calls(
+                unknown_ledger, operation_id=mention_op
+            ),
+            (None, True, 1),
+        )
+
         # Fail closed when after_provider_calls evidence or a WriteIntentRecord exists.
         paid_hold = replace(
             hold_rec,

@@ -993,6 +993,7 @@ class _LedgerHeadSnapshot:
     rename_lookup_failed: bool = False
     unverified_current_batch_scope: bool = False
     latest_decision_pass: Mapping[str, Any] | None = None
+    checkpoint_decision_incomplete: bool = False
 
     @property
     def manifest_warning(self) -> str:
@@ -1538,6 +1539,15 @@ def _collect_ledger_snapshot(
         rename_lookup_failed=rename_lookup_failed,
         unverified_current_batch_scope=unverified_current_batch_scope,
         latest_decision_pass=latest_decision_pass,
+        checkpoint_decision_incomplete=(
+            latest_result is None
+            and not unverified_current_batch_scope
+            and any(
+                isinstance(out.decision_pass, Mapping)
+                and out.decision_pass.get("status") == "incomplete"
+                for out in current_checkpoints.values()
+            )
+        ),
     )
 
 
@@ -1691,13 +1701,19 @@ def _format_status_reply(
         if guidance := unsupported_hunk_guidance(snapshot.non_text_changes):
             lines.extend(["", guidance])
     dp = snapshot.latest_decision_pass
-    if (
-        snapshot.review_statuses
+    result_decision_incomplete = (
+        bool(snapshot.review_statuses)
         and snapshot.review_statuses[-1] == "partial"
         and isinstance(dp, Mapping)
         and dp.get("status") == "incomplete"
-    ):
-        if dp.get("primary_complete") is True:
+    )
+    if result_decision_incomplete or snapshot.checkpoint_decision_incomplete:
+        primary_complete = (
+            isinstance(dp, Mapping) and dp.get("primary_complete") is True
+            if result_decision_incomplete
+            else total_batches > 0 and completed_batches == total_batches
+        )
+        if primary_complete:
             lines.append(
                 "- **Decision triage**: incomplete (`primary_complete=true`; primary code review finished)"
             )
