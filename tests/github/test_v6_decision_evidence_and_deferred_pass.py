@@ -3210,6 +3210,31 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             "assessed",
         )
 
+        # A later review-remaining operation replays these markers against the
+        # retained output, not the in-memory result of the resumed pass.
+        restored_parts: list[ReassessmentPartRecord] = []
+        for part in v2_resumed_parts:
+            (restored,) = extract_v6_record_markers(format_v6_record_marker(part))
+            assert isinstance(restored, ReassessmentPartRecord)
+            restored_parts.append(restored)
+        cold_replay = replay_prior_deferred_checkpoints(
+            context=ctx_v2,
+            plan_sha256=plan_v2,
+            operation_id="op-v2-resumed",
+            batch_results=v2_replayed.batch_results,
+            outputs_by_id=v2_out_map,
+            existing_parts=restored_parts,
+            now_fn=lambda: 1_014.0,
+            allow_resumed_budget_or_deadline=True,
+        )
+        self.assertIsNone(cold_replay.hold_blocker, cold_replay.hold_missing_evidence)
+        self.assertEqual(cold_replay.new_calls, 0)
+        self.assertEqual(cold_replay.replayed_calls, v2_resumed.new_calls)
+        self.assertEqual(
+            cold_replay.batch_results[1].decision_pass,
+            v2_resumed.batch_results[1].decision_pass,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

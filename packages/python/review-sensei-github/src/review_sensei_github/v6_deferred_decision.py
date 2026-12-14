@@ -1302,7 +1302,7 @@ def _run_deferred_decision_pass_impl(
                 operation_id=operation_id,
                 batch_id=b.batch_id,
                 batch_result=res,
-                output_record=None,
+                output_record=outputs_by_id.get(b.batch_id) if outputs_by_id else None,
             )
             if origin_rec is not None:
                 try:
