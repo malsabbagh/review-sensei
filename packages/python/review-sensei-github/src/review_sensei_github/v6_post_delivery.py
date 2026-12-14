@@ -11,12 +11,10 @@ from typing import Any
 
 from review_sensei.configuration import ProductConfiguration, default_configuration
 from review_sensei.context import finding_lifecycle_for_comment
+from review_sensei.coverage import CoverageManifest
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
 from review_sensei.human_assessment import finding_instance_fingerprint
-from review_sensei.human_file_review import (
-    is_human_confirmable_file,
-    is_human_confirmable_hunk,
-)
+from review_sensei.human_file_review import coverage_only_binary
 from review_sensei.models import ReviewComment, ReviewResult
 from review_sensei.outcomes import review_exit_code
 from review_sensei.validation import DEFAULT_REVIEW_LIMITS, utf8_size
@@ -56,6 +54,7 @@ from .publication import (
     finding_publication_scope,
 )
 from .thread_resolution import graphql_app_author
+from .v6_coverage_evidence import restore_coverage_from_authenticated_records
 from .v6_credential_matrix import (
     CredentialKind,
     GitHubEventKind,
@@ -101,6 +100,7 @@ from .v6_recovery_engine import (
     confirm_publication_record,
 )
 from .v6_recovery_ledger import (
+    BatchOutputRecord,
     BatchPlanManifestRecord,
     BatchPlanRecord,
     CompletionReceiptRecord,
@@ -439,10 +439,16 @@ def _reconstruct_review_envelope_details(
                 else:
                     result_doc["summary"] = "Previously published review."
                 parsed = ReviewResult.from_dict(result_doc)
-            except ReviewInputError:
+            except ReviewInputError as exc:
+                summary = "Review incomplete."
+                if "coverage" in str(exc):
+                    summary = (
+                        "Approval withheld because saved coverage evidence "
+                        "is malformed."
+                    )
                 return (
                     ReviewResult(
-                        summary="Review incomplete.",
+                        summary=summary,
                         comments=(),
                         provider="unknown",
                         review_status="incomplete",
@@ -672,6 +678,9 @@ def _effective_coverage_flags(
         return False, False
     if result.review_status != "partial":
         return False, False
+    decision = result.decision_pass
+    if isinstance(decision, Mapping) and decision.get("status") != "complete":
+        return False, False
     if result.coverage is not None and not result.coverage.enumeration_complete:
         return False, False
 
@@ -681,19 +690,11 @@ def _effective_coverage_flags(
     media_accepted = maintainer_state.is_media_accepted(
         head_sha, inventory_sha256=inventory_sha256
     )
-    mixed_satisfied = False
-    if media_accepted and result.coverage is not None:
-        uncovered_files_ok = all(
-            is_human_confirmable_file(entry)
-            for entry in result.coverage.files
-            if entry.outcome != "reviewed"
-        )
-        uncovered_hunks_ok = all(
-            is_human_confirmable_hunk(entry)
-            for entry in result.coverage.hunks
-            if entry.outcome != "reviewed"
-        )
-        mixed_satisfied = uncovered_files_ok and uncovered_hunks_ok
+    mixed_satisfied = bool(
+        media_accepted
+        and result.coverage is not None
+        and coverage_only_binary(result.coverage)
+    )
     return cov_accepted, mixed_satisfied
 
 
@@ -3455,6 +3456,73 @@ def _live_settlement_scope(
     )
 
 
+def _apply_restored_coverage(
+    result: ReviewResult,
+    *,
+    has_envelope: bool,
+    restored_coverage: CoverageManifest | None,
+) -> ReviewResult:
+    """Use authenticated batch proof when a saved review omitted its manifest."""
+
+    if (
+        not has_envelope
+        or result.coverage is not None
+        or restored_coverage is None
+        or result.persistence_status is not None
+    ):
+        return result
+    flag = result.review_status == "partial" and coverage_only_binary(restored_coverage)
+    try:
+        return replace(result, coverage=restored_coverage, coverage_only_partial=flag)
+    except ReviewInputError:
+        return result
+
+
+def _restored_coverage_for_payloads(
+    payloads: Sequence[Mapping[str, Any]],
+    *,
+    evidence: _ReviewEvidence,
+    inventory_sha256: str | None,
+    head_sha: str,
+) -> CoverageManifest | None:
+    envelope = next(
+        (
+            item
+            for item in payloads
+            if isinstance(item, Mapping) and item.get("_v6_review_envelope")
+        ),
+        None,
+    )
+    if (
+        envelope is None
+        or envelope.get("coverage") is not None
+        or envelope.get("persistence_status") is not None
+        or not isinstance(inventory_sha256, str)
+    ):
+        return None
+    inventory = envelope.get("file_inventory")
+    if not isinstance(inventory, list) or not inventory:
+        return None
+    try:
+        records = evidence.ledger
+    except ReviewInputError:
+        return None
+    plans = [
+        record
+        for record in records
+        if isinstance(record, BatchPlanRecord)
+        and record.pr_head_sha == head_sha
+        and record.inventory_sha256 == inventory_sha256
+    ]
+    outputs = [record for record in records if isinstance(record, BatchOutputRecord)]
+    return restore_coverage_from_authenticated_records(
+        file_inventory=inventory,
+        inventory_sha256=inventory_sha256,
+        plans=plans,
+        outputs=outputs,
+    )
+
+
 def _prepare_review(
     payloads: Sequence[Mapping[str, Any]],
     *,
@@ -3475,10 +3543,16 @@ def _prepare_review(
     claimed_exception: bool = False,
     approval_evidence_diagnostic: str | None = None,
     inventory_sha256: str | None = None,
+    restored_coverage: CoverageManifest | None = None,
 ) -> _PreparedReview:
     """Apply the same verified obligations to native submission and check finalization."""
     result, has_envelope, rows, envelope_inventory = (
         _reconstruct_review_envelope_details(payloads)
+    )
+    result = _apply_restored_coverage(
+        result,
+        has_envelope=has_envelope,
+        restored_coverage=restored_coverage,
     )
     envelope = payloads[0] if has_envelope and payloads else {}
     carried = parse_carried_forward_findings(envelope.get("carried_forward_findings"))
@@ -4042,6 +4116,12 @@ def run_v6_post_delivery(
             claimed_exception=claimed_exception,
             approval_evidence_diagnostic=approval_evidence_diagnostic,
             inventory_sha256=inventory_sha256,
+            restored_coverage=_restored_coverage_for_payloads(
+                effective_review_payloads or (),
+                evidence=evidence,
+                inventory_sha256=inventory_sha256,
+                head_sha=head_sha,
+            ),
         )
         approval_evidence_diagnostic = prepared.approval_evidence_diagnostic
 

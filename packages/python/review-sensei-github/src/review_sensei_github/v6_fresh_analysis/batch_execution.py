@@ -44,6 +44,7 @@ from review_sensei.generated_mirrors import (
     VerifiedMirrorAttestation,
     verify_generated_mirrors,
 )
+from review_sensei.human_file_review import coverage_only_binary
 from review_sensei.learnings import load_repository_learnings
 from review_sensei.models import (
     LearningEntry,
@@ -87,6 +88,7 @@ from ..v6_batch_progress import (
     new_batch_tracker,
     run_batch_pass,
 )
+from ..v6_coverage_evidence import build_authenticated_coverage_manifest
 from ..v6_credential_matrix import (
     CredentialKind,
     GitHubEventKind,
@@ -1544,6 +1546,66 @@ def verify_expected_hunks_reviewed(
         )
 
 
+def _attach_authenticated_coverage(
+    result: ReviewResult,
+    context: V6FreshAnalysisContext,
+    batch_results: Sequence[ReviewResult],
+) -> ReviewResult:
+    """Attach inventory coverage proven by completed batch hunk ids."""
+
+    reviewed: list[str] = []
+    for batch, batch_result in zip(context.planned_batches, batch_results, strict=True):
+        if batch_result.persistence_status is not None:
+            continue
+        if not batch_has_complete_analysis_coverage(batch_result):
+            continue
+        if (
+            batch_result.coverage is not None
+            and not batch_result.coverage.fully_reviewed
+        ):
+            continue
+        primary_hunk_ids = getattr(batch, "primary_hunk_ids", ())
+        if primary_hunk_ids:
+            reviewed.extend(primary_hunk_ids)
+    try:
+        coverage = build_authenticated_coverage_manifest(
+            inventory=getattr(context, "inventory", ()),
+            reviewed_unit_ids=reviewed,
+            sub_hunks_by_parent=getattr(context, "sub_hunks_by_parent", None),
+            non_text_changes=getattr(context, "non_text_changes", ()),
+        )
+    except ReviewInputError as exc:
+        return _coverage_construction_failure(result, exc)
+    if coverage is None:
+        return result
+    flag = (
+        result.review_status == "partial"
+        and result.persistence_status is None
+        and coverage_only_binary(coverage)
+    )
+    try:
+        return replace(result, coverage=coverage, coverage_only_partial=flag)
+    except ReviewInputError as exc:
+        return _coverage_construction_failure(result, exc)
+
+
+def _coverage_construction_failure(
+    result: ReviewResult, exc: ReviewInputError
+) -> ReviewResult:
+    text = str(exc)
+    if result.persistence_status == "capacity-exceeded":
+        return result
+    if "size limit" in text or "too many" in text or "capacity" in text:
+        return replace(
+            result,
+            review_status="partial",
+            persistence_status="capacity-exceeded",
+            coverage=None,
+            coverage_only_partial=False,
+        )
+    return result
+
+
 def _merge_and_admit_batch_results(
     context: V6FreshAnalysisContext,
     batch_results: Sequence[ReviewResult],
@@ -1593,7 +1655,12 @@ def _merge_and_admit_batch_results(
         has_unsupported=context.has_unsupported,
         limits=effective_limits,
     )
-    return _admit_primary_for_current_policy(context, merged_result)
+    admitted = _admit_primary_for_current_policy(context, merged_result)
+    return _attach_authenticated_coverage(
+        admitted,
+        context,
+        scoped_batch_results,
+    )
 
 
 def _admit_primary_for_current_policy(

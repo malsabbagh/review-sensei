@@ -298,6 +298,36 @@ def check_outcome_for_result(
         mixed_coverage_satisfied=mixed_coverage_satisfied,
         review_verdict=result.review_verdict,
     )
+    if (
+        policy != "advisory"
+        and result.review_status == "incomplete"
+        and "coverage evidence" in result.summary
+    ):
+        return CheckOutcome(
+            conclusion=outcome.conclusion,
+            title=outcome.title,
+            summary=result.summary[:MAX_CHECK_SUMMARY_CHARS],
+        )
+    if (
+        policy != "advisory"
+        and result.review_status == "partial"
+        and result.coverage is None
+        and result.persistence_status is None
+        and mixed_coverage_satisfied is not True
+        and outcome.conclusion == "action_required"
+    ):
+        guidance = (
+            " Approval withheld because the saved review lacks file and hunk "
+            "coverage evidence. Comment `@reviewsensei rescan` to run an "
+            "authorized fresh review. `@reviewsensei verify` only replays a "
+            "review that already has that evidence."
+        )
+        summary = outcome.summary + guidance
+        return CheckOutcome(
+            conclusion=outcome.conclusion,
+            title=outcome.title,
+            summary=summary[:MAX_CHECK_SUMMARY_CHARS],
+        )
     if result.persistence_status == "capacity-exceeded":
         detail = "Analysis completed, but complete evidence could not fit the durable baseline. Publication retains the full validated finding inventory."
         if policy == "advisory":
