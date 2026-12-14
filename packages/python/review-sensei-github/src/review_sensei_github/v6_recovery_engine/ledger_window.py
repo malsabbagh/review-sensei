@@ -196,11 +196,22 @@ class _CollectedLedger:
             and owner.operation_id not in {hold.operation_id, operation_id}
             for owner in self.owners
         )
+        superseded_zero_call_mention_hold = (
+            hold.reason_code in ZERO_CALL_MENTION_HOLD_REASON_CODES
+            and hold.generation < generation
+            and any(
+                owner.slot_key == slot_key
+                and hold.generation < owner.generation <= generation
+                and owner.operation_id not in {hold.operation_id, operation_id}
+                for owner in self.owners
+            )
+            and self._zero_call_mention_binding_hold(hold)
+        )
         zero_call_mention_hold = (
             hold.reason_code in ZERO_CALL_MENTION_HOLD_REASON_CODES
             and hold.generation == generation
             and self._zero_call_mention_binding_hold(hold)
-        )
+        ) or superseded_zero_call_mention_hold
         if (
             hold.pr_head_sha == head_sha
             and not allow_same_head_rescan
