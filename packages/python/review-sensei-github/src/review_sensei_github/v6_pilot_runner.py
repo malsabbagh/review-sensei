@@ -63,6 +63,7 @@ from .v6_maintainer_commands import (
     read_maintainer_surface,
     record_reassessed_human_fingerprints,
 )
+from .v6_mention_hold_recovery import reconcile_zero_call_mention_binding_hold
 from .v6_pagination import NoProgressGuard
 from .v6_post_delivery import (
     V6ApprovalWriter,
@@ -1966,8 +1967,7 @@ class V6PilotRunner:
         )
         # Maintainer commands (e.g. override, accept-coverage-uncertainty) do not set
         # analyze_fresh_pr or review_remaining, and are restricted below to same-head
-        # v6_lease_reconciliation_evidence_invalid / v6_lease_slot_continuity_unproved
-        # holds whose receipts are already clean.
+        # holds whose receipts are clean or attested zero-call mention-binding holds.
         same_head_maintainer_command = (
             config.event == GitHubEventKind.ISSUE_COMMENT
             and resume is None
@@ -2002,6 +2002,7 @@ class V6PilotRunner:
                     and slot_status.owner_head_sha == config.head_sha
                     and slot_status.last_reason_code
                     in {
+                        "v6_lease_hold",
                         "v6_lease_reconciliation_evidence_invalid",
                         "v6_lease_slot_continuity_unproved",
                     }
@@ -2226,6 +2227,29 @@ class V6PilotRunner:
                         slot_key=slot_key,
                         coordinator_state=current_state,
                     ),
+                )
+            if (
+                takeover_recon.blocker == "unresolved_durable_hold"
+                and takeover_recon.unresolved_holds
+                and effective_expected_app_id is not None
+            ):
+                takeover_recon = reconcile_zero_call_mention_binding_hold(
+                    dual_client=read_only_client,
+                    takeover_recon=takeover_recon,
+                    owner=config.owner,
+                    repo=config.repo,
+                    pull_request=config.pull_request,
+                    slot_key=slot_key,
+                    current_generation=current_generation,
+                    current_epoch=current_epoch,
+                    current_operation_id=config.operation_id,
+                    event=config.event,
+                    visibility=config.visibility,
+                    granted_scopes=config.granted_scopes,
+                    expected_app_id=effective_expected_app_id,
+                    expected_bot_login=config.expected_bot_login,
+                    expected_bot_user_id=config.expected_bot_user_id,
+                    now_epoch=self.clock(),
                 )
             reconcile_anchor_comment_id = takeover_recon.old_owner_comment_id
             if takeover_recon.old_owner_comment_id is not None:
