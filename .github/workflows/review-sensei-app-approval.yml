@@ -71,18 +71,19 @@ jobs:
                   raise SystemExit("No unique successful ReviewSensei App check for the reviewed commit.")
 
               # GitHub updates a dismissed review in place. Decide by submission
-              # time and ID, not the order in which pages or items arrive.
+              # time and ID on this commit, not the order of pages or items.
               verdicts = [
                   review for page in api(f"pulls/{pr}/reviews?per_page=100", pages=True)
                   for review in page
                   if (review.get("user") or {}).get("id") == 317764649
                   and review["user"].get("login") == "reviewsensei[bot]"
                   and review["user"].get("type") == "Bot"
+                  and review.get("commit_id") == sha
                   and review["state"] in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
               ]
               latest = max(verdicts, key=verdict_order, default=None)
               if (not latest or str(latest["id"]) != review_id
-                      or latest["state"] != "APPROVED" or latest["commit_id"] != sha):
+                      or latest["state"] != "APPROVED"):
                   raise SystemExit("The submitted approval is not the current App verdict for this commit.")
               if api(f"pulls/{pr}")["head"]["sha"] != sha:
                   raise SystemExit("The approval is for a stale PR commit.")

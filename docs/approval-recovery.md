@@ -467,7 +467,8 @@ approve the same commit; it does not change the earlier job result.
 In this repository, the **ReviewSensei App approval** workflow listens for the
 App's submitted approval. It goes green only after reading back the current
 App verdict for that PR and a successful App check for the exact current head
-commit. It does not rerun inference, change branch protection, or grant
+commit. It fails closed if the App check cannot be uniquely identified. It does
+not rerun inference, change branch protection, or grant
 approval. The original run remains visible. Use the App-owned **ReviewSensei**
 check and normal CI for ongoing merge enforcement, not the follow-up Actions
 run: the latter records what was true at the time and does not track later

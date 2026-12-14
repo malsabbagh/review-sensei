@@ -65,6 +65,21 @@ class AppApprovalWorkflowTest(unittest.TestCase):
             submitted_at="2026-12-14T02:18:00Z",
         )
         cases = [
+            (
+                "later verdict on another commit does not supersede this head",
+                {"reviews": [[APPROVAL], [dict(newer, commit_id=OLD)]]},
+            ),
+            (
+                "later approval on another commit cannot bless stale head",
+                {
+                    "head": OLD,
+                    "reviews": [
+                        [APPROVAL],
+                        [dict(newer, commit_id=OLD, state="APPROVED")],
+                    ],
+                    "ok": False,
+                },
+            ),
             ("single page", {}),
             ("latest on page two", {"reviews": [[older], [], [APPROVAL]]}),
             ("out of order", {"reviews": [[APPROVAL], [older]]}),
