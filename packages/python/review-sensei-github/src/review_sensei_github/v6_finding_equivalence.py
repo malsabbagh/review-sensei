@@ -293,6 +293,8 @@ def assess_associations(
                     work,
                     plan=packed,
                     require_wire=context.request_window_bytes is not None,
+                    # Association evidence requires one actual debit below.
+                    allow_cache=False,
                 )
                 response.validate(request)
                 if (

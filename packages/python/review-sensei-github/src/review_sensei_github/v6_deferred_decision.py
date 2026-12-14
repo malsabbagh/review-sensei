@@ -578,8 +578,9 @@ def _compute_initial_window(
     orig_elapsed = parsed_counters["elapsed_ms"]
 
     if reset_window_allowance:
-        # The new clock and caps govern admission. Keep the frozen origin's
-        # cumulative spend for receipt reconstruction, not as a fresh charge.
+        # A grant resets admission, not the cumulative receipt. The stored
+        # elapsed offset controls the window clock; cumulative time always
+        # comes from orig_dp, plus the outcomes paid in this operation.
         absolute_deadline_ms = verify_deadline_ms
         entitlement = {
             "remaining_calls": settings.max_calls,
@@ -1007,9 +1008,14 @@ def _run_deferred_decision_pass_impl(
                         primary_charge = _bound_counter(charge.get("primary_calls"))
                         request_kind = proof.get("request_kind")
                         replayed_in_pass += calls
+                        # Apply the same cap as live admission: a fresh grant
+                        # pays only for outcomes from this operation. A restart
+                        # of that grant must still account for all of them.
+                        window_calls = replayed_in_pass
+                        if not reset_window_allowance:
+                            window_calls += _bound_counter(receipt.get("calls"))
                         if (
-                            replayed_in_pass + _bound_counter(receipt.get("calls"))
-                            > settings.max_calls
+                            window_calls > settings.max_calls
                             or calls > _bound_counter(reserved.get("calls"))
                             or primary_charge > calls
                             or primary_charge
@@ -1154,8 +1160,6 @@ def _run_deferred_decision_pass_impl(
         calls_remaining = max(0, calls_remaining - deferred_primary_total)
 
     for b, res in zip(context.planned_batches, batch_results, strict=True):
-        saw_budget_stop = False
-        saw_deadline_stop = False
         orig_dp = res.decision_pass
         if not isinstance(orig_dp, Mapping):
             updated_results.append(res)
@@ -1447,8 +1451,9 @@ def _run_deferred_decision_pass_impl(
         attempted_verify_cids: set[str] = set()
         replay_reasons: Counter[str] = Counter()
 
-        unpaid_failed_cids: set[str] = set()
-        paid_failed_cids: set[str] = set()
+        # Only a presend stop on this particular candidate is resumable.
+        # A paid timeout must not make an unrelated failure retryable.
+        unpaid_by_id: dict[str, str] = {}
         replayed_failures: dict[str, tuple[bool, str]] = {}
         for seq in sorted(b_intents):
             intent = b_intents[seq]
@@ -1567,21 +1572,12 @@ def _run_deferred_decision_pass_impl(
                 verification_called |= op.get("verification_called") is True
             if op.get("status") == "failed" and not v2:
                 reason_str = str(op.get("reason") or DecisionReason.UNKNOWN.value)
-                if reason_str == "deadline_exceeded":
-                    saw_deadline_stop = True
-                elif reason_str == "budget_exhausted":
-                    saw_budget_stop = True
+                if c_calls == 0:
+                    unpaid_by_id.update(dict.fromkeys(cids, reason_str))
                 if req_kind == "decision":
                     replay_reasons[reason_str] += len(cids)
                     for cid in cids:
                         replayed_failures[cid] = (c_calls > 0, reason_str)
-                    if c_calls == 0 and reason_str in {
-                        "budget_exhausted",
-                        "deadline_exceeded",
-                    }:
-                        unpaid_failed_cids.update(cids)
-                    else:
-                        paid_failed_cids.update(cids)
                 else:
                     for cid in cids:
                         if cid in records_by_id:
@@ -1841,7 +1837,7 @@ def _run_deferred_decision_pass_impl(
                 decision_provider,
                 work,
                 new_reasons,
-                skipped_by_id=skipped_by_id if v2 else None,
+                skipped_by_id=skipped_by_id if v2 else unpaid_by_id,
             )
         ):
             seq = next_seq
@@ -2090,18 +2086,8 @@ def _run_deferred_decision_pass_impl(
                 )
             last_checkpoint_record_id = outcome_rec.record_id
             newly_charged_ms += outcome_rec.part_payload["actual_charge"]["elapsed_ms"]
-            if status == "failed":
-                if failure_reason == "deadline_exceeded":
-                    saw_deadline_stop = True
-                elif failure_reason == "budget_exhausted":
-                    saw_budget_stop = True
-                if calls_delta == 0 and failure_reason in {
-                    "budget_exhausted",
-                    "deadline_exceeded",
-                }:
-                    unpaid_failed_cids.update(cids)
-                else:
-                    paid_failed_cids.update(cids)
+            if not v2 and calls_delta == 0 and failure_reason is not None:
+                unpaid_by_id.update(dict.fromkeys(cids, failure_reason))
 
         # Follow-up verification for deferred assessed candidates needing verification.
         if verify_queue:
@@ -2136,10 +2122,7 @@ def _run_deferred_decision_pass_impl(
                 require_wire=True,
             ):
                 if isinstance(item, VerificationHold):
-                    if item.reason == DecisionReason.DEADLINE:
-                        saw_deadline_stop = True
-                    elif item.reason == DecisionReason.BUDGET:
-                        saw_budget_stop = True
+                    unpaid_by_id[item.candidate["candidate_id"]] = item.reason.value
                     apply_verification_hold(item, records_by_id)
                     continue
                 selected = item.candidates
@@ -2290,11 +2273,8 @@ def _run_deferred_decision_pass_impl(
                 newly_charged_ms += v_outcome.part_payload["actual_charge"][
                     "elapsed_ms"
                 ]
-                if v_status == "failed":
-                    if v_reason == "deadline_exceeded":
-                        saw_deadline_stop = True
-                    elif v_reason == "budget_exhausted":
-                        saw_budget_stop = True
+                if calls_delta == 0 and v_reason is not None:
+                    unpaid_by_id.update(dict.fromkeys(cids, v_reason))
 
         deferred_input_used += work.input_bytes - pre_input
         deferred_output_liability += work.output_reserved - pre_reserved
@@ -2326,55 +2306,38 @@ def _run_deferred_decision_pass_impl(
             and c.get("action") in {"continue", "optional_suggestion"}
             for c in updated_candidates
         )
-        if "deadline_exceeded" in new_reasons or "deadline_exceeded" in replay_reasons:
-            saw_deadline_stop = True
-        if "budget_exhausted" in new_reasons or "budget_exhausted" in replay_reasons:
-            saw_budget_stop = True
-        if v2 and any(r == "deadline_exceeded" for r in skipped_by_id.values()):
-            saw_deadline_stop = True
-        if v2 and any(r == "budget_exhausted" for r in skipped_by_id.values()):
-            saw_budget_stop = True
-
-        batch_has_resumable_pending = any(
-            (
-                c.get("status") == "unprocessed"
-                and (
-                    c.get("dispatch_state") == "never_sent"
-                    and c.get("dispatch_reason")
-                    in {"budget_exhausted", "deadline_exceeded"}
-                    if v2
-                    else (
-                        c["candidate_id"] in unpaid_failed_cids
-                        or (
-                            c["candidate_id"] in eligible_set
-                            and c["candidate_id"] not in paid_failed_cids
-                            and (saw_budget_stop or saw_deadline_stop)
-                        )
-                    )
+        if v2:
+            pending_reasons = {
+                c.get("dispatch_reason")
+                for c in updated_candidates
+                if c["candidate_id"] in eligible_set
+                and c.get("status") == "unprocessed"
+                and c.get("dispatch_state") == "never_sent"
+            }
+        else:
+            pending_reasons = {
+                unpaid_by_id.get(c["candidate_id"])
+                for c in updated_candidates
+                if c.get("status") == "unprocessed"
+                or (
+                    c.get("status") == "assessed"
+                    and c.get("verification") == "unavailable"
+                    and c.get("proof") is None
+                    and c["candidate_id"] in evidence_sha_by_id
                 )
-            )
-            or (
-                not v2
-                and c.get("status") == "assessed"
-                and c.get("verification") == "unavailable"
-                and c.get("proof") is None
-                and c["candidate_id"] in evidence_sha_by_id
-                and (saw_budget_stop or saw_deadline_stop)
-            )
-            for c in updated_candidates
-        )
-        if batch_has_resumable_pending:
-            resumable_budget_stop |= saw_budget_stop
-            resumable_deadline_stop |= saw_deadline_stop
-            # Only a newly opened, initially exhausted window can hand off
-            # verified primary coverage without a fresh Decision outcome.
-            if (
-                opened_window
-                and saw_budget_stop
-                and not reset_window_allowance
-                and remaining_review_calls == 0
-            ):
-                last_checkpoint_record_id = win_rec.record_id
+            }
+        batch_budget_stop = DecisionReason.BUDGET.value in pending_reasons
+        resumable_budget_stop |= batch_budget_stop
+        resumable_deadline_stop |= DecisionReason.DEADLINE.value in pending_reasons
+        # Only a newly opened, initially exhausted window can hand off
+        # verified primary coverage without a fresh Decision outcome.
+        if (
+            opened_window
+            and batch_budget_stop
+            and not reset_window_allowance
+            and remaining_review_calls == 0
+        ):
+            last_checkpoint_record_id = win_rec.record_id
 
         # Receipts are cumulative across authorized windows. Add confirmed
         # outcomes once, then only this pass's delta from its admission base.

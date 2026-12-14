@@ -2071,10 +2071,12 @@ class V6RemainingReviewTests(unittest.TestCase):
     ) -> None:
         for case in (
             "complete",
+            "ascending_ids",
             "later_replay_hold",
             "different_partition",
             "reversed_results",
             "different_head",
+            "different_coverage",
         ):
             with self.subTest(case=case):
                 self._exercise_multi_hop(case)
@@ -2109,10 +2111,12 @@ class V6RemainingReviewTests(unittest.TestCase):
             inventory,
             combined_diff,
         ) = _build_three_batch_fixture()
-        op1 = f"v6:{REPO_ID}:{PR_NUMBER}:remaining:999"
+        first_id = 901 if case == "ascending_ids" else 999
+        op1 = f"v6:{REPO_ID}:{PR_NUMBER}:remaining:{first_id}"
         op2 = f"v6:{REPO_ID}:{PR_NUMBER}:remaining:902"
         op10 = f"v6:{REPO_ID}:{PR_NUMBER}:remaining:100"
-        self.assertLess(op2, op1)  # Sorting prior IDs would reverse the replay.
+        # Neither ascending nor descending operation IDs determine chronology.
+        self.assertEqual(op1 < op2, case == "ascending_ids")
 
         plan1, plan1_sha, _ = _make_batch_plan(
             operation_id=op1,
@@ -2395,6 +2399,20 @@ class V6RemainingReviewTests(unittest.TestCase):
                 return replace(
                     result, batch_results=tuple(reversed(result.batch_results))
                 )
+            if op == op2 and case == "different_coverage":
+                from review_sensei.coverage import CoverageManifest, FileCoverage
+
+                first, *rest = result.batch_results
+                changed = replace(
+                    first,
+                    review_status="partial",
+                    coverage_only_partial=True,
+                    coverage=CoverageManifest(
+                        files=(FileCoverage("logo.png", "unsupported", "binary"),),
+                        enumerated_paths=("logo.png",),
+                    ),
+                )
+                return replace(result, batch_results=(changed, *rest))
             if op == op2 and case == "different_head":
                 first, *rest = result.batch_results
                 stale = with_legacy_completeness(
@@ -2441,7 +2459,7 @@ class V6RemainingReviewTests(unittest.TestCase):
         self.assertEqual(
             replayed_ops, [] if case == "different_partition" else [op1, op2]
         )
-        if case == "complete":
+        if case in {"complete", "ascending_ids"}:
             self.assertIsInstance(completed, RecoveryCompleted)
             finish.assert_called_once()
         else:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from dataclasses import fields, replace
 from datetime import datetime
 from typing import Any
 
@@ -155,11 +155,13 @@ def _replay_preserves_batch_inputs(
     for batch, source, replayed in zip(
         context.planned_batches, before, after, strict=True
     ):
-        if (
-            replayed.summary != source.summary
-            or replayed.comments != source.comments
-            or replayed.provider != source.provider
-            or replayed.model != source.model
+        # Only the Decision receipt, its origin and resulting aggregate
+        # status may change. In particular all primary coverage is immutable.
+        if any(
+            getattr(replayed, field.name) != getattr(source, field.name)
+            for field in fields(ReviewResult)
+            if field.name
+            not in {"decision_pass", "decision_origin_provenance", "review_status"}
         ):
             return False
         # Legacy receipts have no head field. Their identity is bound by
@@ -181,6 +183,11 @@ def _replay_preserves_batch_inputs(
             for key in ("input_sha256", "inventory_sha256", "policy_digest")
         ):
             return False
+        # Legacy result-size fallback may drop optional diagnostics, never
+        # add or change a coverage claim.
+        for key in ("primary_complete", "candidate_inventory_changed"):
+            if key in new and new[key] != old.get(key):
+                return False
     return True
 
 

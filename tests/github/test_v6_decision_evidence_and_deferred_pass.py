@@ -3098,7 +3098,16 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
                 )
 
         original = (b0_res, orig_calls_eq_max_res)
+        assert_charges(original, no_reset, no_reset_parts)
         assert_charges(original, reset_out, reset_parts)
+        for markers, clock_used in ((no_reset_parts, 100), (reset_parts, 0)):
+            window = next(
+                p.part_payload["entitlement"]
+                for p in markers
+                if p.part_payload["kind"] == "window"
+            )
+            self.assertEqual(window["orig_elapsed_ms"], clock_used)
+            self.assertEqual(window["review_remaining_calls_at_open"], 40)
         # Re-reading the same outcomes is neither fresh progress nor a new
         # reason to create another pause on the same operation.
         repeat = run_deferred_decision_pass(
@@ -3140,6 +3149,7 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             reset_out.batch_results[1].decision_pass,
         )
         verify_parts: list[ReassessmentPartRecord] = []
+        metered_usage = BatchUsage(provider_calls=2, decision_api_calls=0)
         verified = run_deferred_decision_pass(
             context=ctx_pause,
             plan_sha256=plan_pause,
@@ -3151,6 +3161,7 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             now_fn=lambda: 1_011.8,
             existing_parts=verify_parts,
             persist_part=lambda r: verify_parts.append(r) or len(verify_parts),
+            primary_usage=metered_usage,
             reset_window_allowance=True,
         )
         self.assertIsNone(verified.hold_blocker)
@@ -3158,6 +3169,28 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
         self.assertEqual(verified.batch_results[1].decision_pass["status"], "complete")
         self.assertEqual(verified.batch_results[1].decision_pass["calls"], 3)
         assert_charges(recovered.batch_results, verified, verify_parts)
+        # Restart the primary-metered operation with its paid verifier.
+        # Earlier grants are in the receipt, not this grant's one-call cap.
+        self.assertEqual(verified.primary_calls, 1)
+        retry = run_deferred_decision_pass(
+            context=ctx_pause,
+            plan_sha256=plan_pause,
+            operation_id="op-next-verification",
+            batch_results=recovered.batch_results,
+            outputs_by_id=outputs_map,
+            remaining_review_calls=39,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_011.9,
+            existing_parts=verify_parts,
+            persist_part=lambda _: self.fail("unexpected metered replay write"),
+            primary_usage=metered_usage,
+            reset_window_allowance=True,
+        )
+        self.assertIsNone(retry.hold_blocker)
+        self.assertEqual(
+            (retry.new_calls, retry.replayed_calls, retry.primary_calls), (0, 1, 1)
+        )
+        self.assertEqual(retry.batch_results, verified.batch_results)
         # Marker order does not determine batch order or operation scope. The
         # second operation must only replay the verification, not the Decision.
         replayed_verification = replay_prior_deferred_checkpoints(
@@ -3176,6 +3209,49 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             (0, 1),
         )
         self.assertEqual(replayed_verification.batch_results, verified.batch_results)
+
+        # A verifier that ran but missed its deadline is not a presend stop.
+        # Keep the human-review result, without asking for a fresh grant.
+        clock = [1_011.8]
+
+        def late_verify(request):
+            clock[0] += 60
+            return verify(request)
+
+        late_service = ReviewService(
+            OllamaProvider(
+                model="primary-verify",
+                max_output_tokens=1024,
+                allow_model_override=False,
+                opener=ollama_recording_opener(late_verify),
+            ),
+            stages=one_call_svc.stages,
+            budget=one_call_svc.budget,
+            decision_provider=clef_vf,
+            decision_configuration=one_call_svc.decision_configuration,
+        )
+        late_parts: list[ReassessmentPartRecord] = []
+        late = run_deferred_decision_pass(
+            context=replace(ctx_pause, service=late_service),
+            plan_sha256=plan_pause,
+            operation_id="op-paid-deadline",
+            batch_results=recovered.batch_results,
+            outputs_by_id=outputs_map,
+            remaining_review_calls=39,
+            verify_deadline_ms=1_020_000,
+            now_fn=lambda: clock[0],
+            existing_parts=late_parts,
+            persist_part=lambda r: late_parts.append(r) or len(late_parts),
+            reset_window_allowance=True,
+        )
+        self.assertEqual(late.new_calls, 1)
+        self.assertEqual(late_parts[-1].part_payload["reason"], "deadline_exceeded")
+        self.assertIsNone(late.hold_blocker)
+        self.assertEqual(late.batch_results[1].review_status, "partial")
+        self.assertEqual(
+            late.batch_results[1].decision_pass["candidates"][0]["verification"],
+            "unavailable",
+        )
 
         # 9) Blocking #7: reset_window_allowance=True with remaining_review_calls=0 never infinite-loops.
         zero_budget_parts: list[ReassessmentPartRecord] = []

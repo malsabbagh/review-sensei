@@ -911,9 +911,14 @@ def verify_primary(
     def _validate_cached_text(cached_payload: object) -> str:
         if not isinstance(cached_payload, str):
             raise ReviewInputError("cached verification response is invalid")
-        if utf8_size(cached_payload, label="provider response") > max_output:
-            raise ReviewInputError("cached verification response exceeds ceiling")
-        return cached_payload
+        size = utf8_size(cached_payload, label="provider response")
+        # A sibling call may have reserved or settled output during lookup.
+        # Recheck against the live allowance under the same lock as _reserve.
+        with work.tracker.dispatch_lock:
+            available = min(max_output, work.remaining_response_bytes())
+            if available <= 0 or size > available:
+                raise ReviewInputError("cached verification response exceeds ceiling")
+            return cached_payload
 
     def _serialize_text(text: str) -> tuple[str, int]:
         if not isinstance(text, str):

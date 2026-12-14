@@ -173,6 +173,20 @@ class RequestGatewayTests(unittest.TestCase):
                 )
                 self.assertEqual(key.endpoint, prefix + route)
 
+    def test_cache_key_parses_authority_separately_from_a_named_route(self):
+        for prefix in ("", "//", "https://"):
+            with self.subTest(prefix=prefix):
+                route = "example.test:8443/v1/@models/eval"
+                key = build_request_cache_key(
+                    "decision_api",
+                    provider="stub",
+                    model="stub-model",
+                    endpoint=f"{prefix}user:encoded%2Fvalue@{route}",
+                    payload_sha256="a" * 64,
+                    policy_version="v1",
+                )
+                self.assertEqual(key.endpoint, prefix + route)
+
     def test_gateway_enforces_channel_limits_before_cache_and_dispatch(self) -> None:
         cache = BoundedInMemoryRequestCache()
         gateway = RequestExecutionGateway(cache)
@@ -407,14 +421,20 @@ class RequestGatewayTests(unittest.TestCase):
 
             v1 = verify_primary(verify_provider, verify_req, work, allow_cache=True)
             reserved = work.remaining_response_bytes()
+            spent = (dec_tracker.response_bytes, work.output_bytes, work.calls)
             v2 = verify_primary(verify_provider, verify_req, work, allow_cache=True)
             self.assertEqual(work.remaining_response_bytes(), reserved)
+            self.assertEqual(
+                (dec_tracker.response_bytes, work.output_bytes, work.calls), spent
+            )
+            self.assertEqual(dec_tracker.response_bytes_reserved, 0)
             self.assertEqual(v1, "VERIFIED")
             self.assertEqual(v2, "VERIFIED")
             self.assertEqual(verify_provider.calls, 1)
 
             # Verification defaults to a metered call even with a populated cache.
             v3 = verify_primary(verify_provider, verify_req, work)
+            self.assertEqual(dec_tracker.response_bytes, spent[0] + len("VERIFIED"))
             self.assertEqual(
                 work.remaining_response_bytes(), reserved - len("VERIFIED")
             )
@@ -432,6 +452,8 @@ class RequestGatewayTests(unittest.TestCase):
         self.assertEqual(stats["entries"], 4)
 
     def test_live_decision_requires_one_debit_before_it_can_be_cached(self):
+        from review_sensei.review_decision import dispatch_exception_batch
+
         class NonWireAdapter:
             def evaluate(self, request, execution):
                 for _ in range(debits):
@@ -467,6 +489,23 @@ class RequestGatewayTests(unittest.TestCase):
                     dispatch_decision(NonWireAdapter(), req, work)
                 self.assertEqual(work.calls, debits)
                 self.assertEqual(cache.stats()["entries"], 0)
+
+                # The exception path translates a live debit mismatch to an
+                # unresolved attempt, not an assessment or a safe pre-send.
+                record = {"dispatch_state": "never_sent", "attempt_ids": []}
+                result, reason = dispatch_exception_batch(
+                    [{"candidate_id": "candidate"}],
+                    req,
+                    NonWireAdapter(),
+                    work,
+                    {"candidate": record},
+                    {},
+                )
+                self.assertIsNone(result)
+                self.assertEqual(reason, DecisionReason.UNKNOWN.value)
+                self.assertEqual(record["dispatch_state"], "possibly_accepted")
+                self.assertEqual(record["attempt_ids"], [req.digest()])
+                self.assertEqual(work.calls, 2 * debits)
 
     def test_non_wire_verification_cache_is_bound_to_host_and_route(self):
         provider = _StubLLMProvider(text="first")
@@ -567,6 +606,49 @@ class RequestGatewayTests(unittest.TestCase):
                 verify_primary(provider, request, work, allow_cache=True)
             self.assertEqual(exc.exception.reason, DecisionReason.BUDGET)
             self.assertEqual(provider.calls, 2)
+
+    def test_cached_verification_rechecks_allowance_after_lookup(self):
+        provider = _StubLLMProvider(text="seed")
+        request = ProviderRequest(
+            prompt="Verify",
+            model=provider.model,
+            max_prompt_bytes=4096,
+            max_response_bytes=4096,
+            limits=DEFAULT_REVIEW_LIMITS,
+        )
+        work = DecisionExecution(
+            ResourceBudgetTracker(ResourceBudget.create(max_provider_calls=4)),
+            DecisionConfiguration(
+                enabled=True,
+                provider="openai",
+                model="gpt-5-mini",
+                allow_remote=True,
+                api_key_env="OPENAI_API_KEY",
+                max_calls=4,
+            ),
+            4,
+            total_output_limit=8,
+        )
+        cache = BoundedInMemoryRequestCache()
+        lookup = cache.get
+
+        def concurrent_settlement(key):
+            entry = lookup(key)
+            work.execute_primary("other", lambda _t, _m: "abc")
+            return entry
+
+        with with_request_cache(cache):
+            self.assertEqual(
+                verify_primary(provider, request, work, allow_cache=True), "seed"
+            )
+            provider.text = "x"
+            with patch.object(cache, "get", side_effect=concurrent_settlement):
+                self.assertEqual(
+                    verify_primary(provider, request, work, allow_cache=True), "x"
+                )
+            self.assertEqual((provider.calls, work.calls), (2, 3))
+            self.assertEqual(work.tracker.response_bytes, 8)
+            self.assertEqual(work.remaining_response_bytes(), 0)
 
     def test_verification_callers_disable_gateway_cache_for_charge_accounting(
         self,

@@ -32,16 +32,23 @@ def _sanitize_endpoint(endpoint: str) -> str:
     if not isinstance(endpoint, str):
         raise ReviewInputError("request gateway endpoint must be a string")
     trimmed = endpoint.strip().split("?", 1)[0].split("#", 1)[0]
-    if "://" not in trimmed:
-        # Local adapters can use [//]user:password@host/path. Only the
-        # authority can contain userinfo; preserve @ in later path segments.
-        prefix = "//" if trimmed.startswith("//") else ""
-        authority, sep, path = trimmed.removeprefix(prefix).partition("/")
-        return prefix + authority.rsplit("@", 1)[-1] + sep + path
-    parts = urlsplit(trimmed)
+    has_scheme = re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", trimmed) is not None
+    prefix = "//" if trimmed.startswith("//") else ""
+    # Local adapters may supply [//]host[:port]/route or an opaque name.
+    # For an authority with userinfo, require a valid host/port boundary;
+    # a slash within userinfo must be percent-encoded. Never echo parse errors.
+    if not has_scheme and "@" not in trimmed:
+        return trimmed
+    try:
+        parts = urlsplit(trimmed if has_scheme else "//" + trimmed.removeprefix(prefix))
+        port = parts.port
+    except ValueError:
+        raise ReviewInputError("invalid request gateway endpoint authority") from None
+    if not has_scheme:
+        return prefix + parts.netloc.rsplit("@", 1)[-1] + parts.path
     host = parts.hostname or ""
-    if parts.port is not None:
-        host = f"{host}:{parts.port}"
+    if port is not None:
+        host = f"{host}:{port}"
     return f"{parts.scheme}://{host}{parts.path}"
 
 
