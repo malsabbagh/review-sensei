@@ -2730,6 +2730,35 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
         self.assertIn("pkg/mod.py -> pkg/mod/ (1 file(s))", large_block)
         self.assertIn("pkg/old_name.py -> pkg/new_name.py", large_block)
 
+        # Keep the inventory and two-batch scale unchanged, moving just
+        # one pair together. Neither label should come from inventory alone.
+        for together, still_split, hidden, visible in (
+            (
+                ("pkg/old_name.py", "pkg/new_name.py"),
+                ("pkg/mod.py", "pkg/mod/__init__.py"),
+                "pkg/old_name.py -> pkg/new_name.py",
+                "pkg/mod.py -> pkg/mod/ (1 file(s))",
+            ),
+            (
+                ("pkg/mod.py", "pkg/mod/__init__.py"),
+                ("pkg/old_name.py", "pkg/new_name.py"),
+                "pkg/mod.py -> pkg/mod/ (1 file(s))",
+                "pkg/old_name.py -> pkg/new_name.py",
+            ),
+        ):
+            with self.subTest(together=together):
+                first = replace(b1, paths=(*together, still_split[0]))
+                second = replace(b2, paths=(still_split[1],))
+                controlled = format_batch_inventory_instructions(
+                    inventory=inventory,
+                    planned_batches=(first, second),
+                    batch=first,
+                    batch_index=0,
+                )
+                self.assertIsNotNone(controlled)
+                self.assertNotIn(hidden, controlled)
+                self.assertIn(visible, controlled)
+
 
 if __name__ == "__main__":
     unittest.main()

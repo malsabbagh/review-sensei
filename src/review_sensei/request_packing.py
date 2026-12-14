@@ -886,12 +886,9 @@ def verify_primary(
             }
         )
     )
-    max_output = min(
-        8192,
-        work.tracker.budget.max_output_bytes,
-        work.settings.max_output_bytes,
-        request.max_response_bytes,
-    )
+    # Use the same remaining reservation as DecisionExecution._reserve, not
+    # the configured ceiling before earlier calls consumed part of it.
+    max_output = min(work.remaining_response_bytes(), request.max_response_bytes)
     channel_limits = ChannelLimits(
         channel="decision_verify_llm",
         max_input_bytes=max(1, route_input_ceiling(provider, window)),
@@ -935,7 +932,9 @@ def verify_primary(
                 ).text
             ),
         ),
-        allow_cache=allow_cache,
+        # An exhausted reservation must go through the ordinary admission
+        # check, even when a zero-byte response is present in the cache.
+        allow_cache=allow_cache and max_output > 0,
         validate_cached=_validate_cached_text,
         serialize_for_cache=_serialize_text,
     )

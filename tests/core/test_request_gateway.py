@@ -6,6 +6,7 @@ import json
 import threading
 import unittest
 from dataclasses import replace
+from unittest.mock import patch
 
 from review_sensei.decision_configuration import DecisionConfiguration
 from review_sensei.decision_diagnostics import DecisionReason, DecisionUnavailable
@@ -156,6 +157,20 @@ class RequestGatewayTests(unittest.TestCase):
             policy_version="v1",
         )
         self.assertEqual(len({k1.digest, k_decision.digest, k_verify.digest}), 3)
+
+    def test_scheme_less_authorities_strip_userinfo_but_keep_the_route(self):
+        for prefix in ("", "//"):
+            with self.subTest(prefix=prefix):
+                route = "example.test:8443/v1/eval"
+                key = build_request_cache_key(
+                    "decision_api",
+                    provider="stub",
+                    model="stub-model",
+                    endpoint=f"{prefix}user:secret@{route}?key=value#frag",
+                    payload_sha256="a" * 64,
+                    policy_version="v1",
+                )
+                self.assertEqual(key.endpoint, prefix + route)
 
     def test_gateway_enforces_channel_limits_before_cache_and_dispatch(self) -> None:
         cache = BoundedInMemoryRequestCache()
@@ -412,6 +427,68 @@ class RequestGatewayTests(unittest.TestCase):
         stats = scoped_cache.stats()
         self.assertGreaterEqual(stats["hits"], 3)
         self.assertEqual(stats["entries"], 4)
+
+    def test_invalid_cached_decision_after_a_hit_reverts_to_metered_dispatch(self):
+        provider = _StubDecisionProvider()
+        request = _sample_decision_request()
+        work = DecisionExecution(
+            ResourceBudgetTracker(ResourceBudget.create(max_provider_calls=4)),
+            DecisionConfiguration(
+                enabled=True,
+                provider=provider.name,
+                model=provider.model,
+                allow_remote=True,
+                api_key_env="OPENAI_API_KEY",
+                max_calls=4,
+            ),
+            4,
+        )
+        with with_request_cache(BoundedInMemoryRequestCache()):
+            dispatch_decision(provider, request, work)
+            dispatch_decision(provider, request, work)
+            self.assertTrue(work._last_dispatch_cached)
+            self.assertEqual((provider.calls, work.calls), (1, 1))
+            with patch(
+                "review_sensei.request_packing._validate_cached_decision_response",
+                side_effect=ValueError("invalid cached response"),
+            ) as validate:
+                dispatch_decision(provider, request, work)
+            validate.assert_called_once()
+            self.assertFalse(work._last_dispatch_cached)
+            self.assertEqual((provider.calls, work.calls), (2, 2))
+
+    def test_cached_verification_respects_remaining_response_reservation(self):
+        provider = _StubLLMProvider(text="long response")
+        request = ProviderRequest(
+            prompt="Verify",
+            model=provider.model,
+            max_prompt_bytes=4096,
+            max_response_bytes=4096,
+            limits=DEFAULT_REVIEW_LIMITS,
+        )
+        work = DecisionExecution(
+            ResourceBudgetTracker(ResourceBudget.create(max_provider_calls=4)),
+            DecisionConfiguration(
+                enabled=True,
+                provider="openai",
+                model="gpt-5-mini",
+                allow_remote=True,
+                api_key_env="OPENAI_API_KEY",
+                max_calls=4,
+            ),
+            4,
+            total_output_limit=len(provider.text) + 2,
+        )
+        with with_request_cache(BoundedInMemoryRequestCache()):
+            self.assertEqual(verify_primary(provider, request, work), "long response")
+            self.assertEqual(work.remaining_response_bytes(), 2)
+            provider.text = "OK"
+            self.assertEqual(verify_primary(provider, request, work), "OK")
+            self.assertEqual((provider.calls, work.calls), (2, 2))
+            with self.assertRaises(DecisionUnavailable) as exc:
+                verify_primary(provider, request, work)
+            self.assertEqual(exc.exception.reason, DecisionReason.BUDGET)
+            self.assertEqual(provider.calls, 2)
 
     def test_verification_callers_disable_gateway_cache_for_charge_accounting(
         self,

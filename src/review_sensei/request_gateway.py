@@ -31,10 +31,13 @@ def _sanitize_endpoint(endpoint: str) -> str:
     """Strip URL userinfo, query strings, and fragments so secrets never enter cache keys."""
     if not isinstance(endpoint, str):
         raise ReviewInputError("request gateway endpoint must be a string")
-    trimmed = endpoint.strip()
+    trimmed = endpoint.strip().split("?", 1)[0].split("#", 1)[0]
     if "://" not in trimmed:
-        # Strip query/fragment if present even on relative paths.
-        return trimmed.split("?", 1)[0].split("#", 1)[0]
+        # Local adapters can use [//]user:password@host/path. Only the
+        # authority can contain userinfo; preserve @ in later path segments.
+        prefix = "//" if trimmed.startswith("//") else ""
+        authority, sep, path = trimmed.removeprefix(prefix).partition("/")
+        return prefix + authority.rsplit("@", 1)[-1] + sep + path
     parts = urlsplit(trimmed)
     host = parts.hostname or ""
     if parts.port is not None:
