@@ -2,9 +2,8 @@
 tests/fixtures/regressions/pr308-session-ledger.json text eol=lf
 # Match the exact root configuration emitted by the previous setup generator.
 tests/fixtures/setup-legacy/previous-generated-v5-full-config.yml text eol=lf
-# Keep the exact released-caller snapshot stable when building wheels on Windows.
-packages/python/review-sensei-github/src/review_sensei_github/fixtures/released-v5-keyword-rescan-caller.yml text eol=lf
-packages/python/review-sensei-github/src/review_sensei_github/fixtures/released-v5-pre-override-reason-caller.yml text eol=lf
+# Keep the exact released-caller snapshots stable when building wheels on Windows.
+packages/python/review-sensei-github/src/review_sensei_github/fixtures/*caller.yml text eol=lf
 deploy/cloudflare/fixtures/released-v5-keyword-rescan-caller.yml text eol=lf
 # Preserve the byte-pinned evaluation inventory across Windows checkouts.
 evaluation/v1/** text eol=lf
