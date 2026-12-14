@@ -1,0 +1,61 @@
+name: ReviewSensei App approval
+
+on:
+  pull_request_review:
+    types: [submitted]
+
+permissions:
+  checks: read
+  pull-requests: read
+
+jobs:
+  verify:
+    name: ReviewSensei App approval verified
+    if: >-
+      github.event.review.state == 'approved' &&
+      github.event.review.user.id == 317764649 &&
+      github.event.review.user.login == 'reviewsensei[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Verify the App approval and check on the current PR head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REVIEW_ID: ${{ github.event.review.id }}
+          REVIEW_SHA: ${{ github.event.review.commit_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ && "$REVIEW_ID" =~ ^[1-9][0-9]*$ &&
+                  "$REVIEW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Missing or invalid approval event binding."
+            exit 1
+          fi
+
+          # Read the App-owned check; never create or modify a check or review.
+          gh api --paginate --slurp \
+            "repos/$GH_REPO/commits/$REVIEW_SHA/check-runs?app_id=4619866&check_name=ReviewSensei&filter=latest&per_page=100" |
+            jq -e --arg sha "$REVIEW_SHA" '
+              [.[].check_runs[] | select(.name == "ReviewSensei" and
+                .app.id == 4619866 and .head_sha == $sha)] |
+              length == 1 and .[0].status == "completed" and .[0].conclusion == "success"
+            ' >/dev/null || { echo "::error::No unique successful ReviewSensei App check for the reviewed commit."; exit 1; }
+
+          # GitHub lists reviews chronologically. Ignore comments, but don't
+          # reuse an approval superseded by a later verdict or dismissal.
+          gh api --paginate --slurp "repos/$GH_REPO/pulls/$PR_NUMBER/reviews?per_page=100" |
+            jq -e --arg sha "$REVIEW_SHA" --arg id "$REVIEW_ID" '
+              [.[][] | select(.user.id == 317764649 and .user.login == "reviewsensei[bot]" and
+                .user.type == "Bot" and
+                (.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED"))] |
+              last | (.id | tostring) == $id and .state == "APPROVED" and .commit_id == $sha
+            ' >/dev/null || { echo "::error::The submitted approval is not the current App verdict for this commit."; exit 1; }
+
+          current_head="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER" --jq .head.sha)"
+          if [[ "$current_head" != "$REVIEW_SHA" ]]; then
+            echo "::error::The approval is for a stale PR commit."
+            exit 1
+          fi
+          printf 'ReviewSensei App approval and passing check verified for %s.\n' "$REVIEW_SHA" >> "$GITHUB_STEP_SUMMARY"
