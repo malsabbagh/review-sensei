@@ -217,6 +217,55 @@ def _eng(store: Any, bounds: list[int], adopted: tuple[Any, ...]):
 
 
 class V6LargePRAndBoundedMergeTests(unittest.TestCase):
+    def test_oversize_legacy_decision_merge_preserves_findings_and_capacity_hold(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_post_delivery import (
+            _reconstruct_review_envelope_details,
+        )
+
+        # The 222 findings fit the selection limit; each individual legacy
+        # receipt fits too. Only the merged Decision receipt is too large.
+        comments = tuple(_c(f"file{i}.py", f"Note {i}", eff=False) for i in range(222))
+        batches = tuple(
+            _r(
+                "Reviewed",
+                group,
+                decision_pass=ff._sample_decision_pass(comments=group),
+            )
+            for group in (comments[:111], comments[111:])
+        )
+        originals = [batch.content_digest() for batch in batches]
+        options: dict[str, Any] = dict(
+            provider_name=_P, model_name=_M, has_unsupported=False
+        )
+        merged = fa._merge_batch_results(batches, **options)
+        self.assertEqual([batch.content_digest() for batch in batches], originals)
+        self.assertIn("Decision receipt", merged.summary)
+        payload, _ = fa._review_result_to_unresolved_payload(
+            merged, diff_sha256="a" * 64
+        )
+        restored, has_envelope, _, _ = _reconstruct_review_envelope_details(payload)
+        self.assertTrue(has_envelope)
+        self.assertEqual(restored.content_digest(), merged.content_digest())
+        for result in (merged, restored):
+            self.assertEqual(result.comments, comments)
+            self.assertIsNone(result.decision_pass)
+            self.assertEqual(result.review_status, "partial")
+            self.assertEqual(result.persistence_status, "capacity-exceeded")
+            facts = ap.approval_facts_from_result(
+                result, enabled=True, app_authored=False, has_open_review_threads=False
+            )
+            self.assertFalse(
+                ap.evaluate_approval_facts(
+                    facts, coverage_uncertainty_accepted=True
+                ).approved
+            )
+        small = fa._merge_batch_results(batches[:1], **options)
+        self.assertEqual(small.decision_pass, batches[0].decision_pass)
+        self.assertEqual(small.review_status, "complete")
+        self.assertIsNone(small.persistence_status)
+
     def test_large_pr_rename_pairing_gating_and_errors(self) -> None:
         eq = self.assertEqual
         cmp_t = [
