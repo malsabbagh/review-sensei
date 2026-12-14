@@ -19,7 +19,9 @@ from review_sensei.models import (
 from review_sensei.primary_diff_planner import (
     DEFAULT_PRIMARY_BATCH_MAX_BYTES,
     PrimaryDiffUnit,
+    build_group_keys,
     compute_hunk_id,
+    detect_module_package_splits,
     pack_units_into_batches,
     plan_primary_diff,
 )
@@ -414,6 +416,69 @@ class CorePrimaryDiffPlannerTests(unittest.TestCase):
         self.assertGreater(len(split.batches), 1)
         self.assertEqual(
             sum(len(batch.primary_hunk_ids) for batch in split.batches), 80
+        )
+
+    def test_detect_module_package_splits_and_clustering(self) -> None:
+        # No split when __init__.py is absent.
+        self.assertEqual(
+            detect_module_package_splits(["src/foo.py", "src/foo/bar.py"]),
+            {},
+        )
+        # Split detected when <dir>/<name>.py and <dir>/<name>/__init__.py coexist.
+        splits = detect_module_package_splits(
+            [
+                "pkg/router.py",
+                "pkg/router/__init__.py",
+                "pkg/router/handlers.py",
+                "pkg/other.py",
+            ]
+        )
+        self.assertEqual(
+            splits,
+            {
+                "pkg/router.py": ("pkg", "router"),
+                "pkg/router/__init__.py": ("pkg", "router"),
+                "pkg/router/handlers.py": ("pkg", "router"),
+            },
+        )
+        keys = build_group_keys(
+            [
+                "pkg/router.py",
+                "pkg/router/__init__.py",
+                "pkg/router/handlers.py",
+                "pkg/other.py",
+            ]
+        )
+        self.assertEqual(keys["pkg/router.py"], keys["pkg/router/__init__.py"])
+        self.assertEqual(keys["pkg/router.py"], keys["pkg/router/handlers.py"])
+        self.assertNotEqual(keys["pkg/router.py"], keys["pkg/other.py"])
+
+        # Generalized TS/JS and Rust splits pair monoliths with index.*/mod.rs directories.
+        ts_splits = detect_module_package_splits(
+            ["src/api.ts", "src/api/index.ts", "src/api/routes.tsx", "src/api/util.py"]
+        )
+        self.assertEqual(
+            ts_splits,
+            {
+                "src/api.ts": ("src", "api"),
+                "src/api/index.ts": ("src", "api"),
+                "src/api/routes.tsx": ("src", "api"),
+            },
+        )
+        rs_splits = detect_module_package_splits(
+            [
+                "crates/core/store.rs",
+                "crates/core/store/mod.rs",
+                "crates/core/store/pg.rs",
+            ]
+        )
+        self.assertEqual(
+            rs_splits,
+            {
+                "crates/core/store.rs": ("crates/core", "store"),
+                "crates/core/store/mod.rs": ("crates/core", "store"),
+                "crates/core/store/pg.rs": ("crates/core", "store"),
+            },
         )
 
 

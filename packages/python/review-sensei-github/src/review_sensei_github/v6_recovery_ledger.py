@@ -2840,6 +2840,8 @@ RESUMABLE_ANALYSIS_HOLD_REASON_CODES = frozenset(
         "host-context-output-oversized",
         "host-context-diagnostics-oversized",
         "scope-expansion-pending",
+        "v6_deferred_decision_budget_exhausted",
+        "v6_deferred_decision_deadline_exceeded",
     }
 )
 
@@ -2858,6 +2860,8 @@ _HOLD_REASON_DESCRIPTIONS = {
     "v6_batch_accounting_unverified": "The batch accounting state could not be verified.",
     "v6_diff_inventory_incomplete": "The pull request diff inventory could not be retrieved completely.",
     "v6_fresh_analysis_failed": "Preparing the pull request analysis context failed.",
+    "v6_deferred_decision_budget_exhausted": "Deferred decision triage exhausted its call or byte budget with remaining candidates.",
+    "v6_deferred_decision_deadline_exceeded": "Deferred decision triage reached the time limit with remaining candidates.",
     **_RESCAN_ONLY_ANALYSIS_HOLD_REASONS,
 }
 

@@ -331,6 +331,9 @@ def _looks_like_managed_v5_setup(path: str, content: str) -> bool:
                 _historical_v5_workflow(tag_matches[0]),
                 _sensei_only_v5_workflow(tag_matches[0]),
                 _keyword_rescan_v5_workflow(tag_matches[0]),
+                _retag_frozen_caller(
+                    _pre_override_reason_v5_caller_bytes(), tag_matches[0]
+                ),
                 _pre_recovery_v5_workflow(tag_matches[0]),
                 _historical_prepared_recovery_v5_workflow(tag_matches[0]),
                 _prepared_recovery_workflow(tag_matches[0]),
@@ -897,6 +900,22 @@ def _keyword_rescan_v5_caller_bytes() -> str:
 
 def _keyword_rescan_v5_workflow(public_workflow_tag: str) -> str:
     return _retag_frozen_caller(_keyword_rescan_v5_caller_bytes(), public_workflow_tag)
+
+
+@functools.lru_cache(maxsize=1)
+def _pre_override_reason_v5_caller_bytes() -> str:
+    """Keep the managed v5 caller installed before override accepted --reason."""
+    raw = (
+        package_files("review_sensei_github")
+        .joinpath("fixtures", "released-v5-pre-override-reason-caller.yml")
+        .read_bytes()
+    )
+    if (
+        hashlib.sha256(raw).hexdigest()
+        != "1e2384242e4e43ee78d4eab5261808648ee476a5666e0c28a5bef2c20e24bac3"
+    ):
+        raise GitHubSetupError("pre-override-reason v5 caller fixture digest mismatch")
+    return raw.decode("utf-8")
 
 
 @functools.lru_cache(maxsize=1)
@@ -1576,7 +1595,7 @@ jobs:
                       print("::error::explicit rescan comment exceeds 4096 UTF-8 bytes", file=sys.stderr)
                       raise SystemExit(1)
                   resolved_head = choose_head(match.group("commit"))
-              elif isinstance(comment_body, str) and len(comment_body.encode("utf-8")) <= 4096 and re.search(r"\A@(?:(?ai:reviewsensei)|sensei)[ \t]+(?:review[ \t]+(?:status|pause|continue|reenroll)|verify|(?:dismiss|defer|accept-risk)[ \t]+[a-f0-9]{16,64}[ \t]+--reason[ \t]+\S[^\r\n]*|(?:review[ \t]+)?accept-coverage-uncertainty[ \t]+--reason[ \t]+\S[^\r\n]*|i[ \t]+reviewed[ \t]+the[ \t]+media[ \t]+files[ \t]+and[ \t]+i[ \t]+approve|override[ \t]+(?:(?:rs-)?[a-f0-9]{6,64})(?:(?:[ \t]*,[ \t]*|[ \t]+)(?:rs-)?[a-f0-9]{6,64}){0,9}(?:[ \t]+acceptable[ \t]+risk)?|(?:(?:rs-)?[a-f0-9]{6,64})(?:(?:[ \t]*,[ \t]*|[ \t]+)(?:rs-)?[a-f0-9]{6,64}){0,9}[ \t]+(?:is|are)[ \t]+acceptable[ \t]+risk)[ \t\r\n]*\Z", comment_body, re.IGNORECASE):
+              elif isinstance(comment_body, str) and len(comment_body.encode("utf-8")) <= 4096 and re.search(r"\A@(?:(?ai:reviewsensei)|sensei)[ \t]+(?:review[ \t]+(?:status|pause|continue|reenroll)|verify|(?:dismiss|defer|accept-risk)[ \t]+[a-f0-9]{16,64}[ \t]+--reason[ \t]+\S[^\r\n]*|(?:review[ \t]+)?accept-coverage-uncertainty[ \t]+--reason[ \t]+\S[^\r\n]*|i[ \t]+reviewed[ \t]+the[ \t]+media[ \t]+files[ \t]+and[ \t]+i[ \t]+approve|override[ \t]+(?:(?:rs-)?[a-f0-9]{6,64})(?:(?:[ \t]*,[ \t]*|[ \t]+)(?:rs-)?[a-f0-9]{6,64}){0,9}(?:[ \t]+acceptable[ \t]+risk)?(?:[ \t]+--reason[ \t]+\S[^\r\n]*)?|(?:(?:rs-)?[a-f0-9]{6,64})(?:(?:[ \t]*,[ \t]*|[ \t]+)(?:rs-)?[a-f0-9]{6,64}){0,9}[ \t]+(?:is|are)[ \t]+acceptable[ \t]+risk)[ \t\r\n]*\Z", comment_body, re.IGNORECASE):
                   operation = "command"
               else:
                   operation = "reply"

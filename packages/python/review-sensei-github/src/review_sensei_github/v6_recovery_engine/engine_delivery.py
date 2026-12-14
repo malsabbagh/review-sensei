@@ -1288,6 +1288,14 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                         )
                         if prior_mention and (journal is None or journal.uncertain):
                             used = None
+                        # Preserve uncertainty in the durable hold. Only the
+                        # bare retained-result marker attests to zero calls.
+                        if used is None:
+                            missing_result = f"{_MISSING_MENTION_AFTER_CALLS}unknown"
+                        elif used > 0:
+                            missing_result = f"{_MISSING_MENTION_AFTER_CALLS}{used}"
+                        else:
+                            missing_result = "retained_mention_result"
                         return self._finalize_hold(
                             request=request,
                             guard=guard,
@@ -1296,11 +1304,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                             or "v6_mention_analysis_failed",
                             model_calls_started=started,
                             operation_model_calls_total=used,
-                            missing_evidence=(
-                                f"{_MISSING_MENTION_AFTER_CALLS}{used}"
-                                if used is not None and used > 0
-                                else "retained_mention_result",
-                            ),
+                            missing_evidence=(missing_result,),
                             operation_model_calls_unknown=used is None,
                         )
                     model_calls_started = 1

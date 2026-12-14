@@ -81,6 +81,7 @@ from review_sensei.review_verdict import (
     comment_admission,
     comment_selection_digest,
 )
+from review_sensei.scale_profile import resolve_scale_policy
 from review_sensei.validation import (
     DEFAULT_REVIEW_LIMITS,
     ReviewLimits,
@@ -112,7 +113,10 @@ from ..v6_review_presentation import (
     render_inline_finding,
     render_review_overview,
 )
-from .git_inventory import format_batch_inventory_instructions
+from .git_inventory import (
+    format_batch_inventory_instructions,
+    precompute_cross_batch_structural_items,
+)
 from .models import (
     _ALLOWED_ENV_KEYS,
     _BACKEND_ADAPTERS,
@@ -386,6 +390,35 @@ def _resolve_batch_inventory_budget(
     if budget < _MIN_BATCH_INVENTORY_BYTES:
         return 0
 
+    budget_scale_policy = resolve_scale_policy(
+        batch_count=len(context.planned_batches),
+        total_files=len(context.inventory),
+    )
+    precomputed_structural: tuple[str, ...] | None = None
+    if budget_scale_policy.enable_cross_batch_structural_manifest:
+        precomputed_structural = precompute_cross_batch_structural_items(
+            inventory=context.inventory,
+            planned_batches=context.planned_batches,
+            all_raw_paths=list(
+                dict.fromkeys(
+                    [
+                        *(
+                            p
+                            for b_item in context.planned_batches
+                            for p in b_item.paths
+                            if p
+                        ),
+                        *(
+                            str(entry.get("path", ""))
+                            for entry in context.inventory
+                            if isinstance(entry.get("path"), str) and entry.get("path")
+                        ),
+                    ]
+                )
+            ),
+            max_entries=budget_scale_policy.max_structural_manifest_entries,
+        )
+
     for _ in range(4):
         if budget <= 0:
             return 0
@@ -396,6 +429,7 @@ def _resolve_batch_inventory_budget(
             batch_index=resolved_idx,
             base_instructions=prior_instructions,
             max_block_bytes=budget,
+            precomputed_structural_items=precomputed_structural,
         )
         measured_bytes = _measure(candidate_instructions)
         if measured_bytes <= service_ceiling:
@@ -410,6 +444,7 @@ def _resolve_batch_inventory_budget(
             batch_index=resolved_idx,
             base_instructions=prior_instructions,
             max_block_bytes=budget,
+            precomputed_structural_items=precomputed_structural,
         )
         if _measure(candidate_instructions) > service_ceiling:
             return 0
@@ -726,6 +761,7 @@ def _merge_decision_passes(
         # Legacy lifecycle aliases can identify several distinct findings.
         # Rebind the exact selected instance to its unchanged candidate row.
         source_rows: dict[str, Mapping[str, Any]] = {}
+        source_rows_valid = True
         for batch, dp in zip(batch_results, decision_passes, strict=True):
             claims = [finding_instance_fingerprint(c) for c in batch.comments]
             rows = dp.get("candidates")
@@ -734,19 +770,47 @@ def _merge_decision_passes(
             if (
                 not isinstance(rows, list)
                 or len(rows) != len(claims)
+                or len(set(claims)) != len(claims)
                 or dp.get(LEGACY_CLAIMS, [] if not rows else None) != claims
-                or any(claim in source_rows for claim in claims)
                 or any(
-                    row.get("candidate_id") != f"c{i:04d}" for i, row in enumerate(rows)
+                    not isinstance(row, Mapping)
+                    or row.get("candidate_id") != f"c{i:04d}"
+                    for i, row in enumerate(rows)
                 )
             ):
                 source_rows = {}
+                source_rows_valid = False
                 break
-            source_rows.update(zip(claims, rows, strict=True))
+            duplicate_conflict = False
+            for claim, row in zip(claims, rows, strict=True):
+                if claim in source_rows:
+                    existing = source_rows[claim]
+                    # Deterministic cross-batch duplicate collapse is valid
+                    # only onto a surviving assessed candidate without conflict.
+                    existing_assessed = existing.get("status") == "assessed" and bool(
+                        existing.get("assessments")
+                    )
+                    row_assessed = row.get("status") == "assessed" and bool(
+                        row.get("assessments")
+                    )
+                    if not existing_assessed or (
+                        row_assessed
+                        and {**row, "candidate_id": existing["candidate_id"]}
+                        != existing
+                    ):
+                        duplicate_conflict = True
+                        break
+                else:
+                    source_rows[claim] = row
+            if duplicate_conflict:
+                source_rows = {}
+                source_rows_valid = False
+                break
         merged_claims = [finding_instance_fingerprint(c) for c in merged_comments]
         rebound_claims = (
             merged_claims
-            if len(merged_claims) == len(candidates) == len(source_rows)
+            if source_rows_valid
+            and len(merged_claims) == len(candidates) == len(source_rows)
             and len(set(merged_claims)) == len(merged_claims)
             and all(
                 claim in source_rows
@@ -754,6 +818,16 @@ def _merge_decision_passes(
                 for claim, row in zip(merged_claims, candidates, strict=True)
             )
             else ()
+        )
+        unaccounted_drop = (
+            len(merged_claims) != len(source_rows)
+            if source_rows_valid
+            else len(candidates)
+            != sum(
+                len(dp_cands)
+                for dp in decision_passes
+                if isinstance(dp_cands := dp.get("candidates"), list)
+            )
         )
         return with_legacy_completeness(
             merged_dp,
@@ -763,10 +837,13 @@ def _merge_decision_passes(
                 dp["primary_complete"] is True for dp in decision_passes
             ),
             # Compare the selected inventory with its preselection rows and
-            # retain any earlier scope filtering even if this merge drops none.
+            # retain any earlier drift flag, while allowing deterministic
+            # duplicate collapse onto surviving assessed candidates.
             inventory_changed=(
                 len(kept_candidates) != len(merged_comments)
                 or len(candidates) != len(full_candidates)
+                or unaccounted_drop
+                or (bool(merged_claims) and not rebound_claims)
                 or any(
                     dp["candidate_inventory_changed"] is True for dp in decision_passes
                 )
@@ -837,16 +914,13 @@ def scope_v6_batch_result_to_paths(
             result.comments
         ):
             kept_dp_candidates: list[dict[str, object]] = []
-            candidates_valid = True
-            for new_idx, orig_idx in enumerate(kept_indices):
-                cand = raw_candidates[orig_idx]
-                if not isinstance(cand, Mapping):
-                    candidates_valid = False
-                    break
-                copied = dict(cand)
-                # extract_decision_proposals binds candidates positionally by c{index:04d}.
-                copied["candidate_id"] = f"c{new_idx:04d}"
-                kept_dp_candidates.append(copied)
+            candidates_valid = all(isinstance(cand, Mapping) for cand in raw_candidates)
+            if candidates_valid:
+                for new_idx, orig_idx in enumerate(kept_indices):
+                    copied = dict(raw_candidates[orig_idx])
+                    # extract_decision_proposals binds candidates positionally by c{index:04d}.
+                    copied["candidate_id"] = f"c{new_idx:04d}"
+                    kept_dp_candidates.append(copied)
             if candidates_valid:
                 dp_copy = strip_legacy_completeness(result.decision_pass)
                 dp_copy["candidates"] = kept_dp_candidates
@@ -932,13 +1006,26 @@ def scope_v6_batch_result_to_paths(
                 ) == LEGACY_COMPLETENESS_SCHEMA and isinstance(
                     legacy_head := result.decision_pass.get("head_sha"), str
                 ):
+                    expected_orig_claims = [
+                        finding_instance_fingerprint(c) for c in result.comments
+                    ]
+                    orig_claims = result.decision_pass.get(
+                        LEGACY_CLAIMS, [] if not raw_candidates else None
+                    )
+                    scoped_claims = (
+                        [expected_orig_claims[orig_idx] for orig_idx in kept_indices]
+                        if orig_claims == expected_orig_claims
+                        and len(kept_dp_candidates) == len(kept_comments)
+                        else ()
+                    )
                     dp_copy = with_legacy_completeness(
                         dp_copy,
                         head_sha=legacy_head,
+                        claims=scoped_claims,
                         primary_complete=result.decision_pass["primary_complete"]
                         is True,
                         inventory_changed=(
-                            len(kept_dp_candidates) != len(raw_candidates)
+                            len(kept_dp_candidates) != len(kept_comments)
                             or result.decision_pass["candidate_inventory_changed"]
                             is True
                         ),

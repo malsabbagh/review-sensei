@@ -204,6 +204,9 @@ from ..v6_deferred_decision import (
     has_defer_eligible_candidates as has_defer_eligible_candidates,
 )
 from ..v6_deferred_decision import (
+    replay_prior_deferred_checkpoints as replay_prior_deferred_checkpoints,
+)
+from ..v6_deferred_decision import (
     run_deferred_decision_pass as run_deferred_decision_pass,
 )
 from ..v6_finding_history import (
@@ -733,6 +736,9 @@ from .models import (
 )
 from .models import (
     _COMMAND_OWNER_OPERATION_RE as _COMMAND_OWNER_OPERATION_RE,
+)
+from .models import (
+    _DEFERRED_DECISION_HOLD_REASON_CODES as _DEFERRED_DECISION_HOLD_REASON_CODES,
 )
 from .models import (
     _EFFECT_VERIFICATION_EVIDENCE_RE as _EFFECT_VERIFICATION_EVIDENCE_RE,

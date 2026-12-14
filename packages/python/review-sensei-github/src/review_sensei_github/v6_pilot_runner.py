@@ -1983,6 +1983,7 @@ class V6PilotRunner:
                 "v6_lease_hold",
                 "v6_lease_reconciliation_evidence_invalid",
                 "v6_lease_slot_continuity_unproved",
+                "v6_mention_binding_invalid",
             }
             and slot_status.owner_head_sha is not None
             and (
@@ -2005,7 +2006,12 @@ class V6PilotRunner:
                         "v6_lease_hold",
                         "v6_lease_reconciliation_evidence_invalid",
                         "v6_lease_slot_continuity_unproved",
+                        "v6_mention_binding_invalid",
                     }
+                )
+                or (
+                    slot_status.last_reason_code == "v6_mention_binding_invalid"
+                    and slot_status.owner_head_sha == config.head_sha
                 )
             )
         )
@@ -2404,20 +2410,25 @@ class V6PilotRunner:
                     or same_head_review_remaining
                     or same_head_maintainer_command
                     or stale_head_orphaned_recovery
+                    or slot_status.last_reason_code == "v6_mention_binding_invalid"
                 ) and operation is not None:
                     operation.verify()
                 if inspect_held_predecessor:
-                    same_head_command_lease_hold_verified = (
-                        zero_call_mention_cleared
+                    verified_zero_call_mention_hold = (
+                        (
+                            takeover_recon.reconciled_zero_call_mention_hold
+                            or zero_call_mention_cleared
+                        )
                         and hold_cid is not None
                         and hold_cid == takeover_recon.prior_analysis_hold_comment_id
+                        and isinstance(recon_evidence, Mapping)
                         and type(recon_evidence.get("old_generation")) is int
                         and recon_evidence.get("old_generation") == current_generation
                         and len(gen_owners) == 1
                         and gen_owners[0].slot_key == slot_key
                         and gen_owners[0].generation == current_generation
                         and gen_owners[0].lease_epoch == current_epoch
-                        and gen_owners[0].pr_head_sha == config.head_sha
+                        and gen_owners[0].pr_head_sha == slot_status.owner_head_sha
                         and _MENTION_EFFECT_RE.fullmatch(gen_owners[0].operation_id)
                         is not None
                         and takeover_recon.reconciliation_outcome
@@ -2426,25 +2437,41 @@ class V6PilotRunner:
                             "adopted_missing_receipt",
                             "proved_not_submitted",
                         }
+                        and not takeover_recon.unresolved_holds
+                        and takeover_recon.blocker is None
+                    )
+                    same_head_command_lease_hold_only = (
+                        same_head_maintainer_command
+                        and slot_status.last_reason_code == "v6_lease_hold"
+                        and not explicit_full_rescan
+                        and not same_head_review_remaining
+                        and not stale_head_orphaned_recovery
                     )
                     reconcilable_hold_reason = (
-                        slot_status.last_reason_code == "v6_lease_hold"
-                        and (
-                            not same_head_maintainer_command
-                            or same_head_command_lease_hold_verified
+                        (
+                            slot_status.last_reason_code == "v6_lease_hold"
+                            and (
+                                not same_head_command_lease_hold_only
+                                or verified_zero_call_mention_hold
+                            )
                         )
-                    ) or (
-                        slot_status.last_reason_code
-                        in {
-                            "v6_lease_reconciliation_evidence_invalid",
-                            "v6_lease_slot_continuity_unproved",
-                        }
-                        and takeover_recon.reconciliation_outcome
-                        in {
-                            "clean_receipts",
-                            "adopted_missing_receipt",
-                            "proved_not_submitted",
-                        }
+                        or (
+                            slot_status.last_reason_code
+                            in {
+                                "v6_lease_reconciliation_evidence_invalid",
+                                "v6_lease_slot_continuity_unproved",
+                            }
+                            and takeover_recon.reconciliation_outcome
+                            in {
+                                "clean_receipts",
+                                "adopted_missing_receipt",
+                                "proved_not_submitted",
+                            }
+                        )
+                        or (
+                            slot_status.last_reason_code == "v6_mention_binding_invalid"
+                            and verified_zero_call_mention_hold
+                        )
                     )
                     verified_owner_anchor_cid = (
                         takeover_recon.old_owner_comment_id
@@ -2472,13 +2499,18 @@ class V6PilotRunner:
                         and reconciled_head_sha == slot_status.owner_head_sha
                         and current_gen_intent_anchor_cid is not None
                     )
+                    require_durable_hold_cid = (
+                        slot_status.last_reason_code == "v6_mention_binding_invalid"
+                        or same_head_command_lease_hold_only
+                    )
                     resolve_cid = (
                         hold_cid
                         if hold_cid is not None
                         else (
                             None
                             if (
-                                stale_head_orphaned_recovery
+                                require_durable_hold_cid
+                                or stale_head_orphaned_recovery
                                 or ownerless_evidence_invalid_recovery
                             )
                             else (

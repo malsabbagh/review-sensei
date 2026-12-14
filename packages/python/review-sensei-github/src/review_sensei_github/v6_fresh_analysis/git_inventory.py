@@ -7,11 +7,12 @@ import heapq
 import os
 import time
 import unicodedata
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 import review_sensei
@@ -48,9 +49,11 @@ from review_sensei.outcomes import (
 from review_sensei.primary_diff_planner import (
     build_group_keys,
     compute_hunk_id,
+    detect_module_package_splits,
     file_group_identity,
 )
 from review_sensei.providers.openrouter import OpenRouterRoutingPolicy
+from review_sensei.scale_profile import resolve_scale_policy
 from review_sensei.service import (
     DEFAULT_STAGES,
     measure_review_prompt_bytes,
@@ -76,6 +79,7 @@ from ..v6_credential_matrix import (
     GitHubEventKind,
     RepositoryVisibility,
 )
+from ..v6_finding_history import verified_diff_renames
 from ..v6_large_pr_merge import (
     resolve_pr_file_edited_renames,
 )
@@ -1377,6 +1381,146 @@ def _bounded_inventory_manifest(
     return ", ".join(listed), 0
 
 
+_STRUCTURAL_MANIFEST_CACHE_MAX_ENTRIES = 16
+_STRUCTURAL_MANIFEST_CACHE_LOCK = Lock()
+_STRUCTURAL_MANIFEST_CACHE: OrderedDict[tuple[Any, ...], tuple[str, ...]] = (
+    OrderedDict()
+)
+
+
+def precompute_cross_batch_structural_items(
+    *,
+    inventory: Sequence[Mapping[str, Any]],
+    planned_batches: Sequence[V6PlannedBatch],
+    all_raw_paths: Sequence[str],
+    max_entries: int,
+) -> tuple[str, ...]:
+    """Compute bounded cross-batch split/move manifest entries once per plan."""
+
+    if max_entries <= 0:
+        return ()
+    inv_digest = canonical_sha256([dict(e) for e in inventory]) if inventory else ""
+    cache_key = (
+        tuple((b.batch_id, b.diff_sha256, tuple(b.paths)) for b in planned_batches),
+        tuple(all_raw_paths),
+        inv_digest,
+        max_entries,
+    )
+    with _STRUCTURAL_MANIFEST_CACHE_LOCK:
+        cached = _STRUCTURAL_MANIFEST_CACHE.get(cache_key)
+        if cached is not None:
+            _STRUCTURAL_MANIFEST_CACHE.move_to_end(cache_key)
+            return cached
+
+    structural_items: list[str] = []
+    seen_structural: set[str] = set()
+    batches_by_path: dict[str, set[int]] = {}
+    for idx, planned_batch in enumerate(planned_batches):
+        for p in planned_batch.paths:
+            if p:
+                batches_by_path.setdefault(p, set()).add(idx)
+
+    splits = detect_module_package_splits(all_raw_paths)
+    if splits:
+        pkg_members: dict[tuple[str, str], list[str]] = {}
+        for path, key in splits.items():
+            pkg_members.setdefault(key, []).append(path)
+        for (parent_dir, pkg_name), members in sorted(pkg_members.items()):
+            member_batches = {
+                idx for m in members for idx in batches_by_path.get(m, ())
+            }
+            if len(member_batches) <= 1:
+                continue
+            pkg_prefix = f"{parent_dir}/{pkg_name}/" if parent_dir else f"{pkg_name}/"
+            pkg_files = [m for m in members if m.startswith(pkg_prefix)]
+            monolith_candidates = [m for m in members if not m.startswith(pkg_prefix)]
+            monolith = (
+                monolith_candidates[0]
+                if monolith_candidates
+                else (f"{parent_dir}/{pkg_name}.py" if parent_dir else f"{pkg_name}.py")
+            )
+            label = (
+                f"{_sanitize_untrusted_inventory_text(monolith)} -> "
+                f"{_sanitize_untrusted_inventory_text(pkg_prefix)} "
+                f"({len(pkg_files)} file(s))"
+            )
+            if label not in seen_structural:
+                seen_structural.add(label)
+                structural_items.append(label)
+
+    def _is_cross_batch_move(old_p: str, new_p: str) -> bool:
+        old_batches = batches_by_path.get(old_p, set())
+        new_batches = batches_by_path.get(new_p, set())
+        return bool(old_batches and new_batches and old_batches != new_batches)
+
+    for planned_batch in planned_batches:
+        for old_path, new_path in sorted(
+            verified_diff_renames(planned_batch.diff_text).items()
+        ):
+            if (
+                old_path
+                and new_path
+                and old_path != new_path
+                and _is_cross_batch_move(old_path, new_path)
+            ):
+                label = (
+                    f"{_sanitize_untrusted_inventory_text(old_path)} -> "
+                    f"{_sanitize_untrusted_inventory_text(new_path)}"
+                )
+                if label not in seen_structural:
+                    seen_structural.add(label)
+                    structural_items.append(label)
+    removed_by_name: dict[str, list[str]] = {}
+    added_by_name: dict[str, list[str]] = {}
+    for entry in inventory:
+        raw_old = entry.get("previous_filename") or entry.get("previous_path")
+        raw_new = entry.get("path")
+        if (
+            isinstance(raw_old, str)
+            and raw_old
+            and isinstance(raw_new, str)
+            and raw_new
+            and raw_old != raw_new
+            and _is_cross_batch_move(raw_old, raw_new)
+        ):
+            label = (
+                f"{_sanitize_untrusted_inventory_text(raw_old)} -> "
+                f"{_sanitize_untrusted_inventory_text(raw_new)}"
+            )
+            if label not in seen_structural:
+                seen_structural.add(label)
+                structural_items.append(label)
+        if isinstance(raw_new, str) and raw_new in batches_by_path:
+            status = entry.get("status")
+            fname = Path(raw_new).name
+            if status in {"removed", "deleted"}:
+                removed_by_name.setdefault(fname, []).append(raw_new)
+            elif status == "added":
+                added_by_name.setdefault(fname, []).append(raw_new)
+    for fname, old_paths in sorted(removed_by_name.items()):
+        new_paths = added_by_name.get(fname, [])
+        if (
+            len(old_paths) == 1
+            and len(new_paths) == 1
+            and _is_cross_batch_move(old_paths[0], new_paths[0])
+        ):
+            label = (
+                f"{_sanitize_untrusted_inventory_text(old_paths[0])} -> "
+                f"{_sanitize_untrusted_inventory_text(new_paths[0])}"
+            )
+            if label not in seen_structural:
+                seen_structural.add(label)
+                structural_items.append(label)
+
+    result = tuple(structural_items[:max_entries])
+    with _STRUCTURAL_MANIFEST_CACHE_LOCK:
+        _STRUCTURAL_MANIFEST_CACHE[cache_key] = result
+        _STRUCTURAL_MANIFEST_CACHE.move_to_end(cache_key)
+        while len(_STRUCTURAL_MANIFEST_CACHE) > _STRUCTURAL_MANIFEST_CACHE_MAX_ENTRIES:
+            _STRUCTURAL_MANIFEST_CACHE.popitem(last=False)
+    return result
+
+
 def format_batch_inventory_instructions(
     *,
     inventory: Sequence[Mapping[str, Any]],
@@ -1386,6 +1530,7 @@ def format_batch_inventory_instructions(
     base_instructions: str | None = None,
     max_block_bytes: int = _MAX_BATCH_INVENTORY_BYTES_SMALL,
     max_total_bytes: int = DEFAULT_REVIEW_LIMITS.max_instructions_bytes,
+    precomputed_structural_items: Sequence[str] | None = None,
 ) -> str | None:
     """Format bounded PR-wide inventory and batch overview for ``ReviewRequest.instructions``."""
 
@@ -1438,6 +1583,11 @@ def format_batch_inventory_instructions(
             and inventory_entries_by_path[path].get("disposition") == "partial_text"
         )
     ]
+
+    scale_policy = resolve_scale_policy(
+        batch_count=len(planned_batches),
+        total_files=len(inventory),
+    )
 
     if total_batches <= 1 and not other_raw_paths and not split_raw_paths:
         return base_instructions
@@ -1532,6 +1682,27 @@ def format_batch_inventory_instructions(
             safe_other_items,
             other_cap,
         )
+
+    if scale_policy.enable_cross_batch_structural_manifest and remaining >= 64:
+        structural_items = (
+            tuple(precomputed_structural_items)
+            if precomputed_structural_items is not None
+            else precompute_cross_batch_structural_items(
+                inventory=inventory,
+                planned_batches=planned_batches,
+                all_raw_paths=all_raw_paths,
+                max_entries=scale_policy.max_structural_manifest_entries,
+            )
+        )
+        if structural_items:
+            bounded_structural = list(
+                structural_items[: scale_policy.max_structural_manifest_entries]
+            )
+            _try_append_manifest(
+                f"Cross-batch structural replacements & moves ({len(bounded_structural)}): ",
+                bounded_structural,
+                max(128, remaining // 2),
+            )
 
     if total_batches > 1 and remaining >= 64:
         overview_header = "Batch overview:"

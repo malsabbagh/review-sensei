@@ -1159,6 +1159,48 @@ class FindingOverrideTests(unittest.TestCase):
         )
         assert bare is not None
         self.assertEqual(bare.reason, "override")
+        with_reason = parse_maintainer_command(
+            '@reviewsensei override RS-ABCDEF --reason "mitigated in caller"',
+            actor="alice",
+        )
+        assert with_reason is not None
+        self.assertEqual(with_reason.action, "accept-risk")
+        self.assertEqual(with_reason.reason, "mitigated in caller")
+        risk_with_reason = parse_maintainer_command(
+            "@sensei override RS-ABCDEF acceptable risk --reason tracked in issue 42",
+            actor="alice",
+        )
+        assert risk_with_reason is not None
+        self.assertEqual(risk_with_reason.action, "accept-risk")
+        self.assertEqual(risk_with_reason.reason, "tracked in issue 42")
+        with self.assertRaises(ReviewInputError):
+            parse_maintainer_command(
+                '@reviewsensei override RS-ABCDEF --reason ""', actor="alice"
+            )
+        mixed_quotes = parse_maintainer_command(
+            "@reviewsensei override RS-ABCDEF --reason '\"mitigated\"'", actor="alice"
+        )
+        assert mixed_quotes is not None
+        self.assertEqual(mixed_quotes.reason, "mitigated")
+        with self.assertRaises(ReviewInputError):
+            parse_maintainer_command(
+                "@reviewsensei override RS-ABCDEF --reason '\"'", actor="alice"
+            )
+
+    def test_multi_override_reason_routes_with_or_without_risk_clause(self):
+        for clause in ("", " acceptable risk"):
+            body = f'@reviewsensei override RS-ABCDEF,RS-123ABC{clause} --reason "r"'
+            with self.subTest(clause=clause):
+                self.assertEqual(
+                    resolve_issue_comment(body, _pull()).operation, "command"
+                )
+                cmd = parse_maintainer_command(body, actor="alice")
+                assert cmd is not None
+                self.assertEqual((cmd.action, cmd.reason), ("accept-risk", "r"))
+                self.assertEqual(cmd.finding_references, ("RS-ABCDEF", "RS-123ABC"))
+        invalid = '@reviewsensei override 1,2,3 --reason "x"'
+        self.assertEqual(resolve_issue_comment(invalid, _pull()).operation, "reply")
+        self.assertIsNone(parse_maintainer_command(invalid, actor="alice"))
 
     def test_collaborator_cannot_apply_the_easy_override(self):
         application = GitHubApplication(
