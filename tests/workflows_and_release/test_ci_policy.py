@@ -1551,6 +1551,7 @@ class ActionPinPolicyTests(unittest.TestCase):
         self.assertIn("--shard", command)
         self.assertIn("--cov=review_sensei", command)
         self.assertIn("--cov-branch", command)
+        self.assertIn("--cov-fail-under=0", command)
         self.assertFalse(measured.get("continue-on-error", False))
         self.assertEqual(measured["env"], {"COVERAGE_CORE": "sysmon"})
         shard_setup = next(

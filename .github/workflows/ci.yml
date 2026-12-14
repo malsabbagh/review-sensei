@@ -119,7 +119,7 @@ jobs:
         env:
           COVERAGE_CORE: sysmon
         run: |
-          python -m pytest -n auto --shard "${{ matrix.shard }}/2" --cov=review_sensei --cov-branch --cov-report=
+          python -m pytest -n auto --shard "${{ matrix.shard }}/2" --cov=review_sensei --cov-branch --cov-report= --cov-fail-under=0
           test -s .coverage
           mkdir -p "$RUNNER_TEMP/coverage-shard"
           cp .coverage "$RUNNER_TEMP/coverage-shard/coverage.shard${{ matrix.shard }}"
