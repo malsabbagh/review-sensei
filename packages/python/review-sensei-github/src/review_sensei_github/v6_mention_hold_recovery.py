@@ -79,6 +79,16 @@ def reconcile_zero_call_mention_binding_hold(
     evidence = takeover_recon.reconciliation_evidence
     if evidence is None or not isinstance(evidence, Mapping):
         return takeover_recon
+    if (
+        type(evidence.get("old_generation")) is not int
+        or evidence.get("old_generation") != current_generation
+    ):
+        return takeover_recon
+    if (
+        "old_owner_comment_id" in evidence
+        and evidence.get("old_owner_comment_id") != takeover_recon.old_owner_comment_id
+    ):
+        return takeover_recon
     intent_resolutions = evidence.get("intent_resolutions")
     if not isinstance(intent_resolutions, list) or intent_resolutions:
         return takeover_recon
@@ -96,8 +106,26 @@ def reconcile_zero_call_mention_binding_hold(
                 hold.generation == current_generation
                 and hold.lease_epoch != current_epoch
             )
+            or not any(
+                owner_rec.slot_key == slot_key
+                and owner_rec.generation == hold.generation
+                and owner_rec.lease_epoch == hold.lease_epoch
+                and owner_rec.pr_head_sha == hold.pr_head_sha
+                and owner_rec.operation_id == hold.operation_id
+                for owner_rec in takeover_recon.owner_lineage
+            )
         ):
             return takeover_recon
+
+    if any(
+        hold.generation < current_generation for hold in takeover_recon.unresolved_holds
+    ) and not any(
+        owner_rec.slot_key == slot_key
+        and owner_rec.generation == current_generation
+        and owner_rec.lease_epoch == current_epoch
+        for owner_rec in takeover_recon.owner_lineage
+    ):
+        return takeover_recon
 
     try:
         comments = read_maintainer_surface(
@@ -232,23 +260,20 @@ def reconcile_zero_call_mention_binding_hold(
         ):
             return takeover_recon
 
-    same_gen_hold_cid = next(
-        (
-            comment_ids_by_record_id[hold.record_id]
-            for hold in takeover_recon.unresolved_holds
-            if hold.generation == current_generation
+    latest_hold = max(
+        takeover_recon.unresolved_holds,
+        key=lambda hold: (
+            hold.generation,
+            hold.lease_epoch,
+            comment_ids_by_record_id[hold.record_id],
         ),
-        None,
     )
+    latest_matched_hold_cid = comment_ids_by_record_id[latest_hold.record_id]
     return replace(
         takeover_recon,
         reconciliation_outcome="clean_receipts",
         unresolved_holds=(),
         blocker=None,
         missing_evidence=(),
-        prior_analysis_hold_comment_id=(
-            same_gen_hold_cid
-            if same_gen_hold_cid is not None
-            else takeover_recon.prior_analysis_hold_comment_id
-        ),
+        prior_analysis_hold_comment_id=latest_matched_hold_cid,
     )

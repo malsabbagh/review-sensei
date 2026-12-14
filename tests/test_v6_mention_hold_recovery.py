@@ -26,6 +26,7 @@ from review_sensei_github.v6_pilot_runner import V6PilotRunConfig, V6PilotRunner
 from review_sensei_github.v6_recovery_engine import (
     RecoveryCompleted,
     TakeoverReconciliationResult,
+    V6RecoveryEngine,
 )
 from review_sensei_github.v6_recovery_ledger import (
     BatchAttemptRecord,
@@ -107,6 +108,7 @@ def _make_takeover_recon(
     *,
     hold: DurableHoldRecord,
     owner: OwnerMarkerRecord | None = None,
+    owner_lineage: tuple[OwnerMarkerRecord, ...] | None = None,
     old_owner_comment_id: int | None = 100,
     blocker: str | None = "unresolved_durable_hold",
     reconciliation_outcome: str = "ambiguous_hold",
@@ -114,6 +116,11 @@ def _make_takeover_recon(
     reconciliation_evidence: dict[str, Any] | None = None,
 ) -> TakeoverReconciliationResult:
     holds = (hold,) if unresolved_holds is None else unresolved_holds
+    lineage = (
+        owner_lineage
+        if owner_lineage is not None
+        else ((owner,) if owner is not None else ())
+    )
     ev = (
         {
             "old_generation": hold.generation,
@@ -132,7 +139,7 @@ def _make_takeover_recon(
         adopted_effects=(),
         unsubmitted_intents=(),
         pending_unresolved_results=(),
-        owner_lineage=(owner,) if owner is not None else (),
+        owner_lineage=lineage,
         unresolved_holds=holds,
         completed_operations=(),
         reconciliation_evidence=ev,
@@ -259,7 +266,7 @@ class ZeroCallMentionHoldRecoveryUnitTests(unittest.TestCase):
                 self.assertEqual(updated.prior_analysis_hold_comment_id, hold_cid)
                 self.assertEqual(updated.old_owner_comment_id, owner_cid)
 
-    def test_older_generation_zero_call_hold_preserves_prior_hold_cid(self) -> None:
+    def test_older_generation_zero_call_hold_selects_latest_hold_cid(self) -> None:
         slot_key = _slot_key()
         pr = _SimulatedPRSurface(head_sha=HEAD_A)
         owner_gen1 = _make_owner_record(
@@ -276,7 +283,9 @@ class ZeroCallMentionHoldRecoveryUnitTests(unittest.TestCase):
             generation=1,
             lease_epoch=1,
         )
-        pr.add_comment(format_v6_record_marker(hold_gen1), is_app=True)
+        hold_gen1_cid = pr.add_comment(format_v6_record_marker(hold_gen1), is_app=True)[
+            "id"
+        ]
         owner_gen2 = _make_owner_record(
             slot_key=slot_key,
             operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A[:12]}:pr_review_publish",
@@ -290,7 +299,7 @@ class ZeroCallMentionHoldRecoveryUnitTests(unittest.TestCase):
         recon = replace(
             _make_takeover_recon(
                 hold=hold_gen1,
-                owner=owner_gen2,
+                owner_lineage=(owner_gen1, owner_gen2),
                 old_owner_comment_id=owner2_cid,
                 reconciliation_evidence={
                     "old_generation": 2,
@@ -311,7 +320,33 @@ class ZeroCallMentionHoldRecoveryUnitTests(unittest.TestCase):
         self.assertEqual(updated.reconciliation_outcome, "clean_receipts")
         self.assertIsNone(updated.blocker)
         self.assertEqual(updated.unresolved_holds, ())
-        self.assertIsNone(updated.prior_analysis_hold_comment_id)
+        self.assertEqual(updated.prior_analysis_hold_comment_id, hold_gen1_cid)
+
+        # Older hold without current-generation lineage in owner_lineage fails closed.
+        recon_missing_cur_lineage = replace(recon, owner_lineage=(owner_gen1,))
+        self.assertEqual(
+            self._call_reconcile(
+                pr=pr,
+                recon=recon_missing_cur_lineage,
+                slot_key=slot_key,
+                current_generation=2,
+                current_epoch=2,
+            ),
+            recon_missing_cur_lineage,
+        )
+
+        # Older hold not matched in owner_lineage fails closed even when current-gen owner is present.
+        recon_missing_hold_lineage = replace(recon, owner_lineage=(owner_gen2,))
+        self.assertEqual(
+            self._call_reconcile(
+                pr=pr,
+                recon=recon_missing_hold_lineage,
+                slot_key=slot_key,
+                current_generation=2,
+                current_epoch=2,
+            ),
+            recon_missing_hold_lineage,
+        )
 
     def test_noop_passthrough_makes_zero_github_api_calls(self) -> None:
         slot_key = _slot_key()
@@ -531,6 +566,60 @@ class ZeroCallMentionHoldRecoveryUnitTests(unittest.TestCase):
                             }
                         ],
                     },
+                ),
+                _COMMAND_OP,
+                1,
+                1,
+            ),
+            (
+                "evidence_old_generation_mismatch",
+                _make_takeover_recon(
+                    hold=base_hold,
+                    owner=owner,
+                    old_owner_comment_id=owner_cid,
+                    reconciliation_evidence={
+                        "old_generation": 2,
+                        "intent_resolutions": [],
+                        "old_owner_comment_id": owner_cid,
+                    },
+                ),
+                _COMMAND_OP,
+                1,
+                1,
+            ),
+            (
+                "evidence_old_owner_comment_id_mismatch",
+                _make_takeover_recon(
+                    hold=base_hold,
+                    owner=owner,
+                    old_owner_comment_id=owner_cid,
+                    reconciliation_evidence={
+                        "old_generation": 1,
+                        "intent_resolutions": [],
+                        "old_owner_comment_id": owner_cid + 999,
+                    },
+                ),
+                _COMMAND_OP,
+                1,
+                1,
+            ),
+            (
+                "owner_lineage_epoch_disagrees_with_hold",
+                _make_takeover_recon(
+                    hold=base_hold,
+                    owner=replace(owner, lease_epoch=2),
+                    old_owner_comment_id=owner_cid,
+                ),
+                _COMMAND_OP,
+                1,
+                1,
+            ),
+            (
+                "owner_lineage_empty",
+                _make_takeover_recon(
+                    hold=base_hold,
+                    owner_lineage=(),
+                    old_owner_comment_id=owner_cid,
                 ),
                 _COMMAND_OP,
                 1,
@@ -1172,6 +1261,275 @@ class ZeroCallMentionHoldRunnerIntegrationTests(unittest.TestCase):
         self.assertFalse(
             any(path == "/github/v6/lease/resolve-hold" for path, _ in store.calls)
         )
+
+    def test_runner_fails_closed_when_owner_generation_or_epoch_disagrees_with_hold(
+        self,
+    ) -> None:
+        now = 1_765_000_000.0
+        for owner_gen, owner_epoch in ((1, 2), (2, 1)):
+            with self.subTest(owner_gen=owner_gen, owner_epoch=owner_epoch):
+                pr = _SimulatedPRSurface(head_sha=HEAD_A)
+                store = _HoldResolvableStore(clock=lambda: now, pr=pr)
+                store.state = "HOLD"
+                store.last_reason_code = "v6_lease_hold"
+                store.token_cleared = True
+                store.generation = 1
+                store.lease_epoch = 1
+                store.owner_head_sha = HEAD_A
+                store.live_head_sha = HEAD_A
+
+                owner = _make_owner_record(
+                    slot_key=store.slot_key,
+                    operation_id=_MENTION_OP_ISSUE,
+                    generation=owner_gen,
+                    lease_epoch=owner_epoch,
+                    pr_head_sha=HEAD_A,
+                )
+                store.owner_comment_id = pr.add_comment(
+                    format_v6_record_marker(owner), is_app=True
+                )["id"]
+                hold = _make_mention_hold(
+                    slot_key=store.slot_key,
+                    operation_id=_MENTION_OP_ISSUE,
+                    generation=1,
+                    lease_epoch=1,
+                )
+                pr.add_comment(format_v6_record_marker(hold), is_app=True)
+
+                runner = self._make_runner(pr, store)
+                with patch.object(runner, "_execute_maintainer_command") as cmd_mock:
+                    out = runner.run(self._command_config())
+
+                self.assertEqual(out.status, "hold")
+                cmd_mock.assert_not_called()
+                self.assertFalse(
+                    any(
+                        path == "/github/v6/lease/resolve-hold"
+                        for path, _ in store.calls
+                    )
+                )
+
+    def test_runner_fails_closed_on_future_or_unlinked_older_hold(self) -> None:
+        now = 1_765_000_000.0
+
+        # Future hold (hold.generation > current_generation) must fail closed.
+        pr_future = _SimulatedPRSurface(head_sha=HEAD_A)
+        store_future = _HoldResolvableStore(clock=lambda: now, pr=pr_future)
+        store_future.state = "HOLD"
+        store_future.last_reason_code = "v6_lease_hold"
+        store_future.token_cleared = True
+        store_future.generation = 1
+        store_future.lease_epoch = 1
+        store_future.owner_head_sha = HEAD_A
+        store_future.live_head_sha = HEAD_A
+        owner_gen1 = _make_owner_record(
+            slot_key=store_future.slot_key,
+            operation_id=_MENTION_OP_ISSUE,
+            generation=1,
+            lease_epoch=1,
+            pr_head_sha=HEAD_A,
+        )
+        store_future.owner_comment_id = pr_future.add_comment(
+            format_v6_record_marker(owner_gen1), is_app=True
+        )["id"]
+        future_hold = _make_mention_hold(
+            slot_key=store_future.slot_key,
+            operation_id=_MENTION_OP_ISSUE,
+            generation=2,
+            lease_epoch=2,
+        )
+        pr_future.add_comment(format_v6_record_marker(future_hold), is_app=True)
+
+        runner_future = self._make_runner(pr_future, store_future)
+        with patch.object(runner_future, "_execute_maintainer_command") as cmd_mock:
+            out_future = runner_future.run(self._command_config())
+        self.assertEqual(out_future.status, "hold")
+        cmd_mock.assert_not_called()
+        self.assertFalse(
+            any(
+                path == "/github/v6/lease/resolve-hold"
+                for path, _ in store_future.calls
+            )
+        )
+
+        # Older hold (generation < current_generation) without current-gen lineage fails closed.
+        pr_old = _SimulatedPRSurface(head_sha=HEAD_A)
+        store_old = _HoldResolvableStore(clock=lambda: now, pr=pr_old)
+        store_old.state = "HOLD"
+        store_old.last_reason_code = "v6_lease_hold"
+        store_old.token_cleared = True
+        store_old.generation = 2
+        store_old.lease_epoch = 2
+        store_old.owner_head_sha = HEAD_A
+        store_old.live_head_sha = HEAD_A
+        owner_old = _make_owner_record(
+            slot_key=store_old.slot_key,
+            operation_id=_MENTION_OP_ISSUE,
+            generation=1,
+            lease_epoch=1,
+            pr_head_sha=HEAD_A,
+        )
+        owner_old_cid = pr_old.add_comment(
+            format_v6_record_marker(owner_old), is_app=True
+        )["id"]
+        store_old.owner_comment_id = owner_old_cid
+        old_hold = _make_mention_hold(
+            slot_key=store_old.slot_key,
+            operation_id=_MENTION_OP_ISSUE,
+            generation=1,
+            lease_epoch=1,
+        )
+        pr_old.add_comment(format_v6_record_marker(old_hold), is_app=True)
+
+        runner_old = self._make_runner(pr_old, store_old)
+        with patch.object(runner_old, "_execute_maintainer_command") as cmd_mock_old:
+            out_old = runner_old.run(self._command_config())
+        self.assertEqual(out_old.status, "hold")
+        cmd_mock_old.assert_not_called()
+        self.assertFalse(
+            any(path == "/github/v6/lease/resolve-hold" for path, _ in store_old.calls)
+        )
+
+    def test_same_head_command_v6_lease_hold_fails_closed_on_invalid_lineage_or_evidence(
+        self,
+    ) -> None:
+        now = 1_765_000_000.0
+        pr, store, owner_cid, hold_cid = self._setup_mention_hold_pr(
+            slot_state="HOLD",
+            last_reason_code="v6_lease_hold",
+        )
+        owner = _make_owner_record(
+            slot_key=store.slot_key,
+            operation_id=_MENTION_OP_ISSUE,
+            generation=1,
+            lease_epoch=1,
+            pr_head_sha=HEAD_A,
+        )
+        other_slot = build_v6_slot_key(
+            host="github.com",
+            app_id=APP_ID,
+            installation_id=INSTALLATION_ID,
+            base_repo_id=REPO_ID,
+            pr_number=PR_NUMBER + 1,
+        )
+        bad_recons = [
+            (
+                "evidence_old_generation_mismatch",
+                TakeoverReconciliationResult(
+                    reconciliation_outcome="clean_receipts",
+                    adopted_effects=(),
+                    unsubmitted_intents=(),
+                    pending_unresolved_results=(),
+                    owner_lineage=(owner,),
+                    unresolved_holds=(),
+                    completed_operations=(),
+                    reconciliation_evidence={
+                        "old_generation": 2,
+                        "intent_resolutions": [],
+                        "old_owner_comment_id": owner_cid,
+                    },
+                    old_owner_comment_id=owner_cid,
+                    prior_analysis_hold_comment_id=hold_cid,
+                    blocker=None,
+                    anchor_comment_id=owner_cid,
+                ),
+            ),
+            (
+                "owner_lineage_wrong_slot_key",
+                TakeoverReconciliationResult(
+                    reconciliation_outcome="clean_receipts",
+                    adopted_effects=(),
+                    unsubmitted_intents=(),
+                    pending_unresolved_results=(),
+                    owner_lineage=(replace(owner, slot_key=other_slot),),
+                    unresolved_holds=(),
+                    completed_operations=(),
+                    reconciliation_evidence={
+                        "old_generation": 1,
+                        "intent_resolutions": [],
+                        "old_owner_comment_id": owner_cid,
+                    },
+                    old_owner_comment_id=owner_cid,
+                    prior_analysis_hold_comment_id=hold_cid,
+                    blocker=None,
+                    anchor_comment_id=owner_cid,
+                ),
+            ),
+            (
+                "missing_current_gen_owner_in_lineage",
+                TakeoverReconciliationResult(
+                    reconciliation_outcome="clean_receipts",
+                    adopted_effects=(),
+                    unsubmitted_intents=(),
+                    pending_unresolved_results=(),
+                    owner_lineage=(),
+                    unresolved_holds=(),
+                    completed_operations=(),
+                    reconciliation_evidence={
+                        "old_generation": 1,
+                        "intent_resolutions": [],
+                        "old_owner_comment_id": owner_cid,
+                    },
+                    old_owner_comment_id=owner_cid,
+                    prior_analysis_hold_comment_id=hold_cid,
+                    blocker=None,
+                    anchor_comment_id=owner_cid,
+                ),
+            ),
+            (
+                "missing_hold_cid",
+                TakeoverReconciliationResult(
+                    reconciliation_outcome="clean_receipts",
+                    adopted_effects=(),
+                    unsubmitted_intents=(),
+                    pending_unresolved_results=(),
+                    owner_lineage=(owner,),
+                    unresolved_holds=(),
+                    completed_operations=(),
+                    reconciliation_evidence={
+                        "old_generation": 1,
+                        "intent_resolutions": [],
+                        "old_owner_comment_id": owner_cid,
+                    },
+                    old_owner_comment_id=owner_cid,
+                    prior_analysis_hold_comment_id=None,
+                    blocker=None,
+                    anchor_comment_id=owner_cid,
+                ),
+            ),
+        ]
+
+        for label, bad_recon in bad_recons:
+            with self.subTest(label=label):
+                store_case = _HoldResolvableStore(clock=lambda: now, pr=pr)
+                store_case.state = "HOLD"
+                store_case.last_reason_code = "v6_lease_hold"
+                store_case.token_cleared = True
+                store_case.generation = 1
+                store_case.lease_epoch = 1
+                store_case.owner_head_sha = HEAD_A
+                store_case.live_head_sha = HEAD_A
+                store_case.owner_comment_id = owner_cid
+                runner = self._make_runner(pr, store_case)
+                with (
+                    patch.object(
+                        V6RecoveryEngine,
+                        "reconcile_takeover_read_only",
+                        return_value=bad_recon,
+                    ),
+                    patch.object(runner, "_execute_maintainer_command") as cmd_mock,
+                ):
+                    out = runner.run(self._command_config())
+
+                self.assertEqual(out.status, "hold")
+                self.assertEqual(out.diagnostic, "v6_lease_hold")
+                cmd_mock.assert_not_called()
+                self.assertFalse(
+                    any(
+                        path == "/github/v6/lease/resolve-hold"
+                        for path, _ in store_case.calls
+                    )
+                )
 
 
 if __name__ == "__main__":

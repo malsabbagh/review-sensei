@@ -2402,21 +2402,40 @@ class V6PilotRunner:
                 ) and operation is not None:
                     operation.verify()
                 if inspect_held_predecessor:
+                    same_head_command_lease_hold_verified = (
+                        hold_cid is not None
+                        and type(recon_evidence.get("old_generation")) is int
+                        and recon_evidence.get("old_generation") == current_generation
+                        and len(gen_owners) == 1
+                        and gen_owners[0].slot_key == slot_key
+                        and gen_owners[0].generation == current_generation
+                        and gen_owners[0].lease_epoch == current_epoch
+                        and gen_owners[0].pr_head_sha == config.head_sha
+                        and takeover_recon.reconciliation_outcome
+                        in {
+                            "clean_receipts",
+                            "adopted_missing_receipt",
+                            "proved_not_submitted",
+                        }
+                    )
                     reconcilable_hold_reason = (
                         slot_status.last_reason_code == "v6_lease_hold"
-                        or (
-                            slot_status.last_reason_code
-                            in {
-                                "v6_lease_reconciliation_evidence_invalid",
-                                "v6_lease_slot_continuity_unproved",
-                            }
-                            and takeover_recon.reconciliation_outcome
-                            in {
-                                "clean_receipts",
-                                "adopted_missing_receipt",
-                                "proved_not_submitted",
-                            }
+                        and (
+                            not same_head_maintainer_command
+                            or same_head_command_lease_hold_verified
                         )
+                    ) or (
+                        slot_status.last_reason_code
+                        in {
+                            "v6_lease_reconciliation_evidence_invalid",
+                            "v6_lease_slot_continuity_unproved",
+                        }
+                        and takeover_recon.reconciliation_outcome
+                        in {
+                            "clean_receipts",
+                            "adopted_missing_receipt",
+                            "proved_not_submitted",
+                        }
                     )
                     verified_owner_anchor_cid = (
                         takeover_recon.old_owner_comment_id
