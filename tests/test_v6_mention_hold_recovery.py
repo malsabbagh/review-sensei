@@ -1814,6 +1814,332 @@ class ZeroCallMentionHoldRunnerIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(out_old, recon_old)
 
+    def test_superseded_zero_call_mention_hold_unblocks_later_generation_while_unlinked_hold_stays_closed(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_recovery_engine import (
+            RecoveryRequest,
+            V6RecoveryEngine,
+        )
+        from review_sensei_github.v6_recovery_ledger import WriterOwnershipProof
+
+        now = 1_765_000_000.0
+        for reason_code in (
+            "v6_reassessment_target_not_pending",
+            "v6_mention_binding_invalid",
+        ):
+            with self.subTest(superseded_reason=reason_code):
+                pr = _SimulatedPRSurface(head_sha=HEAD_A)
+                store = _HoldResolvableStore(clock=lambda: now, pr=pr)
+                slot_key = store.slot_key
+
+                # Gen 1: zero-call mention/reassessment hold
+                owner1 = _make_owner_record(
+                    slot_key=slot_key,
+                    operation_id=_MENTION_OP_ISSUE,
+                    generation=1,
+                    lease_epoch=1,
+                    pr_head_sha=HEAD_A,
+                )
+                pr.add_comment(format_v6_record_marker(owner1), is_app=True)
+                hold1 = _make_mention_hold(
+                    slot_key=slot_key,
+                    operation_id=_MENTION_OP_ISSUE,
+                    generation=1,
+                    lease_epoch=1,
+                    reason_code=reason_code,
+                )
+                pr.add_comment(format_v6_record_marker(hold1), is_app=True)
+
+                # Gen 2: later owner completed command cleanly on same head
+                op2 = f"v6:{REPO_ID}:{PR_NUMBER}:command:801"
+                owner2 = _make_owner_record(
+                    slot_key=slot_key,
+                    operation_id=op2,
+                    generation=2,
+                    lease_epoch=2,
+                    pr_head_sha=HEAD_A,
+                )
+                pr.add_comment(format_v6_record_marker(owner2), is_app=True)
+
+                def _app_with_epoch3(
+                    call: dict[str, Any],
+                ) -> tuple[int, Mapping[str, str], Any]:
+                    if "/actions/runs/" in call["path"]:
+                        return (
+                            200,
+                            {"X-RateLimit-Remaining": "4999"},
+                            {
+                                "id": 5003,
+                                "run_attempt": 1,
+                                "status": "in_progress",
+                                "writer_epoch": 3,
+                            },
+                        )
+                    return pr.handle_app(call)
+
+                client = DualCredentialGitHubClient(
+                    workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                    broker_app_transport=_ScriptedTransport(_app_with_epoch3),
+                )
+                engine = V6RecoveryEngine(client)
+
+                # Takeover read-only reconciliation for gen 2 must NOT report gen 1 hold
+                recon = engine.reconcile_takeover_read_only(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    event=GitHubEventKind.ISSUE_COMMENT,
+                    visibility=RepositoryVisibility.PUBLIC,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    expected_app_id=APP_ID,
+                    expected_bot_login=BOT_LOGIN,
+                    expected_bot_user_id=BOT_USER_ID,
+                    slot_key=slot_key,
+                    old_generation=2,
+                    old_lease_epoch=2,
+                    operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:command:802",
+                    current_head_sha=HEAD_A,
+                    fresh_pull_request_review=False,
+                )
+                self.assertIsNone(recon.blocker)
+                self.assertEqual(recon.unresolved_holds, ())
+
+                # Gen 3 run_recovery / recover_and_publish (matching engine_delivery.py:865)
+                op3 = f"v6:{REPO_ID}:{PR_NUMBER}:command:802"
+                owner3 = _make_owner_record(
+                    slot_key=slot_key,
+                    operation_id=op3,
+                    generation=3,
+                    lease_epoch=3,
+                    pr_head_sha=HEAD_A,
+                )
+                req3 = RecoveryRequest(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    operation_id=op3,
+                    ownership_proof=WriterOwnershipProof(
+                        repository_id=REPO_ID,
+                        pull_request=PR_NUMBER,
+                        operation_id=op3,
+                        run_id=5003,
+                        run_attempt=1,
+                        writer_epoch=3,
+                        pr_head_sha=HEAD_A,
+                        verified_by_broker=True,
+                    ),
+                    event=GitHubEventKind.ISSUE_COMMENT,
+                    visibility=RepositoryVisibility.PUBLIC,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    effect_kind="pr_review_publish",
+                    effect_endpoint_id="pr_review_publish",
+                    effect_method="POST",
+                    effect_path=f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
+                    expected_app_id=APP_ID,
+                    expected_bot_login=BOT_LOGIN,
+                    expected_bot_user_id=BOT_USER_ID,
+                    has_active_write_lease=True,
+                    slot_key=slot_key,
+                    generation=3,
+                    owner_marker=owner3,
+                    initial_result_loader=lambda: (
+                        [
+                            {
+                                "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
+                                "review_body": "Clean.",
+                                "comments": [],
+                                "event": "COMMENT",
+                                "review_status": "complete",
+                            }
+                        ],
+                        [],
+                    ),
+                )
+                out3 = engine.recover_and_publish(req3)
+                self.assertIsInstance(out3, RecoveryCompleted, out3)
+
+        # Negative 1: gen 1 with after_provider_calls:1 stays fail-closed even with gen 2 owner.
+        pr_paid = _SimulatedPRSurface(head_sha=HEAD_A)
+        slot_key = _slot_key()
+        pr_paid.add_comment(
+            format_v6_record_marker(
+                _make_owner_record(
+                    slot_key=slot_key,
+                    operation_id=_MENTION_OP_ISSUE,
+                    generation=1,
+                    lease_epoch=1,
+                    pr_head_sha=HEAD_A,
+                )
+            ),
+            is_app=True,
+        )
+        pr_paid.add_comment(
+            format_v6_record_marker(
+                _make_mention_hold(
+                    slot_key=slot_key,
+                    operation_id=_MENTION_OP_ISSUE,
+                    generation=1,
+                    lease_epoch=1,
+                    reason_code="v6_reassessment_target_not_pending",
+                    missing_evidence=(
+                        "retained_mention_result:after_provider_calls:1",
+                    ),
+                )
+            ),
+            is_app=True,
+        )
+        o2_paid = _make_owner_record(
+            slot_key=slot_key,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:command:801",
+            generation=2,
+            lease_epoch=2,
+            pr_head_sha=HEAD_A,
+        )
+        pr_paid.add_comment(format_v6_record_marker(o2_paid), is_app=True)
+        engine_paid = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(pr_paid.handle_wf),
+                broker_app_transport=_ScriptedTransport(pr_paid.handle_app),
+            )
+        )
+        recon_paid = engine_paid.reconcile_takeover_read_only(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            slot_key=slot_key,
+            old_generation=2,
+            old_lease_epoch=2,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:command:802",
+            current_head_sha=HEAD_A,
+            fresh_pull_request_review=False,
+        )
+        self.assertEqual(recon_paid.blocker, "unresolved_durable_hold")
+
+        # Negative 1b: intervening gen-2 owner without a gen-3 owner fails closed for gen-3 takeover
+        # even when the gen-1 hold itself was zero-call.
+        pr_gap = _SimulatedPRSurface(head_sha=HEAD_A)
+        pr_gap.add_comment(
+            format_v6_record_marker(
+                _make_owner_record(
+                    slot_key=slot_key,
+                    operation_id=_MENTION_OP_ISSUE,
+                    generation=1,
+                    lease_epoch=1,
+                    pr_head_sha=HEAD_A,
+                )
+            ),
+            is_app=True,
+        )
+        pr_gap.add_comment(
+            format_v6_record_marker(
+                _make_mention_hold(
+                    slot_key=slot_key,
+                    operation_id=_MENTION_OP_ISSUE,
+                    generation=1,
+                    lease_epoch=1,
+                    reason_code="v6_reassessment_target_not_pending",
+                )
+            ),
+            is_app=True,
+        )
+        o2_gap = _make_owner_record(
+            slot_key=slot_key,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:command:801",
+            generation=2,
+            lease_epoch=2,
+            pr_head_sha=HEAD_A,
+        )
+        pr_gap.add_comment(format_v6_record_marker(o2_gap), is_app=True)
+        engine_gap = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(pr_gap.handle_wf),
+                broker_app_transport=_ScriptedTransport(pr_gap.handle_app),
+            )
+        )
+        recon_gap = engine_gap.reconcile_takeover_read_only(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            slot_key=slot_key,
+            old_generation=3,
+            old_lease_epoch=3,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:command:803",
+            current_head_sha=HEAD_A,
+            fresh_pull_request_review=False,
+        )
+        self.assertEqual(recon_gap.blocker, "unresolved_durable_hold")
+
+        # Negative 2: gen 2 crashed into HOLD (v6_lease_hold) with NO gen-2 DurableHoldRecord;
+        # historical gen-1 zero-call hold must NOT clear the gen-2 HOLD in V6PilotRunner.
+        pr_hold = _SimulatedPRSurface(head_sha=HEAD_A)
+        store_hold = _HoldResolvableStore(clock=lambda: now, pr=pr_hold)
+        store_hold.state = "HOLD"
+        store_hold.last_reason_code = "v6_lease_hold"
+        store_hold.token_cleared = True
+        store_hold.generation = 2
+        store_hold.lease_epoch = 2
+        store_hold.owner_head_sha = HEAD_A
+        store_hold.live_head_sha = HEAD_A
+        pr_hold.add_comment(
+            format_v6_record_marker(
+                _make_owner_record(
+                    slot_key=store_hold.slot_key,
+                    operation_id=_MENTION_OP_ISSUE,
+                    generation=1,
+                    lease_epoch=1,
+                    pr_head_sha=HEAD_A,
+                )
+            ),
+            is_app=True,
+        )
+        pr_hold.add_comment(
+            format_v6_record_marker(
+                _make_mention_hold(
+                    slot_key=store_hold.slot_key,
+                    operation_id=_MENTION_OP_ISSUE,
+                    generation=1,
+                    lease_epoch=1,
+                    reason_code="v6_reassessment_target_not_pending",
+                )
+            ),
+            is_app=True,
+        )
+        o2_hold = _make_owner_record(
+            slot_key=store_hold.slot_key,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:command:801",
+            generation=2,
+            lease_epoch=2,
+            pr_head_sha=HEAD_A,
+        )
+        store_hold.owner_comment_id = pr_hold.add_comment(
+            format_v6_record_marker(o2_hold), is_app=True
+        )["id"]
+        runner_hold = self._make_runner(pr_hold, store_hold)
+        with patch.object(runner_hold, "_execute_maintainer_command") as cmd_mock:
+            out_hold = runner_hold.run(self._command_config())
+        self.assertEqual(out_hold.status, "hold")
+        cmd_mock.assert_not_called()
+        self.assertFalse(
+            any(path == "/github/v6/lease/resolve-hold" for path, _ in store_hold.calls)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
