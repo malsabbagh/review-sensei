@@ -93,7 +93,7 @@ const OVERRIDE_ID = "(?:rs-)?[a-f0-9]{6,64}";
 const OVERRIDE_SEP = `(?:${COMMAND_HORIZONTAL_WHITESPACE}*,${COMMAND_HORIZONTAL_WHITESPACE}*|${COMMAND_HORIZONTAL_WHITESPACE}+)`;
 const OVERRIDE_LIST = `${OVERRIDE_ID}(?:${OVERRIDE_SEP}${OVERRIDE_ID}){0,${MAX_OVERRIDE_IDS - 1}}`;
 const RECOGNIZED_OVERRIDE = new RegExp(
-  `^override${COMMAND_HORIZONTAL_RUN}${OVERRIDE_LIST}(?:${COMMAND_HORIZONTAL_RUN}acceptable${COMMAND_HORIZONTAL_RUN}risk)?${COMMAND_WHITESPACE}*$`,
+  `^override${COMMAND_HORIZONTAL_RUN}${OVERRIDE_LIST}(?:${COMMAND_HORIZONTAL_RUN}acceptable${COMMAND_HORIZONTAL_RUN}risk)?(?:${COMMAND_HORIZONTAL_RUN}--reason${COMMAND_HORIZONTAL_RUN}([^ \\t\\r\\n][^\\r\\n]*))?${COMMAND_WHITESPACE}*$`,
   "i",
 );
 const RECOGNIZED_ACCEPTABLE_RISK = new RegExp(
@@ -252,13 +252,15 @@ function recognizedCommand(value: string): boolean {
   const command = match[1];
   const finding = RECOGNIZED_FINDING.exec(command);
   const coverage = RECOGNIZED_COVERAGE_UNCERTAINTY.exec(command);
+  const overrideMatch = RECOGNIZED_OVERRIDE.exec(command);
   return (
     RECOGNIZED_REVIEW_STATUS.test(command) ||
     RECOGNIZED_REENROLL.test(command) ||
     RECOGNIZED_VERIFY.test(command) ||
     RECOGNIZED_CONTINUE.test(command) ||
     RECOGNIZED_MEDIA_APPROVAL.test(command) ||
-    RECOGNIZED_OVERRIDE.test(command) ||
+    (overrideMatch !== null &&
+      (overrideMatch[1] === undefined || validCommandReason(overrideMatch[1]))) ||
     RECOGNIZED_ACCEPTABLE_RISK.test(command) ||
     (finding !== null && validCommandReason(finding[1])) ||
     (coverage !== null && validCommandReason(coverage[1]))

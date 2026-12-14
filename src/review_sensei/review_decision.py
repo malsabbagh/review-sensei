@@ -656,10 +656,10 @@ def dispatch_exception_batch(
             raise ReviewInputError("decision candidate is not eligible for redispatch")
     refused = None
     try:
-        response = dispatch_decision(provider, decision_request, work, plan=plan)
+        response = dispatch_decision(
+            provider, decision_request, work, plan=plan, allow_cache=False
+        )
         response.validate(decision_request)
-        if work.calls != before + 1:
-            raise ReviewInputError("decision adapter did not use one admitted dispatch")
     except (DecisionAnswerError, DecisionUnavailable) as exc:
         reason = exc.reason.value
         if (
@@ -772,7 +772,7 @@ def _verify_exception_once(
             request=request,
             output_tokens=512,
         )
-        raw = verify_primary(review_provider, verify_request, work)
+        raw = verify_primary(review_provider, verify_request, work, allow_cache=False)
         answer = strict_json(raw)
         proof = verify_claim_answer(
             answer,
@@ -1172,16 +1172,13 @@ def run_decisions(
             elif why:
                 reasons[why] += len(batch)
             continue
-        before = work.calls
         for packet in batch:
             candidate_provenance[packet["candidate_id"]]["dispatched"] = True
         try:
-            response = dispatch_decision(provider, decision_request, work, plan=packed)
+            response = dispatch_decision(
+                provider, decision_request, work, plan=packed, allow_cache=True
+            )
             response.validate(decision_request)
-            if work.calls != before + 1:
-                raise ReviewInputError(
-                    "decision adapter did not use one admitted dispatch"
-                )
         except (DecisionAnswerError, DecisionUnavailable) as exc:
             reasons[exc.reason.value] += len(batch)
             for packet in batch:
@@ -1252,7 +1249,15 @@ def run_decisions(
             else:
                 verification_budget_held += 1
         else:
-            execute_verification(item, review_provider, work, records)
+            before_verify = work.calls
+            failed = execute_verification(item, review_provider, work, records)
+            if failed is not None and work.calls > before_verify:
+                # "unavailable" also covers a verifier never admitted. Keep a
+                # paid failure distinct so another row's grant cannot retry it.
+                for packet in item.candidates:
+                    candidate_provenance[packet["candidate_id"]]["reason"] = (
+                        failed.value
+                    )
     verification_called = verified_exception or work.calls > verification_start
     decisions_complete = all(
         r["action"] in {"continue", "optional_suggestion"} for r in records

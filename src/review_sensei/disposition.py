@@ -92,7 +92,7 @@ _ID_SEP = rf"(?:{_COMMAND_HWS}*,{_COMMAND_HWS}*|{_COMMAND_HWS}+)"
 _ID_LIST = rf"({_ID}(?:{_ID_SEP}{_ID}){{0,{MAX_OVERRIDE_IDS - 1}}})"
 _ID_SPLIT = re.compile(_ID_SEP)
 _OVERRIDE = re.compile(
-    rf"^override{_COMMAND_HWS}+{_ID_LIST}({_COMMAND_HWS}+acceptable{_COMMAND_HWS}+risk)?{_COMMAND_WS}*$",
+    rf"^override{_COMMAND_HWS}+{_ID_LIST}({_COMMAND_HWS}+acceptable{_COMMAND_HWS}+risk)?(?:{_COMMAND_HWS}+--reason{_COMMAND_HWS}+({_COMMAND_NON_WS}[^\r\n]*))?{_COMMAND_WS}*$",
     re.IGNORECASE,
 )
 _ACCEPTABLE_RISK = re.compile(
@@ -333,12 +333,16 @@ def parse_maintainer_command(
             head_sha=head_sha,
             command_id=command_id,
         )
+
+    def _strip_command_reason(raw: str) -> str:
+        return raw.strip(_COMMAND_WHITESPACE).strip("\"'").strip(_COMMAND_WHITESPACE)
+
     coverage = _COVERAGE_UNCERTAINTY.fullmatch(remainder)
     if coverage is not None:
         return MaintainerCommand(
             action="accept-coverage-uncertainty",
             actor=actor,
-            reason=coverage.group(1).strip(_COMMAND_WHITESPACE).strip('"').strip("'"),
+            reason=_strip_command_reason(coverage.group(1)),
             head_sha=head_sha,
         )
     finding = _FINDING.fullmatch(remainder)
@@ -347,14 +351,18 @@ def parse_maintainer_command(
             action=finding.group(1).lower(),
             actor=actor,
             finding_fingerprint=finding.group(2).lower(),
-            reason=finding.group(3).strip(_COMMAND_WHITESPACE).strip('"').strip("'"),
+            reason=_strip_command_reason(finding.group(3)),
             head_sha=head_sha,
         )
     if _MEDIA_APPROVAL.fullmatch(remainder):
         return MaintainerCommand(action="approve-media", actor=actor, head_sha=head_sha)
     override = _OVERRIDE.fullmatch(remainder)
     if override is not None:
-        reason = "acceptable risk" if override.group(2) else "override"
+        raw_reason = override.group(3)
+        if raw_reason is not None:
+            reason = _strip_command_reason(raw_reason)
+        else:
+            reason = "acceptable risk" if override.group(2) else "override"
         return _override_command(
             actor, override.group(1), reason=reason, head_sha=head_sha
         )

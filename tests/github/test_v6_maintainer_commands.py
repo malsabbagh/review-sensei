@@ -1095,6 +1095,73 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         self.assertIn("3/3 complete, 0 remaining", res_all_dp.reply_body)
         self.assertIn("Remaining files**: none", res_all_dp.reply_body)
 
+        # A saved final envelope does not require any open findings. Only
+        # the latest operation on this head should supply triage status.
+        empty = _unresolved_record(op_id="op-dp", review_status="partial")
+        payload = [{**empty.findings_payload[0], "decision_pass": incomplete_dp}]
+        empty = replace(
+            empty,
+            findings_payload=tuple(payload),
+            payload_sha256=canonical_sha256(payload),
+        )
+        for result, show_triage in (
+            (empty, True),
+            (_unresolved_record(op_id="op-dp"), False),
+        ):
+            with self.subTest(final=result.payload_sha256):
+                reply = execute_v6_maintainer_command(
+                    body="@reviewsensei review status",
+                    actor="alice",
+                    actor_association="OWNER",
+                    actor_user_type="User",
+                    head_sha=HEAD_A,
+                    comments=[
+                        *base_comments[:3],
+                        _app_comment(format_v6_record_marker(result), comment_id=4),
+                    ],
+                    expected_app_id=APP_ID,
+                    expected_bot_login=BOT_LOGIN,
+                    expected_bot_user_id=BOT_USER_ID,
+                ).reply_body
+                self.assertIn("Open blocking findings**: 0", reply)
+                self.assertEqual("Decision triage**: incomplete" in reply, show_triage)
+
+        # An interrupted review can have only the authenticated plan and a
+        # checkpoint with no findings. No final result has been published.
+        for batch3 in (out_b3_truly_incomplete, out_b3_dp):
+            with self.subTest(checkpoint=batch3.record_id):
+                checkpoint_only = execute_v6_maintainer_command(
+                    body="@reviewsensei review status",
+                    actor="alice",
+                    actor_association="OWNER",
+                    actor_user_type="User",
+                    head_sha=HEAD_A,
+                    comments=[
+                        base_comments[0],
+                        _app_comment(
+                            format_v6_record_marker(replace(out_b1, findings=())),
+                            comment_id=2,
+                        ),
+                        base_comments[2],
+                        _app_comment(format_v6_record_marker(batch3), comment_id=5),
+                    ],
+                    expected_app_id=APP_ID,
+                    expected_bot_login=BOT_LOGIN,
+                    expected_bot_user_id=BOT_USER_ID,
+                )
+                self.assertIn("Open blocking findings**: 0", checkpoint_only.reply_body)
+                self.assertIn(
+                    "Decision triage**: incomplete", checkpoint_only.reply_body
+                )
+                self.assertIn(
+                    f"@reviewsensei review remaining commit {HEAD_A}",
+                    checkpoint_only.reply_body,
+                )
+                self.assertEqual(
+                    "primary_complete=true" in checkpoint_only.reply_body,
+                    batch3 is out_b3_dp,
+                )
+
         unresolved_no_status = replace(
             unresolved,
             findings_payload=(
@@ -3363,6 +3430,41 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
             )
         self.assertFalse(alias_blk)
         self.assertFalse(alias_hum)
+
+    def test_status_comment_surfaces_partial_decision_triage_guidance(self) -> None:
+        from review_sensei_github.v6_maintainer_commands import (
+            V6MaintainerState,
+            _format_status_reply,
+            _LedgerHeadSnapshot,
+        )
+
+        snap = _LedgerHeadSnapshot(
+            head_sha=HEAD_A,
+            findings_on_head=(),
+            target_history=(),
+            targets_other_heads=(),
+            has_complete_review=False,
+            inventory_sha256="a" * 64,
+            batch_plans=(),
+            completed_batch_ids=frozenset(),
+            non_text_changes=(),
+            batch_outputs=(),
+            progress_hints=(),
+            unresolved_records=(),
+            review_statuses=("partial",),
+            excluded_manifests=0,
+            excluded_plan_manifests=0,
+            latest_decision_pass={
+                "schema_version": "2.0",
+                "status": "incomplete",
+                "primary_complete": True,
+                "partial_reasons": ["budget_exhausted"],
+            },
+        )
+        reply = _format_status_reply(snapshot=snap, state=V6MaintainerState())
+        self.assertIn("Decision triage**: incomplete (`primary_complete=true`", reply)
+        self.assertIn(f"@reviewsensei review remaining commit {HEAD_A}", reply)
+        self.assertIn("@reviewsensei accept-coverage-uncertainty --reason", reply)
 
 
 if __name__ == "__main__":

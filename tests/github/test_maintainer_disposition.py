@@ -62,6 +62,26 @@ class MaintainerCommandParseTests(unittest.TestCase):
         reenroll = parse_maintainer_command("@sensei review reenroll", actor="alice")
         self.assertEqual(reenroll.action, "reenroll")
 
+    def test_override_reason_routing_matches_the_parser(self) -> None:
+        for alias in ("reviewsensei", "sensei"):
+            for clause in ("", " acceptable risk"):
+                body = f'@{alias} override RS-ABCDEF,RS-123ABC{clause} --reason "r"'
+                with self.subTest(alias=alias, clause=clause):
+                    self.assertEqual(
+                        resolve_issue_comment(body, _pull()).operation, "command"
+                    )
+                    command = parse_maintainer_command(body, actor="alice")
+                    assert command is not None
+                    self.assertEqual(
+                        (command.action, command.reason), ("accept-risk", "r")
+                    )
+                    self.assertEqual(
+                        command.finding_references, ("RS-ABCDEF", "RS-123ABC")
+                    )
+        invalid = '@reviewsensei override 1,2,3 --reason "x"'
+        self.assertEqual(resolve_issue_comment(invalid, _pull()).operation, "reply")
+        self.assertIsNone(parse_maintainer_command(invalid, actor="alice"))
+
     def test_action_identifiers_are_lowercase_for_any_action_casing(self):
         """The grammar is case-insensitive; dispatch keys stay in the closed set."""
 

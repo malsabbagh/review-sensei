@@ -2065,3 +2065,407 @@ class V6RemainingReviewTests(unittest.TestCase):
         self.assertTrue(all("src/a.py" not in d for d in seen_diffs))
         self.assertTrue(any("src/b.py" in d for d in seen_diffs))
         self.assertTrue(any("src/c.py" in d for d in seen_diffs))
+
+    def test_multi_hop_deferred_pause_clears_zero_dispatch_hold_and_replays_chronologically(
+        self,
+    ) -> None:
+        for case in (
+            "complete",
+            "ascending_ids",
+            "later_replay_hold",
+            "different_partition",
+            "reversed_results",
+            "different_head",
+            "different_coverage",
+        ):
+            with self.subTest(case=case):
+                self._exercise_multi_hop(case)
+
+    def _exercise_multi_hop(self, case: str) -> None:
+        from unittest import mock
+
+        from review_sensei_github.v6_deferred_decision import (
+            DeferredDecisionPassOutcome,
+            build_deferred_origin_record,
+            replay_prior_deferred_checkpoints,
+            run_deferred_decision_pass,
+        )
+        from review_sensei_github.v6_recovery_engine import _CollectedLedger
+        from review_sensei_github.v6_recovery_ledger import DurableHoldRecord
+
+        from review_sensei.review_decision_receipt import with_legacy_completeness
+        from tests.github.test_v6_decision_evidence_and_deferred_pass import (
+            _decision_settings,
+            _DummyReviewProvider,
+            _make_origin_provenance,
+            _make_sample_dp,
+            _RecordingClefAdapter,
+        )
+
+        (
+            policy_digest,
+            config_digest,
+            inv_sha,
+            batches,
+            _hunk_ids,
+            inventory,
+            combined_diff,
+        ) = _build_three_batch_fixture()
+        first_id = 901 if case == "ascending_ids" else 999
+        op1 = f"v6:{REPO_ID}:{PR_NUMBER}:remaining:{first_id}"
+        op2 = f"v6:{REPO_ID}:{PR_NUMBER}:remaining:902"
+        op10 = f"v6:{REPO_ID}:{PR_NUMBER}:remaining:100"
+        # Neither ascending nor descending operation IDs determine chronology.
+        self.assertEqual(op1 < op2, case == "ascending_ids")
+
+        plan1, plan1_sha, _ = _make_batch_plan(
+            operation_id=op1,
+            head_sha=HEAD_A,
+            inv_sha=inv_sha,
+            policy_digest=policy_digest,
+            config_digest=config_digest,
+            batches=batches,
+            max_provider_calls=4,
+        )
+        plan2, plan2_sha, _ = _make_batch_plan(
+            operation_id=op2,
+            head_sha=HEAD_A,
+            inv_sha=inv_sha,
+            policy_digest=policy_digest,
+            config_digest=config_digest,
+            batches=batches,
+            max_provider_calls=4,
+        )
+        owner1 = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=1,
+            lease_epoch=1,
+            operation_id=op1,
+            pr_head_sha=HEAD_A,
+        )
+        owner2 = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=2,
+            lease_epoch=2,
+            operation_id=op2,
+            pr_head_sha=HEAD_A,
+        )
+        settings = _decision_settings()
+
+        class _NoPrimaryRunSvc:
+            decision_configuration = settings
+            decision_provider = _RecordingClefAdapter(settings)
+            provider = _DummyReviewProvider()
+
+            def run(self, req: Any) -> Any:
+                raise AssertionError("all batches should be adopted")
+
+        def _make_ctx() -> V6FreshAnalysisContext:
+            return V6FreshAnalysisContext(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                pr_title="Multi-hop deferred",
+                base_sha=BASE_SHA,
+                merge_base_sha=BASE_SHA,
+                head_sha=HEAD_A,
+                inventory_sha256=inv_sha,
+                inventory=inventory,
+                non_text_changes=(),
+                policy_digest=policy_digest,
+                configuration_digest=config_digest,
+                max_provider_calls=4,
+                planned_batches=batches,
+                all_expected_hunk_ids=tuple(
+                    hid for b in batches for hid in b.primary_hunk_ids
+                ),
+                sub_hunks_by_parent={},
+                combined_diff_sha256=canonical_sha256(combined_diff),
+                provider_name="openai-compatible",
+                model_name="gpt-4o-mini",
+                service=_NoPrimaryRunSvc(),
+                review_deadline_seconds=300,
+            )
+
+        outputs_op1 = tuple(
+            BatchOutputRecord(
+                record_id=f"batch-output:{op1}:{HEAD_A[:12]}:{inv_sha[:8]}:{b.batch_id}:1",
+                operation_id=op1,
+                batch_id=b.batch_id,
+                plan_sha256=plan1_sha,
+                hunk_ids_reviewed=b.primary_hunk_ids,
+                findings=(),
+                summary=f"Done {b.batch_id}",
+                provider="openai-compatible",
+                model="gpt-4o-mini",
+                review_status="complete",
+                attempt=1,
+                provider_calls=1,
+                decision_pass=_make_sample_dp(
+                    (),
+                    summary=f"Done {b.batch_id}",
+                    status="complete",
+                    calls=0,
+                    input_bytes=0,
+                    output_bytes=0,
+                    output_reserved=0,
+                    elapsed_ms=0,
+                ),
+            )
+            for b in batches
+        )
+
+        def origin(op, plan_sha, output):
+            part = build_deferred_origin_record(
+                context=_make_ctx(),
+                settings=settings,
+                operation_id=op,
+                plan_sha256=plan_sha,
+                batch_id=output.batch_id,
+                batch_result=ReviewResult(
+                    output.summary,
+                    (),
+                    output.provider,
+                    model=output.model,
+                    review_status="complete",
+                    decision_pass=output.decision_pass,
+                    decision_origin_provenance=_make_origin_provenance(
+                        (), deadline_ms=1_700_000_060_000
+                    ),
+                ),
+                output_record=output,
+            )
+            assert part is not None
+            return part
+
+        # The first operation owns batch 0's origin. The next leaves its
+        # markers in reverse batch order. Reads must still track the plan.
+        part_op1 = origin(op1, plan1_sha, outputs_op1[0])
+        part_op2 = origin(op2, plan2_sha, outputs_op1[1])
+        part_op2_last = origin(op2, plan2_sha, outputs_op1[2])
+        # Blocking #2: op2 paused in deferred with ZERO primary dispatches (adopted from op1).
+        hold_op2 = DurableHoldRecord(
+            record_id=f"hold:{op2}:2:2",
+            slot_key=SLOT_REM,
+            generation=2,
+            lease_epoch=2,
+            operation_id=op2,
+            pr_head_sha=HEAD_A,
+            reason_code="v6_deferred_decision_budget_exhausted",
+            missing_evidence=(part_op2.record_id,),
+            held_at="2026-10-09T00:00:05Z",
+            resolved_by_record_id=None,
+        )
+        ledger = _CollectedLedger(
+            owners=(owner1, owner2),
+            intents=(),
+            receipts=(),
+            non_submissions=(),
+            holds=(hold_op2,),
+            unresolved_results=(),
+            hints=(),
+            app_marker_comments=(),
+            review_writers={},
+            anchor_comment_id=1,
+            comment_ids_by_record_id={
+                owner1.record_id: 1,
+                plan1.record_id: 2,
+                **{o.record_id: 3 + i for i, o in enumerate(outputs_op1)},
+                part_op1.record_id: 10,
+                owner2.record_id: 11,
+                plan2.record_id: 12,
+                part_op2_last.record_id: 13,
+                part_op2.record_id: 14,
+                hold_op2.record_id: 15,
+            },
+            owner_comment_ids_by_generation={1: 1, 2: 11},
+            assessment_parts=(part_op1, part_op2_last, part_op2),
+            batch_plans=(plan1, plan2),
+            batch_outputs=outputs_op1,
+        )
+        self.assertTrue(
+            ledger.prior_analysis_hold(
+                hold_op2,
+                slot_key=SLOT_REM,
+                generation=2,
+                head_sha=HEAD_A,
+                operation_id=op10,
+                fresh_pull_request_review=False,
+                allow_same_head_review_remaining=True,
+            )
+        )
+        # Missing primary BatchOutputRecord coverage still fails closed even for deferred holds.
+        missing_batch = batches[1].batch_id
+        incomplete_ledger = replace(
+            ledger,
+            batch_outputs=tuple(o for o in outputs_op1 if o.batch_id != missing_batch),
+        )
+        coverage = inspect_retained_batch_coverage(
+            pr_head_sha=HEAD_A,
+            policy_digest=policy_digest,
+            configuration_digest=config_digest,
+            inventory_sha256=inv_sha,
+            planned_batches=batches,
+            batch_plans=ledger.batch_plans,
+            batch_outputs=incomplete_ledger.batch_outputs,
+        )
+        self.assertEqual(coverage.remaining_batch_ids, (missing_batch,))
+        self.assertFalse(
+            incomplete_ledger.prior_analysis_hold(
+                hold_op2,
+                slot_key=SLOT_REM,
+                generation=2,
+                head_sha=HEAD_A,
+                operation_id=op10,
+                fresh_pull_request_review=False,
+                allow_same_head_review_remaining=True,
+            )
+        )
+
+        # A checkpoint-only operation has no batch output of its own to bind
+        # its partition. Its published plan must still match the current one.
+        if case == "different_partition":
+            plan2 = replace(plan2, batches=tuple(reversed(plan2.batches)))
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        for rec in (
+            owner1,
+            plan1,
+            *outputs_op1,
+            part_op1,
+            owner2,
+            plan2,
+            part_op2_last,
+            part_op2,
+            hold_op2,
+        ):
+            pr.add_comment(format_v6_record_marker(rec), is_app=True)
+
+        op3 = op10
+        owner3 = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=3,
+            lease_epoch=3,
+            operation_id=op3,
+            pr_head_sha=HEAD_A,
+        )
+
+        engine = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                broker_app_transport=_ScriptedTransport(pr.handle_app),
+            ),
+            now_fn=lambda: 1_700_000_000.0,
+            sleeper=lambda _s: None,
+            broker_fence_verifier=_fence_verifier,
+            mutation_bound=MutationSanityBound(max_writes=64),
+        )
+        replayed_ops: list[str] = []
+
+        def _observe_replay(**kwargs: Any) -> DeferredDecisionPassOutcome:
+            op = kwargs["operation_id"]
+            self.assertEqual(op, (op1, op2)[len(replayed_ops)])
+            self.assertEqual(
+                kwargs["existing_parts"],
+                [part_op1] if op == op1 else [part_op2_last, part_op2],
+            )
+            self.assertEqual(
+                kwargs["plan_sha256"], plan1_sha if op == op1 else plan2_sha
+            )
+            self.assertEqual(
+                kwargs["outputs_by_id"], {o.batch_id: o for o in outputs_op1}
+            )
+            rows = kwargs["batch_results"]
+            if op == op1:
+                self.assertIsNone(rows[0].decision_origin_provenance)
+            else:
+                self.assertEqual(
+                    rows[0].decision_origin_provenance, part_op1.part_payload
+                )
+            replayed_ops.append(op)
+            if op == op2 and case == "later_replay_hold":
+                return DeferredDecisionPassOutcome(
+                    tuple(rows),
+                    hold_blocker="v6_deferred_decision_checkpoint_unverified",
+                    hold_missing_evidence=(part_op2.record_id,),
+                )
+            result = replay_prior_deferred_checkpoints(**kwargs)
+            self.assertIsNone(result.hold_blocker)
+            self.assertEqual(result.new_calls, 0)
+            self.assertEqual(
+                [r.summary for r in result.batch_results],
+                [o.summary for o in outputs_op1],
+            )
+            if op == op2 and case == "reversed_results":
+                return replace(
+                    result, batch_results=tuple(reversed(result.batch_results))
+                )
+            if op == op2 and case == "different_coverage":
+                from review_sensei.coverage import CoverageManifest, FileCoverage
+
+                first, *rest = result.batch_results
+                changed = replace(
+                    first,
+                    review_status="partial",
+                    coverage_only_partial=True,
+                    coverage=CoverageManifest(
+                        files=(FileCoverage("logo.png", "unsupported", "binary"),),
+                        enumerated_paths=("logo.png",),
+                    ),
+                )
+                return replace(result, batch_results=(changed, *rest))
+            if op == op2 and case == "different_head":
+                first, *rest = result.batch_results
+                stale = with_legacy_completeness(
+                    first.decision_pass, head_sha=HEAD_B, primary_complete=True
+                )
+                self.assertEqual(stale["head_sha"], HEAD_B)
+                return replace(
+                    result, batch_results=(replace(first, decision_pass=stale), *rest)
+                )
+            return result
+
+        def _finish(**kwargs: Any) -> DeferredDecisionPassOutcome:
+            self.assertEqual(
+                [r.decision_origin_provenance for r in kwargs["batch_results"]],
+                [
+                    part_op1.part_payload,
+                    part_op2.part_payload,
+                    part_op2_last.part_payload,
+                ],
+            )
+            self.assertTrue(kwargs["reset_window_allowance"])
+            return run_deferred_decision_pass(**kwargs)
+
+        with (
+            mock.patch(
+                "review_sensei_github.v6_recovery_engine.replay_prior_deferred_checkpoints",
+                side_effect=_observe_replay,
+            ),
+            mock.patch(
+                "review_sensei_github.v6_recovery_engine.run_deferred_decision_pass",
+                side_effect=_finish,
+            ) as finish,
+        ):
+            completed = engine.recover_and_publish(
+                _make_recovery_request(
+                    operation_id=op3,
+                    event=GitHubEventKind.ISSUE_COMMENT,
+                    review_remaining=True,
+                    context_loader=_make_ctx,
+                    generation=3,
+                    owner_marker=owner3,
+                )
+            )
+        self.assertEqual(
+            replayed_ops, [] if case == "different_partition" else [op1, op2]
+        )
+        if case in {"complete", "ascending_ids"}:
+            self.assertIsInstance(completed, RecoveryCompleted)
+            finish.assert_called_once()
+        else:
+            self.assertIsInstance(completed, RecoveryHold)
+            self.assertEqual(
+                completed.blocker, "v6_deferred_decision_checkpoint_unverified"
+            )
+            finish.assert_not_called()
+            self.assertEqual(pr.reviews, [])

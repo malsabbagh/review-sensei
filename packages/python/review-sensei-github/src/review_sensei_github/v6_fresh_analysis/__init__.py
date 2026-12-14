@@ -652,6 +652,9 @@ from .decision_scoping import (
     v6_review_envelope_from_payloads as v6_review_envelope_from_payloads,
 )
 from .git_inventory import (
+    _STRUCTURAL_MANIFEST_CACHE as _STRUCTURAL_MANIFEST_CACHE,
+)
+from .git_inventory import (
     _bounded_inventory_manifest as _bounded_inventory_manifest,
 )
 from .git_inventory import (
@@ -710,6 +713,9 @@ from .git_inventory import (
 )
 from .git_inventory import (
     materialize_v6_reassessment_diffs as materialize_v6_reassessment_diffs,
+)
+from .git_inventory import (
+    precompute_cross_batch_structural_items as precompute_cross_batch_structural_items,
 )
 from .git_inventory import (
     verify_live_pr_head as verify_live_pr_head,

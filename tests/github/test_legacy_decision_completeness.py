@@ -24,6 +24,7 @@ from test_review_decision_engine import (
     configuration,
 )
 
+from review_sensei.active_finding_window import extract_decision_proposals
 from review_sensei.decision_provider import canonical
 from review_sensei.errors import ReviewInputError, ReviewResultSizeError
 from review_sensei.models import ReviewLimits, ReviewResult
@@ -168,7 +169,7 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
                 )
                 self.assertEqual(canonical_decision_receipt(legacy), legacy)
 
-    def test_scope_and_merge_propagate_candidate_loss(self):
+    def test_scope_and_merge_distinguish_deterministic_pruning_from_drift(self):
         fixture = decision_engine.ReviewDecisionEngineTests()
         origin = (
             fixture.service(ReviewFixture(), DecisionFixture())
@@ -181,25 +182,84 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
         )
         scoped = scope_v6_batch_result_to_paths(origin, ("src/a.py",))
         self.assertEqual(len(scoped.comments), 1)
-        self.assertEqual(
-            scoped.decision_pass["partial_reasons"], ["candidate_inventory_changed"]
-        )
+        self.assertFalse(scoped.decision_pass["candidate_inventory_changed"])
+        self.assertEqual(scoped.decision_pass["partial_reasons"], [])
         self.assertEqual(
             canonical_decision_receipt(scoped.decision_pass), scoped.decision_pass
         )
-        kept = (
-            *scoped.decision_pass["candidates"],
-            *origin.decision_pass["candidates"],
-        )
+        kept = tuple(origin.decision_pass["candidates"])
         merged = _merge_decision_passes(
             (scoped, origin),
             kept_candidates=kept,
-            merged_comments=(*scoped.comments, *origin.comments),
+            merged_comments=origin.comments,
             merged_summary="Reviewed.",
             all_candidates=kept,
         )
-        self.assertEqual(merged["partial_reasons"], ["candidate_inventory_changed"])
+        self.assertFalse(merged["candidate_inventory_changed"])
+        self.assertEqual(merged["partial_reasons"], [])
         self.assertEqual(canonical_decision_receipt(merged), merged)
+
+        # Unaccounted loss of surviving candidates STILL fails closed.
+        drifted = _merge_decision_passes(
+            (scoped, origin),
+            kept_candidates=kept[:1],
+            merged_comments=origin.comments,
+            merged_summary="Reviewed.",
+            all_candidates=kept,
+        )
+        self.assertTrue(drifted["candidate_inventory_changed"])
+        self.assertEqual(drifted["partial_reasons"], ["candidate_inventory_changed"])
+        self.assertEqual(canonical_decision_receipt(drifted), drifted)
+
+    def test_nonleading_candidate_rebinds_through_scope_and_real_merge(self):
+        fixture = decision_engine.ReviewDecisionEngineTests()
+        origin = (
+            fixture.service(ReviewFixture(), DecisionFixture())
+            .run(fixture.request("src/a.py", "src/b.py", head_sha=HEAD))
+            .result
+        )
+        first, second = extract_decision_proposals(origin)
+        scoped = scope_v6_batch_result_to_paths(origin, ("src/b.py",))
+        rebound = replace(second, candidate_id="c0000")
+        self.assertEqual(extract_decision_proposals(scoped), (rebound,))
+        self.assertEqual(
+            scoped.decision_origin_provenance["candidates"],
+            {"c0000": origin.decision_origin_provenance["candidates"]["c0001"]},
+        )
+
+        def merge(other):
+            return _merge_batch_results(
+                (scoped, other),
+                provider_name=origin.provider,
+                model_name=origin.model,
+                has_unsupported=False,
+            )
+
+        # The second batch repeats b.py. Exact claims allow one copy to
+        # survive, with b.py first and the original a.py rebound to c0001.
+        merged = merge(origin)
+        self.assertEqual(
+            extract_decision_proposals(merged),
+            (rebound, replace(first, candidate_id="c0001")),
+        )
+        self.assertEqual(
+            merged.decision_pass["candidate_claims"],
+            origin.decision_pass["candidate_claims"][::-1],
+        )
+        self.assertFalse(merged.decision_pass["candidate_inventory_changed"])
+
+        # A historical receipt cannot prove exact identity. Never infer
+        # duplicate equivalence from count alone or emit an empty claim list.
+        unbound = dict(origin.decision_pass)
+        unbound.pop("candidate_claims")
+        unbound_origin = replace(origin, decision_pass=unbound)
+        unbound_scoped = scope_v6_batch_result_to_paths(unbound_origin, ("src/b.py",))
+        self.assertNotIn("candidate_claims", unbound_scoped.decision_pass)
+        uncertain = merge(unbound_origin)
+        self.assertTrue(uncertain.decision_pass["candidate_inventory_changed"])
+        self.assertNotIn("candidate_claims", uncertain.decision_pass)
+        mixed = merge(replace(origin, decision_pass=strip_legacy_completeness(unbound)))
+        self.assertNotIn("candidate_inventory_changed", mixed.decision_pass)
 
     def test_missing_primary_or_unknown_partial_is_preserved(self):
         receipt = strip_legacy_completeness(self._run().decision_pass)

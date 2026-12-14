@@ -390,6 +390,69 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         self.assertEqual(len(resolve_calls), 1)
         self.assertEqual(resolve_calls[0]["hold_record_comment_id"], hold_cid)
 
+    def test_deferred_hold_requires_exact_primary_coverage_after_dispatch(self) -> None:
+        op = "op-gen7"
+        bid = "batch-001-de3a16b316e9"
+        _, plan_sha, prompts = _build_batch_plan(operation_id=op, batch_ids=(bid,))
+        output = BatchOutputRecord(
+            record_id=f"batch-output:{op}:{bid}:1",
+            operation_id=op,
+            batch_id=bid,
+            plan_sha256=plan_sha,
+            hunk_ids_reviewed=(f"src/{bid}.py#h0",),
+            findings=(),
+            summary="Reviewed",
+            provider="fixture",
+        )
+        retry = BatchDispatchRecord(
+            record_id=f"batch-dispatch:{op}:{bid}:2",
+            operation_id=op,
+            generation=1,
+            batch_id=bid,
+            attempt=2,
+            plan_sha256=plan_sha,
+            prompt_sha256=prompts[bid],
+        )
+        finished = replace(output, record_id=f"batch-output:{op}:{bid}:2", attempt=2)
+        for case, stopped, records, accepted in (
+            ("complete", False, (output,), True),
+            (
+                "wrong hunks",
+                False,
+                (replace(output, hunk_ids_reviewed=("other",)),),
+                False,
+            ),
+            ("stop only", True, (), False),
+            ("paid stop then completion", True, (retry, finished), True),
+        ):
+            with self.subTest(case=case):
+                pr, slot, hold_cid, _, _ = self._setup_prior_hold_pr(
+                    operation_id=op,
+                    batch_ids=(bid,),
+                    target_batch_id=bid,
+                    include_attempt=stopped,
+                    attempt_status="partial",
+                    attempt_calls=1,
+                    attempt_diagnostic="v6_batch_partial:prompt_budget",
+                    hold_reason_code="v6_deferred_decision_budget_exhausted",
+                    hold_missing_evidence=(f"deferred_decision:{bid}",),
+                    extra_records=records,
+                    live_head_sha=HEAD_A,
+                )
+                recon = self._reconcile_takeover(
+                    pr,
+                    slot_key=slot,
+                    current_head_sha=HEAD_A,
+                    allow_same_head_review_remaining=True,
+                    fresh_pull_request_review=False,
+                )
+                if accepted:
+                    self.assertIsNone(recon.blocker)
+                    self.assertEqual(recon.prior_analysis_hold_comment_id, hold_cid)
+                else:
+                    self.assertEqual(recon.blocker, "unresolved_durable_hold")
+                    self.assertIsNone(recon.prior_analysis_hold_comment_id)
+
     def test_other_confirmed_analysis_stop_diagnostics_clear_on_new_head(self) -> None:
         for diag in (
             "v6_batch_inference_failed",
@@ -3170,6 +3233,232 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
         )
         assert hold_normal is not None
         self.assertEqual(hold_normal.blocker, "used_prior")
+
+    def test_zero_call_mention_binding_invalid_hold_is_reconcilable_and_fail_closed(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_recovery_engine import (
+            _CollectedLedger,
+            _summarize_operation_provider_calls,
+        )
+
+        slot_key = build_v6_slot_key(
+            host="github.com",
+            app_id=APP_ID,
+            installation_id=INSTALLATION_ID,
+            base_repo_id=REPO_ID,
+            pr_number=PR_NUMBER,
+        )
+        mention_op = f"v6:{REPO_ID}:{PR_NUMBER}:issue_reply:501"
+        owner_rec = _make_owner_record(
+            slot_key=slot_key,
+            operation_id=mention_op,
+            generation=1,
+            lease_epoch=1,
+            pr_head_sha=HEAD_A,
+        )
+        hold_rec = DurableHoldRecord(
+            record_id=f"hold:{mention_op}:1:1",
+            slot_key=slot_key,
+            generation=1,
+            lease_epoch=1,
+            operation_id=mention_op,
+            pr_head_sha=HEAD_A,
+            reason_code="v6_mention_binding_invalid",
+            missing_evidence=("retained_mention_result",),
+            held_at="2026-10-09T00:00:01Z",
+            resolved_by_record_id=None,
+        )
+        ledger = _CollectedLedger(
+            owners=(owner_rec,),
+            intents=(),
+            receipts=(),
+            non_submissions=(),
+            holds=(hold_rec,),
+            unresolved_results=(),
+            hints=(),
+            app_marker_comments=(),
+            review_writers={},
+            anchor_comment_id=10,
+            comment_ids_by_record_id={owner_rec.record_id: 10, hold_rec.record_id: 11},
+            owner_comment_ids_by_generation={1: 10},
+        )
+        # Reconciles even on the same head (maintainer command or next reply).
+        self.assertTrue(
+            ledger.prior_analysis_hold(
+                hold_rec,
+                slot_key=slot_key,
+                generation=1,
+                head_sha=HEAD_A,
+                operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:command:502",
+                fresh_pull_request_review=False,
+            )
+        )
+        self.assertEqual(
+            _summarize_operation_provider_calls(ledger, operation_id=mention_op),
+            (0, False, 0),
+        )
+
+        # An explicitly unknown provider count is not a zero-call attestation.
+        unknown_hold = replace(
+            hold_rec,
+            missing_evidence=("retained_mention_result:after_provider_calls:unknown",),
+        )
+        unknown_ledger = replace(ledger, holds=(unknown_hold,))
+        self.assertFalse(unknown_ledger._zero_call_mention_binding_hold(unknown_hold))
+        self.assertEqual(
+            _summarize_operation_provider_calls(
+                unknown_ledger, operation_id=mention_op
+            ),
+            (None, True, 1),
+        )
+
+        # Fail closed when after_provider_calls evidence or a WriteIntentRecord exists.
+        paid_hold = replace(
+            hold_rec,
+            missing_evidence=("retained_mention_result:after_provider_calls:1",),
+        )
+        paid_ledger = replace(ledger, holds=(paid_hold,))
+        self.assertFalse(
+            paid_ledger.prior_analysis_hold(
+                paid_hold,
+                slot_key=slot_key,
+                generation=1,
+                head_sha=HEAD_A,
+                operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:command:502",
+                fresh_pull_request_review=False,
+            )
+        )
+        intent_rec = WriteIntentRecord(
+            record_id=f"intent:{mention_op}:1",
+            operation_id=mention_op,
+            effect_kind="issue_reply",
+            payload_sha256="a" * 64,
+            pr_head_sha=HEAD_A,
+            writer_epoch=1,
+            generation=1,
+            target_location=f"/repos/acme/widgets/issues/{PR_NUMBER}/comments",
+            target_digest="b" * 64,
+        )
+        intent_ledger = replace(ledger, intents=(intent_rec,))
+        self.assertFalse(
+            intent_ledger.prior_analysis_hold(
+                hold_rec,
+                slot_key=slot_key,
+                generation=1,
+                head_sha=HEAD_A,
+                operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:command:502",
+                fresh_pull_request_review=False,
+            )
+        )
+
+        # Older-generation mention holds (hold.generation < current_generation) fail closed.
+        self.assertFalse(
+            ledger.prior_analysis_hold(
+                hold_rec,
+                slot_key=slot_key,
+                generation=2,
+                head_sha=HEAD_A,
+                operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:command:502",
+                fresh_pull_request_review=False,
+            )
+        )
+        # Missing exact retained_mention_result marker fails closed.
+        alt_hold = replace(hold_rec, missing_evidence=("unresolved_evidence",))
+        self.assertFalse(
+            replace(ledger, holds=(alt_hold,)).prior_analysis_hold(
+                alt_hold,
+                slot_key=slot_key,
+                generation=1,
+                head_sha=HEAD_A,
+                operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:command:502",
+                fresh_pull_request_review=False,
+            )
+        )
+
+        # Pilot runner same-head maintainer command MUST fail closed on a v6_lease_hold
+        # or v6_mention_binding_invalid crash lacking a DurableHoldRecord.
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        holdless_mention_op = f"v6:{REPO_ID}:{PR_NUMBER}:issue_reply:701"
+        holdless_owner = _make_owner_record(
+            slot_key=slot_key,
+            operation_id=holdless_mention_op,
+            generation=1,
+            lease_epoch=1,
+            pr_head_sha=HEAD_A,
+        )
+        holdless_owner_cid = pr.add_comment(
+            format_v6_record_marker(holdless_owner), is_app=True
+        )
+
+        class _HoldResolvableStore(_SimulatedCoordinatorStore):
+            def opener(self, request: Any, timeout: float | None = None) -> Any:
+                import json as _json
+                from urllib.parse import urlsplit as _urlsplit
+
+                if _urlsplit(request.full_url).path == "/github/v6/lease/resolve-hold":
+                    payload = _json.loads(request.data.decode("utf-8"))
+                    self.calls.append(("/github/v6/lease/resolve-hold", payload))
+                    self.state = "RECONCILING"
+                    return self._json(
+                        200,
+                        {
+                            "slot_key": self.slot_key,
+                            "state": self.state,
+                            "generation": self.generation,
+                            "lease_epoch": self.lease_epoch,
+                        },
+                    )
+                return super().opener(request, timeout=timeout)
+
+        for hold_reason in ("v6_lease_hold", "v6_mention_binding_invalid"):
+            store = _HoldResolvableStore(clock=lambda: 1_700_000_000.0, pr=pr)
+            store.state = "HOLD"
+            store.last_reason_code = hold_reason
+            store.token_cleared = True
+            store.generation = store.lease_epoch = 1
+            store.owner_head_sha = HEAD_A
+            store.live_head_sha = HEAD_A
+            store.owner_comment_id = holdless_owner_cid
+            runner = V6PilotRunner(
+                coordinator=V6CoordinatorClient(
+                    base_url="https://coordinator.invalid",
+                    oidc_token_provider=lambda: "fixture",
+                    opener=store.opener,
+                    clock=lambda: 1_700_000_000.0,
+                ),
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
+                clock=lambda: 1_700_000_000.0,
+            )
+            cmd_cfg = V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:command:702",
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+                event=GitHubEventKind.ISSUE_COMMENT,
+                analyze_fresh_pr=False,
+                workflow_operation=WorkflowOperation(
+                    HEAD_A,
+                    "command",
+                    lambda: None,
+                    source_id=702,
+                    command_body="@reviewsensei accept-risk",
+                    command_actor="maintainer",
+                    command_kind="accept-risk",
+                ),
+            )
+            out = runner.run(cmd_cfg)
+            self.assertEqual(out.status, "hold")
+            self.assertFalse(
+                any(path == "/github/v6/lease/resolve-hold" for path, _ in store.calls)
+            )
 
 
 if __name__ == "__main__":
