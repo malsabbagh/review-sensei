@@ -49,6 +49,9 @@ COMPLETED_CONCLUSIONS = frozenset(
 )
 MAX_CHECK_TITLE_CHARS = 255
 MAX_CHECK_SUMMARY_CHARS = 4096
+MALFORMED_COVERAGE_EVIDENCE_SUMMARY = (
+    "Approval withheld because saved coverage evidence is malformed."
+)
 MAX_CHECK_PAGE_SIZE = 100
 
 
@@ -298,6 +301,37 @@ def check_outcome_for_result(
         mixed_coverage_satisfied=mixed_coverage_satisfied,
         review_verdict=result.review_verdict,
     )
+    if (
+        policy != "advisory"
+        and result.review_status == "incomplete"
+        and result.summary == MALFORMED_COVERAGE_EVIDENCE_SUMMARY
+        and outcome.conclusion == "action_required"
+    ):
+        return CheckOutcome(
+            conclusion=outcome.conclusion,
+            title=outcome.title,
+            summary=result.summary[:MAX_CHECK_SUMMARY_CHARS],
+        )
+    if (
+        policy != "advisory"
+        and result.review_status == "partial"
+        and result.coverage is None
+        and result.persistence_status is None
+        and mixed_coverage_satisfied is not True
+        and outcome.conclusion == "action_required"
+    ):
+        guidance = (
+            " Approval withheld because the saved review lacks file and hunk "
+            "coverage evidence. Comment `@reviewsensei rescan` to run an "
+            "authorized fresh review. `@reviewsensei verify` only replays a "
+            "review that already has that evidence."
+        )
+        summary = outcome.summary + guidance
+        return CheckOutcome(
+            conclusion=outcome.conclusion,
+            title=outcome.title,
+            summary=summary[:MAX_CHECK_SUMMARY_CHARS],
+        )
     if result.persistence_status == "capacity-exceeded":
         detail = "Analysis completed, but complete evidence could not fit the durable baseline. Publication retains the full validated finding inventory."
         if policy == "advisory":

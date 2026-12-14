@@ -85,6 +85,21 @@ not acquire this proof retroactively.
 - A retained media receipt follows the original media command's supported replay
   path. Preserve the original human source event and inventory. Do not fabricate
   a new confirmation, treat media as text analysis, or repeatedly rescan it.
+- A saved review that already contains file and hunk coverage can be replayed
+  with `@reviewsensei verify` after the media confirmation. That replay reuses
+  the saved evidence and does not start a model call. Confirming media does not
+  grant a general coverage waiver, and it does not clear an incomplete decision,
+  a failed analysis stage, a blocking finding, a pending human decision, or a
+  mismatched head, base, or inventory.
+- If every batch finished and media was confirmed, but the saved review has no
+  file and hunk coverage, approval stays withheld. `@reviewsensei verify` cannot
+  invent that evidence. It can rebuild coverage only when the saved plan and
+  batch outputs independently prove the same inventory and every reviewed hunk.
+  Saved batch plans do not store the split-hunk fragment map. Without that
+  map, fragment ids do not prove the parent hunk, so status withholds approval
+  and asks for `@reviewsensei rescan` rather than `@reviewsensei verify`.
+  When the proof is missing, malformed, or incomplete, `rescan` is the
+  authorized fresh review. Status says which step applies.
 
 ```text
 @reviewsensei review status
@@ -275,6 +290,12 @@ publication receipt when that evidence is missing.
 For a partial review, accepting coverage uncertainty or confirming eligible
 media satisfies only the coverage requirement. The runner still checks the
 saved finding classifications before issuing a passing check or native approval.
+Media confirmation applies only when the saved manifest shows the remaining
+files are eligible non-text coverage and the text hunks were actually reviewed.
+A general coverage waiver is a separate command and does not record media
+acceptance. An old result that omitted the manifest stays ineligible until
+replay can prove the hunks from authenticated batch records, or until an
+authorized fresh review records them.
 
 An open inline from an earlier review can still hold native approval after the
 current check passes. The runner matches its original review, commit, line, side

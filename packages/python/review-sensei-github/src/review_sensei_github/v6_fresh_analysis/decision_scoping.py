@@ -1489,6 +1489,17 @@ def _review_result_to_unresolved_payload(
         "model": result.model,
         "review_status": result.review_status,
         "content_digest": result.content_digest(),
+        **(
+            {"coverage": result.coverage.to_dict()}
+            if result.coverage is not None
+            else {}
+        ),
+        **(
+            {"persistence_status": result.persistence_status}
+            if result.persistence_status is not None
+            else {}
+        ),
+        **({"coverage_only_partial": True} if result.coverage_only_partial else {}),
         "prior_head_sha": prior_head_sha,
         "resolved_finding_fingerprints": sorted(set(resolved_finding_fingerprints)),
     }

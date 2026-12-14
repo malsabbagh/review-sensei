@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import random
 import subprocess
 import tempfile
 import unittest
@@ -18,6 +19,14 @@ from typing import Any
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
+from review_sensei_github.checks import (
+    MALFORMED_COVERAGE_EVIDENCE_SUMMARY,
+    check_outcome_for_result,
+)
+from review_sensei_github.v6_coverage_evidence import (
+    build_authenticated_coverage_manifest,
+    restore_coverage_from_authenticated_records,
+)
 from review_sensei_github.v6_credential_matrix import (
     WORKFLOW_READ_ONLY_SCOPES,
     GitHubEventKind,
@@ -40,16 +49,47 @@ from review_sensei_github.v6_fresh_analysis import (
     require_classified_review_findings,
     scope_v6_batch_result_to_paths,
 )
+from review_sensei_github.v6_fresh_analysis.batch_execution import (
+    _attach_authenticated_coverage,
+    _merge_and_admit_batch_results,
+)
+from review_sensei_github.v6_fresh_analysis.decision_scoping import (
+    V6_REVIEW_ENVELOPE_VERSION,
+)
+from review_sensei_github.v6_maintainer_commands import (
+    V6MaintainerState,
+    execute_v6_maintainer_command,
+    format_maintainer_state_comment,
+)
+from review_sensei_github.v6_post_delivery import (
+    _is_malformed_coverage_evidence,
+    _reconstruct_review_envelope_details,
+    run_v6_post_delivery,
+)
 from review_sensei_github.v6_recovery_engine import (
+    RecoveryCompleted,
     RecoveryRequest,
     _plan_review_and_detail_comments,
 )
 from review_sensei_github.v6_recovery_ledger import (
+    BatchOutputRecord,
+    BatchPlanRecord,
     UnresolvedResultRecord,
     WriterOwnershipProof,
     canonical_sha256,
+    extract_v6_record_markers,
+    format_v6_record_marker,
+    record_to_dict,
 )
 
+from review_sensei.bounded_evidence import (
+    AuthenticatedPart,
+    EvidenceReadBudget,
+    canonical_bytes,
+    evidence_manifest,
+    partition_evidence,
+    read_partitioned_evidence,
+)
 from review_sensei.budgets import ReviewWorkBudgets
 from review_sensei.configuration import load_configuration
 from review_sensei.context import finding_lifecycle_for_comment
@@ -57,6 +97,7 @@ from review_sensei.convergence import resolve_review_convergence_policy
 from review_sensei.decision_provider import digest as decision_digest
 from review_sensei.diff import analyze_diff
 from review_sensei.errors import ReviewInputError
+from review_sensei.human_file_review import coverage_only_binary
 from review_sensei.models import (
     FindingLifecycleRecord,
     LearningProposal,
@@ -87,6 +128,33 @@ from review_sensei.review_verdict import (
 )
 from review_sensei.service import DEFAULT_STAGES, ReviewService, Stage
 from review_sensei.validation import DEFAULT_REVIEW_LIMITS
+from tests.github.test_v6_post_delivery import (
+    APP_ID as POST_APP_ID,
+)
+from tests.github.test_v6_post_delivery import (
+    BOT_LOGIN as POST_BOT_LOGIN,
+)
+from tests.github.test_v6_post_delivery import (
+    BOT_USER_ID as POST_BOT_USER_ID,
+)
+from tests.github.test_v6_post_delivery import (
+    OWNER as POST_OWNER,
+)
+from tests.github.test_v6_post_delivery import (
+    PR_NUMBER as POST_PR_NUMBER,
+)
+from tests.github.test_v6_post_delivery import (
+    REPO as POST_REPO,
+)
+from tests.github.test_v6_post_delivery import (
+    REPO_ID as POST_REPO_ID,
+)
+from tests.github.test_v6_post_delivery import (
+    V6ApprovalWriter,
+    _config_with_reviews,
+    _FakeGitHub,
+    _receipt,
+)
 from tests.support.provider_common_flow_contract import assert_transport_admission
 
 OWNER = "octo-org"
@@ -662,6 +730,1072 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
             with self.assertRaises(V6FreshAnalysisError) as exc:
                 analyze_v6_context(partial_ctx)
             self.assertEqual(exc.exception.diagnostic, "v6_batch_incomplete_coverage")
+
+    def test_split_text_and_confirmed_media_approve_the_saved_review_once(self) -> None:
+        """A file split across batches plus one binary must approve only after media confirmation."""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+            _git(repo_dir, "init")
+            (repo_dir / "src").mkdir()
+            (repo_dir / "src" / "app.py").write_text(
+                "".join(f"value_{i} = {i}\n" for i in range(40)),
+                encoding="utf-8",
+            )
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "base")
+            base_sha = _git(repo_dir, "rev-parse", "HEAD")
+            head_lines = [f"value_{i} = {i}\n" for i in range(40)]
+            head_lines[0] = "value_0 = 100\n"
+            head_lines[-1] = "value_39 = 900\n"
+            (repo_dir / "src" / "app.py").write_text(
+                "".join(head_lines), encoding="utf-8"
+            )
+            (repo_dir / "logo.gif").write_bytes(b"GIF89a\x00\x01\xff")
+            _git(repo_dir, "add", ".")
+            _git(repo_dir, "commit", "-m", "head")
+            head_sha = _git(repo_dir, "rev-parse", "HEAD")
+            transport = _export_repo_transport(
+                repo_dir, base_sha=base_sha, head_sha=head_sha
+            )
+
+            class _CompleteText:
+                def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                    pass
+
+                def review(self, _req: ReviewRequest) -> ReviewResult:
+                    return ReviewResult(
+                        summary="Text batch reviewed",
+                        comments=(),
+                        provider="openai-compatible",
+                        model="gpt-4o-mini",
+                        review_status="complete",
+                    )
+
+            with (
+                mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}),
+                mock.patch(
+                    "review_sensei_github.v6_fresh_analysis.ReviewService",
+                    _CompleteText,
+                ),
+            ):
+                ctx = prepare_v6_fresh_analysis_context(
+                    owner=OWNER,
+                    repo=REPO,
+                    pull_request=PR_NUMBER,
+                    head_sha=head_sha,
+                    workflow_token_transport=transport,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    allow_custom_endpoint=True,
+                    batch_max_hunks=1,
+                )
+            self.assertTrue(ctx.has_unsupported)
+            self.assertEqual(len(ctx.planned_batches), 2)
+            self.assertEqual(
+                [batch.paths for batch in ctx.planned_batches],
+                [("src/app.py",), ("src/app.py",)],
+            )
+            findings, digests, calls_used = analyze_v6_context(ctx)
+            self.assertEqual(calls_used, 2)
+            payload = tuple(dict(item) for item in findings)
+            record = UnresolvedResultRecord(
+                record_id="result-mixed",
+                operation_id="op-mixed",
+                pr_head_sha=head_sha,
+                findings_payload=payload,
+                payload_sha256=canonical_sha256(payload),
+                required_evidence_digests=tuple(digests),
+            )
+            (reloaded,) = extract_v6_record_markers(format_v6_record_marker(record))
+            envelope = dict(reloaded.findings_payload[0])
+            self.assertEqual(envelope["review_status"], "partial")
+            coverage = envelope.get("coverage")
+            self.assertIsInstance(coverage, dict)
+            assert isinstance(coverage, dict)
+            self.assertTrue(coverage["enumeration_complete"])
+            self.assertFalse(coverage["fully_reviewed"])
+            by_path = {row["path"]: row for row in coverage["files"]}
+            self.assertEqual(by_path["src/app.py"]["outcome"], "reviewed")
+            self.assertEqual(
+                (by_path["logo.gif"]["outcome"], by_path["logo.gif"]["reason"]),
+                ("unsupported", "binary"),
+            )
+            self.assertEqual(
+                [row["outcome"] for row in coverage["hunks"]],
+                ["reviewed", "reviewed"],
+            )
+            self.assertTrue(envelope.get("coverage_only_partial"))
+            self.assertNotIn("accepted_coverage", envelope)
+
+            plan = BatchPlanRecord(
+                record_id="plan-mixed",
+                operation_id="op-mixed",
+                base_sha=ctx.base_sha,
+                merge_base_sha=ctx.merge_base_sha,
+                pr_head_sha=head_sha,
+                inventory_sha256=ctx.inventory_sha256,
+                policy_digest=ctx.policy_digest,
+                configuration_digest=ctx.configuration_digest,
+                max_provider_calls=ctx.max_provider_calls,
+                batches=tuple(batch.to_plan_dict() for batch in ctx.planned_batches),
+                non_text_changes=tuple(dict(row) for row in ctx.non_text_changes),
+            )
+            plan_sha = canonical_sha256(record_to_dict(plan))
+            outputs = tuple(
+                BatchOutputRecord(
+                    record_id=f"out-{batch.batch_id}",
+                    operation_id="op-mixed",
+                    batch_id=batch.batch_id,
+                    plan_sha256=plan_sha,
+                    hunk_ids_reviewed=batch.primary_hunk_ids,
+                    findings=(),
+                    summary="Text batch reviewed",
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    review_status="complete",
+                    provider_calls=1,
+                )
+                for batch in ctx.planned_batches
+            )
+
+            def app_comment(body: str, comment_id: int) -> dict[str, Any]:
+                return {
+                    "id": comment_id,
+                    "body": body,
+                    "performed_via_github_app": {
+                        "id": POST_APP_ID,
+                        "slug": "reviewsensei",
+                    },
+                    "user": {
+                        "id": POST_BOT_USER_ID,
+                        "login": POST_BOT_LOGIN,
+                        "type": "Bot",
+                    },
+                }
+
+            comments = [
+                app_comment(format_v6_record_marker(plan), 1),
+                *(
+                    app_comment(format_v6_record_marker(output), index)
+                    for index, output in enumerate(outputs, start=2)
+                ),
+                app_comment(format_v6_record_marker(reloaded), 4),
+            ]
+
+            def command(body: str):
+                return execute_v6_maintainer_command(
+                    body=body,
+                    actor="owner",
+                    actor_association="OWNER",
+                    actor_user_type="User",
+                    head_sha=head_sha,
+                    comments=comments,
+                    inventory_sha256=ctx.inventory_sha256,
+                    expected_app_id=POST_APP_ID,
+                    expected_bot_login=POST_BOT_LOGIN,
+                    expected_bot_user_id=POST_BOT_USER_ID,
+                    now_epoch=1_764_200_000.0,
+                )
+
+            before = command("@reviewsensei review status")
+            self.assertIn("2/2 complete, 0 remaining", before.reply_body)
+            self.assertIn("`logo.gif`", before.reply_body)
+            self.assertIn("**Media accepted**: `no`", before.reply_body)
+
+            def deliver(state, github: _FakeGitHub | None = None, payloads=None):
+                github = github or _FakeGitHub()
+                github.head_sha = head_sha
+                client, _, _ = github.client()
+                published = reloaded.findings_payload if payloads is None else payloads
+                outcome = run_v6_post_delivery(
+                    approval_writer=V6ApprovalWriter(1, 1, lambda *_args: None),
+                    dual_client=client,
+                    owner=POST_OWNER,
+                    repo=POST_REPO,
+                    repository_id=POST_REPO_ID,
+                    pull_request=POST_PR_NUMBER,
+                    head_sha=head_sha,
+                    event=GitHubEventKind.PULL_REQUEST,
+                    visibility=RepositoryVisibility.PUBLIC,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    capabilities=("review_publish", "check_publish"),
+                    outcome_status="completed",
+                    recovery_outcome=RecoveryCompleted(
+                        operation_id="op-mixed",
+                        pr_head_sha=head_sha,
+                        receipt=_receipt("op-mixed"),
+                        github_effect_id=7001,
+                        reconciled_from_existing_effect=False,
+                        used_pr_resident_result=False,
+                        published_payloads=published,
+                    ),
+                    configuration=_config_with_reviews("auto-approve"),
+                    expected_app_id=POST_APP_ID,
+                    expected_bot_login=POST_BOT_LOGIN,
+                    expected_bot_user_id=POST_BOT_USER_ID,
+                    maintainer_state=state,
+                    inventory_sha256=ctx.inventory_sha256,
+                )
+                return github, outcome
+
+            withheld_github, withheld = deliver(before.updated_state)
+            self.assertEqual(withheld.check_conclusion, "action_required")
+            self.assertIsNone(withheld.approval_review_id)
+            self.assertEqual(withheld_github.reviews, [])
+            self.assertIn(
+                "logo.gif", withheld_github.check_runs[-1]["output"]["summary"]
+            )
+
+            media = command("@reviewsensei I reviewed the media files and I approve")
+            self.assertEqual(media.action, "approve-media")
+            self.assertTrue(media.applied)
+            assert media.updated_state is not None
+            self.assertTrue(
+                media.updated_state.is_media_accepted(
+                    head_sha, inventory_sha256=ctx.inventory_sha256
+                )
+            )
+            self.assertFalse(
+                media.updated_state.is_coverage_accepted(
+                    head_sha, inventory_sha256=ctx.inventory_sha256
+                )
+            )
+            approved_github, approved = deliver(media.updated_state)
+            self.assertEqual(approved.check_conclusion, "success", approved.diagnostics)
+            self.assertEqual(
+                [review["state"] for review in approved_github.reviews], ["APPROVED"]
+            )
+            self.assertEqual(
+                approved.approval_review_id, approved_github.reviews[0]["id"]
+            )
+            self.assertEqual(approved_github.reviews[0]["commit_id"], head_sha)
+            _same, replay = deliver(media.updated_state, approved_github)
+            self.assertEqual(replay.check_conclusion, "success", replay.diagnostics)
+            self.assertEqual(
+                [review["state"] for review in approved_github.reviews], ["APPROVED"]
+            )
+            self.assertEqual(replay.approval_review_id, approved.approval_review_id)
+            self.assertEqual(calls_used, 2)
+
+            legacy_envelope = {
+                key: value
+                for key, value in envelope.items()
+                if key not in {"coverage", "coverage_only_partial"}
+            }
+            legacy_payload = (legacy_envelope,)
+            legacy_record = UnresolvedResultRecord(
+                record_id="result-legacy",
+                operation_id="op-mixed",
+                pr_head_sha=head_sha,
+                findings_payload=legacy_payload,
+                payload_sha256=canonical_sha256(legacy_payload),
+                required_evidence_digests=tuple(digests),
+            )
+            assert media.state_record is not None
+            legacy_comments = [
+                *comments[:3],
+                app_comment(format_v6_record_marker(legacy_record), 11),
+                app_comment(format_maintainer_state_comment(media.state_record), 12),
+            ]
+            legacy_status = execute_v6_maintainer_command(
+                body="@reviewsensei review status",
+                actor="owner",
+                actor_association="OWNER",
+                actor_user_type="User",
+                head_sha=head_sha,
+                comments=legacy_comments,
+                inventory_sha256=ctx.inventory_sha256,
+                expected_app_id=POST_APP_ID,
+                expected_bot_login=POST_BOT_LOGIN,
+                expected_bot_user_id=POST_BOT_USER_ID,
+                now_epoch=1_764_200_000.0,
+            )
+            self.assertIn(
+                "Authenticated batch records prove file and hunk coverage",
+                legacy_status.reply_body,
+            )
+            proof = _FakeGitHub()
+            proof.comments = [
+                app_comment(format_v6_record_marker(plan), 21),
+                *(
+                    app_comment(format_v6_record_marker(output), 22 + index)
+                    for index, output in enumerate(outputs)
+                ),
+            ]
+            proof_github, proof_outcome = deliver(
+                media.updated_state, proof, legacy_payload
+            )
+            self.assertEqual(
+                proof_outcome.check_conclusion, "success", proof_outcome.diagnostics
+            )
+            self.assertEqual(
+                [review["state"] for review in proof_github.reviews], ["APPROVED"]
+            )
+            self.assertNotIn("coverage", legacy_envelope)
+            self.assertEqual(calls_used, 2)
+
+            unproven = _FakeGitHub()
+            unproven_github, unproven_outcome = deliver(
+                media.updated_state, unproven, legacy_payload
+            )
+            # The fresh github has no plan or batch output, and this payload
+            # omitted the manifest, so replay cannot reconstruct coverage.
+            del unproven_github
+            self.assertEqual(unproven_outcome.check_conclusion, "action_required")
+            self.assertIsNone(unproven_outcome.approval_review_id)
+            self.assertEqual(unproven.reviews, [])
+            self.assertIn(
+                "lacks file and hunk coverage evidence",
+                unproven.check_runs[-1]["output"]["summary"],
+            )
+            unproven_envelope = dict(legacy_envelope)
+            unproven_envelope["file_inventory"] = []
+            unproven_payload = (unproven_envelope,)
+            unproven_record = UnresolvedResultRecord(
+                record_id="result-unproven",
+                operation_id="op-mixed",
+                pr_head_sha=head_sha,
+                findings_payload=unproven_payload,
+                payload_sha256=canonical_sha256(unproven_payload),
+                required_evidence_digests=tuple(digests),
+            )
+            unproven_status = execute_v6_maintainer_command(
+                body="@reviewsensei review status",
+                actor="owner",
+                actor_association="OWNER",
+                actor_user_type="User",
+                head_sha=head_sha,
+                comments=[
+                    app_comment(format_v6_record_marker(plan), 31),
+                    *(
+                        app_comment(format_v6_record_marker(output), 32 + index)
+                        for index, output in enumerate(outputs)
+                    ),
+                    app_comment(format_v6_record_marker(unproven_record), 40),
+                    app_comment(
+                        format_maintainer_state_comment(media.state_record), 41
+                    ),
+                ],
+                inventory_sha256=ctx.inventory_sha256,
+                expected_app_id=POST_APP_ID,
+                expected_bot_login=POST_BOT_LOGIN,
+                expected_bot_user_id=POST_BOT_USER_ID,
+                now_epoch=1_764_200_000.0,
+            )
+            self.assertIn(
+                "All batches finished. Media confirmation recorded. Approval withheld because the saved review lacks file and hunk coverage evidence.",
+                unproven_status.reply_body,
+            )
+            self.assertIn("`@reviewsensei rescan`", unproven_status.reply_body)
+
+    def test_partial_batch_proof_names_the_gap_and_withholds_approval(self) -> None:
+        """A missing batch or a strict hunk subset stays unreviewed."""
+
+        left = "src/left.py#h1"
+        right = "src/right.py#h1"
+        inventory = (
+            {
+                "path": "src/left.py",
+                "status": "modified",
+                "disposition": "text",
+                "reason": "compare_reconciled",
+                "hunk_ids": [left],
+            },
+            {
+                "path": "src/right.py",
+                "status": "modified",
+                "disposition": "text",
+                "reason": "compare_reconciled",
+                "hunk_ids": [right],
+            },
+            {
+                "path": "assets/logo.gif",
+                "status": "binary",
+                "disposition": "binary",
+                "reason": "binary_blob",
+                "hunk_ids": [],
+            },
+        )
+        inventory_sha = canonical_sha256(tuple(dict(row) for row in inventory))
+        plan = BatchPlanRecord(
+            record_id="plan-gap",
+            operation_id="op-gap",
+            base_sha="a" * 40,
+            merge_base_sha="a" * 40,
+            pr_head_sha="c" * 40,
+            inventory_sha256=inventory_sha,
+            policy_digest="b" * 64,
+            configuration_digest="d" * 64,
+            max_provider_calls=4,
+            batches=(
+                {"batch_id": "batch-left", "primary_hunk_ids": [left]},
+                {"batch_id": "batch-right", "primary_hunk_ids": [right]},
+            ),
+        )
+        plan_sha = canonical_sha256(record_to_dict(plan))
+
+        def output(batch_id: str, hunks: tuple[str, ...]) -> BatchOutputRecord:
+            return BatchOutputRecord(
+                record_id=f"out-{batch_id}",
+                operation_id="op-gap",
+                batch_id=batch_id,
+                plan_sha256=plan_sha,
+                hunk_ids_reviewed=hunks,
+                findings=(),
+                summary="Text batch reviewed",
+                provider="openai-compatible",
+                model="gpt-4o-mini",
+                review_status="complete",
+                provider_calls=1,
+            )
+
+        missing_batch = restore_coverage_from_authenticated_records(
+            file_inventory=inventory,
+            inventory_sha256=inventory_sha,
+            plans=(plan,),
+            outputs=(output("batch-left", (left,)),),
+        )
+        assert missing_batch is not None
+        missing_files = {row.path: row for row in missing_batch.files}
+        self.assertEqual(missing_files["src/left.py"].outcome, "reviewed")
+        self.assertEqual(missing_files["src/right.py"].outcome, "partially-reviewed")
+        self.assertFalse(coverage_only_binary(missing_batch))
+
+        subset_plan = BatchPlanRecord(
+            record_id="plan-subset",
+            operation_id="op-gap",
+            base_sha="a" * 40,
+            merge_base_sha="a" * 40,
+            pr_head_sha="c" * 40,
+            inventory_sha256=inventory_sha,
+            policy_digest="b" * 64,
+            configuration_digest="d" * 64,
+            max_provider_calls=4,
+            batches=({"batch_id": "batch-both", "primary_hunk_ids": [left, right]},),
+        )
+        subset_sha = canonical_sha256(record_to_dict(subset_plan))
+        subset = restore_coverage_from_authenticated_records(
+            file_inventory=inventory,
+            inventory_sha256=inventory_sha,
+            plans=(subset_plan,),
+            outputs=(
+                BatchOutputRecord(
+                    record_id="out-both",
+                    operation_id="op-gap",
+                    batch_id="batch-both",
+                    plan_sha256=subset_sha,
+                    hunk_ids_reviewed=(left,),
+                    findings=(),
+                    summary="Text batch reviewed",
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    review_status="complete",
+                    provider_calls=1,
+                ),
+            ),
+        )
+        assert subset is not None
+        subset_files = {row.path: row for row in subset.files}
+        self.assertEqual(subset_files["src/right.py"].outcome, "partially-reviewed")
+        self.assertFalse(coverage_only_binary(subset))
+        withheld = check_outcome_for_result(
+            ReviewResult(
+                summary="Partial review.",
+                comments=(),
+                provider="openai-compatible",
+                review_status="partial",
+                coverage=subset,
+            ),
+            policy="auto-approve",
+            mixed_coverage_satisfied=coverage_only_binary(subset),
+        )
+        self.assertEqual(withheld.conclusion, "action_required")
+
+        empty_fragments = build_authenticated_coverage_manifest(
+            inventory=inventory[:1],
+            reviewed_unit_ids=(left,),
+            sub_hunks_by_parent={left: ()},
+        )
+        assert empty_fragments is not None
+        self.assertEqual(empty_fragments.files[0].outcome, "partially-reviewed")
+        self.assertNotEqual(empty_fragments.hunks[0].outcome, "reviewed")
+
+        incidental = check_outcome_for_result(
+            ReviewResult(
+                summary="The notes mention coverage evidence in passing.",
+                comments=(),
+                provider="openai-compatible",
+                review_status="incomplete",
+            ),
+            policy="auto-approve",
+        )
+        self.assertIn("did not establish complete evidence", incidental.summary)
+        exact = check_outcome_for_result(
+            ReviewResult(
+                summary=MALFORMED_COVERAGE_EVIDENCE_SUMMARY,
+                comments=(),
+                provider="openai-compatible",
+                review_status="incomplete",
+            ),
+            policy="auto-approve",
+        )
+        self.assertEqual(exact.summary, MALFORMED_COVERAGE_EVIDENCE_SUMMARY)
+        self.assertTrue(
+            _is_malformed_coverage_evidence(
+                ReviewInputError("coverage files must be unique")
+            )
+        )
+        self.assertFalse(
+            _is_malformed_coverage_evidence(
+                ReviewInputError(
+                    "review source_context_coverage must be a SourceContextCoverage"
+                )
+            )
+        )
+        self.assertFalse(
+            _is_malformed_coverage_evidence(
+                ReviewInputError(
+                    "coverage_mode must be full, incremental, or fallback-full"
+                )
+            )
+        )
+        malformed_result, malformed_envelope, _, _ = (
+            _reconstruct_review_envelope_details(
+                (
+                    {
+                        "_v6_review_envelope": V6_REVIEW_ENVELOPE_VERSION,
+                        "review_body": "Saved review.",
+                        "review_summary": "Saved review.",
+                        "provider": "openai-compatible",
+                        "review_status": "partial",
+                        "coverage": {"schema_version": "nope"},
+                    },
+                )
+            )
+        )
+        self.assertFalse(malformed_envelope)
+        self.assertEqual(malformed_result.summary, MALFORMED_COVERAGE_EVIDENCE_SUMMARY)
+        mode_result, mode_envelope, _, _ = _reconstruct_review_envelope_details(
+            (
+                {
+                    "_v6_review_envelope": V6_REVIEW_ENVELOPE_VERSION,
+                    "review_body": "Saved review.",
+                    "review_summary": "Saved review.",
+                    "provider": "openai-compatible",
+                    "review_status": "partial",
+                    "coverage_mode": "sideways",
+                },
+            )
+        )
+        self.assertFalse(mode_envelope)
+        self.assertEqual(mode_result.summary, "Review incomplete.")
+
+    def test_malformed_hunk_ids_and_short_batch_results_fail_closed(self) -> None:
+        """Malformed hunk_ids fail closed and short batch_results stay incomplete."""
+
+        left = "src/left.py#h1"
+        right = "src/right.py#h1"
+        for bad_hunk_ids in (["ok", 1], ["ok", ""], "not-a-sequence"):
+            malformed_inventory = (
+                {
+                    "path": "src/left.py",
+                    "status": "modified",
+                    "disposition": "text",
+                    "reason": "compare_reconciled",
+                    "hunk_ids": bad_hunk_ids,
+                },
+            )
+            with self.assertRaises(ReviewInputError):
+                build_authenticated_coverage_manifest(
+                    inventory=malformed_inventory,
+                    reviewed_unit_ids=("ok",),
+                )
+            malformed_sha = canonical_sha256(
+                tuple(dict(row) for row in malformed_inventory)
+            )
+            malformed_plan = BatchPlanRecord(
+                record_id="plan-bad",
+                operation_id="op-bad",
+                base_sha="a" * 40,
+                merge_base_sha="a" * 40,
+                pr_head_sha="c" * 40,
+                inventory_sha256=malformed_sha,
+                policy_digest="b" * 64,
+                configuration_digest="d" * 64,
+                max_provider_calls=4,
+                batches=({"batch_id": "b1", "primary_hunk_ids": ["ok"]},),
+            )
+            malformed_plan_sha = canonical_sha256(record_to_dict(malformed_plan))
+            self.assertIsNone(
+                restore_coverage_from_authenticated_records(
+                    file_inventory=malformed_inventory,
+                    inventory_sha256=malformed_sha,
+                    plans=(malformed_plan,),
+                    outputs=(
+                        BatchOutputRecord(
+                            record_id="out-bad",
+                            operation_id="op-bad",
+                            batch_id="b1",
+                            plan_sha256=malformed_plan_sha,
+                            hunk_ids_reviewed=("ok",),
+                            findings=(),
+                            summary="Batch reviewed",
+                            provider="openai-compatible",
+                            model="gpt-4o-mini",
+                            review_status="complete",
+                            provider_calls=1,
+                        ),
+                    ),
+                )
+            )
+
+        inventory = (
+            {
+                "path": "src/left.py",
+                "status": "modified",
+                "disposition": "text",
+                "reason": "compare_reconciled",
+                "hunk_ids": [left],
+            },
+            {
+                "path": "src/right.py",
+                "status": "modified",
+                "disposition": "text",
+                "reason": "compare_reconciled",
+                "hunk_ids": [right],
+            },
+            {
+                "path": "assets/logo.gif",
+                "status": "binary",
+                "disposition": "binary",
+                "reason": "binary_blob",
+                "hunk_ids": [],
+            },
+        )
+        context = SimpleNamespace(
+            planned_batches=(
+                SimpleNamespace(
+                    batch_id="b-left",
+                    paths=("src/left.py",),
+                    alias_paths=(),
+                    diff_text="@@ -1 +1 @@\n+a\n",
+                    primary_hunk_ids=(left,),
+                    parent_hunk_ids=(left,),
+                ),
+                SimpleNamespace(
+                    batch_id="b-right",
+                    paths=("src/right.py",),
+                    alias_paths=(),
+                    diff_text="@@ -1 +1 @@\n+b\n",
+                    primary_hunk_ids=(right,),
+                    parent_hunk_ids=(right,),
+                ),
+            ),
+            inventory=inventory,
+            sub_hunks_by_parent={},
+            non_text_changes=inventory[2:],
+            service=SimpleNamespace(limits=None),
+            review_quality="standard",
+            review_mode="enforcing",
+            provider_name="openai-compatible",
+            model_name="gpt-4o-mini",
+            has_unsupported=True,
+        )
+        partial_result = ReviewResult(
+            summary="Partial review.",
+            comments=(),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="partial",
+        )
+        batch_ok = ReviewResult(
+            summary="Reviewed left.",
+            comments=(),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+        )
+        attached = _attach_authenticated_coverage(
+            partial_result,
+            context,  # type: ignore[arg-type]
+            (batch_ok,),
+        )
+        assert attached.coverage is not None
+        self.assertFalse(attached.coverage_only_partial)
+        by_path = {row.path: row for row in attached.coverage.files}
+        self.assertEqual(by_path["src/left.py"].outcome, "reviewed")
+        self.assertEqual(by_path["src/right.py"].outcome, "partially-reviewed")
+        self.assertEqual(
+            check_outcome_for_result(
+                attached,
+                policy="auto-approve",
+                mixed_coverage_satisfied=False,
+            ).conclusion,
+            "action_required",
+        )
+
+        too_many = _attach_authenticated_coverage(
+            partial_result,
+            context,  # type: ignore[arg-type]
+            (batch_ok, batch_ok, batch_ok),
+        )
+        self.assertIsNone(too_many.coverage)
+        self.assertFalse(too_many.coverage_only_partial)
+
+        with self.assertRaises(V6FreshAnalysisError) as err:
+            _merge_and_admit_batch_results(
+                context,  # type: ignore[arg-type]
+                (batch_ok,),
+            )
+        self.assertEqual(err.exception.diagnostic, "v6_batch_incomplete_coverage")
+
+        for bad_parents in (("src/left.py#h1", 123), ("#h1",), ("src/left.py",)):
+            with self.assertRaises(ReviewInputError):
+                build_authenticated_coverage_manifest(
+                    inventory=inventory[:1],
+                    reviewed_unit_ids=(left,),
+                    batch_parent_hunk_ids=bad_parents,  # type: ignore[arg-type]
+                )
+
+        valid_sha = canonical_sha256(tuple(dict(row) for row in inventory[:1]))
+        dup_plan = BatchPlanRecord(
+            record_id="plan-dup",
+            operation_id="op-dup",
+            base_sha="a" * 40,
+            merge_base_sha="a" * 40,
+            pr_head_sha="c" * 40,
+            inventory_sha256=valid_sha,
+            policy_digest="b" * 64,
+            configuration_digest="d" * 64,
+            max_provider_calls=4,
+            batches=({"batch_id": "b1", "primary_hunk_ids": [left, left]},),
+        )
+        dup_plan_sha = canonical_sha256(record_to_dict(dup_plan))
+        self.assertIsNone(
+            restore_coverage_from_authenticated_records(
+                file_inventory=inventory[:1],
+                inventory_sha256=valid_sha,
+                plans=(dup_plan,),
+                outputs=(
+                    BatchOutputRecord(
+                        record_id="out-dup",
+                        operation_id="op-dup",
+                        batch_id="b1",
+                        plan_sha256=dup_plan_sha,
+                        hunk_ids_reviewed=(left,),
+                        findings=(),
+                        summary="Batch reviewed",
+                        provider="openai-compatible",
+                        model="gpt-4o-mini",
+                        review_status="complete",
+                        provider_calls=1,
+                    ),
+                ),
+            )
+        )
+        mismatched_op_plan = BatchPlanRecord(
+            record_id="plan-op",
+            operation_id="op-expected",
+            base_sha="a" * 40,
+            merge_base_sha="a" * 40,
+            pr_head_sha="c" * 40,
+            inventory_sha256=valid_sha,
+            policy_digest="b" * 64,
+            configuration_digest="d" * 64,
+            max_provider_calls=4,
+            batches=({"batch_id": "b1", "primary_hunk_ids": [left]},),
+        )
+        mismatched_op_plan_sha = canonical_sha256(record_to_dict(mismatched_op_plan))
+        self.assertIsNone(
+            restore_coverage_from_authenticated_records(
+                file_inventory=inventory[:1],
+                inventory_sha256=valid_sha,
+                plans=(mismatched_op_plan,),
+                outputs=(
+                    BatchOutputRecord(
+                        record_id="out-other-op",
+                        operation_id="op-other",
+                        batch_id="b1",
+                        plan_sha256=mismatched_op_plan_sha,
+                        hunk_ids_reviewed=(left,),
+                        findings=(),
+                        summary="Batch reviewed",
+                        provider="openai-compatible",
+                        model="gpt-4o-mini",
+                        review_status="complete",
+                        provider_calls=1,
+                    ),
+                ),
+            )
+        )
+
+    def test_compare_ordinals_use_the_per_file_batch_hunk_ids(self) -> None:
+        """A later file's Compare hunk index is not the batch's per-file index."""
+
+        batch_a = "src/a.py#h1:1,2+1,4:71cf2c7b8fb5ff00"
+        compare_b = "src/b.py#h2:1,2+1,4:0d30eb56a439e19d"
+        batch_b = "src/b.py#h1:1,2+1,4:03166b19de789fe4"
+        inventory = (
+            {
+                "path": "src/a.py",
+                "disposition": "text",
+                "hunk_ids": [batch_a],
+            },
+            {
+                "path": "src/b.py",
+                "disposition": "text",
+                "hunk_ids": [compare_b],
+            },
+        )
+        unaligned = build_authenticated_coverage_manifest(
+            inventory=inventory,
+            reviewed_unit_ids=(batch_a, batch_b),
+        )
+        assert unaligned is not None
+        self.assertEqual(unaligned.files[1].outcome, "partially-reviewed")
+        aligned = build_authenticated_coverage_manifest(
+            inventory=inventory,
+            reviewed_unit_ids=(batch_a, batch_b),
+            batch_parent_hunk_ids=(batch_a, batch_b),
+        )
+        assert aligned is not None
+        self.assertTrue(aligned.fully_reviewed)
+        mismatched = build_authenticated_coverage_manifest(
+            inventory=(
+                {
+                    "path": "src/b.py",
+                    "disposition": "text",
+                    "hunk_ids": [compare_b, "src/b.py#h3:5,1+5,1:cccccccccccccccc"],
+                },
+            ),
+            reviewed_unit_ids=(batch_b,),
+            batch_parent_hunk_ids=(batch_b,),
+        )
+        assert mismatched is not None
+        self.assertEqual(mismatched.files[0].outcome, "partially-reviewed")
+        parent = "src/b.py#h1:1,2+1,4:aaaaaaaaaaaaaaaa"
+        fragment = f"{parent}#s1"
+        split = build_authenticated_coverage_manifest(
+            inventory=(
+                {
+                    "path": "src/b.py",
+                    "disposition": "text",
+                    "hunk_ids": ["src/b.py#h2:1,2+1,4:bbbbbbbbbbbbbbbb"],
+                },
+            ),
+            reviewed_unit_ids=(fragment,),
+            sub_hunks_by_parent={parent: (fragment,)},
+            batch_parent_hunk_ids=(parent,),
+        )
+        assert split is not None
+        self.assertEqual(split.files[0].outcome, "reviewed")
+
+    def test_incident_scale_coverage_survives_multipart_reload(self) -> None:
+        """Three batches, 69 text files, 392 hunks, and three binaries round-trip."""
+
+        file_count = 69
+        hunk_count = 392
+        base_count, remainder = divmod(hunk_count, file_count)
+        inventory: list[dict[str, Any]] = []
+        hunk_ids: list[str] = []
+        for file_index in range(file_count):
+            count = base_count + (1 if file_index < remainder else 0)
+            path = f"src/file_{file_index:02d}.py"
+            ids = [f"{path}#h{hunk_index}" for hunk_index in range(count)]
+            hunk_ids.extend(ids)
+            inventory.append(
+                {
+                    "path": path,
+                    "status": "modified",
+                    "disposition": "text",
+                    "reason": "compare_reconciled",
+                    "hunk_ids": ids,
+                }
+            )
+        for binary_index in range(3):
+            inventory.append(
+                {
+                    "path": f"assets/clip_{binary_index}.gif",
+                    "status": "binary",
+                    "disposition": "binary",
+                    "reason": "binary_blob",
+                    "hunk_ids": [],
+                }
+            )
+        self.assertEqual(len(hunk_ids), hunk_count)
+        bounds = (0, 130, 261, hunk_count)
+        batches = [hunk_ids[bounds[index] : bounds[index + 1]] for index in range(3)]
+        reviewed = [hunk_id for batch in batches for hunk_id in batch]
+        fragments = {hunk_id: (hunk_id,) for hunk_id in hunk_ids}
+        coverage = build_authenticated_coverage_manifest(
+            inventory=inventory,
+            reviewed_unit_ids=reviewed,
+            sub_hunks_by_parent=fragments,
+            non_text_changes=inventory[-3:],
+        )
+        assert coverage is not None
+        self.assertTrue(coverage.enumeration_complete)
+        self.assertFalse(coverage.fully_reviewed)
+        self.assertEqual(
+            [entry.outcome for entry in coverage.files[:file_count]],
+            ["reviewed"] * file_count,
+        )
+        self.assertEqual(
+            [(entry.outcome, entry.reason) for entry in coverage.files[file_count:]],
+            [("unsupported", "binary")] * 3,
+        )
+        self.assertEqual(len(coverage.hunks), hunk_count)
+        self.assertTrue(all(entry.outcome == "reviewed" for entry in coverage.hunks))
+        self.assertTrue(coverage_only_binary(coverage))
+        before = coverage.to_dict()
+
+        result = ReviewResult(
+            summary="Text reviewed; three binaries remain.",
+            comments=(),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="partial",
+            coverage=coverage,
+            coverage_only_partial=True,
+        )
+        payload, _digests = _review_result_to_unresolved_payload(
+            result,
+            diff_sha256="e" * 64,
+            file_inventory=inventory,
+        )
+        self.assertEqual(payload[0]["coverage"], before)
+        binding = {
+            "repository": "example/widget",
+            "repository_id": 1,
+            "pull_request": 7,
+            "base_sha": "a" * 40,
+            "head_sha": "b" * 40,
+            "policy_digest": "c" * 64,
+            "configuration_digest": "d" * 64,
+            "generation": 1,
+            "producer": "github-bot:424242",
+            "purpose": "evidence",
+            "schema_version": "1.0",
+        }
+        document = {
+            "envelope": payload[0]["coverage"],
+            "unit_proofs": [
+                hashlib.sha256(f"proof-{hunk_id}".encode()).hexdigest()
+                for hunk_id in hunk_ids
+            ],
+            # Unique bytes force the real partition codec past one part.
+            "entropy": random.Random(392).randbytes(80_000).hex(),
+        }
+        parts = partition_evidence(document, binding=binding, item_count=1)
+        self.assertGreater(len(parts), 1)
+        store = {
+            hashlib.sha256(canonical_bytes(part)).hexdigest(): part for part in parts
+        }
+        manifest = evidence_manifest(
+            document,
+            binding=binding,
+            item_count=1,
+            parts=parts,
+            storage_ids=tuple(store),
+        )
+
+        def read(store_view: dict[str, dict[str, object]]) -> object:
+            budget = EvidenceReadBudget()
+
+            def reader(identity: str) -> AuthenticatedPart:
+                budget.consume()
+                if identity not in store_view:
+                    raise ReviewInputError(f"missing result part {identity!r}")
+                return AuthenticatedPart(store_view[identity], binding["producer"])
+
+            return read_partitioned_evidence(
+                manifest,
+                reader=reader,
+                expected_binding=binding,
+                budget=budget,
+            )
+
+        restored = read(store)
+        assert isinstance(restored, dict)
+        self.assertEqual(restored["envelope"], before)
+        missing_store = dict(store)
+        missing_store.pop(next(iter(missing_store)))
+        with self.assertRaises(ReviewInputError) as missing_part:
+            read(missing_store)
+        self.assertIn("missing", str(missing_part.exception).lower())
+        mutated = dict(store)
+        key = next(iter(mutated))
+        broken = dict(mutated[key])
+        broken["data"] = "aaaa"
+        mutated[key] = broken
+        with self.assertRaises(ReviewInputError):
+            read(mutated)
+
+        omitted = hunk_ids[-1]
+        partial = build_authenticated_coverage_manifest(
+            inventory=inventory,
+            reviewed_unit_ids=[hunk_id for hunk_id in reviewed if hunk_id != omitted],
+            sub_hunks_by_parent=fragments,
+            non_text_changes=inventory[-3:],
+        )
+        assert partial is not None
+        self.assertFalse(coverage_only_binary(partial))
+        gap_file = next(
+            entry for entry in partial.files if entry.path == "src/file_68.py"
+        )
+        self.assertNotEqual(gap_file.outcome, "reviewed")
+        self.assertEqual(gap_file.reason, "incomplete-enumeration")
+        gap_result = replace(
+            result,
+            coverage=partial,
+            coverage_only_partial=False,
+        )
+        gap_payload, _gap_digests = _review_result_to_unresolved_payload(
+            gap_result,
+            diff_sha256="e" * 64,
+            file_inventory=inventory,
+        )
+        github = _FakeGitHub()
+        github.head_sha = "b" * 40
+        client, _, _ = github.client()
+        outcome = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_args: None),
+            dual_client=client,
+            owner=POST_OWNER,
+            repo=POST_REPO,
+            repository_id=POST_REPO_ID,
+            pull_request=POST_PR_NUMBER,
+            head_sha="b" * 40,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-scale",
+                pr_head_sha="b" * 40,
+                receipt=_receipt("op-scale"),
+                github_effect_id=7001,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=gap_payload,
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=POST_APP_ID,
+            expected_bot_login=POST_BOT_LOGIN,
+            expected_bot_user_id=POST_BOT_USER_ID,
+            maintainer_state=V6MaintainerState(
+                head_sha="b" * 40,
+                accepted_media=("b" * 40,),
+            ),
+        )
+        self.assertEqual(outcome.check_conclusion, "action_required")
+        self.assertIsNone(outcome.approval_review_id)
+        self.assertEqual(github.reviews, [])
+        self.assertIn("src/file_68.py", github.check_runs[-1]["output"]["summary"])
 
     def test_gap10_wires_decision_provider_configuration_and_generated_mirrors(
         self,

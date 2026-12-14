@@ -21,10 +21,12 @@ from review_sensei.disposition import (
     parse_maintainer_command,
 )
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
+from review_sensei.human_file_review import coverage_only_binary
 from review_sensei.models import DEFAULT_REVIEW_LIMITS, ReviewComment
 from review_sensei.presentation import escape_markdown_text, sanitize_finding_markdown
 
 from .review_guidance import unsupported_hunk_guidance
+from .v6_coverage_evidence import restore_coverage_from_authenticated_records
 from .v6_credential_matrix import (
     WORKFLOW_READ_ONLY_SCOPES,
     CredentialKind,
@@ -1551,6 +1553,78 @@ def _collect_ledger_snapshot(
     )
 
 
+def _latest_saved_envelope(
+    snapshot: _LedgerHeadSnapshot,
+) -> Mapping[str, Any] | None:
+    for record in reversed(snapshot.unresolved_records):
+        for entry in reversed(record.findings_payload):
+            if isinstance(entry, Mapping) and entry.get("_v6_review_envelope"):
+                return entry
+    return None
+
+
+def _approval_evidence_lines(
+    snapshot: _LedgerHeadSnapshot,
+    *,
+    batches_finished: bool,
+    remaining_files: Sequence[str],
+    media_accepted: bool,
+) -> list[str]:
+    """Distinguish finished batches from approval eligibility."""
+
+    if not batches_finished:
+        return []
+    if remaining_files:
+        return [
+            "- **Approval**: withheld. Finished batches do not establish approval while listed files remain."
+        ]
+    envelope = _latest_saved_envelope(snapshot)
+    if (
+        not media_accepted
+        or not isinstance(envelope, Mapping)
+        or envelope.get("review_status") != "partial"
+        or envelope.get("coverage") is not None
+        or envelope.get("persistence_status") is not None
+    ):
+        return []
+    inventory = envelope.get("file_inventory")
+    restored = None
+    if (
+        isinstance(inventory, list)
+        and snapshot.inventory_sha256
+        and snapshot.batch_plans
+    ):
+        restored = restore_coverage_from_authenticated_records(
+            file_inventory=inventory,
+            inventory_sha256=snapshot.inventory_sha256,
+            plans=tuple(
+                plan
+                for plan in snapshot.batch_plans
+                if plan.inventory_sha256 == snapshot.inventory_sha256
+            ),
+            outputs=snapshot.batch_outputs,
+        )
+    if restored is not None and coverage_only_binary(restored):
+        return [
+            "- **Approval**: withheld until replay. Authenticated batch records prove file and hunk coverage. Comment `@reviewsensei verify` to replay this head. That replay does not start a model call."
+        ]
+    if restored is not None:
+        missing = [
+            entry.path for entry in restored.files if entry.outcome != "reviewed"
+        ]
+        listed = ", ".join(f"`{escape_markdown_text(path)}`" for path in missing[:10])
+        extra = f" (+{len(missing) - 10} more)" if len(missing) > 10 else ""
+        return [
+            "- **Approval**: All batches finished. Media confirmation recorded. "
+            "Approval withheld because authenticated batch records do not prove "
+            f"file and hunk coverage for {listed}{extra}. "
+            "Comment `@reviewsensei rescan` for an authorized fresh review."
+        ]
+    return [
+        "- **Approval**: All batches finished. Media confirmation recorded. Approval withheld because the saved review lacks file and hunk coverage evidence. Comment `@reviewsensei rescan` for an authorized fresh review. `@reviewsensei verify` only replays a review that already has file and hunk coverage."
+    ]
+
+
 def _format_status_reply(
     *,
     snapshot: _LedgerHeadSnapshot,
@@ -1689,6 +1763,15 @@ def _format_status_reply(
             else "none"
         )
         lines.append(f"- **Remaining files**: {rem_files_text}")
+        lines.extend(
+            _approval_evidence_lines(
+                snapshot,
+                batches_finished=total_batches > 0
+                and completed_batches == total_batches,
+                remaining_files=remaining_files,
+                media_accepted=media_acc,
+            )
+        )
     elif (
         snapshot.non_text_changes is None
         and snapshot.review_statuses
