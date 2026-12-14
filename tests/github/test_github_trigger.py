@@ -813,12 +813,16 @@ class InlineCallerResolverTests(unittest.TestCase):
         }
         # Preserve each raw handle in the snapshot. Rewriting actual bodies to
         # @sensei would conceal which alias introduced an unexpected shape.
-        expected = legacy_expected | {
-            body.replace("@sensei", alias)
-            for body in legacy_expected
-            if "@sensei" in body
-            for alias in ("@reviewsensei", "@ReviewSensei", "@REVIEWSENSEI")
-        }
+        expected = (
+            legacy_expected
+            | {
+                body.replace("@sensei", alias)
+                for body in legacy_expected
+                if "@sensei" in body
+                for alias in ("@reviewsensei", "@ReviewSensei", "@REVIEWSENSEI")
+            }
+            | {'@reviewsensei override RS-ABCDEF --reason ""'}
+        )
         self.assertEqual(over_accepted, expected)
 
     def test_command_corpus_covers_every_maintainer_action(self):
@@ -854,6 +858,7 @@ class InlineCallerResolverTests(unittest.TestCase):
             {
                 "deploy/cloudflare/fixtures/merge-focused-v4-caller.yml",
                 "deploy/cloudflare/fixtures/released-v5-keyword-rescan-caller.yml",
+                "deploy/cloudflare/fixtures/released-v5-pre-override-reason-caller.yml",
                 "deploy/cloudflare/fixtures/released-v5-pre-recovery-caller.yml",
                 "deploy/cloudflare/fixtures/sensei-only-v5-caller.yml",
                 "deploy/cloudflare/src/setup-content.ts",
@@ -861,6 +866,7 @@ class InlineCallerResolverTests(unittest.TestCase):
                 "examples/github-actions/review-sensei-review.yml",
                 "packages/python/review-sensei-github/src/review_sensei_github/fixtures/merge-focused-v4-caller.yml",
                 "packages/python/review-sensei-github/src/review_sensei_github/fixtures/released-v5-keyword-rescan-caller.yml",
+                "packages/python/review-sensei-github/src/review_sensei_github/fixtures/released-v5-pre-override-reason-caller.yml",
                 "packages/python/review-sensei-github/src/review_sensei_github/fixtures/released-v5-pre-recovery-caller.yml",
                 "packages/python/review-sensei-github/src/review_sensei_github/fixtures/sensei-only-v5-caller.yml",
                 "packages/python/review-sensei-github/src/review_sensei_github/setup.py",

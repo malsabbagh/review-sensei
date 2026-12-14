@@ -1655,6 +1655,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
     const current = buildV6SetupFiles("v6")[0].content;
     const managedV5 = buildSetupFiles("v5")[0].content;
     for (const [caller, expected] of [
+      [readFileSync(new URL("../fixtures/released-v5-pre-override-reason-caller.yml", import.meta.url), "utf8") + "# customer edit\n", "skipped_unknown_setup"],
       [releasedRunnerSwitchV4WorkflowTemplate("v4"), "skipped_runner_selection_unverified"],
       [releasedRunnerSwitchV4WorkflowTemplate("example-tag"), "skipped_runner_selection_unverified"],
       [releasedRunnerSwitchV4WorkflowTemplate("v4").replace("review-sensei-run.yml@v4", "review-sensei-run.yml@bad..tag"), "skipped_unknown_setup"],

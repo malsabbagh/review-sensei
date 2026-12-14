@@ -10,6 +10,7 @@
 import v6NewInstallCaller from "../fixtures/v6-new-install-caller.yml";
 import senseiOnlyV5CallerFixture from "../fixtures/sensei-only-v5-caller.yml";
 import keywordRescanV5CallerFixture from "../fixtures/released-v5-keyword-rescan-caller.yml";
+import preOverrideReasonV5CallerFixture from "../fixtures/released-v5-pre-override-reason-caller.yml";
 import preRecoveryV5CallerFixture from "../fixtures/released-v5-pre-recovery-caller.yml";
 import {
   historicalV4UninstallBytes,
@@ -806,6 +807,10 @@ export function keywordRescanV5WorkflowTemplate(publicWorkflowTag: string): stri
   return retagFrozenCaller(keywordRescanV5CallerFixture, publicWorkflowTag);
 }
 
+export function preOverrideReasonV5WorkflowTemplate(publicWorkflowTag: string): string {
+  return retagFrozenCaller(preOverrideReasonV5CallerFixture, publicWorkflowTag);
+}
+
 export function preRecoveryV5WorkflowTemplate(publicWorkflowTag: string): string {
   return retagFrozenCaller(preRecoveryV5CallerFixture, publicWorkflowTag);
 }
@@ -1092,7 +1097,7 @@ jobs:
                       print("::error::explicit rescan comment exceeds 4096 UTF-8 bytes", file=sys.stderr)
                       raise SystemExit(1)
                   resolved_head = choose_head(match.group("commit"))
-              elif isinstance(comment_body, str) and len(comment_body.encode("utf-8")) <= 4096 and re.search(r"\A@(?:(?ai:reviewsensei)|sensei)[ \t]+(?:review[ \t]+(?:status|pause|continue|reenroll)|verify|(?:dismiss|defer|accept-risk)[ \t]+[a-f0-9]{16,64}[ \t]+--reason[ \t]+\S[^\r\n]*|(?:review[ \t]+)?accept-coverage-uncertainty[ \t]+--reason[ \t]+\S[^\r\n]*|i[ \t]+reviewed[ \t]+the[ \t]+media[ \t]+files[ \t]+and[ \t]+i[ \t]+approve|override[ \t]+(?:(?:rs-)?[a-f0-9]{6,64})(?:(?:[ \t]*,[ \t]*|[ \t]+)(?:rs-)?[a-f0-9]{6,64}){0,9}(?:[ \t]+acceptable[ \t]+risk)?|(?:(?:rs-)?[a-f0-9]{6,64})(?:(?:[ \t]*,[ \t]*|[ \t]+)(?:rs-)?[a-f0-9]{6,64}){0,9}[ \t]+(?:is|are)[ \t]+acceptable[ \t]+risk)[ \t\r\n]*\Z", comment_body, re.IGNORECASE):
+              elif isinstance(comment_body, str) and len(comment_body.encode("utf-8")) <= 4096 and re.search(r"\A@(?:(?ai:reviewsensei)|sensei)[ \t]+(?:review[ \t]+(?:status|pause|continue|reenroll)|verify|(?:dismiss|defer|accept-risk)[ \t]+[a-f0-9]{16,64}[ \t]+--reason[ \t]+\S[^\r\n]*|(?:review[ \t]+)?accept-coverage-uncertainty[ \t]+--reason[ \t]+\S[^\r\n]*|i[ \t]+reviewed[ \t]+the[ \t]+media[ \t]+files[ \t]+and[ \t]+i[ \t]+approve|override[ \t]+(?:(?:rs-)?[a-f0-9]{6,64})(?:(?:[ \t]*,[ \t]*|[ \t]+)(?:rs-)?[a-f0-9]{6,64}){0,9}(?:[ \t]+acceptable[ \t]+risk)?(?:[ \t]+--reason[ \t]+\S[^\r\n]*)?|(?:(?:rs-)?[a-f0-9]{6,64})(?:(?:[ \t]*,[ \t]*|[ \t]+)(?:rs-)?[a-f0-9]{6,64}){0,9}[ \t]+(?:is|are)[ \t]+acceptable[ \t]+risk)[ \t\r\n]*\Z", comment_body, re.IGNORECASE):
                   operation = "command"
               else:
                   operation = "reply"

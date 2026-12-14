@@ -36,7 +36,7 @@ _MAINTAINER_COMMAND = re.compile(
     r"[ \t]+--reason[ \t]+(?P<reason>\S[^\r\n]*)"
     r"|(?:review[ \t]+)?accept-coverage-uncertainty[ \t]+--reason[ \t]+(?P<coverage_reason>\S[^\r\n]*)"
     r"|i[ \t]+reviewed[ \t]+the[ \t]+media[ \t]+files[ \t]+and[ \t]+i[ \t]+approve"
-    r"|override[ \t]+(?:(?:rs-)?[a-f0-9]{6,64})(?:(?:[ \t]*,[ \t]*|[ \t]+)(?:rs-)?[a-f0-9]{6,64}){0,9}(?:[ \t]+acceptable[ \t]+risk)?"
+    r"|override[ \t]+(?:(?:rs-)?[a-f0-9]{6,64})(?:(?:[ \t]*,[ \t]*|[ \t]+)(?:rs-)?[a-f0-9]{6,64}){0,9}(?:[ \t]+acceptable[ \t]+risk)?(?:[ \t]+--reason[ \t]+(?P<override_reason>[^ \t\r\n][^\r\n]*))?"
     r"|(?:(?:rs-)?[a-f0-9]{6,64})(?:(?:[ \t]*,[ \t]*|[ \t]+)(?:rs-)?[a-f0-9]{6,64}){0,9}[ \t]+(?:is|are)[ \t]+acceptable[ \t]+risk"
     r")\Z",
     re.IGNORECASE,
@@ -134,10 +134,14 @@ def _is_maintainer_command(body: object) -> bool:
     match = _MAINTAINER_COMMAND.fullmatch(remainder)
     if match is None:
         return False
-    reason = match.group("reason") or match.group("coverage_reason")
+    reason = (
+        match.group("reason")
+        or match.group("coverage_reason")
+        or match.group("override_reason")
+    )
     if reason is None:
         return True
-    normalized = reason.strip(" \t\r\n").strip('"').strip("'").strip(" \t\r\n")
+    normalized = reason.strip(" \t\r\n").strip("\"'").strip(" \t\r\n")
     return (
         bool(normalized)
         and len(normalized.encode("utf-8")) <= 512

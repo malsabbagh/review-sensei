@@ -445,6 +445,153 @@ def _make_origin_provenance(
 
 
 class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
+    def test_inline_decision_limit_pauses_only_unpaid_verification(self) -> None:
+        from review_sensei_github.v6_deferred_decision import (
+            replay_prior_deferred_checkpoints,
+        )
+
+        from review_sensei.outcomes import ResourceBudgetTracker
+        from review_sensei.review_decision import run_decisions
+
+        class Verifier(_DummyReviewProvider):
+            def complete(self, request):
+                consume_transport(self.encode_request(request), request.timeout_seconds)
+                answer = super().complete(request)
+                # The first verifier was paid, but returned invalid JSON.
+                return replace(answer, text="bad") if len(self.calls) == 1 else answer
+
+        # Two separate Decisions and one verifier fit within this batch.
+        # The PR-wide allowance is not exhausted.
+        settings = _decision_settings(max_calls=3)
+        clef = _RecordingClefAdapter(settings, next_choice="verify_further")
+        verifier = Verifier()
+        service = ReviewService(
+            verifier,
+            stages=(Stage("review", "Review {diff}", ("summary", "comments")),),
+            budget=ResourceBudget.create(max_provider_calls=64, max_prompt_bytes=4000),
+            decision_provider=clef,
+            decision_configuration=settings,
+        )
+        ctx, plan = _build_two_batch_split_context(service=service)
+        batch = ctx.planned_batches[0]
+        first = run_decisions(
+            ReviewRequest(
+                diff=batch.diff_text,
+                repository="o/r",
+                pull_request_number=699,
+                base_sha=ctx.merge_base_sha,
+                head_sha=ctx.head_sha,
+                decision_whole_diff_paths=(),
+            ),
+            ReviewResult(
+                "First",
+                tuple(
+                    ReviewComment(
+                        path=batch.paths[0],
+                        side="RIGHT",
+                        line=line,
+                        body=f"Check line {line}.",
+                        blocking=False,
+                    )
+                    for line in (2, 42)
+                ),
+                "cloud-ollama",
+                review_status="complete",
+            ),
+            provider=clef,
+            review_provider=verifier,
+            settings=settings,
+            tracker=ResourceBudgetTracker(service.budget, monotonic=lambda: 1000.0),
+            wall_clock_ms=lambda: 1_000_000,
+            outer_deadline_ms=1_600_000,
+        )
+        self.assertEqual((len(clef.requests), len(verifier.calls)), (2, 1))
+        self.assertEqual(first.decision_pass["calls"], 3)
+        rows = first.decision_pass["candidates"]
+        self.assertEqual([r["verification"] for r in rows], ["unavailable"] * 2)
+        results = (
+            first,
+            ReviewResult("Second", (), "cloud-ollama", review_status="complete"),
+        )
+        outputs = {
+            b.batch_id: BatchOutputRecord(
+                record_id=f"out:{b.batch_id}",
+                operation_id="op-inline",
+                batch_id=b.batch_id,
+                plan_sha256=plan,
+                hunk_ids_reviewed=b.primary_hunk_ids,
+                findings=tuple(serialize_v6_finding(c) for c in result.comments),
+                summary=result.summary,
+                provider=result.provider,
+                review_status=result.review_status,
+                decision_pass=result.decision_pass,
+            )
+            for b, result in zip(ctx.planned_batches, results, strict=True)
+        }
+        origin = build_deferred_origin_record(
+            plan_sha256=plan,
+            context=ctx,
+            settings=settings,
+            operation_id="op-inline",
+            batch_id=batch.batch_id,
+            batch_result=first,
+            output_record=outputs[batch.batch_id],
+        )
+        self.assertIsNotNone(origin)
+        parts = [origin]
+
+        def run(op, source, records, *, reset=False):
+            return run_deferred_decision_pass(
+                context=ctx,
+                plan_sha256=plan,
+                operation_id=op,
+                batch_results=source,
+                outputs_by_id=outputs,
+                remaining_review_calls=40,
+                verify_deadline_ms=1_900_000,
+                now_fn=lambda: 1002.0,
+                existing_parts=records,
+                persist_part=lambda p: records.append(p) or len(records),
+                primary_usage=BatchUsage(provider_calls=5, decision_api_calls=2),
+                reset_window_allowance=reset,
+            )
+
+        initial = run("op-inline", results, parts)
+        self.assertEqual(initial.new_calls, 0)
+        self.assertEqual([p.part_payload["kind"] for p in parts], ["origin", "window"])
+        self.assertEqual(initial.hold_blocker, "v6_deferred_decision_budget_exhausted")
+        self.assertEqual(initial.hold_missing_evidence, (parts[-1].record_id,))
+        self.assertIsNone(run("op-inline", results, parts).hold_blocker)
+        recovered = replay_prior_deferred_checkpoints(
+            context=ctx,
+            plan_sha256=plan,
+            operation_id="op-inline",
+            batch_results=results,
+            outputs_by_id=outputs,
+            existing_parts=parts,
+            now_fn=lambda: 1002.0,
+        )
+        self.assertIsNone(recovered.hold_blocker)
+        self.assertEqual(recovered.new_calls, 0)
+        continued = run("op-grant", recovered.batch_results, [], reset=True)
+        self.assertEqual((continued.new_calls, continued.primary_calls), (1, 1))
+        self.assertEqual(len(clef.requests), 2)
+        self.assertEqual(
+            [
+                [c["candidate_id"] for c in json.loads(r.prompt)["candidates"]]
+                for r in verifier.calls
+            ],
+            [["c0000"], ["c0001"]],
+        )
+        receipt = continued.batch_results[0].decision_pass
+        self.assertEqual(receipt["calls"], 4)
+        self.assertEqual(
+            [r["verification"] for r in receipt["candidates"]],
+            ["unavailable", "supported"],
+        )
+        self.assertEqual(receipt["status"], "incomplete")
+        self.assertIsNone(continued.hold_blocker)
+
     def test_pr651_cases_under_real_allowances_and_budgeted_deferred_dispatch(
         self,
     ) -> None:
@@ -1732,6 +1879,12 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
 
     def test_v6_recovery_engine_end_to_end_deferred_pass_and_restart(self) -> None:
         """Full V6RecoveryEngine restart test preserving findings, reasons, and charges through publication."""
+        self._exercise_deferred_restart(review_remaining=False)
+
+    def test_review_remaining_reuses_retained_evidence_across_plan_ids(self) -> None:
+        self._exercise_deferred_restart(review_remaining=True)
+
+    def _exercise_deferred_restart(self, *, review_remaining: bool) -> None:
         settings = _decision_settings()
         clef = _RecordingClefAdapter(settings)
         rev = _DummyReviewProvider()
@@ -1922,10 +2075,35 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             configuration_digest=ctx.configuration_digest,
             fresh_analysis_context_loader=lambda: ctx,
         )
+        if review_remaining:
+            # All primary outputs and the origin survived, but the writer
+            # stopped before opening its deferred window. A new operation
+            # has a different plan record ID for the very same partition.
+            op_id = f"v6:{REPO_ID}:{PR_NUMBER}:remaining:9002"
+            req = replace(
+                req,
+                operation_id=op_id,
+                generation=2,
+                event=GitHubEventKind.ISSUE_COMMENT,
+                review_remaining=True,
+                ownership_proof=replace(
+                    proof, operation_id=op_id, writer_epoch=2, run_id=9002
+                ),
+                owner_marker=replace(
+                    _make_owner_record(
+                        slot_key=slot_key,
+                        operation_id=op_id,
+                        generation=2,
+                        lease_epoch=2,
+                        pr_head_sha=HEAD_A,
+                    ),
+                    acquired_at="2026-12-05T22:23:49+00:00",
+                ),
+            )
         outcome = engine.recover_and_publish(req)
         self.assertIsInstance(outcome, RecoveryCompleted)
         self.assertEqual(len(clef.requests), 1)
-        # Published UnresolvedResultRecord has assessed FILE candidate & total 4 calls (1 + 2 + 1 deferred).
+        # The decision receipt includes the prior call plus the deferred call.
         unresolved = [
             rec
             for c in pr.comments
@@ -2848,6 +3026,668 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
         self.assertEqual(out_tight.new_calls, 1)
         self.assertEqual(len(verification_requests), 1)
         self.assertEqual(out_tight.batch_results[1].decision_pass["status"], "complete")
+
+        # 5) total_input_limit=None never falsely starves Decision API due to primary prompt bytes.
+        non_starved_parts = list(dec_parts_only)
+        verification_requests.clear()
+        out_non_starved = run_deferred_decision_pass(
+            context=ctx_vf,
+            plan_sha256=plan_vf,
+            operation_id="op-verify-binding",
+            batch_results=(b0_res, valid_res),
+            outputs_by_id=None,
+            remaining_review_calls=39,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_007.0,
+            existing_parts=non_starved_parts,
+            persist_part=lambda r: (
+                non_starved_parts.append(r) or len(non_starved_parts)
+            ),
+            total_input_limit=None,
+            primary_usage=BatchUsage(
+                provider_calls=4,
+                input_bytes=200_000,
+                output_bytes=2_000,
+                output_reserved=500,
+            ),
+        )
+        self.assertEqual(out_non_starved.new_calls, 1)
+        self.assertEqual(
+            out_non_starved.batch_results[1].decision_pass["status"], "complete"
+        )
+
+        # 6) verification="unavailable" retries cleanly in a resumed deferred window
+        # on the subsequent operation (with reset_window_allowance=True).
+        retried_parts: list[ReassessmentPartRecord] = []
+        verification_requests.clear()
+        out_retried = run_deferred_decision_pass(
+            context=ctx_vf,
+            plan_sha256=plan_vf,
+            operation_id="op-verify-retry-next",
+            batch_results=out_vfail.batch_results,
+            outputs_by_id=None,
+            remaining_review_calls=39,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_008.0,
+            existing_parts=retried_parts,
+            persist_part=lambda r: retried_parts.append(r) or len(retried_parts),
+            reset_window_allowance=True,
+        )
+        self.assertEqual(out_retried.new_calls, 1)
+        self.assertEqual(
+            out_retried.batch_results[1].decision_pass["status"], "complete"
+        )
+
+        # 7) Large PR resumable pause on Decision budget exhaustion + checkpoint replay.
+        from review_sensei_github.v6_deferred_decision import (
+            replay_prior_deferred_checkpoints,
+        )
+
+        one_call_svc = ReviewService(
+            rev_vf,
+            stages=(Stage("review", "Review {diff}", ("summary", "comments")),),
+            budget=ResourceBudget.create(max_provider_calls=64),
+            decision_provider=clef_vf,
+            decision_configuration=replace(settings, max_calls=1),
+        )
+        ctx_pause, plan_pause = _build_two_batch_split_context(service=one_call_svc)
+        outputs_map = {
+            ctx_pause.planned_batches[0].batch_id: BatchOutputRecord(
+                record_id="out:b0",
+                operation_id="op-pause-prior",
+                batch_id=ctx_pause.planned_batches[0].batch_id,
+                plan_sha256=plan_pause,
+                hunk_ids_reviewed=ctx_pause.planned_batches[0].primary_hunk_ids,
+                findings=(),
+                summary="b0",
+                provider="ollama",
+                review_status="complete",
+                decision_pass=b0_res.decision_pass,
+            ),
+            ctx_pause.planned_batches[1].batch_id: BatchOutputRecord(
+                record_id="out:b1",
+                operation_id="op-pause-prior",
+                batch_id=ctx_pause.planned_batches[1].batch_id,
+                plan_sha256=plan_pause,
+                hunk_ids_reviewed=ctx_pause.planned_batches[1].primary_hunk_ids,
+                findings=(),
+                summary="b1",
+                provider="ollama",
+                review_status="partial",
+                decision_pass=valid_res.decision_pass,
+            ),
+        }
+        pause_parts: list[ReassessmentPartRecord] = []
+        for b, br in zip(ctx_pause.planned_batches, (b0_res, valid_res), strict=True):
+            o_rec = build_deferred_origin_record(
+                plan_sha256=plan_pause,
+                context=ctx_pause,
+                settings=replace(settings, max_calls=1),
+                operation_id="op-pause-prior",
+                batch_id=b.batch_id,
+                batch_result=br,
+                output_record=outputs_map[b.batch_id],
+            )
+            if o_rec is not None:
+                pause_parts.append(o_rec)
+        paused_out = run_deferred_decision_pass(
+            context=ctx_pause,
+            plan_sha256=plan_pause,
+            operation_id="op-pause-prior",
+            batch_results=(b0_res, valid_res),
+            outputs_by_id=outputs_map,
+            remaining_review_calls=0,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_009.0,
+            existing_parts=pause_parts,
+            persist_part=lambda r: pause_parts.append(r) or len(pause_parts),
+        )
+        self.assertEqual(
+            paused_out.hold_blocker, "v6_deferred_decision_budget_exhausted"
+        )
+        self.assertEqual(paused_out.new_calls, 0)
+
+        replayed = replay_prior_deferred_checkpoints(
+            context=ctx_pause,
+            plan_sha256=plan_pause,
+            operation_id="op-pause-prior",
+            batch_results=(b0_res, valid_res),
+            outputs_by_id=outputs_map,
+            existing_parts=pause_parts,
+            now_fn=lambda: 1_009.5,
+        )
+        self.assertIsNone(replayed.hold_blocker)
+        replayed_parts: list[ReassessmentPartRecord] = []
+        resumed_out = run_deferred_decision_pass(
+            context=ctx_vf,
+            plan_sha256=plan_vf,
+            operation_id="op-pause-resumed",
+            batch_results=replayed.batch_results,
+            outputs_by_id=outputs_map,
+            remaining_review_calls=39,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_010.0,
+            existing_parts=replayed_parts,
+            persist_part=lambda r: replayed_parts.append(r) or len(replayed_parts),
+            reset_window_allowance=True,
+        )
+        self.assertIsNone(resumed_out.hold_blocker)
+        self.assertEqual(
+            resumed_out.batch_results[1].decision_pass["status"], "complete"
+        )
+
+        # 8) Blocking #1: reset_window_allowance=True resets pre_calls even when orig_calls == max_calls.
+        # Construct valid_res copy where orig_calls == 1 (== one_call_svc.decision_configuration.max_calls).
+        orig_calls_eq_max_res = replace(
+            valid_res,
+            decision_pass={**valid_res.decision_pass, "calls": 1},
+        )
+        # Keep 40 review calls available in both runs. Without a fresh grant
+        # the already spent Decision call must prevent another dispatch.
+        no_reset_parts = [p for p in pause_parts if p.part_payload["kind"] == "origin"]
+        no_reset = run_deferred_decision_pass(
+            context=ctx_pause,
+            plan_sha256=plan_pause,
+            operation_id="op-pause-prior",
+            batch_results=(b0_res, orig_calls_eq_max_res),
+            outputs_by_id=outputs_map,
+            remaining_review_calls=40,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_011.0,
+            existing_parts=no_reset_parts,
+            persist_part=lambda r: no_reset_parts.append(r) or len(no_reset_parts),
+            reset_window_allowance=False,
+        )
+        self.assertEqual((no_reset.new_calls, no_reset.replayed_calls), (0, 0))
+        self.assertEqual(no_reset.batch_results[1].decision_pass["calls"], 1)
+        self.assertEqual(
+            [p.part_payload["kind"] for p in no_reset_parts], ["origin", "window"]
+        )
+        reset_parts: list[ReassessmentPartRecord] = []
+        reset_out = run_deferred_decision_pass(
+            context=ctx_pause,
+            plan_sha256=plan_pause,
+            operation_id="op-reset-pre-calls",
+            batch_results=(b0_res, orig_calls_eq_max_res),
+            outputs_by_id=outputs_map,
+            remaining_review_calls=40,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_011.0,
+            existing_parts=reset_parts,
+            persist_part=lambda r: reset_parts.append(r) or len(reset_parts),
+            reset_window_allowance=True,
+        )
+        self.assertEqual((reset_out.new_calls, reset_out.replayed_calls), (1, 0))
+        self.assertEqual(
+            reset_out.hold_blocker, "v6_deferred_decision_budget_exhausted"
+        )
+        self.assertEqual(reset_out.batch_results[1].decision_pass["calls"], 2)
+
+        # The receipt accumulates actual spend. A reset replenishes admission
+        # only, never the history of paid calls, bytes, or elapsed time.
+        def assert_charges(previous, result, parts):
+            charges = [
+                p.part_payload["actual_charge"]
+                for p in parts
+                if p.part_payload["kind"] == "outcome"
+            ]
+            for key in (
+                "calls",
+                "input_bytes",
+                "output_bytes",
+                "output_reserved",
+                "elapsed_ms",
+            ):
+                self.assertEqual(
+                    result.batch_results[1].decision_pass[key],
+                    previous[1].decision_pass[key] + sum(c[key] for c in charges),
+                    key,
+                )
+
+        original = (b0_res, orig_calls_eq_max_res)
+        assert_charges(original, no_reset, no_reset_parts)
+        assert_charges(original, reset_out, reset_parts)
+        for markers, clock_used in ((no_reset_parts, 100), (reset_parts, 0)):
+            window = next(
+                p.part_payload["entitlement"]
+                for p in markers
+                if p.part_payload["kind"] == "window"
+            )
+            self.assertEqual(window["orig_elapsed_ms"], clock_used)
+            self.assertEqual(window["review_remaining_calls_at_open"], 40)
+        # Re-reading the same outcomes is neither fresh progress nor a new
+        # reason to create another pause on the same operation.
+        repeat = run_deferred_decision_pass(
+            context=ctx_pause,
+            plan_sha256=plan_pause,
+            operation_id="op-reset-pre-calls",
+            batch_results=original,
+            outputs_by_id=outputs_map,
+            remaining_review_calls=39,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_011.5,
+            existing_parts=reset_parts,
+            persist_part=lambda _: self.fail("unexpected replay write"),
+            reset_window_allowance=True,
+        )
+        self.assertEqual((repeat.new_calls, repeat.replayed_calls), (0, 1))
+        self.assertIsNone(repeat.hold_blocker)
+        assert_charges(original, repeat, reset_parts)
+        self.assertEqual(
+            repeat.batch_results[1].decision_pass,
+            reset_out.batch_results[1].decision_pass,
+        )
+        self.assertEqual(repeat.batch_results[1].decision_pass["status"], "incomplete")
+        # Only verification is still due after a cold replay. Its own fresh
+        # window must not dispatch the paid decision a second time.
+        recovered = replay_prior_deferred_checkpoints(
+            context=ctx_pause,
+            plan_sha256=plan_pause,
+            operation_id="op-reset-pre-calls",
+            batch_results=original,
+            outputs_by_id=outputs_map,
+            existing_parts=reset_parts,
+            now_fn=lambda: 1_011.5,
+            allow_resumed_budget_or_deadline=True,
+        )
+        self.assertIsNone(recovered.hold_blocker)
+        self.assertEqual(
+            recovered.batch_results[1].decision_pass,
+            reset_out.batch_results[1].decision_pass,
+        )
+        verify_parts: list[ReassessmentPartRecord] = []
+        metered_usage = BatchUsage(provider_calls=2, decision_api_calls=0)
+        verified = run_deferred_decision_pass(
+            context=ctx_pause,
+            plan_sha256=plan_pause,
+            operation_id="op-next-verification",
+            batch_results=recovered.batch_results,
+            outputs_by_id=outputs_map,
+            remaining_review_calls=39,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_011.8,
+            existing_parts=verify_parts,
+            persist_part=lambda r: verify_parts.append(r) or len(verify_parts),
+            primary_usage=metered_usage,
+            reset_window_allowance=True,
+        )
+        self.assertIsNone(verified.hold_blocker)
+        self.assertEqual((verified.new_calls, verified.replayed_calls), (1, 0))
+        self.assertEqual(verified.batch_results[1].decision_pass["status"], "complete")
+        self.assertEqual(verified.batch_results[1].decision_pass["calls"], 3)
+        assert_charges(recovered.batch_results, verified, verify_parts)
+        # Restart the primary-metered operation with its paid verifier.
+        # Earlier grants are in the receipt, not this grant's one-call cap.
+        self.assertEqual(verified.primary_calls, 1)
+        retry = run_deferred_decision_pass(
+            context=ctx_pause,
+            plan_sha256=plan_pause,
+            operation_id="op-next-verification",
+            batch_results=recovered.batch_results,
+            outputs_by_id=outputs_map,
+            remaining_review_calls=39,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_011.9,
+            existing_parts=verify_parts,
+            persist_part=lambda _: self.fail("unexpected metered replay write"),
+            primary_usage=metered_usage,
+            reset_window_allowance=True,
+        )
+        self.assertIsNone(retry.hold_blocker)
+        self.assertEqual(
+            (retry.new_calls, retry.replayed_calls, retry.primary_calls), (0, 1, 1)
+        )
+        self.assertEqual(retry.batch_results, verified.batch_results)
+        # Marker order does not determine batch order or operation scope. The
+        # second operation must only replay the verification, not the Decision.
+        replayed_verification = replay_prior_deferred_checkpoints(
+            context=ctx_pause,
+            plan_sha256=plan_pause,
+            operation_id="op-next-verification",
+            batch_results=recovered.batch_results,
+            outputs_by_id=outputs_map,
+            existing_parts=list(reversed(reset_parts + verify_parts)),
+            now_fn=lambda: 1_011.9,
+            allow_resumed_budget_or_deadline=True,
+        )
+        self.assertIsNone(replayed_verification.hold_blocker)
+        self.assertEqual(
+            (replayed_verification.new_calls, replayed_verification.replayed_calls),
+            (0, 1),
+        )
+        self.assertEqual(replayed_verification.batch_results, verified.batch_results)
+
+        # A verifier that ran but missed its deadline is not a presend stop.
+        # Keep the human-review result, without asking for a fresh grant.
+        clock = [1_011.8]
+
+        def late_verify(request):
+            clock[0] += 60
+            return verify(request)
+
+        late_service = ReviewService(
+            OllamaProvider(
+                model="primary-verify",
+                max_output_tokens=1024,
+                allow_model_override=False,
+                opener=ollama_recording_opener(late_verify),
+            ),
+            stages=one_call_svc.stages,
+            budget=one_call_svc.budget,
+            decision_provider=clef_vf,
+            decision_configuration=one_call_svc.decision_configuration,
+        )
+        late_parts: list[ReassessmentPartRecord] = []
+        late = run_deferred_decision_pass(
+            context=replace(ctx_pause, service=late_service),
+            plan_sha256=plan_pause,
+            operation_id="op-paid-deadline",
+            batch_results=recovered.batch_results,
+            outputs_by_id=outputs_map,
+            remaining_review_calls=39,
+            verify_deadline_ms=1_020_000,
+            now_fn=lambda: clock[0],
+            existing_parts=late_parts,
+            persist_part=lambda r: late_parts.append(r) or len(late_parts),
+            reset_window_allowance=True,
+        )
+        self.assertEqual(late.new_calls, 1)
+        self.assertEqual(late_parts[-1].part_payload["reason"], "deadline_exceeded")
+        self.assertIsNone(late.hold_blocker)
+        self.assertEqual(late.batch_results[1].review_status, "partial")
+        self.assertEqual(
+            late.batch_results[1].decision_pass["candidates"][0]["verification"],
+            "unavailable",
+        )
+
+        # 9) Blocking #7: reset_window_allowance=True with remaining_review_calls=0 never infinite-loops.
+        zero_budget_parts: list[ReassessmentPartRecord] = []
+        zero_budget_out = run_deferred_decision_pass(
+            context=ctx_pause,
+            plan_sha256=plan_pause,
+            operation_id="op-reset-zero-budget",
+            batch_results=(b0_res, valid_res),
+            outputs_by_id=outputs_map,
+            remaining_review_calls=0,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_012.0,
+            existing_parts=zero_budget_parts,
+            persist_part=lambda r: (
+                zero_budget_parts.append(r) or len(zero_budget_parts)
+            ),
+            reset_window_allowance=True,
+        )
+        self.assertIsNone(zero_budget_out.hold_blocker)
+        self.assertEqual(zero_budget_out.new_calls, 0)
+
+        # 10) Blocking #4: v2 enforce mode replay preserves budget_exhausted reason and resumes cleanly.
+        from review_sensei.decision_provider import digest
+        from review_sensei.human_assessment import finding_instance_fingerprint
+        from review_sensei.review_decision_receipt import canonical_decision_receipt
+
+        v2_settings = DecisionConfiguration(
+            enabled=True,
+            provider="cloud-ollama",
+            model="clef",
+            allow_remote=True,
+            api_key_env="OLLAMA_API_KEY",
+            verdict_mode="enforce",
+            max_calls=1,
+        )
+        v2_clef = OllamaCloudDecisionProvider(
+            v2_settings, key="offline-clef-key", opener=decide
+        )
+        v2_svc = ReviewService(
+            rev_vf,
+            stages=(Stage("review", "Review {diff}", ("summary", "comments")),),
+            budget=ResourceBudget.create(max_provider_calls=64),
+            decision_provider=v2_clef,
+            decision_configuration=v2_settings,
+        )
+        ctx_v2, plan_v2 = _build_two_batch_split_context(service=v2_svc)
+        b1_comment = valid_res.comments[0]
+        v2_claim = finding_instance_fingerprint(b1_comment)
+        v2_dp = canonical_decision_receipt(
+            {
+                "schema_version": "2.0",
+                "policy_digest": v2_settings.digest(),
+                "input_sha256": digest(
+                    {
+                        "summary": valid_res.summary,
+                        "comments": [b1_comment.to_dict()],
+                    }
+                ),
+                "inventory_sha256": digest([b1_comment.to_dict()]),
+                "status": "incomplete",
+                "head_sha": ctx_v2.head_sha,
+                "primary_complete": True,
+                "provider": "cloud-ollama",
+                "model": "clef",
+                "models": [],
+                "candidates": [
+                    {
+                        "candidate_id": "c0000",
+                        "fingerprint": v2_claim,
+                        "claim_digest": v2_claim,
+                        "status": "unprocessed",
+                        "action": "human_review",
+                        "reason": "budget_exhausted",
+                        "settlement": "needs_human",
+                        "settled_at_round": 0,
+                        "attempt_ids": [],
+                        "proof": None,
+                        "dispatch_state": "never_sent",
+                        "dispatch_reason": "budget_exhausted",
+                        "open_thread_id": None,
+                        "optional_by_policy": False,
+                        "assessments": {},
+                        "excerpts": [],
+                        "suspected_duplicate": False,
+                        "verification": "not_requested",
+                    }
+                ],
+                "calls": 0,
+                "input_bytes": 0,
+                "output_bytes": 0,
+                "output_reserved": 0,
+                "elapsed_ms": 0,
+                "verification_called": False,
+                "evidence_fetch_calls": 0,
+                "evidence_fetch_bytes": 0,
+                "unprocessed_reasons": {"budget_exhausted": 1},
+            }
+        )
+        v2_prov = {
+            "schema_version": "2.0",
+            "absolute_deadline_ms": 1_800_000,
+            "deferred_absolute_deadline_ms": 1_900_000,
+            "candidates": {
+                "c0000": {
+                    "dispatch_state": "never_sent",
+                    "reason": "budget_exhausted",
+                }
+            },
+        }
+        v2_res = replace(
+            valid_res,
+            decision_pass=v2_dp,
+            decision_origin_provenance=v2_prov,
+        )
+        v2_out_map = {
+            ctx_v2.planned_batches[0].batch_id: BatchOutputRecord(
+                record_id="out:v2-b0",
+                operation_id="op-v2-prior",
+                batch_id=ctx_v2.planned_batches[0].batch_id,
+                plan_sha256=plan_v2,
+                hunk_ids_reviewed=ctx_v2.planned_batches[0].primary_hunk_ids,
+                findings=(),
+                summary="b0",
+                provider="ollama",
+                review_status="complete",
+                decision_pass=b0_res.decision_pass,
+            ),
+            ctx_v2.planned_batches[1].batch_id: BatchOutputRecord(
+                record_id="out:v2-b1",
+                operation_id="op-v2-prior",
+                batch_id=ctx_v2.planned_batches[1].batch_id,
+                plan_sha256=plan_v2,
+                hunk_ids_reviewed=ctx_v2.planned_batches[1].primary_hunk_ids,
+                findings=(),
+                summary="b1",
+                provider="ollama",
+                review_status="partial",
+                decision_pass=v2_dp,
+            ),
+        }
+        v2_parts = []
+        v2_origin = build_deferred_origin_record(
+            plan_sha256=plan_v2,
+            context=ctx_v2,
+            settings=v2_settings,
+            operation_id="op-v2-prior",
+            batch_id=ctx_v2.planned_batches[1].batch_id,
+            batch_result=v2_res,
+            output_record=v2_out_map[ctx_v2.planned_batches[1].batch_id],
+        )
+        assert v2_origin is not None
+        v2_parts.append(v2_origin)
+        v2_replayed = replay_prior_deferred_checkpoints(
+            context=ctx_v2,
+            plan_sha256=plan_v2,
+            operation_id="op-v2-prior",
+            batch_results=(b0_res, v2_res),
+            outputs_by_id=v2_out_map,
+            existing_parts=v2_parts,
+            now_fn=lambda: 1_013.0,
+            allow_resumed_budget_or_deadline=True,
+        )
+        self.assertIsNone(v2_replayed.hold_blocker)
+        self.assertEqual(
+            v2_replayed.batch_results[1].decision_origin_provenance["candidates"][
+                "c0000"
+            ]["reason"],
+            "budget_exhausted",
+        )
+        # A missing candidate is an incomplete origin, not an invitation
+        # to assume that the candidate was never dispatched.
+        incomplete_origin = replace(
+            v2_origin, part_payload={**v2_origin.part_payload, "candidates": {}}
+        )
+        refused = replay_prior_deferred_checkpoints(
+            context=ctx_v2,
+            plan_sha256=plan_v2,
+            operation_id="op-v2-prior",
+            batch_results=(b0_res, v2_res),
+            outputs_by_id=v2_out_map,
+            existing_parts=[incomplete_origin],
+            now_fn=lambda: 1_013.0,
+            allow_resumed_budget_or_deadline=True,
+        )
+        self.assertEqual(
+            refused.hold_blocker, "v6_deferred_decision_checkpoint_unverified"
+        )
+        self.assertEqual(refused.hold_missing_evidence, (v2_origin.record_id,))
+        self.assertEqual((refused.new_calls, refused.replayed_calls), (0, 0))
+        v2_resumed_parts: list[ReassessmentPartRecord] = []
+        v2_resumed = run_deferred_decision_pass(
+            context=ctx_v2,
+            plan_sha256=plan_v2,
+            operation_id="op-v2-resumed",
+            batch_results=v2_replayed.batch_results,
+            outputs_by_id=v2_out_map,
+            remaining_review_calls=20,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_013.5,
+            existing_parts=v2_resumed_parts,
+            persist_part=lambda r: v2_resumed_parts.append(r) or len(v2_resumed_parts),
+            reset_window_allowance=True,
+        )
+        self.assertIsNone(v2_resumed.hold_blocker)
+        self.assertGreaterEqual(v2_resumed.new_calls, 1)
+        self.assertEqual(
+            v2_resumed.batch_results[1].decision_pass["candidates"][0]["status"],
+            "assessed",
+        )
+
+        # A later review-remaining operation replays these markers against the
+        # retained output, not the in-memory result of the resumed pass.
+        restored_parts: list[ReassessmentPartRecord] = []
+        for part in v2_resumed_parts:
+            (restored,) = extract_v6_record_markers(format_v6_record_marker(part))
+            assert isinstance(restored, ReassessmentPartRecord)
+            restored_parts.append(restored)
+        cold_replay = replay_prior_deferred_checkpoints(
+            context=ctx_v2,
+            plan_sha256=plan_v2,
+            operation_id="op-v2-resumed",
+            batch_results=v2_replayed.batch_results,
+            outputs_by_id=v2_out_map,
+            existing_parts=restored_parts,
+            now_fn=lambda: 1_014.0,
+            allow_resumed_budget_or_deadline=True,
+        )
+        self.assertIsNone(cold_replay.hold_blocker, cold_replay.hold_missing_evidence)
+        self.assertEqual(cold_replay.new_calls, 0)
+        self.assertEqual(cold_replay.replayed_calls, v2_resumed.new_calls)
+        self.assertEqual(
+            cold_replay.batch_results[1].decision_pass,
+            v2_resumed.batch_results[1].decision_pass,
+        )
+        self.assertEqual(
+            cold_replay.batch_results[1].decision_origin_provenance["candidates"][
+                "c0000"
+            ],
+            {"dispatch_state": "completed", "reason": None},
+        )
+
+        # An admitted request with an invalid response must never become
+        # eligible for an automatic retry just because it was replayed.
+        def invalid_response(request, **_transport):
+            assert_transport_admission(request)
+            return io.BytesIO(b"{}")
+
+        failed_provider = OllamaCloudDecisionProvider(
+            v2_settings, key="offline-clef-key", opener=invalid_response
+        )
+        failure_ctx = replace(
+            ctx_v2,
+            service=ReviewService(
+                rev_vf,
+                decision_provider=failed_provider,
+                decision_configuration=v2_settings,
+            ),
+        )
+        failure_parts: list[ReassessmentPartRecord] = []
+        failure_args = dict(
+            context=failure_ctx,
+            plan_sha256=plan_v2,
+            operation_id="op-v2-invalid",
+            batch_results=v2_replayed.batch_results,
+            outputs_by_id=v2_out_map,
+            existing_parts=failure_parts,
+            now_fn=lambda: 1_015.0,
+        )
+        failed = run_deferred_decision_pass(
+            **failure_args,
+            remaining_review_calls=20,
+            verify_deadline_ms=1_900_000,
+            persist_part=lambda r: failure_parts.append(r) or len(failure_parts),
+            reset_window_allowance=True,
+        )
+        self.assertEqual(failed.new_calls, 1)
+        failed_replay = replay_prior_deferred_checkpoints(
+            **failure_args, allow_resumed_budget_or_deadline=True
+        )
+        self.assertIsNone(failed_replay.hold_blocker)
+        self.assertEqual(
+            (failed_replay.new_calls, failed_replay.replayed_calls), (0, 1)
+        )
+        self.assertEqual(
+            failed_replay.batch_results[1].decision_origin_provenance["candidates"][
+                "c0000"
+            ],
+            {"dispatch_state": "possibly_accepted", "reason": "invalid_response"},
+        )
 
 
 if __name__ == "__main__":

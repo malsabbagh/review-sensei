@@ -172,13 +172,83 @@ def file_group_identity(path: str) -> tuple[str, str, int]:
     return parent, stem, is_test
 
 
+_PACKAGE_SPLIT_FAMILIES: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
+    (frozenset({"__init__.py"}), frozenset({".py"})),
+    (
+        frozenset(
+            {"index.ts", "index.tsx", "index.js", "index.jsx", "index.mjs", "index.cjs"}
+        ),
+        frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}),
+    ),
+    (frozenset({"mod.rs"}), frozenset({".rs"})),
+)
+
+
+def _split_family_for_entry(filename: str) -> frozenset[str] | None:
+    for entry_names, extensions in _PACKAGE_SPLIT_FAMILIES:
+        if filename in entry_names:
+            return extensions
+    return None
+
+
+def detect_module_package_splits(paths: Sequence[str]) -> dict[str, tuple[str, str]]:
+    """Map `<dir>/<name>.<ext>` and `<dir>/<name>/*` to `(dir, name)` when split."""
+
+    path_set = {path for path in paths if isinstance(path, str) and path}
+    split_packages: dict[tuple[str, str], frozenset[str]] = {}
+    for path in sorted(path_set):
+        p = Path(path)
+        extensions = _split_family_for_entry(p.name)
+        if extensions is None:
+            continue
+        pkg_dir = p.parent
+        pkg_name = pkg_dir.name
+        if not pkg_name:
+            continue
+        parent_dir = pkg_dir.parent.as_posix()
+        if parent_dir == ".":
+            parent_dir = ""
+        for ext in sorted(extensions):
+            monolith = (
+                f"{parent_dir}/{pkg_name}{ext}" if parent_dir else f"{pkg_name}{ext}"
+            )
+            if monolith in path_set:
+                key = (parent_dir, pkg_name)
+                split_packages[key] = split_packages.get(key, frozenset()) | extensions
+
+    if not split_packages:
+        return {}
+
+    mapping: dict[str, tuple[str, str]] = {}
+    for path in sorted(path_set):
+        p = Path(path)
+        parent = p.parent.as_posix()
+        if parent == ".":
+            parent = ""
+        monolith_key = (parent, p.stem)
+        if monolith_key in split_packages and p.suffix in split_packages[monolith_key]:
+            mapping[path] = monolith_key
+            continue
+        if parent:
+            pkg_parent = p.parent.parent.as_posix()
+            if pkg_parent == ".":
+                pkg_parent = ""
+            pkg_key = (pkg_parent, p.parent.name)
+            if pkg_key in split_packages and p.suffix in split_packages[pkg_key]:
+                mapping[path] = pkg_key
+    return mapping
+
+
 def build_group_keys(paths: Sequence[str]) -> dict[str, tuple[str, str, int]]:
     """Pair source + test files and cluster same-directory modules deterministically."""
 
+    split_clusters = detect_module_package_splits(paths)
     source_dirs_by_stem: dict[str, str] = {}
     identities: dict[str, tuple[str, str, int]] = {}
     for path in sorted(set(paths)):
         parent, stem, is_test = file_group_identity(path)
+        if is_test == 0 and path in split_clusters:
+            parent, stem = split_clusters[path]
         identities[path] = (parent, stem, is_test)
         if is_test == 0 and stem not in source_dirs_by_stem:
             source_dirs_by_stem[stem] = parent

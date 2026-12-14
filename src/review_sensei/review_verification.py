@@ -343,7 +343,9 @@ def execute_verification(
 
     before = work.calls
     try:
-        raw = verify_primary(provider, item.request, work, plan=item.plan)
+        raw = verify_primary(
+            provider, item.request, work, plan=item.plan, allow_cache=False
+        )
         parse_and_apply_verification_response(item.candidates, raw, records)
         return None
     except VerificationOutputError as exc:
