@@ -1187,6 +1187,21 @@ class FindingOverrideTests(unittest.TestCase):
                 "@reviewsensei override RS-ABCDEF --reason '\"'", actor="alice"
             )
 
+    def test_multi_override_reason_routes_with_or_without_risk_clause(self):
+        for clause in ("", " acceptable risk"):
+            body = f'@reviewsensei override RS-ABCDEF,RS-123ABC{clause} --reason "r"'
+            with self.subTest(clause=clause):
+                self.assertEqual(
+                    resolve_issue_comment(body, _pull()).operation, "command"
+                )
+                cmd = parse_maintainer_command(body, actor="alice")
+                assert cmd is not None
+                self.assertEqual((cmd.action, cmd.reason), ("accept-risk", "r"))
+                self.assertEqual(cmd.finding_references, ("RS-ABCDEF", "RS-123ABC"))
+        invalid = '@reviewsensei override 1,2,3 --reason "x"'
+        self.assertEqual(resolve_issue_comment(invalid, _pull()).operation, "reply")
+        self.assertIsNone(parse_maintainer_command(invalid, actor="alice"))
+
     def test_collaborator_cannot_apply_the_easy_override(self):
         application = GitHubApplication(
             broker=object(),

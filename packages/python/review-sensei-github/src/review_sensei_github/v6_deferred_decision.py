@@ -2004,13 +2004,6 @@ def _run_deferred_decision_pass_impl(
                         decision_provider, dec_req, work, plan=packed_decision
                     )
                     response.validate(dec_req)
-                    if (
-                        work.calls != before_calls + 1
-                        and not work._last_dispatch_cached
-                    ):
-                        raise ReviewInputError(
-                            "decision adapter did not use one admitted dispatch"
-                        )
                 except (DecisionAnswerError, DecisionUnavailable) as exc:
                     status = "failed"
                     failure_reason = exc.reason.value

@@ -11,6 +11,7 @@ from unittest.mock import patch
 from review_sensei.decision_configuration import DecisionConfiguration
 from review_sensei.decision_diagnostics import DecisionReason, DecisionUnavailable
 from review_sensei.decision_execution import DecisionExecution
+from review_sensei.errors import ReviewInputError
 from review_sensei.models import (
     DEFAULT_REVIEW_LIMITS,
     ProviderRequest,
@@ -393,40 +394,114 @@ class RequestGatewayTests(unittest.TestCase):
             self.assertEqual(primary_provider.calls, 3)
 
             d1 = dispatch_decision(dec_provider, dec_req, work)
-            self.assertFalse(work._last_dispatch_cached)
             d2 = dispatch_decision(dec_provider, dec_req, work)
-            self.assertTrue(work._last_dispatch_cached)
             self.assertEqual(d1.request_sha256, d2.request_sha256)
             self.assertEqual(dec_provider.calls, 1)
             self.assertEqual(work.calls, 1)
 
             # allow_cache=False bypasses cache hit (e.g. exception batch 1:1 accounting).
             d3 = dispatch_decision(dec_provider, dec_req, work, allow_cache=False)
-            self.assertFalse(work._last_dispatch_cached)
             self.assertEqual(d3.request_sha256, d1.request_sha256)
             self.assertEqual(dec_provider.calls, 2)
             self.assertEqual(work.calls, 2)
 
-            v1 = verify_primary(verify_provider, verify_req, work)
-            v2 = verify_primary(verify_provider, verify_req, work)
+            v1 = verify_primary(verify_provider, verify_req, work, allow_cache=True)
+            reserved = work.remaining_response_bytes()
+            v2 = verify_primary(verify_provider, verify_req, work, allow_cache=True)
+            self.assertEqual(work.remaining_response_bytes(), reserved)
             self.assertEqual(v1, "VERIFIED")
             self.assertEqual(v2, "VERIFIED")
             self.assertEqual(verify_provider.calls, 1)
 
-            # verify_primary allow_cache=False bypasses cache hit for call accounting.
-            v3 = verify_primary(verify_provider, verify_req, work, allow_cache=False)
+            # Verification defaults to a metered call even with a populated cache.
+            v3 = verify_primary(verify_provider, verify_req, work)
+            self.assertEqual(
+                work.remaining_response_bytes(), reserved - len("VERIFIED")
+            )
             self.assertEqual(v3, "VERIFIED")
             self.assertEqual(verify_provider.calls, 2)
 
             # Non-wire fallback key separates json_mode=True (default) vs json_mode=False.
             verify_text = replace(verify_req, json_mode=False)
-            v4 = verify_primary(verify_provider, verify_text, work)
+            v4 = verify_primary(verify_provider, verify_text, work, allow_cache=True)
             self.assertEqual(v4, "VERIFIED")
             self.assertEqual(verify_provider.calls, 3)
 
         stats = scoped_cache.stats()
         self.assertGreaterEqual(stats["hits"], 3)
         self.assertEqual(stats["entries"], 4)
+
+    def test_live_decision_requires_one_debit_before_it_can_be_cached(self):
+        class NonWireAdapter:
+            def evaluate(self, request, execution):
+                for _ in range(debits):
+                    execution.execute(request.state, lambda _t, _m: "ok")
+                return ReviewDecisionResponse(
+                    request.digest(),
+                    request.provider,
+                    request.model,
+                    request.model,
+                    tuple(
+                        ReviewDecisionAnswer(q.name, "supported")
+                        for q in request.questions
+                    ),
+                )
+
+        req = _sample_decision_request()
+        for debits in (0, 2):
+            cache = BoundedInMemoryRequestCache()
+            work = DecisionExecution(
+                ResourceBudgetTracker(ResourceBudget.create(max_provider_calls=4)),
+                DecisionConfiguration(
+                    enabled=True,
+                    provider=req.provider,
+                    model=req.model,
+                    allow_remote=True,
+                    api_key_env="OPENAI_API_KEY",
+                    max_calls=4,
+                ),
+                4,
+            )
+            with self.subTest(debits=debits), with_request_cache(cache):
+                with self.assertRaisesRegex(ReviewInputError, "one admitted dispatch"):
+                    dispatch_decision(NonWireAdapter(), req, work)
+                self.assertEqual(work.calls, debits)
+                self.assertEqual(cache.stats()["entries"], 0)
+
+    def test_non_wire_verification_cache_is_bound_to_host_and_route(self):
+        provider = _StubLLMProvider(text="first")
+        request = ProviderRequest(
+            prompt="Verify",
+            model=provider.model,
+            max_prompt_bytes=4096,
+            max_response_bytes=4096,
+            limits=DEFAULT_REVIEW_LIMITS,
+        )
+        work = DecisionExecution(
+            ResourceBudgetTracker(ResourceBudget.create(max_provider_calls=4)),
+            DecisionConfiguration(
+                enabled=True,
+                provider="openai",
+                model="gpt-5-mini",
+                allow_remote=True,
+                api_key_env="OPENAI_API_KEY",
+                max_calls=4,
+            ),
+            4,
+        )
+        with with_request_cache(BoundedInMemoryRequestCache()):
+            for host_and_path, text, calls in (
+                ("one.example/verify", "first", 1),
+                ("one.example/verify", "first", 1),
+                ("two.example/verify", "second", 2),
+                ("two.example/recheck", "third", 3),
+            ):
+                provider.endpoint = "https://" + host_and_path
+                provider.text = text
+                self.assertEqual(
+                    verify_primary(provider, request, work, allow_cache=True), text
+                )
+                self.assertEqual((provider.calls, work.calls), (calls, calls))
 
     def test_invalid_cached_decision_after_a_hit_reverts_to_metered_dispatch(self):
         provider = _StubDecisionProvider()
@@ -446,7 +521,6 @@ class RequestGatewayTests(unittest.TestCase):
         with with_request_cache(BoundedInMemoryRequestCache()):
             dispatch_decision(provider, request, work)
             dispatch_decision(provider, request, work)
-            self.assertTrue(work._last_dispatch_cached)
             self.assertEqual((provider.calls, work.calls), (1, 1))
             with patch(
                 "review_sensei.request_packing._validate_cached_decision_response",
@@ -454,7 +528,6 @@ class RequestGatewayTests(unittest.TestCase):
             ) as validate:
                 dispatch_decision(provider, request, work)
             validate.assert_called_once()
-            self.assertFalse(work._last_dispatch_cached)
             self.assertEqual((provider.calls, work.calls), (2, 2))
 
     def test_cached_verification_respects_remaining_response_reservation(self):
@@ -480,13 +553,18 @@ class RequestGatewayTests(unittest.TestCase):
             total_output_limit=len(provider.text) + 2,
         )
         with with_request_cache(BoundedInMemoryRequestCache()):
-            self.assertEqual(verify_primary(provider, request, work), "long response")
+            self.assertEqual(
+                verify_primary(provider, request, work, allow_cache=True),
+                "long response",
+            )
             self.assertEqual(work.remaining_response_bytes(), 2)
             provider.text = "OK"
-            self.assertEqual(verify_primary(provider, request, work), "OK")
+            self.assertEqual(
+                verify_primary(provider, request, work, allow_cache=True), "OK"
+            )
             self.assertEqual((provider.calls, work.calls), (2, 2))
             with self.assertRaises(DecisionUnavailable) as exc:
-                verify_primary(provider, request, work)
+                verify_primary(provider, request, work, allow_cache=True)
             self.assertEqual(exc.exception.reason, DecisionReason.BUDGET)
             self.assertEqual(provider.calls, 2)
 

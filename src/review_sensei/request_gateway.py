@@ -324,7 +324,6 @@ class RequestExecutionGateway:
         allow_cache: bool = True,
         validate_cached: Callable[[Any], T] | None = None,
         serialize_for_cache: Callable[[T], tuple[Any, int]] | None = None,
-        on_cache_hit: Callable[[], None] | None = None,
     ) -> T:
         """Validate channel limits, check scoped cache, or invoke admit_and_send."""
         from .request_packing import RequestHeld
@@ -381,8 +380,6 @@ class RequestExecutionGateway:
                     except Exception:
                         validated = None
                     if validated is not None:
-                        if on_cache_hit is not None:
-                            on_cache_hit()
                         return validated
 
         result = admit_and_send()

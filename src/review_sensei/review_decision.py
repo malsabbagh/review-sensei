@@ -684,8 +684,6 @@ def dispatch_exception_batch(
             provider, decision_request, work, plan=plan, allow_cache=False
         )
         response.validate(decision_request)
-        if work.calls != before + 1 and not work._last_dispatch_cached:
-            raise ReviewInputError("decision adapter did not use one admitted dispatch")
     except (DecisionAnswerError, DecisionUnavailable) as exc:
         reason = exc.reason.value
         if (
@@ -1198,16 +1196,11 @@ def run_decisions(
             elif why:
                 reasons[why] += len(batch)
             continue
-        before = work.calls
         for packet in batch:
             candidate_provenance[packet["candidate_id"]]["dispatched"] = True
         try:
             response = dispatch_decision(provider, decision_request, work, plan=packed)
             response.validate(decision_request)
-            if work.calls != before + 1 and not work._last_dispatch_cached:
-                raise ReviewInputError(
-                    "decision adapter did not use one admitted dispatch"
-                )
         except (DecisionAnswerError, DecisionUnavailable) as exc:
             reasons[exc.reason.value] += len(batch)
             for packet in batch:

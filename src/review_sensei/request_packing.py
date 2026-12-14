@@ -761,7 +761,6 @@ def dispatch_decision(
     from .decision_diagnostics import DecisionReason, DecisionUnavailable
 
     window = work.remaining_input_bytes()
-    work._last_dispatch_cached = False
     try:
         if work.remaining_seconds() <= 0:
             raise RequestHeld("deadline_exceeded")
@@ -787,8 +786,19 @@ def dispatch_decision(
             timeout_seconds=max(0.001, work.settings.timeout_ms / 1000.0),
         )
 
-        def _mark_cache_hit() -> None:
-            work._last_dispatch_cached = True
+        def _admit_and_send() -> ReviewDecisionResponse:
+            # A cache hit never enters here. Verify live adapter accounting
+            # before the gateway can store the response, including for an
+            # extension that has no wire encoder to enforce one admission.
+            before = work.calls
+            result = dispatch(
+                plan, work.remaining_seconds, lambda _: provider.evaluate(request, work)
+            )
+            if work.calls != before + 1:
+                raise ReviewInputError(
+                    "decision adapter did not use one admitted dispatch"
+                )
+            return result
 
         return DEFAULT_REQUEST_GATEWAY.execute(
             channel_limits=channel_limits,
@@ -798,9 +808,7 @@ def dispatch_decision(
             payload_sha256=payload_sha,
             input_bytes=plan.input_bytes,
             policy_version=PACKING_POLICY,
-            admit_and_send=lambda: dispatch(
-                plan, work.remaining_seconds, lambda _: provider.evaluate(request, work)
-            ),
+            admit_and_send=_admit_and_send,
             allow_cache=allow_cache,
             validate_cached=lambda payload: _validate_cached_decision_response(
                 payload, request=request
@@ -808,7 +816,6 @@ def dispatch_decision(
             serialize_for_cache=lambda resp: _serialize_decision_response(
                 resp, request=request
             ),
-            on_cache_hit=_mark_cache_hit,
         )
     except RequestHeld as exc:
         reason = {
@@ -850,9 +857,13 @@ def verify_primary(
     work: DecisionExecution,
     *,
     plan: PlannedRequest | None = None,
-    allow_cache: bool = True,
+    allow_cache: bool = False,
 ) -> str:
-    """Run verification with one LLM debit and the original Decision work limits."""
+    """Meter verification by default; opt-in hits spend no provider bytes.
+
+    A hit must still fit the current response reservation. Durable receipts
+    requiring one provider call per verification must never opt in.
+    """
     window = work.tracker.input_window()
     plan = plan or pack_primary(provider, request, window=window)
     payload = (
