@@ -1,0 +1,94 @@
+name: ReviewSensei App approval
+
+on:
+  pull_request_review:
+    types: [submitted]
+
+permissions:
+  checks: read
+  pull-requests: read
+
+jobs:
+  verify:
+    name: ReviewSensei App approval verified
+    # Pin the public ReviewSensei App bot and its check producer, not a display name.
+    if: >-
+      github.event.review.state == 'approved' &&
+      github.event.review.user.id == 317764649 &&
+      github.event.review.user.login == 'reviewsensei[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Verify the App approval and check on the current PR head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REVIEW_ID: ${{ github.event.review.id }}
+          REVIEW_SHA: ${{ github.event.review.commit_id }}
+        shell: python
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+          from datetime import datetime
+          from pathlib import Path
+
+          repo = os.environ["GH_REPO"]
+          pr = os.environ["PR_NUMBER"]
+          review_id = os.environ["REVIEW_ID"]
+          sha = os.environ["REVIEW_SHA"]
+          if not (re.fullmatch(r"[1-9][0-9]*", pr) and
+                  re.fullmatch(r"[1-9][0-9]*", review_id) and
+                  re.fullmatch(r"[0-9a-f]{40}", sha)):
+              raise SystemExit("Missing or invalid approval event binding.")
+
+          def api(path, *, pages=False):
+              pagination = ["--paginate", "--slurp"] if pages else []
+              return json.loads(subprocess.run(
+                  ["gh", "api", *pagination, f"repos/{repo}/{path}"],
+                  check=True, capture_output=True, text=True, timeout=45,
+              ).stdout)
+
+          def verdict_order(review):
+              submitted = datetime.fromisoformat(review["submitted_at"])
+              if submitted.utcoffset() is None or type(review["id"]) is not int:
+                  raise ValueError("Invalid App verdict ordering fields.")
+              return submitted, review["id"]
+
+          try:
+              checks = [
+                  check for page in api(
+                      f"commits/{sha}/check-runs?app_id=4619866&check_name=ReviewSensei"
+                      "&filter=latest&per_page=100", pages=True,
+                  ) for check in page["check_runs"]
+                  if check["name"] == "ReviewSensei" and check["app"]["id"] == 4619866
+                  and check["head_sha"] == sha
+              ]
+              if (len(checks) != 1 or checks[0]["status"] != "completed"
+                      or checks[0]["conclusion"] != "success"):
+                  raise SystemExit("No unique successful ReviewSensei App check for the reviewed commit.")
+
+              # GitHub updates a dismissed review in place. Decide by submission
+              # time and ID on this commit, not the order of pages or items.
+              verdicts = [
+                  review for page in api(f"pulls/{pr}/reviews?per_page=100", pages=True)
+                  for review in page
+                  if (review.get("user") or {}).get("id") == 317764649
+                  and review["user"].get("login") == "reviewsensei[bot]"
+                  and review["user"].get("type") == "Bot"
+                  and review.get("commit_id") == sha
+                  and review["state"] in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
+              ]
+              latest = max(verdicts, key=verdict_order, default=None)
+              if (not latest or str(latest["id"]) != review_id
+                      or latest["state"] != "APPROVED"):
+                  raise SystemExit("The submitted approval is not the current App verdict for this commit.")
+              if api(f"pulls/{pr}")["head"]["sha"] != sha:
+                  raise SystemExit("The approval is for a stale PR commit.")
+          except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError):
+              raise SystemExit("GitHub could not confirm the current App approval and check.") from None
+
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+              print(f"ReviewSensei App approval and passing check verified for {sha}.", file=summary)
