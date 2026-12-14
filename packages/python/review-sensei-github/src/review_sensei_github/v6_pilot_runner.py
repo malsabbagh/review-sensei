@@ -63,6 +63,7 @@ from .v6_maintainer_commands import (
     read_maintainer_surface,
     record_reassessed_human_fingerprints,
 )
+from .v6_mention_hold_recovery import reconcile_zero_call_mention_binding_hold
 from .v6_pagination import NoProgressGuard
 from .v6_post_delivery import (
     V6ApprovalWriter,
@@ -1966,8 +1967,7 @@ class V6PilotRunner:
         )
         # Maintainer commands (e.g. override, accept-coverage-uncertainty) do not set
         # analyze_fresh_pr or review_remaining, and are restricted below to same-head
-        # v6_lease_reconciliation_evidence_invalid / v6_lease_slot_continuity_unproved
-        # holds whose receipts are already clean.
+        # holds whose receipts are clean or attested zero-call mention-binding holds.
         same_head_maintainer_command = (
             config.event == GitHubEventKind.ISSUE_COMMENT
             and resume is None
@@ -2002,6 +2002,7 @@ class V6PilotRunner:
                     and slot_status.owner_head_sha == config.head_sha
                     and slot_status.last_reason_code
                     in {
+                        "v6_lease_hold",
                         "v6_lease_reconciliation_evidence_invalid",
                         "v6_lease_slot_continuity_unproved",
                     }
@@ -2227,6 +2228,34 @@ class V6PilotRunner:
                         coordinator_state=current_state,
                     ),
                 )
+            zero_call_mention_cleared = False
+            if (
+                takeover_recon.blocker == "unresolved_durable_hold"
+                and takeover_recon.unresolved_holds
+                and effective_expected_app_id is not None
+            ):
+                takeover_recon = reconcile_zero_call_mention_binding_hold(
+                    dual_client=read_only_client,
+                    takeover_recon=takeover_recon,
+                    owner=config.owner,
+                    repo=config.repo,
+                    pull_request=config.pull_request,
+                    slot_key=slot_key,
+                    current_generation=current_generation,
+                    current_epoch=current_epoch,
+                    current_operation_id=config.operation_id,
+                    event=config.event,
+                    visibility=config.visibility,
+                    granted_scopes=config.granted_scopes,
+                    expected_app_id=effective_expected_app_id,
+                    expected_bot_login=config.expected_bot_login,
+                    expected_bot_user_id=config.expected_bot_user_id,
+                    now_epoch=self.clock(),
+                )
+                zero_call_mention_cleared = (
+                    takeover_recon.blocker is None
+                    and takeover_recon.prior_analysis_hold_comment_id is not None
+                )
             reconcile_anchor_comment_id = takeover_recon.old_owner_comment_id
             if takeover_recon.old_owner_comment_id is not None:
                 anchor_comment_id = takeover_recon.old_owner_comment_id
@@ -2378,21 +2407,44 @@ class V6PilotRunner:
                 ) and operation is not None:
                     operation.verify()
                 if inspect_held_predecessor:
+                    same_head_command_lease_hold_verified = (
+                        zero_call_mention_cleared
+                        and hold_cid is not None
+                        and hold_cid == takeover_recon.prior_analysis_hold_comment_id
+                        and type(recon_evidence.get("old_generation")) is int
+                        and recon_evidence.get("old_generation") == current_generation
+                        and len(gen_owners) == 1
+                        and gen_owners[0].slot_key == slot_key
+                        and gen_owners[0].generation == current_generation
+                        and gen_owners[0].lease_epoch == current_epoch
+                        and gen_owners[0].pr_head_sha == config.head_sha
+                        and _MENTION_EFFECT_RE.fullmatch(gen_owners[0].operation_id)
+                        is not None
+                        and takeover_recon.reconciliation_outcome
+                        in {
+                            "clean_receipts",
+                            "adopted_missing_receipt",
+                            "proved_not_submitted",
+                        }
+                    )
                     reconcilable_hold_reason = (
                         slot_status.last_reason_code == "v6_lease_hold"
-                        or (
-                            slot_status.last_reason_code
-                            in {
-                                "v6_lease_reconciliation_evidence_invalid",
-                                "v6_lease_slot_continuity_unproved",
-                            }
-                            and takeover_recon.reconciliation_outcome
-                            in {
-                                "clean_receipts",
-                                "adopted_missing_receipt",
-                                "proved_not_submitted",
-                            }
+                        and (
+                            not same_head_maintainer_command
+                            or same_head_command_lease_hold_verified
                         )
+                    ) or (
+                        slot_status.last_reason_code
+                        in {
+                            "v6_lease_reconciliation_evidence_invalid",
+                            "v6_lease_slot_continuity_unproved",
+                        }
+                        and takeover_recon.reconciliation_outcome
+                        in {
+                            "clean_receipts",
+                            "adopted_missing_receipt",
+                            "proved_not_submitted",
+                        }
                     )
                     verified_owner_anchor_cid = (
                         takeover_recon.old_owner_comment_id
