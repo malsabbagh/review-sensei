@@ -95,9 +95,11 @@ not acquire this proof retroactively.
   file and hunk coverage, approval stays withheld. `@reviewsensei verify` cannot
   invent that evidence. It can rebuild coverage only when the saved plan and
   batch outputs independently prove the same inventory and every reviewed hunk.
-  Split hunks are proven only when the fragment map was saved with them. When
-  that proof is missing, malformed, or incomplete, use `@reviewsensei rescan`
-  for an authorized fresh review. Status says which of those two steps applies.
+  Saved batch plans do not store the split-hunk fragment map. Without that
+  map, fragment ids do not prove the parent hunk, so status withholds approval
+  and asks for `@reviewsensei rescan` rather than `@reviewsensei verify`.
+  When the proof is missing, malformed, or incomplete, `rescan` is the
+  authorized fresh review. Status says which step applies.
 
 ```text
 @reviewsensei review status

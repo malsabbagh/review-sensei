@@ -19,8 +19,13 @@ from typing import Any
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
+from review_sensei_github.checks import (
+    MALFORMED_COVERAGE_EVIDENCE_SUMMARY,
+    check_outcome_for_result,
+)
 from review_sensei_github.v6_coverage_evidence import (
     build_authenticated_coverage_manifest,
+    restore_coverage_from_authenticated_records,
 )
 from review_sensei_github.v6_credential_matrix import (
     WORKFLOW_READ_ONLY_SCOPES,
@@ -1074,6 +1079,159 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
                 unproven_status.reply_body,
             )
             self.assertIn("`@reviewsensei rescan`", unproven_status.reply_body)
+
+    def test_partial_batch_proof_names_the_gap_and_withholds_approval(self) -> None:
+        """A missing batch or a strict hunk subset stays unreviewed."""
+
+        left = "src/left.py#h1"
+        right = "src/right.py#h1"
+        inventory = (
+            {
+                "path": "src/left.py",
+                "status": "modified",
+                "disposition": "text",
+                "reason": "compare_reconciled",
+                "hunk_ids": [left],
+            },
+            {
+                "path": "src/right.py",
+                "status": "modified",
+                "disposition": "text",
+                "reason": "compare_reconciled",
+                "hunk_ids": [right],
+            },
+            {
+                "path": "assets/logo.gif",
+                "status": "binary",
+                "disposition": "binary",
+                "reason": "binary_blob",
+                "hunk_ids": [],
+            },
+        )
+        inventory_sha = canonical_sha256(tuple(dict(row) for row in inventory))
+        plan = BatchPlanRecord(
+            record_id="plan-gap",
+            operation_id="op-gap",
+            base_sha="a" * 40,
+            merge_base_sha="a" * 40,
+            pr_head_sha="c" * 40,
+            inventory_sha256=inventory_sha,
+            policy_digest="b" * 64,
+            configuration_digest="d" * 64,
+            max_provider_calls=4,
+            batches=(
+                {"batch_id": "batch-left", "primary_hunk_ids": [left]},
+                {"batch_id": "batch-right", "primary_hunk_ids": [right]},
+            ),
+        )
+        plan_sha = canonical_sha256(record_to_dict(plan))
+
+        def output(batch_id: str, hunks: tuple[str, ...]) -> BatchOutputRecord:
+            return BatchOutputRecord(
+                record_id=f"out-{batch_id}",
+                operation_id="op-gap",
+                batch_id=batch_id,
+                plan_sha256=plan_sha,
+                hunk_ids_reviewed=hunks,
+                findings=(),
+                summary="Text batch reviewed",
+                provider="openai-compatible",
+                model="gpt-4o-mini",
+                review_status="complete",
+                provider_calls=1,
+            )
+
+        missing_batch = restore_coverage_from_authenticated_records(
+            file_inventory=inventory,
+            inventory_sha256=inventory_sha,
+            plans=(plan,),
+            outputs=(output("batch-left", (left,)),),
+        )
+        assert missing_batch is not None
+        missing_files = {row.path: row for row in missing_batch.files}
+        self.assertEqual(missing_files["src/left.py"].outcome, "reviewed")
+        self.assertEqual(missing_files["src/right.py"].outcome, "partially-reviewed")
+        self.assertFalse(coverage_only_binary(missing_batch))
+
+        subset_plan = BatchPlanRecord(
+            record_id="plan-subset",
+            operation_id="op-gap",
+            base_sha="a" * 40,
+            merge_base_sha="a" * 40,
+            pr_head_sha="c" * 40,
+            inventory_sha256=inventory_sha,
+            policy_digest="b" * 64,
+            configuration_digest="d" * 64,
+            max_provider_calls=4,
+            batches=({"batch_id": "batch-both", "primary_hunk_ids": [left, right]},),
+        )
+        subset_sha = canonical_sha256(record_to_dict(subset_plan))
+        subset = restore_coverage_from_authenticated_records(
+            file_inventory=inventory,
+            inventory_sha256=inventory_sha,
+            plans=(subset_plan,),
+            outputs=(
+                BatchOutputRecord(
+                    record_id="out-both",
+                    operation_id="op-gap",
+                    batch_id="batch-both",
+                    plan_sha256=subset_sha,
+                    hunk_ids_reviewed=(left,),
+                    findings=(),
+                    summary="Text batch reviewed",
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    review_status="complete",
+                    provider_calls=1,
+                ),
+            ),
+        )
+        assert subset is not None
+        subset_files = {row.path: row for row in subset.files}
+        self.assertEqual(subset_files["src/right.py"].outcome, "partially-reviewed")
+        self.assertFalse(coverage_only_binary(subset))
+        withheld = check_outcome_for_result(
+            ReviewResult(
+                summary="Partial review.",
+                comments=(),
+                provider="openai-compatible",
+                review_status="partial",
+                coverage=subset,
+            ),
+            policy="auto-approve",
+            mixed_coverage_satisfied=coverage_only_binary(subset),
+        )
+        self.assertEqual(withheld.conclusion, "action_required")
+
+        empty_fragments = build_authenticated_coverage_manifest(
+            inventory=inventory[:1],
+            reviewed_unit_ids=(left,),
+            sub_hunks_by_parent={left: ()},
+        )
+        assert empty_fragments is not None
+        self.assertEqual(empty_fragments.files[0].outcome, "partially-reviewed")
+        self.assertNotEqual(empty_fragments.hunks[0].outcome, "reviewed")
+
+        incidental = check_outcome_for_result(
+            ReviewResult(
+                summary="The notes mention coverage evidence in passing.",
+                comments=(),
+                provider="openai-compatible",
+                review_status="incomplete",
+            ),
+            policy="auto-approve",
+        )
+        self.assertIn("did not establish complete evidence", incidental.summary)
+        exact = check_outcome_for_result(
+            ReviewResult(
+                summary=MALFORMED_COVERAGE_EVIDENCE_SUMMARY,
+                comments=(),
+                provider="openai-compatible",
+                review_status="incomplete",
+            ),
+            policy="auto-approve",
+        )
+        self.assertEqual(exact.summary, MALFORMED_COVERAGE_EVIDENCE_SUMMARY)
 
     def test_incident_scale_coverage_survives_multipart_reload(self) -> None:
         """Three batches, 69 text files, 392 hunks, and three binaries round-trip."""

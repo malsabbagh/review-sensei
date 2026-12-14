@@ -49,6 +49,9 @@ COMPLETED_CONCLUSIONS = frozenset(
 )
 MAX_CHECK_TITLE_CHARS = 255
 MAX_CHECK_SUMMARY_CHARS = 4096
+MALFORMED_COVERAGE_EVIDENCE_SUMMARY = (
+    "Approval withheld because saved coverage evidence is malformed."
+)
 MAX_CHECK_PAGE_SIZE = 100
 
 
@@ -301,7 +304,8 @@ def check_outcome_for_result(
     if (
         policy != "advisory"
         and result.review_status == "incomplete"
-        and "coverage evidence" in result.summary
+        and result.summary == MALFORMED_COVERAGE_EVIDENCE_SUMMARY
+        and outcome.conclusion == "action_required"
     ):
         return CheckOutcome(
             conclusion=outcome.conclusion,

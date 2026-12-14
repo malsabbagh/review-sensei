@@ -87,10 +87,12 @@ def restore_coverage_from_authenticated_records(
     """Rebuild coverage when saved batch records prove this inventory.
 
     Returns ``None`` when the inventory digest, plan, or batch proof does not
-    authenticate the review. A batch that finished but omitted a hunk still
-    produces a manifest, and that hunk stays unreviewed. Split fragments can
-    be proven only when ``sub_hunks_by_parent`` is supplied; otherwise the
-    parent stays unreviewed and approval stays withheld.
+    authenticate the review. A missing batch output, or a batch that omitted a
+    hunk, still produces a manifest, and those hunks stay unreviewed. That
+    manifest names the gap. It does not mark the missing hunks reviewed, so
+    media confirmation cannot approve while any text hunk is unproven. Split
+    fragments can be proven only when ``sub_hunks_by_parent`` is supplied;
+    otherwise the parent stays unreviewed and approval stays withheld.
     """
 
     if len(plans) != 1 or not isinstance(inventory_sha256, str):
@@ -191,8 +193,12 @@ def _parent_proven(
 ) -> bool:
     if parent in gap_parents or parent in gap_ids:
         return False
-    pieces = fragments.get(parent)
-    if pieces:
+    if parent in fragments:
+        pieces = fragments[parent]
+        if not isinstance(pieces, Sequence) or isinstance(
+            pieces, (str, bytes, bytearray)
+        ):
+            return False
         units = tuple(unit for unit in pieces if isinstance(unit, str) and unit)
         if not units or any(unit in gap_ids for unit in units):
             return False

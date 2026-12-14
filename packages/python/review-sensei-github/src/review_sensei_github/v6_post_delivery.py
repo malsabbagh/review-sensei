@@ -29,6 +29,7 @@ from .approval import (
     qualification_state_for_publication,
 )
 from .checks import (
+    MALFORMED_COVERAGE_EVIDENCE_SUMMARY,
     MAX_CHECK_SUMMARY_CHARS,
     MAX_CHECK_TITLE_CHARS,
     REVIEW_CHECK_EXTERNAL_ID,
@@ -442,10 +443,7 @@ def _reconstruct_review_envelope_details(
             except ReviewInputError as exc:
                 summary = "Review incomplete."
                 if "coverage" in str(exc):
-                    summary = (
-                        "Approval withheld because saved coverage evidence "
-                        "is malformed."
-                    )
+                    summary = MALFORMED_COVERAGE_EVIDENCE_SUMMARY
                 return (
                     ReviewResult(
                         summary=summary,
