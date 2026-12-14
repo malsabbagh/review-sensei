@@ -1289,6 +1289,67 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
         self.assertFalse(mode_envelope)
         self.assertEqual(mode_result.summary, "Review incomplete.")
 
+    def test_compare_ordinals_use_the_per_file_batch_hunk_ids(self) -> None:
+        """A later file's Compare hunk index is not the batch's per-file index."""
+
+        batch_a = "src/a.py#h1:1,2+1,4:71cf2c7b8fb5ff00"
+        compare_b = "src/b.py#h2:1,2+1,4:0d30eb56a439e19d"
+        batch_b = "src/b.py#h1:1,2+1,4:03166b19de789fe4"
+        inventory = (
+            {
+                "path": "src/a.py",
+                "disposition": "text",
+                "hunk_ids": [batch_a],
+            },
+            {
+                "path": "src/b.py",
+                "disposition": "text",
+                "hunk_ids": [compare_b],
+            },
+        )
+        unaligned = build_authenticated_coverage_manifest(
+            inventory=inventory,
+            reviewed_unit_ids=(batch_a, batch_b),
+        )
+        assert unaligned is not None
+        self.assertEqual(unaligned.files[1].outcome, "partially-reviewed")
+        aligned = build_authenticated_coverage_manifest(
+            inventory=inventory,
+            reviewed_unit_ids=(batch_a, batch_b),
+            batch_parent_hunk_ids=(batch_a, batch_b),
+        )
+        assert aligned is not None
+        self.assertTrue(aligned.fully_reviewed)
+        mismatched = build_authenticated_coverage_manifest(
+            inventory=(
+                {
+                    "path": "src/b.py",
+                    "disposition": "text",
+                    "hunk_ids": [compare_b, "src/b.py#h3:5,1+5,1:cccccccccccccccc"],
+                },
+            ),
+            reviewed_unit_ids=(batch_b,),
+            batch_parent_hunk_ids=(batch_b,),
+        )
+        assert mismatched is not None
+        self.assertEqual(mismatched.files[0].outcome, "partially-reviewed")
+        parent = "src/b.py#h1:1,2+1,4:aaaaaaaaaaaaaaaa"
+        fragment = f"{parent}#s1"
+        split = build_authenticated_coverage_manifest(
+            inventory=(
+                {
+                    "path": "src/b.py",
+                    "disposition": "text",
+                    "hunk_ids": ["src/b.py#h2:1,2+1,4:bbbbbbbbbbbbbbbb"],
+                },
+            ),
+            reviewed_unit_ids=(fragment,),
+            sub_hunks_by_parent={parent: (fragment,)},
+            batch_parent_hunk_ids=(parent,),
+        )
+        assert split is not None
+        self.assertEqual(split.files[0].outcome, "reviewed")
+
     def test_incident_scale_coverage_survives_multipart_reload(self) -> None:
         """Three batches, 69 text files, 392 hunks, and three binaries round-trip."""
 

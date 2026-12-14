@@ -36,14 +36,22 @@ def build_authenticated_coverage_manifest(
     reviewed_unit_ids: Collection[str],
     sub_hunks_by_parent: Mapping[str, Sequence[str]] | None = None,
     non_text_changes: Sequence[Mapping[str, Any]] = (),
+    batch_parent_hunk_ids: Sequence[str] | None = None,
 ) -> CoverageManifest | None:
     """Reconcile every inventory hunk, including split fragments, to a manifest.
 
     A parent hunk is reviewed only when every fragment recorded for it is in
     ``reviewed_unit_ids``. A parent that was not split is reviewed only when
     its own id is in that set. Gaps and unproven text stay unreviewed.
+
+    Compare inventory ids number hunks across the whole diff. Batch parent ids
+    number each file from its own first hunk. When ``batch_parent_hunk_ids``
+    lists those per-file parents in file order, a file whose inventory and
+    parent lists are the same length is proven in that batch id space. A
+    different length is left on the inventory ids.
     """
 
+    inventory = _inventory_in_batch_hunk_space(inventory, batch_parent_hunk_ids)
     if not inventory:
         return None
     reviewed = {unit for unit in reviewed_unit_ids if isinstance(unit, str) and unit}
@@ -129,15 +137,74 @@ def restore_coverage_from_authenticated_records(
     for batch_id, proven in proven_by_batch.items():
         del batch_id
         reviewed.extend(proven)
+    parent_ids: list[str] = []
+    for batch in plan.batches:
+        if not isinstance(batch, Mapping):
+            continue
+        for hunk_id in _id_sequence(batch.get("parent_hunk_ids")):
+            if hunk_id not in parent_ids:
+                parent_ids.append(hunk_id)
     try:
         return build_authenticated_coverage_manifest(
             inventory=inventory_rows,
             reviewed_unit_ids=reviewed,
             sub_hunks_by_parent=sub_hunks_by_parent,
             non_text_changes=plan.non_text_changes,
+            batch_parent_hunk_ids=parent_ids,
         )
     except ReviewInputError:
         return None
+
+
+def _id_sequence(raw: object) -> tuple[str, ...]:
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
+        return ()
+    return tuple(item for item in raw if isinstance(item, str) and item)
+
+
+def _inventory_in_batch_hunk_space(
+    inventory: Sequence[Mapping[str, Any]],
+    batch_parent_hunk_ids: Sequence[str] | None,
+) -> Sequence[Mapping[str, Any]]:
+    """Return inventory whose text hunk ids use the batch parent id space.
+
+    Replacement is per file and only when the two lists have the same length.
+    """
+
+    if not batch_parent_hunk_ids:
+        return inventory
+    parents_by_path: dict[str, list[str]] = {}
+    for hunk_id in batch_parent_hunk_ids:
+        if not isinstance(hunk_id, str) or "#h" not in hunk_id:
+            continue
+        path = hunk_id.rpartition("#h")[0]
+        bucket = parents_by_path.setdefault(path, [])
+        if hunk_id not in bucket:
+            bucket.append(hunk_id)
+    if not parents_by_path:
+        return inventory
+    aligned: list[Mapping[str, Any]] = []
+    for entry in inventory:
+        if not isinstance(entry, Mapping):
+            aligned.append(entry)
+            continue
+        entry_path = entry.get("path")
+        current = _id_sequence(entry.get("hunk_ids"))
+        parents = (
+            parents_by_path.get(entry_path) if isinstance(entry_path, str) else None
+        )
+        if (
+            parents
+            and current
+            and len(current) == len(parents)
+            and current != tuple(parents)
+        ):
+            updated = dict(entry)
+            updated["hunk_ids"] = list(parents)
+            aligned.append(updated)
+        else:
+            aligned.append(entry)
+    return tuple(aligned)
 
 
 def _batch_hunk_ids(plan: BatchPlanRecord, batch_id: str) -> set[str] | None:

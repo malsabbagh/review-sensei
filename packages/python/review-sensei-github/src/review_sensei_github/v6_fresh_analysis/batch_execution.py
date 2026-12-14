@@ -1567,12 +1567,25 @@ def _attach_authenticated_coverage(
         primary_hunk_ids = getattr(batch, "primary_hunk_ids", ())
         if primary_hunk_ids:
             reviewed.extend(primary_hunk_ids)
+    parent_ids: list[str] = []
+    for batch in getattr(context, "planned_batches", ()) or ():
+        raw_parents = getattr(batch, "parent_hunk_ids", None)
+        if raw_parents is None and isinstance(batch, Mapping):
+            raw_parents = batch.get("parent_hunk_ids")
+        if not isinstance(raw_parents, Sequence) or isinstance(
+            raw_parents, (str, bytes, bytearray)
+        ):
+            continue
+        for hunk_id in raw_parents:
+            if isinstance(hunk_id, str) and hunk_id and hunk_id not in parent_ids:
+                parent_ids.append(hunk_id)
     try:
         coverage = build_authenticated_coverage_manifest(
             inventory=getattr(context, "inventory", ()),
             reviewed_unit_ids=reviewed,
             sub_hunks_by_parent=getattr(context, "sub_hunks_by_parent", None),
             non_text_changes=getattr(context, "non_text_changes", ()),
+            batch_parent_hunk_ids=parent_ids,
         )
     except ReviewInputError as exc:
         return _coverage_construction_failure(result, exc)
