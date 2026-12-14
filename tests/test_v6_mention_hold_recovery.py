@@ -2025,6 +2025,67 @@ class ZeroCallMentionHoldRunnerIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(recon_paid.blocker, "unresolved_durable_hold")
 
+        # Negative 1b: intervening gen-2 owner without a gen-3 owner fails closed for gen-3 takeover
+        # even when the gen-1 hold itself was zero-call.
+        pr_gap = _SimulatedPRSurface(head_sha=HEAD_A)
+        pr_gap.add_comment(
+            format_v6_record_marker(
+                _make_owner_record(
+                    slot_key=slot_key,
+                    operation_id=_MENTION_OP_ISSUE,
+                    generation=1,
+                    lease_epoch=1,
+                    pr_head_sha=HEAD_A,
+                )
+            ),
+            is_app=True,
+        )
+        pr_gap.add_comment(
+            format_v6_record_marker(
+                _make_mention_hold(
+                    slot_key=slot_key,
+                    operation_id=_MENTION_OP_ISSUE,
+                    generation=1,
+                    lease_epoch=1,
+                    reason_code="v6_reassessment_target_not_pending",
+                )
+            ),
+            is_app=True,
+        )
+        o2_gap = _make_owner_record(
+            slot_key=slot_key,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:command:801",
+            generation=2,
+            lease_epoch=2,
+            pr_head_sha=HEAD_A,
+        )
+        pr_gap.add_comment(format_v6_record_marker(o2_gap), is_app=True)
+        engine_gap = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(pr_gap.handle_wf),
+                broker_app_transport=_ScriptedTransport(pr_gap.handle_app),
+            )
+        )
+        recon_gap = engine_gap.reconcile_takeover_read_only(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            slot_key=slot_key,
+            old_generation=3,
+            old_lease_epoch=3,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:command:803",
+            current_head_sha=HEAD_A,
+            fresh_pull_request_review=False,
+        )
+        self.assertEqual(recon_gap.blocker, "unresolved_durable_hold")
+
         # Negative 2: gen 2 crashed into HOLD (v6_lease_hold) with NO gen-2 DurableHoldRecord;
         # historical gen-1 zero-call hold must NOT clear the gen-2 HOLD in V6PilotRunner.
         pr_hold = _SimulatedPRSurface(head_sha=HEAD_A)
