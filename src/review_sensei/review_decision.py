@@ -1199,7 +1199,9 @@ def run_decisions(
         for packet in batch:
             candidate_provenance[packet["candidate_id"]]["dispatched"] = True
         try:
-            response = dispatch_decision(provider, decision_request, work, plan=packed)
+            response = dispatch_decision(
+                provider, decision_request, work, plan=packed, allow_cache=True
+            )
             response.validate(decision_request)
         except (DecisionAnswerError, DecisionUnavailable) as exc:
             reasons[exc.reason.value] += len(batch)

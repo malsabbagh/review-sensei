@@ -365,7 +365,13 @@ class RequestExecutionGateway:
             if self._cache_store is not None
             else active_request_cache()
         )
-        cache_enabled = allow_cache and not isinstance(store, NullRequestCache)
+        # A callback name/model alone cannot identify its destination.
+        # Do not share responses when the sanitized route is absent.
+        cache_enabled = (
+            allow_cache
+            and bool(cache_key.endpoint.strip())
+            and not isinstance(store, NullRequestCache)
+        )
 
         if cache_enabled:
             try:

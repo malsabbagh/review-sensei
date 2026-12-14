@@ -407,14 +407,14 @@ class RequestGatewayTests(unittest.TestCase):
             self.assertEqual(p1.text, p2.text)
             self.assertEqual(primary_provider.calls, 3)
 
-            d1 = dispatch_decision(dec_provider, dec_req, work)
-            d2 = dispatch_decision(dec_provider, dec_req, work)
+            d1 = dispatch_decision(dec_provider, dec_req, work, allow_cache=True)
+            d2 = dispatch_decision(dec_provider, dec_req, work, allow_cache=True)
             self.assertEqual(d1.request_sha256, d2.request_sha256)
             self.assertEqual(dec_provider.calls, 1)
             self.assertEqual(work.calls, 1)
 
-            # allow_cache=False bypasses cache hit (e.g. exception batch 1:1 accounting).
-            d3 = dispatch_decision(dec_provider, dec_req, work, allow_cache=False)
+            # Default callers require one admitted dispatch even on a warm cache.
+            d3 = dispatch_decision(dec_provider, dec_req, work)
             self.assertEqual(d3.request_sha256, d1.request_sha256)
             self.assertEqual(dec_provider.calls, 2)
             self.assertEqual(work.calls, 2)
@@ -455,6 +455,8 @@ class RequestGatewayTests(unittest.TestCase):
         from review_sensei.review_decision import dispatch_exception_batch
 
         class NonWireAdapter:
+            endpoint = "https://example.test/decision"
+
             def evaluate(self, request, execution):
                 for _ in range(debits):
                     execution.execute(request.state, lambda _t, _m: "ok")
@@ -486,7 +488,7 @@ class RequestGatewayTests(unittest.TestCase):
             )
             with self.subTest(debits=debits), with_request_cache(cache):
                 with self.assertRaisesRegex(ReviewInputError, "one admitted dispatch"):
-                    dispatch_decision(NonWireAdapter(), req, work)
+                    dispatch_decision(NonWireAdapter(), req, work, allow_cache=True)
                 self.assertEqual(work.calls, debits)
                 self.assertEqual(cache.stats()["entries"], 0)
 
@@ -506,6 +508,85 @@ class RequestGatewayTests(unittest.TestCase):
                 self.assertEqual(record["dispatch_state"], "possibly_accepted")
                 self.assertEqual(record["attempt_ids"], [req.digest()])
                 self.assertEqual(work.calls, 2 * debits)
+
+    def test_non_wire_cache_requires_a_route_and_binds_request_limits(self):
+        req = ProviderRequest(prompt="check", model="stub-model")
+        for verification in (False, True):
+            tracker = ResourceBudgetTracker(ResourceBudget.create(max_provider_calls=8))
+            work = DecisionExecution(
+                tracker,
+                DecisionConfiguration(
+                    enabled=True, provider="ollama", model="local", max_calls=8
+                ),
+                8,
+            )
+
+            def send(provider, request):
+                if verification:
+                    return verify_primary(provider, request, work, allow_cache=True)
+                return dispatch_primary(provider, request, tracker).text
+
+            cache = BoundedInMemoryRequestCache()
+            with with_request_cache(cache):
+                with self.subTest(verification=verification, route="missing"):
+                    for text in ("first", "second"):
+                        callback = _StubLLMProvider(text=text)
+                        callback.endpoint = ""
+                        self.assertEqual(send(callback, req), text)
+                        self.assertEqual(callback.calls, 1)
+                    self.assertEqual(cache.stats()["entries"], 0)
+                with self.subTest(verification=verification, route="known"):
+                    provider = _StubLLMProvider(text="original")
+                    self.assertEqual(send(provider, req), "original")
+                    provider.text = "timeout"
+                    self.assertEqual(send(provider, req), "original")
+                    self.assertEqual(
+                        send(provider, replace(req, timeout_seconds=1)), "timeout"
+                    )
+                    provider.text = "limits"
+                    limited = replace(req, limits=replace(req.limits, max_comments=5))
+                    self.assertEqual(send(provider, limited), "limits")
+                    self.assertEqual(provider.calls, 3)
+
+    def test_cache_reuse_neither_creates_nor_refunds_provider_allowance(self):
+        req = ProviderRequest(prompt="check", model="stub-model")
+        provider = _StubLLMProvider(text="1234")
+        tracker = ResourceBudgetTracker(ResourceBudget.create(max_provider_calls=1))
+        with with_request_cache(BoundedInMemoryRequestCache()):
+            for _ in range(3):
+                self.assertEqual(dispatch_primary(provider, req, tracker).text, "1234")
+            self.assertEqual(
+                (tracker.provider_calls, tracker.charged_input_bytes), (1, 5)
+            )
+            with self.assertRaises(RequestHeld) as exc:
+                dispatch_primary(provider, req, tracker, structural_retry=True)
+            self.assertEqual(exc.exception.diagnostic, "provider_call_limit")
+            tracker.request_window_bytes = 4
+            with self.assertRaises(RequestHeld) as exc:
+                dispatch_primary(provider, req, tracker)
+            self.assertEqual(exc.exception.diagnostic, "prompt_budget")
+            self.assertEqual(provider.calls, 1)
+
+        work = DecisionExecution(
+            ResourceBudgetTracker(ResourceBudget.create(max_provider_calls=4)),
+            DecisionConfiguration(
+                enabled=True, provider="ollama", model="local", max_output_bytes=8
+            ),
+            4,
+        )
+        with with_request_cache(BoundedInMemoryRequestCache()):
+            for _ in range(3):
+                self.assertEqual(
+                    verify_primary(provider, req, work, allow_cache=True), "1234"
+                )
+            self.assertEqual((work.calls, work.tracker.response_bytes), (1, 4))
+            self.assertEqual(verify_primary(provider, req, work), "1234")
+            self.assertEqual((work.calls, work.tracker.response_bytes), (2, 8))
+            with self.assertRaises(DecisionUnavailable) as exc:
+                verify_primary(provider, req, work, allow_cache=True)
+            self.assertEqual(exc.exception.reason, DecisionReason.BUDGET)
+            self.assertEqual(work.tracker.response_bytes_reserved, 0)
+            self.assertEqual(provider.calls, 3)
 
     def test_non_wire_verification_cache_is_bound_to_host_and_route(self):
         provider = _StubLLMProvider(text="first")
@@ -558,14 +639,14 @@ class RequestGatewayTests(unittest.TestCase):
             4,
         )
         with with_request_cache(BoundedInMemoryRequestCache()):
-            dispatch_decision(provider, request, work)
-            dispatch_decision(provider, request, work)
+            dispatch_decision(provider, request, work, allow_cache=True)
+            dispatch_decision(provider, request, work, allow_cache=True)
             self.assertEqual((provider.calls, work.calls), (1, 1))
             with patch(
                 "review_sensei.request_packing._validate_cached_decision_response",
                 side_effect=ValueError("invalid cached response"),
             ) as validate:
-                dispatch_decision(provider, request, work)
+                dispatch_decision(provider, request, work, allow_cache=True)
             validate.assert_called_once()
             self.assertEqual((provider.calls, work.calls), (2, 2))
 
@@ -736,7 +817,7 @@ class RequestGatewayTests(unittest.TestCase):
         )
         req = _sample_decision_request("c_err")
         with with_request_cache(scoped_cache), self.assertRaises(DecisionUnavailable):
-            dispatch_decision(failing, req, work)
+            dispatch_decision(failing, req, work, allow_cache=True)
         self.assertEqual(scoped_cache.stats()["entries"], 0)
 
 

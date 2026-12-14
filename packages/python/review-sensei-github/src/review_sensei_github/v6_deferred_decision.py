@@ -1997,7 +1997,11 @@ def _run_deferred_decision_pass_impl(
             else:
                 try:
                     response = dispatch_decision(
-                        decision_provider, dec_req, work, plan=packed_decision
+                        decision_provider,
+                        dec_req,
+                        work,
+                        plan=packed_decision,
+                        allow_cache=True,
                     )
                     response.validate(dec_req)
                 except (DecisionAnswerError, DecisionUnavailable) as exc:

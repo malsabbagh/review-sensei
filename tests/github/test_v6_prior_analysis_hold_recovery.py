@@ -390,6 +390,69 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         self.assertEqual(len(resolve_calls), 1)
         self.assertEqual(resolve_calls[0]["hold_record_comment_id"], hold_cid)
 
+    def test_deferred_hold_requires_exact_primary_coverage_after_dispatch(self) -> None:
+        op = "op-gen7"
+        bid = "batch-001-de3a16b316e9"
+        _, plan_sha, prompts = _build_batch_plan(operation_id=op, batch_ids=(bid,))
+        output = BatchOutputRecord(
+            record_id=f"batch-output:{op}:{bid}:1",
+            operation_id=op,
+            batch_id=bid,
+            plan_sha256=plan_sha,
+            hunk_ids_reviewed=(f"src/{bid}.py#h0",),
+            findings=(),
+            summary="Reviewed",
+            provider="fixture",
+        )
+        retry = BatchDispatchRecord(
+            record_id=f"batch-dispatch:{op}:{bid}:2",
+            operation_id=op,
+            generation=1,
+            batch_id=bid,
+            attempt=2,
+            plan_sha256=plan_sha,
+            prompt_sha256=prompts[bid],
+        )
+        finished = replace(output, record_id=f"batch-output:{op}:{bid}:2", attempt=2)
+        for case, stopped, records, accepted in (
+            ("complete", False, (output,), True),
+            (
+                "wrong hunks",
+                False,
+                (replace(output, hunk_ids_reviewed=("other",)),),
+                False,
+            ),
+            ("stop only", True, (), False),
+            ("paid stop then completion", True, (retry, finished), True),
+        ):
+            with self.subTest(case=case):
+                pr, slot, hold_cid, _, _ = self._setup_prior_hold_pr(
+                    operation_id=op,
+                    batch_ids=(bid,),
+                    target_batch_id=bid,
+                    include_attempt=stopped,
+                    attempt_status="partial",
+                    attempt_calls=1,
+                    attempt_diagnostic="v6_batch_partial:prompt_budget",
+                    hold_reason_code="v6_deferred_decision_budget_exhausted",
+                    hold_missing_evidence=(f"deferred_decision:{bid}",),
+                    extra_records=records,
+                    live_head_sha=HEAD_A,
+                )
+                recon = self._reconcile_takeover(
+                    pr,
+                    slot_key=slot,
+                    current_head_sha=HEAD_A,
+                    allow_same_head_review_remaining=True,
+                    fresh_pull_request_review=False,
+                )
+                if accepted:
+                    self.assertIsNone(recon.blocker)
+                    self.assertEqual(recon.prior_analysis_hold_comment_id, hold_cid)
+                else:
+                    self.assertEqual(recon.blocker, "unresolved_durable_hold")
+                    self.assertIsNone(recon.prior_analysis_hold_comment_id)
+
     def test_other_confirmed_analysis_stop_diagnostics_clear_on_new_head(self) -> None:
         for diag in (
             "v6_batch_inference_failed",

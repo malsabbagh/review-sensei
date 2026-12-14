@@ -22,6 +22,10 @@ from review_sensei.providers.decision import (
     OpenRouterDecisionProvider,
     default_decision_registry,
 )
+from review_sensei.request_gateway import (
+    BoundedInMemoryRequestCache,
+    with_request_cache,
+)
 from review_sensei.request_packing import _attempt
 from review_sensei.review_decision_contract import (
     ReviewDecisionQuestion,
@@ -241,6 +245,17 @@ class ReviewDecisionAdapterTests(unittest.TestCase):
         return OpenRouterDecisionProvider(
             configuration, key="synthetic-key", opener=wire
         )
+
+    def test_direct_evaluation_remains_metered_inside_a_cache_scope(self):
+        configuration = settings()
+        request = request_for(configuration)
+        wire = Wire(response_for(configuration))
+        execution = self.execution(configuration)
+        provider = self.adapter(configuration, wire)
+        with with_request_cache(BoundedInMemoryRequestCache()):
+            for _ in range(2):
+                provider.evaluate(request, execution).validate(request)
+        self.assertEqual((len(wire.requests), execution.calls), (2, 2))
 
     def test_ollama_uses_local_generate_and_exact_choice_schema(self):
         configuration = settings()

@@ -362,29 +362,52 @@ class _CollectedLedger:
                 "missing reviewed coverage for expected hunk(s):"
             )
         if hold.reason_code in _DEFERRED_DECISION_HOLD_REASON_CODES:
+            expected_hunks = {
+                b["batch_id"]: frozenset(b["primary_hunk_ids"]) for b in plan.batches
+            }
+            if not expected_hunks:
+                return False
             def_charges: tuple[BatchOutputRecord | BatchAttemptRecord, ...] = (
                 *self.batch_outputs,
                 *self.batch_attempts,
             )
             outcomes_by_key: dict[
                 tuple[str, int], BatchOutputRecord | BatchAttemptRecord
-            ] = {
-                (r.batch_id, r.attempt): r
-                for r in def_charges
-                if r.operation_id == hold.operation_id and r.plan_sha256 == plan_sha
-            }
+            ] = {}
+            for charge in def_charges:
+                if (
+                    charge.operation_id != hold.operation_id
+                    or charge.plan_sha256 != plan_sha
+                ):
+                    continue
+                key = (charge.batch_id, charge.attempt)
+                if key in outcomes_by_key and outcomes_by_key[key] != charge:
+                    return False
+                outcomes_by_key[key] = charge
+            last_dispatch: dict[str, int] = {}
             for key in dispatched:
                 outcome = outcomes_by_key.get(key)
-                if outcome is None:
+                if outcome is None or outcome.batch_id not in expected_hunks:
                     return False
                 if isinstance(outcome, BatchOutputRecord):
-                    if not _batch_output_has_complete_analysis_coverage(outcome):
+                    if frozenset(outcome.hunk_ids_reviewed) != expected_hunks[
+                        outcome.batch_id
+                    ] or not _batch_output_has_complete_analysis_coverage(outcome):
                         return False
                 elif not outcome.confirmed_analysis_stop:
                     return False
-            if not dispatched:
-                if not plan.batches:
-                    return False
+                last_dispatch[outcome.batch_id] = max(
+                    outcome.attempt, last_dispatch.get(outcome.batch_id, 0)
+                )
+            # A confirmed stop accounts for a paid retry, not primary coverage.
+            # Only batches not dispatched here can use a retained output instead.
+            if any(
+                not isinstance(outcomes_by_key[key], BatchOutputRecord)
+                for key in last_dispatch.items()
+            ):
+                return False
+            retained = expected_hunks.keys() - last_dispatch.keys()
+            if retained:
                 allowed_ops = {hold.operation_id} | {
                     o.operation_id
                     for o in self.owners
@@ -392,19 +415,19 @@ class _CollectedLedger:
                     and o.generation <= hold.generation
                     and o.pr_head_sha == hold.pr_head_sha
                 }
-                covered_batches: set[str] = set()
-                for batch in plan.batches:
-                    bid = batch.get("batch_id")
-                    expected_hunks = frozenset(batch.get("primary_hunk_ids") or ())
-                    if any(
-                        out.batch_id == bid
-                        and out.operation_id in allowed_ops
-                        and frozenset(out.hunk_ids_reviewed) == expected_hunks
-                        and _batch_output_has_complete_analysis_coverage(out)
-                        for out in self.batch_outputs
-                    ):
-                        covered_batches.add(str(bid))
-                if len(covered_batches) != len(plan.batches):
+                covered_batches = {
+                    out.batch_id
+                    for out in self.batch_outputs
+                    if out.batch_id in retained
+                    and out.operation_id in allowed_ops
+                    and (
+                        out.operation_id != hold.operation_id
+                        or out.plan_sha256 == plan_sha
+                    )
+                    and frozenset(out.hunk_ids_reviewed) == expected_hunks[out.batch_id]
+                    and _batch_output_has_complete_analysis_coverage(out)
+                }
+                if covered_batches != retained:
                     return False
             _, deferred_unknown, _ = deferred_decision_call_summary(
                 self.assessment_parts, hold.operation_id

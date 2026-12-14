@@ -5,7 +5,7 @@ from __future__ import annotations
 from _thread import LockType
 from collections.abc import Callable, Iterable, Iterator
 from contextvars import ContextVar
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from functools import wraps
 from hashlib import sha256
 from threading import Lock
@@ -382,11 +382,14 @@ def primary_adapter(
     return primary_wire_adapter(guarded)
 
 
-def _canonical_json_digest(value: object) -> str:
+def _primary_payload_digest(request: ProviderRequest, plan: PlannedRequest) -> str:
+    """Bind exact wire bytes or the full callback request, including its limits."""
     import json
 
+    if plan.wire is not None:
+        return plan.wire.digest
     raw = json.dumps(
-        value,
+        asdict(request),
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
@@ -611,19 +614,7 @@ def dispatch_primary(
         if plan.wire is not None
         else (getattr(provider, "endpoint", "") or "")
     )
-    payload_sha = (
-        plan.wire.digest
-        if plan.wire is not None
-        else _canonical_json_digest(
-            {
-                "prompt": request.prompt,
-                "model": model_name,
-                "json_mode": request.json_mode,
-                "max_output_tokens": request.max_output_tokens,
-                "max_response_bytes": request.max_response_bytes,
-            }
-        )
-    )
+    payload_sha = _primary_payload_digest(request, plan)
     channel_limits = ChannelLimits(
         channel="primary_llm",
         max_input_bytes=max(1, route_ceiling),
@@ -755,9 +746,9 @@ def dispatch_decision(
     *,
     plan: PlannedRequest | None = None,
     require_wire: bool = False,
-    allow_cache: bool = True,
+    allow_cache: bool = False,
 ) -> ReviewDecisionResponse:
-    """The adapter's DecisionExecution boundary owns the debit."""
+    """Require one adapter debit by default. Only reuse-aware callers opt in."""
     from .decision_diagnostics import DecisionReason, DecisionUnavailable
 
     window = work.remaining_input_bytes()
@@ -884,19 +875,7 @@ def verify_primary(
         if plan.wire is not None
         else (getattr(provider, "endpoint", "") or "")
     )
-    payload_sha = (
-        plan.wire.digest
-        if plan.wire is not None
-        else _canonical_json_digest(
-            {
-                "prompt": request.prompt,
-                "model": model_name,
-                "json_mode": request.json_mode,
-                "max_output_tokens": request.max_output_tokens,
-                "max_response_bytes": request.max_response_bytes,
-            }
-        )
-    )
+    payload_sha = _primary_payload_digest(request, plan)
     # Use the same remaining reservation as DecisionExecution._reserve, not
     # the configured ceiling before earlier calls consumed part of it.
     max_output = min(work.remaining_response_bytes(), request.max_response_bytes)
