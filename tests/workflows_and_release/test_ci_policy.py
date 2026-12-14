@@ -49,7 +49,7 @@ def _run_blocks(text: str) -> list[str]:
 REQUIRED_CHECKS_NEEDS = (
     "needs: [compatibility, quality, schemas, package, npm, linux-standalone, "
     "intel-standalone, native-candidate, candidate-npm, candidate-consumer, "
-    "workers, codeql, static-quality, package-build, package-verify]"
+    "workers, codeql, static-quality, coverage-shard, package-build, package-verify]"
 )
 
 
@@ -621,7 +621,7 @@ class ActionPinPolicyTests(unittest.TestCase):
                     f'require_success "${{{{ needs.{name}.result }}}}"', script
                 )
         for aggregate, expected_needs in (
-            ("quality", ["static-quality"]),
+            ("quality", ["static-quality", "coverage-shard"]),
             ("package", ["package-build", "package-verify"]),
         ):
             with self.subTest(aggregate=aggregate):
@@ -629,32 +629,34 @@ class ActionPinPolicyTests(unittest.TestCase):
                 self.assertEqual(jobs[aggregate]["if"], "${{ !cancelled() }}")
 
     def test_compatibility_matrix_and_pytest_xdist_gates(self):
-        import shlex
-
         import yaml
 
         workflow = (
             Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
         )
         jobs = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]
-        expanded = {
-            (item["os"], item["python-version"])
-            for item in jobs["compatibility"]["strategy"]["matrix"]["include"]
+        expected_shards = {
+            ("ubuntu-latest", "3.11"): 6,
+            ("windows-latest", "3.12"): 3,
+            ("macos-latest", "3.13"): 3,
+            ("ubuntu-latest", "3.14"): 2,
         }
-        self.assertEqual(
-            expanded,
-            {
-                ("ubuntu-latest", "3.11"),
-                ("windows-latest", "3.12"),
-                ("macos-latest", "3.13"),
-                ("ubuntu-latest", "3.14"),
-            },
-        )
+        grouped: dict[tuple[str, str], list[int]] = {}
+        for item in jobs["compatibility"]["strategy"]["matrix"]["include"]:
+            key = (item["os"], item["python-version"])
+            self.assertEqual(item["shards"], expected_shards[key])
+            grouped.setdefault(key, []).append(item["shard"])
+        self.assertEqual(set(grouped), set(expected_shards))
+        for key, shards in grouped.items():
+            self.assertEqual(sorted(shards), list(range(1, expected_shards[key] + 1)))
         compat_runs = "\n".join(
             step.get("run", "") for step in jobs["compatibility"]["steps"]
         )
-        self.assertIn("python -m pytest -n auto", compat_runs)
-        for job_name in ("compatibility", "quality"):
+        self.assertIn(
+            'python -m pytest -n auto --shard "${{ matrix.shard }}/${{ matrix.shards }}"',
+            compat_runs,
+        )
+        for job_name in ("compatibility", "coverage-shard", "quality"):
             runs = "\n".join(step.get("run", "") for step in jobs[job_name]["steps"])
             self.assertNotIn("scripts/run_checkout_tests.py", runs)
             self.assertNotIn("scripts/verify_test_shards.py", runs)
@@ -662,16 +664,24 @@ class ActionPinPolicyTests(unittest.TestCase):
         self.assertIn("pytest -n auto", pkg_runs)
         self.assertNotIn("scripts/run_installed_test_suites.py", pkg_runs)
         self.assertNotIn("scripts/verify_test_shards.py", pkg_runs)
+        coverage_runs = "\n".join(
+            step.get("run", "") for step in jobs["coverage-shard"]["steps"]
+        )
+        self.assertIn(
+            'pytest -n auto --shard "${{ matrix.shard }}/2" '
+            "--cov=review_sensei --cov-branch",
+            coverage_runs,
+        )
         quality_cov = next(
             step
             for step in jobs["quality"]["steps"]
             if step.get("name") == "Branch coverage"
         )
-        cov_cmd = shlex.split(quality_cov["run"])
-        self.assertIn("pytest", cov_cmd)
-        self.assertIn("--cov=review_sensei", cov_cmd)
-        self.assertIn("--cov-branch", cov_cmd)
-        self.assertIn("--cov-fail-under=80", cov_cmd)
+        self.assertIn("coverage combine", quality_cov["run"])
+        self.assertIn(
+            "coverage report --precision=2 --show-missing --fail-under=80",
+            quality_cov["run"],
+        )
 
     def test_codeql_job_is_read_only_and_not_pull_request_target(self):
         workflow = (
@@ -1525,24 +1535,40 @@ class ActionPinPolicyTests(unittest.TestCase):
         workflow_text = (
             root / ".github" / "workflows" / "review-sensei-run.yml"
         ).read_text(encoding="utf-8")
-        self.assertIn("--cov-fail-under=80", ci_text)
+        self.assertIn("--fail-under=80", ci_text)
         self.assertNotIn("--fail-under=75", ci_text)
         self.assertNotIn("--cov-fail-under=75", ci_text)
         jobs = yaml.safe_load(ci_text)["jobs"]
+        measured = next(
+            step
+            for step in jobs["coverage-shard"]["steps"]
+            if step.get("name") == "Branch coverage shard"
+        )
+        commands = [shlex.split(line) for line in measured["run"].splitlines() if line]
+        command = next(c for c in commands if "pytest" in c)
+        self.assertIn("-n", command)
+        self.assertEqual(command[command.index("-n") + 1], "auto")
+        self.assertIn("--shard", command)
+        self.assertIn("--cov=review_sensei", command)
+        self.assertIn("--cov-branch", command)
+        self.assertIn("--cov-fail-under=0", command)
+        self.assertFalse(measured.get("continue-on-error", False))
+        self.assertEqual(measured["env"], {"COVERAGE_CORE": "sysmon"})
+        shard_setup = next(
+            step
+            for step in jobs["coverage-shard"]["steps"]
+            if "actions/setup-python@" in step.get("uses", "")
+        )
+        self.assertEqual(shard_setup["with"]["python-version"], "3.14")
         coverage = next(
             step
             for step in jobs["quality"]["steps"]
             if step.get("name") == "Branch coverage"
         )
-        commands = [shlex.split(line) for line in coverage["run"].splitlines() if line]
-        command = next(c for c in commands if "pytest" in c)
-        self.assertIn("-n", command)
-        self.assertEqual(command[command.index("-n") + 1], "auto")
-        self.assertIn("--cov=review_sensei", command)
-        self.assertIn("--cov-branch", command)
-        self.assertIn("--cov-fail-under=80", command)
+        self.assertIn("coverage combine", coverage["run"])
+        self.assertIn("coverage report", coverage["run"])
+        self.assertIn("--fail-under=80", coverage["run"])
         self.assertFalse(coverage.get("continue-on-error", False))
-        self.assertEqual(coverage["env"], {"COVERAGE_CORE": "sysmon"})
         # Branch data is measured and reported by the same interpreter.
         setup = next(
             step

@@ -66,16 +66,22 @@ MAX_NOTE_BYTES = 256 * 1024
 # every lane. Release admission can attest the Python/platform jobs while npm
 # is independently waiting, failing, or absent.
 COMPATIBILITY_LANES = (
-    ("3.11", "ubuntu-latest", 8),
-    ("3.12", "windows-latest", 5),
-    ("3.13", "macos-latest", 5),
-    ("3.14", "ubuntu-latest", 8),
+    ("3.11", "ubuntu-latest", 6),
+    ("3.12", "windows-latest", 3),
+    ("3.13", "macos-latest", 3),
+    ("3.14", "ubuntu-latest", 2),
 )
+COVERAGE_SHARDS = 2
 CI_JOBS = frozenset(
     {
         *(
-            f"Compatibility (Python {py}, {os_name})"
-            for py, os_name, _ in COMPATIBILITY_LANES
+            f"Compatibility (Python {py}, {os_name}, {shard}/{shards})"
+            for py, os_name, shards in COMPATIBILITY_LANES
+            for shard in range(1, shards + 1)
+        ),
+        *(
+            f"Branch coverage shard ({shard}/{COVERAGE_SHARDS})"
+            for shard in range(1, COVERAGE_SHARDS + 1)
         ),
         "Quality gates",
         "Static quality checks",
