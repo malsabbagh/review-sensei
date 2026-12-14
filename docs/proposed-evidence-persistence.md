@@ -2,9 +2,7 @@
 
 **Historical proposal status:** PR236 was unmerged at the inspected `9fb5ad6`
 snapshot below and subsequently merged into main. This page preserves that
-proposal's claims and measurements. See the
-[independent architecture review](epic238-architecture-review.md) for current
-`7030520` source behavior, remaining gaps and separate qualification status.
+proposal's claims and measurements.
 
 This is a separate review snapshot of a **then-unmerged proposal**, not the current
 runtime reference. For source behavior at the historical inspected main revision,
@@ -195,7 +193,7 @@ merge, release, deploy, move a channel or rerun an affected hosted review.
 
 For existing experimental unified-work deployment constraints, see
 [shared review work](shared-review-work.md). For the current-main count/reserve
-rationale, see [ADR 0070](adr/0070-bounded-checkpoint-overflow.md) and
+rationale, see [ADR 0070](adr/archive/0070-bounded-checkpoint-overflow.md) and
 [ADR 0053](adr/0053-bounded-durable-convergence-history.md).
 
 [proposed-adr]: https://github.com/malsabbagh/review-sensei/blob/9fb5ad6bf74c8cd169b730df4bd5232f59ef2d7d/docs/adr/0072-lossless-inline-review-evidence.md

@@ -73,7 +73,7 @@ when the recognized complete core build inputs are identical. The receipt
 records that core source separately as `release_source_sha`, preserves each
 project's own publication provenance and rechecks both sources. Missing proof,
 changed inputs or an unrecognized build recipe refuses this exemption. See
-[ADR 0105](adr/0105-hosted-only-python-release-sources.md).
+[ADR 0105](adr/archive/0105-hosted-only-python-release-sources.md).
 
 The asset inventory is an exact four-item set: one bounded five-item API page
 must contain no fifth asset and advertise no next page. Missing/malformed headers
@@ -103,7 +103,7 @@ For a reused core from the combined-workflow era (0.6.19–0.8.8), installed
 qualification checks the six Python jobs and original publisher execution in
 the signed core's known workflow. Split releases still require the complete
 Python run, including its result recorder. Pages uses its own full-distribution gate.
-See [ADR 0095](adr/0095-pypi-qualified-major-channel.md) for next-release rollout.
+See [ADR 0095](adr/archive/0095-pypi-qualified-major-channel.md) for next-release rollout.
 
 Tagged workflow files are parsed as bounded data in the admission job.
 The published-wheel surface checks cover caller/reusable inputs, explicit optional

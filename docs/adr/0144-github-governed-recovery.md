@@ -3,7 +3,6 @@
 Status: Proposed
 Date: 2026-11-26
 Decision owner: ReviewSensei maintainers
-Proposal: [docs/proposals/v6-github-governed-recovery.md](../proposals/v6-github-governed-recovery.md)
 
 ## Context
 

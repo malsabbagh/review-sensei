@@ -9,7 +9,7 @@ optional semantic notes, and prints a `controlled-restart-review-worksheet-v1`.
 Its matches are reviewer suggestions, never authenticated current inventory,
 successor dispositions or approval. Both tools are optional and perform no HTTP.
 The actual `restart-run` still requires its verified installed compiled row and
-all existing live admission checks. See [ADR0120](adr/0120-controlled-serialized-restart.md).
+all existing live admission checks. See [ADR0120](adr/archive/0120-controlled-serialized-restart.md).
 
 ## npm launcher contract (issue #103)
 
@@ -500,7 +500,7 @@ by the record digest and omitted for legacy records. Authenticated continuation
 can reclaim abandoned analysis using the separate read-only `review_actions`
 capability and live completion proof; it preserves PR-wide completed counters,
 records one failure on the abandoned head, and cannot discard saved publication
-work. See [ADR 0063](adr/0063-authenticated-reservation-recovery.md).
+work. See [ADR 0063](adr/archive/0063-authenticated-reservation-recovery.md).
 
 `ReviewResult.to_dict()` produces a JSON-compatible document that validates
 against `review-result.schema.json`.
@@ -513,7 +513,7 @@ legacy results remain readable but cannot supply reusable coverage. Same-source
 continuation survives a fresh service instance and JSON round trip. This field
 does not change the frozen v1 content digest, grant publication authority, or
 replace independent transaction checks. Its serialized bytes count toward the
-existing result limit. See [ADR 0102](adr/0102-bind-partial-continuation-to-review-input.md).
+existing result limit. See [ADR 0102](adr/archive/0102-bind-partial-continuation-to-review-input.md).
 
 Operational results always include the optional `review_status` key. Directly
 constructed results default to `incomplete`; the trusted review service marks
@@ -977,8 +977,8 @@ Operator modes apply `evaluate_blocker_admission` before GitHub review events
 and do not change the `github.reviews` approval policy.
 `REVIEWSENSEI_REVIEW_SHADOW`
 displays an observation-only operator policy in doctor/plan without changing
-publication. See [ADR 0046](adr/0046-evidence-based-blocker-admission-and-review-loop-convergence.md)
-and [ADR 0051](adr/0051-sequential-evaluation-and-shadowing.md).
+publication. See [ADR 0046](adr/archive/0046-evidence-based-blocker-admission-and-review-loop-convergence.md)
+and [ADR 0051](adr/archive/0051-sequential-evaluation-and-shadowing.md).
 `doctor --network` performs read-only GET probes and never mints a token or
 sends a generation request.
 
@@ -1021,8 +1021,8 @@ synthetic sentinel against a convergence policy. It never constructs a
 provider or writes to GitHub. The publication default is `merge-focused`;
 `--compare-default` reports both arms. Rounds are uncounted, so the replay
 payload carries no cap or remaining-allowance fields. See
-[ADR 0051](adr/0051-sequential-evaluation-and-shadowing.md) and
-[ADR 0055](adr/0055-merge-focused-default-and-legacy-retirement.md).
+[ADR 0051](adr/archive/0051-sequential-evaluation-and-shadowing.md) and
+[ADR 0055](adr/archive/0055-merge-focused-default-and-legacy-retirement.md).
 
 `--observed` writes an observed-convergence report through
 `review_sensei_github.observed.run_observed_review_sequence`.
@@ -1263,8 +1263,8 @@ across heads or results. The whole command keeps one 64-call budget, with four
 calls reserved for finalization, and its original 60-second deadline. Explicit
 retries reconcile owned publications and repeat current authority checks. Source
 qualification and actual deployment remain separate evidence. See
-[ADR 0103](adr/0103-bounded-hosted-media-confirmation.md) and
-[ADR 0077](adr/0077-explicit-human-file-review.md).
+[ADR 0103](adr/archive/0103-bounded-hosted-media-confirmation.md) and
+[ADR 0077](adr/archive/0077-explicit-human-file-review.md).
 
 The publication boundary resolves an omitted convergence policy to the
 `merge-focused` default and binds the same policy digest as preparation; a
@@ -1459,7 +1459,7 @@ whether any inventoried concern remains pending. Old documents are readable
 but cannot clear human findings without this inventory. The document is not a
 provider-controlled public result; only the App publisher records it. Literal
 evidence validation and authenticated source/base/head checks precede every
-update. See [ADR 0061](adr/0061-human-reply-reassessment.md).
+update. See [ADR 0061](adr/archive/0061-human-reply-reassessment.md).
 
 
 ## OpenRouter response observations and usage (#119–#121)
@@ -1606,7 +1606,7 @@ owned set; missing, conflicting or uncertain incomplete storage remains held.
 Fresh consumer operations share one budget and revalidate mutable authority and
 the original complete visible explanation before applying decisions. Standard
 approval gates, including legitimately `not-required` provider qualification,
-remain unchanged. See [ADR 0094](adr/0094-default-human-inventory-reference.md).
+remain unchanged. See [ADR 0094](adr/archive/0094-default-human-inventory-reference.md).
 
 For schema 5, initial inference, decision persistence and final approval require
 fresh complete visible-prose validation. Nonauthoritative pending-receipt pages

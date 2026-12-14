@@ -26,7 +26,7 @@ describe("Epic238 actual consuming broker composition", () => {
     const directory = mkdtempSync(join(tmpdir(), "epic238-killed-grant-"));
     const children: ReturnType<typeof spawn>[] = [];
     function start() {
-      const child = spawn(process.execPath, [fileURLToPath(new URL("../../../tests/epic238_consuming_broker_bridge.mjs", import.meta.url)), join(directory, "broker.sqlite"), join(directory, "dispatches.jsonl")], { stdio: ["pipe", "pipe", "pipe"] });
+      const child = spawn(process.execPath, [fileURLToPath(new URL("../../../tests/support/epic238_consuming_broker_bridge.mjs", import.meta.url)), join(directory, "broker.sqlite"), join(directory, "dispatches.jsonl")], { stdio: ["pipe", "pipe", "pipe"] });
       children.push(child);
       const lines = createInterface({ input: child.stdout! });
       let id = 0;

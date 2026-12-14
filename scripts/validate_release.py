@@ -168,14 +168,18 @@ def _read_sdist(path: Path, expected_version: str | None) -> None:
                 raise ReleaseArtifactError(
                     "source distribution root files are incomplete"
                 )
-            if not any(
-                name.startswith("docs/") and name.endswith(".md") for name in relative
-            ):
+            excluded_prefixes = (
+                "docs/",
+                "examples/",
+                "evaluation/",
+                "scripts/",
+                "tests/",
+                ".github/",
+            )
+            if any(name.startswith(excluded_prefixes) for name in relative):
                 raise ReleaseArtifactError(
-                    "source distribution documentation is missing"
+                    "source distribution contains excluded repository files"
                 )
-            if not any(name.startswith("examples/") for name in relative):
-                raise ReleaseArtifactError("source distribution examples are missing")
             for required in DEFAULT_PACKAGE_FILES:
                 if f"src/review_sensei/{required}" not in relative:
                     raise ReleaseArtifactError(

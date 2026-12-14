@@ -3,13 +3,12 @@
 Status: Proposed
 Date: 2026-11-27
 Decision owner: ReviewSensei maintainers
-Proposal: [docs/proposals/v6-one-writer-per-pr-audit-and-contract.md](../proposals/v6-one-writer-per-pr-audit-and-contract.md)
 Frozen contract: [src/review_sensei/schemas/v6-coordinator-contract.json](../../src/review_sensei/schemas/v6-coordinator-contract.json)
-Amends: [ADR 0020](0020-cloudflare-github-app-package.md), [ADR 0073](0073-authenticated-feedback-mutation-grants.md), [ADR 0144](0144-github-governed-recovery.md)
+Amends: [ADR 0020](0020-cloudflare-github-app-package.md), [ADR 0073](archive/0073-authenticated-feedback-mutation-grants.md), [ADR 0144](0144-github-governed-recovery.md)
 
 ## Context
 
-Under [ADR 0020](0020-cloudflare-github-app-package.md) (migration `v3`) and [ADR 0073](0073-authenticated-feedback-mutation-grants.md), the Cloudflare Worker (`deploy/cloudflare/`) removed `DeliveryLedger` and `BrokerLedger` and persisted zero state across invocations. [ADR 0144](0144-github-governed-recovery.md) subsequently defined ReviewSensei v6's PR-resident recovery ledger (`reviewsensei:v6:intent:v1`, `receipt:v1`, `unresolved:v1`, `progress:v1`) and dual-credential split, keeping the Cloudflare broker stateless.
+Under [ADR 0020](0020-cloudflare-github-app-package.md) (migration `v3`) and [ADR 0073](archive/0073-authenticated-feedback-mutation-grants.md), the Cloudflare Worker (`deploy/cloudflare/`) removed `DeliveryLedger` and `BrokerLedger` and persisted zero state across invocations. [ADR 0144](0144-github-governed-recovery.md) subsequently defined ReviewSensei v6's PR-resident recovery ledger (`reviewsensei:v6:intent:v1`, `receipt:v1`, `unresolved:v1`, `progress:v1`) and dual-credential split, keeping the Cloudflare broker stateless.
 
 However, a purely stateless Worker cannot prevent two concurrent or overlapping runners from simultaneously holding valid, unrevoked GitHub App installation tokens for the same pull request, nor can it remember an issued token's handle long enough to deterministically revoke it via `DELETE /installation/token` before admitting a successor writer. GitHub Actions workflow concurrency (`cancel-in-progress: false`) is best-effort routing and does not protect against delayed retries, manual dispatches, or network timeouts at the token mint boundary.
 
@@ -23,7 +22,7 @@ At the same time, ReviewSensei must NOT turn the Cloudflare Worker into a second
 
 ## Decision
 
-Amend [ADR 0020](0020-cloudflare-github-app-package.md), [ADR 0073](0073-authenticated-feedback-mutation-grants.md), and [ADR 0144](0144-github-governed-recovery.md) to authorize **only** a narrow, per-PR SQLite Durable Object (`V6PrCoordinator`) in the Cloudflare Worker for **temporary per-PR credential custody, exclusive writer fencing, deterministic token revocation, and two-gate clearance/reconciliation**:
+Amend [ADR 0020](0020-cloudflare-github-app-package.md), [ADR 0073](archive/0073-authenticated-feedback-mutation-grants.md), and [ADR 0144](0144-github-governed-recovery.md) to authorize **only** a narrow, per-PR SQLite Durable Object (`V6PrCoordinator`) in the Cloudflare Worker for **temporary per-PR credential custody, exclusive writer fencing, deterministic token revocation, and two-gate clearance/reconciliation**:
 
 1. **Canonical per-PR coordination slot:**
    `V6PrCoordinator` is keyed strictly by `v6-pr:{host}:{app_id}:{installation_id}:{base_repo_id}:{pr_number}`, where `host` is canonicalized to a lowercase ASCII hostname with no port or path (`^v6-pr:[a-z0-9.-]+:[1-9][0-9]*:[1-9][0-9]*:[1-9][0-9]*:[1-9][0-9]*$`). Because GitHub installation tokens are scoped to a repository plus permissions (not a pull request), this per-PR key is a **ReviewSensei coordination boundary** that requires trusted, pinned v6 workflow code, no independent write credentials on pilot repos, and zero PR-controlled code execution in the write job.

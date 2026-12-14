@@ -102,7 +102,8 @@ document does not promise universal approval or exhaustive correctness.
 
 ## Final local receipt
 
-[Candidate receipt](remaining-lifecycle-candidate.json) identifies code/harness
+The historical candidate receipt (`remaining-lifecycle-candidate.json`, purged
+in repository cleanup) identified code/harness
 `509a1c93a6b4a9f7398bc2f40aefa2415ca8b290`, all 848 frozen tracked inputs,
 exact unpublished wheel/sdist hashes, installed origins and commands/results.
 All 3,577 checkout tests pass normally and under branch coverage (**82.52%**,
@@ -111,8 +112,9 @@ tests; installed canonical OpenAI configuration passes 18. All six post-package
 suites pass 1,148 rows, including 66 lifecycle methods. These are macOS arm64 /
 Python 3.14.6 observations, not final native/platform or deployed qualification.
 
-[Exact PyPI 0.8.1/hosted 0.3.1](published-0.8.1-expanded-lifecycle.json) passes
-its original five suites (1,082 rows) and fails 35 of 82 expanded lifecycle rows
+The historical PyPI 0.8.1 / hosted 0.3.1 receipt (`published-0.8.1-expanded-lifecycle.json`,
+purged in repository cleanup) passed
+its original five suites (1,082 rows) and failed 35 of 82 expanded lifecycle rows
 (including failing subcases; 66 parent methods executed). It retains 47 passing
 lifecycle rows. These are ordinary failures, not skips or expected failures. The
 old published artifact bytes do not contain the candidate's repairs. Historical

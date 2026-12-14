@@ -63,8 +63,8 @@ source. See [ADR 0040](adr/0040-community-managed-enterprise-boundary.md).
 
 | Asset | Provenance (repository evidence) | Copyright vs trademark |
 | --- | --- | --- |
-| Product name “ReviewSensei” | [ADR 0016](adr/0016-product-identity-rename-to-reviewsensei.md) | Trademark/source-identification rules: [`TRADEMARKS.md`](../TRADEMARKS.md). Copyright in documentation text follows the applicable file license (typically MIT). |
-| Site favicon / logo SVG | [`docs/site/assets/favicon.svg`](site/assets/favicon.svg); [ADR 0019](adr/0019-reviewsensei-dev-landing-page.md) describes an SVG derived from the landing-page prototype | **Copyright:** treated as project Software under root MIT unless a file-level notice says otherwise. **Uncertainty:** no separate artist assignment or trademark registration record appears in the repository; possession of the file alone does not prove exclusive copyright eligibility or cleared trademark rights. |
+| Product name “ReviewSensei” | [ADR 0016](adr/archive/0016-product-identity-rename-to-reviewsensei.md) | Trademark/source-identification rules: [`TRADEMARKS.md`](../TRADEMARKS.md). Copyright in documentation text follows the applicable file license (typically MIT). |
+| Site favicon / logo SVG | [`docs/site/assets/favicon.svg`](site/assets/favicon.svg); [ADR 0019](adr/archive/0019-reviewsensei-dev-landing-page.md) describes an SVG derived from the landing-page prototype | **Copyright:** treated as project Software under root MIT unless a file-level notice says otherwise. **Uncertainty:** no separate artist assignment or trademark registration record appears in the repository; possession of the file alone does not prove exclusive copyright eligibility or cleared trademark rights. |
 | Landing page HTML/CSS/JS | [`docs/site/`](site/) | MIT with the Software; GTM bootstrap is an external runtime dependency noted in ADR 0019. |
 
 Existing copyright permissions for logo/image files are **not** withdrawn by the
@@ -76,7 +76,7 @@ review and an explicitly scoped, maintainer-approved decision.
 | Channel | Canonical identifier (documented) | Operational notes / verification status |
 | --- | --- | --- |
 | Public repository | `https://github.com/malsabbagh/review-sensei` | Owner login `malsabbagh` is visible in repository metadata. |
-| Website / domain | `https://reviewsensei.dev` (`docs/site/CNAME`) | Canonical marketing site via GitHub Pages ([ADR 0019](adr/0019-reviewsensei-dev-landing-page.md)). **DNS registrar and account recovery control: not verified from repository evidence alone.** |
+| Website / domain | `https://reviewsensei.dev` (`docs/site/CNAME`) | Canonical marketing site via GitHub Pages ([ADR 0019](adr/archive/0019-reviewsensei-dev-landing-page.md)). **DNS registrar and account recovery control: not verified from repository evidence alone.** |
 | GitHub App | `https://github.com/apps/reviewsensei` (linked from the site and registration docs) | Registration/branding docs in [`docs/github-app-registration.md`](github-app-registration.md). **App owner account and recovery control: not verified beyond public App URL and docs.** |
 | PyPI | project name `review-sensei` | Publication runbook: [`docs/releasing.md`](releasing.md). **Publisher account recovery: not assessed in-repo.** |
 | npm scope / packages | `@reviewsensei/cli` and platform packages | Same releasing docs; Trusted Publishing / bootstrap described there. **npm org recovery: not assessed in-repo.** |

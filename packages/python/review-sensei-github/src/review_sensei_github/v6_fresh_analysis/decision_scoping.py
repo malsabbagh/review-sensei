@@ -1,0 +1,1559 @@
+"""Lazy fresh-PR ReviewSensei analysis subpackage module."""
+
+from __future__ import annotations
+
+import logging
+import os
+from collections import Counter
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+from review_sensei.budgets import (
+    ProviderCapabilities,
+    ReviewWorkBudgets,
+)
+from review_sensei.configuration import (
+    DEFAULT_CONFIG_FILENAME,
+    ProductConfiguration,
+    default_configuration,
+    load_configuration,
+)
+from review_sensei.context import (
+    finding_lifecycle_for_comment,
+    repository_path_matches,
+)
+from review_sensei.decision_diagnostics import DecisionReason
+from review_sensei.decision_provider import canonical as decision_canonical
+from review_sensei.decision_provider import digest as decision_digest
+from review_sensei.dependencies import lockfile_kind
+from review_sensei.diff import (
+    DiffFileRecord,
+)
+from review_sensei.errors import ReviewInputError
+from review_sensei.evidence import (
+    EvidenceRecord,
+    EvidenceSnapshot,
+    TargetedDiffEvidence,
+)
+from review_sensei.generated_mirrors import (
+    VerifiedMirrorAttestation,
+    mirror_path_matches,
+)
+from review_sensei.hosted import (
+    HostedPlan,
+    plan_hosted_execution,
+    validate_hosted_decision_credential,
+)
+from review_sensei.human_assessment import finding_instance_fingerprint
+from review_sensei.models import (
+    ReviewComment,
+    ReviewResult,
+)
+from review_sensei.outcomes import (
+    ResourceBudget,
+)
+from review_sensei.planning import is_generated_path
+from review_sensei.presentation import render_review_markdown
+from review_sensei.primary_diff_planner import (
+    pack_units_into_batches,
+    render_batch_diff_text,
+    split_and_group_diff_units,
+)
+from review_sensei.providers.openai_compatible import (
+    validate_openai_compatible_endpoint,
+)
+from review_sensei.providers.openrouter import OpenRouterRoutingPolicy
+from review_sensei.providers.registry import ProviderSettings
+from review_sensei.review_decision_evidence import safe_source_path
+from review_sensei.review_decision_receipt import (
+    LEGACY_CLAIMS,
+    LEGACY_COMPLETENESS_SCHEMA,
+    MAX_RECEIPT_BYTES,
+    build_result_with_legacy_diagnostics,
+    canonical_decision_receipt,
+    strip_legacy_completeness,
+    with_legacy_completeness,
+)
+from review_sensei.review_verdict import (
+    ReviewVerdict,
+    comment_admission,
+    comment_selection_digest,
+)
+from review_sensei.validation import (
+    DEFAULT_REVIEW_LIMITS,
+    ReviewLimits,
+)
+
+from ..publication import finding_instance_marker, finding_marker
+from ..v6_finding_history import (
+    EXACT_PRIOR_THREAD_PROOF,
+    PriorFinding,
+    build_prior_findings_metadata,
+    carried_forward_target,
+    format_prior_findings_instructions,
+    merge_carried_forward_into_review_body,
+    parse_carried_forward_findings,
+    paths_with_rename_sources,
+    verified_diff_renames,
+)
+from ..v6_finding_targets import FindingTarget, FindingTargets
+from ..v6_large_pr_merge import (
+    bound_merged_summary,
+    select_bounded_merge_entries,
+)
+from ..v6_recovery_ledger import (
+    V6LedgerIntegrityError,
+    assert_no_secrets_in_text,
+)
+from ..v6_review_presentation import (
+    ReviewStyle,
+    render_inline_finding,
+    render_review_overview,
+)
+from .git_inventory import format_batch_inventory_instructions
+from .models import (
+    _ALLOWED_ENV_KEYS,
+    _BACKEND_ADAPTERS,
+    _LOGGER,
+    _MAX_BATCH_INVENTORY_BYTES_LARGE,
+    _MAX_BATCH_INVENTORY_BYTES_SMALL,
+    _MIN_BATCH_INVENTORY_BYTES,
+    V6DiffUnit,
+    V6FreshAnalysisContext,
+    V6FreshAnalysisError,
+    V6PlannedBatch,
+    _facade,
+    _FileCoverageGap,
+)
+
+
+def _prior_findings_for_paths(
+    prior: Sequence[PriorFinding],
+    *,
+    paths: Collection[str],
+    diff_renames: Mapping[str, str],
+    incremental_renames: Mapping[str, str],
+) -> tuple[PriorFinding, ...]:
+    if not prior:
+        return ()
+    allowed = paths_with_rename_sources(paths, diff_renames)
+    return tuple(
+        pf for pf in prior if incremental_renames.get(pf.path, pf.path) in allowed
+    )
+
+
+def _batch_prior_findings(
+    prior: Sequence[PriorFinding],
+    batch: V6PlannedBatch,
+    incremental_renames: Mapping[str, str],
+) -> tuple[PriorFinding, ...]:
+    if not prior:
+        return ()
+    return _prior_findings_for_paths(
+        prior,
+        paths=(*batch.paths, *batch.alias_paths),
+        diff_renames=verified_diff_renames(batch.diff_text),
+        incremental_renames=incremental_renames,
+    )
+
+
+def _format_batch_prior_instructions(
+    prior: Sequence[PriorFinding],
+    *,
+    prior_head_sha: str | None,
+    base_instructions: str | None,
+    required_only: bool,
+    max_total_bytes: int = DEFAULT_REVIEW_LIMITS.max_instructions_bytes,
+) -> str | None:
+    # Optional historical prose is a display aid, not settlement authority.
+    # The caller retains the full prior inventory for metadata and reconciliation.
+    shown = (
+        tuple(item for item in prior if item.blocks_approval or item.needs_human)
+        if required_only
+        else prior
+    )
+    return format_prior_findings_instructions(
+        shown,
+        prior_head_sha=prior_head_sha,
+        base_instructions=base_instructions,
+        max_total_bytes=max_total_bytes,
+    )
+
+
+def build_v6_batch_instructions(
+    *,
+    context_instructions: str | None,
+    prior_findings: Sequence[PriorFinding],
+    prior_head_sha: str | None,
+    inventory: Sequence[Mapping[str, Any]],
+    planned_batches: Sequence[V6PlannedBatch],
+    batch: V6PlannedBatch,
+    batch_index: int | None = None,
+    incremental_renames: Mapping[str, str] | None = None,
+    max_inventory_bytes: int = _MAX_BATCH_INVENTORY_BYTES_SMALL,
+    max_total_bytes: int = DEFAULT_REVIEW_LIMITS.max_instructions_bytes,
+    required_prior_instructions_only: bool = False,
+) -> str | None:
+    """Build bounded per-batch ``ReviewRequest.instructions`` with prior history and PR inventory."""
+
+    with_prior = _format_batch_prior_instructions(
+        _batch_prior_findings(prior_findings, batch, incremental_renames or {}),
+        prior_head_sha=prior_head_sha,
+        base_instructions=context_instructions,
+        max_total_bytes=max_total_bytes,
+        required_only=required_prior_instructions_only,
+    )
+    return format_batch_inventory_instructions(
+        inventory=inventory,
+        planned_batches=planned_batches,
+        batch=batch,
+        batch_index=batch_index,
+        base_instructions=with_prior,
+        max_block_bytes=max_inventory_bytes,
+        max_total_bytes=max_total_bytes,
+    )
+
+
+def _pad_sizing_instructions(
+    base_instructions: str | None,
+    *,
+    target_additional_bytes: int,
+    max_total_bytes: int = DEFAULT_REVIEW_LIMITS.max_instructions_bytes,
+) -> str | None:
+    """Pad ``base_instructions`` to reserve worst-case per-batch instruction bytes during sizing."""
+
+    if target_additional_bytes <= 0:
+        return base_instructions
+    base_bytes = len(base_instructions.encode("utf-8")) if base_instructions else 0
+    sep_bytes = 2 if base_instructions else 0
+    allowed = min(
+        target_additional_bytes, max(0, max_total_bytes - base_bytes - sep_bytes)
+    )
+    if allowed <= 0:
+        return base_instructions
+    tag_open = "<pr-batch-inventory>"
+    tag_close = "</pr-batch-inventory>"
+    min_tag = len((tag_open + tag_close).encode("utf-8"))
+    if allowed <= min_tag:
+        filler = "x" * allowed
+    else:
+        filler = tag_open + ("x" * (allowed - min_tag)) + tag_close
+    return f"{base_instructions}\n\n{filler}" if base_instructions else filler
+
+
+def _resolve_service_prompt_ceiling(service: Any) -> int:
+    """Resolve the effective per-batch prompt byte ceiling enforced by ``service``."""
+
+    work_budgets = getattr(service, "work_budgets", None)
+    budget_obj = getattr(service, "budget", None)
+    capabilities = getattr(service, "capabilities", None)
+    if isinstance(work_budgets, ReviewWorkBudgets) and isinstance(
+        budget_obj, ResourceBudget
+    ):
+        effective = work_budgets.effective(
+            limits=DEFAULT_REVIEW_LIMITS,
+            resource=budget_obj,
+            mode="discovery",
+            capabilities=(
+                capabilities if isinstance(capabilities, ProviderCapabilities) else None
+            ),
+        )
+        ceiling_bytes = effective.effective_prompt_ceiling_bytes()
+        return min(ceiling_bytes, effective.batch_prompt_bytes)
+
+    service_ceiling = ReviewWorkBudgets().batch_prompt_bytes
+    if work_budgets is not None and isinstance(
+        getattr(work_budgets, "batch_prompt_bytes", None), int
+    ):
+        service_ceiling = min(service_ceiling, work_budgets.batch_prompt_bytes)
+    if budget_obj is not None and isinstance(
+        getattr(budget_obj, "max_prompt_bytes", None), int
+    ):
+        service_ceiling = min(service_ceiling, budget_obj.max_prompt_bytes)
+    return service_ceiling
+
+
+def _shrink_inventory_budget(current_budget: int, excess: int) -> int:
+    """Shrink ``current_budget`` after an overflow, dropping below the minimum."""
+
+    next_budget = max(0, current_budget - excess)
+    if next_budget < _MIN_BATCH_INVENTORY_BYTES or next_budget >= current_budget:
+        return 0
+    return next_budget
+
+
+def _max_inventory_cap_for_ceiling(prompt_ceiling_bytes: int) -> int:
+    return (
+        _MAX_BATCH_INVENTORY_BYTES_SMALL
+        if prompt_ceiling_bytes <= 65_536
+        else _MAX_BATCH_INVENTORY_BYTES_LARGE
+    )
+
+
+def _compute_inventory_budget_cap(
+    *,
+    prompt_ceiling_bytes: int,
+    available_headroom: int,
+    remaining_instr_bytes: int,
+) -> int:
+    """Compute bounded ``<pr-batch-inventory>`` byte cap from prompt headroom."""
+
+    max_cap = _max_inventory_cap_for_ceiling(prompt_ceiling_bytes)
+    budget = min(max_cap, remaining_instr_bytes, available_headroom // 4)
+    return budget if budget >= _MIN_BATCH_INVENTORY_BYTES else 0
+
+
+def _resolve_batch_inventory_budget(
+    context: V6FreshAnalysisContext,
+    batch: V6PlannedBatch,
+    *,
+    prior_instructions: str | None,
+    batch_index: int | None = None,
+) -> int:
+    """Resolve the byte cap for ``<pr-batch-inventory>`` during ``execute_v6_batch``."""
+
+    prior_bytes = len(prior_instructions.encode("utf-8")) if prior_instructions else 0
+    sep_bytes = 2 if prior_bytes else 0
+    remaining_instr = max(
+        0, DEFAULT_REVIEW_LIMITS.max_instructions_bytes - prior_bytes - sep_bytes
+    )
+    service = context.service
+    if (
+        context.primary_input_window_bytes is not None
+        or context.legacy_prompt_ceiling_bytes is not None
+    ):
+        # The hosted planner already remeasured this inventory cap with the
+        # exact primary renderer. Do not recompute it with a text-only estimate.
+        return min(context.batch_inventory_max_bytes or 0, remaining_instr)
+    service_ceiling = _resolve_service_prompt_ceiling(service)
+    if not (
+        hasattr(service, "measure_prompt_bytes")
+        or (hasattr(service, "_format_prompt") and hasattr(service, "stages"))
+    ):
+        if context.batch_inventory_max_bytes is not None:
+            return min(context.batch_inventory_max_bytes, remaining_instr)
+        return min(_max_inventory_cap_for_ceiling(service_ceiling), remaining_instr)
+
+    resolved_idx = batch_index
+    if resolved_idx is None:
+        resolved_idx = next(
+            (
+                idx
+                for idx, planned_batch in enumerate(context.planned_batches)
+                if planned_batch.batch_id == batch.batch_id
+            ),
+            0,
+        )
+    metadata = build_prior_findings_metadata(
+        context.prior_findings, prior_head_sha=context.prior_head_sha
+    )
+
+    def _measure(candidate_instructions: str | None) -> int:
+        return _facade()._measure_prompt_bytes(
+            service,
+            owner=context.owner,
+            repo=context.repo,
+            pull_request=context.pull_request,
+            pr_title=context.pr_title,
+            base_sha=context.merge_base_sha,
+            head_sha=context.head_sha,
+            model_name=context.model_name,
+            instructions=candidate_instructions,
+            metadata=metadata,
+            diff_text=batch.diff_text,
+            max_prompt_bytes=service_ceiling,
+            learnings=context.learnings,
+            propose_learnings=context.propose_learnings,
+            active_category_ids=context.active_category_ids,
+            lens_contexts=context.lens_contexts,
+            source_context=context.source_context,
+            untrusted_head_sha=context.untrusted_head_sha,
+            verified_mirrors=context.verified_mirrors,
+        )
+
+    if context.batch_inventory_max_bytes is not None:
+        budget = min(context.batch_inventory_max_bytes, remaining_instr)
+    else:
+        current_prompt_bytes = _measure(prior_instructions)
+        headroom = max(0, service_ceiling - current_prompt_bytes)
+        budget = _compute_inventory_budget_cap(
+            prompt_ceiling_bytes=service_ceiling,
+            available_headroom=headroom,
+            remaining_instr_bytes=remaining_instr,
+        )
+    if budget < _MIN_BATCH_INVENTORY_BYTES:
+        return 0
+
+    for _ in range(4):
+        if budget <= 0:
+            return 0
+        candidate_instructions = format_batch_inventory_instructions(
+            inventory=context.inventory,
+            planned_batches=context.planned_batches,
+            batch=batch,
+            batch_index=resolved_idx,
+            base_instructions=prior_instructions,
+            max_block_bytes=budget,
+        )
+        measured_bytes = _measure(candidate_instructions)
+        if measured_bytes <= service_ceiling:
+            return budget
+        budget = _shrink_inventory_budget(budget, measured_bytes - service_ceiling)
+
+    if budget > 0:
+        candidate_instructions = format_batch_inventory_instructions(
+            inventory=context.inventory,
+            planned_batches=context.planned_batches,
+            batch=batch,
+            batch_index=resolved_idx,
+            base_instructions=prior_instructions,
+            max_block_bytes=budget,
+        )
+        if _measure(candidate_instructions) > service_ceiling:
+            return 0
+    return budget
+
+
+def _split_and_group_diff_units(
+    text_diffs: Sequence[str],
+    *,
+    snapshot: EvidenceSnapshot,
+    batch_max_bytes: int,
+    batch_max_hunks: int,
+    prompt_ceiling_bytes: int,
+    measure_prompt_fn: Callable[[str], int],
+) -> tuple[list[V6DiffUnit], dict[str, tuple[str, ...]], dict[str, _FileCoverageGap]]:
+    """Delegate diff unitization, grouping, and hunk subdivision to core planner."""
+
+    units, sub_hunks_by_parent, core_gaps = split_and_group_diff_units(
+        text_diffs,
+        snapshot=snapshot,
+        batch_max_bytes=batch_max_bytes,
+        batch_max_hunks=batch_max_hunks,
+        prompt_ceiling_bytes=prompt_ceiling_bytes,
+        measure_prompt_fn=measure_prompt_fn,
+    )
+    unsupported_by_path = {
+        path: _FileCoverageGap(
+            parent_hunk_ids=list(gap.parent_hunk_ids),
+            unsupported_hunks=[u.to_dict() for u in gap.unsupported_hunks],
+        )
+        for path, gap in core_gaps.items()
+    }
+    return units, sub_hunks_by_parent, unsupported_by_path
+
+
+_render_batch_diff_text = render_batch_diff_text
+
+
+def _pack_units_into_planned_batches(
+    units: Sequence[V6DiffUnit],
+    *,
+    batch_max_bytes: int,
+    batch_max_files: int,
+    batch_max_hunks: int,
+    prompt_ceiling_bytes: int,
+    measure_prompt_fn: Callable[[str], int],
+) -> tuple[V6PlannedBatch, ...]:
+    """Delegate prompt-budgeted batch packing to core planner and wrap batches."""
+
+    try:
+        core_batches = pack_units_into_batches(
+            units,
+            batch_max_bytes=batch_max_bytes,
+            batch_max_files=batch_max_files,
+            batch_max_hunks=batch_max_hunks,
+            prompt_ceiling_bytes=prompt_ceiling_bytes,
+            measure_prompt_fn=measure_prompt_fn,
+        )
+    except ReviewInputError as exc:
+        if exc.diagnostic == "v6_batch_partition_invalid":
+            raise V6FreshAnalysisError("v6_batch_partition_invalid", str(exc)) from exc
+        raise
+    return tuple(V6PlannedBatch.from_planned_batch(batch) for batch in core_batches)
+
+
+def _verify_merged_exception_receipt(
+    receipt: Mapping[str, object], comments: Sequence[ReviewComment]
+) -> dict[str, object]:
+    try:
+        validated = canonical_decision_receipt(receipt)
+    except ReviewInputError as exc:
+        # V2 uses the bounded result-document size, not the legacy 64 KiB
+        # diagnostic addition limit. Never silently drop a v2 audit receipt.
+        raise V6FreshAnalysisError("v6_batch_decision_receipt_unverified") from exc
+    rows = validated["candidates"]
+    if (
+        not isinstance(rows, list)
+        or len(rows) != len(comments)
+        or any(
+            row["candidate_id"] != f"c{idx:04d}"
+            or row["claim_digest"] != finding_instance_fingerprint(comment)
+            for idx, (row, comment) in enumerate(zip(rows, comments, strict=True))
+        )
+    ):
+        raise V6FreshAnalysisError("v6_batch_decision_inventory_conflict")
+    return validated
+
+
+def _merge_decision_passes(
+    batch_results: Sequence[ReviewResult],
+    *,
+    kept_candidates: Sequence[Mapping[str, Any]],
+    merged_comments: Sequence[ReviewComment],
+    merged_summary: str,
+    all_candidates: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, object] | None:
+    """Merge per-batch ``decision_pass`` triage receipts into one valid receipt.
+
+    ``kept_candidates`` aligns 1:1 with ``merged_comments`` while optional
+    ``all_candidates`` preserves the pre-selection snapshot for completeness checks.
+    """
+
+    pre_merge_all: tuple[Mapping[str, Any], ...] | None = (
+        tuple(dict(c) for c in all_candidates) if all_candidates is not None else None
+    )
+    decision_passes = [
+        res.decision_pass for res in batch_results if res.decision_pass is not None
+    ]
+    if not decision_passes:
+        return None
+    if (
+        len(batch_results) == 1
+        and len(decision_passes) == 1
+        and len(merged_comments) == len(batch_results[0].comments)
+    ):
+        only = decision_passes[0]
+        return (
+            _verify_merged_exception_receipt(only, merged_comments)
+            if only.get("schema_version") == "2.0"
+            else dict(only)
+        )
+
+    first = decision_passes[0]
+    models: list[dict[str, object]] = []
+    seen_models: set[str] = set()
+    for dp in decision_passes:
+        raw_models = dp.get("models")
+        if isinstance(raw_models, list):
+            for item in raw_models:
+                if not isinstance(item, Mapping):
+                    continue
+                marker = repr(sorted(item.items()))
+                if marker not in seen_models and len(models) < 8:
+                    seen_models.add(marker)
+                    models.append(dict(item))
+
+    candidates: list[dict[str, object]] = []
+    if len(kept_candidates) == len(merged_comments):
+        for idx, cand in enumerate(kept_candidates[:250]):
+            copied = dict(cand)
+            copied["candidate_id"] = f"c{idx:04d}"
+            candidates.append(copied)
+    else:
+        for dp in decision_passes:
+            raw_cands = dp.get("candidates")
+            if not isinstance(raw_cands, list):
+                continue
+            for cand in raw_cands:
+                if isinstance(cand, Mapping) and len(candidates) < 250:
+                    copied = dict(cand)
+                    copied["candidate_id"] = f"c{len(candidates):04d}"
+                    candidates.append(copied)
+
+    full_candidates: Sequence[Mapping[str, Any]] = (
+        pre_merge_all if pre_merge_all is not None else candidates
+    )
+
+    def _sum_bounded(field: str) -> int:
+        total = 0
+        for dp in decision_passes:
+            raw_value = dp.get(field)
+            if isinstance(raw_value, int) and not isinstance(raw_value, bool):
+                total += raw_value
+        return max(0, min(1_000_000_000, total))
+
+    all_dp_complete = (
+        len(decision_passes) == len(batch_results)
+        and all(dp.get("status") == "complete" for dp in decision_passes)
+        and all(
+            c.get("status") == "assessed"
+            and c.get("action") in {"continue", "optional_suggestion"}
+            for c in full_candidates
+        )
+    )
+    summed_reasons: dict[str, int] = {}
+    for dp in decision_passes:
+        raw_reasons = dp.get("unprocessed_reasons")
+        if isinstance(raw_reasons, Mapping):
+            for key, count in raw_reasons.items():
+                if isinstance(key, str) and type(count) is int and count > 0:
+                    summed_reasons[key] = summed_reasons.get(key, 0) + count
+
+    merged_dp: dict[str, object] = {
+        "schema_version": "1.0",
+        "policy_digest": first["policy_digest"],
+        "input_sha256": decision_digest(
+            {
+                "summary": merged_summary,
+                "comments": [c.to_dict() for c in merged_comments],
+            }
+        ),
+        "inventory_sha256": decision_digest([c.to_dict() for c in merged_comments]),
+        "status": "complete" if all_dp_complete else "incomplete",
+        "provider": first["provider"],
+        "model": first["model"],
+        "models": models,
+        "candidates": candidates,
+        "calls": _sum_bounded("calls"),
+        "input_bytes": _sum_bounded("input_bytes"),
+        "output_bytes": _sum_bounded("output_bytes"),
+        "output_reserved": _sum_bounded("output_reserved"),
+        "elapsed_ms": _sum_bounded("elapsed_ms"),
+        "verification_called": any(
+            bool(dp.get("verification_called")) for dp in decision_passes
+        ),
+    }
+    unprocessed_total = sum(1 for c in candidates if c.get("status") == "unprocessed")
+    if unprocessed_total > 0 and summed_reasons:
+        if (
+            sum(summed_reasons.values()) != unprocessed_total
+            and len(summed_reasons) == 1
+        ):
+            only_key = next(iter(summed_reasons))
+            summed_reasons[only_key] = unprocessed_total
+        if sum(summed_reasons.values()) == unprocessed_total:
+            diag_dp = {
+                **merged_dp,
+                "schema_version": "1.1",
+                "unprocessed_reasons": summed_reasons,
+            }
+            if len(decision_canonical(diag_dp).encode("utf-8")) <= MAX_RECEIPT_BYTES:
+                merged_dp = diag_dp
+    if any(dp.get("schema_version") == "2.0" for dp in decision_passes):
+        if not all(
+            dp.get("schema_version") == "2.0"
+            and dp.get("head_sha") == first.get("head_sha")
+            and dp.get("policy_digest") == first.get("policy_digest")
+            for dp in decision_passes
+        ):
+            raise V6FreshAnalysisError("v6_batch_decision_identity_conflict")
+        by_identity: dict[str, tuple[object, ...]] = {}
+        conflicting = False
+        for dp in decision_passes:
+            rows = dp["candidates"]
+            if not isinstance(rows, list):
+                raise V6FreshAnalysisError("v6_batch_decision_inventory_conflict")
+            for row in rows:
+                try:
+                    identity = row["claim_digest"]
+                    disposition = (
+                        row["settlement"],
+                        row["proof"],
+                        row["reason"],
+                        row["dispatch_state"],
+                        row["open_thread_id"],
+                        row["optional_by_policy"],
+                    )
+                except (KeyError, TypeError) as exc:
+                    raise V6FreshAnalysisError(
+                        "v6_batch_decision_inventory_conflict"
+                    ) from exc
+                if identity in by_identity and by_identity[identity] != disposition:
+                    conflicting = True
+                by_identity[identity] = disposition
+        if (
+            len(merged_comments) != len(candidates)
+            or len(merged_comments) > 250
+            or any(
+                finding_instance_fingerprint(c) != row["claim_digest"]
+                for c, row in zip(merged_comments, candidates, strict=True)
+            )
+        ):
+            raise V6FreshAnalysisError("v6_batch_decision_inventory_conflict")
+        merged_dp.update(
+            schema_version="2.0",
+            head_sha=first["head_sha"],
+            primary_complete=(
+                not conflicting
+                and len(batch_results) == len(decision_passes)
+                and all(dp["primary_complete"] is True for dp in decision_passes)
+            ),
+            evidence_fetch_calls=_sum_bounded("evidence_fetch_calls"),
+            evidence_fetch_bytes=_sum_bounded("evidence_fetch_bytes"),
+            unprocessed_reasons=dict(
+                Counter(
+                    c["dispatch_reason"] or DecisionReason.UNKNOWN.value
+                    for c in candidates
+                    if c["status"] == "unprocessed"
+                )
+            ),
+        )
+        # Closed provider triage and approval are different decisions: a proven
+        # blocker is covered but still blocks, and optional abstentions can
+        # never offset a mandatory unknown from another primary batch.
+        if (
+            merged_dp["primary_complete"] is True
+            and all(dp.get("status") == "complete" for dp in decision_passes)
+            and not (
+                any(c.get("reason") == "optional_abstention" for c in full_candidates)
+                and any(
+                    not c.get("optional_by_policy")
+                    and c.get("settlement") != "disproven_verified"
+                    for c in full_candidates
+                )
+            )
+        ):
+            merged_dp["status"] = "complete"
+        else:
+            merged_dp["status"] = "incomplete"
+        # Primary coverage and provider verdicts are independent: an empty
+        # candidate inventory or all-abstained optional candidates can still
+        # have fully reviewed primary hunks.
+        return _verify_merged_exception_receipt(merged_dp, merged_comments)
+    if (
+        len(decision_passes) == len(batch_results)
+        and isinstance(head_sha := first.get("head_sha"), str)
+        and all(
+            dp.get("schema_version") == LEGACY_COMPLETENESS_SCHEMA
+            and dp.get("head_sha") == head_sha
+            and dp.get("policy_digest") == first["policy_digest"]
+            for dp in decision_passes
+        )
+    ):
+        # Legacy lifecycle aliases can identify several distinct findings.
+        # Rebind the exact selected instance to its unchanged candidate row.
+        source_rows: dict[str, Mapping[str, Any]] = {}
+        for batch, dp in zip(batch_results, decision_passes, strict=True):
+            claims = [finding_instance_fingerprint(c) for c in batch.comments]
+            rows = dp.get("candidates")
+            # Core omits the optional binding on a reviewed, finding-free
+            # batch. A nonempty inventory still requires every exact claim.
+            if (
+                not isinstance(rows, list)
+                or len(rows) != len(claims)
+                or dp.get(LEGACY_CLAIMS, [] if not rows else None) != claims
+                or any(claim in source_rows for claim in claims)
+                or any(
+                    row.get("candidate_id") != f"c{i:04d}" for i, row in enumerate(rows)
+                )
+            ):
+                source_rows = {}
+                break
+            source_rows.update(zip(claims, rows, strict=True))
+        merged_claims = [finding_instance_fingerprint(c) for c in merged_comments]
+        rebound_claims = (
+            merged_claims
+            if len(merged_claims) == len(candidates) == len(source_rows)
+            and len(set(merged_claims)) == len(merged_claims)
+            and all(
+                claim in source_rows
+                and {**source_rows[claim], "candidate_id": row["candidate_id"]} == row
+                for claim, row in zip(merged_claims, candidates, strict=True)
+            )
+            else ()
+        )
+        return with_legacy_completeness(
+            merged_dp,
+            head_sha=head_sha,
+            claims=rebound_claims,
+            primary_complete=all(
+                dp["primary_complete"] is True for dp in decision_passes
+            ),
+            # Compare the selected inventory with its preselection rows and
+            # retain any earlier scope filtering even if this merge drops none.
+            inventory_changed=(
+                len(kept_candidates) != len(merged_comments)
+                or len(candidates) != len(full_candidates)
+                or any(
+                    dp["candidate_inventory_changed"] is True for dp in decision_passes
+                )
+            ),
+        )
+    return merged_dp
+
+
+def scope_v6_batch_result_to_paths(
+    result: ReviewResult,
+    batch_paths: Collection[str],
+    *,
+    batch_id: str | None = None,
+    diff_text: str | None = None,
+) -> ReviewResult:
+    """Filter out findings targeting files outside a batch's assigned ``paths``."""
+
+    allowed = paths_with_rename_sources(batch_paths, verified_diff_renames(diff_text))
+
+    kept_indices = [
+        idx for idx, comment in enumerate(result.comments) if comment.path in allowed
+    ]
+    if len(kept_indices) == len(result.comments):
+        return result
+
+    dropped_comments = [
+        comment for comment in result.comments if comment.path not in allowed
+    ]
+    dropped_paths = sorted({comment.path for comment in dropped_comments})
+    path_preview = ", ".join(dropped_paths[:10])
+    if len(dropped_paths) > 10:
+        path_preview = f"{path_preview} (+{len(dropped_paths) - 10} more)"
+    _LOGGER.warning(
+        "v6 batch %s dropped %d out-of-batch finding(s) targeting path(s) outside batch scope: %s",
+        batch_id or "<unknown>",
+        len(dropped_comments),
+        path_preview,
+    )
+    if _LOGGER.isEnabledFor(logging.DEBUG):
+        for comment in dropped_comments:
+            _LOGGER.debug(
+                "v6 batch %s dropped finding path=%s line=%s side=%s",
+                batch_id or "<unknown>",
+                comment.path,
+                comment.line,
+                comment.side,
+            )
+
+    kept_comments = tuple(result.comments[idx] for idx in kept_indices)
+    # FindingLifecycleRecord is keyed solely by fingerprint, so preserve any
+    # lifecycle whose fingerprint is still backed by a kept finding.
+    kept_fps = {
+        finding_lifecycle_for_comment(comment).fingerprint for comment in kept_comments
+    }
+    dropped_fps = {
+        finding_lifecycle_for_comment(comment).fingerprint
+        for comment in dropped_comments
+    }
+    omitted_fps = dropped_fps - kept_fps
+    filtered_lifecycles = tuple(
+        rec for rec in result.finding_lifecycles if rec.fingerprint not in omitted_fps
+    )
+
+    filtered_decision_pass = result.decision_pass
+    if isinstance(result.decision_pass, Mapping):
+        raw_candidates = result.decision_pass.get("candidates")
+        if isinstance(raw_candidates, list) and len(raw_candidates) == len(
+            result.comments
+        ):
+            kept_dp_candidates: list[dict[str, object]] = []
+            candidates_valid = True
+            for new_idx, orig_idx in enumerate(kept_indices):
+                cand = raw_candidates[orig_idx]
+                if not isinstance(cand, Mapping):
+                    candidates_valid = False
+                    break
+                copied = dict(cand)
+                # extract_decision_proposals binds candidates positionally by c{index:04d}.
+                copied["candidate_id"] = f"c{new_idx:04d}"
+                kept_dp_candidates.append(copied)
+            if candidates_valid:
+                dp_copy = strip_legacy_completeness(result.decision_pass)
+                dp_copy["candidates"] = kept_dp_candidates
+                dp_copy["input_sha256"] = decision_digest(
+                    {
+                        "summary": result.summary.strip() or "Review completed.",
+                        "comments": [c.to_dict() for c in kept_comments],
+                    }
+                )
+                dp_copy["inventory_sha256"] = decision_digest(
+                    [c.to_dict() for c in kept_comments]
+                )
+                if (
+                    dp_copy.get("schema_version") != "2.0"
+                    and dp_copy.get("status") == "complete"
+                    and not all(
+                        c.get("status") == "assessed"
+                        and c.get("action") in {"continue", "optional_suggestion"}
+                        for c in kept_dp_candidates
+                    )
+                ):
+                    dp_copy["status"] = "incomplete"
+                elif (
+                    dp_copy.get("schema_version") == "2.0"
+                    and dp_copy.get("status") == "complete"
+                ):
+                    if not (
+                        dp_copy.get("primary_complete") is True
+                        and all(
+                            c.get("settlement")
+                            in {
+                                "supported_blocker",
+                                "same_as_open",
+                                "disproven_verified",
+                            }
+                            or c.get("reason")
+                            in {"optional_supported", "optional_abstention"}
+                            for c in kept_dp_candidates
+                        )
+                        and (
+                            not any(
+                                c.get("reason") == "optional_abstention"
+                                for c in kept_dp_candidates
+                            )
+                            or all(
+                                bool(c.get("optional_by_policy"))
+                                or c.get("settlement") == "disproven_verified"
+                                for c in kept_dp_candidates
+                            )
+                        )
+                    ):
+                        dp_copy["status"] = "incomplete"
+                unprocessed_kept = sum(
+                    1 for c in kept_dp_candidates if c.get("status") == "unprocessed"
+                )
+                raw_reasons = dp_copy.get("unprocessed_reasons")
+                if dp_copy.get("schema_version") == "2.0":
+                    dp_copy["unprocessed_reasons"] = dict(
+                        Counter(
+                            c["dispatch_reason"] or DecisionReason.UNKNOWN.value
+                            for c in kept_dp_candidates
+                            if c["status"] == "unprocessed"
+                        )
+                    )
+                elif isinstance(raw_reasons, Mapping):
+                    if unprocessed_kept == 0:
+                        dp_copy.pop("unprocessed_reasons", None)
+                        dp_copy["schema_version"] = "1.0"
+                    elif (
+                        sum(v for v in raw_reasons.values() if type(v) is int and v > 0)
+                        != unprocessed_kept
+                    ):
+                        if len(raw_reasons) == 1:
+                            only_key = next(iter(raw_reasons))
+                            dp_copy["unprocessed_reasons"] = {
+                                only_key: unprocessed_kept
+                            }
+                        else:
+                            dp_copy.pop("unprocessed_reasons", None)
+                            dp_copy["schema_version"] = "1.0"
+                if result.decision_pass.get(
+                    "schema_version"
+                ) == LEGACY_COMPLETENESS_SCHEMA and isinstance(
+                    legacy_head := result.decision_pass.get("head_sha"), str
+                ):
+                    dp_copy = with_legacy_completeness(
+                        dp_copy,
+                        head_sha=legacy_head,
+                        primary_complete=result.decision_pass["primary_complete"]
+                        is True,
+                        inventory_changed=(
+                            len(kept_dp_candidates) != len(raw_candidates)
+                            or result.decision_pass["candidate_inventory_changed"]
+                            is True
+                        ),
+                    )
+                filtered_decision_pass = dp_copy
+            else:
+                _LOGGER.warning(
+                    "v6 batch %s dropping decision_pass after scoping because candidate entries are malformed",
+                    batch_id or "<unknown>",
+                )
+                filtered_decision_pass = None
+        else:
+            _LOGGER.warning(
+                "v6 batch %s dropping decision_pass after scoping because candidate count (%s) does not match comments (%d)",
+                batch_id or "<unknown>",
+                len(raw_candidates) if isinstance(raw_candidates, list) else "invalid",
+                len(result.comments),
+            )
+            filtered_decision_pass = None
+
+    filtered_verdict = result.review_verdict
+    if result.review_verdict is not None:
+        if all(
+            type(c.effective_blocking) is bool
+            and type(c.needs_human) is bool
+            and not (c.effective_blocking and c.needs_human)
+            for c in kept_comments
+        ):
+            filtered_verdict = replace(
+                result.review_verdict,
+                selected_comments_sha256=comment_selection_digest(kept_comments),
+                selected_admission=comment_admission(kept_comments),
+            )
+        elif len(result.review_verdict.selected_admission) == len(result.comments):
+            kept_admission = "".join(
+                result.review_verdict.selected_admission[idx] for idx in kept_indices
+            )
+            filtered_verdict = replace(
+                result.review_verdict,
+                selected_comments_sha256=comment_selection_digest(kept_comments),
+                selected_admission=kept_admission,
+            )
+        else:
+            _LOGGER.warning(
+                "v6 batch %s dropping review_verdict after scoping because selected_admission length (%d) does not match comments (%d)",
+                batch_id or "<unknown>",
+                len(result.review_verdict.selected_admission),
+                len(result.comments),
+            )
+            filtered_verdict = None
+
+    filtered_origin_provenance = result.decision_origin_provenance
+    if filtered_decision_pass is None:
+        filtered_origin_provenance = None
+    elif isinstance(result.decision_origin_provenance, Mapping):
+        orig_cands = result.decision_origin_provenance.get("candidates")
+        if isinstance(orig_cands, Mapping):
+            scoped_cands: dict[str, dict[str, Any]] = {}
+            origin_valid = True
+            for new_idx, orig_idx in enumerate(kept_indices):
+                orig_cid = f"c{orig_idx:04d}"
+                entry = orig_cands.get(orig_cid)
+                if not isinstance(entry, Mapping):
+                    origin_valid = False
+                    break
+                scoped_cands[f"c{new_idx:04d}"] = dict(entry)
+            if origin_valid:
+                filtered_origin_provenance = {
+                    **dict(result.decision_origin_provenance),
+                    "candidates": scoped_cands,
+                }
+            else:
+                filtered_origin_provenance = None
+        else:
+            filtered_origin_provenance = None
+
+    return replace(
+        result,
+        comments=kept_comments,
+        finding_lifecycles=filtered_lifecycles,
+        decision_pass=filtered_decision_pass,
+        decision_origin_provenance=filtered_origin_provenance,
+        review_verdict=filtered_verdict,
+    )
+
+
+def _merge_batch_results(
+    batch_results: Sequence[ReviewResult],
+    *,
+    provider_name: str,
+    model_name: str | None,
+    has_unsupported: bool,
+    limits: ReviewLimits = DEFAULT_REVIEW_LIMITS,
+) -> ReviewResult:
+    """Deterministically deduplicate and bound findings, proposals, and decision/verdict state across batches."""
+
+    if not batch_results:
+        summary = (
+            "No reviewable text diff changes; partial review coverage due to binary or unsupported files."
+            if has_unsupported
+            else "No reviewable text diff changes; complete file inventory recorded."
+        )
+        return ReviewResult(
+            summary=summary,
+            comments=(),
+            provider=provider_name,
+            model=model_name,
+            review_status="partial" if has_unsupported else "complete",
+            limits=limits,
+        )
+
+    try:
+        sel = select_bounded_merge_entries(
+            batch_results,
+            limits=limits,
+            has_unsupported=has_unsupported,
+        )
+    except ReviewInputError as exc:
+        if exc.diagnostic == "v6_batch_decision_inventory_conflict":
+            raise V6FreshAnalysisError("v6_batch_decision_inventory_conflict") from exc
+        raise
+
+    all_complete = sel.all_complete
+    merged_comments_tuple = sel.merged_comments
+    capacity_note = (
+        "Note: Additional required or human-decision findings exceeded the "
+        "review comment limit and were omitted for capacity."
+        if (sel.omitted_blocking or sel.omitted_needs_human)
+        else ""
+    )
+    merged_summary = bound_merged_summary(
+        sel.summaries,
+        max_bytes=limits.max_summary_bytes,
+        capacity_note=capacity_note,
+    )
+    merged_decision_pass = _merge_decision_passes(
+        batch_results,
+        kept_candidates=sel.kept_decision_candidates,
+        merged_comments=merged_comments_tuple,
+        merged_summary=merged_summary,
+        all_candidates=sel.all_decision_candidates,
+    )
+    if (
+        merged_decision_pass is not None
+        and merged_decision_pass.get("status") == "incomplete"
+    ):
+        all_complete = False
+
+    verdicts = [
+        res.review_verdict for res in batch_results if res.review_verdict is not None
+    ]
+    merged_verdict: ReviewVerdict | None = None
+    if (
+        len(verdicts) == len(batch_results)
+        and verdicts
+        and len({v.policy_digest for v in verdicts}) == 1
+        and all(
+            type(c.effective_blocking) is bool and type(c.needs_human) is bool
+            for c in merged_comments_tuple
+        )
+    ):
+        merged_verdict = ReviewVerdict(
+            policy_digest=verdicts[0].policy_digest,
+            selected_comments_sha256=comment_selection_digest(merged_comments_tuple),
+            unselected_blocking_defect=(
+                any(v.unselected_blocking_defect for v in verdicts)
+                or sel.omitted_blocking
+            ),
+            unselected_human_decision=(
+                any(v.unselected_human_decision for v in verdicts)
+                or sel.omitted_needs_human
+            ),
+            selected_admission=comment_admission(merged_comments_tuple),
+        )
+
+    # Optional advisory/proposal truncation keeps review_status complete; any dropped
+    # blocking/human obligation marks partial + capacity-exceeded to block approval.
+    persistence_status: str | None = None
+    if (
+        any(res.persistence_status == "capacity-exceeded" for res in batch_results)
+        or sel.omitted_blocking
+        or sel.omitted_needs_human
+    ):
+        persistence_status = "capacity-exceeded"
+        all_complete = False
+
+    evidence_policy = (
+        "confirmed"
+        if all(res.evidence_policy == "confirmed" for res in batch_results)
+        else "legacy"
+    )
+    coverage_modes = {res.coverage_mode for res in batch_results}
+    if "fallback-full" in coverage_modes:
+        coverage_mode = "fallback-full"
+    elif "incremental" in coverage_modes:
+        coverage_mode = "incremental"
+    else:
+        coverage_mode = "full"
+
+    return build_result_with_legacy_diagnostics(
+        merged_decision_pass,
+        lambda receipt: ReviewResult(
+            summary=merged_summary,
+            comments=merged_comments_tuple,
+            provider=provider_name,
+            model=model_name,
+            learning_proposals=sel.kept_proposals,
+            review_status="complete" if all_complete else "partial",
+            evidence_policy=evidence_policy,
+            coverage_mode=coverage_mode,
+            finding_lifecycles=sel.merged_lifecycles,
+            review_verdict=merged_verdict,
+            decision_pass=receipt,
+            persistence_status=persistence_status,
+            limits=limits,
+        ),
+    )
+
+
+def _load_trusted_configuration(policy_root: Path | None) -> ProductConfiguration:
+    """Load repository policy strictly from ``policy_root`` (never untrusted PR head)."""
+
+    if policy_root is None:
+        return default_configuration()
+    if policy_root.is_symlink() or not policy_root.is_dir():
+        raise ReviewInputError(
+            f"trusted policy root must be an existing non-symlink directory: {policy_root}",
+            diagnostic="v6_untrusted_policy_root",
+        )
+    config_file = policy_root / DEFAULT_CONFIG_FILENAME
+    if config_file.is_symlink():
+        raise ReviewInputError(
+            f"policy configuration must not be a symbolic link: {config_file}",
+            diagnostic="v6_untrusted_policy_root",
+        )
+    if config_file.exists():
+        return load_configuration(config_file)
+    return default_configuration(root=policy_root)
+
+
+V6_FINDING_CLASSIFICATION = "validated-inputs-v1"
+V6_REVIEW_ENVELOPE_VERSION = "reviewsensei:v6:review_envelope:v1"
+_REVIEW_ENVELOPE_HINT_KEYS = frozenset(
+    {"_v6_review_envelope", "review_body", "comments", "event"}
+)
+
+
+def serialize_v6_finding(comment: ReviewComment) -> dict[str, object]:
+    """Retain the original proposal and admission, including explicit nulls."""
+    return {
+        **comment.to_dict(),
+        "line": comment.line,
+        "side": comment.side,
+        "blocking": comment.blocking,
+        "effective_blocking": comment.effective_blocking,
+        "needs_human": comment.needs_human,
+    }
+
+
+def restore_v6_finding(finding: Mapping[str, Any]) -> ReviewComment:
+    if not {"blocking", "effective_blocking", "needs_human"}.issubset(finding):
+        raise ReviewInputError("Missing recorded finding classification")
+    return ReviewComment(**finding)
+
+
+def v6_review_envelope_from_payloads(
+    payloads: Sequence[Mapping[str, Any]],
+) -> Mapping[str, Any] | None:
+    """Distinguish standalone payloads from a single supported review envelope."""
+    if not all(isinstance(item, Mapping) for item in payloads):
+        raise ReviewInputError(
+            "malformed v6 review payload", diagnostic="v6_invalid_review_envelope"
+        )
+    if not any(_REVIEW_ENVELOPE_HINT_KEYS.intersection(item) for item in payloads):
+        return None
+    if len(payloads) != 1:
+        raise ReviewInputError(
+            "review envelope findings_payload must contain exactly one envelope mapping",
+            diagnostic="v6_invalid_review_envelope",
+        )
+    envelope = payloads[0]
+    if envelope.get("_v6_review_envelope") != V6_REVIEW_ENVELOPE_VERSION:
+        raise ReviewInputError(
+            "malformed v6 review envelope", diagnostic="v6_invalid_review_envelope"
+        )
+    return envelope
+
+
+def require_saved_review_classification(payloads: Sequence[Mapping[str, Any]]) -> None:
+    """Require the assembly-time classification proof before reusing a batch verdict."""
+    envelope = v6_review_envelope_from_payloads(payloads)
+    if envelope is None:
+        return
+    # Accepted coverage can qualify a partial review for the same verdict.
+    if envelope.get("review_status") in ("complete", "partial"):
+        require_classified_review_findings(envelope)
+
+
+def require_classified_review_findings(envelope: Mapping[str, Any]) -> None:
+    """Verify the source classification before using findings from a saved review."""
+    findings = envelope.get("findings")
+    if (
+        envelope.get("finding_classification") == V6_FINDING_CLASSIFICATION
+        and isinstance(findings, list)
+        and all(isinstance(row, Mapping) for row in findings)
+    ):
+        try:
+            comments = tuple(restore_v6_finding(row) for row in findings)
+            if "review_verdict" in envelope:
+                verdict = ReviewVerdict.from_dict(envelope["review_verdict"])
+                if verdict.restore_comments(comments) != comments:
+                    raise ReviewInputError("Conflicting saved finding admission")
+            return
+        except (ReviewInputError, TypeError):
+            pass
+    raise ReviewInputError(
+        "The saved review does not establish its original finding classification.",
+        diagnostic="v6_batch_findings_unverified",
+    )
+
+
+def v6_inline_comment_body(
+    comment: ReviewComment,
+    result: ReviewResult,
+    publication_scope: tuple[int, int, str, str] | None,
+    *,
+    style: ReviewStyle = ReviewStyle.METADATA,
+) -> str:
+    """Render the exact native body used for publication and receipt verification."""
+    if publication_scope is None:
+        # Unscoped rows have no instance marker. Their exact prose is their
+        # readback identity, even when two findings render identically in Markdown.
+        return comment.body
+    repo_id, pr, head, base = publication_scope
+    marker = finding_marker(
+        repository_id=repo_id,
+        pull_request=pr,
+        head_sha=head,
+        base_sha=base,
+        result=result,
+        blocking=comment.blocks_approval,
+        needs_human=comment.needs_human,
+        fingerprint=finding_lifecycle_for_comment(comment).fingerprint,
+    )
+    # Finding prose is display text. Only the publisher supplies scope.
+    suffix = f"\n\n{finding_instance_marker(comment)}\n\n{marker}"
+    return render_inline_finding(comment, suffix, style=style)
+
+
+def _review_result_to_unresolved_payload(
+    result: ReviewResult,
+    *,
+    diff_sha256: str,
+    publication_scope: tuple[int, int, str, str] | None = None,
+    file_inventory: Sequence[Mapping[str, Any]] = (),
+    binding_metadata: Mapping[str, Any] | None = None,
+    prior_head_sha: str | None = None,
+    resolved_finding_fingerprints: Sequence[str] = (),
+    carried_forward_findings: Sequence[Mapping[str, Any]] = (),
+    advisory: bool = False,
+    prior_finding_dispositions: Sequence[Mapping[str, Any]] = (),
+    exception_binding: Mapping[str, Any] | None = None,
+    legacy_settlement_binding: Mapping[str, Any] | None = None,
+    exact_prior_thread_fixes: Sequence[Mapping[str, Any]] = (),
+) -> tuple[Sequence[Mapping[str, Any]], Sequence[str]]:
+    """Convert ``ReviewResult`` into lossless ``UnresolvedResultRecord`` payload and digests."""
+
+    targets = {
+        comment: FindingTarget.for_comment(comment) for comment in result.comments
+    }
+    carried = parse_carried_forward_findings(carried_forward_findings)
+    cf_targets = [carried_forward_target(pf, raw_cf) for pf, raw_cf in carried]
+    ids = FindingTargets((*targets.values(), *cf_targets)).identifiers()
+    review_body = render_review_markdown(
+        result, finding_ids={c: ids[target.instance] for c, target in targets.items()}
+    ).strip()
+    if carried_forward_findings:
+        review_body = merge_carried_forward_into_review_body(
+            review_body,
+            carried_forward_findings,
+            identifiers=ids,
+        ).strip()
+    linked = {
+        row["new_finding_id"]
+        for row in prior_finding_dispositions
+        if row.get("status") == "still_present"
+        and row.get("thread_id")
+        and row.get("new_finding_id")
+    }
+    inline_comments: list[dict[str, Any]] = []
+    for comment in result.comments:
+        target = targets.get(comment)
+        if (
+            comment.line is not None
+            and comment.side in {"LEFT", "RIGHT"}
+            and (target is None or target.instance not in linked)
+        ):
+            inline_comments.append(
+                {
+                    "path": comment.path,
+                    "line": comment.line,
+                    "side": comment.side,
+                    "body": v6_inline_comment_body(comment, result, publication_scope),
+                }
+            )
+    envelope: dict[str, Any] = {
+        "_v6_review_envelope": V6_REVIEW_ENVELOPE_VERSION,
+        ReviewStyle.METADATA.value: render_review_overview(
+            result,
+            [pf for pf, _ in carried],
+            file_inventory,
+            advisory=advisory,
+            **(
+                {
+                    "verdict_mode": "enforce",
+                    "head_sha": exception_binding["head_sha"],
+                    "finding_ids": ids,
+                }
+                if exception_binding is not None
+                else {}
+            ),
+        ),
+        "review_summary": result.summary,
+        "review_body": review_body,
+        "event": "COMMENT",
+        "comments": inline_comments,
+        # Only fresh or classification-verified batch inputs reach assembly.
+        # The App-authored result digest binds this assertion even for empty
+        # selections, where the final findings cannot describe their inputs.
+        "finding_classification": V6_FINDING_CLASSIFICATION,
+        "findings": [serialize_v6_finding(c) for c in result.comments],
+        "file_inventory": [dict(entry) for entry in file_inventory],
+        "provider": result.provider,
+        "model": result.model,
+        "review_status": result.review_status,
+        "content_digest": result.content_digest(),
+        "prior_head_sha": prior_head_sha,
+        "resolved_finding_fingerprints": sorted(set(resolved_finding_fingerprints)),
+    }
+    if exception_binding is not None:
+        envelope["exception_binding"] = dict(exception_binding)
+    if legacy_settlement_binding is not None:
+        from ..v6_legacy_settlement import LEGACY_SETTLEMENT_BINDING
+
+        envelope[LEGACY_SETTLEMENT_BINDING] = dict(legacy_settlement_binding)
+    if exact_prior_thread_fixes:
+        envelope["verified_prior_thread_fixes"] = {
+            "schema": EXACT_PRIOR_THREAD_PROOF,
+            "rows": list(exact_prior_thread_fixes),
+        }
+    if prior_finding_dispositions:
+        envelope["prior_finding_dispositions"] = list(prior_finding_dispositions)
+    if carried_forward_findings:
+        envelope["carried_forward_findings"] = [
+            dict(item) for item in carried_forward_findings
+        ]
+    if result.evidence_policy != "legacy":
+        envelope["evidence_policy"] = result.evidence_policy
+    if result.coverage_mode != "full":
+        envelope["coverage_mode"] = result.coverage_mode
+    if result.finding_lifecycles:
+        envelope["finding_lifecycles"] = [
+            item.to_dict() for item in result.finding_lifecycles
+        ]
+    if result.learning_proposals:
+        envelope["learning_proposals"] = [
+            proposal.to_dict() for proposal in result.learning_proposals
+        ]
+    if result.review_verdict is not None:
+        envelope["review_verdict"] = result.review_verdict.to_dict()
+    if result.decision_pass is not None:
+        envelope["decision_pass"] = dict(result.decision_pass)
+    digests: list[str] = [f"diff:sha256:{diff_sha256}"]
+    if binding_metadata is not None:
+        for key in (
+            "base_sha",
+            "merge_base_sha",
+            "inventory_sha256",
+            "policy_digest",
+            "configuration_digest",
+        ):
+            val = binding_metadata.get(key)
+            if isinstance(val, str) and val:
+                digests.append(f"v6:{key}:{val}")
+                if key == "inventory_sha256":
+                    envelope[key] = val
+    return (envelope,), tuple(digests)
+
+
+def v6_provider_settings(
+    configuration: ProductConfiguration,
+    *,
+    provider: str | None = None,
+    model: str | None = None,
+    provider_base_url: str | None = None,
+    allow_custom_endpoint: bool = False,
+) -> tuple[HostedPlan, ProviderSettings]:
+    """Resolve the trusted hosted backend for reviews and conversations."""
+    filtered_env = {k: os.environ[k] for k in _ALLOWED_ENV_KEYS if k in os.environ}
+    plan = plan_hosted_execution(
+        configuration,
+        cli_provider=provider,
+        cli_model=model,
+        environ=filtered_env,
+    )
+    adapter_name = _BACKEND_ADAPTERS.get(plan.backend)
+    if adapter_name is None:
+        raise ReviewInputError(
+            f"unsupported backend {plan.backend!r} for v6 fresh analysis",
+            diagnostic="v6_unsupported_provider_backend",
+        )
+    effective_base_url = (
+        provider_base_url.strip()
+        if isinstance(provider_base_url, str) and provider_base_url.strip()
+        else plan.base_url
+    )
+    if effective_base_url != plan.base_url:
+        validate_hosted_decision_credential(
+            configuration.decision,
+            backend=plan.backend,
+            base_url=effective_base_url,
+            credential_env=plan.credential_env,
+        )
+    effective_allow_custom = bool(allow_custom_endpoint) or plan.allow_custom_endpoint
+    if adapter_name == "openai-compatible":
+        try:
+            validate_openai_compatible_endpoint(
+                effective_base_url, allow_custom_endpoint=effective_allow_custom
+            )
+        except ValueError as exc:
+            raise ReviewInputError(
+                str(exc), diagnostic="v6_invalid_provider_endpoint"
+            ) from exc
+
+    cred_env = plan.credential_env
+    if plan.credential_required and cred_env not in {
+        "OLLAMA_API_KEY",
+        "OPENROUTER_API_KEY",
+        "OPENAI_API_KEY",
+    }:
+        raise ReviewInputError(
+            "hosted credential is not declared by the workflow",
+            diagnostic="v6_undeclared_provider_credential",
+        )
+    api_key = os.environ.get(cred_env, "").strip() or None if cred_env else None
+    if plan.credential_required and not api_key:
+        raise ReviewInputError(
+            f"environment variable {cred_env} is unavailable",
+            diagnostic="v6_missing_provider_credential",
+        )
+    if not plan.credential_required:
+        api_key = None
+
+    settings = ProviderSettings(
+        name=adapter_name,
+        model=plan.model,
+        base_url=effective_base_url,
+        api_key=api_key,
+        timeout_seconds=plan.timeout_seconds,
+        allow_custom_endpoint=effective_allow_custom,
+        openrouter_policy=(
+            OpenRouterRoutingPolicy(plan.upstream_provider)
+            if plan.backend == "openrouter" and plan.upstream_provider is not None
+            else None
+        ),
+    )
+    return plan, settings
+
+
+def _targeted_diff_evidence(
+    snapshot: EvidenceSnapshot,
+    inventory: Sequence[Mapping[str, Any]],
+    files: Sequence[tuple[DiffFileRecord, tuple[str, ...]]],
+    *,
+    allowed_paths: Sequence[str],
+    max_diff_bytes: int,
+    verified_mirrors: Sequence[VerifiedMirrorAttestation],
+) -> TargetedDiffEvidence:
+    """Index only reviewable, blob-reconciled changes, including both sides of renames."""
+    counts = Counter(row["path"] for row in inventory)
+    approved: dict[str, set[str]] = {}
+    for row in inventory:
+        path = row["path"]
+        if row["disposition"] != "text" or counts[path] != 1:
+            continue
+        previous_path = row.get("previous_path")
+        if previous_path is None:
+            approved[path] = {path}
+        elif isinstance(previous_path, str) and previous_path:
+            approved[path] = {path, previous_path}
+    mirrors = tuple(
+        path for rule in verified_mirrors if rule.verified for path in rule.mirror_paths
+    )
+    selected = {}
+    for record, _ in files:
+        path = record.canonical_path
+        if not path or set(record.coverage_paths) != approved.get(path):
+            continue
+        if not all(
+            safe_source_path(p)
+            and not is_generated_path(p)
+            and lockfile_kind(p) != "unsupported"
+            and (
+                not allowed_paths
+                or any(repository_path_matches(p, pattern) for pattern in allowed_paths)
+            )
+            and not any(mirror_path_matches(p, pattern) for pattern in mirrors)
+            for p in record.coverage_paths
+        ):
+            continue
+        if len(record.text.encode("utf-8")) > max_diff_bytes:
+            continue
+        try:
+            assert_no_secrets_in_text(record.text, context="targeted diff")
+        except V6LedgerIntegrityError:
+            continue
+        selected[path] = EvidenceRecord.from_diff_record(record, snapshot)
+    return TargetedDiffEvidence(snapshot, selected)

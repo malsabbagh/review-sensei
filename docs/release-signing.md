@@ -142,5 +142,5 @@ rules reject the App's tag write, inspect them separately; no broad tag bypass
 is introduced. `v5`, Worker, provider qualification and consumer migration
 remain separate operator actions.
 
-See [ADR 0068](adr/0068-dedicated-release-key-and-publication-approval.md) for
+See [ADR 0068](adr/archive/0068-dedicated-release-key-and-publication-approval.md) for
 identity choice, credential lifetime, race limits and recovery.

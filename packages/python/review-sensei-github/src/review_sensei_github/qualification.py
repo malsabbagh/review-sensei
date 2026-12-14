@@ -20,13 +20,13 @@ from review_sensei.models import (
     ReviewTransaction,
     transaction_stage_identity,
 )
-from review_sensei.openrouter_qualification import (
+from review_sensei.stages import Stage
+from review_sensei.validation import DEFAULT_REVIEW_LIMITS, ReviewLimits
+from review_sensei_github.openrouter_qualification import (
     MAX_EVIDENCE_ARTIFACT_BYTES,
     OpenRouterQualificationTarget,
     load_supported_openrouter_qualification,
 )
-from review_sensei.stages import Stage
-from review_sensei.validation import DEFAULT_REVIEW_LIMITS, ReviewLimits
 
 _SHA256 = re.compile(r"^[a-f0-9]{64}$")
 _SHA = re.compile(r"^[a-f0-9]{40}$")

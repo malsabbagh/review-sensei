@@ -443,9 +443,12 @@ def _registry():
 
             require_module_seal(session)
             completion: Any = sys._getframe(1)
+            completion_globals = vars(
+                sys.modules[session.complete_review_publication.__module__]
+            )
             while completion is not None and not (
                 completion.f_code is session.complete_review_publication.__code__
-                and completion.f_globals is vars(session)
+                and completion.f_globals is completion_globals
                 and completion.f_locals.get("ledger") is entry["ledger"]
                 and completion.f_locals.get("identity") == entry["record"].identity()
             ):

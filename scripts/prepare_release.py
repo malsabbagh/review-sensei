@@ -77,13 +77,6 @@ CI_JOBS = frozenset(
             f"Compatibility (Python {py}, {os_name})"
             for py, os_name, _ in COMPATIBILITY_LANES
         ),
-        *(
-            f"Compatibility shard (Python {py}, {os_name}, {i}/{count})"
-            for py, os_name, count in COMPATIBILITY_LANES
-            for i in range(1, count + 1)
-        ),
-        *(f"Branch coverage shard ({i}/10)" for i in range(1, 11)),
-        *(f"Installed dist-safe shard ({i}/6)" for i in range(1, 7)),
         "Quality gates",
         "Static quality checks",
         "Schemas and Action pins",

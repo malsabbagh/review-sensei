@@ -1,9 +1,8 @@
 # Operational Limits, Policy Drift, and Quota Recovery Guide
 
 This guide documents the fail-closed operational boundaries formalized in
-[ADR 0137](adr/0137-operational-limits-title-policy-and-quota-boundaries.md) and
-implemented in `review_sensei.operational_boundaries`, together with the exact
-deterministic recovery steps for each boundary.
+[ADR 0137](adr/archive/0137-operational-limits-title-policy-and-quota-boundaries.md),
+together with the exact deterministic recovery steps for each boundary.
 
 ## Summary of Boundaries
 
@@ -33,7 +32,7 @@ deterministic recovery steps for each boundary.
   `incomplete_file_enumeration`, `call_budget_exhausted`):** Classified distinctly so
   operators know whether remaining units can fit a continuation run.
 
-### Verified source-level ceilings (`inspect_indivisible_boundary_contracts`)
+### Verified source-level ceilings
 
 | Boundary ID | Enforced Ceiling | Source Symbol |
 |---|---|---|
@@ -98,7 +97,7 @@ Choose one of the following bounded actions:
      **zero duplicate paid inference**.
    - Settled approvals are not invalidated solely by a pull request title edit.
    - Published attribution helpers verify whether an earlier review evaluated an
-     earlier title (`verify_published_title_attribution`).
+     earlier title.
 5. **Edited during partial continuation (`during_partial_continuation`):**
    - `ReviewService._continuation_scope_digest` (`src/review_sensei/service.py`) is the
      sole source of truth computing the canonical JSON SHA-256 (`evidence_digest`) over
@@ -132,13 +131,12 @@ truncation:
 - **Workflow routing preflight (`routing_preflight`):** Unvalidated routing check;
   claims zero title validation credit.
 - **Hosted bootstrap (`hosted_bootstrap` — `review`, `command`, and `reply`):**
-  Enforces **`256` UTF-8 bytes** (`HOSTED_BOOTSTRAP_MAX_TITLE_BYTES`) before session
+  Enforces **`256` UTF-8 bytes** before session
   enrollment, issue-comment ledger writes, or provider calls. Multi-byte UTF-8
   codepoints (2-byte accented characters, 3-byte CJK characters, 4-byte emoji) are
   counted by encoded UTF-8 byte width.
 - **Direct local CLI / core (`direct_core`):** Enforces **`4,096` UTF-8 bytes**
-  (`DIRECT_CORE_MAX_TITLE_BYTES` / `ReviewLimits.max_title_bytes` and
-  `ConversationContext.pull_request_title`, verified by `inspect_title_constant_contracts`).
+  (`ReviewLimits.max_title_bytes` and `ConversationContext.pull_request_title`).
 - **Downstream reply prompt publisher (`hosted_conversation_publisher`):** After
   hosted bootstrap enforces the `256`-byte admission cap, if a pull request title is
   mutated mid-run above `MAX_CONTEXT_PR_TITLE_BYTES` (`2,048` UTF-8 bytes),
@@ -183,8 +181,7 @@ ref object is not a valid 40-hex commit SHA.
 - Existing settled approvals, `FrozenApiConfiguration`, `startup.liability`,
   `completed` receipts, `blocks`, and `remaining` allowances on the pull request
   remain byte-for-byte intact across one or multiple consecutive default-branch races
-  (`P0 -> P1 -> P2`, verified by `verify_policy_drift_funding_preservation`), and old
-  run accounting is never rebound within a run (`ApiRunAccounting.require_binding`).
+  (`P0 -> P1 -> P2`), and old run accounting is never rebound within a run (`ApiRunAccounting.require_binding`).
   When a subsequent run pinned to `P_live` rolls over a terminal predecessor, the
   predecessor's exact accounting is archived in `caller-run-root-v1` without refunding
   consumed or uncertain liability.
@@ -212,8 +209,7 @@ ref object is not a valid 40-hex commit SHA.
 - **Same pull request (`per_pr_workflow_serialization`):** GitHub Actions serializes
   `review`, `command`, and `reply` provider jobs per pull request in flat workflow
   group `reviewsensei-provider-review-<owner>/<repo>-<pr_number>` (`${{ github.repository }}`
-  = `<owner>/<repo>`) with `cancel-in-progress: false` (matched by
-  `plan_cross_pr_concurrency`), while core `ReviewConcurrencyPlan.for_pull_request`
+  = `<owner>/<repo>`) with `cancel-in-progress: false`, while core `ReviewConcurrencyPlan.for_pull_request`
   derives collision-free length-prefixed internal `workflow.key` and `provider.key`
   identifiers (`provider.cancel_in_progress=False`).
 - **Across pull requests and repositories
@@ -226,7 +222,7 @@ ref object is not a valid 40-hex commit SHA.
   issues single physical broker requests (`retry_count=0`, zero duplicate dispatch
   storms).
 
-### Read-only resource-owner inventory (`inspect_resource_owner_boundaries`)
+### Read-only resource-owner inventory
 
 | Boundary ID | Resource Owner Scope | Enforced Bound | Source Symbol |
 |---|---|---|---|

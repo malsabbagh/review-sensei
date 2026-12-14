@@ -10,7 +10,7 @@ with live enforcement in `publication.py`, `review_run.py`, and
 `tests/test_reopen_branch_lifecycle_g05.py`,
 `tests/test_force_push_ancestry_g06.py`, and
 `tests/test_active_draft_close_g23.py`. See
-[ADR 0135](adr/0135-branch-state-lifecycle.md) for the architectural decision
+[ADR 0135](adr/archive/0135-branch-state-lifecycle.md) for the architectural decision
 record.
 
 ---

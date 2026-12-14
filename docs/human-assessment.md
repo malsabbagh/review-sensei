@@ -215,7 +215,7 @@ The opt-in queue owner also supplies `pack_queue_state` / `unpack_queue_state`:
 a lossless bounded carrier for the complete original queue receipt. A trusted
 host may use its existing authenticated inline manifest when the packed document
 fits the existing future-growth allocation, otherwise retain partition storage
-or refuse within the original allowance. [ADR 0084](adr/0084-packed-assessment-queue-carrier.md)
+or refuse within the original allowance. [ADR 0084](adr/archive/0084-packed-assessment-queue-carrier.md)
 and the [finite public continuation matrix](validation/public-feedback-continuation.md)
 record actual local-ledger composition, source/generation refusals, accepted
 replay without inference, and the remaining varied-100/rich-250 limits. This does

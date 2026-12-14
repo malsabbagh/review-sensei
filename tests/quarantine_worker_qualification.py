@@ -18,8 +18,8 @@ from review_sensei.api_work import (
     initial_accounting,
 )
 from review_sensei.session import SessionRecord
-from tests.api_work_worker_qualification import WorkerEntryFixture
-from tests.test_api_work_persistence import IDENTITY
+from tests.github.test_api_work_persistence import IDENTITY
+from tests.qualification.api_work_worker_qualification import WorkerEntryFixture
 from tests.test_quarantine_lineage import lineage_value
 
 
@@ -110,7 +110,7 @@ class ProductionQuarantineJourneyFixture(JourneyFixture):
     def __init__(self, directory):
         from pathlib import Path
 
-        from tests.epic238_public_dispatch_support import (
+        from tests.support.epic238_public_dispatch_support import (
             PhysicalDispatchTrace,
             ProductionBrokerBridge,
         )

@@ -111,6 +111,6 @@ documents. No provider or publisher interface must change.
 ## Related security contract
 
 Canonical path, quoted Git path, prompt/context, and publisher-output bounds are
-defined by [ADR 0007](0007-bound-untrusted-review-inputs-and-publisher-outputs.md).
+defined by [ADR 0007](archive/0007-bound-untrusted-review-inputs-and-publisher-outputs.md).
 This ADR remains focused on trusted target-branch context selection; it does
 not loosen the shared validation seam.

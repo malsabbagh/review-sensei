@@ -8,7 +8,7 @@ Owners/Reviewers: Maintainers
 
 Status note (2026-09-26): the completed-round counters this record bounds are
 diagnostic history only; no round is refused for exceeding a count
-([ADR 0056](0056-remove-pr-wide-review-count-caps.md), epic #181 C). The
+([ADR 0056](archive/0056-remove-pr-wide-review-count-caps.md), epic #181 C). The
 storage bounds, envelope, and integrity checks below are unchanged, and
 retained continuation grants stay counted as stored members because their
 history is preserved verbatim.
@@ -164,6 +164,6 @@ from a record whose persisted scope was narrowed.
 ## Links
 
 - [Issue #146](https://github.com/malsabbagh/review-sensei/issues/146)
-- [ADR 0047](0047-durable-review-session-ledger.md)
-- [ADR 0048](0048-baseline-aware-verification.md)
-- [ADR 0052](0052-logical-review-transaction-across-analysis-and-publication.md)
+- [ADR 0047](archive/0047-durable-review-session-ledger.md)
+- [ADR 0048](archive/0048-baseline-aware-verification.md)
+- [ADR 0052](archive/0052-logical-review-transaction-across-analysis-and-publication.md)
