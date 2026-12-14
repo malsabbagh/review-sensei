@@ -30,6 +30,7 @@ from ..v6_pagination import (
 from ..v6_reassessment_parts import PartJournal
 from ..v6_reassessment_progress import is_zero_call_deferral
 from ..v6_recovery_ledger import (
+    _RESCAN_ONLY_ANALYSIS_HOLD_REASONS,
     RESUMABLE_ANALYSIS_HOLD_REASON_CODES,
     AdvisoryProgressHint,
     BatchAttemptRecord,
@@ -262,7 +263,7 @@ class _CollectedLedger:
             pr_head_sha=hold.pr_head_sha,
         )
         if plan_info is None:
-            return False
+            return self._pre_plan_ambiguous_batch_hold(hold)
         plan, plan_sha, prompts = plan_info
         dispatched: dict[tuple[str, int], BatchDispatchRecord] = {}
         for d in self.batch_dispatches:
@@ -462,38 +463,25 @@ class _CollectedLedger:
             )
         return False
 
-    def _zero_call_mention_binding_hold(self, hold: DurableHoldRecord) -> bool:
-        """Return True only when a mention binding hold is proved zero-call and zero-intent."""
+    def _has_no_operation_analysis_writes(
+        self,
+        op_id: str,
+        generation: int,
+        *,
+        allow_check_run_intents: bool = False,
+    ) -> bool:
+        """Return True when ``op_id`` / ``generation`` left zero analysis writes or intents."""
 
-        op_id = hold.operation_id
-        if (
-            hold.reason_code not in ZERO_CALL_MENTION_HOLD_REASON_CODES
-            or hold.resolved_by_record_id is not None
-            or _MENTION_EFFECT.fullmatch(op_id) is None
-        ):
-            return False
-        if any(
-            item.startswith(_MISSING_MENTION_AFTER_CALLS)
-            for item in hold.missing_evidence
-        ):
-            return False
-        if any(
-            other.operation_id == op_id
-            and any(
-                item.startswith(_MISSING_MENTION_AFTER_CALLS)
-                for item in other.missing_evidence
-            )
-            for other in self.holds
-        ):
-            return False
-        if hold.missing_evidence != ("retained_mention_result",):
-            return False
         op_prefix = f"{op_id}:"
         part_prefix = PartJournal.prefix(op_id)
         if any(
-            i.operation_id == op_id
-            or i.operation_id.startswith(op_prefix)
-            or (i.generation is not None and i.generation == hold.generation)
+            (i.operation_id == op_id or i.operation_id.startswith(op_prefix))
+            and not (allow_check_run_intents and i.effect_kind == "check_run")
+            for i in self.intents
+        ) or any(
+            i.generation is not None
+            and i.generation == generation
+            and not (allow_check_run_intents and i.effect_kind == "check_run")
             for i in self.intents
         ):
             return False
@@ -542,7 +530,7 @@ class _CollectedLedger:
             return False
         if (
             any(
-                d.operation_id == op_id or d.generation == hold.generation
+                d.operation_id == op_id or d.generation == generation
                 for d in self.batch_dispatches
             )
             or any(att.operation_id == op_id for att in self.batch_attempts)
@@ -550,6 +538,93 @@ class _CollectedLedger:
         ):
             return False
         return True
+
+    def _pre_plan_ambiguous_batch_hold(self, hold: DurableHoldRecord) -> bool:
+        """Allow rescan/new-head takeover past pre-plan ambiguous-outcome holds.
+
+        When a run stops on ``ambiguous_batch_inference_outcome`` from an older
+        operation's record before creating its own batch plan or dispatches,
+        the failing run itself made zero batch writes on ``hold.operation_id``.
+        """
+
+        if (
+            hold.reason_code != "ambiguous_batch_inference_outcome"
+            or hold.resolved_by_record_id is not None
+            or len(hold.missing_evidence) != 1
+        ):
+            return False
+        evidence = hold.missing_evidence[0]
+        if evidence not in self.comment_ids_by_record_id:
+            return False
+        head_plans: tuple[BatchPlanRecord | BatchPlanManifestRecord, ...] = (
+            *self.batch_plans,
+            *self.batch_plan_manifests,
+        )
+        head_plan_ops = {
+            p.operation_id for p in head_plans if p.pr_head_sha == hold.pr_head_sha
+        }
+        prior_records: tuple[
+            BatchPlanRecord
+            | BatchPlanManifestRecord
+            | BatchDispatchRecord
+            | BatchOutputRecord
+            | BatchAttemptRecord,
+            ...,
+        ] = (
+            *head_plans,
+            *self.batch_dispatches,
+            *self.batch_outputs,
+            *self.batch_attempts,
+        )
+        matched_prior = any(
+            rec.record_id == evidence
+            and rec.operation_id != hold.operation_id
+            and (
+                rec.pr_head_sha == hold.pr_head_sha
+                if isinstance(rec, (BatchPlanRecord, BatchPlanManifestRecord))
+                else rec.operation_id in head_plan_ops
+            )
+            for rec in prior_records
+        )
+        if not matched_prior:
+            return False
+        return self._has_no_operation_analysis_writes(
+            hold.operation_id,
+            hold.generation,
+            allow_check_run_intents=True,
+        )
+
+    def _zero_call_mention_binding_hold(self, hold: DurableHoldRecord) -> bool:
+        """Return True only when a mention binding hold is proved zero-call and zero-intent."""
+
+        op_id = hold.operation_id
+        if (
+            hold.reason_code not in ZERO_CALL_MENTION_HOLD_REASON_CODES
+            or hold.resolved_by_record_id is not None
+            or _MENTION_EFFECT.fullmatch(op_id) is None
+        ):
+            return False
+        if any(
+            item.startswith(_MISSING_MENTION_AFTER_CALLS)
+            for item in hold.missing_evidence
+        ):
+            return False
+        if any(
+            other.operation_id == op_id
+            and any(
+                item.startswith(_MISSING_MENTION_AFTER_CALLS)
+                for item in other.missing_evidence
+            )
+            for other in self.holds
+        ):
+            return False
+        if hold.missing_evidence != ("retained_mention_result",):
+            return False
+        return self._has_no_operation_analysis_writes(
+            op_id,
+            hold.generation,
+            allow_check_run_intents=False,
+        )
 
     def _accounted_unverified_batch_hold(self, hold: DurableHoldRecord) -> bool:
         """Prove the old dispatches stopped without granting credit for partial coverage."""
@@ -894,6 +969,92 @@ def _checkpoint_context(
     return (context if False in formats else hunk_context), None
 
 
+def _superseded_prior_window_cutoff(
+    ledger: _CollectedLedger,
+    context: V6FreshAnalysisContext,
+    candidates: list[BatchPlanRecord | BatchPlanManifestRecord],
+    operation_id: str,
+) -> int:
+    """Return comment ID cutoff strictly superseded by a later same-head rescan plan."""
+
+    comment_ids = ledger.comment_ids_by_record_id
+    other_candidates = [p for p in candidates if p.operation_id != operation_id]
+    starts = {p.operation_id: comment_ids.get(p.record_id, 0) for p in other_candidates}
+    if (
+        not starts
+        or len(starts) != len(other_candidates)
+        or not all(starts.values())
+        or not context.planned_batches
+    ):
+        return 0
+
+    owner_by_op: dict[str, tuple[str, int]] = {}
+    for op in starts:
+        op_owners = {
+            (o.slot_key, o.generation)
+            for o in ledger.owners
+            if o.operation_id == op and o.pr_head_sha == context.head_sha
+        }
+        if len(op_owners) == 1:
+            owner_by_op[op] = next(iter(op_owners))
+
+    first_batch_id = context.planned_batches[0].batch_id
+    rescan_ops = {
+        op
+        for op in starts
+        if _RESCAN_OWNER_OPERATION_RE.fullmatch(op) is not None
+        and op in owner_by_op
+        and any(
+            d.operation_id == op and d.batch_id == first_batch_id
+            for d in ledger.batch_dispatches
+        )
+    }
+    if not rescan_ops:
+        return 0
+
+    cutoff = 0
+    all_outcomes: tuple[BatchAttemptRecord | BatchOutputRecord, ...] = (
+        *ledger.batch_attempts,
+        *ledger.batch_outputs,
+    )
+    for broken_op, broken_start in starts.items():
+        if broken_op not in owner_by_op:
+            continue
+        broken_dispatches = [
+            d for d in ledger.batch_dispatches if d.operation_id == broken_op
+        ]
+        broken_outcomes = [r for r in all_outcomes if r.operation_id == broken_op]
+        has_unmatched_dispatch = len(broken_dispatches) != len(broken_outcomes) or {
+            (d.batch_id, d.attempt) for d in broken_dispatches
+        } != {(r.batch_id, r.attempt) for r in broken_outcomes}
+        if not has_unmatched_dispatch:
+            continue
+        broken_slot, broken_gen = owner_by_op[broken_op]
+        if any(
+            owner_by_op[rescan_op][0] == broken_slot
+            and owner_by_op[rescan_op][1] > broken_gen
+            and starts[rescan_op] > broken_start
+            for rescan_op in rescan_ops
+        ):
+            cutoff = max(cutoff, broken_start)
+
+    for hold in ledger.holds:
+        if (
+            hold.pr_head_sha != context.head_sha
+            or hold.reason_code not in _RESCAN_ONLY_ANALYSIS_HOLD_REASONS
+        ):
+            continue
+        hold_cid = comment_ids.get(hold.record_id, 0)
+        if hold_cid > 0 and any(
+            owner_by_op[rescan_op][0] == hold.slot_key
+            and owner_by_op[rescan_op][1] > hold.generation
+            and starts[rescan_op] > hold_cid
+            for rescan_op in rescan_ops
+        ):
+            cutoff = max(cutoff, hold_cid)
+    return cutoff
+
+
 def _retain_prior_window(
     ledger: _CollectedLedger,
     context: V6FreshAnalysisContext,
@@ -908,8 +1069,28 @@ def _retain_prior_window(
         b.batch_id: set(b.primary_hunk_ids) for b in context.planned_batches
     }
     settled_operations: set[str] = set()
+    superseded_cutoff = (
+        _superseded_prior_window_cutoff(ledger, context, candidates, operation_id)
+        if review_remaining
+        else 0
+    )
+    op_starts = (
+        {
+            p.operation_id: ledger.comment_ids_by_record_id.get(p.record_id, 0)
+            for p in candidates
+            if p.operation_id != operation_id
+        }
+        if review_remaining
+        else {}
+    )
     for op in dict.fromkeys(p.operation_id for p in candidates):
         if op == operation_id:
+            continue
+        if (
+            review_remaining
+            and superseded_cutoff
+            and 0 < op_starts.get(op, 0) <= superseded_cutoff
+        ):
             continue
         # Native publication has its own idempotency and reconciliation path.
         if any(i.operation_id == op for i in ledger.intents) or any(
@@ -990,8 +1171,7 @@ def _retain_prior_window(
             window.paid_outcomes.extend(outcomes)
 
     if review_remaining and window.latest:
-        # A completed review closes its window. A later independently verified
-        # plan with settled work can be continued without borrowing old coverage.
+        # A completed review or later verified rescan closes its predecessor window.
         comment_ids = ledger.comment_ids_by_record_id
         starts = {p.operation_id: comment_ids.get(p.record_id, 0) for p in candidates}
         receipts = [
@@ -999,15 +1179,20 @@ def _retain_prior_window(
             for r in ledger.receipts
             if r.operation_id in starts
         ]
-        if (
-            receipts
-            and all(receipts)
-            and all(starts.values())
-            and len(starts) == len(candidates)
-        ):
-            last_publication = max(receipts)
+        last_publication = (
+            max(receipts)
+            if (
+                receipts
+                and all(receipts)
+                and all(starts.values())
+                and len(starts) == len(candidates)
+            )
+            else 0
+        )
+        window_cutoff = max(last_publication, superseded_cutoff)
+        if window_cutoff > 0 and all(starts.values()):
             later = frozenset(
-                op for op in settled_operations if starts[op] > last_publication
+                op for op in settled_operations if starts[op] > window_cutoff
             )
             if later:
                 window.remaining_operations = later
