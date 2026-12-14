@@ -1427,6 +1427,7 @@ class PreparationWorkflowTests(unittest.TestCase):
         aggregate = jobs["required-checks"]
         families = {
             "compatibility",
+            "coverage-shard",
             "quality",
             "static-quality",
             "schemas",
@@ -1446,6 +1447,50 @@ class PreparationWorkflowTests(unittest.TestCase):
         self.assertEqual(set(aggregate["needs"]), families)
         for family in families:
             self.assertIn("needs." + family + ".result", aggregate["steps"][0]["run"])
+
+    def test_rendered_python_jobs_match_release_admission(self):
+        import yaml
+
+        jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
+        expr = re.compile(r"\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}")
+        rendered: set[str] = set()
+        for job_id in (
+            "compatibility",
+            "coverage-shard",
+            "quality",
+            "static-quality",
+            "schemas",
+            "package-build",
+            "package-verify",
+            "package",
+            "workers",
+            "codeql",
+        ):
+            job = jobs[job_id]
+            matrix = (job.get("strategy") or {}).get("matrix") or {}
+            axes = {
+                key: value
+                for key, value in matrix.items()
+                if key not in {"include", "exclude"}
+            }
+            if axes:
+                combos: list[dict[str, object]] = [{}]
+                for key, values in axes.items():
+                    combos = [
+                        {**combo, key: value} for combo in combos for value in values
+                    ]
+            elif matrix.get("include"):
+                combos = [dict(item) for item in matrix["include"]]
+            else:
+                combos = [{}]
+            for combo in combos:
+                name = expr.sub(
+                    lambda match, combo=combo: str(combo[match.group(1)]),
+                    job["name"],
+                )
+                self.assertNotRegex(name, r"\$\{\{")
+                rendered.add(name)
+        self.assertEqual(rendered, PREP.CI_JOBS)
 
     def test_preparation_is_manual_owner_main_and_uses_only_existing_narrow_token(self):
         text = (ROOT / ".github/workflows/prepare-release.yml").read_text()

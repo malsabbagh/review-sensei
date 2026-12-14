@@ -113,10 +113,10 @@ skips `tests/dist_safe` and `tests/downstream` because they are not packages;
 `tests/conftest.py` makes `pytest` skip them too, so the installed-wheel lanes
 only run outside the checkout against an installed wheel.
 
-Linux, macOS and Windows CI run that same discovered checkout inventory through
-`python -m pytest -n auto`, and Quality gates measures branch coverage with
-`python -m pytest -n auto --cov=review_sensei --cov-branch --cov-report=term-missing --cov-fail-under=80`
-(with `COVERAGE_CORE=sysmon` on Python 3.14). Installed-wheel verification runs
+Local checkout runs use `python -m pytest -n auto`, with an optional
+`--shard INDEX/TOTAL` subset. CI shards Compatibility across per-platform
+runners with `--shard` and combines two Python 3.14 `COVERAGE_CORE=sysmon`
+coverage shards in Quality gates. Installed-wheel verification runs
 `pytest -n auto` on `tests/dist_safe` with `REVIEWSENSEI_REQUIRE_INSTALLED=1`,
 which activates the `tests/conftest.py` session-start import guard.
 

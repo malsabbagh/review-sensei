@@ -18,15 +18,25 @@ env:
 
 jobs:
   compatibility:
-    name: Compatibility (Python ${{ matrix.python-version }}, ${{ matrix.os }})
+    name: Compatibility (Python ${{ matrix.python-version }}, ${{ matrix.os }}, ${{ matrix.shard }}/${{ matrix.shards }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-latest, python-version: "3.11"}
-          - {os: windows-latest, python-version: "3.12"}
-          - {os: macos-latest, python-version: "3.13"}
-          - {os: ubuntu-latest, python-version: "3.14"}
+          - {os: ubuntu-latest, python-version: "3.11", shard: 1, shards: 6}
+          - {os: ubuntu-latest, python-version: "3.11", shard: 2, shards: 6}
+          - {os: ubuntu-latest, python-version: "3.11", shard: 3, shards: 6}
+          - {os: ubuntu-latest, python-version: "3.11", shard: 4, shards: 6}
+          - {os: ubuntu-latest, python-version: "3.11", shard: 5, shards: 6}
+          - {os: ubuntu-latest, python-version: "3.11", shard: 6, shards: 6}
+          - {os: windows-latest, python-version: "3.12", shard: 1, shards: 3}
+          - {os: windows-latest, python-version: "3.12", shard: 2, shards: 3}
+          - {os: windows-latest, python-version: "3.12", shard: 3, shards: 3}
+          - {os: macos-latest, python-version: "3.13", shard: 1, shards: 3}
+          - {os: macos-latest, python-version: "3.13", shard: 2, shards: 3}
+          - {os: macos-latest, python-version: "3.13", shard: 3, shards: 3}
+          - {os: ubuntu-latest, python-version: "3.14", shard: 1, shards: 2}
+          - {os: ubuntu-latest, python-version: "3.14", shard: 2, shards: 2}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -45,8 +55,8 @@ jobs:
           python -m pip install -e packages/python/review-sensei-github --no-deps
       - name: Compile sources
         run: python -m compileall -q src
-      - name: Run full checkout test suite
-        run: python -m pytest -n auto
+      - name: Run checkout test shard
+        run: python -m pytest -n auto --shard "${{ matrix.shard }}/${{ matrix.shards }}"
 
   static-quality:
     name: Static quality checks
@@ -81,10 +91,12 @@ jobs:
       - name: Compile sources
         run: python -m compileall -q src
 
-  quality:
-    name: Quality gates
-    needs: [static-quality]
-    if: ${{ !cancelled() }}
+  coverage-shard:
+    name: Branch coverage shard (${{ matrix.shard }}/2)
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -102,17 +114,65 @@ jobs:
           python -m pip install -r requirements/ci.txt
           python -m pip install -e .
           python -m pip install -e packages/python/review-sensei-github --no-deps
-      - name: Branch coverage
+      - name: Branch coverage shard
+        shell: bash
         env:
           COVERAGE_CORE: sysmon
-        run: python -m pytest -n auto --cov=review_sensei --cov-branch --cov-report=term-missing --cov-fail-under=80
-      - name: Require static quality checks
+        run: |
+          python -m pytest -n auto --shard "${{ matrix.shard }}/2" --cov=review_sensei --cov-branch --cov-report=
+          test -s .coverage
+          mkdir -p "$RUNNER_TEMP/coverage-shard"
+          cp .coverage "$RUNNER_TEMP/coverage-shard/coverage.shard${{ matrix.shard }}"
+      - name: Upload coverage shard data
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: coverage-data-shard${{ matrix.shard }}
+          path: ${{ runner.temp }}/coverage-shard/coverage.shard${{ matrix.shard }}
+          if-no-files-found: error
+          retention-days: 7
+
+  quality:
+    name: Quality gates
+    needs: [static-quality, coverage-shard]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: |
+            requirements/*.txt
+            pyproject.toml
+            packages/python/review-sensei-github/pyproject.toml
+      - name: Install package and coverage tools
+        run: |
+          python -m pip install -r requirements/test.txt
+          python -m pip install -e . --no-deps
+      - name: Download every coverage shard
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-data-shard*
+          path: shard-reports
+      - name: Branch coverage
+        shell: bash
+        run: |
+          test -s shard-reports/coverage-data-shard1/coverage.shard1
+          test -s shard-reports/coverage-data-shard2/coverage.shard2
+          python -m coverage combine --keep \
+            shard-reports/coverage-data-shard1/coverage.shard1 \
+            shard-reports/coverage-data-shard2/coverage.shard2
+          python -m coverage report --precision=2 --show-missing --fail-under=80
+      - name: Require static quality checks and coverage shards
         if: always()
         run: |
-          if [ "${{ needs.static-quality.result }}" != success ]; then
-            echo "Static quality checks result was ${{ needs.static-quality.result }}" >&2
-            exit 1
-          fi
+          for result in "Static quality checks=${{ needs.static-quality.result }}" "Branch coverage shards=${{ needs.coverage-shard.result }}"; do
+            if [ "${result##*=}" != success ]; then
+              echo "${result%=*} result was ${result##*=}" >&2
+              exit 1
+            fi
+          done
 
   schemas:
     name: Schemas and Action pins
@@ -705,7 +765,7 @@ jobs:
   required-checks:
     name: Required checks
     if: ${{ !cancelled() }}
-    needs: [compatibility, quality, schemas, package, npm, linux-standalone, intel-standalone, native-candidate, candidate-npm, candidate-consumer, workers, codeql, static-quality, package-build, package-verify]
+    needs: [compatibility, quality, schemas, package, npm, linux-standalone, intel-standalone, native-candidate, candidate-npm, candidate-consumer, workers, codeql, static-quality, coverage-shard, package-build, package-verify]
     runs-on: ubuntu-latest
     steps:
       - name: Require every gate
@@ -731,5 +791,6 @@ jobs:
           require_success "${{ needs.workers.result }}"
           require_success "${{ needs.codeql.result }}"
           require_success "${{ needs.static-quality.result }}"
+          require_success "${{ needs.coverage-shard.result }}"
           require_success "${{ needs.package-build.result }}"
           require_success "${{ needs.package-verify.result }}"
