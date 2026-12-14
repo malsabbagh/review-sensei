@@ -17,51 +17,6 @@ from pathlib import Path
 # Body and tail wrappers have independent fixtures and no module/class hooks.
 # Run the longer journeys first; failures never skip another qualification.
 QUALIFICATIONS = (
-    ("body-limit", ("unittest", "tests.quarantine_body_worker_qualification"), {}),
-    (
-        "published-tail",
-        ("unittest", "tests.quarantine_published_tail_worker_qualification"),
-        {},
-    ),
-    (
-        "quarantine",
-        (
-            "unittest",
-            "tests.quarantine_worker_qualification",
-            "tests.quarantine_lifecycle_transfer_qualification",
-        ),
-        {},
-    ),
-    ("feedback", ("tests.qualification.epic238_feedback_broker_qualification",), {}),
-    (
-        "broker-control",
-        ("tests.qualification.epic238_broker_control_qualification",),
-        {},
-    ),
-    (
-        "media",
-        (
-            "unittest",
-            "tests.cli.test_media_cli_activation",
-            "tests.github.test_hosted_disposition_snapshots",
-        ),
-        {"REVIEWSENSEI_MEDIA_BROKER_QUALIFICATION": "1"},
-    ),
-    (
-        "initial-admission",
-        ("tests.qualification.epic238_initial_tail_qualification",),
-        {},
-    ),
-    (
-        "review-caller",
-        ("unittest", "tests.qualification.api_work_worker_qualification"),
-        {},
-    ),
-    (
-        "command-caller",
-        ("unittest", "tests.qualification.action_run_worker_qualification"),
-        {},
-    ),
     (
         "v6-one-writer",
         ("unittest", "tests.qualification.v6_one_writer_worker_qualification"),

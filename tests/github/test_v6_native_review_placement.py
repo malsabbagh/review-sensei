@@ -14,15 +14,15 @@ from review_sensei_github.errors import (
     GitHubHTTPTransientError,
     GitHubResponseTooLargeError,
 )
-from review_sensei_github.publication import (
-    finding_instance_from_body,
-    finding_publication_scope,
-)
 from review_sensei_github.v6_coordinator_client import build_v6_slot_key
 from review_sensei_github.v6_credential_matrix import (
     WORKFLOW_READ_ONLY_SCOPES,
     GitHubEventKind,
     RepositoryVisibility,
+)
+from review_sensei_github.v6_finding_markers import (
+    finding_instance_from_body,
+    finding_publication_scope,
 )
 from review_sensei_github.v6_fresh_analysis import (
     _review_result_to_unresolved_payload,

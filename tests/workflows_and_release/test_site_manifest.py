@@ -397,7 +397,7 @@ class SiteManifestValidationTests(unittest.TestCase):
                 f"Version {json.loads(MANIFEST_PATH.read_text())['release_facts']['version']}",
                 release_html,
             )
-            self.assertIn("review-sensei-run.yml", release_html)
+            self.assertIn("review-sensei-v6.yml", release_html)
 
     def test_all_visible_role_links_resolve_at_the_documented_source_cutoff(self):
         data = self.load()

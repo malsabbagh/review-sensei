@@ -107,13 +107,10 @@ class SessionRecord:
     reservation_owner: Mapping[str, object] | None = None
     rescan_state: Mapping[str, object] | None = None
     assessment_queue: Mapping[str, object] | None = None
-    disposition_snapshot: Mapping[str, object] | None = None
     api_run_accounting: Mapping[str, object] | None = None
     historical_assessments: Mapping[str, object] | None = None
-    quarantine_lineage: Mapping[str, object] | None = None
     publication_staging: Mapping[str, object] | None = None
     finding_lifecycle: Mapping[str, object] | None = None
-    trust_enrollment: Mapping[str, object] | None = None
     # The shape is selected only while loading an existing untrusted document;
     # it is not part of the public record or its equality contract.
     _digest_shape_input: InitVar[str] = "current"
@@ -204,25 +201,6 @@ class SessionRecord:
         _require_bool(self.operator_paused, label="operator_paused")
         normalized_dispositions = _stored_dispositions(self.dispositions)
         object.__setattr__(self, "dispositions", normalized_dispositions)
-        from ..disposition_snapshot import (
-            normalize_snapshot,
-            validate_snapshot_identity,
-        )
-
-        snapshot = normalize_snapshot(self.disposition_snapshot)
-        object.__setattr__(self, "disposition_snapshot", snapshot)
-        if snapshot is not None:
-            if self.dispositions or self._digest_shape != "current":
-                raise ReviewInputError(
-                    "disposition snapshot requires exclusive current authority"
-                )
-            validate_snapshot_identity(
-                snapshot,
-                repository=self.repository,
-                repository_id=self.repository_id,
-                pull_request=self.pull_request,
-                generation=self.generation,
-            )
         object.__setattr__(
             self,
             "continuation_grants",
@@ -366,20 +344,6 @@ class SessionRecord:
                 raise ReviewInputError(
                     "assessment queue does not match session identity/generation"
                 )
-        from ..quarantine_lineage import normalize_lineage
-
-        normalized_lineage = normalize_lineage(self.quarantine_lineage)
-        object.__setattr__(self, "quarantine_lineage", normalized_lineage)
-        if normalized_lineage is not None:
-            origin = normalized_lineage["origin_manifest"]["binding"]
-            if (
-                self.api_run_accounting is None
-                or origin["repository"] != self.repository
-                or origin["repository_id"] != self.repository_id
-                or origin["pull_request"] != self.pull_request
-                or origin["generation"] > self.generation
-            ):
-                raise ReviewInputError("quarantine lineage does not match its session")
         from ..publication_staging import normalize_staging
 
         staging = normalize_staging(self.publication_staging)
@@ -436,25 +400,6 @@ class SessionRecord:
                 or binding["generation"] > self.generation
             ):
                 raise ReviewInputError("finding lifecycle session scope conflicts")
-        from ..trust_enrollment import normalize_reference as normalize_trust
-
-        trust = normalize_trust(self.trust_enrollment)
-        object.__setattr__(self, "trust_enrollment", trust)
-        if trust is not None:
-            if self._digest_shape != "current":
-                raise ReviewInputError(
-                    "trust enrollment requires current integrity shape"
-                )
-            original = trust["document"]
-            authority = original["authority"]
-            if (
-                authority["repository"],
-                authority["repository_id"],
-                authority["pull_request"],
-            ) != (self.repository, self.repository_id, self.pull_request) or original[
-                "generation"
-            ] > self.generation:
-                raise ReviewInputError("trust enrollment session scope conflicts")
         expected_payload = {
             "current": self._payload,
             "operator-paused": self._payload_without_dispositions,
@@ -495,20 +440,10 @@ class SessionRecord:
             payload["rescan_state"] = dict(self.rescan_state)
         if self.assessment_queue is not None:
             payload["assessment_queue"] = dict(self.assessment_queue)
-        if self.disposition_snapshot is not None:
-            payload["disposition_snapshot"] = dict(self.disposition_snapshot)
         if self.api_run_accounting is not None:
             payload["api_run_accounting"] = dict(self.api_run_accounting)
         if self.historical_assessments is not None:
             payload["historical_assessments"] = dict(self.historical_assessments)
-        if self.quarantine_lineage is not None:
-            payload["quarantine_lineage"] = json.loads(
-                canonical_bytes(self.quarantine_lineage)
-            )
-        if self.trust_enrollment is not None:
-            payload["trust_enrollment"] = json.loads(
-                canonical_bytes(self.trust_enrollment)
-            )
         if self.finding_lifecycle is not None:
             payload["finding_lifecycle"] = json.loads(
                 canonical_bytes(self.finding_lifecycle)
@@ -570,13 +505,10 @@ class SessionRecord:
         reservation_owner: Mapping[str, object] | None = None,
         rescan_state: Mapping[str, object] | None = None,
         assessment_queue: Mapping[str, object] | None = None,
-        disposition_snapshot: Mapping[str, object] | None = None,
         api_run_accounting: Mapping[str, object] | None = None,
         historical_assessments: Mapping[str, object] | None = None,
-        quarantine_lineage: Mapping[str, object] | None = None,
         publication_staging: Mapping[str, object] | None = None,
         finding_lifecycle: Mapping[str, object] | None = None,
-        trust_enrollment: Mapping[str, object] | None = None,
     ) -> "SessionRecord":
         normalized_dispositions = _stored_dispositions(dispositions)
         normalized_grants = _stored_continuation_grants(continuation_grants)
@@ -624,37 +556,23 @@ class SessionRecord:
         normalized_queue = _stored_assessment_queue(assessment_queue)
         if normalized_queue is not None:
             payload["assessment_queue"] = normalized_queue
-        from ..disposition_snapshot import normalize_snapshot
-
-        normalized_snapshot = normalize_snapshot(disposition_snapshot)
         normalized_api = _stored_api_accounting(api_run_accounting)
         from ..historical_assessments import normalize_hold
 
         normalized_hold = normalize_hold(historical_assessments)
         if normalized_hold is not None:
             payload["historical_assessments"] = normalized_hold
-        from ..quarantine_lineage import normalize_lineage
-
-        normalized_lineage = normalize_lineage(quarantine_lineage)
         from ..finding_lifecycle_store import normalize_reference
         from ..publication_staging import normalize_staging
-        from ..trust_enrollment import normalize_reference as normalize_trust
 
-        normalized_trust = normalize_trust(trust_enrollment)
-        if normalized_trust is not None:
-            payload["trust_enrollment"] = normalized_trust
         normalized_lifecycle = normalize_reference(finding_lifecycle)
         if normalized_lifecycle is not None:
             payload["finding_lifecycle"] = normalized_lifecycle
         normalized_staging = normalize_staging(publication_staging)
         if normalized_staging is not None:
             payload["publication_staging"] = normalized_staging
-        if normalized_lineage is not None:
-            payload["quarantine_lineage"] = normalized_lineage
         if normalized_api is not None:
             payload["api_run_accounting"] = normalized_api
-        if normalized_snapshot is not None:
-            payload["disposition_snapshot"] = normalized_snapshot
         if (
             len(
                 json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
@@ -688,13 +606,10 @@ class SessionRecord:
             reservation_owner=normalized_owner,
             rescan_state=rescan_state,
             assessment_queue=normalized_queue,
-            disposition_snapshot=normalized_snapshot,
             api_run_accounting=normalized_api,
             historical_assessments=normalized_hold,
-            quarantine_lineage=normalized_lineage,
             publication_staging=normalized_staging,
             finding_lifecycle=normalized_lifecycle,
-            trust_enrollment=normalized_trust,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -767,7 +682,6 @@ class SessionRecord:
         has_history = "convergence_history" in value
         has_owner = "reservation_owner" in value
         has_queue = "assessment_queue" in value
-        has_snapshot = "disposition_snapshot" in value
         has_api_accounting = "api_run_accounting" in value
         if (
             "historical_assessments" in value
@@ -776,22 +690,14 @@ class SessionRecord:
             raise ReviewInputError(
                 "historical assessments cannot be a null absence marker"
             )
-        if "trust_enrollment" in value and value["trust_enrollment"] is None:
-            raise ReviewInputError("trust enrollment cannot be a null absence marker")
         if "finding_lifecycle" in value and value["finding_lifecycle"] is None:
             raise ReviewInputError("finding lifecycle cannot be a null absence marker")
         if "publication_staging" in value and value["publication_staging"] is None:
             raise ReviewInputError(
                 "publication staging cannot be a null absence marker"
             )
-        if "quarantine_lineage" in value and value["quarantine_lineage"] is None:
-            raise ReviewInputError("quarantine lineage cannot be a null absence marker")
         if has_api_accounting and value["api_run_accounting"] is None:
             raise ReviewInputError("API accounting cannot be a null absence marker")
-        if has_snapshot and value["disposition_snapshot"] is None:
-            raise ReviewInputError(
-                "disposition snapshot cannot be a null absence marker"
-            )
         if has_queue and value["assessment_queue"] is None:
             raise ReviewInputError("assessment queue cannot be a null absence marker")
         has_attempt_head = value.get("failed_attempts_head_sha") is not None
@@ -808,12 +714,9 @@ class SessionRecord:
             or has_attempt_head
             or has_owner
             or has_queue
-            or has_snapshot
             or has_api_accounting
             or "historical_assessments" in value
-            or "quarantine_lineage" in value
             or "publication_staging" in value
-            or "trust_enrollment" in value
             or "finding_lifecycle" in value
             or "rescan_state" in value
             else "operator-paused"
@@ -900,9 +803,6 @@ class SessionRecord:
             reservation_owner=_stored_reservation_owner(value.get("reservation_owner")),
             rescan_state=value.get("rescan_state"),  # type: ignore[arg-type]
             assessment_queue=_stored_assessment_queue(value.get("assessment_queue")),
-            disposition_snapshot=cast(
-                Mapping[str, object] | None, value.get("disposition_snapshot")
-            ),
             # The original constructor always normalizes and fully validates
             # accounting, including its semantic funding/ownership invariants.
             # For plain input and the exact class, let that existing boundary
@@ -916,17 +816,11 @@ class SessionRecord:
             historical_assessments=cast(
                 Mapping[str, object] | None, value.get("historical_assessments")
             ),
-            quarantine_lineage=cast(
-                Mapping[str, object] | None, value.get("quarantine_lineage")
-            ),
             publication_staging=cast(
                 Mapping[str, object] | None, value.get("publication_staging")
             ),
             finding_lifecycle=cast(
                 Mapping[str, object] | None, value.get("finding_lifecycle")
-            ),
-            trust_enrollment=cast(
-                Mapping[str, object] | None, value.get("trust_enrollment")
             ),
             _digest_shape_input=digest_shape,
         )
@@ -956,13 +850,10 @@ class SessionRecord:
         reservation_owner: Mapping[str, object] | None = None,
         rescan_state: Mapping[str, object] | None = None,
         assessment_queue: Mapping[str, object] | None = None,
-        disposition_snapshot: Mapping[str, object] | None = None,
         api_run_accounting: Mapping[str, object] | None = None,
         historical_assessments: Mapping[str, object] | None = None,
-        quarantine_lineage: Mapping[str, object] | None = None,
         publication_staging: Mapping[str, object] | None = None,
         finding_lifecycle: Mapping[str, object] | None = None,
-        trust_enrollment: Mapping[str, object] | None = None,
     ) -> "SessionRecord":
         created = _facade()._aware_now(now)
         if isinstance(expires_at, str):
@@ -1001,13 +892,10 @@ class SessionRecord:
             reservation_owner=reservation_owner,
             rescan_state=rescan_state,
             assessment_queue=assessment_queue,
-            disposition_snapshot=disposition_snapshot,
             api_run_accounting=api_run_accounting,
             historical_assessments=historical_assessments,
-            quarantine_lineage=quarantine_lineage,
             publication_staging=publication_staging,
             finding_lifecycle=finding_lifecycle,
-            trust_enrollment=trust_enrollment,
         )
 
     def rollover_api_accounting(
@@ -1019,15 +907,7 @@ class SessionRecord:
         adapter must confirm the retained carrier and stopped predecessor first.
         Ordinary evolve() never allows an accounting identity replacement.
         """
-        return self._rollover_api_accounting(accounting, historical=False)
-
-    def rollover_historical_api_accounting(
-        self, accounting: Mapping[str, object], *, assessments=()
-    ) -> "SessionRecord":
-        """Value constraints only; source adapter authenticates the transition."""
-        return self._rollover_api_accounting(
-            accounting, historical=True, assessments=assessments
-        )
+        return self._rollover_api_accounting(accounting)
 
     def rollover_pre_write_settled_api_accounting(
         self,
@@ -1202,25 +1082,14 @@ class SessionRecord:
         return type(self)._construct(**cast(dict[str, Any], payload))
 
     def _rollover_api_accounting(
-        self, accounting: Mapping[str, object], *, historical: bool, assessments=()
+        self, accounting: Mapping[str, object]
     ) -> "SessionRecord":
         from ..api_work import ApiRunAccounting
 
         previous = ApiRunAccounting.from_document(self.api_run_accounting)
         candidate = ApiRunAccounting.from_document(accounting)
         ref = candidate.previous_record
-        if historical:
-            from ..historical_completion import (
-                REFERENCE_VERSION,
-                require_receipt_matches,
-            )
-
-            if ref is None or ref.get("schema_version") != REFERENCE_VERSION:
-                raise ReviewInputError(
-                    "historical rollover requires a versioned receipt"
-                )
-            require_receipt_matches(self, candidate, ref["completion"])
-        elif ref is not None and "completion" in ref:
+        if ref is not None and "completion" in ref:
             raise ReviewInputError(
                 "ordinary rollover cannot consume historical completion"
             )
@@ -1246,11 +1115,7 @@ class SessionRecord:
                     self.transaction is None
                     or self.transaction.phase
                     not in {"publication_succeeded", "publication_suppressed"}
-                    or (
-                        not historical
-                        and previous.terminal_transaction
-                        != self.transaction.transaction_id
-                    )
+                    or previous.terminal_transaction != self.transaction.transaction_id
                 )
             )
             or (previous.analysis_abort is not None and self.transaction is not None)
@@ -1271,92 +1136,6 @@ class SessionRecord:
         payload["generation"] = self.generation + 1
         payload["api_run_accounting"] = candidate.to_document()
         payload["transaction"] = self.transaction
-        if historical:
-            from ..historical_assessments import initial_hold
-
-            if self.historical_assessments is not None:
-                raise ReviewInputError(
-                    "historical transition cannot replace an existing assessment source"
-                )
-            hold = initial_hold(ref, list(assessments))
-            if hold is not None:
-                payload["historical_assessments"] = hold
-        return type(self)._construct(**cast(dict[str, Any], payload))
-
-    def quarantine_api_accounting(
-        self,
-        accounting: Mapping[str, object],
-        lineage: Mapping[str, object],
-        *,
-        now: datetime | None = None,
-    ) -> "SessionRecord":
-        """Construct a separate unresolved lineage without resetting session state.
-
-        This value operation grants no storage authority. The adapter must
-        authenticate the complete retained origin/hold, finite isolated targets
-        and issued one-shot slot, then create and confirm a DIFFERENT comment.
-        Ordinary accounting rollover and evolve retain their terminal rules.
-        """
-        from ..api_work import ApiRunAccounting
-        from ..quarantine_lineage import normalize_lineage
-
-        previous = ApiRunAccounting.from_document(self.api_run_accounting)
-        candidate = ApiRunAccounting.from_document(accounting)
-        normalized = normalize_lineage(lineage)
-        if (
-            normalized is None
-            or self.quarantine_lineage is not None
-            or normalized["predecessor_record_sha256"] != self.record_sha256
-            or normalized["creation_run_id"] != candidate.identity.run_id
-            or normalized["assessment_state_manifest"]["item_count"] != 0
-            or previous.identity.repository_id != candidate.identity.repository_id
-            or previous.identity.run_id == candidate.identity.run_id
-            or candidate.owner.run_attempt != 1
-            or candidate.owner.generation != 0
-            or candidate.confirmed
-            or candidate.uncertain
-            or candidate.prior_nonstartup_liability
-            or candidate.previous_record is not None
-            or candidate.action is not None
-            or candidate.analysis_abort is not None
-            or candidate.terminal_transaction is not None
-            or candidate.startup_used != ((candidate.owner.job, 1),)
-            or previous.terminal_transaction is not None
-            or previous.action is not None
-            or previous.analysis_abort is not None
-            or self.transaction is None
-            or self.transaction.phase
-            != (
-                "publication_succeeded"
-                if normalized["schema_version"] == "quarantine-published-tail-v1"
-                else "publication_failed"
-            )
-            or self.reservation_id is not None
-            or self.reserved_slot is not None
-            or self.operator_paused
-        ):
-            raise ReviewInputError(
-                "quarantine requires a separately funded unresolved predecessor"
-            )
-        binding = normalized["origin_manifest"]["binding"]
-        if (
-            binding["repository"] != self.repository
-            or binding["repository_id"] != self.repository_id
-            or binding["pull_request"] != self.pull_request
-            or binding["generation"] not in {self.generation, self.generation + 1}
-        ):
-            raise ReviewInputError("quarantine retained origin scope conflicts")
-        payload = self.to_dict()
-        del payload["schema_version"], payload["record_sha256"]
-        payload["generation"] = self.generation + 1
-        payload["updated_at"] = _format_datetime(_facade()._aware_now(now))
-        payload["api_run_accounting"] = candidate.to_document()
-        payload["quarantine_lineage"] = normalized
-        payload["transaction"] = None
-        payload["reservation_owner"] = None
-        # Every other field, including limits/counters, decisions, TTL, previous
-        # history references and grants, is retained verbatim. The old active
-        # transaction/accounting remains inside the authenticated origin.
         return type(self)._construct(**cast(dict[str, Any], payload))
 
     def evolve(
@@ -1379,26 +1158,11 @@ class SessionRecord:
         reservation_owner: Mapping[str, object] | None | object = ...,
         rescan_state: Mapping[str, object] | None | object = ...,
         assessment_queue: Mapping[str, object] | None | object = ...,
-        disposition_snapshot: Mapping[str, object] | None | object = ...,
         api_run_accounting: Mapping[str, object] | None | object = ...,
         historical_assessments: Mapping[str, object] | None | object = ...,
-        quarantine_lineage: Mapping[str, object] | None | object = ...,
         publication_staging: Mapping[str, object] | None | object = ...,
         finding_lifecycle: Mapping[str, object] | None | object = ...,
-        trust_enrollment: Mapping[str, object] | None | object = ...,
     ) -> "SessionRecord":
-        from ..trust_enrollment import require_successor as require_trust_successor
-
-        next_trust = (
-            self.trust_enrollment if trust_enrollment is ... else trust_enrollment
-        )
-        require_trust_successor(self.trust_enrollment, next_trust)
-        from ..quarantine_lineage import require_lineage_successor
-
-        next_lineage = (
-            self.quarantine_lineage if quarantine_lineage is ... else quarantine_lineage
-        )
-        require_lineage_successor(self.quarantine_lineage, next_lineage)
         from ..publication_staging import require_staging_successor
 
         next_staging = (
@@ -1502,11 +1266,6 @@ class SessionRecord:
                 if assessment_queue is ...
                 else cast(Mapping[str, object] | None, assessment_queue)
             ),
-            disposition_snapshot=(
-                self.disposition_snapshot
-                if disposition_snapshot is ...
-                else cast(Mapping[str, object] | None, disposition_snapshot)
-            ),
             api_run_accounting=(
                 self.api_run_accounting
                 if api_run_accounting is ...
@@ -1517,10 +1276,8 @@ class SessionRecord:
                 if historical_assessments is ...
                 else cast(Mapping[str, object] | None, historical_assessments)
             ),
-            quarantine_lineage=cast(Mapping[str, object] | None, next_lineage),
             publication_staging=cast(Mapping[str, object] | None, next_staging),
             finding_lifecycle=cast(Mapping[str, object] | None, next_lifecycle),
-            trust_enrollment=cast(Mapping[str, object] | None, next_trust),
             convergence_history=(
                 self.convergence_history
                 if convergence_history is ...

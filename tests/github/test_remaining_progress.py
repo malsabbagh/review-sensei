@@ -393,42 +393,6 @@ class ExecutionCauseTests(unittest.TestCase):
             replace(clean, attempt_accounting_complete=False).clean_bounded_outcome
         )
 
-    def test_real_legacy_and_unified_service_never_credit_failure_on_last_call(self):
-        from test_work_continuation import DirectPartialScopeTests
-
-        from review_sensei.models import ProviderResponse
-        from review_sensei.outcomes import ResourceBudget
-
-        fixture = DirectPartialScopeTests()
-        request = fixture.request()
-        # Three chunks leave one normal bounded stop after a good first call.
-        request = replace(
-            request,
-            diff=request.diff
-            + "diff --git "
-            + request.diff.split("diff --git ")[1].replace("mod_0", "mod_2"),
-        )
-        for mode in ("legacy", "unified"):
-
-            class Provider:
-                name = model = "fixture"
-                calls = 0
-
-                def complete(self, request):
-                    self.calls += 1
-                    return ProviderResponse(
-                        '{"summary":"Reviewed.","comments":[]}'
-                        if self.calls == 1
-                        else "invalid",
-                        self.name,
-                    )
-
-            service = fixture.service(Provider(), mode=mode)
-            service.budget = ResourceBudget.create(max_provider_calls=2)
-            run = service.run(request)
-            self.assertIsNotNone(run.result)
-            self.assertIsNone(run.result.bounded_work_receipt)
-
 
 class ActualProductiveWindowTests(unittest.TestCase):
     def test_real_service_40_windows_retain_every_validated_chunk_without_failure_reset(

@@ -100,11 +100,6 @@ class PackageBoundaryTests(unittest.TestCase):
                     offenders.append(path.relative_to(ROOT).as_posix())
         self.assertEqual(offenders, [])
 
-    def test_trigger_shim_matches_the_hosted_resolver(self) -> None:
-        shim = ENGINE / "hosting" / "github" / "trigger.py"
-        hosted = HOSTED / "trigger.py"
-        self.assertEqual(shim.read_bytes(), hosted.read_bytes())
-
     def test_hosted_package_pins_the_engine_version(self) -> None:
         engine = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         hosted = tomllib.loads(

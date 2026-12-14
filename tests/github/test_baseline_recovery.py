@@ -11,12 +11,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from review_sensei_github.approval import (
-    approval_facts_from_result,
-    evaluate_approval_facts,
-)
-from review_sensei_github.publication import prepare_publication_review
-
 from review_sensei.baseline import (
     admission_context_from_document,
     baseline_from_history_document,
@@ -36,6 +30,7 @@ from review_sensei.session import (
     load_review_transaction_for_publication,
 )
 from review_sensei.validation import DEFAULT_REVIEW_LIMITS
+from review_sensei.verifier import prepare_publishable_review
 
 
 class Provider:
@@ -289,16 +284,6 @@ class BaselineRecoveryTests(unittest.TestCase):
         )
         self.assertEqual(self.record().convergence_history, before.convergence_history)
         self.assertEqual(self.record().failed_attempts, 1)
-        eligibility = evaluate_approval_facts(
-            approval_facts_from_result(
-                result,
-                enabled=True,
-                app_authored=False,
-                check_published=True,
-            )
-        )
-        self.assertFalse(eligibility.approved)
-        self.assertIn("uncertain-finding-lifecycle", eligibility.blockers)
 
     def test_incremental_41_downgraded_blocker_cannot_replace_history(self):
         before = self.seed_overflow(finding=True, fits=True)
@@ -346,16 +331,6 @@ class BaselineRecoveryTests(unittest.TestCase):
         )
         self.assertEqual(self.record().convergence_history, before.convergence_history)
         self.assertEqual(self.record().failed_attempts, 1)
-        eligibility = evaluate_approval_facts(
-            approval_facts_from_result(
-                result,
-                enabled=True,
-                app_authored=False,
-                check_published=True,
-            )
-        )
-        self.assertFalse(eligibility.approved)
-        self.assertIn("uncertain-finding-lifecycle", eligibility.blockers)
         tx = result.transaction
         for _ in range(2):
             loaded = load_review_transaction_for_publication(
@@ -579,12 +554,9 @@ class BaselineRecoveryTests(unittest.TestCase):
         result = ReviewResult.from_dict(
             json.loads((self.root / "result.json").read_text())
         )
-        prepared = prepare_publication_review(
+        prepared = prepare_publishable_review(
             result=result,
-            diff=(self.root / "diff.patch").read_text(),
-            head_sha="d" * 40,
             baseline=prior,
-            current_key=key,
             related_paths=related_paths_for_change(result.coverage.enumerated_paths),
             convergence_policy=ReviewConvergencePolicy(mode="merge-focused"),
         )
@@ -798,25 +770,12 @@ class BaselineRecoveryTests(unittest.TestCase):
             defect_kind="authz-failure",
             fix_effort="small",
         )
-        prepared = prepare_publication_review(
+        prepared = prepare_publishable_review(
             result=replace(result, comments=(finding,), transaction=None),
-            diff=(self.root / "diff.patch").read_text(),
-            head_sha="d" * 40,
             baseline=baseline,
-            current_key=key,
             convergence_policy=ReviewConvergencePolicy(mode="merge-focused"),
         )
         self.assertTrue(prepared.result.comments[0].needs_human)
-        eligibility = evaluate_approval_facts(
-            approval_facts_from_result(
-                prepared.result,
-                enabled=True,
-                app_authored=False,
-                check_published=True,
-            )
-        )
-        self.assertFalse(eligibility.approved)
-        self.assertIn("human-adjudication-open", eligibility.blockers)
 
     def test_incomplete_and_future_baselines_are_blocked_without_inference(self):
         self.assertEqual(self.run_cli()[0], 0)

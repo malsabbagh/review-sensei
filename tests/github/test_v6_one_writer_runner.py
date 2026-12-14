@@ -2272,39 +2272,6 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         self.assertEqual(parsed["status"], "completed")
         self.assertNotIn("ghs_", stdout_buf.getvalue())
 
-        # Verify review-run defaults to v5 and routes --recovery-protocol v6 cleanly.
-        with (
-            patch(
-                "review_sensei_github.v6_pilot_runner.run_v6_pilot_cli",
-                return_value=0,
-            ) as mock_v6_cli,
-            tempfile.TemporaryDirectory() as tmp,
-        ):
-            rc = github_main(
-                [
-                    "review-run",
-                    "--policy-commit",
-                    WORKFLOW_SHA,
-                    "--run-directory",
-                    tmp,
-                    "--publication-outcome",
-                    str(Path(tmp) / "out.json"),
-                    "--recovery-protocol",
-                    "v6",
-                    "--",
-                    "--repository",
-                    f"{OWNER}/{REPO}",
-                    "--repository-id",
-                    str(REPO_ID),
-                    "--pull-request",
-                    str(PR_NUMBER),
-                    "--head-sha",
-                    HEAD_A,
-                ]
-            )
-        self.assertEqual(rc, 0)
-        mock_v6_cli.assert_called_once()
-
     def test_key_two_gate_adopted_missing_receipt_and_clean_release(self) -> None:
         """Gen 1 lands review 5001, dies before receipt; replacement adopts and attaches the receipt once."""
         for kind, state in (

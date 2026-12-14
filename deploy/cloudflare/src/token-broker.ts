@@ -1,5 +1,4 @@
 import { parseCurrentObservation } from "./current-observation";
-import { authorizeControlledRestart } from "./controlled-restart";
 import type { BrokerObservation } from "./broker-observation";
 import { BrokerLifetime } from "./broker-lifetime";
 import { BrokerDispatchControl, type BrokerControlReceipt } from "./broker-dispatch-control";
@@ -353,7 +352,6 @@ export class TokenBroker {
     if (requestedAuthority.version === 4 && (requested !== "review_session" || body.release_only === true)) throw new Error("broker_current_observation_scope_unsupported");
     if (body.observe_actor_role !== undefined && (body.observe_actor_role !== true || requestedAuthority.version !== 4 || requested !== "review_session" || body.release_only === true)) throw new Error("broker_current_observation_scope_unsupported");
     authorizeRunCapability(requestedAuthority, requested);
-    authorizeControlledRestart(requestedAuthority, requested, claims.event_name);
     const configuredTag = validatePublicWorkflowTag(this.env.PUBLIC_WORKFLOW_TAG ?? "");
     const observedTag = authorizeObservedWorkflowTag(
       configuredTag,
@@ -477,7 +475,6 @@ export class TokenBroker {
       throw new Error("broker_session_grant_invalid");
     }
     const parsed = parseRunAuthority(attestation, true);
-    authorizeControlledRestart(parsed, "review_session");
     const github = this.github.withRequestLifetime(lifetime, control);
     const scope = sessionScope(parsed, parsed.repository_id);
     const configuredTag = validatePublicWorkflowTag(this.env.PUBLIC_WORKFLOW_TAG ?? "");

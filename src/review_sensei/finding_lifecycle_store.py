@@ -11,11 +11,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import sys
 from dataclasses import dataclass
-from types import CellType, CodeType, FrameType, FunctionType, ModuleType
-from typing import Any, Mapping, Sequence, cast
-from weakref import WeakKeyDictionary
+from typing import Any, Mapping, Sequence
 
 from .bounded_evidence import (
     INLINE_ENCODING,
@@ -94,7 +91,7 @@ def require_reference_successor(before: object, after: object) -> None:
         return
     if new is None:
         raise ReviewInputError("finding lifecycle authority cannot be removed")
-    if old == new or is_history_metadata_amendment(old, new):
+    if old == new:
         return
     if old.get("accepted_semantic_history") != new.get("accepted_semantic_history"):
         raise ReviewInputError("finding lifecycle history requires terminal amendment")
@@ -222,7 +219,7 @@ def _inline_local_commit_calls(ledger: Any, record: Any) -> int | None:
 
     if type(ledger) is not LocalSessionLedger:
         return None
-    if record.disposition_snapshot is not None or record.assessment_queue is not None:
+    if record.assessment_queue is not None:
         return None
     history = record.convergence_history
     baseline = history.get("baseline") if isinstance(history, Mapping) else None
@@ -232,889 +229,6 @@ def _inline_local_commit_calls(ledger: Any, record: Any) -> int | None:
     ):
         return None
     return 4
-
-
-# These one-use objects are in-process sizing witnesses, never stored evidence
-# or permission to dispatch. Only an adapter's verified plain writer issues one.
-class _CheckpointPricing:
-    pass
-
-
-_CHECKPOINT_PRICING: WeakKeyDictionary[Any, Any] = WeakKeyDictionary()
-_CHECKPOINT_PRICERS: set[Any] = set()
-_CHECKPOINT_PRODUCERS: set[Any] = set()
-_CHECKPOINT_CANDIDATES: dict[Any, Any] = {}
-_CHECKPOINT_SOURCE: Any = None
-_CHECKPOINT_SUPPORTS: Any = None
-
-
-# Specific defining-loader and closure custody, not a general callback registry.
-_CHECKPOINT_GRAPH: Any = None
-
-
-def _pricer_definition(frame, *, class_body):
-    """Use the existing defining-module seal's loader protocol."""
-    import sys as source_sys
-
-    from .source_registry import require_module_seal
-
-    require_module_seal(source_sys.modules[__name__])
-    module = sys.modules.get("review_sensei_github.api_run_requests")
-    if type(module) is not ModuleType:
-        return False
-    raw = vars(module)
-    module_frame = frame.f_back if class_body else frame
-    if (
-        module_frame is None
-        or module_frame.f_code.co_name != "<module>"
-        or module_frame.f_globals is not raw
-        or module_frame.f_locals is not raw
-        or frame.f_globals is not raw
-    ):
-        return False
-    spec = raw.get("__spec__")
-    if not getattr(spec, "_initializing", False):
-        return False
-    get_code = getattr(getattr(spec, "loader", None), "get_code", None)
-    if not callable(get_code):
-        return False
-    code = get_code(raw["__name__"])
-    if code != module_frame.f_code:
-        return False
-    if not class_body:
-        return True
-    candidates = tuple(
-        item
-        for item in code.co_consts
-        if type(item) is CodeType and item.co_name == "ApiRunSessionLedger"
-    )
-    return (
-        len(candidates) == 1
-        and frame.f_code == candidates[0]
-        and frame.f_locals.get("__module__") == raw["__name__"]
-        and frame.f_locals.get("__qualname__") == "ApiRunSessionLedger"
-    )
-
-
-def _checkpoint_graph_shape():
-    """No graph row, metadata or cell is traversed before exact type gates."""
-    import sys as source_sys
-
-    from .source_registry import require_module_seal
-
-    require_module_seal(source_sys.modules[__name__])
-    graph = _CHECKPOINT_GRAPH
-    if type(graph) is not tuple or len(graph) != 4:
-        raise ReviewInputError("checkpoint pricer graph shape changed")
-    for row in graph:
-        if type(row) is not tuple or len(row) != 8:
-            raise ReviewInputError("checkpoint pricer row shape changed")
-        function, code, namespace, defaults, kwdefaults, items, wrapped, cells = row
-        if (
-            type(function) is not FunctionType
-            or type(code) is not CodeType
-            or type(namespace) is not int
-            or (defaults is not None and type(defaults) is not tuple)
-            or (kwdefaults is not None and type(kwdefaults) is not dict)
-            or (wrapped is not None and type(wrapped) is not FunctionType)
-            or type(cells) is not tuple
-        ):
-            raise ReviewInputError("checkpoint pricer metadata shape changed")
-        if kwdefaults is None:
-            if items is not None:
-                raise ReviewInputError("checkpoint pricer defaults shape changed")
-        elif (
-            type(items) is not tuple
-            or any(type(key) is not str for key in kwdefaults)
-            or any(
-                type(item) is not tuple or len(item) != 2 or type(item[0]) is not str
-                for item in items
-            )
-        ):
-            raise ReviewInputError("checkpoint pricer defaults shape changed")
-        for item in cells:
-            if (
-                type(item) is not tuple
-                or len(item) != 3
-                or type(item[0]) is not str
-                or type(item[1]) is not CellType
-            ):
-                raise ReviewInputError("checkpoint pricer cell shape changed")
-    return graph
-
-
-def _checkpoint_candidate(source, graph):
-    import sys as source_sys
-
-    from .source_registry import require_module_seal
-
-    require_module_seal(source_sys.modules[__name__])
-    if type(_CHECKPOINT_CANDIDATES) is not dict:
-        raise ReviewInputError("checkpoint pricer candidates changed")
-    pair = _CHECKPOINT_CANDIDATES.get(source)
-    if (
-        type(pair) is not tuple
-        or len(pair) != 2
-        or pair[0] is not graph[3][0]
-        or pair[1] is not graph[1][0]
-    ):
-        raise ReviewInputError("checkpoint pricer candidate pair changed")
-    return pair
-
-
-def _pricer_snapshot(function):
-    import sys as source_sys
-
-    from .source_registry import require_module_seal
-
-    require_module_seal(source_sys.modules[__name__])
-    if type(function) is not FunctionType:
-        raise ReviewInputError("checkpoint pricer function changed")
-    cells = function.__closure__ or ()
-    return (
-        function,
-        function.__code__,
-        id(function.__globals__),
-        function.__defaults__,
-        function.__kwdefaults__,
-        None
-        if function.__kwdefaults__ is None
-        else tuple(function.__kwdefaults__.items()),
-        vars(function).get("__wrapped__"),
-        tuple(
-            (name, cell, cell.cell_contents)
-            for name, cell in zip(function.__code__.co_freevars, cells)
-        ),
-    )
-
-
-def _require_checkpoint_graph(wrapper, *, frame=None, initializing=False):
-    import sys as source_sys
-
-    from .source_registry import require_module_seal
-
-    require_module_seal(source_sys.modules[__name__])
-    if frame is not None and type(frame) is not FrameType:
-        raise ReviewInputError("checkpoint pricer frame changed")
-    graph = _checkpoint_graph_shape()
-    if wrapper is not graph[2][0]:
-        raise ReviewInputError("checkpoint pricer closure is unregistered")
-    # The defining host seal pins this immutable graph in the wrapper defaults.
-    # During installation only the original verified module body can enter.
-    if initializing:
-        if not _pricer_definition(
-            sys._getframe(
-                3 if frame is not None and frame.f_code is graph[3][1] else 2
-            ),
-            class_body=False,
-        ):
-            raise ReviewInputError("checkpoint pricer installation source changed")
-    else:
-        module = sys.modules.get("review_sensei_github.api_run_requests")
-        require_module_seal(module)
-        if _CHECKPOINT_SUPPORTS is not graph[1][0]:
-            raise ReviewInputError("checkpoint pricer support binding changed")
-    if (
-        type(wrapper.__kwdefaults__) is not dict
-        or any(type(key) is not str for key in wrapper.__kwdefaults__)
-        or set(wrapper.__kwdefaults__) != {"_pricer_graph"}
-    ):
-        raise ReviewInputError("checkpoint pricer graph default changed")
-    if wrapper.__kwdefaults__["_pricer_graph"] is not graph:
-        raise ReviewInputError("checkpoint pricer graph was replaced")
-    for row in graph:
-        function, code, namespace, defaults, kwdefaults, items, wrapped, cells = row
-        if (
-            type(function) is not FunctionType
-            or function.__code__ is not code
-            or id(function.__globals__) != namespace
-            or function.__defaults__ is not defaults
-            or vars(function).get("__wrapped__") is not wrapped
-        ):
-            raise ReviewInputError("checkpoint pricer function metadata changed")
-        if function is not wrapper:
-            current = function.__kwdefaults__
-            if current is not kwdefaults or (
-                current is not None
-                and (
-                    len(current) != len(items)
-                    or any(type(key) is not str for key in current)
-                    or any(
-                        key not in current or current[key] is not value
-                        for key, value in items
-                    )
-                )
-            ):
-                raise ReviewInputError("checkpoint pricer keyword defaults changed")
-        current_cells = function.__closure__ or ()
-        if len(current_cells) != len(cells):
-            raise ReviewInputError("checkpoint pricer closure shape changed")
-        for actual, (name, original, value) in zip(current_cells, cells):
-            if actual is not original or actual.cell_contents is not value:
-                raise ReviewInputError("checkpoint pricer closure binding changed")
-        if frame is not None and frame.f_code is code:
-            if id(frame.f_globals) != namespace or any(
-                frame.f_locals.get(name) is not value for name, _, value in cells
-            ):
-                raise ReviewInputError("checkpoint pricer executing closure changed")
-    if frame is not None and not any(frame.f_code is row[1] for row in graph):
-        raise ReviewInputError("checkpoint pricer executing source changed")
-    return graph
-
-
-def _checkpoint_pricer(method):
-    """Inject issuance only while executing the exact installed host producer."""
-    import sys
-    import sys as source_sys
-    from functools import wraps
-
-    from .source_registry import require_module_seal
-
-    require_module_seal(source_sys.modules[__name__])
-    global _CHECKPOINT_GRAPH
-    defining = _pricer_definition(sys._getframe(1), class_body=True)
-    if defining and (_CHECKPOINT_GRAPH is not None or _CHECKPOINT_SOURCE is not None):
-        raise ReviewInputError("checkpoint pricer duplicate definition")
-    token = object()
-
-    def supported(owner):
-        import sys as source_sys
-
-        from .source_registry import require_module_seal
-
-        require_module_seal(source_sys.modules[__name__])
-        _require_checkpoint_graph(wrapped, frame=sys._getframe())
-        module = sys.modules.get("review_sensei_github.api_run_requests")
-        run_module = sys.modules.get("review_sensei_github.review_run")
-        cls = getattr(module, "ApiRunSessionLedger", None)
-        allowed = {
-            cls,
-            getattr(run_module, "ActionRunLedger", None),
-            getattr(run_module, "ReviewRunLedger", None),
-        }
-        return (
-            wrapped is _CHECKPOINT_SOURCE
-            and cls is not None
-            and type(owner) in allowed
-            and method.__name__ == "preflight_finding_lifecycle_checkpoint_pricing"
-            and getattr(cls, method.__name__, None) is wrapped
-            and getattr(getattr(owner, method.__name__, None), "__func__", None)
-            is wrapped
-        )
-
-    @wraps(method)
-    def wrapped(owner, *args, _pricer_graph=None, **kwargs):
-        # Import the original authenticator at entry, not through a mutable
-        # closure validator cell. No captured helper is executed first.
-        import sys as source_sys
-
-        from .source_registry import require_module_seal
-
-        require_module_seal(source_sys.modules[__name__])
-        graph = _checkpoint_graph_shape()
-        if wrapped is not graph[2][0]:
-            raise ReviewInputError(
-                "finding lifecycle checkpoint producer is unsupported"
-            )
-        _require_checkpoint_graph(wrapped, frame=sys._getframe())
-        if _pricer_graph is not _CHECKPOINT_GRAPH:
-            raise ReviewInputError("checkpoint pricer graph argument changed")
-        if "_checkpoint_factory" in kwargs:
-            raise ReviewInputError(
-                "finding lifecycle checkpoint producer is unsupported"
-            )
-        if not supported(owner):
-            module = sys.modules.get("review_sensei_github.api_run_requests")
-            cls = getattr(module, "ApiRunSessionLedger", None)
-            if (
-                wrapped is _CHECKPOINT_SOURCE
-                and cls is not None
-                and getattr(cls, method.__name__, None) is wrapped
-                and isinstance(owner, cls)
-                and getattr(getattr(owner, method.__name__, None), "__func__", None)
-                is wrapped
-            ):
-                # A custom inherited adapter gets the existing generic guard,
-                # never the installed source body or its issuing factory.
-                return None
-            raise ReviewInputError(
-                "finding lifecycle checkpoint producer is unsupported"
-            )
-
-        active = True
-        invocation = sys._getframe()
-
-        def issue(ledger, record, **values):
-            import sys as source_sys
-
-            from .source_registry import require_module_seal
-
-            require_module_seal(source_sys.modules[__name__])
-            graph = _require_checkpoint_graph(wrapped, frame=invocation)
-            issuing = source_sys._getframe()
-            ancestor = issuing.f_back
-            host_frame = None
-            while ancestor is not None and ancestor is not invocation:
-                if (
-                    ancestor.f_code is graph[0][1]
-                    and id(ancestor.f_globals) == graph[0][2]
-                ):
-                    host_frame = ancestor
-                ancestor = ancestor.f_back
-            if (
-                ancestor is not invocation
-                or host_frame is None
-                or host_frame.f_locals.get("self") is not owner
-                or host_frame.f_locals.get("record") is not record
-                or host_frame.f_locals.get("_checkpoint_factory") is not issue
-            ):
-                raise ReviewInputError(
-                    "checkpoint pricer invocation is no longer active"
-                )
-            if (
-                invocation.f_locals.get("issue") is not issue
-                or issuing.f_code is not issue.__code__
-                or issuing.f_globals is not issue.__globals__
-                or issue.__code__.co_freevars
-                != (
-                    "active",
-                    "invocation",
-                    "issue",
-                    "owner",
-                    "supported",
-                    "token",
-                    "wrapped",
-                )
-                or any(
-                    issuing.f_locals.get(name) is not invocation.f_locals.get(name)
-                    for name in issue.__code__.co_freevars
-                )
-            ):
-                raise ReviewInputError("checkpoint pricer issue closure changed")
-            if not active or ledger is not owner or not supported(owner):
-                raise ReviewInputError("finding lifecycle checkpoint producer changed")
-            return _issue_checkpoint_pricing(ledger, record, _source=token, **values)
-
-        try:
-            _require_checkpoint_graph(wrapped, frame=invocation)
-            return method(owner, *args, _checkpoint_factory=issue, **kwargs)
-        finally:
-            active = False
-
-    def install():
-        import sys as source_sys
-
-        from .source_registry import require_module_seal
-
-        require_module_seal(source_sys.modules[__name__])
-        _require_checkpoint_graph(wrapped, frame=sys._getframe(), initializing=True)
-        if _CHECKPOINT_SOURCE is not wrapped:
-            raise ReviewInputError(
-                "finding lifecycle checkpoint source is not installed"
-            )
-        _CHECKPOINT_PRICERS.add(token)
-
-    if defining:
-        _CHECKPOINT_GRAPH = tuple(
-            _pricer_snapshot(f) for f in (method, supported, wrapped, install)
-        )
-        cast(Any, wrapped).__kwdefaults__ = {"_pricer_graph": _CHECKPOINT_GRAPH}
-        _CHECKPOINT_CANDIDATES[wrapped] = (install, supported)
-    return wrapped
-
-
-def _install_checkpoint_pricer(source):
-    """Pin the actual adapter producer once, during its trusted module install."""
-    import sys
-    import sys as source_sys
-
-    from .source_registry import require_module_seal
-
-    require_module_seal(source_sys.modules[__name__])
-    global _CHECKPOINT_SOURCE, _CHECKPOINT_SUPPORTS
-    if _CHECKPOINT_SOURCE is not None or not _pricer_definition(
-        sys._getframe(1), class_body=False
-    ):
-        raise ReviewInputError("finding lifecycle checkpoint source cannot be replaced")
-    graph = _require_checkpoint_graph(source, initializing=True)
-    pair = _checkpoint_candidate(source, graph)
-    module = sys.modules.get("review_sensei_github.api_run_requests")
-    cls = getattr(module, "ApiRunSessionLedger", None)
-    if (
-        _CHECKPOINT_SOURCE is not None
-        or cls is None
-        or getattr(cls, "preflight_finding_lifecycle_checkpoint_pricing", None)
-        is not source
-        or source not in _CHECKPOINT_CANDIDATES
-    ):
-        raise ReviewInputError("finding lifecycle checkpoint source cannot be replaced")
-    if _CHECKPOINT_CANDIDATES.pop(source) is not pair:
-        raise ReviewInputError("checkpoint pricer candidate changed during install")
-    install, supported = pair
-    _CHECKPOINT_SOURCE, _CHECKPOINT_SUPPORTS = source, supported
-    _CHECKPOINT_PRODUCERS.add(source)
-    install()
-
-
-def _qualified_checkpoint_pricer(ledger):
-    import sys as source_sys
-
-    from .source_registry import require_module_seal
-
-    require_module_seal(source_sys.modules[__name__])
-    if _CHECKPOINT_SOURCE is not None:
-        _require_checkpoint_graph(_CHECKPOINT_SOURCE)
-    method = getattr(ledger, "preflight_finding_lifecycle_checkpoint_pricing", None)
-    if (
-        _CHECKPOINT_SOURCE is None
-        or getattr(method, "__func__", None) is not _CHECKPOINT_SOURCE
-        or not _CHECKPOINT_SUPPORTS(ledger)
-    ):
-        return None
-    return method
-
-
-def _issue_checkpoint_pricing(
-    ledger,
-    record,
-    *,
-    checkpoint_parts,
-    capacity,
-    calls,
-    validate,
-    page_counts=None,
-    profile="plain-v1",
-    _source=None,
-    staging_target=None,
-):
-    source = getattr(
-        getattr(ledger, "preflight_finding_lifecycle_checkpoint_pricing", None),
-        "__func__",
-        None,
-    )
-    if _source not in _CHECKPOINT_PRICERS:
-        raise ReviewInputError(
-            "finding lifecycle checkpoint pricing source is unsupported"
-        )
-    proof = _CheckpointPricing()
-    _CHECKPOINT_PRICING[proof] = (
-        ledger,
-        record,
-        canonical_bytes(record.to_dict()),
-        checkpoint_parts,
-        canonical_bytes(capacity),
-        calls,
-        validate,
-        source,
-        tuple(1 for _ in checkpoint_parts) if page_counts is None else page_counts,
-        profile,
-        _source,
-        canonical_bytes(staging_target) if staging_target is not None else None,
-    )
-    return proof
-
-
-def _consume_checkpoint_pricing(
-    proof, ledger, record, checkpoint_parts, *, staging_target=None
-):
-    if type(proof) is not _CheckpointPricing:
-        raise ReviewInputError("finding lifecycle checkpoint pricing is unissued")
-    issued = _CHECKPOINT_PRICING.pop(proof, None)
-    if (
-        issued is None
-        or issued[0] is not ledger
-        or issued[1] is not record
-        or issued[2] != canonical_bytes(record.to_dict())
-        or issued[3] != checkpoint_parts
-        or getattr(
-            getattr(ledger, "preflight_finding_lifecycle_checkpoint_pricing", None),
-            "__func__",
-            None,
-        )
-        is not issued[7]
-        or issued[10] not in _CHECKPOINT_PRICERS
-        or not issued[6]()
-    ):
-        raise ReviewInputError("finding lifecycle checkpoint pricing changed or reused")
-    prices = issued[5]
-    pages = issued[8]
-    if (
-        not isinstance(pages, tuple)
-        or len(pages) != len(checkpoint_parts)
-        or any(type(page) is not int or not 1 <= page <= 10 for page in pages)
-    ):
-        raise ReviewInputError("finding lifecycle checkpoint page pricing is invalid")
-    profile = issued[9]
-    if (
-        profile in {"quarantine-staging-v1", "quarantine-inline-staging-v1"}
-        and (staging_target is None or issued[11] != canonical_bytes(staging_target))
-    ) or (
-        profile not in {"quarantine-staging-v1", "quarantine-inline-staging-v1"}
-        and staging_target is not None
-    ):
-        raise ReviewInputError("finding lifecycle staging target changed or absent")
-    if profile not in {
-        "plain-v1",
-        "plain-trust-inline-v1",
-        "quarantine-complete-census-v1",
-        "quarantine-staging-v1",
-        "quarantine-inline-v1",
-        "quarantine-inline-staging-v1",
-    }:
-        raise ReviewInputError(
-            "finding lifecycle checkpoint pricing profile is invalid"
-        )
-    if (
-        not isinstance(prices, tuple)
-        or len(prices) != len(checkpoint_parts)
-        or any(type(n) is not int or n < 0 for n in checkpoint_parts)
-        or any(
-            type(price) is not int
-            or (
-                profile == "plain-v1"
-                and price - 2 * (page - 1)
-                not in ({5, 7} if n == 0 else {4 + 3 * n, 6 + 3 * n})
-            )
-            or (
-                profile == "plain-trust-inline-v1"
-                and (n != 0 or price - 2 * (page - 1) not in {6, 8})
-            )
-            or (
-                profile == "quarantine-complete-census-v1"
-                and (n < 0 or page < 3 or price != (17 if n == 0 else page + 6 + 2 * n))
-            )
-            or (
-                profile == "quarantine-staging-v1"
-                and (n < 1 or page != 1 or price != 2 * n + 5)
-            )
-            or (
-                profile == "quarantine-inline-v1"
-                and (n != 0 or page < 3 or price not in {page + 6, page + 8, page + 10})
-            )
-            or (
-                profile == "quarantine-inline-staging-v1"
-                and (n != 0 or page != 1 or price != 5)
-            )
-            for n, price, page in zip(checkpoint_parts, prices, pages)
-        )
-    ):
-        raise ReviewInputError("finding lifecycle checkpoint pricing is invalid")
-    return json.loads(issued[4]), prices
-
-
-class _ExactCheckpointDocuments:
-    """Opaque sizing commitment; never a dispatch or durable authority token."""
-
-
-_EXACT_DOCUMENTS: WeakKeyDictionary = WeakKeyDictionary()
-_EXACT_DOCUMENT_ISSUERS: set[Any] = set()
-
-
-def _sizing_producer(method):
-    """Keep issuers in the actual host producer closure, not public markers."""
-    import sys
-    from functools import wraps
-
-    source = object()
-    _EXACT_DOCUMENT_ISSUERS.add(source)
-
-    def supported(owner):
-        module = sys.modules.get("review_sensei_github.finding_lifecycle")
-        cls = getattr(module, "FindingLifecycleJournal", None)
-        return (
-            cls is not None
-            and type(owner) is cls
-            and method.__name__
-            in {
-                "preflight_native_batch",
-                "_exact_pending_proof",
-                "preflight_command_finalization",
-                "_preflight_preentry_command_branches",
-                "preflight_reply_finalization",
-            }
-            and getattr(cls, method.__name__, None) is wrapped
-        )
-
-    @wraps(method)
-    def wrapped(owner, *args, **kwargs):
-        if "_sizing_factories" in kwargs or not supported(owner):
-            raise ReviewInputError("finding lifecycle sizing producer is unsupported")
-
-        def exact(ledger, record, documents, indices, validate):
-            if (
-                not supported(owner)
-                or ledger is not owner.ledger
-                or record is not owner._record
-            ):
-                raise ReviewInputError("finding lifecycle sizing producer changed")
-            return _issue_exact_documents(
-                source, ledger, record, documents, indices, validate
-            )
-
-        def projected(ledger, record, preview, parts, intent, plan, validate):
-            if (
-                not supported(owner)
-                or ledger is not owner.ledger
-                or record is not owner._record
-            ):
-                raise ReviewInputError("finding lifecycle sizing producer changed")
-            return _issue_projected_root(
-                source, ledger, record, preview, parts, intent, plan, validate
-            )
-
-        def branches(ledger, record, alternatives, validate):
-            if (
-                not supported(owner)
-                or ledger is not owner.ledger
-                or record is not owner._record
-            ):
-                raise ReviewInputError("finding lifecycle branch producer changed")
-            return _issue_checkpoint_branches(
-                source, ledger, record, alternatives, validate
-            )
-
-        return method(
-            owner, *args, _sizing_factories=(exact, projected, branches), **kwargs
-        )
-
-    return wrapped
-
-
-def _issue_exact_documents(source, ledger, record, documents, indices, validate):
-    if (
-        source not in _EXACT_DOCUMENT_ISSUERS
-        or not isinstance(documents, tuple)
-        or not isinstance(indices, frozenset)
-        or any(type(i) is not int or not 0 <= i < len(documents) for i in indices)
-        or not callable(validate)
-        or not validate()
-    ):
-        raise ReviewInputError("finding lifecycle exact checkpoints are unqualified")
-    proof = _ExactCheckpointDocuments()
-    _EXACT_DOCUMENTS[proof] = (
-        source,
-        ledger,
-        record,
-        canonical_bytes(record.to_dict()),
-        tuple(canonical_bytes(value) for value in documents),
-        indices,
-        validate,
-    )
-    return proof
-
-
-def _consume_exact_documents(proof, ledger, record, documents):
-    if type(proof) is not _ExactCheckpointDocuments:
-        raise ReviewInputError("finding lifecycle exact checkpoints are unissued")
-    issued = _EXACT_DOCUMENTS.pop(proof, None)
-    if (
-        issued is None
-        or issued[0] not in _EXACT_DOCUMENT_ISSUERS
-        or issued[1] is not ledger
-        or issued[2] is not record
-        or issued[3] != canonical_bytes(record.to_dict())
-        or issued[4] != tuple(canonical_bytes(value) for value in documents)
-        or not issued[6]()
-    ):
-        raise ReviewInputError("finding lifecycle exact checkpoints changed or reused")
-    return issued[5]
-
-
-class _CheckpointBranches:
-    """Mutually exclusive source-owned checkpoint sequences, sizing only."""
-
-
-_CHECKPOINT_BRANCHES: WeakKeyDictionary = WeakKeyDictionary()
-
-
-def _issue_checkpoint_branches(source, ledger, record, alternatives, validate):
-    if (
-        source not in _EXACT_DOCUMENT_ISSUERS
-        or not isinstance(alternatives, tuple)
-        or not 1 <= len(alternatives) <= 64
-        or not callable(validate)
-        or not validate()
-    ):
-        raise ReviewInputError("finding lifecycle branches are unqualified")
-    encoded = []
-    for documents, indices in alternatives:
-        if (
-            not isinstance(documents, tuple)
-            or not 1 <= len(documents) <= 64
-            or any(not isinstance(value, Mapping) for value in documents)
-            or not isinstance(indices, frozenset)
-            or any(type(i) is not int or not 0 <= i < len(documents) for i in indices)
-        ):
-            raise ReviewInputError("finding lifecycle branch shape is invalid")
-        encoded.append((tuple(canonical_bytes(value) for value in documents), indices))
-    proof = _CheckpointBranches()
-    _CHECKPOINT_BRANCHES[proof] = (
-        source,
-        ledger,
-        record,
-        canonical_bytes(record.to_dict()),
-        tuple(encoded),
-        validate,
-    )
-    return proof
-
-
-def _consume_checkpoint_branches(proof, ledger, record, documents):
-    if type(proof) is not _CheckpointBranches:
-        raise ReviewInputError("finding lifecycle branches are unissued")
-    issued = _CHECKPOINT_BRANCHES.pop(proof, None)
-    if (
-        issued is None
-        or issued[0] not in _EXACT_DOCUMENT_ISSUERS
-        or issued[1] is not ledger
-        or issued[2] is not record
-        or issued[3] != canonical_bytes(record.to_dict())
-        or issued[4][0][0] != tuple(canonical_bytes(value) for value in documents)
-        or not issued[5]()
-    ):
-        raise ReviewInputError("finding lifecycle branches changed or reused")
-    return tuple(
-        (tuple(json.loads(value) for value in values), indices)
-        for values, indices in issued[4]
-    )
-
-
-class _ProjectedRootSizing:
-    """A detached prospective envelope; never read or selected as authority."""
-
-
-_PROJECTED_ROOTS: WeakKeyDictionary = WeakKeyDictionary()
-
-
-def _issue_projected_root(
-    source, ledger, record, preview, staged_parts, intent, plan, validate
-):
-    if (
-        source not in _EXACT_DOCUMENT_ISSUERS
-        or preview.identity() != record.identity()
-        or not isinstance(staged_parts, tuple)
-        or any(not isinstance(value, bytes) for value in staged_parts)
-        or not isinstance(intent, str)
-        or _SHA.fullmatch(intent) is None
-        or not callable(validate)
-        or not validate()
-    ):
-        raise ReviewInputError("finding lifecycle projected root is unqualified")
-    # Closed canonical payloads from the core dry-run are sizing only.
-    for raw in staged_parts:
-        if canonical_bytes(json.loads(raw)) != raw:
-            raise ReviewInputError("finding lifecycle projected part is not canonical")
-    proof = _ProjectedRootSizing()
-    _PROJECTED_ROOTS[proof] = (
-        source,
-        ledger,
-        record,
-        canonical_bytes(record.to_dict()),
-        preview,
-        canonical_bytes(preview.to_dict()),
-        staged_parts,
-        intent,
-        plan,
-        validate,
-    )
-    return proof
-
-
-def _consume_projected_root(proof, ledger, record):
-    if type(proof) is not _ProjectedRootSizing:
-        raise ReviewInputError("finding lifecycle projected root is unissued")
-    issued = _PROJECTED_ROOTS.pop(proof, None)
-    if (
-        issued is None
-        or issued[0] not in _EXACT_DOCUMENT_ISSUERS
-        or issued[1] is not ledger
-        or issued[2] is not record
-        or issued[3] != canonical_bytes(record.to_dict())
-        or issued[5] != canonical_bytes(issued[4].to_dict())
-        or not issued[9]()
-    ):
-        raise ReviewInputError("finding lifecycle projected root changed or reused")
-    return issued[4], issued[6]
-
-
-def _refine_checkpoint_pricing(
-    ledger, record, checkpoints, *, added_parts, added_bytes
-):
-    pricer = _qualified_checkpoint_pricer(ledger)
-    if pricer is None:
-        return None
-    counts = tuple(checkpoint["parts"] for checkpoint in checkpoints)
-    proof = pricer(
-        record,
-        added_parts=added_parts,
-        added_bytes=added_bytes,
-        checkpoint_parts=counts,
-    )
-    if proof is None:
-        return None
-    issued = _CHECKPOINT_PRICING.get(proof)
-    if issued is not None and issued[9] in {
-        "quarantine-staging-v1",
-        "quarantine-inline-staging-v1",
-    }:
-        raise ReviewInputError(
-            "finding lifecycle staging proof cannot price future checkpoints"
-        )
-    capacity, prices = _consume_checkpoint_pricing(proof, ledger, record, counts)
-    for checkpoint, price in zip(checkpoints, prices):
-        # ApiRun's inline path does not use the selected-parts capability.
-        # Its existing conservative price is deliberately unchanged unless
-        # qualified CAS pricing explicitly marks an inline checkpoint.
-        if checkpoint.get("source_pricing", True) and (
-            checkpoint["parts"]
-            or checkpoint.get("inline_source_plain", False)
-            or checkpoint.get("inline_source_cas", False)
-        ):
-            checkpoint["conditional_calls"] = price
-    return capacity
-
-
-def _remaining_staging_price(
-    ledger, record, parts, *, envelope, binding, item_count, allowance
-):
-    pricer = _qualified_checkpoint_pricer(ledger)
-    if pricer is None:
-        return None
-    target = {
-        "binding": binding,
-        "document_sha256": hashlib.sha256(canonical_bytes(envelope)).hexdigest(),
-        "parts": tuple(
-            hashlib.sha256(canonical_bytes(part)).hexdigest() for part in parts
-        ),
-        "item_count": item_count,
-        "manifest_allowance": allowance,
-    }
-    if not parts:
-        manifest = inline_manifest(envelope, binding=binding, item_count=item_count)
-        if manifest is None or len(canonical_bytes(manifest)) > allowance:
-            return None
-        target["inline_manifest"] = manifest
-    proof = pricer(
-        record,
-        added_parts=len(parts),
-        added_bytes=0,
-        checkpoint_parts=(len(parts),),
-        checkpoint_stage=True,
-        checkpoint_target=target,
-    )
-    if proof is None:
-        return None
-    issued = _CHECKPOINT_PRICING.get(proof)
-    if issued is None or issued[9] != (
-        "quarantine-staging-v1" if parts else "quarantine-inline-staging-v1"
-    ):
-        raise ReviewInputError(
-            "finding lifecycle remaining stage pricing is unsupported"
-        )
-    _, prices = _consume_checkpoint_pricing(
-        proof, ledger, record, (len(parts),), staging_target=target
-    )
-    return prices[0]
 
 
 def _inline_checkpoint_read_free(record):
@@ -1138,11 +252,7 @@ def _inline_checkpoint_read_free(record):
                 # read-free. Only a separately qualified writer may price its
                 # actual no-restore CAS path; generic restoration must pay reads.
                 return False
-    if (
-        record.assessment_queue is not None
-        or record.historical_assessments is not None
-        or record.quarantine_lineage is not None
-    ):
+    if record.assessment_queue is not None or record.historical_assessments is not None:
         return False
     history = record.convergence_history
     baseline = history.get("baseline") if isinstance(history, Mapping) else None
@@ -1151,17 +261,6 @@ def _inline_checkpoint_read_free(record):
         and baseline.get("encoding") == "partitioned-json-v1"
     ):
         return False
-    if record.disposition_snapshot is not None:
-        from .disposition_snapshot import normalize_snapshot
-
-        snapshot = normalize_snapshot(record.disposition_snapshot)
-        if (
-            snapshot is None
-            or snapshot["schema_version"] != "1.0"
-            or snapshot["state_manifest"]["encoding"]
-            not in {INLINE_ENCODING, "partitioned-json-v1"}
-        ):
-            return False
     return True
 
 
@@ -1170,7 +269,6 @@ def _inline_cas_pricing_eligible(record: Any) -> bool:
     if (
         getattr(record, "assessment_queue", None) is not None
         or getattr(record, "historical_assessments", None) is not None
-        or getattr(record, "quarantine_lineage", None) is not None
     ):
         return False
     history = getattr(record, "convergence_history", None)
@@ -1180,51 +278,7 @@ def _inline_cas_pricing_eligible(record: Any) -> bool:
         and baseline.get("encoding") == "partitioned-json-v1"
     ):
         return False
-    snapshot_raw = getattr(record, "disposition_snapshot", None)
-    if snapshot_raw is not None:
-        from .disposition_snapshot import normalize_snapshot
-
-        snapshot = normalize_snapshot(snapshot_raw)
-        if (
-            snapshot is None
-            or snapshot["schema_version"] != "1.0"
-            or snapshot["state_manifest"]["encoding"]
-            not in {INLINE_ENCODING, "partitioned-json-v1"}
-        ):
-            return False
     return True
-
-
-def _plain_non_trust_cas_eligible(ledger: Any, record: Any) -> bool:
-    """True when a plain non-trust ActionRunLedger CAS checkpoint needs no part reads."""
-    if getattr(ledger, "_quarantine_required", False):
-        return False
-    api_module = sys.modules.get("review_sensei_github.api_run_requests")
-    run_module = sys.modules.get("review_sensei_github.review_run")
-    if api_module is None or run_module is None:
-        return False
-    from .source_registry import (
-        require_instance_source,
-        require_module_seal,
-        require_original_class_export,
-    )
-
-    require_module_seal(api_module)
-    action_cls = require_original_class_export(
-        module=run_module, name="ActionRunLedger"
-    )
-    verify_profile = getattr(api_module, "_original_trust_verification_profile", None)
-    if not callable(verify_profile) or type(ledger) is not action_cls:
-        return False
-    require_instance_source(ledger, methods=("replace",))
-    caller = getattr(ledger, "caller", None)
-    if caller is None:
-        return False
-    if _qualified_checkpoint_pricer(ledger) is None:
-        return False
-    if verify_profile(caller) is not None:
-        return False
-    return _inline_cas_pricing_eligible(record)
 
 
 def _caller_allocation_summary(
@@ -1400,67 +454,6 @@ def _preflight_with_breakdown(
     return breakdown
 
 
-def _remote_inline_plan(ledger: Any, record: Any) -> Mapping[str, object] | None:
-    preflight = getattr(ledger, "preflight_finding_lifecycle_inline", None)
-    if not callable(preflight):
-        return None
-    plan = preflight(record)
-    if plan is None:
-        return None
-    if isinstance(plan, Mapping) and "checkpoint_pricing" in plan:
-        proof = plan["checkpoint_pricing"]
-        issued = (
-            _CHECKPOINT_PRICING.get(proof)
-            if type(proof) is _CheckpointPricing
-            else None
-        )
-        _, prices = _consume_checkpoint_pricing(proof, ledger, record, (0,))
-        assert issued is not None
-        pages = issued[8][0]
-        plan = {
-            key: value for key, value in plan.items() if key != "checkpoint_pricing"
-        }
-        # Plain pricing includes its separately supplied initial observation.
-        # Quarantine preparation is pure: its complete census is still unpaid.
-        plan["conditional_calls"] = prices[0] - (
-            0 if issued[9] == "quarantine-inline-v1" else 1
-        )
-        if issued[9] not in {
-            "plain-v1",
-            "plain-trust-inline-v1",
-            "quarantine-inline-v1",
-        }:
-            raise ReviewInputError(
-                "finding lifecycle inline checkpoint profile is unsupported"
-            )
-        plan["post_mutator_calls"] = (
-            5
-            if issued[9] == "quarantine-inline-v1"
-            else 3 + 2 * (pages - 1) + int(issued[9] == "plain-trust-inline-v1")
-        )
-        if (
-            set(plan)
-            != {"conditional_calls", "post_mutator_calls", "page_size", "sealed"}
-            or type(plan["sealed"]) is not bool
-            or type(plan["page_size"]) is not int
-            or not 1 <= plan["page_size"] <= 100
-        ):
-            raise ReviewInputError("finding lifecycle adapter inline proof is invalid")
-        return plan
-    if (
-        not isinstance(plan, Mapping)
-        or set(plan)
-        != {"conditional_calls", "post_mutator_calls", "page_size", "sealed"}
-        or plan["conditional_calls"] != 4
-        or plan["post_mutator_calls"] != 3
-        or type(plan["page_size"]) is not int
-        or not 1 <= plan["page_size"] <= 100
-        or type(plan["sealed"]) is not bool
-    ):
-        raise ReviewInputError("finding lifecycle adapter inline proof is invalid")
-    return plan
-
-
 def require_accepted_operation(
     record: Any,
     operation_id: str,
@@ -1520,23 +513,6 @@ def require_accepted_operation(
         )
     ):
         raise ReviewInputError("finding lifecycle accepted operation is missing")
-
-
-def _require_retained_snapshot_capacity(record, *, reference=None):
-    """Reprice the retained decision authority against this exact future root."""
-    from .session import disposition_snapshot_capacity
-
-    if record.disposition_snapshot is None:
-        return
-    projected = (
-        record if reference is None else record.evolve(finding_lifecycle=reference)
-    )
-    if len(
-        canonical_bytes(projected.disposition_snapshot)
-    ) > disposition_snapshot_capacity(projected):
-        raise ReviewInputError(
-            "finding lifecycle retained snapshot joint capacity exceeded"
-        )
 
 
 def _source_semantic_history_width(binding):
@@ -1870,12 +846,6 @@ def _prepare_lifecycle(
         raise ReviewInputError("finding lifecycle document is invalid")
     if type(reserved_tail_calls) is not int or reserved_tail_calls < 0:
         raise ReviewInputError("finding lifecycle tail is invalid")
-    from .publication_intent_fusion import prospective_transaction
-
-    fused_transaction = prospective_transaction(ledger, record)
-    fusion_fields = (
-        {} if fused_transaction is None else {"transaction": fused_transaction}
-    )
     joint_fields = _joint_projection_fields(record, joint_projection)
     previous = normalize_reference(record.finding_lifecycle)
     require_accepted_operation(
@@ -1927,7 +897,6 @@ def _prepare_lifecycle(
     # The complete future root is measured before the first part write.
     record.evolve(
         generation=record.generation + 1,
-        **fusion_fields,
         **joint_fields,
         finding_lifecycle={**reference, "manifest": prospective},
     )
@@ -2020,11 +989,9 @@ def _prepare_lifecycle(
     def prepare_candidate(manifest):
         candidate = record.evolve(
             generation=record.generation + 1,
-            **fusion_fields,
             **joint_fields,
             finding_lifecycle={**reference, "manifest": manifest},
         )
-        _require_retained_snapshot_capacity(candidate)
         _require_joint_projection_root(candidate, joint_projection)
         if capacity_reference is not reference:
             # Sizing data is never published as a semantic observation.
@@ -2033,9 +1000,6 @@ def _prepare_lifecycle(
             normalize_reference({**capacity_reference, "manifest": manifest})
             raw = candidate.to_dict()
             raw["finding_lifecycle"] = {**capacity_reference, "manifest": manifest}
-            _require_retained_snapshot_capacity(
-                candidate, reference=raw["finding_lifecycle"]
-            )
             require_prospective_terminal_history_capacity(raw)
             if len(canonical_bytes(raw)) > MAX_SESSION_RECORD_BYTES:
                 raise ReviewInputError(
@@ -2092,13 +1056,6 @@ def _prepare_lifecycle_mutation(
     original stage_evidence call. A joint writer must invoke this closure inside
     its existing owned CAS, not install the pure prospective record instead.
     """
-    from .publication_intent_fusion import prospective_transaction, require_stage
-
-    require_stage(ledger, record, document)
-    fused_transaction = prospective_transaction(ledger, record)
-    fusion_fields = (
-        {} if fused_transaction is None else {"transaction": fused_transaction}
-    )
     joint_fields = _joint_projection_fields(record, joint_projection)
     # Retain every immutable field that selected the original allowance. An
     # algebraically valid replacement projection is not this preparation.
@@ -2152,30 +1109,7 @@ def _prepare_lifecycle_mutation(
                 _inline_local_commit_calls(ledger, current) if part_calls == 0 else None
             )
             commit_calls = 16 if local_calls is None else local_calls
-            remote_plan = (
-                _remote_inline_plan(ledger, current) if part_calls == 0 else None
-            )
-            if remote_plan is not None and remote_plan["sealed"]:
-                post_calls = remote_plan["post_mutator_calls"]
-                assert type(post_calls) is int
-                commit_calls = post_calls
-            remaining_price = _remaining_staging_price(
-                ledger,
-                current,
-                parts if part_calls else (),
-                envelope=envelope,
-                binding=binding,
-                item_count=item_count,
-                allowance=allowance,
-            )
-            budget.preflight(
-                (
-                    part_calls + commit_calls
-                    if remaining_price is None
-                    else remaining_price
-                )
-                + reserved_tail_calls
-            )
+            budget.preflight(part_calls + commit_calls + reserved_tail_calls)
         manifest = ledger.stage_evidence(
             current.identity(),
             binding=binding,
@@ -2183,12 +1117,8 @@ def _prepare_lifecycle_mutation(
             item_count=item_count,
             max_manifest_bytes=allowance,
         )
-        actual_transaction = prospective_transaction(ledger, current)
-        if actual_transaction != fused_transaction:
-            raise ReviewInputError("finding lifecycle fused transition changed")
         candidate = current.evolve(
             generation=current.generation + 1,
-            **fusion_fields,
             **joint_fields,
             finding_lifecycle={**reference, "manifest": manifest},
         )
@@ -2233,36 +1163,23 @@ def stage_finding_lifecycle(
     # stage_evidence already read back every part, and replace independently
     # fences and reads back the current root. Repeating both complete reads here
     # consumes another operation tail without adding an independent authority.
-    if prospective_record.finding_lifecycle["manifest"][
-        "encoding"
-    ] == INLINE_ENCODING and (
-        _inline_local_commit_calls(ledger, record) is not None
-        or _remote_inline_plan(ledger, record) is not None
+    if (
+        prospective_record.finding_lifecycle["manifest"]["encoding"] == INLINE_ENCODING
+        and _inline_local_commit_calls(ledger, record) is not None
     ):
-        kwargs = (
-            {"reserved_tail_calls": reserved_tail_calls}
-            if _qualified_checkpoint_pricer(ledger) is not None
-            else {}
-        )
         return ledger.replace_finding_lifecycle_inline(
-            record.identity(), mutate, record=record, **kwargs
+            record.identity(), mutate, record=record
         )
     scoped_parts = getattr(ledger, "replace_finding_lifecycle_parts", None)
     if prospective_record.finding_lifecycle["manifest"][
         "encoding"
     ] != INLINE_ENCODING and callable(scoped_parts):
-        kwargs = (
-            {"reserved_tail_calls": reserved_tail_calls}
-            if _qualified_checkpoint_pricer(ledger) is not None
-            else {}
-        )
         return scoped_parts(
             record.identity(),
             mutate,
             record=record,
             parts=len(parts),
             retained_bytes=sum(len(canonical_bytes(part)) + 128 for part in parts),
-            **kwargs,
         )
     return ledger.replace(record.identity(), mutate)
 
@@ -2286,7 +1203,6 @@ def _price_checkpoint_alternatives(
     alternatives and enforces complete retention before returning its quote.
     """
     from .bounded_evidence import MAX_STORED_PART_BYTES, MAX_STORED_PARTS
-    from .session import LocalSessionLedger
 
     # One observed frontier covers the independent maxima of all reachable
     # branches. The quoted vector must have exactly the maximum part count.
@@ -2299,38 +1215,6 @@ def _price_checkpoint_alternatives(
             "finding lifecycle whole future retention capacity exceeded"
         )
     remote_observed = None
-    if type(ledger) is not LocalSessionLedger:
-        remote_observed = _refine_checkpoint_pricing(
-            ledger,
-            record,
-            checkpoints,
-            added_parts=added_parts,
-            added_bytes=added_bytes,
-        )
-        if remote_observed is not None:
-            if branching:
-                prices: dict[tuple[Any, Any, Any, Any], int] = {}
-                for checkpoint in checkpoints:
-                    shape = (
-                        checkpoint["parts"],
-                        checkpoint.get("source_pricing", True),
-                        checkpoint.get("inline_source_plain", False),
-                        checkpoint.get("inline_source_cas", False),
-                    )
-                    prices[shape] = max(
-                        prices.get(shape, 0), checkpoint["conditional_calls"]
-                    )
-                for sequence, _, _, _ in measured:
-                    for checkpoint in sequence:
-                        shape = (
-                            checkpoint["parts"],
-                            checkpoint.get("source_pricing", True),
-                            checkpoint.get("inline_source_plain", False),
-                            checkpoint.get("inline_source_cas", False),
-                        )
-                        if shape in prices:
-                            checkpoint["conditional_calls"] = prices[shape]
-            calls = sum(checkpoint["conditional_calls"] for checkpoint in checkpoints)
     if branching:
         calls = max(
             sum(checkpoint["conditional_calls"] for checkpoint in sequence)
@@ -2400,57 +1284,21 @@ def preflight_finding_lifecycle(
     if budget is None:
         raise ReviewInputError("finding lifecycle original evidence budget is required")
     documents = (document, *future_documents)
-    exact_indices = (
-        _consume_exact_documents(exact_documents, ledger, record, documents)
-        if exact_documents is not None
-        else frozenset()
-    )
-    alternatives = (
-        _consume_checkpoint_branches(branch_documents, ledger, record, documents)
-        if branch_documents is not None
-        else ((documents, exact_indices),)
-    )
-    if branch_documents is not None and exact_documents is not None:
-        raise ReviewInputError("finding lifecycle branch proofs cannot be mixed")
-    if branch_documents is not None and type(ledger) is LocalSessionLedger:
-        raise ReviewInputError("finding lifecycle branch producer must be hosted")
-    projected_record, staged_parts = (
-        _consume_projected_root(projected_root, ledger, record)
-        if projected_root is not None
-        else (record, ())
-    )
-    has_projected_root = projected_root is not None
+    if exact_documents is not None:
+        raise ReviewInputError("finding lifecycle exact checkpoints are unissued")
+    if branch_documents is not None:
+        raise ReviewInputError("finding lifecycle branches are unissued")
+    if projected_root is not None:
+        raise ReviewInputError("finding lifecycle projected root is unissued")
+    exact_indices: frozenset[int] = frozenset()
+    alternatives = ((documents, exact_indices),)
+    projected_record = record
+    has_projected_root = False
 
     def measure(documents, exact_indices):
         checkpoints: list[dict[str, Any]] = []
         current = projected_record
         added_parts = added_bytes = calls = 0
-        if has_projected_root:
-            added_parts = len(staged_parts)
-            added_bytes = sum(len(raw) + PART_FRAMING_RESERVE for raw in staged_parts)
-            # Plain non-trust ActionRunLedger own-CAS disposition staging without
-            # external parts reuses source pricing instead of the 17-call ceiling;
-            # trust/quarantine and part-staging keep their conservative floor.
-            source_cas = (
-                not staged_parts
-                and _inline_cas_pricing_eligible(record)
-                and _plain_non_trust_cas_eligible(ledger, projected_record)
-            )
-            calls = 17 + 8 * added_parts
-            checkpoints.append(
-                {
-                    "lifecycle_bytes": 0,
-                    "envelope_bytes": 0,
-                    "reference_bytes": 0,
-                    "root_bytes": len(canonical_bytes(current.to_dict())),
-                    "inline": not staged_parts,
-                    "parts": added_parts,
-                    "retained_bytes": added_bytes,
-                    "conditional_calls": calls,
-                    "source_pricing": source_cas,
-                    "inline_source_cas": source_cas,
-                }
-            )
         for checkpoint_index, value in enumerate(documents):
             reference, envelope, actual_parts, allowance, candidate = (
                 _prepare_lifecycle(
@@ -2558,7 +1406,6 @@ def preflight_finding_lifecycle(
                     transaction=candidate.transaction,
                     finding_lifecycle={**reference, "manifest": maximum_manifest},
                 )
-                _require_retained_snapshot_capacity(candidate)
                 witness = getattr(
                     getattr(ledger, "caller", None), "_accepted_semantic_capacity", None
                 )
@@ -2575,9 +1422,6 @@ def preflight_finding_lifecycle(
                     )
                     raw = candidate.to_dict()
                     raw["finding_lifecycle"] = prospective_reference
-                    _require_retained_snapshot_capacity(
-                        candidate, reference=prospective_reference
-                    )
                     require_prospective_terminal_history_capacity(raw)
                     if len(canonical_bytes(raw)) > MAX_SESSION_RECORD_BYTES:
                         raise ReviewInputError(
@@ -2587,18 +1431,6 @@ def preflight_finding_lifecycle(
                 _inline_local_commit_calls(ledger, current) if is_inline else None
             )
             checkpoint_calls = 4 if local_calls is not None else 17 + 8 * count
-            # Later roots are prospective, not yet in the frontier. The initial
-            # adapter proof seals the same non-expanding full-page envelope for each
-            # actual stage; every stage revalidates its own current-root proof.
-            remote_plan = (
-                _remote_inline_plan(ledger, record)
-                if is_inline and branch_documents is None
-                else None
-            )
-            if remote_plan is not None:
-                source_calls = remote_plan["conditional_calls"]
-                assert type(source_calls) is int
-                checkpoint_calls = source_calls
             calls += checkpoint_calls
             added_parts += count
             added_bytes += retained_bytes
@@ -2616,8 +1448,7 @@ def preflight_finding_lifecycle(
                     "conditional_calls": checkpoint_calls,
                     "inline_source_plain": is_inline
                     and _inline_checkpoint_read_free(current),
-                    "inline_source_cas": is_inline
-                    and _plain_non_trust_cas_eligible(ledger, current),
+                    "inline_source_cas": False,
                 }
             )
             current = candidate
@@ -2751,225 +1582,6 @@ def preflight_finding_lifecycle(
         "reserved_tail_calls": reserved_tail_calls,
         "reserved_cost_breakdown": breakdown,
     }
-
-
-def estimate_lifecycle_branch_parts(
-    ledger: Any,
-    record: Any,
-    *,
-    alternatives: Sequence[tuple[Sequence[Mapping[str, object]], frozenset[int]]],
-    operation_id: str,
-    base_sha: str,
-    head_sha: str,
-    policy_digest: str,
-    configuration_digest: str,
-    item_count: int,
-    projected_record: Any | None = None,
-) -> int:
-    """Compute conservative worst-branch lifecycle part count without I/O."""
-    from .bounded_evidence import PACKED_CHUNK_BYTES
-
-    worst_parts = 0
-    start_record = projected_record if projected_record is not None else record
-    for branch_docs, _ in alternatives:
-        current = start_record
-        branch_parts = 0
-        for value in branch_docs:
-            _, envelope, _, _, candidate = _prepare_lifecycle(
-                ledger,
-                current,
-                document=value,
-                operation_id=operation_id,
-                base_sha=base_sha,
-                head_sha=head_sha,
-                policy_digest=policy_digest,
-                configuration_digest=configuration_digest,
-                item_count=item_count,
-                reserved_tail_calls=0,
-            )
-            selected = candidate.finding_lifecycle["manifest"]
-            if selected["encoding"] != INLINE_ENCODING:
-                envelope_bytes = len(canonical_bytes(envelope))
-                packed_bound = (
-                    envelope_bytes
-                    + (envelope_bytes >> 12)
-                    + (envelope_bytes >> 14)
-                    + (envelope_bytes >> 25)
-                    + 13
-                )
-                branch_parts += (
-                    packed_bound + PACKED_CHUNK_BYTES - 1
-                ) // PACKED_CHUNK_BYTES
-            current = candidate
-        if branch_parts > worst_parts:
-            worst_parts = branch_parts
-    return worst_parts
-
-
-def is_history_metadata_amendment(before, after) -> bool:
-    if (
-        not isinstance(before, Mapping)
-        or not isinstance(after, Mapping)
-        or after.get("schema_version") != HISTORY_REFERENCE_VERSION
-    ):
-        return False
-    left, right = dict(before), dict(after)
-    for value in (left, right):
-        value.pop("schema_version", None)
-        value.pop("accepted_semantic_history", None)
-    return left == right
-
-
-def inline_terminal_action_history(record, *, accounting=None, candidate_history=None):
-    """Decode exact committed inline result data, never a supplied summary proof."""
-    from .api_work import ApiRunAccounting
-
-    state = (
-        ApiRunAccounting.from_document(record.api_run_accounting)
-        if accounting is None
-        else accounting
-    )
-    action = state.action
-    if action is None or action["phase"] != "terminal":
-        raise ReviewInputError(
-            "accepted history amendment requires terminal action result"
-        )
-    manifest = action["result"]
-    if manifest.get("encoding") != INLINE_ENCODING:
-        raise ReviewInputError(
-            "accepted history partitioned action result proof unavailable"
-        )
-    reference = normalize_reference(record.finding_lifecycle)
-    if reference is None:
-        raise ReviewInputError("accepted history amendment requires finding reference")
-    intent = action["intent"]
-    intent_hash = hashlib.sha256(canonical_bytes(intent)).hexdigest()
-    binding = {
-        "repository": record.repository,
-        "repository_id": record.repository_id,
-        "pull_request": record.pull_request,
-        "base_sha": state.configuration.commit,
-        "head_sha": intent["head_sha"],
-        "policy_digest": intent_hash,
-        "configuration_digest": state.configuration.digest,
-        "generation": intent["owner"]["generation"],
-        "producer": reference["manifest"]["binding"]["producer"],
-        "purpose": "evidence",
-        "schema_version": "1.0",
-    }
-    carrier = read_inline_evidence(manifest, expected_binding=binding)
-    from .action_result_codec import decode_action_result_carrier
-
-    history = (
-        candidate_history
-        if candidate_history is not None
-        else reference.get("accepted_semantic_history")
-    )
-    document = decode_action_result_carrier(carrier, history=history)
-    if (
-        document["intent_sha256"] != intent_hash
-        or document["outcome"] != action["outcome"]
-    ):
-        raise ReviewInputError("accepted history action result binding conflicts")
-    return document["result"].get("accepted_semantic_history")
-
-
-def _has_qualified_or_preserved_history(value: object) -> bool:
-    if not isinstance(value, Mapping):
-        return False
-    if value.get("qualification") != "unavailable":
-        return True
-    return isinstance(value.get("prior"), Mapping)
-
-
-def _require_no_history_downgrade(
-    existing_history: object, candidate_history: object
-) -> None:
-    if not _has_qualified_or_preserved_history(existing_history):
-        return
-    assert isinstance(existing_history, Mapping)
-    if not isinstance(candidate_history, Mapping):
-        raise ReviewInputError(
-            "accepted history amendment cannot drop qualified history"
-        )
-    if candidate_history.get("qualification") == "unavailable":
-        expected_prior = (
-            existing_history["prior"]
-            if existing_history.get("qualification") == "unavailable"
-            else existing_history
-        )
-        prior = candidate_history.get("prior")
-        if not isinstance(prior, Mapping) or (
-            canonical_bytes(prior) != canonical_bytes(expected_prior)
-        ):
-            raise ReviewInputError(
-                "accepted history amendment cannot downgrade qualified history "
-                "to unavailable without preserving prior"
-            )
-
-
-def reference_with_terminal_action_history(
-    record, *, accounting=None, candidate_history=None
-):
-    if record.finding_lifecycle is None:
-        return None
-    existing = normalize_reference(record.finding_lifecycle)
-    existing_history = (
-        existing.get("accepted_semantic_history")
-        if isinstance(existing, Mapping)
-        else None
-    )
-    history = inline_terminal_action_history(
-        record, accounting=accounting, candidate_history=candidate_history
-    )
-    if history is None:
-        return record.finding_lifecycle
-    _require_no_history_downgrade(existing_history, history)
-    return normalize_reference(
-        {
-            **record.finding_lifecycle,
-            "schema_version": HISTORY_REFERENCE_VERSION,
-            "accepted_semantic_history": history,
-        }
-    )
-
-
-def require_terminal_history_amendment(before, after) -> None:
-    old, new = (
-        normalize_reference(before.finding_lifecycle),
-        normalize_reference(after.finding_lifecycle),
-    )
-    if not is_history_metadata_amendment(old, new):
-        raise ReviewInputError("accepted history amendment changed finding evidence")
-    from .api_work import ApiRunAccounting
-
-    previous = ApiRunAccounting.from_document(before.api_run_accounting)
-    following = ApiRunAccounting.from_document(after.api_run_accounting)
-    if previous.identity != following.identity:
-        source = before
-    else:
-        previous.require_successor(following)
-        if (
-            previous.action is None
-            or following.action is None
-            or previous.action["intent"] != following.action["intent"]
-        ):
-            raise ReviewInputError("accepted history amendment changed action intent")
-        # A terminal predecessor must already carry its own complete evidence.
-        # Only an actual pending→terminal transition may introduce the new
-        # reference data alongside the newly retained result commitment.
-        source = before if previous.action["phase"] == "terminal" else after
-    history = inline_terminal_action_history(source)
-    if (
-        history is None
-        or new is None
-        or canonical_bytes(history) != canonical_bytes(new["accepted_semantic_history"])
-    ):
-        raise ReviewInputError(
-            "accepted history amendment differs from terminal result"
-        )
-    old_history = None if old is None else old.get("accepted_semantic_history")
-    _require_no_history_downgrade(old_history, new.get("accepted_semantic_history"))
 
 
 def _validate_accepted_history_metadata(value, binding, *, depth=0):

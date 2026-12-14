@@ -11,11 +11,11 @@ from typing import Any
 from unittest import mock
 
 from review_sensei_github.http import GitHubHttp
-from review_sensei_github.publication import (
+from review_sensei_github.v6_credential_matrix import GitHubEventKind
+from review_sensei_github.v6_finding_markers import (
     finding_instance_marker,
     finding_marker,
 )
-from review_sensei_github.v6_credential_matrix import GitHubEventKind
 from review_sensei_github.v6_fresh_analysis import (
     V6FreshAnalysisError,
     _review_result_to_unresolved_payload,
@@ -1416,7 +1416,7 @@ class V6ReplyReassessmentTests(unittest.TestCase):
             ApprovalFacts,
             ReviewApprovalEligibility,
         )
-        from review_sensei_github.publication import (
+        from review_sensei_github.v6_finding_markers import (
             APPROVAL_ELIGIBILITY_MARKER_PREFIX,
             approval_eligibility_marker,
         )

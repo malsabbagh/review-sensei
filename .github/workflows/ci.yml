@@ -68,10 +68,6 @@ jobs:
           python -m pip install -r requirements/ci.txt
           python -m pip install -e .
           python -m pip install -e packages/python/review-sensei-github --no-deps
-      - name: Preserve registered quarantine creation slots
-        env:
-          REGISTRY_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: python scripts/check_quarantine_registry.py --base-revision "$REGISTRY_BASE"
       - name: Format check
         run: python -m ruff format --check setup.py src tests scripts packages/python/review-sensei-github
       - name: Lint check
@@ -138,16 +134,6 @@ jobs:
         run: python scripts/validate_json_contracts.py
       - name: Validate versioned public schemas
         run: python scripts/validate_public_schemas.py
-      - name: Fetch immutable legacy reader source
-        run: |
-          for commit in 5a121dfe39fb978c7d71def0d08dc570aad83f1d 70305207647c22595660e5ebb9e4a33991489ffe 647a2db3a17e0e01e7c3017e5cecde9cc7a1ec10 39764935c7e1a66012833b51bc152d67700b1b8c ba89418d21898d14e6d1e535a5409c47c7cff3b2; do
-            git fetch --no-tags --depth=1 origin "$commit"
-          done
-      - name: Verify legacy and current reader compatibility
-        run: |
-          python -B scripts/check_review_reader_compatibility.py
-          python -B scripts/check_partition_reader_compatibility.py
-          python -B scripts/check_eligibility_v4_reader_compatibility.py
       - name: Validate evaluation corpus
         run: python scripts/validate_evaluation_corpus.py
       - name: Validate site manifest
@@ -278,9 +264,6 @@ jobs:
           # The separate installed launcher qualification needs the same pinned
           # YAML/signature tools as the frozen post-hold release verifier.
           "$wheel_venv/bin/python" -m pip install -r "$GITHUB_WORKSPACE/requirements/major-tag-validation.txt"
-          # Publication proof tests also require these optional verifiers.
-          "$wheel_venv/bin/python" -I -c "import pathlib, sys, unittest; suite = pathlib.Path(sys.argv[1]); sys.path[:0] = [str(suite), str(suite / 'support'), str(suite / 'github')]; result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.discover(str(suite), pattern='test_quarantine_v3*.py')); sys.exit(0 if result.wasSuccessful() else 1)" "$suite"
-          "$wheel_venv/bin/python" -I -m unittest discover -s "$suite/launcher_qualification" -v
       - name: Qualify provider routing with installed v6 wheels
         working-directory: ${{ github.workspace }}
         env:

@@ -86,7 +86,6 @@ from review_sensei.validation import (
     ReviewLimits,
 )
 
-from ..publication import finding_instance_marker, finding_marker
 from ..v6_finding_history import (
     EXACT_PRIOR_THREAD_PROOF,
     PriorFinding,
@@ -98,6 +97,7 @@ from ..v6_finding_history import (
     paths_with_rename_sources,
     verified_diff_renames,
 )
+from ..v6_finding_markers import finding_instance_marker, finding_marker
 from ..v6_finding_targets import FindingTarget, FindingTargets
 from ..v6_large_pr_merge import (
     bound_merged_summary,

@@ -343,56 +343,6 @@ class HighSignalVerificationTests(unittest.TestCase):
                 )
 
 
-class HighSignalPublicationBindingTests(unittest.TestCase):
-    def test_prepared_quality_cannot_be_rebound_to_another_policy(self):
-        import test_github_publication as publication_fixtures
-        from review_sensei_github.publication import (
-            GitHubPublicationError,
-            ReviewPublisher,
-        )
-
-        http, calls = publication_fixtures.make_http([])
-        publisher = ReviewPublisher(http=http)
-        original = publication_fixtures.result()
-        prepared = publisher.prepare(
-            result=original,
-            diff=publication_fixtures.DIFF,
-            head_sha="b" * 40,
-            convergence_policy=ReviewConvergencePolicy(
-                mode="legacy", quality="high-signal"
-            ),
-        )
-        for quality in ("current", "balanced"):
-            with (
-                self.subTest(quality=quality),
-                patch.object(
-                    http,
-                    "request",
-                    side_effect=AssertionError("HTTP before context validation"),
-                ) as request,
-                self.assertRaisesRegex(GitHubPublicationError, "publication context"),
-            ):
-                publisher.publish(
-                    token="token",
-                    repository="owner/repo",
-                    repository_id=1,
-                    pull_request=2,
-                    head_sha="b" * 40,
-                    base_branch="main",
-                    base_sha="a" * 40,
-                    result=original,
-                    diff=publication_fixtures.DIFF,
-                    app_slug="reviewsensei[bot]",
-                    prepared_review=prepared,
-                    convergence_policy=ReviewConvergencePolicy(
-                        mode="legacy", quality=quality
-                    ),
-                    allow_retired_legacy_policy=True,
-                )
-            request.assert_not_called()
-        self.assertEqual(calls, [])
-
-
 class HighSignalFallbackTests(unittest.TestCase):
     def test_harmless_unmatched_optional_candidate_does_not_become_human_on_fallback(
         self,

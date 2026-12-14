@@ -651,11 +651,11 @@ class V6FindingHistoryTests(unittest.TestCase):
     def test_published_prior_finding_clears_unverified_fingerprint_on_instance_mismatch(
         self,
     ) -> None:
-        from review_sensei_github.publication import (
+        from review_sensei_github.v6_finding_history import _published_prior_finding
+        from review_sensei_github.v6_finding_markers import (
             finding_instance_marker,
             finding_marker,
         )
-        from review_sensei_github.v6_finding_history import _published_prior_finding
 
         head = "1" * 40
         base = "2" * 40
@@ -766,8 +766,8 @@ class V6FindingHistoryTests(unittest.TestCase):
     def test_published_prior_finding_clears_unverified_fingerprint_when_instance_marker_missing(
         self,
     ) -> None:
-        from review_sensei_github.publication import finding_marker
         from review_sensei_github.v6_finding_history import _published_prior_finding
+        from review_sensei_github.v6_finding_markers import finding_marker
 
         head = "1" * 40
         base = "2" * 40

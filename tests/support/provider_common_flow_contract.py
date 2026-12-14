@@ -27,12 +27,6 @@ from review_sensei_github.approval import (
     evaluate_approval_facts,
 )
 from review_sensei_github.checks import check_outcome_for_result
-from review_sensei_github.operation_comments import ResultPartStore
-from review_sensei_github.operation_entry import (
-    analysis_payload,
-    call_operation_trigger,
-)
-from review_sensei_github.operation_host import GitHubCommentOperationStore
 
 from review_sensei.baseline import (
     baseline_from_review,
@@ -59,7 +53,6 @@ from review_sensei.models import (
     ProviderRequest,
     ReviewComment,
     ReviewRequest,
-    ReviewResult,
 )
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.providers import registry
@@ -359,9 +352,7 @@ class _CommonFlows:
         transport = Transport(self.case, actions)
         return self.case.create(transport), transport
 
-    def _local_cli_fixture(self, directory, *, source_kind="issue"):
-        from github_ingress_contract import CapturedGitHub
-
+    def _local_cli_fixture(self, directory):
         config = Path(directory) / "config.yml"
         config.write_text(
             self.case.configuration()
@@ -376,104 +367,7 @@ class _CommonFlows:
         }
         if self.case.credential_env:
             environment[self.case.credential_env] = self.case.settings.api_key
-        return CapturedGitHub(source_kind), config, environment
-
-    def test_local_cli_library_issue_and_inline_delivery_use_real_host_and_journal_replay(
-        self,
-    ):
-        from github_ingress_contract import ANSWER
-
-        for source_kind in ("issue", "inline"):
-            with (
-                self.subTest(source_kind=source_kind),
-                tempfile.TemporaryDirectory() as tmp,
-            ):
-                host, config, environment = self._local_cli_fixture(
-                    tmp, source_kind=source_kind
-                )
-                transport = Transport(self.case, [(0, json.dumps({"body": ANSWER}))])
-                code, output, error = host.invoke(
-                    self.case, transport, config, environment
-                )
-                self.assertEqual(code, 0, error)
-                self.assertEqual(output.strip(), "replied")
-                self.assertEqual(len(transport.calls), 1)
-                self.assertEqual(
-                    transport.calls[0]["payload"]["model"], self.case.settings.model
-                )
-                if self.case.settings.openrouter_policy is not None:
-                    self.assertEqual(
-                        transport.calls[0]["payload"]["provider"],
-                        self.case.settings.openrouter_policy.to_request_provider(),
-                    )
-                replies = [
-                    value
-                    for table in (host.comments, host.inline)
-                    for value in table.values()
-                    if ANSWER in value["body"]
-                ]
-                self.assertEqual(len(replies), 1)
-                before = len(host.calls)
-                code, output, error = host.invoke(
-                    self.case, transport, config, environment
-                )
-                self.assertEqual(code, 0, error)
-                self.assertEqual(output.strip(), "already_replied")
-                self.assertEqual(len(transport.calls), 1)
-                self.assertFalse(
-                    any(
-                        method == "POST" and path.endswith(("/comments", "/replies"))
-                        for method, path, _ in host.calls[before:]
-                    )
-                )
-                self.assertTrue(
-                    any(
-                        "<!-- review-sensei-operation -->" in value["body"]
-                        for value in host.comments.values()
-                    ),
-                    "the explicit local operation journal must run, not fall back",
-                )
-                captured = (
-                    json.dumps(host.calls) + json.dumps(host.exchanges) + output + error
-                )
-                for key in (
-                    "OLLAMA_API_KEY",
-                    "OPENAI_API_KEY",
-                    "OPENROUTER_API_KEY",
-                    self.case.credential_env,
-                ):
-                    if key:
-                        self.assertNotIn(environment[key], captured)
-
-    def test_local_cli_library_unauthorized_stale_and_disabled_replies_never_dispatch(
-        self,
-    ):
-        for refusal in ("unauthorized", "stale", "draft", "closed", "disabled"):
-            with self.subTest(refusal=refusal), tempfile.TemporaryDirectory() as tmp:
-                host, config, environment = self._local_cli_fixture(tmp)
-                if refusal == "unauthorized":
-                    host.source["author_association"] = "NONE"
-                elif refusal == "stale":
-                    host.head = "c" * 40
-                elif refusal == "draft":
-                    host.draft = True
-                elif refusal == "closed":
-                    host.closed = True
-                transport = Transport(self.case, [])
-                code, output, error = host.invoke(
-                    self.case,
-                    transport,
-                    config,
-                    environment,
-                    enabled=refusal != "disabled",
-                )
-                self.assertEqual(code, 0, error)
-                self.assertIn(
-                    "disabled" if refusal == "disabled" else "skipped_", output
-                )
-                self.assertEqual(transport.calls, [])
-                self.assertEqual(host.exchanges, [])
-                self.assertFalse(any(method != "GET" for method, _, _ in host.calls))
+        return None, config, environment
 
     def test_installed_host_plan_preserves_all_github_control_combinations(self):
         from review_sensei_github.cli import main as github_main
@@ -618,79 +512,6 @@ class _CommonFlows:
                 prompt = self.case.prompt(transport.calls[0]["payload"])
                 self.assertIn("approved-local-boundary", prompt)
                 self.assertIn("Retain the approved local-only guard.", prompt)
-
-    def test_local_cli_library_selected_credential_and_resource_refusals_do_not_publish(
-        self,
-    ):
-        from github_ingress_contract import ANSWER
-
-        if self.case.credential_env:
-            with tempfile.TemporaryDirectory() as tmp:
-                host, config, environment = self._local_cli_fixture(tmp)
-                environment.pop(self.case.credential_env)
-                transport = Transport(self.case, [])
-                code, output, error = host.invoke(
-                    self.case, transport, config, environment
-                )
-                self.assertEqual(code, 1, error)
-                self.assertIn(self.case.credential_env, error)
-                self.assertEqual(transport.calls, [])
-                self.assertEqual(host.exchanges, [])
-                self.assertEqual(host.calls, [])
-        for action in ("call_limit", "cancel"):
-            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
-                host, config, environment = self._local_cli_fixture(tmp)
-                config.write_text(
-                    self.case.configuration()
-                    + "  review_work:\n    mode: unified\n  resources:\n    max_provider_calls: 1\n"
-                    + "github:\n  writes: true\n  operation_entry: enabled\n",
-                    encoding="utf-8",
-                )
-                transport = Transport(
-                    self.case,
-                    [(0, KeyboardInterrupt() if action == "cancel" else "{}")],
-                )
-                code, output, error = host.invoke(
-                    self.case, transport, config, environment
-                )
-                self.assertEqual(code, 130 if action == "cancel" else 1, error)
-                self.assertNotIn("replied", output)
-                # Once dispatched, an unaccepted result remains durably
-                # unknown. This proves safe refusal, not recovery liveness.
-                self.assertIn(
-                    "cancelled"
-                    if action == "cancel"
-                    else "operation entry refused: provider_unknown",
-                    error,
-                )
-                self.assertEqual(len(transport.calls), 1)
-                self.assertTrue(
-                    any(
-                        method == "DELETE" and path.endswith("/reactions/99")
-                        for method, path, _ in host.calls
-                    )
-                )
-                self.assertFalse(
-                    any(ANSWER in value["body"] for value in host.comments.values())
-                )
-                self.assertFalse(
-                    any(
-                        "<!-- reviewsensei:reply:v1" in value["body"]
-                        for value in host.comments.values()
-                    )
-                )
-                self.assertFalse(
-                    any(
-                        method == "POST" and "/reviews" in path
-                        for method, path, _ in host.calls
-                    )
-                )
-                code, output, error = host.invoke(
-                    self.case, transport, config, environment
-                )
-                self.assertEqual(code, 1, error)
-                self.assertIn("operation entry refused: provider_unknown", error)
-                self.assertEqual(len(transport.calls), 1)
 
     def test_public_cli_canonical_settings_reach_the_real_adapter(self):
         transport = Transport(self.case, [(0, CLEAN)])
@@ -1125,51 +946,6 @@ class _CommonFlows:
                 capabilities=capability,
             ).run(ReviewRequest(diff=DIFF, base_sha=BASE, head_sha=HEAD))
         self.assertEqual(transport.calls, [])
-
-    def test_accepted_hosted_computation_replays_real_adapter_result_without_dispatch(
-        self,
-    ):
-        try:
-            from test_operation_entry import MemoryComments
-        except ModuleNotFoundError:
-            from test_operation_entry import MemoryComments
-        for mode in ("legacy", "unified"):
-            with self.subTest(mode=mode):
-                provider, transport = self.fixture([(0, CLEAN)])
-                comments = MemoryComments()
-
-                def invoke():
-                    return call_operation_trigger(
-                        GitHubCommentOperationStore(comments, app_user_id=42),
-                        trigger="full-review",
-                        repository_id=7,
-                        pull_request=11,
-                        attestation_digest="a" * 64,
-                        run_id="synthetic-run",
-                        run_attempt="1",
-                        app_id=99,
-                        reservation_id="synthetic-reservation",
-                        delivery_id="synthetic-delivery",
-                        grant="synthetic-grant",
-                        execute=lambda: ReviewService(
-                            provider, work_budgets=ReviewWorkBudgets(mode=mode)
-                        ).run(ReviewRequest(diff=DIFF)),
-                        encode=analysis_payload,
-                        decode=lambda payload: ReviewResult.from_dict(
-                            json.loads(payload)
-                        ),
-                        parts=ResultPartStore(comments, app_user_id=42),
-                    )
-
-                first = invoke()
-                before = GitHubCommentOperationStore(comments, app_user_id=42)._live()
-                replay = invoke()
-                self.assertEqual(first.result.to_dict(), replay.to_dict())
-                self.assertEqual(len(transport.calls), 1)
-                self.assertEqual(
-                    GitHubCommentOperationStore(comments, app_user_id=42)._live(),
-                    before,
-                )
 
     def test_human_reassessment_correction_valid_evidence_and_stale_refusal(self):
         clean, _ = self.run_review([(0, CLEAN)])

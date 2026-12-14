@@ -180,6 +180,7 @@ def main():
     source = WorkflowSource(args.checkout.resolve(), args.source_sha)
     return qualify_installed(
         args.output,
+        suites=("qualify", "transports", "seam_boundaries", "lifecycle"),
         mode="v6-workflow-source",
         workflow_source=source,
     )
