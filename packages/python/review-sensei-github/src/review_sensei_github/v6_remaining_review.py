@@ -25,6 +25,7 @@ from .v6_recovery_ledger import (
     BatchPlanPartRecord,
     BatchPlanRecord,
     CompletionReceiptRecord,
+    UnresolvedResultRecord,
     V6LedgerRecord,
     WriteIntentRecord,
     _record_from_mapping,
@@ -345,6 +346,48 @@ def _plan_matches_inputs(
     return True, record_plan_sha, content_plan_sha
 
 
+def _receipted_result_has_resumable_decision_incomplete(
+    receipt: CompletionReceiptRecord,
+    *,
+    unresolved_results: Sequence[UnresolvedResultRecord],
+    pr_head_sha: str,
+) -> bool:
+    """Return True only when a completed review published partial Decision triage with resumable rows."""
+
+    matching = [
+        rec
+        for rec in unresolved_results
+        if rec.operation_id == receipt.operation_id
+        and rec.payload_sha256 == receipt.payload_sha256
+        and rec.pr_head_sha == pr_head_sha
+    ]
+    if len(matching) != 1 or len(matching[0].findings_payload) != 1:
+        return False
+    envelope = matching[0].findings_payload[0]
+    if not isinstance(envelope, Mapping) or envelope.get("review_status") != "partial":
+        return False
+    dp = envelope.get("decision_pass")
+    if (
+        not isinstance(dp, Mapping)
+        or dp.get("status") != "incomplete"
+        or dp.get("primary_complete") is not True
+    ):
+        return False
+    cands = dp.get("candidates")
+    if not isinstance(cands, list):
+        return False
+    return any(
+        isinstance(c, Mapping)
+        and (
+            c.get("status") == "unprocessed"
+            or (
+                c.get("status") == "assessed" and c.get("verification") == "unavailable"
+            )
+        )
+        for c in cands
+    )
+
+
 def inspect_retained_batch_coverage(
     *,
     pr_head_sha: str,
@@ -363,6 +406,7 @@ def inspect_retained_batch_coverage(
     batch_outputs: Sequence[BatchOutputRecord] = (),
     completion_receipts: Sequence[CompletionReceiptRecord] = (),
     intents: Sequence[WriteIntentRecord] = (),
+    unresolved_results: Sequence[UnresolvedResultRecord] = (),
     comment_records: Iterable[PaginatedRecord | Mapping[str, Any]] | None = None,
     expected_app_id: int | None = None,
     expected_bot_login: str | None = None,
@@ -532,16 +576,20 @@ def inspect_retained_batch_coverage(
             continue
         op_intents = intents_by_op.get(receipt.operation_id)
         if op_intents:
-            if any(
+            if not any(
                 intent.payload_sha256 == receipt.payload_sha256
                 and intent.pr_head_sha == pr_head_sha
                 for intent in op_intents
             ):
-                already_complete = True
-                break
-        else:
-            already_complete = True
-            break
+                continue
+        if _receipted_result_has_resumable_decision_incomplete(
+            receipt,
+            unresolved_results=unresolved_results,
+            pr_head_sha=pr_head_sha,
+        ):
+            continue
+        already_complete = True
+        break
 
     # Collect valid completed BatchOutputRecords bound to each verified plan's (operation_id, plan_sha256).
     outputs_by_batch_attempt: dict[tuple[str, str, int], list[BatchOutputRecord]] = {}
@@ -684,6 +732,7 @@ def require_retained_coverage(
     batch_outputs: Sequence[BatchOutputRecord] = (),
     completion_receipts: Sequence[CompletionReceiptRecord] = (),
     intents: Sequence[WriteIntentRecord] = (),
+    unresolved_results: Sequence[UnresolvedResultRecord] = (),
     comment_records: Iterable[PaginatedRecord | Mapping[str, Any]] | None = None,
     expected_app_id: int | None = None,
     expected_bot_login: str | None = None,
@@ -708,6 +757,7 @@ def require_retained_coverage(
         batch_outputs=batch_outputs,
         completion_receipts=completion_receipts,
         intents=intents,
+        unresolved_results=unresolved_results,
         comment_records=comment_records,
         expected_app_id=expected_app_id,
         expected_bot_login=expected_bot_login,

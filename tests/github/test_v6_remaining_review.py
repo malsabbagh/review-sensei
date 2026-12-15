@@ -3103,3 +3103,195 @@ class V6RemainingReviewTests(unittest.TestCase):
                 fresh_pull_request_review=True,
             )
         )
+
+    def test_published_partial_decision_incomplete_allows_review_remaining(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_recovery_ledger import UnresolvedResultRecord
+
+        (
+            policy_digest,
+            config_digest,
+            inv_sha,
+            batches,
+            _hunk_ids,
+            _inventory,
+            _combined_diff,
+        ) = _build_three_batch_fixture()
+        op1 = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:500"
+        plan1, plan1_sha, in_dig = _make_batch_plan(
+            operation_id=op1,
+            head_sha=HEAD_A,
+            batches=batches,
+            policy_digest=policy_digest,
+            config_digest=config_digest,
+            inv_sha=inv_sha,
+        )
+        out0 = BatchOutputRecord(
+            record_id=f"batch-output:{op1}:{HEAD_A[:12]}:{in_dig}:{batches[0].batch_id}:1",
+            operation_id=op1,
+            batch_id=batches[0].batch_id,
+            plan_sha256=plan1_sha,
+            hunk_ids_reviewed=batches[0].primary_hunk_ids,
+            findings=(),
+            summary="Batch 0",
+            provider="cloud-ollama",
+            model="test-model",
+            review_status="partial",
+            decision_pass={
+                "schema_version": "1.2",
+                "policy_digest": policy_digest,
+                "input_sha256": "b" * 64,
+                "inventory_sha256": inv_sha,
+                "head_sha": HEAD_A,
+                "primary_complete": True,
+                "candidate_inventory_changed": False,
+                "partial_reasons": ["verification_unavailable"],
+                "unprocessed_reasons": {},
+                "status": "incomplete",
+                "provider": "cloud-ollama",
+                "model": "clef",
+                "models": [],
+                "candidates": [
+                    {
+                        "candidate_id": "c0000",
+                        "fingerprint": "fp-0000",
+                        "action": "human_review",
+                        "status": "assessed",
+                        "assessments": {
+                            "kind": "behavioral_defect",
+                            "evidence": "supported",
+                            "next": "verify_further",
+                            "duplicate": "different_concern",
+                        },
+                        "suspected_duplicate": False,
+                        "verification": "unavailable",
+                    }
+                ],
+                "calls": 1,
+                "input_bytes": 1024,
+                "output_bytes": 256,
+                "output_reserved": 0,
+                "elapsed_ms": 10,
+                "verification_called": True,
+            },
+        )
+        out1 = BatchOutputRecord(
+            record_id=f"batch-output:{op1}:{HEAD_A[:12]}:{in_dig}:{batches[1].batch_id}:1",
+            operation_id=op1,
+            batch_id=batches[1].batch_id,
+            plan_sha256=plan1_sha,
+            hunk_ids_reviewed=batches[1].primary_hunk_ids,
+            findings=(),
+            summary="Batch 1",
+            provider="cloud-ollama",
+            model="test-model",
+            review_status="complete",
+        )
+        out2 = BatchOutputRecord(
+            record_id=f"batch-output:{op1}:{HEAD_A[:12]}:{in_dig}:{batches[2].batch_id}:1",
+            operation_id=op1,
+            batch_id=batches[2].batch_id,
+            plan_sha256=plan1_sha,
+            hunk_ids_reviewed=batches[2].primary_hunk_ids,
+            findings=(),
+            summary="Batch 2",
+            provider="cloud-ollama",
+            model="test-model",
+            review_status="complete",
+        )
+        partial_payload = (
+            {
+                "review_status": "partial",
+                "decision_pass": {
+                    "schema_version": "1.2",
+                    "status": "incomplete",
+                    "primary_complete": True,
+                    "candidates": [
+                        {"status": "assessed", "verification": "unavailable"},
+                    ],
+                },
+            },
+        )
+        partial_sha = canonical_sha256(partial_payload)
+        res_partial = UnresolvedResultRecord(
+            record_id=f"result:{op1}:1",
+            operation_id=op1,
+            pr_head_sha=HEAD_A,
+            payload_sha256=partial_sha,
+            findings_payload=partial_payload,
+            required_evidence_digests=(),
+        )
+        receipt = CompletionReceiptRecord(
+            record_id=f"receipt:{op1}:1",
+            operation_id=op1,
+            writer_epoch=1,
+            github_effect_id=888,
+            payload_sha256=partial_sha,
+            completed_at="2026-12-15T12:00:00Z",
+        )
+        summary = inspect_retained_batch_coverage(
+            pr_head_sha=HEAD_A,
+            policy_digest=policy_digest,
+            configuration_digest=config_digest,
+            inventory_sha256=inv_sha,
+            primary_coverage_only=True,
+            batch_plans=(plan1,),
+            batch_outputs=(out0, out1, out2),
+            completion_receipts=(receipt,),
+            unresolved_results=(res_partial,),
+        )
+        self.assertTrue(summary.has_retained_coverage)
+        self.assertFalse(summary.already_complete)
+        self.assertEqual(
+            summary.completed_batch_ids,
+            ("batch-000", "batch-001", "batch-002"),
+        )
+        self.assertEqual(summary.remaining_batch_ids, ())
+        req_summary = require_retained_coverage(
+            pr_head_sha=HEAD_A,
+            policy_digest=policy_digest,
+            configuration_digest=config_digest,
+            inventory_sha256=inv_sha,
+            batch_plans=(plan1,),
+            batch_outputs=(out0, out1, out2),
+            completion_receipts=(receipt,),
+            unresolved_results=(res_partial,),
+        )
+        self.assertFalse(req_summary.already_complete)
+
+        # Human-review-only partial result has no resumable decision work -> stays already_complete.
+        human_payload = (
+            {
+                "review_status": "partial",
+                "decision_pass": {
+                    "schema_version": "1.2",
+                    "status": "incomplete",
+                    "primary_complete": True,
+                    "candidates": [
+                        {"status": "assessed", "verification": "insufficient_evidence"},
+                    ],
+                },
+            },
+        )
+        human_sha = canonical_sha256(human_payload)
+        res_human = UnresolvedResultRecord(
+            record_id=f"result:{op1}:2",
+            operation_id=op1,
+            pr_head_sha=HEAD_A,
+            payload_sha256=human_sha,
+            findings_payload=human_payload,
+            required_evidence_digests=(),
+        )
+        human_receipt = replace(receipt, payload_sha256=human_sha)
+        human_summary = inspect_retained_batch_coverage(
+            pr_head_sha=HEAD_A,
+            policy_digest=policy_digest,
+            configuration_digest=config_digest,
+            inventory_sha256=inv_sha,
+            batch_plans=(plan1,),
+            batch_outputs=(out0, out1, out2),
+            completion_receipts=(human_receipt,),
+            unresolved_results=(res_human,),
+        )
+        self.assertTrue(human_summary.already_complete)

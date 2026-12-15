@@ -496,3 +496,413 @@ class LegacySettlementProofTests(unittest.TestCase):
                 [replace(self.output, decision_pass=dp)],
             )
         )
+
+    def test_multi_run_adopted_outputs_and_deferred_outcomes_authenticate_legacy_settlement(
+        self,
+    ) -> None:
+        from copy import deepcopy
+
+        from review_sensei_github.v6_recovery_engine import (
+            _split_batch_plan_into_parts,
+        )
+        from review_sensei_github.v6_recovery_ledger import (
+            ReassessmentPartRecord,
+            _to_json_compatible,
+        )
+
+        from review_sensei.review_decision_receipt import (
+            LEGACY_CLAIMS,
+            strip_legacy_completeness,
+            with_legacy_completeness,
+        )
+
+        # Op 1 produces batch-one (with c0000 initially verification="unavailable"),
+        # Op 2 produces clean batch-two and sets c0000 to verify_further (settled
+        # post-op to human_review/unavailable), and Op 3 (split manifest+parts)
+        # verifies c0000 using op2's updated originating_output_sha256.
+        clean = self._review([])
+        merged = _merge_batch_results(
+            (self.result, clean),
+            provider_name=self.result.provider,
+            model_name=self.result.model,
+            has_unsupported=False,
+        )
+        b1_dict = {"batch_id": "batch-one", "primary_hunk_ids": [HUNK]}
+        b2_dict = {"batch_id": "batch-two", "primary_hunk_ids": [CLEAN_HUNK]}
+        inv = [
+            {
+                "path": "src/a.py",
+                "disposition": "text",
+                "status": "modified",
+                "hunk_ids": [HUNK, CLEAN_HUNK],
+            }
+        ]
+        inv_sha = canonical_sha256(inv)
+        p1 = BatchPlanRecord(
+            record_id="plan-op1",
+            operation_id="op1",
+            base_sha=BASE,
+            merge_base_sha=BASE,
+            pr_head_sha=HEAD,
+            inventory_sha256=inv_sha,
+            policy_digest="c" * 64,
+            configuration_digest="d" * 64,
+            max_provider_calls=8,
+            batches=(b1_dict, b2_dict),
+        )
+        p2 = replace(p1, record_id="plan-op2", operation_id="op2")
+        p3 = replace(p1, record_id="plan-op3", operation_id="op3")
+        p1_sha = canonical_sha256(record_to_dict(p1))
+        p2_sha = canonical_sha256(record_to_dict(p2))
+        p3_sha, p3_parts, p3_manifest = _split_batch_plan_into_parts(
+            p3, input_digest="in3"
+        )
+
+        dp1_unavail = deepcopy(self.result.decision_pass)
+        dp1_unavail["candidates"][0]["verification"] = "unavailable"
+        dp1_unavail["partial_reasons"] = [
+            "human_review_required",
+            "verification_unavailable",
+        ]
+        out1 = BatchOutputRecord(
+            record_id="out-op1-b1",
+            operation_id="op1",
+            batch_id="batch-one",
+            plan_sha256=p1_sha,
+            hunk_ids_reviewed=(HUNK,),
+            findings=tuple(serialize_v6_finding(c) for c in self.result.comments),
+            summary=self.result.summary,
+            provider=self.result.provider,
+            model=self.result.model,
+            review_status="partial",
+            decision_pass=dp1_unavail,
+        )
+        out2 = BatchOutputRecord(
+            record_id="out-op2-b2",
+            operation_id="op2",
+            batch_id="batch-two",
+            plan_sha256=p2_sha,
+            hunk_ids_reviewed=(CLEAN_HUNK,),
+            findings=(),
+            summary=clean.summary,
+            provider=clean.provider,
+            model=clean.model,
+            review_status="complete",
+            decision_pass=clean.decision_pass,
+        )
+        out1_dict = record_to_dict(out1)
+        out1_sha = canonical_sha256(
+            {
+                "output_record": out1_dict,
+                "decision_pass": _to_json_compatible(dp1_unavail),
+            }
+        )
+        zero_charge = {
+            "calls": 1,
+            "input_bytes": 100,
+            "output_bytes": 50,
+            "output_reserved": 50,
+            "elapsed_ms": 10,
+        }
+        # Superseded output for batch-two with its own deferred intent/outcome.
+        superseded_out2 = replace(
+            out2,
+            record_id="out-op1-b2-old",
+            operation_id="op1",
+            plan_sha256=p1_sha,
+        )
+        sup_binding = canonical_sha256({"b": "op1-b2-0"})
+        sup_digest = canonical_sha256({"req": "sup"})
+        sup_intent = ReassessmentPartRecord(
+            record_id="deferred-decision:op1:intent:batch-two:000:sup",
+            operation_id="op1",
+            pr_head_sha=HEAD,
+            binding=sup_binding,
+            part_payload={
+                "kind": "intent",
+                "originating_batch_id": "batch-two",
+                "originating_output_record_id": superseded_out2.record_id,
+                "originating_output_sha256": canonical_sha256(
+                    {
+                        "output_record": record_to_dict(superseded_out2),
+                        "decision_pass": _to_json_compatible(
+                            superseded_out2.decision_pass
+                        ),
+                    }
+                ),
+                "request_kind": "verification",
+                "request_seq": 0,
+                "candidate_ids": ["c0000"],
+                "request_digest": sup_digest,
+            },
+        )
+        sup_outcome = ReassessmentPartRecord(
+            record_id="deferred-decision:op1:outcome:batch-two:000:sup",
+            operation_id="op1",
+            pr_head_sha=HEAD,
+            binding=sup_binding,
+            part_payload={
+                "kind": "outcome",
+                "intent_record_id": sup_intent.record_id,
+                "originating_batch_id": "batch-two",
+                "request_kind": "verification",
+                "request_seq": 0,
+                "candidate_ids": ["c0000"],
+                "request_digest": sup_digest,
+                "actual_charge": dict(zero_charge),
+                "status": "verified",
+                "candidate_updates": [],
+            },
+        )
+        bind2 = canonical_sha256({"b": "op2-b1-0"})
+        req2 = canonical_sha256({"req": "op2"})
+        intent2 = ReassessmentPartRecord(
+            record_id="deferred-decision:op2:intent:batch-one:000:mid",
+            operation_id="op2",
+            pr_head_sha=HEAD,
+            binding=bind2,
+            part_payload={
+                "kind": "intent",
+                "originating_batch_id": "batch-one",
+                "originating_output_record_id": out1.record_id,
+                "originating_output_sha256": out1_sha,
+                "request_kind": "decision",
+                "request_seq": 0,
+                "candidate_ids": ["c0000"],
+                "request_digest": req2,
+            },
+        )
+        intermediate_cand = dict(self.result.decision_pass["candidates"][0])
+        intermediate_cand["action"] = "verify_further"
+        intermediate_cand["verification"] = "not_requested"
+        outcome2 = ReassessmentPartRecord(
+            record_id="deferred-decision:op2:outcome:batch-one:000:mid",
+            operation_id="op2",
+            pr_head_sha=HEAD,
+            binding=bind2,
+            part_payload={
+                "kind": "outcome",
+                "intent_record_id": intent2.record_id,
+                "originating_batch_id": "batch-one",
+                "request_kind": "decision",
+                "request_seq": 0,
+                "candidate_ids": ["c0000"],
+                "request_digest": req2,
+                "actual_charge": dict(zero_charge),
+                "status": "assessed",
+                "candidate_updates": [intermediate_cand],
+            },
+        )
+        # Op 2 post-op receipt settles verify_further -> human_review/unavailable
+        # and increments counters from op2's charge.
+        op2_cand = {
+            **intermediate_cand,
+            "action": "human_review",
+            "verification": "unavailable",
+        }
+        op2_dp = with_legacy_completeness(
+            {
+                **strip_legacy_completeness(dp1_unavail),
+                "schema_version": "1.0",
+                "status": "incomplete",
+                "candidates": [op2_cand, *dp1_unavail["candidates"][1:]],
+                "calls": dp1_unavail["calls"] + 1,
+                "input_bytes": dp1_unavail["input_bytes"] + 100,
+                "output_bytes": dp1_unavail["output_bytes"] + 50,
+                "output_reserved": dp1_unavail["output_reserved"] + 50,
+                "elapsed_ms": dp1_unavail["elapsed_ms"] + 10,
+                "verification_called": bool(dp1_unavail.get("verification_called")),
+            },
+            head_sha=HEAD,
+            claims=dp1_unavail[LEGACY_CLAIMS],
+            primary_complete=True,
+            inventory_changed=False,
+        )
+        op2_sha = canonical_sha256(
+            {"output_record": out1_dict, "decision_pass": op2_dp}
+        )
+        binding = canonical_sha256({"b": "op3-b1-0"})
+        req_digest = canonical_sha256({"req": 0})
+        intent3 = ReassessmentPartRecord(
+            record_id="deferred-decision:op3:intent:batch-one:000:abc",
+            operation_id="op3",
+            pr_head_sha=HEAD,
+            binding=binding,
+            part_payload={
+                "kind": "intent",
+                "originating_batch_id": "batch-one",
+                "originating_output_record_id": out1.record_id,
+                "originating_output_sha256": op2_sha,
+                "request_kind": "verification",
+                "request_seq": 0,
+                "candidate_ids": ["c0000"],
+                "request_digest": req_digest,
+            },
+        )
+        outcome3 = ReassessmentPartRecord(
+            record_id="deferred-decision:op3:outcome:batch-one:000:abc",
+            operation_id="op3",
+            pr_head_sha=HEAD,
+            binding=binding,
+            part_payload={
+                "kind": "outcome",
+                "intent_record_id": intent3.record_id,
+                "originating_batch_id": "batch-one",
+                "request_kind": "verification",
+                "request_seq": 0,
+                "candidate_ids": ["c0000"],
+                "request_digest": req_digest,
+                "actual_charge": dict(zero_charge),
+                "status": "verified",
+                "candidate_updates": [self.result.decision_pass["candidates"][0]],
+            },
+        )
+
+        proof = build_legacy_settlement_binding(
+            result=merged,
+            repository_id=1,
+            head_sha=HEAD,
+            plan_sha256=p3_sha,
+            diff_sha256=DIFF,
+            covered_hunks=[HUNK, CLEAN_HUNK],
+        )
+        self.assertIsNotNone(proof)
+        payload, tags = _review_result_to_unresolved_payload(
+            merged,
+            diff_sha256=DIFF,
+            file_inventory=inv,
+            binding_metadata={
+                "base_sha": BASE,
+                "merge_base_sha": BASE,
+                "policy_digest": p3.policy_digest,
+                "configuration_digest": p3.configuration_digest,
+                "inventory_sha256": inv_sha,
+            },
+            legacy_settlement_binding=proof,
+            prior_head_sha="e" * 40,
+            carried_forward_findings=[{"finding": "prior"}],
+            prior_finding_dispositions=[{"status": "fixed"}],
+        )
+        pub = UnresolvedResultRecord(
+            record_id="result-op3",
+            operation_id="op3",
+            pr_head_sha=HEAD,
+            payload_sha256=canonical_sha256(payload),
+            findings_payload=tuple(payload),
+            required_evidence_digests=tuple(tags),
+        )
+        records = [
+            p1,
+            superseded_out2,
+            out1,
+            sup_intent,
+            sup_outcome,
+            p2,
+            out2,
+            intent2,
+            outcome2,
+            *p3_parts,
+            p3_manifest,
+            intent3,
+            outcome3,
+        ]
+        self.assertTrue(
+            verify_legacy_settlement_binding(
+                result=pub,
+                plan=p3,
+                records=records,
+                repository_id=1,
+            )
+        )
+        # Reversing op3 -> op2 leaves c0000 unavailable -> chronological order matters.
+        self.assertFalse(
+            verify_legacy_settlement_binding(
+                result=pub,
+                plan=p3,
+                records=[
+                    p1,
+                    out1,
+                    *p3_parts,
+                    p3_manifest,
+                    p2,
+                    out2,
+                    intent3,
+                    outcome3,
+                    intent2,
+                    outcome2,
+                ],
+                repository_id=1,
+            )
+        )
+        # Projecting remains blocked if carried obligation is still open.
+        self.assertIs(self._project(result=merged, carried=True), merged)
+        self.assertEqual(
+            self._project(result=merged, carried=False).review_status, "complete"
+        )
+        # Tampered originating_output_sha256 -> fails closed.
+        bad_intent = replace(
+            intent3,
+            part_payload={
+                **intent3.part_payload,
+                "originating_output_sha256": "0" * 64,
+            },
+        )
+        self.assertFalse(
+            verify_legacy_settlement_binding(
+                result=pub,
+                plan=p3,
+                records=[
+                    p1,
+                    out1,
+                    p2,
+                    out2,
+                    intent2,
+                    outcome2,
+                    *p3_parts,
+                    p3_manifest,
+                    bad_intent,
+                    outcome3,
+                ],
+                repository_id=1,
+            )
+        )
+        # Missing deferred outcome leaves verification="unavailable" -> fails closed.
+        self.assertFalse(
+            verify_legacy_settlement_binding(
+                result=pub,
+                plan=p3,
+                records=[
+                    p1,
+                    out1,
+                    p2,
+                    out2,
+                    intent2,
+                    outcome2,
+                    *p3_parts,
+                    p3_manifest,
+                    intent3,
+                ],
+                repository_id=1,
+            )
+        )
+        # Tampered deferred binding -> fails closed.
+        bad_outcome = replace(outcome3, binding="0" * 64)
+        self.assertFalse(
+            verify_legacy_settlement_binding(
+                result=pub,
+                plan=p3,
+                records=[
+                    p1,
+                    out1,
+                    p2,
+                    out2,
+                    intent2,
+                    outcome2,
+                    *p3_parts,
+                    p3_manifest,
+                    intent3,
+                    bad_outcome,
+                ],
+                repository_id=1,
+            )
+        )
