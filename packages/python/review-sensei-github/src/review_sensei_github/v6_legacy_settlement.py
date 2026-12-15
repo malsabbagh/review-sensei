@@ -496,6 +496,7 @@ def verify_legacy_settlement_binding(
                     if isinstance(meta, Mapping) and len(models) < 8:
                         models.append(_to_json_compatible(dict(meta)))
                     req_cids = [str(cid) for cid in ip["candidate_ids"]]
+                    req_cids_set = set(req_cids)
                     if op.get("status") in {"assessed", "verified"}:
                         raw_updates = op.get("candidate_updates")
                         if not isinstance(raw_updates, list):
@@ -504,7 +505,11 @@ def verify_legacy_settlement_binding(
                             if not isinstance(upd, Mapping):
                                 return False
                             cid = upd.get("candidate_id")
-                            if not isinstance(cid, str) or cid not in idx_by_cid:
+                            if (
+                                not isinstance(cid, str)
+                                or cid not in req_cids_set
+                                or cid not in idx_by_cid
+                            ):
                                 return False
                             pos = idx_by_cid[cid]
                             if upd.get("fingerprint") != cands[pos].get("fingerprint"):
