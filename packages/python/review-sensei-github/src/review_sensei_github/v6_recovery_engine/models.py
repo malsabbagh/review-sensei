@@ -532,6 +532,11 @@ ZERO_CALL_MENTION_HOLD_REASON_CODES = frozenset(
         "v6_reassessment_target_not_pending",
         "v6_reassessment_target_ambiguous",
         "v6_reassessment_target_request_invalid",
+        "v6_reassessment_target_stale",
+        "v6_reassessment_target_unauthorized",
+        "v6_rescan_permission_unverified",
+        "v6_pr_metadata_invalid",
+        "v6_pr_head_mismatch",
     }
 )
 

@@ -90,10 +90,74 @@ from .models import (
     _lost_write_hold_settled_by_ledger,
     _ThrottlePausedSignal,
     _UnconfirmedLedgerRecord,
+    render_v6_hold_summary,
+    write_v6_step_summary,
 )
 
 
 class V6RecoveryEngine(_V6BatchRunnerMixin):
+    def _hold_on_pre_dispatch_abort(
+        self,
+        *,
+        request: RecoveryRequest,
+        guard: NoProgressGuard,
+        prior_hint: AdvisoryProgressHint | None,
+        payload_sha256: str,
+        head_exc: ReviewInputError,
+        operation_id: str | None = None,
+    ) -> RecoveryHold:
+        """Persist pre_dispatch_terminal_abort proof and fail closed before dispatch."""
+
+        blocker = head_exc.diagnostic or "v6_pr_head_mismatch"
+        effective_op = operation_id or request.operation_id
+        proof_cid: int | None = None
+        if (
+            request.has_active_write_lease
+            and request.slot_key is not None
+            and request.generation is not None
+        ):
+            try:
+                proof_cid = self._persist_non_submission_proof(
+                    request=request,
+                    guard=guard,
+                    prior_hint=prior_hint,
+                    payload_sha256=payload_sha256,
+                    proof_kind="pre_dispatch_terminal_abort",
+                    http_status=None,
+                    diagnostic=blocker,
+                    operation_id=operation_id,
+                )
+            except StaleWriterOwnershipError:
+                pass
+        if proof_cid is not None:
+            write_v6_step_summary(
+                render_v6_hold_summary(
+                    operation_id=request.operation_id,
+                    blocker=blocker,
+                    missing_evidence=(),
+                    non_submission_proof_comment_id=proof_cid,
+                    slot_key=request.slot_key,
+                    repository=f"{request.owner}/{request.repo}",
+                    pull_request=request.pull_request,
+                    pr_head_sha=request.ownership_proof.pr_head_sha,
+                ),
+                sink=request.step_summary_sink,
+            )
+            return RecoveryHold(
+                operation_id=request.operation_id,
+                blocker=blocker,
+                missing_evidence=(),
+                non_submission_proof_comment_id=proof_cid,
+            )
+        return self._finalize_hold(
+            request=request,
+            guard=guard,
+            prior_hint=prior_hint,
+            blocker=blocker,
+            missing_evidence=(f"non_submission_proof:{effective_op}:{payload_sha256}",),
+            non_submission_proof_comment_id=None,
+        )
+
     def _deliver_detail_comments(
         self,
         *,
@@ -479,52 +543,33 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 try:
                     request.pre_publish_head_verifier()
                 except ReviewInputError as head_exc:
-                    blocker = head_exc.diagnostic or "v6_pr_head_mismatch"
-                    proof_cid: int | None = None
-                    if (
-                        request.has_active_write_lease
-                        and request.slot_key is not None
-                        and request.generation is not None
-                    ):
-                        try:
-                            proof_cid = self._persist_non_submission_proof(
-                                request=request,
-                                guard=guard,
-                                prior_hint=prior_hint,
-                                payload_sha256=detail.payload_sha256,
-                                proof_kind="pre_dispatch_terminal_abort",
-                                http_status=None,
-                                diagnostic=blocker,
-                                operation_id=d_op_id,
-                            )
-                        except StaleWriterOwnershipError:
-                            pass
                     return (
                         tuple(detail_links),
                         tuple(detail_cids),
                         tuple(detail_resolutions),
                         owner_cid,
                         readback_gets,
-                        self._finalize_hold(
+                        self._hold_on_pre_dispatch_abort(
                             request=request,
                             guard=guard,
                             prior_hint=prior_hint,
-                            blocker=blocker,
-                            missing_evidence=(
-                                f"non_submission_proof:{d_op_id}:{detail.payload_sha256}",
-                            ),
-                            non_submission_proof_comment_id=proof_cid,
+                            payload_sha256=detail.payload_sha256,
+                            head_exc=head_exc,
+                            operation_id=d_op_id,
                         ),
                     )
 
             self.mutation_bound.consume("write_intent_comment", "issue_comment")
             detail_effect_id: str | int | None = None
             detail_resp_body: Mapping[str, Any] | None = None
+            attempt_dispatched = False
             try:
                 detail_body_to_post = detail.posted_body
                 detail_post_path = detail.effect_path
 
                 def _post_detail_comment(ts: float) -> DualCredentialResponse:
+                    nonlocal attempt_dispatched
+                    attempt_dispatched = True
                     return self.client.execute(
                         "write_intent_comment",
                         method="POST",
@@ -602,6 +647,55 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 ):
                     raise _AmbiguousWriteOutcomeError("unverified detail comment body")
                 detail_resp_body = post_resp.body
+            except ReviewInputError as hook_exc:
+                if not attempt_dispatched:
+                    return (
+                        tuple(detail_links),
+                        tuple(detail_cids),
+                        tuple(detail_resolutions),
+                        owner_cid,
+                        readback_gets,
+                        self._hold_on_pre_dispatch_abort(
+                            request=request,
+                            guard=guard,
+                            prior_hint=prior_hint,
+                            payload_sha256=detail.payload_sha256,
+                            head_exc=hook_exc,
+                            operation_id=d_op_id,
+                        ),
+                    )
+                outcome_known, landed, verified_id, gets = (
+                    self._reconcile_effect_surface(
+                        request=request,
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        expected_payload_sha256=detail.payload_sha256,
+                        scanned_reviews=comment_records,
+                        expected_head_sha=request.ownership_proof.pr_head_sha,
+                        rescan_before_verify=True,
+                        operation_id=d_op_id,
+                        effect_kind="issue_comment",
+                    )
+                )
+                readback_gets += gets
+                if not outcome_known or not landed or verified_id is None:
+                    return (
+                        tuple(detail_links),
+                        tuple(detail_cids),
+                        tuple(detail_resolutions),
+                        owner_cid,
+                        readback_gets,
+                        self._finalize_hold(
+                            request=request,
+                            guard=guard,
+                            prior_hint=prior_hint,
+                            blocker="lost_write_outcome_unverified",
+                            missing_evidence=(
+                                f"effect_verification:{d_op_id}:{detail.payload_sha256}",
+                            ),
+                        ),
+                    )
+                detail_effect_id = verified_id
             except (
                 _AmbiguousWriteOutcomeError,
                 TimeoutError,
@@ -1646,41 +1740,35 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 try:
                     request.pre_publish_head_verifier()
                 except ReviewInputError as head_exc:
-                    blocker = head_exc.diagnostic or "v6_pr_head_mismatch"
-                    missing = (
-                        f"non_submission_proof:{request.operation_id}:{payload_sha256}",
-                    )
-                    proof_cid: int | None = None
-                    if (
-                        request.has_active_write_lease
-                        and request.slot_key is not None
-                        and request.generation is not None
-                    ):
-                        try:
-                            proof_cid = self._persist_non_submission_proof(
-                                request=request,
-                                guard=guard,
-                                prior_hint=prior_hint,
-                                payload_sha256=payload_sha256,
-                                proof_kind="pre_dispatch_terminal_abort",
-                                http_status=None,
-                                diagnostic=blocker,
-                            )
-                        except StaleWriterOwnershipError:
-                            pass
-                    return self._finalize_hold(
+                    return self._hold_on_pre_dispatch_abort(
                         request=request,
                         guard=guard,
                         prior_hint=prior_hint,
-                        blocker=blocker,
-                        missing_evidence=missing,
-                        non_submission_proof_comment_id=proof_cid,
+                        payload_sha256=payload_sha256,
+                        head_exc=head_exc,
                     )
 
             self.mutation_bound.consume(request.effect_endpoint_id, request.effect_kind)
             effect_id: str | int | None = None
             reconciled_after_lost_write = False
+            attempt_dispatched = False
             try:
+
+                def _post_main_effect(ts: float) -> DualCredentialResponse:
+                    nonlocal attempt_dispatched
+                    attempt_dispatched = True
+                    return self.client.execute(
+                        request.effect_endpoint_id,
+                        method=request.effect_method,
+                        path=effect_path,
+                        event=request.event,
+                        visibility=request.visibility,
+                        granted_scopes=request.granted_scopes,
+                        credential_kind=CredentialKind.APP_BROKER,
+                        body=effect_payload,
+                        now_epoch=ts,
+                    )
+
                 write_resp = self._execute_with_throttle(
                     request=request,
                     guard=guard,
@@ -1692,17 +1780,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                         endpoint_id=request.effect_endpoint_id,
                         target_path=effect_path,
                     ),
-                    call_fn=lambda ts: self.client.execute(
-                        request.effect_endpoint_id,
-                        method=request.effect_method,
-                        path=effect_path,
-                        event=request.event,
-                        visibility=request.visibility,
-                        granted_scopes=request.granted_scopes,
-                        credential_kind=CredentialKind.APP_BROKER,
-                        body=effect_payload,
-                        now_epoch=ts,
-                    ),
+                    call_fn=_post_main_effect,
                 )
                 if write_resp.status in {400, 404, 409, 410, 413, 422}:
                     blocker = _definitive_rejection_diagnostic(
@@ -1764,6 +1842,41 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 ConnectionError,
                 GitHubHTTPTransientError,
             ):
+                outcome_known, landed, verified_id, gets = (
+                    self._reconcile_effect_surface(
+                        request=request,
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        expected_payload_sha256=payload_sha256,
+                        scanned_reviews=review_records,
+                        expected_head_sha=request.ownership_proof.pr_head_sha,
+                        rescan_before_verify=True,
+                        intent=current_intent,
+                        review_writer=review_writer,
+                    )
+                )
+                readback_gets += gets
+                if not outcome_known or not landed or verified_id is None:
+                    return self._finalize_hold(
+                        request=request,
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        blocker="lost_write_outcome_unverified",
+                        missing_evidence=(
+                            f"effect_verification:{request.operation_id}:{payload_sha256}",
+                        ),
+                    )
+                effect_id = verified_id
+                reconciled_after_lost_write = True
+            except ReviewInputError as hook_exc:
+                if not attempt_dispatched:
+                    return self._hold_on_pre_dispatch_abort(
+                        request=request,
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        payload_sha256=payload_sha256,
+                        head_exc=hook_exc,
+                    )
                 outcome_known, landed, verified_id, gets = (
                     self._reconcile_effect_surface(
                         request=request,

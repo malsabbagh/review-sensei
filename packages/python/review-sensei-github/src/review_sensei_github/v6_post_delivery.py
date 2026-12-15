@@ -1223,7 +1223,40 @@ def _paused_check_outcome(
     )
 
 
-def _hold_check_outcome(hold: RecoveryHold | None, *, policy: str) -> CheckOutcome:
+def _hold_recovery_guidance(blocker: str, *, head_sha: str | None) -> str:
+    commit_ref = f" commit {head_sha}" if isinstance(head_sha, str) and head_sha else ""
+    if blocker in {
+        "unproved_non_submission_after_intent",
+        "lost_write_outcome_unverified",
+    }:
+        return (
+            " Recovery: verify no duplicate review landed, then push an updated "
+            "commit to advance the PR head and clear this hold."
+        )
+    if blocker == "v6_lease_reconciling":
+        return (
+            f" Recovery: comment `@reviewsensei rescan{commit_ref}` or "
+            f"`@reviewsensei review remaining{commit_ref}` to advance reconciliation."
+        )
+    if blocker.startswith("v6_batch_unverified:") or blocker in {
+        "v6_batch_incomplete_coverage",
+        "review_provider_call_budget_exhausted",
+        "deadline_exceeded",
+        "provider_failed",
+        "invalid_provider_output",
+        "v6_rescan_permission_unverified",
+        "v6_pr_metadata_invalid",
+    }:
+        return (
+            f" Recovery: comment `@reviewsensei review remaining{commit_ref}` to "
+            f"resume unfinished work (or `@reviewsensei rescan{commit_ref}` to start fresh)."
+        )
+    return ""
+
+
+def _hold_check_outcome(
+    hold: RecoveryHold | None, *, policy: str, head_sha: str | None = None
+) -> CheckOutcome:
     conclusion = "neutral" if policy == "advisory" else "action_required"
     blocker = redact_secrets(hold.blocker) if hold is not None else "v6_recovery_hold"
     missing = (
@@ -1234,6 +1267,8 @@ def _hold_check_outcome(hold: RecoveryHold | None, *, policy: str) -> CheckOutco
     summary = f"Fail-closed review hold: `{blocker}`. Missing evidence: {missing}."
     if policy == "advisory":
         summary += " Advisory mode does not impose a merge gate."
+    elif hold is not None:
+        summary += _hold_recovery_guidance(hold.blocker, head_sha=head_sha)
     return CheckOutcome(
         conclusion=conclusion,
         title="Review held — action required",
@@ -1329,7 +1364,7 @@ def _publish_check_run(
         )
     else:
         hold = recovery_outcome if isinstance(recovery_outcome, RecoveryHold) else None
-        check_outcome = _hold_check_outcome(hold, policy=policy)
+        check_outcome = _hold_check_outcome(hold, policy=policy, head_sha=head_sha)
 
     payload: dict[str, Any] = {
         "name": REVIEW_CHECK_NAME,

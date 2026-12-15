@@ -4541,6 +4541,73 @@ class V6PostDeliveryTests(unittest.TestCase):
         )
         self.assertIsNone(out.approval_review_id)
 
+    def test_hold_and_capacity_check_outcomes_include_recovery_guidance(self) -> None:
+        from review_sensei_github.checks import check_outcome_for_result
+        from review_sensei_github.v6_post_delivery import _hold_check_outcome
+        from review_sensei_github.v6_recovery_engine import RecoveryHold
+
+        intent_hold = _hold_check_outcome(
+            RecoveryHold(
+                operation_id="op-intent",
+                blocker="unproved_non_submission_after_intent",
+                missing_evidence=("effect_verification:op-intent",),
+            ),
+            policy="auto-approve",
+            head_sha=HEAD_A,
+        )
+        self.assertEqual(intent_hold.conclusion, "action_required")
+        self.assertIn("push an updated commit", intent_hold.summary)
+
+        batch_hold = _hold_check_outcome(
+            RecoveryHold(
+                operation_id="op-batch",
+                blocker="v6_batch_unverified:invalid_provider_output",
+                missing_evidence=("batch_attempt:b0",),
+            ),
+            policy="auto-approve",
+            head_sha=HEAD_A,
+        )
+        self.assertIn(
+            f"@reviewsensei review remaining commit {HEAD_A}", batch_hold.summary
+        )
+
+        reconcile_hold = _hold_check_outcome(
+            RecoveryHold(
+                operation_id="op-rec",
+                blocker="v6_lease_reconciling",
+                missing_evidence=("reconcile",),
+            ),
+            policy="auto-approve",
+            head_sha=HEAD_A,
+        )
+        self.assertIn(f"@reviewsensei rescan commit {HEAD_A}", reconcile_hold.summary)
+
+        advisory_hold = _hold_check_outcome(
+            RecoveryHold(
+                operation_id="op-adv",
+                blocker="v6_lease_reconciling",
+                missing_evidence=("reconcile",),
+            ),
+            policy="advisory",
+            head_sha=HEAD_A,
+        )
+        self.assertEqual(advisory_hold.conclusion, "neutral")
+        self.assertIn(
+            "Advisory mode does not impose a merge gate", advisory_hold.summary
+        )
+
+        cap_result = ReviewResult(
+            summary="Large review.",
+            comments=(),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="partial",
+            persistence_status="capacity-exceeded",
+        )
+        cap_outcome = check_outcome_for_result(cap_result, policy="auto-approve")
+        self.assertEqual(cap_outcome.conclusion, "action_required")
+        self.assertIn("split the PR", cap_outcome.summary)
+
 
 if __name__ == "__main__":
     unittest.main()

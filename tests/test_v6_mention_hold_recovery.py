@@ -2320,6 +2320,124 @@ class ZeroCallMentionHoldRunnerIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(recon_intent.blocker, "unresolved_durable_hold")
 
+    def test_zero_call_expanded_pre_analysis_reason_codes_reconcile(self) -> None:
+        slot_key = _slot_key()
+        for reason_code in (
+            "v6_rescan_permission_unverified",
+            "v6_reassessment_target_stale",
+            "v6_reassessment_target_unauthorized",
+            "v6_pr_metadata_invalid",
+        ):
+            with self.subTest(recoverable_reason=reason_code):
+                pr = _SimulatedPRSurface(head_sha=HEAD_A)
+                pr.add_comment(
+                    format_v6_record_marker(
+                        _make_owner_record(
+                            slot_key=slot_key,
+                            operation_id=_MENTION_OP_INLINE,
+                            generation=1,
+                            lease_epoch=1,
+                            pr_head_sha=HEAD_A,
+                        )
+                    ),
+                    is_app=True,
+                )
+                pr.add_comment(
+                    format_v6_record_marker(
+                        _make_mention_hold(
+                            slot_key=slot_key,
+                            operation_id=_MENTION_OP_INLINE,
+                            generation=1,
+                            lease_epoch=1,
+                            reason_code=reason_code,
+                        )
+                    ),
+                    is_app=True,
+                )
+                engine = V6RecoveryEngine(
+                    DualCredentialGitHubClient(
+                        workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                        broker_app_transport=_ScriptedTransport(pr.handle_app),
+                    )
+                )
+                recon = engine.reconcile_takeover_read_only(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    event=GitHubEventKind.ISSUE_COMMENT,
+                    visibility=RepositoryVisibility.PUBLIC,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    expected_app_id=APP_ID,
+                    expected_bot_login=BOT_LOGIN,
+                    expected_bot_user_id=BOT_USER_ID,
+                    slot_key=slot_key,
+                    old_generation=1,
+                    old_lease_epoch=1,
+                    operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:rescan:904",
+                    current_head_sha=HEAD_A,
+                    fresh_pull_request_review=False,
+                )
+                self.assertIsNone(recon.blocker)
+                self.assertEqual(recon.reconciliation_outcome, "clean_receipts")
+
+        # Ledger-integrity errors remain fail-closed even when zero calls started.
+        for integrity_reason in (
+            "v6_reassessment_target_inventory_unverified",
+            "v6_reassessment_queue_unverified",
+        ):
+            with self.subTest(fail_closed_reason=integrity_reason):
+                pr_bad = _SimulatedPRSurface(head_sha=HEAD_A)
+                pr_bad.add_comment(
+                    format_v6_record_marker(
+                        _make_owner_record(
+                            slot_key=slot_key,
+                            operation_id=_MENTION_OP_INLINE,
+                            generation=1,
+                            lease_epoch=1,
+                            pr_head_sha=HEAD_A,
+                        )
+                    ),
+                    is_app=True,
+                )
+                pr_bad.add_comment(
+                    format_v6_record_marker(
+                        _make_mention_hold(
+                            slot_key=slot_key,
+                            operation_id=_MENTION_OP_INLINE,
+                            generation=1,
+                            lease_epoch=1,
+                            reason_code=integrity_reason,
+                        )
+                    ),
+                    is_app=True,
+                )
+                engine_bad = V6RecoveryEngine(
+                    DualCredentialGitHubClient(
+                        workflow_token_transport=_ScriptedTransport(pr_bad.handle_wf),
+                        broker_app_transport=_ScriptedTransport(pr_bad.handle_app),
+                    )
+                )
+                recon_bad = engine_bad.reconcile_takeover_read_only(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    event=GitHubEventKind.ISSUE_COMMENT,
+                    visibility=RepositoryVisibility.PUBLIC,
+                    granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    expected_app_id=APP_ID,
+                    expected_bot_login=BOT_LOGIN,
+                    expected_bot_user_id=BOT_USER_ID,
+                    slot_key=slot_key,
+                    old_generation=1,
+                    old_lease_epoch=1,
+                    operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:rescan:905",
+                    current_head_sha=HEAD_A,
+                    fresh_pull_request_review=False,
+                )
+                self.assertEqual(recon_bad.blocker, "unresolved_durable_hold")
+
 
 if __name__ == "__main__":
     unittest.main()

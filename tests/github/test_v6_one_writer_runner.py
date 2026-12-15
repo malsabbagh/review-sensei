@@ -6668,6 +6668,385 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         self.assertEqual(coord_full.state, "IDLE")
         self.assertEqual(coord_full.generation, 2)
 
+    def test_issue_comment_pre_attempt_hook_abort_persists_non_submission_and_resumes(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_recovery_ledger import (
+            NonSubmissionProofRecord,
+        )
+
+        from review_sensei.errors import ReviewInputError
+
+        now = 1_700_096_500.0
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        coord = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr)
+        client = V6CoordinatorClient(
+            base_url="https://coordinator.example",
+            oidc_token_provider=lambda: "oidc.jwt.run1",
+            opener=coord.opener,
+            clock=lambda: now,
+        )
+        calls = 0
+
+        def _fail_in_pre_attempt_hook() -> None:
+            nonlocal calls
+            calls += 1
+            if calls >= 3:
+                raise ReviewInputError(
+                    "permission lookup transiently failed",
+                    diagnostic="v6_rescan_permission_unverified",
+                )
+
+        runner1 = V6PilotRunner(
+            coordinator=client,
+            workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+            app_transport_factory=lambda _grant: _ScriptedTransport(pr.handle_app),
+            clock=lambda: now,
+            sleeper=lambda _sec: None,
+            broker_fence_verifier=lambda _proof: {
+                "repository_id": REPO_ID,
+                "pull_request": PR_NUMBER,
+                "pr_head_sha": HEAD_A,
+                "pr_state": "open",
+                "active_writer_epoch": coord.lease_epoch,
+                "active_run_id": 5091,
+                "active_run_attempt": 1,
+                "run_status": "in_progress",
+                "verified_by_broker": True,
+            },
+        )
+        out1 = runner1.run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="v6:1:1:rescan:7001",
+                event=GitHubEventKind.ISSUE_COMMENT,
+                run_id=5091,
+                run_attempt=1,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+                workflow_operation=WorkflowOperation(
+                    HEAD_A,
+                    "review",
+                    lambda: None,
+                    review_remaining=False,
+                    full_rescan=True,
+                ),
+                initial_result_loader=lambda: (
+                    _make_unresolved(
+                        operation_id="v6:1:1:rescan:7001"
+                    ).findings_payload,
+                    (),
+                ),
+                pre_publish_head_verifier=_fail_in_pre_attempt_hook,
+            )
+        )
+        self.assertGreaterEqual(calls, 3)
+        self.assertEqual(out1.status, "hold")
+        self.assertEqual(out1.diagnostic, "v6_rescan_permission_unverified")
+        self.assertEqual(pr.reviews, [])
+        proofs = [
+            rec
+            for c in pr.comments
+            for rec in extract_v6_record_markers(c["body"], strict=True)
+            if isinstance(rec, NonSubmissionProofRecord)
+        ]
+        self.assertEqual(len(proofs), 1)
+        self.assertEqual(proofs[0].proof_kind, "pre_dispatch_terminal_abort")
+        self.assertEqual(proofs[0].diagnostic, "v6_rescan_permission_unverified")
+
+        # Same-head retry cleanly reconciles generation 1 as proved_not_submitted and publishes.
+        runner2 = V6PilotRunner(
+            coordinator=V6CoordinatorClient(
+                base_url="https://coordinator.example",
+                oidc_token_provider=lambda: "oidc.jwt.run2",
+                opener=coord.opener,
+                clock=lambda: now + 5.0,
+            ),
+            workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+            app_transport_factory=lambda _grant: _ScriptedTransport(pr.handle_app),
+            clock=lambda: now + 5.0,
+            sleeper=lambda _sec: None,
+            broker_fence_verifier=lambda _proof: {
+                "repository_id": REPO_ID,
+                "pull_request": PR_NUMBER,
+                "pr_head_sha": HEAD_A,
+                "pr_state": "open",
+                "active_writer_epoch": coord.lease_epoch,
+                "active_run_id": 5092,
+                "active_run_attempt": 1,
+                "run_status": "in_progress",
+                "verified_by_broker": True,
+            },
+        )
+        out2 = runner2.run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="v6:1:1:rescan:7002",
+                event=GitHubEventKind.ISSUE_COMMENT,
+                run_id=5092,
+                run_attempt=1,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+                workflow_operation=WorkflowOperation(
+                    HEAD_A,
+                    "review",
+                    lambda: None,
+                    review_remaining=False,
+                    full_rescan=True,
+                ),
+                initial_result_loader=lambda: (
+                    _make_unresolved(
+                        operation_id="v6:1:1:rescan:7002"
+                    ).findings_payload,
+                    (),
+                ),
+            )
+        )
+        self.assertEqual(out2.status, "completed")
+        self.assertEqual(len(pr.reviews), 1)
+
+        # Negative control: once an attempt has dispatched on the wire (e.g. 429 retry),
+        # a subsequent pre_attempt_hook ReviewInputError must NOT fabricate pre_dispatch_terminal_abort.
+        pr_neg = _SimulatedPRSurface(head_sha=HEAD_A)
+        coord_neg = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr_neg)
+        neg_hook_calls = 0
+
+        def _fail_after_dispatch() -> None:
+            nonlocal neg_hook_calls
+            neg_hook_calls += 1
+            if neg_hook_calls >= 4:
+                raise ReviewInputError(
+                    "transient lookup error after retry",
+                    diagnostic="v6_rescan_permission_unverified",
+                )
+
+        class _RateLimitOnceTransport(_ScriptedTransport):
+            def __init__(self, handler: Any) -> None:
+                super().__init__(handler)
+                self._rate_limited_once = False
+
+            def request(
+                self,
+                method: str,
+                path: str,
+                **kwargs: Any,
+            ) -> tuple[int, Mapping[str, str], Any]:
+                if (
+                    method == "POST"
+                    and path.endswith(f"/pulls/{PR_NUMBER}/reviews")
+                    and not self._rate_limited_once
+                ):
+                    self._rate_limited_once = True
+                    return (
+                        429,
+                        {"retry-after": "1"},
+                        {"message": "secondary rate limit"},
+                    )
+                return super().request(method, path, **kwargs)
+
+        runner_neg = V6PilotRunner(
+            coordinator=V6CoordinatorClient(
+                base_url="https://coordinator.example",
+                oidc_token_provider=lambda: "oidc.jwt.neg",
+                opener=coord_neg.opener,
+                clock=lambda: now,
+            ),
+            workflow_token_transport=_ScriptedTransport(pr_neg.handle_wf),
+            app_transport_factory=lambda _grant: _RateLimitOnceTransport(
+                pr_neg.handle_app
+            ),
+            clock=lambda: now,
+            sleeper=lambda _sec: None,
+            broker_fence_verifier=lambda _proof: {
+                "repository_id": REPO_ID,
+                "pull_request": PR_NUMBER,
+                "pr_head_sha": HEAD_A,
+                "pr_state": "open",
+                "active_writer_epoch": coord_neg.lease_epoch,
+                "active_run_id": 5093,
+                "active_run_attempt": 1,
+                "run_status": "in_progress",
+                "verified_by_broker": True,
+            },
+        )
+        out_neg = runner_neg.run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="v6:1:1:rescan:7003",
+                event=GitHubEventKind.ISSUE_COMMENT,
+                run_id=5093,
+                run_attempt=1,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+                workflow_operation=WorkflowOperation(
+                    HEAD_A,
+                    "review",
+                    lambda: None,
+                    review_remaining=False,
+                    full_rescan=True,
+                ),
+                initial_result_loader=lambda: (
+                    _make_unresolved(
+                        operation_id="v6:1:1:rescan:7003"
+                    ).findings_payload,
+                    (),
+                ),
+                pre_publish_head_verifier=_fail_after_dispatch,
+            )
+        )
+        self.assertEqual(out_neg.status, "hold")
+        self.assertEqual(out_neg.diagnostic, "lost_write_outcome_unverified")
+        neg_proofs = [
+            rec
+            for c in pr_neg.comments
+            for rec in extract_v6_record_markers(c["body"], strict=True)
+            if isinstance(rec, NonSubmissionProofRecord)
+        ]
+        self.assertEqual(neg_proofs, [])
+
+    def test_workflow_event_transient_5xx_retries_while_403_fails_closed(self) -> None:
+        from unittest import mock
+
+        from review_sensei_github.v6_workflow_event import (
+            resolve_workflow_event,
+        )
+
+        from review_sensei.errors import ReviewInputError
+
+        class _StubHttp:
+            def __init__(self, responses: dict[str, list[tuple[int, Any]]]) -> None:
+                self.responses = responses
+                self.calls: list[str] = []
+
+            def repository_path(self, repo: str, suffix: str) -> str:
+                return f"/repos/{repo}{suffix}"
+
+            def request(
+                self, _method: str, path: str, *, token: str
+            ) -> tuple[int, Any]:
+                self.calls.append(path)
+                queue = self.responses[path]
+                return queue.pop(0) if len(queue) > 1 else queue[0]
+
+        pr_payload = {
+            "number": PR_NUMBER,
+            "state": "open",
+            "draft": False,
+            "head": {
+                "sha": HEAD_A,
+                "repo": {"id": REPO_ID, "full_name": f"{OWNER}/{REPO}", "fork": False},
+            },
+            "base": {
+                "sha": "c" * 40,
+                "repo": {"id": REPO_ID, "full_name": f"{OWNER}/{REPO}", "fork": False},
+            },
+        }
+        event_payload = {
+            "repository": {
+                "full_name": f"{OWNER}/{REPO}",
+                "id": REPO_ID,
+                "fork": False,
+                "default_branch": "main",
+            },
+            "sender": {"type": "User", "id": 9001, "login": "maintainer"},
+            "inputs": {"pull_request_number": str(PR_NUMBER), "operation": "review"},
+        }
+        http_retry = _StubHttp(
+            {
+                f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}": [
+                    (503, {"message": "upstream"}),
+                    (200, pr_payload),
+                ],
+                f"/repos/{OWNER}/{REPO}/collaborators/maintainer/permission": [
+                    (502, {"message": "bad gateway"}),
+                    (200, {"permission": "maintain", "user": {"id": 9001}}),
+                ],
+            }
+        )
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "GITHUB_ACTOR": "maintainer",
+                    "GITHUB_ACTOR_ID": "9001",
+                    "GITHUB_TRIGGERING_ACTOR": "maintainer",
+                },
+            ),
+            mock.patch(
+                "review_sensei_github.v6_workflow_event._TRANSIENT_RETRY_SLEEP"
+            ) as sleep_mock,
+        ):
+            op = resolve_workflow_event(
+                event=GitHubEventKind.WORKFLOW_DISPATCH,
+                payload=event_payload,
+                repository=f"{OWNER}/{REPO}",
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                expected_head=HEAD_A,
+                ref="refs/heads/main",
+                http=http_retry,  # type: ignore[arg-type]
+                token="tok",
+            )
+            op.verify()
+        self.assertEqual(op.head_sha, HEAD_A)
+        self.assertEqual(sleep_mock.call_count, 2)
+
+        http_403 = _StubHttp(
+            {
+                f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}": [(200, pr_payload)],
+                f"/repos/{OWNER}/{REPO}/collaborators/maintainer/permission": [
+                    (403, {"message": "denied"})
+                ],
+            }
+        )
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "GITHUB_ACTOR": "maintainer",
+                    "GITHUB_ACTOR_ID": "9001",
+                    "GITHUB_TRIGGERING_ACTOR": "maintainer",
+                },
+            ),
+            mock.patch(
+                "review_sensei_github.v6_workflow_event._TRANSIENT_RETRY_SLEEP"
+            ) as sleep_403,
+        ):
+            with self.assertRaises(ReviewInputError) as exc_ctx:
+                resolve_workflow_event(
+                    event=GitHubEventKind.WORKFLOW_DISPATCH,
+                    payload=event_payload,
+                    repository=f"{OWNER}/{REPO}",
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    expected_head=HEAD_A,
+                    ref="refs/heads/main",
+                    http=http_403,  # type: ignore[arg-type]
+                    token="tok",
+                )
+        self.assertEqual(
+            exc_ctx.exception.diagnostic, "v6_rescan_permission_unverified"
+        )
+        sleep_403.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
