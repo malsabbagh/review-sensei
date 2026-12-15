@@ -1047,6 +1047,7 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                     batch_outputs=collected.batch_outputs,
                     completion_receipts=collected.receipts,
                     intents=collected.intents,
+                    unresolved_results=unresolved_results,
                 )
             except ReviewInputError as exc:
                 return (
