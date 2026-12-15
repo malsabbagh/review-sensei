@@ -320,10 +320,6 @@ def coverage_approval_state(coverage: CoverageManifest | None) -> str:
     return coverage.approval_state()
 
 
-def file_coverage_map(coverage: CoverageManifest) -> dict[str, FileCoverage]:
-    return {entry.path: entry for entry in coverage.files}
-
-
 __all__ = [
     "COVERAGE_OUTCOMES",
     "COVERAGE_REASONS",
@@ -332,7 +328,6 @@ __all__ = [
     "HunkCoverage",
     "PUBLIC_SCHEMA_VERSION",
     "coverage_approval_state",
-    "file_coverage_map",
 ]
 
 

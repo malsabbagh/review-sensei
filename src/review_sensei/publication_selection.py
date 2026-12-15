@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Mapping, cast
 
 from .bounded_evidence import canonical_bytes
@@ -20,7 +20,6 @@ from .models import ReviewComment
 from .validation import DEFAULT_REVIEW_LIMITS
 
 if TYPE_CHECKING:
-    from .convergence import ReviewConvergencePolicy
     from .models import ReviewResult
 
 _DIGEST = re.compile(r"[a-f0-9]{64}")
@@ -442,129 +441,6 @@ class PublicationSelectionHandoff:
                 != action.comment_sha256
             ):
                 raise ReviewInputError("publication selection action binding changed")
-
-
-def freeze_publication_selection(
-    source: ReviewResult,
-    *,
-    candidates: tuple[PublicationCandidate, ...],
-    slots: tuple[PublishedSlot, ...],
-    max_active_findings: int,
-    policy: ReviewConvergencePolicy,
-) -> ReviewResult:
-    """Freeze an inactive deterministic plan before accepted-result retention.
-
-    No caller, default cap, census, network read or native writer is enabled by
-    this seam. The original source and trusted criteria remain necessary for
-    independent validation; the document cannot manufacture that provenance.
-    """
-    from .convergence import ReviewConvergencePolicy
-    from .models import ReviewResult
-    from .review_verdict import project_review_comments
-
-    if (
-        not isinstance(source, ReviewResult)
-        or not isinstance(policy, ReviewConvergencePolicy)
-        or source.review_verdict is None
-        or source.publication_selection is not None
-        or (
-            source.transaction is not None
-            and source.transaction.result_sha256 is not None
-        )
-    ):
-        raise ReviewInputError(
-            "publication selection requires an unsealed admitted source"
-        )
-    source.review_verdict.require_policy(policy)
-    plan = select_publication(
-        candidates, slots=slots, max_active_findings=max_active_findings
-    )
-    if sorted(canonical_bytes(row.comment.to_dict()) for row in candidates) != sorted(
-        canonical_bytes(comment.to_dict()) for comment in source.comments
-    ) or any(row.comment not in source.comments for row in candidates):
-        raise ReviewInputError(
-            "publication candidates must cover the admitted source exactly"
-        )
-    selected = project_review_comments(
-        source, tuple(item.candidate.comment for item in plan.selected), policy=policy
-    )
-    by_target = {slot.target: slot for slot in slots}
-    actions = []
-    for item in plan.selected:
-        target = (
-            by_target.get(item.candidate.existing_target)
-            if item.candidate.existing_target is not None
-            else None
-        )
-        actions.append(
-            PublicationAction(
-                instance=item.candidate.instance,
-                comment_sha256=hashlib.sha256(
-                    canonical_bytes(item.candidate.comment.to_dict())
-                ).hexdigest(),
-                action="create"
-                if target is None
-                else "reuse"
-                if target.state == "active"
-                else "reopen",
-                consumes_slot=item.consumes_slot,
-                existing_target=target.target if target else None,
-                target_state=target.state if target else None,
-                target_proof_sha256=target.proof_sha256 if target else None,
-            )
-        )
-    handoff = PublicationSelectionHandoff(
-        source.content_digest(),
-        selected.content_digest(),
-        policy.digest(),
-        hashlib.sha256(
-            canonical_bytes(
-                sorted(
-                    (
-                        {
-                            "comment_sha256": hashlib.sha256(
-                                canonical_bytes(row.comment.to_dict())
-                            ).hexdigest(),
-                            "instance": row.instance,
-                            "required": row.required,
-                            "impact": row.impact,
-                            "evidence": row.evidence,
-                            "existing_target": row.existing_target,
-                        }
-                        for row in candidates
-                    ),
-                    key=lambda row: canonical_bytes(row),
-                )
-            )
-        ).hexdigest(),
-        plan.occupancy_sha256,
-        max_active_findings,
-        tuple(actions),
-    )
-    handoff.require_occupancy(slots)
-    return replace(selected, publication_selection=handoff)
-
-
-def validate_publication_selection_source(
-    source: ReviewResult,
-    handoff: PublicationSelectionHandoff,
-    *,
-    candidates: tuple[PublicationCandidate, ...],
-    slots: tuple[PublishedSlot, ...],
-    policy: ReviewConvergencePolicy,
-) -> None:
-    """Compare independent original source/criteria with the frozen intent."""
-    if type(handoff) is not PublicationSelectionHandoff:
-        raise ReviewInputError("publication selection handoff is invalid")
-    expected = freeze_publication_selection(
-        source,
-        candidates=candidates,
-        slots=slots,
-        max_active_findings=handoff.max_active_findings,
-        policy=policy,
-    )
-    if expected.publication_selection != handoff:
-        raise ReviewInputError("publication selection source or criteria changed")
 
 
 from review_sensei.source_registry import seal_module as _seal_original_source  # noqa: E402

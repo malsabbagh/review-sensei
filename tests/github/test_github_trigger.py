@@ -644,9 +644,19 @@ class InlineCallerResolverTests(unittest.TestCase):
                 )
 
     def test_standalone_trigger_script_does_not_require_package_dependencies(self):
-        resolver = ROOT / "src" / "review_sensei" / "hosting" / "github" / "trigger.py"
+        resolver = (
+            ROOT
+            / "packages"
+            / "python"
+            / "review-sensei-github"
+            / "src"
+            / "review_sensei_github"
+            / "trigger.py"
+        )
         environment = os.environ.copy()
-        environment["PYTHONPATH"] = str(ROOT / "src")
+        environment["PYTHONPATH"] = str(
+            ROOT / "packages" / "python" / "review-sensei-github" / "src"
+        )
         result = subprocess.run(
             [sys.executable, str(resolver), "--help"],
             cwd=ROOT,

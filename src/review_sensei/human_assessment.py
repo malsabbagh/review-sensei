@@ -557,66 +557,6 @@ class PendingHumanReview:
 
 
 @dataclass(frozen=True)
-class HumanInventoryResolution:
-    """Compact resolution state bound to immutable complete inventory evidence.
-
-    A digest is an integrity binding, not actor or decision authentication.
-    Storage/operation receipts must supply that independent authority. This
-    type cannot make unknown IDs resolve or transfer state to another inventory.
-    """
-
-    inventory_digest: str
-    resolved: tuple[str, ...] = ()
-
-    def __post_init__(self) -> None:
-        if not _hex(self.inventory_digest, 64):
-            raise ReviewInputError("human resolution inventory digest is invalid")
-        if (
-            not isinstance(self.resolved, tuple)
-            or len(self.resolved) > MAX_HUMAN_INVENTORY_FINDINGS
-            or any(not _hex(item, 64) for item in self.resolved)
-            or len(set(self.resolved)) != len(self.resolved)
-        ):
-            raise ReviewInputError("human resolution identities are invalid")
-        if len(canonical_bytes(self.to_dict())) > MAX_HUMAN_REVIEW_BYTES:
-            raise ReviewInputError(
-                "human resolution state exceeds the configured size limit"
-            )
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "schema_version": "1",
-            "inventory_digest": self.inventory_digest,
-            "resolved": sorted(self.resolved),
-        }
-
-    @classmethod
-    def from_dict(cls, value: object) -> HumanInventoryResolution:
-        if (
-            not isinstance(value, dict)
-            or set(value) != {"schema_version", "inventory_digest", "resolved"}
-            or value["schema_version"] != "1"
-            or not isinstance(value["resolved"], list)
-        ):
-            raise ReviewInputError("human resolution fields are invalid")
-        return cls(value["inventory_digest"], tuple(value["resolved"]))
-
-    @classmethod
-    def from_inventory(cls, inventory: PendingHumanReview) -> HumanInventoryResolution:
-        return cls(inventory.inventory_digest, tuple(sorted(inventory.resolved)))
-
-    def restore(self, inventory: PendingHumanReview) -> PendingHumanReview:
-        if (
-            inventory.inventory_digest != self.inventory_digest
-            or not set(self.resolved)
-            <= {item.fingerprint for item in inventory.findings}
-            or not set(inventory.resolved) <= set(self.resolved)
-        ):
-            raise ReviewInputError("human resolution inventory authority conflicts")
-        return replace(inventory, resolved=tuple(sorted(self.resolved)))
-
-
-@dataclass(frozen=True)
 class HumanAssessmentDecision:
     fingerprint: str
     decision: str

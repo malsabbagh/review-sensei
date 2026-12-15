@@ -13,12 +13,12 @@ from typing import Any
 from unittest import mock
 
 from review_sensei_github.checks import REVIEW_CHECK_EXTERNAL_ID, REVIEW_CHECK_NAME
-from review_sensei_github.publication import finding_marker
 from review_sensei_github.v6_credential_matrix import (
     WORKFLOW_READ_ONLY_SCOPES,
     GitHubEventKind,
     RepositoryVisibility,
 )
+from review_sensei_github.v6_finding_markers import finding_marker
 from review_sensei_github.v6_fresh_analysis import (
     V6_FINDING_CLASSIFICATION,
     _review_result_to_unresolved_payload,

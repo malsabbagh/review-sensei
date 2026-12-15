@@ -2,29 +2,15 @@
 
 from __future__ import annotations
 
-import base64
-import hashlib
-from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Mapping
+from typing import Any, Mapping
 
-from review_sensei.bounded_evidence import canonical_bytes
 from review_sensei.coverage import coverage_approval_state
 from review_sensei.errors import ReviewInputError
-from review_sensei.human_assessment import HumanInventoryResolution, PendingHumanReview
+from review_sensei.human_assessment import PendingHumanReview
 from review_sensei.models import ReviewResult
 from review_sensei.review_verdict import ReviewVerdict
 from review_sensei.schemas import validate_public_document
-
-if TYPE_CHECKING:
-    from .default_human_inventory import HumanInventoryReference
-    from .eligibility_parts import (
-        PartitionedEligibilityContext,
-        PartitionedEligibilityRoot,
-        PartitionReader,
-        VisibleReader,
-    )
-    from .native_union import NativeUnionReader, NativeUnionReceipt
 
 APPROVAL_ELIGIBILITY_SCHEMA_VERSION = "1"
 APPROVAL_FACTS_SCHEMA_VERSION = "2"
@@ -276,11 +262,11 @@ class ReviewApprovalEligibility:
     result_digest: str
     facts: ApprovalFacts
     human_review: PendingHumanReview | None = None
-    partitioned_root: PartitionedEligibilityRoot | None = None
-    human_inventory_reference: HumanInventoryReference | None = None
+    partitioned_root: Any = None
+    human_inventory_reference: Any = None
     historical_assessments: dict[str, Any] | None = None
     quarantine_assessments: dict[str, Any] | None = None
-    native_union: NativeUnionReceipt | None = None
+    native_union: Any = None
 
     @property
     def fresh_human_pending(self) -> bool:
@@ -348,46 +334,16 @@ class ReviewApprovalEligibility:
         )
 
     def to_dict(self) -> dict[str, object]:
-        if self.native_union is not None:
-            from .native_union import NativeUnionReceipt
-
-            if (
-                type(self.native_union) is not NativeUnionReceipt
-                or self.native_union.head_sha != self.head_sha
-                or self.native_union.result_digest != self.result_digest
-            ):
-                raise ReviewInputError("native union eligibility identity conflicts")
-            return {
-                "schema_version": "8",
-                "current": replace(self, native_union=None).to_dict(),
-                "native_union": self.native_union.to_document(),
-            }
-        if self.quarantine_assessments is not None:
-            from review_sensei.quarantine_assessments import validate_view
-
-            view = validate_view(self.quarantine_assessments)
-            if view["fresh_human_pending"] != self.fresh_human_pending:
-                raise ReviewInputError("quarantine fresh assessment facts conflict")
-            if self.facts.has_human_adjudication_findings != (
-                self.fresh_human_pending or self.carried_assessment_pending
-            ):
-                raise ReviewInputError("quarantine combined assessment facts conflict")
-            current = replace(
-                self,
-                quarantine_assessments=None,
-                facts=replace(
-                    self.facts,
-                    has_human_adjudication_findings=(
-                        view["fresh_human_pending"]
-                        or bool((self.historical_assessments or {}).get("pending"))
-                    ),
-                ),
-            )
-            return {
-                "schema_version": "7",
-                "current": current.to_dict(),
-                "quarantine_assessments": view,
-            }
+        for retired_field in (
+            "native_union",
+            "quarantine_assessments",
+            "human_inventory_reference",
+            "partitioned_root",
+        ):
+            if getattr(self, retired_field) is not None:
+                raise ReviewInputError(
+                    f"retired approval eligibility field is unsupported: {retired_field}"
+                )
         if self.historical_assessments is not None:
             from review_sensei.historical_assessments import validate_view
 
@@ -411,10 +367,6 @@ class ReviewApprovalEligibility:
                 "current": current.to_dict(),
                 "historical_assessments": hold,
             }
-        if self.human_inventory_reference is not None:
-            return self._referenced_document()
-        if self.partitioned_root is not None:
-            return self.partitioned_root.to_document(self)
         value: dict[str, object] = {
             "schema_version": APPROVAL_ELIGIBILITY_SCHEMA_VERSION,
             "head_sha": self.head_sha,
@@ -430,145 +382,24 @@ class ReviewApprovalEligibility:
                 value["schema_version"] = APPROVAL_ELIGIBILITY_CROSS_FILE_VERSION
         return value
 
-    def _referenced_document(self) -> dict[str, object]:
-        from .default_human_inventory import HumanInventoryReference
-
-        reference = self.human_inventory_reference
-        inventory = self.human_review
-        if (
-            not isinstance(reference, HumanInventoryReference)
-            or not isinstance(inventory, PendingHumanReview)
-            or self.partitioned_root is not None
-            or self.facts.has_human_adjudication_findings != bool(inventory.pending)
-        ):
-            raise ReviewInputError("human inventory reference eligibility conflicts")
-        _validate_eligibility_identity(self.head_sha, self.result_digest)
-        value: dict[str, object] = {
-            "schema_version": DEFAULT_HUMAN_ELIGIBILITY_VERSION,
-            "head_sha": self.head_sha,
-            "result_digest": self.result_digest,
-            "facts": self.facts.to_dict(),
-            "human_inventory_reference": reference.to_dict(),
-            "human_resolution": HumanInventoryResolution.from_inventory(
-                inventory
-            ).to_dict(),
-        }
-        validate_public_document(value, "eligibility-v5")
-        # The initial marker must support every future resolved full ID. This
-        # bounds the complete marker; the publisher also reserves surrounding
-        # visible prose, finding index and lifecycle framing before any write.
-        maximum = dict(
-            value,
-            human_resolution=HumanInventoryResolution(
-                inventory.inventory_digest,
-                tuple(item.fingerprint for item in inventory.findings),
-            ).to_dict(),
-            facts=replace(self.facts, has_human_adjudication_findings=False).to_dict(),
-        )
-        wire = canonical_bytes(maximum)
-        marker_bytes = (
-            len(_ELIGIBILITY_MARKER_PREFIX)
-            + 1
-            + len(base64.urlsafe_b64encode(wire))
-            + len(" -->")
-        )
-        if (
-            len(wire) > MAX_REFERENCED_ELIGIBILITY_BYTES
-            or marker_bytes > _MAX_ELIGIBILITY_MARKER_BYTES
-        ):
-            raise ReviewInputError(
-                "human inventory eligibility exceeds future capacity"
-            )
-        return value
-
     @classmethod
     def from_dict(
         cls,
         value: object,
         *,
-        human_inventory_reader: Callable[[HumanInventoryReference], PendingHumanReview]
-        | None = None,
-        partition_reader: PartitionReader | None = None,
-        expected_context: PartitionedEligibilityContext | None = None,
-        visible_reader: VisibleReader | None = None,
-        native_union_reader: NativeUnionReader | None = None,
+        human_inventory_reader: Any = None,
+        partition_reader: Any = None,
+        expected_context: Any = None,
+        visible_reader: Any = None,
+        native_union_reader: Any = None,
     ) -> "ReviewApprovalEligibility":
-        if isinstance(value, Mapping) and value.get("schema_version") == "8":
-            from .native_union import NativeUnionReceipt
-
-            if (
-                set(value) != {"schema_version", "current", "native_union"}
-                or not isinstance(value["current"], Mapping)
-                or value["current"].get("schema_version")
-                not in {"1", "2.0", "3", "4", "5", "6", "7"}
-            ):
-                raise ReviewInputError("native union eligibility envelope is invalid")
-            validate_public_document(value, "eligibility-v8")
-            receipt = NativeUnionReceipt.from_document(value["native_union"])
-            current = cls.from_dict(
-                value["current"],
-                human_inventory_reader=human_inventory_reader,
-                partition_reader=partition_reader,
-                expected_context=expected_context,
-                visible_reader=visible_reader,
-            )
-            if (
-                receipt.head_sha != current.head_sha
-                or receipt.result_digest != current.result_digest
-                or native_union_reader is None
-            ):
-                raise ReviewInputError(
-                    "native union requires its complete scoped reader"
-                )
-            from review_sensei.bounded_evidence import canonical_bytes
-
-            receipt.require_evidence(
-                native_union_reader(receipt),
-                document_sha256=hashlib.sha256(canonical_bytes(value)).hexdigest(),
-            )
-            return replace(current, native_union=receipt)
-        if isinstance(value, Mapping) and value.get("schema_version") == "7":
-            from review_sensei.quarantine_assessments import validate_view
-
-            if (
-                set(value) != {"schema_version", "current", "quarantine_assessments"}
-                or not isinstance(value["current"], Mapping)
-                or value["current"].get("schema_version")
-                not in {"1", "2.0", "3", "4", "5", "6"}
-            ):
-                raise ReviewInputError("quarantine eligibility envelope is invalid")
-            validate_public_document(value, "eligibility-v7")
-            view = validate_view(value["quarantine_assessments"])
-            current = cls.from_dict(
-                value["current"],
-                human_inventory_reader=human_inventory_reader,
-                partition_reader=partition_reader,
-                expected_context=expected_context,
-                visible_reader=visible_reader,
-            )
-            if current.fresh_human_pending != view["fresh_human_pending"]:
-                raise ReviewInputError("quarantine fresh assessment facts conflict")
-            combined = replace(
-                current,
-                quarantine_assessments=view,
-                facts=replace(
-                    current.facts,
-                    has_human_adjudication_findings=(
-                        current.facts.has_human_adjudication_findings
-                        or bool(view["pending"])
-                    ),
-                ),
-            )
-            combined.to_dict()
-            return combined
         if isinstance(value, Mapping) and value.get("schema_version") == "6":
             from review_sensei.historical_assessments import validate_view
 
             if (
                 set(value) != {"schema_version", "current", "historical_assessments"}
                 or not isinstance(value["current"], Mapping)
-                or value["current"].get("schema_version")
-                not in {"1", "2.0", "3", "4", "5"}
+                or value["current"].get("schema_version") not in {"1", "2.0", "3"}
             ):
                 raise ReviewInputError(
                     "historical assessment eligibility envelope is invalid"
@@ -596,22 +427,6 @@ class ReviewApprovalEligibility:
                         hold["fresh_human_pending"] or bool(hold["pending"])
                     ),
                 ),
-            )
-        if (
-            isinstance(value, Mapping)
-            and value.get("schema_version") == DEFAULT_HUMAN_ELIGIBILITY_VERSION
-        ):
-            return cls._from_referenced_document(
-                value, human_inventory_reader=human_inventory_reader
-            )
-        if isinstance(value, Mapping) and value.get("schema_version") == "4":
-            from .eligibility_parts import parse_partitioned_eligibility
-
-            return parse_partitioned_eligibility(
-                value,
-                partition_reader=partition_reader,
-                expected_context=expected_context,
-                visible_reader=visible_reader,
             )
         if not isinstance(value, Mapping):
             raise ReviewInputError("approval eligibility must be an object")
@@ -663,53 +478,6 @@ class ReviewApprovalEligibility:
             facts=facts,
             human_review=human_review,
         )
-
-    @classmethod
-    def _from_referenced_document(
-        cls,
-        value: Mapping[str, object],
-        *,
-        human_inventory_reader: Callable[[HumanInventoryReference], PendingHumanReview]
-        | None,
-    ) -> ReviewApprovalEligibility:
-        if set(value) != {
-            "schema_version",
-            "head_sha",
-            "result_digest",
-            "facts",
-            "human_inventory_reference",
-            "human_resolution",
-        }:
-            raise ReviewInputError("human inventory eligibility fields are invalid")
-        if human_inventory_reader is None:
-            raise ReviewInputError(
-                "human inventory eligibility requires a trusted reader"
-            )
-        from .default_human_inventory import HumanInventoryReference
-
-        head_sha, result_digest = value["head_sha"], value["result_digest"]
-        _validate_eligibility_identity(head_sha, result_digest)
-        assert isinstance(head_sha, str) and isinstance(result_digest, str)
-        reference = HumanInventoryReference.from_dict(
-            value["human_inventory_reference"]
-        )
-        resolution = HumanInventoryResolution.from_dict(value["human_resolution"])
-        facts = ApprovalFacts.from_dict(value["facts"])
-        validate_public_document(value, "eligibility-v5")
-        inventory = human_inventory_reader(reference)
-        if not isinstance(inventory, PendingHumanReview):
-            raise ReviewInputError("human inventory reader returned invalid inventory")
-        restored = resolution.restore(inventory)
-        eligibility = cls(
-            head_sha=head_sha,
-            result_digest=result_digest,
-            facts=facts,
-            human_review=restored,
-            human_inventory_reference=reference,
-        )
-        # Includes pending/facts agreement and the full future resolution budget.
-        eligibility.to_dict()
-        return eligibility
 
     def evaluate(
         self,
@@ -794,7 +562,7 @@ def approval_eligibility_from_result(
 ) -> ReviewApprovalEligibility:
     """Build the persisted eligibility document for one published review."""
 
-    from .publication import review_result_digest
+    from .v6_finding_markers import review_result_digest
 
     eligibility = ReviewApprovalEligibility(
         head_sha=head_sha,

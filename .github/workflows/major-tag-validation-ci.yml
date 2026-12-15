@@ -11,11 +11,9 @@ on:
       - "scripts/major_tag_checkout.sh"
       - "scripts/pypi_channel_publication.py"
       - "scripts/dispatch_major_tag_validation.py"
-      - "scripts/qualify_v5_candidate.py"
       - "scripts/qualify_v6_*.py"
       - ".github/workflows/review-sensei-v6.yml"
       - ".github/workflows/review-sensei-review.yml"
-      - "tests/workflows_and_release/test_v5_candidate.py"
       - "scripts/qualify_published_cli.py"
       - "tests/workflows_and_release/test_major_tag_validation.py"
       - "tests/workflows_and_release/test_v6_channel_qualification.py"
@@ -36,11 +34,9 @@ on:
       - "scripts/major_tag_checkout.sh"
       - "scripts/pypi_channel_publication.py"
       - "scripts/dispatch_major_tag_validation.py"
-      - "scripts/qualify_v5_candidate.py"
       - "scripts/qualify_v6_*.py"
       - ".github/workflows/review-sensei-v6.yml"
       - ".github/workflows/review-sensei-review.yml"
-      - "tests/workflows_and_release/test_v5_candidate.py"
       - "scripts/qualify_published_cli.py"
       - "tests/workflows_and_release/test_major_tag_validation.py"
       - "tests/workflows_and_release/test_v6_channel_qualification.py"
@@ -76,7 +72,6 @@ jobs:
           python -m unittest discover -s tests -p test_major_tag_validation.py
           python -m unittest discover -s tests -p test_v6_channel_qualification.py
           python -m unittest discover -s tests -p test_v6_stable_canary.py
-          python -m unittest discover -s tests -p test_v5_candidate.py
           python -m unittest discover -s tests -p test_pypi_channel_publication.py
           python -m unittest discover -s tests/published_cli -p test_bootstrap.py
       - name: Run the actual isolated installed-CLI harness against its immutable baseline

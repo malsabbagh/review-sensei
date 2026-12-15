@@ -354,12 +354,6 @@ from ..errors import (
 from ..errors import (
     GitHubResponseTooLargeError as GitHubResponseTooLargeError,
 )
-from ..publication import (
-    finding_instance_marker as finding_instance_marker,
-)
-from ..publication import (
-    finding_marker as finding_marker,
-)
 from ..v6_batch_progress import (
     BatchProgress as BatchProgress,
 )
@@ -446,6 +440,12 @@ from ..v6_finding_history import (
 )
 from ..v6_finding_history import (
     verified_diff_renames as verified_diff_renames,
+)
+from ..v6_finding_markers import (
+    finding_instance_marker as finding_instance_marker,
+)
+from ..v6_finding_markers import (
+    finding_marker as finding_marker,
 )
 from ..v6_finding_targets import (
     FindingTarget as FindingTarget,

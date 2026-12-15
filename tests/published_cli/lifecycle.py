@@ -15,52 +15,27 @@ from contextlib import contextmanager
 from pathlib import Path
 
 CONTRACTS = (
-    "test_approval_lifecycle_contract",
     "test_local_review_contract",
     "test_baseline_recovery_contract",
     "test_provider_deadline_contract",
     "test_conversation_deadline_contract",
     "test_provider_common_flow_contract",
     "test_openrouter_cli_contract",
-    "test_large_public_lifecycle_contract",
-    "test_public_feedback_continuation_contract",
-    "test_original_operation_context_contract",
-    "test_broker_dispatch_control_contract",
-    "test_initial_assessment_tail_contract",
-    "test_rich_public_writer_contract",
-    "test_rich_feedback_contract",
     "test_openrouter_metadata_contract",
-    "test_default_publication_recovery_contract",
-    "test_default_human_inventory_contract",
-    "test_override_metadata_contract",
-    "test_hosted_history_readers_contract",
-    "test_hosted_history_independent_contract",
-    "test_hosted_graphql_qualification",
-    "test_openrouter_runtime_qualification_contract",
 )
 
 
 # The heaviest installed contracts otherwise start at the end of the queue.
 # This only controls dispatch, never discovery order, membership or receipts.
 _LONG_CONTRACTS = (
-    "test_rich_feedback_contract",
-    "test_default_human_inventory_contract",
-    "test_override_metadata_contract",
-    "test_default_publication_recovery_contract",
     "test_provider_deadline_contract",
-    "test_initial_assessment_tail_contract",
+    "test_conversation_deadline_contract",
 )
 
-# Python 3.11 lacks per-code sys.monitoring. The override journeys are its
-# longest group, so starting them third can leave a late serial tail.
+# Python 3.11 lacks per-code sys.monitoring. The deadline contracts stay first.
 _PY311_LONG_CONTRACTS = (
-    "test_override_metadata_contract",
-    "test_rich_feedback_contract",
-    "test_default_human_inventory_contract",
+    "test_conversation_deadline_contract",
     "test_provider_deadline_contract",
-    "test_hosted_history_readers_contract",
-    "test_default_publication_recovery_contract",
-    "test_initial_assessment_tail_contract",
 )
 
 

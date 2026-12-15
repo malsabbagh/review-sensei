@@ -15,12 +15,6 @@
     ],
     "workflow_references": [
       {
-        "name": "Reusable runner",
-        "path": ".github/workflows/review-sensei-run.yml",
-        "ref": "v5",
-        "notes": "Public setup-v5 callers pin this reusable workflow through the operator-managed v5 tag."
-      },
-      {
         "name": "Reusable v6 runner",
         "path": ".github/workflows/review-sensei-v6.yml",
         "ref": "v6",

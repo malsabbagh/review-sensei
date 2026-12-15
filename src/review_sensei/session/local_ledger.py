@@ -11,19 +11,17 @@ import stat
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence, cast
+from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 from ..bounded_evidence import (
     INLINE_ENCODING,
     MAX_PART_BYTES,
     MAX_PART_READS,
     PARTITION_ENCODING,
-    ActivationTailPlan,
     AuthenticatedPart,
     EvidenceReadBudget,
     EvidenceTailTicket,
     NonResumableActivationError,
-    TailDispatch,
     _operation_witness_matches,
     canonical_bytes,
     partition_evidence,
@@ -35,28 +33,11 @@ from ..convergence import (
     MAX_FAILED_ATTEMPTS,
 )
 from ..errors import ReviewInputError
-from ..history_association import (
-    HistoryAssociation,
-    associate_history,
-    read_associated_history,
-)
 from ..models import ReviewResult, ReviewTransaction
 from .dispositions_and_queue import (
-    _disposition_page_ids,
-    _history_extra_ids,
-    _history_legacy_write_guard,
-    _history_preserve_sources,
-    _remember_disposition_pages,
-    _seal_tail_accounting,
     _tail_attempt_scope,
-    _tail_operation_binding,
-    _tail_part_ids,
-    _tail_plan_scope,
     _validate_queue_retention,
-    _validate_tail_draft,
-    authenticated_snapshot_preview_parts,
     read_session_assessment_queue,
-    read_session_dispositions,
 )
 from .record import (
     SessionIdentity,
@@ -115,8 +96,6 @@ class LocalSessionLedger:
         *,
         evidence_budget: EvidenceReadBudget | None = None,
         enable_partition_writes: bool = False,
-        enable_history_graph: bool = False,
-        enable_disposition_snapshot_writes: bool = False,
         enable_finding_lifecycle_writes: bool = False,
     ) -> None:
         if not isinstance(root, Path):
@@ -127,11 +106,7 @@ class LocalSessionLedger:
         self.evidence_budget = evidence_budget or EvidenceReadBudget()
         self._explicit_evidence_budget = evidence_budget is not None
         self.enable_partition_writes = enable_partition_writes
-        self.enable_history_graph = enable_history_graph
-        self.enable_disposition_snapshot_writes = enable_disposition_snapshot_writes
         self.enable_finding_lifecycle_writes = enable_finding_lifecycle_writes
-        self._history_documents: dict[str, bytes] = {}
-        self._history_associations: dict[object, Any] = {}
         self._shared_control_budget = evidence_budget is not None
         self._activation_ticket: EvidenceTailTicket | None = None
         self._activation_identity: SessionIdentity | None = None
@@ -146,7 +121,6 @@ class LocalSessionLedger:
         return (
             self._shared_control_budget
             or self.enable_partition_writes
-            or self.enable_disposition_snapshot_writes
             or self.enable_finding_lifecycle_writes
         )
 
@@ -168,7 +142,6 @@ class LocalSessionLedger:
         if (
             "finding_lifecycle" in document
             or "assessment_queue" in document
-            or "disposition_snapshot" in document
             or (
                 isinstance(baseline, Mapping)
                 and baseline.get("encoding") == PARTITION_ENCODING
@@ -194,110 +167,6 @@ class LocalSessionLedger:
     @staticmethod
     def evidence_producer() -> str:
         return "local-ledger"
-
-    def _history_load(
-        self,
-        identity: SessionIdentity,
-        *,
-        max_scan_pages: int | None,
-        now: datetime | None,
-    ) -> tuple[SessionRecord | None, object]:
-        if max_scan_pages is not None:
-            raise ReviewInputError(
-                "local history reader does not accept remote scan scope"
-            )
-        # Read-only authority may outlive execution deadlines; it never admits a mutation.
-        document = self._read_document(self._path(identity), fence=True)
-        if document is None:
-            raise ReviewInputError("history current root is missing")
-        record = _facade().SessionRecord.from_dict(document)
-        if (record.repository, record.repository_id, record.pull_request) != (
-            identity.repository,
-            identity.repository_id,
-            identity.pull_request,
-        ):
-            raise ReviewInputError("history root identity differs")
-        read_session_baseline(self, record)
-        read_session_dispositions(self, record)
-        return record, read_session_assessment_queue(self, record)
-
-    @staticmethod
-    def _history_head(identity: SessionIdentity, binding: Mapping[str, object]) -> None:
-        # Local caller supplies the trusted immutable Git snapshot context.
-        if (
-            binding.get("repository") != identity.repository
-            or binding.get("pull_request") != identity.pull_request
-        ):
-            raise ReviewInputError("history trusted local snapshot differs")
-
-    def associate_assessment_history(
-        self,
-        identity: SessionIdentity,
-        *,
-        expected_binding: Mapping[str, object],
-        expected_root_sha256: str,
-        expected_generation: int,
-        now: datetime | None = None,
-    ) -> HistoryAssociation:
-        return associate_history(
-            self,
-            identity,
-            expected_binding=expected_binding,
-            expected_root_sha256=expected_root_sha256,
-            expected_generation=expected_generation,
-            now=now,
-        )
-
-    def read_associated_history(
-        self,
-        proof: HistoryAssociation,
-        *,
-        source_digest: str,
-        operation_id: str,
-        now: datetime | None = None,
-    ) -> object:
-        return read_associated_history(
-            self, proof, source_digest=source_digest, operation_id=operation_id, now=now
-        )
-
-    def snapshot_preview_parts(
-        self, identity: SessionIdentity, record: SessionRecord
-    ) -> dict[str, AuthenticatedPart] | None:
-        """Authenticate only cached bytes; never stat/open or mutate this ledger."""
-
-        def cached(storage_id: str) -> AuthenticatedPart | None:
-            entry = self._part_documents.get((identity, storage_id))
-            if entry is None:
-                return None
-            try:
-                raw = entry[1]
-                if (
-                    len(raw) > MAX_PART_BYTES
-                    or hashlib.sha256(raw).hexdigest() != storage_id
-                ):
-                    raise ValueError("invalid cached bytes")
-                doc = json.loads(raw)
-                if canonical_bytes(doc) != raw:
-                    raise ValueError("noncanonical cached bytes")
-            except (ValueError, UnicodeError) as exc:
-                raise ReviewInputError("cached partition JSON is invalid") from exc
-            return AuthenticatedPart(doc, self.evidence_producer())
-
-        return authenticated_snapshot_preview_parts(
-            identity, record, producer=self.evidence_producer(), cached_part=cached
-        )
-
-    def hydrate_snapshot_preview(
-        self, identity: SessionIdentity, record: SessionRecord
-    ) -> None:
-        """Explicit normal read phase: authenticate full graph and charge physical I/O."""
-        if (record.repository, record.pull_request, record.repository_id) != (
-            identity.repository,
-            identity.pull_request,
-            identity.repository_id,
-        ):
-            raise ReviewInputError("snapshot preview identity does not match")
-        read_session_dispositions(self, record)
 
     def _part_directory(
         self,
@@ -389,11 +258,7 @@ class LocalSessionLedger:
             self._part_directory(
                 identity,
                 storage_id=storage_id,
-                inspection_charged=(
-                    self.enable_disposition_snapshot_writes
-                    and self._activation_ticket is None
-                    and not self._tail_preparing
-                ),
+                inspection_charged=False,
             )
             / storage_id
         )
@@ -532,143 +397,6 @@ class LocalSessionLedger:
             sizes[storage_id] = len(raw)
         return storage_id
 
-    @property
-    def supports_paged_disposition_snapshot_writes(self) -> bool:
-        # Reader-first rollout: the batch implementation is exercised explicitly
-        # in qualification, while existing callers retain their v1 writer until
-        # complete platform/lifecycle qualification authorizes paged activation.
-        return False
-
-    def stage_disposition_snapshot_batch(
-        self,
-        identity: SessionIdentity,
-        *,
-        record: SessionRecord,
-        binding: dict[str, object],
-        pages: Sequence[Mapping[str, Any]],
-        values: tuple[Mapping[str, object], ...],
-        result_digest: str,
-        max_manifest_bytes: int,
-    ) -> dict[str, object]:
-        """Stage one preflighted local batch, then authenticate its whole graph.
-
-        Content hashes fix every local reference before physical writes. One
-        retention census includes unknown/staging debris; one shared budget
-        covers all immutable writes, a cold full readback on every platform,
-        and the existing sixteen-call root/CAS tail. No receipt discounts old
-        charges and no earlier immutable evidence is removed.
-        """
-        from ..disposition_snapshot import (
-            prepare_local_paged_snapshot,
-            read_paged_snapshot,
-        )
-
-        if not self.enable_disposition_snapshot_writes:
-            raise ReviewInputError("disposition snapshot writer is disabled")
-        if (
-            binding.get("repository") != identity.repository
-            or binding.get("pull_request") != identity.pull_request
-            or binding.get("repository_id") != identity.repository_id
-            or binding.get("producer") != self.evidence_producer()
-            or binding.get("purpose") != "dispositions"
-        ):
-            raise ReviewInputError("local disposition batch binding does not match")
-        prepared = prepare_local_paged_snapshot(
-            binding=binding,
-            pages=pages,
-            values=values,
-            result_digest=result_digest,
-            max_manifest_bytes=max_manifest_bytes,
-            allow_packed_index=getattr(record, "finding_lifecycle", None) is not None,
-        )
-        root = {
-            "schema_version": "2.0",
-            "result_digest": result_digest,
-            "state_manifest": prepared.manifest,
-        }
-        cache = getattr(self, "_disposition_page_cache", {})
-        cache_key = hashlib.sha256(canonical_bytes(root)).hexdigest()
-        if not isinstance(cache, dict) or (
-            cache_key not in cache and len(cache) >= MAX_PART_READS
-        ):
-            raise ReviewInputError("disposition page proof cache exceeds finite bound")
-        future = record.evolve(
-            generation=cast(int, binding["generation"]),
-            dispositions=(),
-            disposition_snapshot=root,
-        )
-        if not self._tail_preparing:
-            _history_legacy_write_guard(self, record)
-        history_ids = _history_extra_ids(self, record)
-        page_ids = tuple(
-            ref["storage_id"]
-            for manifest in prepared.read_manifests[:-1]
-            if manifest["encoding"] == PARTITION_ENCODING
-            for ref in manifest["parts"]
-        )
-        activation_ids = _tail_part_ids(
-            future, history_ids=history_ids, disposition_page_ids=page_ids
-        )
-        # The complete index/root capacity is now fixed. Discovery cannot leave
-        # new immutable parts, even if a bounded census or funding check fails.
-        directory, sizes = self._retained_evidence_parts(identity)
-        missing = {
-            key: part for key, part in prepared.parts.items() if key not in sizes
-        }
-        if (
-            len(sizes) + len(missing) > _facade().MAX_STORED_PARTS
-            or sum(sizes.values())
-            + sum(len(canonical_bytes(part)) for part in missing.values())
-            > _facade().MAX_STORED_PART_BYTES
-        ):
-            raise ReviewInputError(
-                "partition whole retention capacity exceeded before staging"
-            )
-        read_parts = sum(
-            len(manifest["parts"])
-            for manifest in prepared.read_manifests
-            if manifest["encoding"] == PARTITION_ENCODING
-        )
-        # Local replace independently revalidates the graph before activation.
-        # Include that traversal plus its root control work, with cold Windows
-        # reads; the existing minimum also reserves other bounded root work.
-        cold_read_calls = 3 if self._tail_preparing else 2
-        activation_reads = sum(
-            cold_read_calls
-            if _facade().os.name == "nt"
-            or _facade().sys.platform == "win32"
-            or self._tail_preparing
-            or (
-                (identity, part_id) not in self._part_documents
-                and part_id not in prepared.parts
-            )
-            else 1
-            for part_id in activation_ids
-        )
-        tail_calls = max(16, activation_reads + 6)
-        self.evidence_budget.preflight(
-            len(missing) + cold_read_calls * read_parts + tail_calls
-        )
-        for part in prepared.parts.values():
-            self._write_evidence_part(directory, sizes, part)
-        document = self.read_evidence(
-            identity, prepared.manifest, expected_binding=binding
-        )
-        restored = read_paged_snapshot(
-            document,
-            root={
-                "schema_version": "2.0",
-                "result_digest": result_digest,
-                "state_manifest": prepared.manifest,
-            },
-            reader=self.read_evidence,
-            identity=identity,
-        )
-        if restored != values:
-            raise ReviewInputError("disposition snapshot readback differs")
-        _remember_disposition_pages(self, root, document)
-        return prepared.manifest
-
     def stage_evidence(
         self,
         identity: SessionIdentity,
@@ -678,16 +406,9 @@ class LocalSessionLedger:
         item_count: int,
         max_manifest_bytes: int,
     ) -> dict[str, object]:
-        if (
-            not self.enable_partition_writes
-            and not (
-                self.enable_disposition_snapshot_writes
-                and binding.get("purpose") == "dispositions"
-            )
-            and not (
-                self.enable_finding_lifecycle_writes
-                and binding.get("purpose") == "finding-lifecycle"
-            )
+        if not self.enable_partition_writes and not (
+            self.enable_finding_lifecycle_writes
+            and binding.get("purpose") == "finding-lifecycle"
         ):
             raise ReviewInputError(
                 "partition writers require explicit reader-first enablement"
@@ -856,10 +577,6 @@ class LocalSessionLedger:
                 "only an expired or witness-only session can be re-enrolled"
             )
         expired_document = self._read_document(self._path(identity))
-        if expired_document is not None and "quarantine_lineage" in expired_document:
-            raise ReviewInputError(
-                "quarantine lineage requires retained authority and cannot be re-enrolled"
-            )
         if expired_document is not None and "assessment_queue" in expired_document:
             raise ReviewInputError(
                 "assessment queue requires retained tombstone authority before re-enrollment"
@@ -1262,7 +979,6 @@ class LocalSessionLedger:
                 return SessionLoadResult(status="migrated", record=migrated_record)
             record = _facade().SessionRecord.from_dict(document)
             read_session_baseline(self, record)
-            read_session_dispositions(self, record)
             read_session_assessment_queue(self, record)
         except ReviewInputError:
             return SessionLoadResult(status="integrity-failed")
@@ -1320,12 +1036,9 @@ class LocalSessionLedger:
         if loaded.status != "ok" or loaded.record is None:
             raise ReviewInputError("session record is missing")
         updated = mutate(loaded.record)
-        _history_legacy_write_guard(self, loaded.record)
         _validate_queue_retention(loaded.record, updated)
         read_session_baseline(self, updated)
-        read_session_dispositions(self, updated)
         read_session_assessment_queue(self, updated)
-        _history_legacy_write_guard(self, updated)
         current_document = self._read_document(self._path(identity), fence=True)
         if current_document is None:
             raise ReviewInputError("session generation conflict before activation")
@@ -1394,9 +1107,7 @@ class LocalSessionLedger:
             raise ReviewInputError(
                 "local inline lifecycle mutation changed unrelated authority"
             )
-        _history_legacy_write_guard(self, record)
         _validate_queue_retention(record, updated)
-        _history_legacy_write_guard(self, updated)
         current_document = self._read_document(self._path(identity), fence=True)
         if current_document is None:
             raise ReviewInputError("session generation conflict before activation")
@@ -1499,166 +1210,6 @@ class LocalSessionLedger:
         except BaseException:
             budget._burn_live_attempt(scope)
             raise
-
-    def replace_with_tail(
-        self,
-        identity: SessionIdentity,
-        prepare: Callable[[SessionRecord], SessionRecord],
-        *,
-        operation_binding: Mapping[str, object],
-        attempt_reservation_id: str,
-        seal_accounting: Callable[[SessionRecord, Mapping[str, int]], SessionRecord],
-        now: datetime | None = None,
-        witness: object = None,
-    ) -> SessionRecord:
-        """Stage, prepay a sealed exact tail, then conditionally activate/read back.
-
-        Every failure burns the live attempt. A missing live attempt or a
-        restored budget is admitted only when ``witness`` is an OperationHandle
-        whose binding is the attempt reservation. A snapshot or grant refuses.
-        """
-        if (
-            not self.enable_partition_writes
-            or not self._explicit_evidence_budget
-            or not isinstance(self.evidence_budget, EvidenceReadBudget)
-        ):
-            raise ReviewInputError(
-                "prepaid activation writers or original budget are unavailable"
-            )
-        budget = self.evidence_budget
-        operation = _tail_operation_binding(operation_binding)
-        scope = _tail_attempt_scope(identity, attempt_reservation_id, operation)
-        witnessed = _operation_witness_matches(witness, attempt_reservation_id)
-        if scope in budget._failed_attempts or (
-            not witnessed
-            and (
-                budget.restored
-                or scope not in budget._live_attempts
-                or budget._live_attempt_owners.get(scope) is not self
-            )
-        ):
-            raise NonResumableActivationError(
-                "original activation attempt witness is unavailable"
-            )
-        ticket: EvidenceTailTicket | None = None
-        try:
-            loaded = self.load(identity, now=now)
-            if loaded.status != "ok" or loaded.record is None:
-                raise ReviewInputError(
-                    "prepaid activation current authority is unavailable"
-                )
-            before = loaded.record
-            budget._require_live_attempt(
-                scope,
-                before.record_sha256,
-                owner=self,
-                witness=witness,
-                reservation_id=attempt_reservation_id,
-            )
-            self._tail_preparing = True
-            draft = prepare(before)
-            self._tail_preparing = False
-            _validate_tail_draft(
-                before,
-                draft,
-                operation=operation,
-                reservation_id=attempt_reservation_id,
-                budget=budget,
-            )
-            if self.enable_history_graph:
-                read_session_dispositions(self, draft)
-                read_session_assessment_queue(self, draft)
-                _history_preserve_sources(self, before, draft)
-            old_ids = _history_extra_ids(self, before)
-            new_ids = _history_extra_ids(self, draft)
-            old_disposition_ids = _disposition_page_ids(self, before)
-            new_disposition_ids = _disposition_page_ids(self, draft)
-            plan_scope = _tail_plan_scope(
-                "local",
-                before,
-                draft,
-                operation=operation,
-                budget=budget,
-                old_history_ids=old_ids,
-                new_history_ids=new_ids,
-                old_disposition_page_ids=old_disposition_ids,
-                new_disposition_page_ids=new_disposition_ids,
-            )
-            steps = tuple(
-                TailDispatch(f"part:{part_id}:{unit}")
-                for part_id in _tail_part_ids(
-                    draft, history_ids=new_ids, disposition_page_ids=new_disposition_ids
-                )
-                for unit in ("resolve", "directory", "read")
-            ) + (
-                TailDispatch("root:reload", fence=True),
-                TailDispatch("root:write"),
-                TailDispatch("root:activate", fence=True),
-                TailDispatch("root:readback", fence=True),
-            )
-            plan = ActivationTailPlan("local", plan_scope, steps)
-            ticket = (
-                budget.reserve_tail(plan)
-                if witness is None
-                else budget.reserve_tail(
-                    plan, witness=witness, reservation_id=attempt_reservation_id
-                )
-            )
-            sealed = _seal_tail_accounting(draft, seal_accounting, budget)
-            _validate_queue_retention(before, sealed)
-            ticket.seal(sealed.record_sha256)
-            ticket.start(
-                scope_sha256=_tail_plan_scope(
-                    "local",
-                    before,
-                    sealed,
-                    operation=operation,
-                    budget=budget,
-                    old_history_ids=old_ids,
-                    new_history_ids=new_ids,
-                    old_disposition_page_ids=old_disposition_ids,
-                    new_disposition_page_ids=new_disposition_ids,
-                ),
-                root_sha256=sealed.record_sha256,
-            )
-            self._activation_ticket, self._activation_identity = ticket, identity
-            read_session_baseline(self, sealed)
-            read_session_dispositions(self, sealed)
-            read_session_assessment_queue(self, sealed)
-            current_document = self._read_document(
-                self._path(identity), fence=True, tail_label="root:reload"
-            )
-            if (
-                current_document is None
-                or _facade().SessionRecord.from_dict(current_document).record_sha256
-                != before.record_sha256
-            ):
-                raise ReviewInputError(
-                    "session generation conflict before prepaid activation"
-                )
-            self._write(identity, sealed)
-            persisted = self._read_document(
-                self._path(identity), fence=True, tail_label="root:readback"
-            )
-            if (
-                persisted is None
-                or _facade().SessionRecord.from_dict(persisted).record_sha256
-                != sealed.record_sha256
-            ):
-                raise ReviewInputError(
-                    "prepaid activation readback is ambiguous or conflicting"
-                )
-            ticket.finish()
-            budget._advance_live_attempt(scope, sealed.record_sha256)
-            return sealed
-        except BaseException:
-            budget._burn_live_attempt(scope)
-            raise
-        finally:
-            if ticket is not None:
-                ticket.abort()
-            self._activation_ticket = self._activation_identity = None
-            self._tail_preparing = False
 
     def reserve(
         self,

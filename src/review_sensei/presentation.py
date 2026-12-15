@@ -109,60 +109,6 @@ def escape_markdown_label(value: str) -> str:
     return escaped.replace("\r", r"\r").replace("\n", r"\n")
 
 
-def render_command_receipt(
-    *,
-    actor: str,
-    source_comment_id: int,
-    command_digest: str,
-    receipts: tuple[object, ...],
-    ledger_written: bool,
-) -> str:
-    """Render one override receipt. Failure receipts never claim a write."""
-
-    lines = ["### ReviewSensei command receipt", ""]
-    if not ledger_written:
-        lines.append("The ledger was not written.")
-        lines.append("")
-    lines.append(f"Actor: {escape_markdown_label(actor)}")
-    lines.append("")
-    for item in receipts:
-        reference = escape_markdown_label(str(getattr(item, "reference", "")))
-        outcome = escape_markdown_label(str(getattr(item, "outcome", "")))
-        detail = str(getattr(item, "detail", "") or "")
-        line = f"- `{reference}`: {outcome}"
-        if detail:
-            line += f" ({escape_markdown_label(detail)})"
-        lines.append(line)
-    marker = (
-        "<!-- reviewsensei:command-receipt:v1 "
-        f"source={source_comment_id} digest={command_digest} -->"
-    )
-    return "\n".join(lines) + "\n\n" + marker + "\n"
-
-
-def render_check_warning(diagnostic: str, *, concise: bool = False) -> str:
-    """Render closed evidence without inferring missing grants or a live cause."""
-    if diagnostic not in _CHECK_WARNING_REASONS:
-        diagnostic = "check_publication_failed"
-    prefix = (
-        "**Warning: ReviewSensei merge gate unconfirmed.** "
-        f"Check publication could not be confirmed (`{diagnostic}`). "
-    )
-    if concise:
-        return prefix + "Auto-approval may proceed when otherwise eligible."
-    return (
-        prefix
-        + _CHECK_WARNING_REASONS[diagnostic]
-        + " Missing this check does not itself withhold approval: an otherwise "
-        "eligible review can still be approved under the configured auto-approval policy."
-    )
-
-
-def render_check_permission_warning(*, concise: bool = False) -> str:
-    """Keep the legacy diagnostic readable without claiming a permission cause."""
-    return render_check_warning("check_permission", concise=concise)
-
-
 # Inline Markdown constructs reshape or hide content regardless of position:
 # raw HTML tags and comments, code spans and fences, links and images, and the
 # escape character itself.
@@ -582,22 +528,6 @@ def order_findings(views: Iterable[FindingView]) -> tuple[FindingView, ...]:
     return tuple(sorted(views, key=sort_key))
 
 
-def render_body_findings(
-    views: Iterable[FindingView],
-    *,
-    heading: str = "## Findings explained in this review body",
-) -> str:
-    """Render full explanations for findings the host cannot inline."""
-
-    ordered = order_findings(views)
-    lines = [heading]
-    for view in ordered:
-        if not view.detail:
-            continue
-        lines.extend(["", render_finding(view)])
-    return "\n".join(lines)
-
-
 def _required_heading(required: Sequence[FindingView], *, advisory: bool) -> str:
     count = len(required)
     if count == 0:
@@ -792,17 +722,6 @@ def build_review_summary_view(
         omitted_explanations=omitted_explanations,
         next_action_text=next_action_text,
     )
-
-
-def append_response_instructions(text: str) -> str:
-    """Attach the maintainer commands unless this response already states them."""
-
-    if "### Maintainer commands" in text or (
-        "I reviewed the media files and I approve" in text
-        and "override RS-ABCDEF acceptable risk" in text
-    ):
-        return text
-    return f"{text}\n\n{MAINTAINER_RESPONSE_INSTRUCTIONS}"
 
 
 def render_review_summary(
@@ -1060,7 +979,6 @@ __all__ = [
     "REQUIRED_FINDING",
     "ReviewSummaryView",
     "WITHHELD_STATE",
-    "append_response_instructions",
     "assign_finding_identifiers",
     "build_finding_view",
     "build_review_summary_view",
@@ -1070,7 +988,6 @@ __all__ = [
     "finding_identifier",
     "humanize_lens",
     "order_findings",
-    "render_body_findings",
     "render_finding",
     "render_finding_reference",
     "render_markdown_finding",

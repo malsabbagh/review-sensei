@@ -29,20 +29,333 @@ from .api_work import (
 )
 from .errors import ReviewInputError
 from .outcomes import DEFAULT_RECOVERY_TTL_SECONDS, MAX_RECOVERY_TTL_SECONDS
-from .provenance_manifest import (
-    RecoveryPrescription,
-    _exact_bool,
-    _exact_false_authority,
-    _non_negative_int,
-    _reject_secret_or_control,
-    prescribe_recovery,
-)
 from .session import (
     MAX_SESSION_COMMENT_BYTES as MAX_SESSION_COMMENT_BYTES,
 )
 from .session import (
     MAX_SESSION_RECORD_BYTES as MAX_SESSION_RECORD_BYTES,
 )
+
+_MAX_SAFE_TEXT_LENGTH = 200
+_MAX_SAFE_STEPS = 8
+_MAX_COUNTER_VALUE = 9_007_199_254_740_991
+_MAX_VALIDATED_STRING_LENGTH = 1_024
+_SECRET_LIKE_RE = re.compile(
+    r"(?:"
+    r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{8,}"
+    r"|\bgithub_pat_[A-Za-z0-9_]{8,}"
+    r"|\bsk-[A-Za-z0-9_-]{8,}"
+    r"|\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}"
+    r"|-----BEGIN [A-Z0-9 ]*KEY-----"
+    r"|PRIVATE[\s_-]*KEY"
+    r"|(?:api[_-]?key|secret|password|access[_-]?token)\s*[:=]"
+    r"|https?://[^\s/@]+:[^\s/@]+@"
+    r"|diff --git "
+    r"|@@ -\d+"
+    r")",
+    re.IGNORECASE,
+)
+_CLASSIFIER_OUTCOMES = frozenset(
+    {
+        "supported_read_only_observation",
+        "eligible_recovery_awaiting_authorization",
+        "missing_evidence",
+        "provenance_mismatch",
+        "unsupported_legacy_state",
+        "explicit_human_decision_required",
+    }
+)
+_RECOVERY_ACTIONS = frozenset(
+    {
+        "no_action_needed",
+        "replay_retained_result",
+        "review_remaining",
+        "verify_convergence",
+        "supply_original_context_or_rescan",
+        "rescan_under_pinned_provenance",
+        "reconcile_owned_readback_then_hold_or_dispose",
+        "controlled_reenrollment",
+    }
+)
+_RECOVERY_COMMANDS = frozenset(
+    {
+        "none",
+        "@reviewsensei verify",
+        "@reviewsensei review remaining",
+        "@reviewsensei rescan",
+        "supply-original-recovery-context",
+        "reconcile-owned-readback",
+        "controlled-reenroll",
+    }
+)
+
+
+def _reject_secret_or_control(value: str, *, field: str) -> None:
+    if len(value) > _MAX_VALIDATED_STRING_LENGTH:
+        raise ReviewInputError(f"{field} exceeds maximum bounded length")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ReviewInputError(f"{field} contains control characters")
+    if _SECRET_LIKE_RE.search(value) is not None:
+        raise ReviewInputError(f"{field} contains secret-like or raw-diff content")
+
+
+def _exact_false_authority(value: object, *, field: str = "authority") -> bool:
+    if value is not False:
+        raise ReviewInputError(f"{field} must be exactly False; diagnostics grant none")
+    return False
+
+
+def _exact_bool(value: object, *, field: str) -> bool:
+    if type(value) is not bool:
+        raise ReviewInputError(f"{field} must be a boolean")
+    return value
+
+
+def _non_negative_int(value: object, *, field: str) -> int:
+    if type(value) is not int or not 0 <= value <= _MAX_COUNTER_VALUE:
+        raise ReviewInputError(f"{field} must be a bounded non-negative integer")
+    return value
+
+
+def _closed_choice(value: object, choices: frozenset[str], *, field: str) -> str:
+    if not isinstance(value, str):
+        raise ReviewInputError(f"{field} must be one of {sorted(choices)}")
+    _reject_secret_or_control(value, field=field)
+    if value not in choices:
+        raise ReviewInputError(f"{field} must be one of {sorted(choices)}")
+    return value
+
+
+def _require_mapping_keys(
+    data: object, *, required: frozenset[str], optional: frozenset[str], label: str
+) -> Mapping[str, Any]:
+    if not isinstance(data, Mapping):
+        raise ReviewInputError(f"{label} must be a JSON object")
+    keys = set(data.keys())
+    missing = required - keys
+    extra = keys - required - optional
+    if missing:
+        raise ReviewInputError(f"{label} missing required fields: {sorted(missing)}")
+    if extra:
+        raise ReviewInputError(f"{label} has unexpected fields: {sorted(extra)}")
+    return data
+
+
+@dataclass(frozen=True)
+class RecoveryPrescription:
+    """Deterministic, bounded recovery path attached to every outcome."""
+
+    action: str
+    command: str
+    requires_fresh_inference: bool
+    steps: tuple[str, ...]
+    preserves_obligations: bool = True
+    preserves_reservations: bool = True
+    preserves_unknown_charges: bool = True
+    authority: bool = False
+
+    def __post_init__(self) -> None:
+        _exact_false_authority(self.authority, field="authority")
+        if self.preserves_obligations is not True:
+            raise ReviewInputError("preserves_obligations must be True")
+        if self.preserves_reservations is not True:
+            raise ReviewInputError("preserves_reservations must be True")
+        if self.preserves_unknown_charges is not True:
+            raise ReviewInputError("preserves_unknown_charges must be True")
+        object.__setattr__(
+            self,
+            "action",
+            _closed_choice(self.action, _RECOVERY_ACTIONS, field="recovery.action"),
+        )
+        object.__setattr__(
+            self,
+            "command",
+            _closed_choice(self.command, _RECOVERY_COMMANDS, field="recovery.command"),
+        )
+        object.__setattr__(
+            self,
+            "requires_fresh_inference",
+            _exact_bool(
+                self.requires_fresh_inference, field="recovery.requires_fresh_inference"
+            ),
+        )
+        if isinstance(self.steps, (str, bytes)) or not isinstance(self.steps, Sequence):
+            raise ReviewInputError("recovery.steps must be a sequence of step strings")
+        normalized_steps = tuple(self.steps)
+        if not 1 <= len(normalized_steps) <= _MAX_SAFE_STEPS:
+            raise ReviewInputError("recovery.steps must contain 1..8 bounded steps")
+        for idx, step in enumerate(normalized_steps):
+            if (
+                not isinstance(step, str)
+                or not step.strip()
+                or len(step) > _MAX_SAFE_TEXT_LENGTH
+            ):
+                raise ReviewInputError(f"recovery.steps[{idx}] must be bounded text")
+            _reject_secret_or_control(step, field=f"recovery.steps[{idx}]")
+        object.__setattr__(self, "steps", normalized_steps)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "action": self.action,
+            "command": self.command,
+            "requires_fresh_inference": self.requires_fresh_inference,
+            "preserves_obligations": True,
+            "preserves_reservations": True,
+            "preserves_unknown_charges": True,
+            "steps": list(self.steps),
+            "authority": False,
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> RecoveryPrescription:
+        mapping = _require_mapping_keys(
+            data,
+            required=frozenset(
+                {
+                    "action",
+                    "command",
+                    "requires_fresh_inference",
+                    "preserves_obligations",
+                    "preserves_reservations",
+                    "preserves_unknown_charges",
+                    "steps",
+                    "authority",
+                }
+            ),
+            optional=frozenset(),
+            label="recovery",
+        )
+        return cls(
+            action=mapping["action"],
+            command=mapping["command"],
+            requires_fresh_inference=mapping["requires_fresh_inference"],
+            steps=tuple(mapping["steps"])
+            if isinstance(mapping["steps"], list)
+            else mapping["steps"],
+            preserves_obligations=mapping["preserves_obligations"],
+            preserves_reservations=mapping["preserves_reservations"],
+            preserves_unknown_charges=mapping["preserves_unknown_charges"],
+            authority=mapping["authority"],
+        )
+
+
+def prescribe_recovery(
+    classifier_outcome: str,
+    *,
+    has_retained_result: bool = False,
+    has_partial_coverage: bool = False,
+    has_uncertain_dispatches: bool = False,
+    ledger_expired: bool = False,
+    only_convergence_pending: bool = False,
+) -> RecoveryPrescription:
+    """Select a deterministic, bounded recovery path for any classified state."""
+
+    outcome = _closed_choice(
+        classifier_outcome, _CLASSIFIER_OUTCOMES, field="classifier_outcome"
+    )
+    if has_uncertain_dispatches:
+        return RecoveryPrescription(
+            action="reconcile_owned_readback_then_hold_or_dispose",
+            command="reconcile-owned-readback",
+            requires_fresh_inference=False,
+            steps=(
+                "Perform exact owned readback for every uncertain dispatch first.",
+                "Keep unknown usage charges and reservations held without blind retry.",
+                "After readback confirms or bounds effects, run @reviewsensei verify or explicit human disposition.",
+            ),
+        )
+    if ledger_expired:
+        return RecoveryPrescription(
+            action="controlled_reenrollment",
+            command="controlled-reenroll",
+            requires_fresh_inference=False,
+            steps=(
+                "Verify marker expiry and absence of active quarantine holds.",
+                "Execute operator-authorized controlled reenrollment preserving prior obligations.",
+                "Follow with @reviewsensei rescan or @reviewsensei verify on current head.",
+            ),
+        )
+    if outcome == "eligible_recovery_awaiting_authorization":
+        if only_convergence_pending:
+            return RecoveryPrescription(
+                action="verify_convergence",
+                command="@reviewsensei verify",
+                requires_fresh_inference=False,
+                steps=(
+                    "Reconcile thread/check convergence via @reviewsensei verify with zero model inference.",
+                    "Preserve existing finding dispositions and original request accounting.",
+                ),
+            )
+        if has_partial_coverage:
+            return RecoveryPrescription(
+                action="review_remaining",
+                command="@reviewsensei review remaining",
+                requires_fresh_inference=True,
+                steps=(
+                    "Reuse retained coverage prefix on the matching head/base/policy snapshot.",
+                    "Run @reviewsensei review remaining for uncovered candidates within original budget.",
+                ),
+            )
+        if has_retained_result:
+            return RecoveryPrescription(
+                action="replay_retained_result",
+                command="supply-original-recovery-context",
+                requires_fresh_inference=False,
+                steps=(
+                    "Supply the authenticated retained result and original recovery context bundle.",
+                    "Replay publication/finalization in a fresh process with zero fresh model inference.",
+                ),
+            )
+    if outcome == "provenance_mismatch":
+        return RecoveryPrescription(
+            action="rescan_under_pinned_provenance",
+            command="@reviewsensei rescan",
+            requires_fresh_inference=True,
+            steps=(
+                "Do not rebind old results across mismatched workflow, package, broker, or policy provenance.",
+                "Confirm predecessor accounting is terminal or reconciled without erasing obligations.",
+                "Run @reviewsensei rescan under the pinned workflow commit and frozen policy commit.",
+            ),
+        )
+    if outcome == "missing_evidence":
+        return RecoveryPrescription(
+            action="supply_original_context_or_rescan",
+            command="supply-original-recovery-context",
+            requires_fresh_inference=False,
+            steps=(
+                "Do not reconstruct missing provenance or admission inputs from current live state.",
+                "Supply the authenticated original recovery-context bundle for zero-inference replay if retained.",
+                "Otherwise, once predecessor holds are settled, run @reviewsensei rescan on the current head.",
+            ),
+        )
+    if outcome in {"unsupported_legacy_state", "explicit_human_decision_required"}:
+        return RecoveryPrescription(
+            action="reconcile_owned_readback_then_hold_or_dispose",
+            command="reconcile-owned-readback",
+            requires_fresh_inference=False,
+            steps=(
+                "Preserve legacy/unknown state and all prior finding obligations intact.",
+                "Record an explicit maintainer disposition or run @reviewsensei rescan after authorized settlement.",
+            ),
+        )
+    if only_convergence_pending:
+        return RecoveryPrescription(
+            action="verify_convergence",
+            command="@reviewsensei verify",
+            requires_fresh_inference=False,
+            steps=(
+                "Observation complete; run @reviewsensei verify if convergence recheck is needed.",
+            ),
+        )
+    return RecoveryPrescription(
+        action="no_action_needed",
+        command="none",
+        requires_fresh_inference=False,
+        steps=(
+            "Read-only provenance observation recorded; no recovery mutation required.",
+        ),
+    )
+
 
 RECOVERY_CONTEXT_SCHEMA_VERSION = "original-recovery-context-v1"
 RECOVERY_HANDOFF_ENVELOPE_VERSION = "original-recovery-handoff-v1"
@@ -118,19 +431,6 @@ _SAFE_REPO_RE = re.compile(
 )
 _SAFE_REF_RE = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,160}$")
-
-
-def canonical_recovery_digest(value: object) -> str:
-    """Compute a deterministic SHA-256 digest over canonical JSON bytes."""
-
-    encoded = json.dumps(
-        value,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def _canonical_bytes(value: object) -> bytes:
@@ -479,160 +779,6 @@ class OriginalRecoveryContextBundle:
                     refusal_code="tampered_authentication_or_digest",
                 )
         return bundle
-
-
-def build_bundle_from_context_documents(
-    *,
-    transaction: Any,
-    configuration_context: Mapping[str, Any],
-    admission_context: Mapping[str, Any],
-    decision_policy_digest: str,
-    diff_sha256: str,
-    policy_commit: str,
-    evidence_context: Mapping[str, Any] | None = None,
-    base_ref: str = "main",
-    repository_id: int | None = None,
-    placement_mode: str = "complete",
-    accounting_version: str = ACCOUNTING_VERSION,
-    producer: str = "local-cli",
-    run_id: int = 1,
-    attempt: int = 1,
-    reconstructible_from_defaults: bool = True,
-    runtime_only_fields: Sequence[str] = (),
-) -> OriginalRecoveryContextBundle:
-    """Build a sanitized recovery bundle from original context documents without raw diffs."""
-
-    ensure_not_observation_only_evidence(configuration_context)
-    ensure_not_observation_only_evidence(admission_context)
-    if evidence_context is not None:
-        ensure_not_observation_only_evidence(evidence_context)
-    if not isinstance(configuration_context, Mapping) or not isinstance(
-        admission_context, Mapping
-    ):
-        raise ReviewInputError("configuration and admission contexts must be mappings")
-    if "diff" in admission_context or "prompt" in admission_context:
-        raise ReviewInputError(
-            "raw diff or prompt content is forbidden in recovery context inputs"
-        )
-    if getattr(transaction, "result_sha256", None) is None:
-        raise ReviewInputError("transaction must bind an accepted result_sha256")
-
-    from .models import ReviewTransaction
-
-    computed_config_digest = ReviewTransaction.compute_configuration_digest(
-        dict(configuration_context)
-    )
-    resolved_evidence: Mapping[str, Any]
-    if evidence_context is not None:
-        resolved_evidence = evidence_context
-    elif isinstance(admission_context.get("evidence"), Mapping):
-        resolved_evidence = admission_context["evidence"]
-    else:
-        resolved_evidence = {"evidence_policy": "legacy", "snapshot_sha256": None}
-    computed_evidence_digest = ReviewTransaction.compute_evidence_digest(
-        dict(resolved_evidence)
-    )
-    if computed_config_digest != transaction.configuration_digest:
-        raise RecoveryRefusalError(
-            "configuration_context digest does not match committed transaction",
-            refusal_code="snapshot_or_transaction_mismatch",
-        )
-    if computed_evidence_digest != transaction.evidence_digest:
-        raise RecoveryRefusalError(
-            "admission_context evidence digest does not match committed transaction",
-            refusal_code="snapshot_or_transaction_mismatch",
-        )
-
-    raw_provider = configuration_context.get("provider")
-    if isinstance(raw_provider, Mapping):
-        provider = str(raw_provider.get("name") or "unknown")
-    else:
-        provider = str(raw_provider or "unknown")
-    model = str(configuration_context.get("model") or "default")
-
-    orchestration = configuration_context.get("orchestration")
-    raw_work_digest = configuration_context.get("work_policy_digest")
-    if raw_work_digest is None and isinstance(orchestration, Mapping):
-        raw_work_digest = orchestration.get("work_policy_digest")
-    if isinstance(raw_work_digest, str) and _HEX64_RE.fullmatch(raw_work_digest):
-        work_policy_digest = raw_work_digest
-    else:
-        work_policy_digest = canonical_recovery_digest(orchestration)
-
-    current_key = admission_context.get("current_key")
-    if (
-        isinstance(current_key, Mapping)
-        and isinstance(current_key.get("context_digest"), str)
-        and _HEX64_RE.fullmatch(current_key["context_digest"])
-    ):
-        selected_context_digest = canonical_recovery_digest(current_key)
-    elif (
-        "active_category_ids" in admission_context
-        or "lens_contexts" in admission_context
-    ):
-        selected_context_digest = canonical_recovery_digest(
-            {
-                "active_category_ids": admission_context.get("active_category_ids", []),
-                "lens_contexts": admission_context.get("lens_contexts", []),
-            }
-        )
-    else:
-        selected_context_digest = canonical_recovery_digest(current_key)
-
-    if (
-        isinstance(current_key, Mapping)
-        and isinstance(current_key.get("learning_digest"), str)
-        and _HEX64_RE.fullmatch(current_key["learning_digest"])
-    ):
-        learnings_digest = current_key["learning_digest"]
-    elif (
-        isinstance(current_key, Mapping)
-        and isinstance(current_key.get("learnings_digest"), str)
-        and _HEX64_RE.fullmatch(current_key["learnings_digest"])
-    ):
-        learnings_digest = current_key["learnings_digest"]
-    elif "learnings" in admission_context:
-        learnings_digest = canonical_recovery_digest(
-            admission_context.get("learnings", [])
-        )
-    else:
-        learnings_digest = canonical_recovery_digest([])
-
-    baseline_raw = admission_context.get("baseline")
-    baseline_digest = (
-        canonical_recovery_digest(baseline_raw) if baseline_raw is not None else None
-    )
-    return OriginalRecoveryContextBundle(
-        repository=transaction.repository,
-        repository_id=repository_id,
-        pull_request=transaction.pull_request,
-        base_ref=base_ref,
-        base_sha=transaction.base_sha,
-        head_sha=transaction.head_sha,
-        policy_commit=policy_commit,
-        transaction_id=transaction.transaction_id,
-        generation=transaction.generation,
-        reservation_id=transaction.reservation_id,
-        accepted_result_sha256=transaction.result_sha256,
-        configuration_digest=computed_config_digest,
-        evidence_digest=computed_evidence_digest,
-        convergence_policy_digest=transaction.policy_digest,
-        work_policy_digest=work_policy_digest,
-        decision_policy_digest=decision_policy_digest,
-        provider_identity=f"{provider}:{model}",
-        selected_context_digest=selected_context_digest,
-        learnings_digest=learnings_digest,
-        baseline_digest=baseline_digest,
-        diff_sha256=diff_sha256,
-        placement_mode=placement_mode,
-        accounting_version=accounting_version,
-        producer=producer,
-        run_id=run_id,
-        attempt=attempt,
-        reconstructible_from_defaults=reconstructible_from_defaults,
-        runtime_only_fields=tuple(runtime_only_fields),
-        authority=False,
-    )
 
 
 @dataclass(frozen=True)

@@ -14,7 +14,6 @@ from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.models import ReviewComment, ReviewResult
 from review_sensei.presentation import render_markdown_finding
 
-from .publication import finding_publication_scope
 from .thread_resolution import graphql_app_author
 from .v6_credential_matrix import GitHubEventKind, RepositoryVisibility
 from .v6_finding_history import (
@@ -22,6 +21,7 @@ from .v6_finding_history import (
     _reconstruct_partitioned_unresolved_record,
     fixed_prior_rows,
 )
+from .v6_finding_markers import finding_publication_scope
 from .v6_fresh_analysis import (
     require_classified_review_findings,
     serialize_v6_finding,

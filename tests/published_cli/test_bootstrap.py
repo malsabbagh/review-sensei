@@ -1146,13 +1146,16 @@ class LifecycleModuleLoadingContracts(unittest.TestCase):
         for version, first_pair in (
             (
                 (3, 11),
-                ("test_override_metadata_contract", "test_rich_feedback_contract"),
+                (
+                    "test_conversation_deadline_contract",
+                    "test_provider_deadline_contract",
+                ),
             ),
             (
                 (3, 14),
                 (
-                    "test_rich_feedback_contract",
-                    "test_default_human_inventory_contract",
+                    "test_provider_deadline_contract",
+                    "test_conversation_deadline_contract",
                 ),
             ),
         ):
@@ -1454,7 +1457,7 @@ class LifecycleModuleLoadingContracts(unittest.TestCase):
             lane.mkdir(parents=True)
             marker = root / "executed"
             code = f"from pathlib import Path\nPath({str(marker)!r}).touch()\n"
-            (lane / "test_approval_lifecycle_contract.py").write_text(code)
+            (lane / "test_baseline_recovery_contract.py").write_text(code)
             outside = root / "test_local_review_contract.py"
             outside.write_text(code)
             (lane / outside.name).symlink_to(outside)
@@ -1462,7 +1465,7 @@ class LifecycleModuleLoadingContracts(unittest.TestCase):
                 module.load_contracts(tests)
             self.assertFalse(marker.exists())
             (lane / outside.name).unlink()
-            (lane / "test_approval_lifecycle_contract.py").unlink()
+            (lane / "test_baseline_recovery_contract.py").unlink()
             lane.rmdir()
             lane.symlink_to(root, target_is_directory=True)
             with self.assertRaisesRegex(ImportError, "directory escapes"):
@@ -1472,7 +1475,7 @@ class LifecycleModuleLoadingContracts(unittest.TestCase):
             alternate = tests / "alternate"
             alternate.mkdir()
             for name in (
-                "test_approval_lifecycle_contract.py",
+                "test_baseline_recovery_contract.py",
                 "test_local_review_contract.py",
             ):
                 (alternate / name).write_text(code)

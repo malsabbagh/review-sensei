@@ -1,8 +1,13 @@
 import unittest
 
-from review_sensei_github.approval import evaluate_auto_approval
+from review_sensei_github.approval import (
+    ReviewApprovalEligibility,
+    approval_eligibility_from_result,
+    evaluate_auto_approval,
+)
 
 from review_sensei.coverage import CoverageManifest, FileCoverage
+from review_sensei.errors import ReviewInputError
 from review_sensei.models import ReviewComment, ReviewResult
 
 
@@ -437,6 +442,56 @@ class AutoApprovalPolicyTests(unittest.TestCase):
         self.assertFalse(decision.approved)
         self.assertIn("review-partial", decision.blockers)
         self.assertIn("review-unverified", decision.blockers)
+
+    def test_retired_eligibility_fields_fail_closed_on_serialize(self):
+        base = approval_eligibility_from_result(
+            head_sha="a" * 40,
+            result=clean_result(),
+            enabled=True,
+            app_authored=False,
+        )
+        for field in (
+            "native_union",
+            "quarantine_assessments",
+            "human_inventory_reference",
+            "partitioned_root",
+        ):
+            with self.subTest(field=field):
+                invalid = ReviewApprovalEligibility(
+                    head_sha=base.head_sha,
+                    result_digest=base.result_digest,
+                    facts=base.facts,
+                    **{field: {"unexpected": True}},
+                )
+                with self.assertRaisesRegex(
+                    ReviewInputError,
+                    f"retired approval eligibility field is unsupported: {field}",
+                ):
+                    invalid.to_dict()
+
+    def test_schema_v6_rejects_retired_inner_versions(self):
+        base = approval_eligibility_from_result(
+            head_sha="a" * 40,
+            result=clean_result(),
+            enabled=True,
+            app_authored=False,
+        ).to_dict()
+        for retired_version in ("4", "5"):
+            with self.subTest(retired_version=retired_version):
+                envelope = {
+                    "schema_version": "6",
+                    "current": {**base, "schema_version": retired_version},
+                    "historical_assessments": {
+                        "fresh_human_pending": False,
+                        "pending": [],
+                        "decided": [],
+                    },
+                }
+                with self.assertRaisesRegex(
+                    ReviewInputError,
+                    "historical assessment eligibility envelope is invalid",
+                ):
+                    ReviewApprovalEligibility.from_dict(envelope)
 
 
 if __name__ == "__main__":
