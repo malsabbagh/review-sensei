@@ -3493,6 +3493,20 @@ class V6RemainingReviewTests(unittest.TestCase):
             len([r for r in all_recs if isinstance(r, ResultPartRecord)]), 1
         )
 
+        # Clone PR state right after op1 before op2 publishes, then drop a
+        # partitioned ResultPartRecord to verify review_remaining fails closed.
+        corrupted_pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        first_part_dropped = False
+        for c in pr.comments:
+            recs = extract_v6_record_markers(c["body"], strict=True)
+            if not first_part_dropped and any(
+                isinstance(r, ResultPartRecord) and r.operation_id == op1 for r in recs
+            ):
+                first_part_dropped = True
+                continue
+            corrupted_pr.comments.append(dict(c))
+        self.assertTrue(first_part_dropped)
+
         # Run 2 with review_remaining=True must reconstruct the partitioned manifest
         # and proceed (0 model calls since all 3 primary batches are adopted), not
         # fail closed with v6_remaining_requires_retained_coverage.
@@ -3517,3 +3531,43 @@ class V6RemainingReviewTests(unittest.TestCase):
         )
         self.assertIsInstance(res2, RecoveryCompleted)
         self.assertEqual(res2.model_calls_started, 0)
+
+        corrupted_engine = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(corrupted_pr.handle_wf),
+                broker_app_transport=_ScriptedTransport(corrupted_pr.handle_app),
+            ),
+            now_fn=lambda: 1_700_000_000.0,
+            sleeper=lambda _s: None,
+            broker_fence_verifier=_fence_verifier,
+            mutation_bound=MutationSanityBound(max_writes=64),
+        )
+        op3 = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:903"
+        owner3 = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=2,
+            lease_epoch=2,
+            operation_id=op3,
+            pr_head_sha=HEAD_A,
+        )
+        res3 = corrupted_engine.recover_and_publish(
+            _make_recovery_request(
+                operation_id=op3,
+                event=GitHubEventKind.ISSUE_COMMENT,
+                review_remaining=True,
+                context_loader=_make_ctx,
+                generation=2,
+                owner_marker=owner3,
+            )
+        )
+        self.assertIsInstance(res3, RecoveryHold)
+        assert isinstance(res3, RecoveryHold)
+        self.assertIn(
+            res3.blocker,
+            {
+                "v6_remaining_requires_retained_coverage",
+                "ambiguous_batch_inference_outcome",
+                "corrupted_pr_unresolved_result_digest",
+            },
+        )
+        self.assertEqual(res3.model_calls_started, 0)

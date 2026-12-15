@@ -1025,10 +1025,14 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
             seen_unresolved_keys = {
                 (u.operation_id, u.payload_sha256) for u in retained_unresolved
             }
+            receipted_result_keys = {
+                (r.operation_id, r.payload_sha256) for r in collected.receipts
+            }
             for manifest_rec in result_manifests:
                 key = (manifest_rec.operation_id, manifest_rec.payload_sha256)
                 if (
                     manifest_rec.pr_head_sha != context.head_sha
+                    or key not in receipted_result_keys
                     or key in seen_unresolved_keys
                 ):
                     continue
