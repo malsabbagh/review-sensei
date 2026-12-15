@@ -330,6 +330,26 @@ class ApprovalRetryTest(unittest.TestCase):
                 "pull-requests": "read",
             },
         )
+        # Require the complete conjunction before admitting an Actions writer.
+        # The Python request handler independently validates live API data.
+        guard = " ".join(job["if"].split()).split(" && ")
+        self.assertCountEqual(
+            guard,
+            [
+                "github.repository == 'malsabbagh/review-sensei'",
+                "github.repository_id == '1336322077'",
+                "github.ref == 'refs/heads/main'",
+                "github.run_attempt == '1'",
+                "github.event.workflow_run.workflow_id == 452939005",
+                "github.event.workflow_run.path == "
+                "'.github/workflows/review-sensei-app-approval.yml'",
+                "github.event.workflow_run.event == 'pull_request_review'",
+                "github.event.workflow_run.head_repository.id == 1336322077",
+                "github.event.workflow_run.actor.id == 317764649",
+                "github.event.workflow_run.run_attempt == 1",
+                "github.event.workflow_run.conclusion == 'success'",
+            ],
+        )
         self.assertEqual(job["concurrency"]["cancel-in-progress"], "false")
         checkout, request = job["steps"]
         self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
