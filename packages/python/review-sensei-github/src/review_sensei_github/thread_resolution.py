@@ -28,11 +28,15 @@ def graphql_app_author(author: object, app_slug: str) -> bool:
     kind = author.get("__typename")
     exact = login == slug
     native_alias = slug.endswith("[bot]") and login == slug[:-5]
-    if kind not in (None, "Bot"):
+    if not exact and not native_alias:
         return False
-    if kind is None:
-        return exact
-    return exact or native_alias
+    if exact and kind is None:
+        return True
+    if not isinstance(kind, str) or not kind:
+        # A possibly owned root with unreadable requested actor metadata must
+        # hold discovery/finalization, rather than disappear as a foreign root.
+        raise GitHubPublicationError("review thread App actor identity is unreadable")
+    return kind == "Bot"
 
 
 def digest(value: str) -> str:

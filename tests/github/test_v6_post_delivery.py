@@ -4620,6 +4620,41 @@ class V6PostDeliveryTests(unittest.TestCase):
         self.assertEqual(cap_outcome.conclusion, "action_required")
         self.assertIn("split the PR", cap_outcome.summary)
 
+    def test_graphql_app_author_fails_closed_when_alias_typename_unreadable(self):
+        from review_sensei_github.errors import GitHubPublicationError
+        from review_sensei_github.thread_resolution import graphql_app_author
+
+        self.assertTrue(
+            graphql_app_author({"login": "reviewsensei[bot]"}, "reviewsensei[bot]")
+        )
+        self.assertTrue(
+            graphql_app_author(
+                {"login": "reviewsensei", "__typename": "Bot"}, "reviewsensei[bot]"
+            )
+        )
+        self.assertFalse(
+            graphql_app_author(
+                {"login": "reviewsensei", "__typename": "User"}, "reviewsensei[bot]"
+            )
+        )
+        self.assertFalse(
+            graphql_app_author({"login": "other-user"}, "reviewsensei[bot]")
+        )
+        for bad_author in (
+            {"login": "reviewsensei"},
+            {"login": "reviewsensei", "__typename": ""},
+            {"login": "reviewsensei", "__typename": 123},
+            {"login": "reviewsensei[bot]", "__typename": ""},
+        ):
+            with (
+                self.subTest(bad_author=bad_author),
+                self.assertRaisesRegex(
+                    GitHubPublicationError,
+                    "review thread App actor identity is unreadable",
+                ),
+            ):
+                graphql_app_author(bad_author, "reviewsensei[bot]")
+
 
 if __name__ == "__main__":
     unittest.main()
