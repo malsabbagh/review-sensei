@@ -50,6 +50,9 @@ from .review_decision_receipt import (
     validate_decision_receipt,
     with_legacy_completeness,
 )
+from .review_decision_receipt import (
+    MAX_RECEIPT_BYTES as _DEFAULT_LEGACY_RECEIPT_BYTES,
+)
 from .review_verification import (
     VerificationHold,
     apply_verification_hold,
@@ -1370,12 +1373,17 @@ def run_decisions(
     if not exception_mode and isinstance(request.head_sha, str):
         from .human_assessment import finding_instance_fingerprint
 
+        legacy_completeness_limit = (
+            DEFAULT_REVIEW_LIMITS.max_result_bytes
+            if MAX_RECEIPT_BYTES == _DEFAULT_LEGACY_RECEIPT_BYTES
+            else MAX_RECEIPT_BYTES
+        )
         receipt = with_legacy_completeness(
             receipt,
             head_sha=request.head_sha,
             primary_complete=primary_complete,
             claims=tuple(finding_instance_fingerprint(c) for c in result.comments),
-            byte_limit=MAX_RECEIPT_BYTES,
+            byte_limit=legacy_completeness_limit,
         )
     if receipt.get("schema_version") == LEGACY_COMPLETENESS_SCHEMA:
         # Validate before the result-document capacity fallback below; malformed

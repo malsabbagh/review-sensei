@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -162,6 +163,31 @@ class WorkflowOperation:
     )
 
 
+_TRANSIENT_RETRY_SLEEP = time.sleep
+_TRANSIENT_EVENT_HTTP_STATUSES = frozenset({500, 502, 503, 504})
+
+
+def _request_with_transient_retry(
+    http: GitHubHttp,
+    method: str,
+    path: str,
+    *,
+    token: str,
+    max_attempts: int = 3,
+) -> tuple[int, Any]:
+    """Retry bounded transient 5xx responses without masking 403/429 rate-limit pauses."""
+
+    last_status = 0
+    last_data: Any = None
+    for attempt in range(max_attempts):
+        status, data = http.request(method, path, token=token)
+        last_status, last_data = status, data
+        if status not in _TRANSIENT_EVENT_HTTP_STATUSES or attempt + 1 >= max_attempts:
+            return status, data
+        _TRANSIENT_RETRY_SLEEP(0.5 * (attempt + 1))
+    return last_status, last_data
+
+
 def resolve_workflow_event(
     *,
     event: GitHubEventKind,
@@ -192,7 +218,8 @@ def resolve_workflow_event(
         raise refuse("v6_untrusted_caller_ref")
 
     def live_pr() -> dict[str, Any]:
-        status, data = http.request(
+        status, data = _request_with_transient_retry(
+            http,
             "GET",
             http.repository_path(repository, f"/pulls/{pull_request}"),
             token=token,
@@ -230,7 +257,8 @@ def resolve_workflow_event(
             or os.environ.get("GITHUB_TRIGGERING_ACTOR") != login
         ):
             raise refuse("v6_rescan_actor_invalid")
-        status, permission = http.request(
+        status, permission = _request_with_transient_retry(
+            http,
             "GET",
             http.repository_path(repository, f"/collaborators/{login}/permission"),
             token=token,

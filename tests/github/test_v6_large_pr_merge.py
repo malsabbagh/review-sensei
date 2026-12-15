@@ -576,6 +576,92 @@ class V6LargePRAndBoundedMergeTests(unittest.TestCase):
                 runner.run(replace(cfg, operation_id=op))
             self.assertEqual(bounds[-1], exp)
 
+    def test_v12_decision_merge_over_64kb_preserves_decision_pass_and_settlement(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_legacy_settlement import (
+            project_legacy_settlement,
+        )
+
+        from review_sensei.human_assessment import finding_instance_fingerprint
+        from review_sensei.review_decision_receipt import (
+            LEGACY_COMPLETENESS_SCHEMA,
+            MAX_RECEIPT_BYTES,
+            canonical_decision_receipt,
+            with_legacy_completeness,
+        )
+
+        head_sha = "a" * 40
+        # 240 findings across batches mirrors PR #732: exceeds the legacy 64 KiB
+        # v1.0/v1.1 cap when encoded as v1.2, yet fits max_comments=250 & max_result_bytes.
+        comments = tuple(
+            rsm.ReviewComment(
+                path=f"src/module_{i}.py",
+                line=10 + i,
+                side="RIGHT",
+                body=f"Verify behavior on removal slice {i} with detailed context.",
+                severity="medium",
+                category="correctness",
+                effective_blocking=False,
+                needs_human=False,
+            )
+            for i in range(240)
+        )
+        batch_a_comments = comments[:120]
+        batch_b_comments = comments[120:]
+
+        def _v12_dp(group: tuple[rsm.ReviewComment, ...]) -> dict[str, object]:
+            raw = ff._sample_decision_pass(comments=group, action="human_review")
+            raw["status"] = "incomplete"
+            return with_legacy_completeness(
+                raw,
+                head_sha=head_sha,
+                primary_complete=True,
+                claims=[finding_instance_fingerprint(c) for c in group],
+            )
+
+        merged = fa._merge_batch_results(
+            (
+                _r(
+                    "Batch 1",
+                    batch_a_comments,
+                    st="partial",
+                    decision_pass=_v12_dp(batch_a_comments),
+                ),
+                _r(
+                    "Batch 2",
+                    batch_b_comments,
+                    st="partial",
+                    decision_pass=_v12_dp(batch_b_comments),
+                ),
+            ),
+            provider_name=_P,
+            model_name=_M,
+            has_unsupported=False,
+        )
+        self.assertIsNone(merged.persistence_status)
+        self.assertEqual(merged.review_status, "partial")
+        self.assertIsNotNone(merged.decision_pass)
+        assert merged.decision_pass is not None
+        self.assertEqual(
+            merged.decision_pass["schema_version"], LEGACY_COMPLETENESS_SCHEMA
+        )
+        self.assertGreater(
+            len(str(merged.decision_pass).encode("utf-8")), MAX_RECEIPT_BYTES
+        )
+        validated = canonical_decision_receipt(merged.decision_pass)
+        self.assertEqual(len(validated["candidate_claims"]), 240)
+
+        accepted = frozenset(finding_instance_fingerprint(c) for c in comments)
+        settled = project_legacy_settlement(
+            merged,
+            authenticated=True,
+            head_sha=head_sha,
+            accepted_instances=accepted,
+            has_carried_obligation=False,
+        )
+        self.assertEqual(settled.review_status, "complete")
+
 
 if __name__ == "__main__":
     unittest.main()
