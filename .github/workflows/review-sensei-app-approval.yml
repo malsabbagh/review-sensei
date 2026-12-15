@@ -1,4 +1,5 @@
 name: ReviewSensei App approval
+run-name: ReviewSensei App PR ${{ github.event.pull_request.number }} review ${{ github.event.review.id }}
 
 on:
   pull_request_review:

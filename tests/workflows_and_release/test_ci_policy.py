@@ -2557,7 +2557,8 @@ class ReusablePublishGuardTests(unittest.TestCase):
         upload_step = steps[step_names.index("Upload diagnostics artifact")]
         self.assertEqual(
             upload_step["if"],
-            "always() && !cancelled() && needs.plan.outputs.artifacts == 'diagnostics'",
+            "always() && !cancelled() && steps.retry.outputs.mode == 'review' && "
+            "needs.plan.outputs.artifacts == 'diagnostics'",
         )
         self.assertEqual(
             upload_step["uses"],

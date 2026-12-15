@@ -224,7 +224,45 @@ jobs:
             exit 1
           fi
 
+      # Only the source repository's PR retry uses the verifier. Load it from
+      # the same immutable reusable workflow as attempt 1, never from the PR.
+      - name: Load the pinned approval-only retry verifier
+        if: >-
+          github.repository == 'malsabbagh/review-sensei' && github.repository_id == '1336322077' &&
+          github.event_name == 'pull_request' && github.run_attempt != '1'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: malsabbagh/review-sensei
+          ref: ${{ job.workflow_sha }}
+          path: retry-source
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /scripts/ci/retry_approved_review.py
+
+      # The request workflow requires this exact versioned step to have
+      # succeeded on attempt 1. A job re-run uses its original workflow SHA.
+      - name: Route ReviewSensei approval-only retry v1
+        id: retry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          mode=review
+          if [[ "$GITHUB_REPOSITORY" == 'malsabbagh/review-sensei' && "$GITHUB_REPOSITORY_ID" == '1336322077' &&
+                "$GITHUB_EVENT_NAME" == 'pull_request' && "$GITHUB_RUN_ATTEMPT" != '1' ]]; then
+            mode="$(python3 -I retry-source/scripts/ci/retry_approved_review.py verify)"
+          fi
+          case "$mode" in
+            review|approved) echo "mode=$mode" >> "$GITHUB_OUTPUT" ;;
+            *) echo '::error::Unconfirmed review retry route' >&2; exit 1 ;;
+          esac
+
       - name: Check out the same trusted policy as the planner
+        if: steps.retry.outputs.mode == 'review'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.policy }}
@@ -233,11 +271,13 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python
+        if: steps.retry.outputs.mode == 'review'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
 
       - name: Install ReviewSensei v6 runner
+        if: steps.retry.outputs.mode == 'review'
         id: runner-install
         env:
           REVIEW_SENSEI_WORKFLOW_SHA: ${{ job.workflow_sha }}
@@ -334,6 +374,7 @@ jobs:
           "$RUNNER_TEMP/review-sensei-v6-venv/bin/review-sensei-github" v6-run --help >/dev/null
 
       - name: Run ReviewSensei v6 review
+        if: steps.retry.outputs.mode == 'review'
         env:
           GITHUB_TOKEN: ${{ github.token }}
           V6_EXPECTED_PLAN_SHA: ${{ needs.plan.outputs.plan_sha }}
@@ -374,7 +415,7 @@ jobs:
 
       - name: Retain canary package receipt
         if: >-
-          always() && !cancelled() && steps.runner-install.outputs.verified_published_pair == 'true' &&
+          always() && !cancelled() && steps.retry.outputs.mode == 'review' && steps.runner-install.outputs.verified_published_pair == 'true' &&
           github.repository == 'malsabbagh/review-sensei-stable-canary' && github.repository_id == '1492927857'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -384,7 +425,7 @@ jobs:
           retention-days: 30
 
       - name: Upload diagnostics artifact
-        if: always() && !cancelled() && needs.plan.outputs.artifacts == 'diagnostics'
+        if: always() && !cancelled() && steps.retry.outputs.mode == 'review' && needs.plan.outputs.artifacts == 'diagnostics'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: review-sensei-diagnostics
