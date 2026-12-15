@@ -739,12 +739,12 @@ def emit_host_outcome(outcome: RunOutcome, *, output_path: Path | None = None) -
     if "baseline_recovery" in stages or "baseline_refresh" in stages:
         from .baseline import BASELINE_RECOVERY_REASONS, RECOVERABLE_FALLBACK_REASONS
 
-        for field, allowed in (
+        for stage_field, allowed in (
             ("baseline_recovery", BASELINE_RECOVERY_REASONS),
             ("baseline_refresh", RECOVERABLE_FALLBACK_REASONS),
         ):
-            if field in stages and stages[field] not in allowed:
-                stages[field] = "unverifiable-scope"
+            if stage_field in stages and stages[stage_field] not in allowed:
+                stages[stage_field] = "unverifiable-scope"
     outcome = replace(
         outcome,
         diagnostic=sanitize_diagnostic(outcome.diagnostic),
