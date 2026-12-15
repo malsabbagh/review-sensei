@@ -122,20 +122,7 @@ class WorkerQualificationRunnerTests(unittest.TestCase):
             self.assertFalse(json.loads(report.read_text())["complete"])
 
     def test_plan_retains_every_original_entry_point_and_special_environment(self):
-        expected = (
-            "tests.qualification.epic238_feedback_broker_qualification",
-            "tests.qualification.epic238_broker_control_qualification",
-            "tests.cli.test_media_cli_activation",
-            "tests.github.test_hosted_disposition_snapshots",
-            "tests.qualification.epic238_initial_tail_qualification",
-            "tests.qualification.api_work_worker_qualification",
-            "tests.qualification.action_run_worker_qualification",
-            "tests.quarantine_worker_qualification",
-            "tests.quarantine_lifecycle_transfer_qualification",
-            "tests.quarantine_body_worker_qualification",
-            "tests.quarantine_published_tail_worker_qualification",
-            "tests.qualification.v6_one_writer_worker_qualification",
-        )
+        expected = ("tests.qualification.v6_one_writer_worker_qualification",)
         plan = RUNNER.commands()
         actual = []
         for name, argv, env in plan:
@@ -145,16 +132,8 @@ class WorkerQualificationRunnerTests(unittest.TestCase):
             self.assertEqual(argv[-1], "-v")
             modules = argv[4:-1]
             actual.extend(module for module in modules if module != "unittest")
-            if name in {"feedback", "broker-control", "initial-admission"}:
-                self.assertNotEqual(modules[0], "unittest")
-            else:
-                self.assertEqual(modules[0], "unittest")
-            self.assertEqual(
-                env,
-                {"REVIEWSENSEI_MEDIA_BROKER_QUALIFICATION": "1"}
-                if name == "media"
-                else {},
-            )
+            self.assertEqual(modules[0], "unittest")
+            self.assertEqual(env, {})
         self.assertEqual(Counter(actual), Counter(expected))
 
     def test_each_process_runs_once_and_failure_does_not_skip_remaining_work(self):

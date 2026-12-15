@@ -24,14 +24,6 @@ class ProviderDispatchSiteTests(unittest.TestCase):
             ("request_packing.py", "provider", "complete"),
             ("request_packing.py", "provider", "evaluate"),
             ("evaluation.py", "self._provider", "complete"),
-            ("reply_finalization_plan.py", "refreshed", "evaluate"),
-            ("event_routing_contract.py", "eligibility", "evaluate"),
-            ("human_file_review.py", "self", "evaluate"),
-            ("application.py", "ReviewCheckPublisher(http=http)", "complete"),
-            ("publication.py", "eligibility", "evaluate"),
-            ("publication.py", "adjusted", "evaluate"),
-            ("publication.py", "ReviewCheckPublisher(http=self.http)", "complete"),
-            ("publication.py", "self.checks", "complete"),
         }
         sources = (
             root / "src/review_sensei",

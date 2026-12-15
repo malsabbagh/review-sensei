@@ -49,7 +49,7 @@ from review_sensei.validation import (
 
 from .errors import GitHubHTTPError
 from .http import HISTORY_PAGE_SIZES, GitHubHttp
-from .publication import (
+from .v6_finding_markers import (
     APPROVAL_ELIGIBILITY_MARKER_PREFIX,
     approval_eligibility_from_body,
     finding_fingerprint_from_body,

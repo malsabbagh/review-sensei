@@ -338,26 +338,6 @@ class CoalescedAdmissionTests(QueueFixture, unittest.TestCase):
         self.assertEqual([context.reason for context in contexts], ["admission"])
         self.assertFalse(store.document["attempted_ids"])
 
-    def test_indexed_actual_codec_complete_varied_feedback_100_250_two_checkpoints(
-        self,
-    ):
-        from tests.core.test_assessment_history_index import IndexedHistoryTests
-
-        self.measurements = []
-        for count in (100, 250):
-            case = IndexedHistoryTests()
-            run = case.run_work
-
-            def coalesced(*args, **kwargs):
-                kwargs["checkpoint"].coalesce_admission_dispatch = True
-                return run(*args, **kwargs)
-
-            case.run_work = coalesced
-            result = case.profile(count, full_feedback=True, frozen_inventory=True)
-            self.assertLessEqual(result["parts"], 2 * result["sources"] + 2)
-            self.assertEqual(result["direct_source_references"], result["sources"] - 1)
-            self.measurements.append(result)
-
     def test_real_parent_kill_before_after_combined_save_and_original_receipt_restart(
         self,
     ):

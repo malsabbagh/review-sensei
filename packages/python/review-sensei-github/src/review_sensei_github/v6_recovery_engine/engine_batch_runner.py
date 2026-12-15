@@ -104,6 +104,7 @@ from .batch_planning import (
     _evidence_binding_for_request,
     _partition_storage_id,
     _read_partitioned_batch_output,
+    _reconstruct_partitioned_result,
     _reconstruct_split_batch_plan,
     _request_input_digest,
     _split_batch_plan_into_parts,
@@ -122,6 +123,7 @@ from .ledger_window import (
     _batch_output_has_complete_analysis_coverage,
     _carried_finding_intents,
     _CollectedLedger,
+    _is_non_adopted_deferred_decision_op,
     _normalize_hold_blocker,
     _PriorBatchWindow,
     _redact_batch_result_secrets,
@@ -1019,6 +1021,58 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                 batches=[b.to_plan_dict() for b in context.planned_batches],
                 non_text_changes=context.non_text_changes,
             )
+            retained_unresolved: list[UnresolvedResultRecord] = list(unresolved_results)
+            seen_unresolved_keys = {
+                (u.operation_id, u.payload_sha256) for u in retained_unresolved
+            }
+            receipted_result_keys = {
+                (r.operation_id, r.payload_sha256) for r in collected.receipts
+            }
+            for manifest_rec in result_manifests:
+                key = (manifest_rec.operation_id, manifest_rec.payload_sha256)
+                if (
+                    manifest_rec.pr_head_sha != context.head_sha
+                    or key not in receipted_result_keys
+                    or key in seen_unresolved_keys
+                ):
+                    continue
+                try:
+                    reconstructed = _reconstruct_partitioned_result(
+                        request=scoped_request,
+                        manifest_rec=manifest_rec,
+                        result_parts=result_parts,
+                        comment_ids_by_record_id=comment_ids_by_record_id,
+                    )
+                except ReviewInputError as exc:
+                    return (
+                        scoped_request,
+                        None,
+                        calls_started_this_run,
+                        owners,
+                        owner_cid,
+                        unresolved_results,
+                        result_parts,
+                        result_manifests,
+                        comment_ids_by_record_id,
+                        self._finalize_hold(
+                            request=scoped_request,
+                            guard=guard,
+                            prior_hint=prior_hint,
+                            blocker=(
+                                exc.diagnostic
+                                or "corrupted_pr_unresolved_result_digest"
+                            ),
+                            missing_evidence=(manifest_rec.record_id,),
+                            model_calls_started=0,
+                            operation_model_calls_total=(
+                                None if op_calls_unknown else known_op_calls
+                            ),
+                            operation_model_calls_unknown=op_calls_unknown,
+                        ),
+                    )
+                retained_unresolved.append(reconstructed)
+                seen_unresolved_keys.add(key)
+
             try:
                 retained_coverage = require_retained_coverage(
                     pr_head_sha=context.head_sha,
@@ -1046,6 +1100,7 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                     batch_outputs=collected.batch_outputs,
                     completion_receipts=collected.receipts,
                     intents=collected.intents,
+                    unresolved_results=tuple(retained_unresolved),
                 )
             except ReviewInputError as exc:
                 return (
@@ -2973,16 +3028,33 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                 ]
                 return (0 if cids else 1, min_gen, min(cids) if cids else 0, op_id)
 
-            prior_source_op_candidates = {
-                out.operation_id
-                for out in outputs_by_id.values()
-                if out.operation_id != scoped_request.operation_id
-            } | {
+            adopted_output_ops = {out.operation_id for out in outputs_by_id.values()}
+            adopted_output_record_ids = {
+                out.record_id for out in outputs_by_id.values()
+            }
+            authenticated_output_record_ids = (
+                collected._same_head_authenticated_output_record_ids(context.head_sha)
+            )
+            deferred_part_ops = {
                 dpart.operation_id
                 for dpart in collected.assessment_parts
                 if dpart.record_id.startswith("deferred-decision:")
                 and dpart.pr_head_sha == context.head_sha
                 and dpart.operation_id != scoped_request.operation_id
+            }
+            prior_source_op_candidates = (
+                adopted_output_ops - {scoped_request.operation_id}
+            ) | {
+                op_id
+                for op_id in deferred_part_ops
+                if not _is_non_adopted_deferred_decision_op(
+                    operation_id=op_id,
+                    pr_head_sha=context.head_sha,
+                    assessment_parts=collected.assessment_parts,
+                    adopted_output_ops=adopted_output_ops,
+                    adopted_output_record_ids=adopted_output_record_ids,
+                    authenticated_output_record_ids=authenticated_output_record_ids,
+                )
             }
             prior_source_ops = sorted(
                 prior_source_op_candidates, key=_prior_op_chronology_key

@@ -39,11 +39,15 @@ from review_sensei.presentation import (
 from review_sensei.validation import DEFAULT_REVIEW_LIMITS, validate_repository_path
 
 from .errors import GitHubHTTPError, GitHubResponseTooLargeError
-from .publication import _FINDING_INSTANCE_RE, _FINDING_MARKER_RE, _FINDING_MARKER_V2_RE
 from .v6_credential_matrix import (
     CredentialKind,
     GitHubEventKind,
     RepositoryVisibility,
+)
+from .v6_finding_markers import (
+    _FINDING_INSTANCE_RE,
+    _FINDING_MARKER_RE,
+    _FINDING_MARKER_V2_RE,
 )
 from .v6_finding_targets import FindingTarget, FindingTargets
 from .v6_pagination import NoProgressGuard, PaginatedRecord, StabilityVerifiedPaginator

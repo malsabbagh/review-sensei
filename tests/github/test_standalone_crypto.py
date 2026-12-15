@@ -82,7 +82,6 @@ class EngineBundleTests(unittest.TestCase):
             "python_modules": [
                 "review_sensei",
                 "review_sensei.cli",
-                "review_sensei.hosting.github.trigger",
                 "ssl",
             ],
             "pyz_archives": 1,
@@ -104,7 +103,7 @@ class EngineBundleTests(unittest.TestCase):
         report = CHECKER.check_bundle(self.bundle, run=self.run_probe)
         self.assertEqual(report["check"], "passed")
         self.assertEqual(report["boundary"], "engine-only")
-        self.assertEqual(report["python_modules"], 4)
+        self.assertEqual(report["python_modules"], 3)
         self.assertEqual(len(report["inventory_sha256"]), 64)
 
     def test_collected_data_names_do_not_create_forbidden_packages(self):

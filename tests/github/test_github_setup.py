@@ -2493,7 +2493,8 @@ class GitHubSetupClientTests(unittest.TestCase):
     def test_inspect_local_trigger_override_and_protection_discrepancies(self):
         repository_root = Path(__file__).resolve().parents[2]
         compliant = (
-            repository_root / "src/review_sensei/hosting/github/trigger.py"
+            repository_root
+            / "packages/python/review-sensei-github/src/review_sensei_github/trigger.py"
         ).read_text(encoding="utf-8")
         res_ok = inspect_local_trigger_override(compliant)
         self.assertTrue(res_ok.is_current)

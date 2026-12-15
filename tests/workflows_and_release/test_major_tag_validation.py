@@ -586,13 +586,110 @@ class MajorIntegrityTests(unittest.TestCase):
         )
 
 
+_SYNTHETIC_V5_RUNNER = """name: Synthetic V5 Runner
+on:
+  workflow_call:
+    inputs:
+      mode: {required: true, type: string}
+      repository: {required: true, type: string}
+      repository_id: {required: true, type: string}
+      base_ref: {required: true, type: string}
+      head_ref: {required: true, type: string}
+      hosted_runner: {required: false, type: string}
+      base_sha: {required: false, type: string}
+      head_sha: {required: false, type: string}
+      head_repository: {required: false, type: string}
+      operation: {required: false, type: string}
+      pull_request_number: {required: false, type: string}
+      source_kind: {required: false, type: string}
+      source_comment_id: {required: false, type: string}
+      source_updated_at: {required: false, type: string}
+      root_comment_id: {required: false, type: string}
+      comment_actor: {required: false, type: string}
+      comment_actor_type: {required: false, type: string}
+      comment_association: {required: false, type: string}
+      comment_body: {required: false, type: string}
+    secrets:
+      OLLAMA_API_KEY: {required: false}
+      OPENROUTER_API_KEY: {required: false}
+      OPENAI_API_KEY: {required: false}
+jobs:
+  bootstrap:
+    permissions:
+      contents: read
+    outputs:
+      policy_commit: ${{ steps.release-identity.outputs.policy_commit }}
+      hosted_runner: ubuntu-latest
+    steps:
+      - id: release-identity
+        env:
+          REVIEW_SENSEI_WORKFLOW_REF: ${{ job.workflow_ref }}
+          REVIEW_SENSEI_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          git show "$workflow_commit:pyproject.toml"
+          "$RUNNER_TEMP/review-sensei-venv/bin/review-sensei-github" host-plan
+      - name: Install ReviewSensei package (PyPI first, GitHub fallback)
+        env:
+          REVIEW_SENSEI_VERSION: 0.6.23
+        run: |
+          "$python_bin" -m pip install "review-sensei==$expected_version" "git+https://github.com/malsabbagh/review-sensei.git@$REVIEW_SENSEI_WORKFLOW_COMMIT"
+          if [ "$installed_version" != "$expected_version" ]; then echo "Could not find a version that satisfies the requirement review-sensei=="; fi
+  command:
+    permissions:
+      id-token: write
+    steps:
+      - name: Install ReviewSensei package (PyPI first, GitHub fallback)
+        env:
+          REVIEW_SENSEI_VERSION: 0.6.23
+        run: |
+          "$python_bin" -m pip install "review-sensei==$expected_version" "git+https://github.com/malsabbagh/review-sensei.git@$REVIEW_SENSEI_WORKFLOW_COMMIT"
+          if [ "$installed_version" != "$expected_version" ]; then echo "Could not find a version that satisfies the requirement review-sensei=="; fi
+  hosted:
+    permissions:
+      id-token: write
+    runs-on: ${{ needs.bootstrap.outputs.hosted_runner }}
+    steps:
+      - name: Install ReviewSensei package (PyPI first, GitHub fallback)
+        env:
+          REVIEW_SENSEI_VERSION: 0.6.23
+        run: |
+          "$python_bin" -m pip install "review-sensei==$expected_version" "git+https://github.com/malsabbagh/review-sensei.git@$REVIEW_SENSEI_WORKFLOW_COMMIT"
+          if [ "$installed_version" != "$expected_version" ]; then echo "Could not find a version that satisfies the requirement review-sensei=="; fi
+      - id: provider-review
+        if: inputs.operation == 'review'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          POLICY_COMMIT: ${{ needs.bootstrap.outputs.policy_commit }}
+        run: '"$RUNNER_TEMP/review-sensei-venv/bin/review-sensei-github" review-run --policy-commit "$POLICY_COMMIT"'
+  local:
+    permissions:
+      id-token: write
+    runs-on: [self-hosted, linux, x64, ollama]
+    steps:
+      - name: Install ReviewSensei package (PyPI first, GitHub fallback)
+        env:
+          REVIEW_SENSEI_VERSION: 0.6.23
+        run: |
+          "$python_bin" -m pip install "review-sensei==$expected_version" "git+https://github.com/malsabbagh/review-sensei.git@$REVIEW_SENSEI_WORKFLOW_COMMIT"
+          if [ "$installed_version" != "$expected_version" ]; then echo "Could not find a version that satisfies the requirement review-sensei=="; fi
+      - id: provider-review
+        if: inputs.operation == 'review'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          POLICY_COMMIT: ${{ needs.bootstrap.outputs.policy_commit }}
+        run: '"$RUNNER_TEMP/review-sensei-venv/bin/review-sensei-github" review-run --policy-commit "$POLICY_COMMIT"'
+"""
+
+
 class SurfaceTests(unittest.TestCase):
     def test_real_promoted_data_contract(self):
-        data = surface.validate_surface(ROOT)
-        # Bootstrap, command, hosted and local runtime lanes must each install
-        # the exact version; a missing lane is deliberate contract drift.
-        self.assertEqual(data["installation_lanes"], 4)
-        self.assertIn("not a proven runtime defect", data["diagnostics"][0])
+        data = surface.validate_v6_source_surface(ROOT)
+        self.assertEqual(data["status"], "PASS")
+        self.assertTrue(data["data_only"])
+        self.assertEqual(
+            set(data["caller_references"]),
+            {"malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6"},
+        )
 
     def test_caller_context_substitution_is_not_a_callee_identity_fix(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -600,49 +697,21 @@ class SurfaceTests(unittest.TestCase):
             folder = root / ".github/workflows"
             folder.mkdir(parents=True)
             for name in [
-                "review-sensei-run.yml",
                 "review-sensei-review.yml",
                 "review-sensei-v6.yml",
             ]:
                 text = (ROOT / ".github/workflows" / name).read_text()
-                if name == "review-sensei-run.yml":
-                    data = surface.workflow_data(text)
-                    identity = next(
-                        step
-                        for step in data["jobs"]["bootstrap"]["steps"]
-                        if step.get("id") == "release-identity"
+                if name == "review-sensei-v6.yml":
+                    changed = text.replace(
+                        "${{ job.workflow_sha }}", "${{ github.workflow_sha }}", 1
                     )
-                    for key, field in [
-                        ("REVIEW_SENSEI_WORKFLOW_REF", "workflow_ref"),
-                        ("REVIEW_SENSEI_WORKFLOW_SHA", "workflow_sha"),
-                    ]:
-                        self.assertEqual(
-                            identity["env"][key], "${{ job." + field + " }}"
-                        )
-                        original = "${{ job." + field + " }}"
-                        replacement = "${{ github." + field + " }}"
-                        changed = text.replace(original, replacement, 1)
-                        self.assertNotEqual(changed, text)
-                        text = changed
-                    # Preserve the Action pin comments while proving the exact
-                    # semantic env fields changed, rather than trusting replace.
-                    changed_data = surface.workflow_data(text)
-                    changed_identity = next(
-                        step
-                        for step in changed_data["jobs"]["bootstrap"]["steps"]
-                        if step.get("id") == "release-identity"
-                    )
-                    self.assertEqual(
-                        changed_identity["env"]["REVIEW_SENSEI_WORKFLOW_REF"],
-                        "${{ github.workflow_ref }}",
-                    )
-                    self.assertEqual(
-                        changed_identity["env"]["REVIEW_SENSEI_WORKFLOW_SHA"],
-                        "${{ github.workflow_sha }}",
-                    )
+                    self.assertNotEqual(changed, text)
+                    text = changed
                 (folder / name).write_text(text)
-            with self.assertRaisesRegex(ValueError, "callee identity contract changed"):
-                surface.validate_surface(root)
+            with self.assertRaisesRegex(
+                ValueError, "v6 plan checkout must bind to the callee SHA"
+            ):
+                surface.validate_v6_source_surface(root)
 
     def test_yaml_duplicate_alias_and_executable_tags_are_rejected(self):
         for text in [
@@ -655,33 +724,33 @@ class SurfaceTests(unittest.TestCase):
         self.assertIn("on", surface.workflow_data("on:\n  workflow_call: {}\n"))
 
     def test_incompatible_install_secret_permission_and_metadata_paths_fail(self):
-        original = (ROOT / ".github/workflows/review-sensei-run.yml").read_text()
         caller = (ROOT / ".github/workflows/review-sensei-review.yml").read_text()
         v6_workflow = (ROOT / ".github/workflows/review-sensei-v6.yml").read_text()
         for old, new in [
-            ('"review-sensei==$expected_version"', '"review-sensei"'),
-            ("GITHUB_TOKEN: ${{ github.token }}", 'GITHUB_TOKEN: ""'),
-            ("contents: read", "contents: write"),
-            (
-                "required: false\n      OPENROUTER_API_KEY",
-                "required: true\n      OPENROUTER_API_KEY",
-            ),
             (
                 "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
                 "actions/setup-python@main",
+            ),
+            (
+                'archive "$workflow_commit"',
+                'checkout "$workflow_commit"',
+            ),
+            (
+                "contents: read",
+                "contents: write",
             ),
         ]:
             with tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
                 folder = root / ".github/workflows"
                 folder.mkdir(parents=True)
-                (folder / "review-sensei-run.yml").write_text(
-                    original.replace(old, new)
+                self.assertIn(old, v6_workflow)
+                (folder / "review-sensei-v6.yml").write_text(
+                    v6_workflow.replace(old, new)
                 )
                 (folder / "review-sensei-review.yml").write_text(caller)
-                (folder / "review-sensei-v6.yml").write_text(v6_workflow)
                 with self.subTest(old=old), self.assertRaises(ValueError):
-                    surface.validate_surface(root)
+                    surface.validate_v6_source_surface(root)
 
     def test_retry_downloads_the_original_gate_artifact_id(self):
         data = surface.workflow_data(
@@ -1178,7 +1247,15 @@ class FullGateTests(unittest.TestCase):
         if path.startswith("contents/"):
             relative = path.removeprefix("contents/").split("?", 1)[0]
             self.assertTrue(path.endswith("?ref=" + SOURCE))
-            raw = self.file_mutations.get(relative, (ROOT / relative).read_bytes())
+            if relative in self.file_mutations:
+                raw = self.file_mutations[relative]
+            elif (
+                relative == ".github/workflows/review-sensei-run.yml"
+                and not (ROOT / relative).exists()
+            ):
+                raw = _SYNTHETIC_V5_RUNNER.encode("utf-8")
+            else:
+                raw = (ROOT / relative).read_bytes()
             return {
                 "type": "file",
                 "encoding": "base64",

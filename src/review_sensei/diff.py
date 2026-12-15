@@ -248,14 +248,6 @@ def _decode_rename_path(line: str, prefix: str) -> str | None:
     return _decode_path_field(field, label="diff rename path", side=False)
 
 
-def _add_path(paths: dict[str, None], path: str | None, limits: ReviewLimits) -> None:
-    if path is None:
-        return
-    paths.setdefault(path, None)
-    if len(paths) > limits.max_diff_files:
-        raise _invalid("diff contains too many files")
-
-
 def analyze_diff(
     diff: str,
     *,

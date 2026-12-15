@@ -434,37 +434,6 @@ def _override_command(
     )
 
 
-def resolve_finding_reference(reference: str, fingerprints: Sequence[str]) -> str:
-    """Resolve one displayed finding id to exactly one current fingerprint."""
-
-    if (
-        not isinstance(reference, str)
-        or _FINDING_REFERENCE.fullmatch(reference) is None
-    ):
-        raise ReviewInputError("finding id is invalid")
-    body = reference[3:] if reference.lower().startswith("rs-") else reference
-    from .presentation import assign_finding_identifiers
-
-    assigned = assign_finding_identifiers(fingerprints)
-    wanted = f"RS-{body.upper()}"
-    matches = [
-        fingerprint
-        for fingerprint, identifier in assigned.items()
-        if identifier.upper() == wanted
-    ]
-    if len(matches) == 1:
-        return matches[0]
-    exact = [
-        fingerprint
-        for fingerprint in fingerprints
-        if fingerprint.lower() == body.lower()
-        and _FINGERPRINT.fullmatch(fingerprint.lower())
-    ]
-    if len(exact) == 1:
-        return exact[0]
-    raise ReviewInputError("finding id does not match one current finding")
-
-
 def resolve_finding_identity(
     reference: str, inventory: Sequence[FindingIdentity]
 ) -> FindingIdentity:
@@ -1346,11 +1315,8 @@ def apply_session_command(
         )
     if not planned:
         raise ReviewInputError("finding disposition is invalid")
-    from .session import read_session_dispositions
-
     before = {
-        (item.get("fingerprint"), item.get("head_sha"))
-        for item in read_session_dispositions(ledger, record)
+        (item.get("fingerprint"), item.get("head_sha")) for item in record.dispositions
     }
     if not initialized_with_mutation:
         record = _append_dispositions(
@@ -1428,9 +1394,7 @@ def _evolve_dispositions(
 ) -> SessionRecord:
     """Prune other heads, keep the first decision, and enforce the current-head budget."""
 
-    from .session import read_session_dispositions
-
-    current_values = read_session_dispositions(ledger, record)
+    current_values = record.dispositions
     kept: list[dict[str, object]] = []
     for item in current_values:
         if not isinstance(item, Mapping):
@@ -1458,71 +1422,14 @@ def _evolve_dispositions(
     if unheaded > MAX_UNHEADED_DISPOSITIONS:
         raise ReviewInputError("session disposition limit reached")
     headed = sum(1 for item in kept if item.get("head_sha") == head_sha)
-    from .disposition_snapshot import DISPOSITION_PAGE_ITEMS
-
-    # A qualified paged candidate closes the first page while it still fits
-    # one evidence promise. Waiting for the embedded byte ceiling can require
-    # several new pages in one command; the separate receipt is never spare
-    # evidence capacity. Existing v1 adapters retain their original threshold.
-    first_page = (
-        getattr(ledger, "enable_disposition_snapshot_writes", False) is True
-        and getattr(ledger, "supports_paged_disposition_snapshot_writes", False) is True
-        and callable(getattr(ledger, "stage_disposition_snapshot_batch", None))
-        and len(kept) >= DISPOSITION_PAGE_ITEMS
-    )
-    from .session import disposition_snapshot_capacity
-
-    action = (
-        record.api_run_accounting.get("action")
-        if isinstance(record.api_run_accounting, Mapping)
-        else None
-    )
-    joint_root_pressure = (
-        record.finding_lifecycle is not None
-        and isinstance(action, Mapping)
-        and action.get("phase") == "pending"
-        and disposition_array_bytes(kept) > disposition_snapshot_capacity(record)
-    )
-    needs_snapshot = (
-        record.disposition_snapshot is not None
-        or joint_root_pressure
-        or first_page
-        or (head_sha is not None and headed > MAX_DISPOSITIONS_PER_HEAD)
-        or disposition_array_bytes(kept) > MAX_DISPOSITION_BYTES
-    )
-    if (
-        needs_snapshot
-        and getattr(ledger, "enable_disposition_snapshot_writes", False) is True
+    if (head_sha is not None and headed > MAX_DISPOSITIONS_PER_HEAD) or (
+        disposition_array_bytes(kept) > MAX_DISPOSITION_BYTES
     ):
-        from .session import stage_session_dispositions
-
-        return stage_session_dispositions(
-            ledger, record, kept, head_sha=head_sha, now=now
-        )
-    if record.disposition_snapshot is not None:
-        raise ReviewInputError(
-            "disposition snapshot writer is disabled; decisions retained"
-        )
-    if needs_snapshot:
         raise ReviewInputError("session disposition limit reached")
     return record.evolve(
         now=now,
         generation=record.generation + 1,
         dispositions=tuple(kept),
-    )
-
-
-def _evolve_disposition(
-    record: SessionRecord,
-    disposition: FindingDisposition,
-    *,
-    now: datetime | None,
-) -> SessionRecord:
-    return _evolve_dispositions(
-        record,
-        (disposition,),
-        head_sha=disposition.head_sha,
-        now=now,
     )
 
 
@@ -1569,24 +1476,6 @@ def _append_dispositions(
         )
 
     return replace(identity, mutate, now=now)
-
-
-def _append_disposition(
-    ledger: SessionLedger,
-    identity: SessionIdentity,
-    record: SessionRecord,
-    disposition: FindingDisposition,
-    *,
-    now: datetime | None,
-) -> SessionRecord:
-    return _append_dispositions(
-        ledger,
-        identity,
-        record,
-        (disposition,),
-        head_sha=disposition.head_sha,
-        now=now,
-    )
 
 
 def disposition_honors_fingerprint(
@@ -1716,9 +1605,7 @@ def session_dispositions(
 
     if not isinstance(record, SessionRecord):
         raise ReviewInputError("session record is invalid")
-    from .session import read_session_dispositions
-
-    return decode_session_dispositions(read_session_dispositions(ledger, record))
+    return decode_session_dispositions(record.dispositions)
 
 
 def render_convergence_summary(

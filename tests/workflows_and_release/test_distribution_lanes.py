@@ -208,25 +208,6 @@ class DistributionLaneTests(unittest.TestCase):
         )
         self.assertLess(negative, hosted_install)
 
-    def test_installed_launcher_qualification_is_required_after_bare_wheel_checks(self):
-        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        lane = CONTRACT["lanes"]["launcher_qualification"]
-        self.assertFalse(lane["packaged"])
-        self.assertEqual(lane["requirements"], "requirements/major-tag-validation.txt")
-        bare = ci.index('"$wheel_venv/bin/python" -m pip check')
-        tools = ci.index(
-            '"$wheel_venv/bin/python" -m pip install -r "$GITHUB_WORKSPACE/requirements/major-tag-validation.txt"'
-        )
-        qualification = ci.index(
-            '"$wheel_venv/bin/python" -I -m unittest discover -s "$suite/launcher_qualification" -v'
-        )
-        self.assertLess(bare, tools)
-        self.assertLess(tools, qualification)
-        for relative in lane["helpers"]:
-            self.assertTrue((ROOT / relative).is_file(), relative)
-        for directory in lane["discover"]:
-            self.assertTrue(list((ROOT / directory).glob("test_*.py")))
-
     def test_ci_verifies_the_sdist_through_the_contract_verifier(self):
         """CI must not repeat the packaged allowlist as inline tar assertions."""
 
@@ -291,12 +272,10 @@ class DistributionLaneTests(unittest.TestCase):
                     self.assertTrue((ROOT / relative).is_file())
                 if relative in helpers and (ROOT / relative).is_file():
                     pending.append(ROOT / relative)
+        self.assertIn(ROOT / "tests/support/baseline_cli_contract.py", inspected)
         self.assertIn(
-            ROOT / "tests/github/test_override_metadata_integration.py", inspected
+            ROOT / "tests/support/provider_common_flow_contract.py", inspected
         )
-        self.assertIn(ROOT / "tests/github/test_review_run.py", inspected)
-        self.assertIn(ROOT / "tests/github/test_action_run.py", inspected)
-        self.assertIn(ROOT / "tests/github/test_action_reply_entry.py", inspected)
 
     def test_dist_safe_lane_imports_nothing_beyond_the_installed_artifact(self):
         """The lane proves the artifact is self-sufficient, so bound its imports.

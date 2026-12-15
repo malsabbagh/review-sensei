@@ -443,30 +443,6 @@ _UNSAFE_OP_KEYWORDS = frozenset(
 )
 
 
-def _enclosing_scope_preceding_lines(
-    lines: Sequence[str], line_number: int
-) -> list[str]:
-    """Return lines preceding ``line_number`` (1-based) within the enclosing block."""
-    if line_number <= 1 or line_number > len(lines):
-        return []
-    target = lines[line_number - 1]
-    target_indent = len(target) - len(target.lstrip(" \t"))
-    collected: list[str] = []
-    for idx in range(line_number - 2, -1, -1):
-        raw = lines[idx]
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        indent = len(raw) - len(raw.lstrip(" \t"))
-        collected.append(stripped)
-        if indent < target_indent and stripped.startswith(
-            ("def ", "async def ", "class ")
-        ):
-            break
-    collected.reverse()
-    return collected
-
-
 def _line_is_harmless_constant_or_declaration(line_text: str) -> bool:
     """Return True when a single line is a constant assignment, import, pass, or literal."""
     stripped = line_text.strip()

@@ -29,10 +29,7 @@ def child(case: str, report: Path, wheel: Path) -> None:
     # Test fixtures are repository data; never place src on the import path.
     root = Path(__file__).resolve().parents[2]
     sys.path.insert(0, str(root))
-    import review_sensei
-    from review_sensei import cli
     from review_sensei.hosting import github
-    from review_sensei.human_assessment import MAX_HUMAN_SOURCE_BYTES
     from tests.github.test_human_assessment import (
         APP,
         HEAD,
@@ -44,6 +41,10 @@ def child(case: str, report: Path, wheel: Path) -> None:
         response_for,
     )
     from tests.github.test_reply_ingress_pending import state_with_inventory
+
+    import review_sensei
+    from review_sensei import cli
+    from review_sensei.human_assessment import MAX_HUMAN_SOURCE_BYTES
 
     package = Path(review_sensei.__file__).resolve().parent
     assert "site-packages" in package.parts and package != root / "src/review_sensei"

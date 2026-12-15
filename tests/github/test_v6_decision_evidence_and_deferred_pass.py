@@ -3689,6 +3689,269 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             {"dispatch_state": "possibly_accepted", "reason": "invalid_response"},
         )
 
+    def test_retry_transient_verification_failure_and_legacy_missing_origin_on_fresh_grant(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_deferred_decision import (
+            has_defer_eligible_candidates,
+            replay_prior_deferred_checkpoints,
+        )
+
+        from review_sensei.review_decision_receipt import with_legacy_completeness
+
+        def verify(request):
+            payload = json.loads(request.prompt)
+            return ProviderResponse(
+                text=canonical(
+                    {
+                        c["candidate_id"]: {
+                            "outcome": "supported",
+                            "evidence_sha256": [
+                                e if isinstance(e, str) else e["sha256"]
+                                for e in c["evidence"][:1]
+                            ],
+                        }
+                        for c in payload["candidates"]
+                    }
+                ),
+                provider="ollama",
+                model=request.model,
+            )
+
+        settings = _decision_settings()
+        clef = _RecordingClefAdapter(settings)
+        rev = OllamaProvider(
+            model="primary-verify",
+            max_output_tokens=1024,
+            allow_model_override=False,
+            opener=ollama_recording_opener(verify),
+        )
+        service = ReviewService(
+            rev,
+            stages=(Stage("review", "Review {diff}", ("summary", "comments")),),
+            budget=ResourceBudget.create(max_provider_calls=64, max_prompt_bytes=4000),
+            decision_provider=clef,
+            decision_configuration=settings,
+        )
+        ctx, plan_sha = _build_two_batch_split_context(service=service)
+        b0, b1 = ctx.planned_batches
+        b0_res = ReviewResult("B0", (), "cloud-ollama", review_status="complete")
+        c0 = ReviewComment(
+            path=b1.paths[0],
+            line=42,
+            side="RIGHT",
+            body="Check verification retry.",
+            blocking=True,
+        )
+        dp_unavail = with_legacy_completeness(
+            {
+                **_make_sample_dp(
+                    (c0,),
+                    calls=1,
+                    input_bytes=4_000,
+                    unprocessed_indices=(),
+                ),
+                "status": "incomplete",
+                "candidates": [
+                    {
+                        "candidate_id": "c0000",
+                        "fingerprint": _make_sample_dp((c0,))["candidates"][0][
+                            "fingerprint"
+                        ],
+                        "status": "assessed",
+                        "action": "human_review",
+                        "verification": "unavailable",
+                        "suspected_duplicate": False,
+                        "assessments": {
+                            "duplicate": "different_concern",
+                            "evidence": "supported",
+                            "kind": "behavioral_defect",
+                            "next": "verify_further",
+                        },
+                    }
+                ],
+            },
+            head_sha=HEAD_A,
+            primary_complete=True,
+        )
+        prov_transport = {
+            "schema_version": "1.0",
+            "absolute_deadline_ms": 1_800_000,
+            "candidates": {"c0000": {"dispatched": True, "reason": "transport_error"}},
+        }
+        res_transport = ReviewResult(
+            "B1",
+            (c0,),
+            "cloud-ollama",
+            review_status="partial",
+            decision_pass=dp_unavail,
+            decision_origin_provenance=prov_transport,
+        )
+        self.assertTrue(has_defer_eligible_candidates(dp_unavail, prov_transport))
+
+        # Automatic / non-reset pass must NOT retry transport_error verification.
+        no_reset_parts: list[ReassessmentPartRecord] = []
+        out_no_reset = run_deferred_decision_pass(
+            context=ctx,
+            plan_sha256=plan_sha,
+            operation_id="op-no-reset",
+            batch_results=(b0_res, res_transport),
+            outputs_by_id=None,
+            remaining_review_calls=20,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_005.0,
+            existing_parts=no_reset_parts,
+            persist_part=lambda r: no_reset_parts.append(r) or len(no_reset_parts),
+            reset_window_allowance=False,
+        )
+        self.assertEqual(out_no_reset.new_calls, 0)
+        self.assertEqual(no_reset_parts, [])
+
+        # Fresh remaining grant retries transport_error verification and settles it.
+        reset_parts: list[ReassessmentPartRecord] = []
+        out_reset = run_deferred_decision_pass(
+            context=ctx,
+            plan_sha256=plan_sha,
+            operation_id="op-reset-transport",
+            batch_results=(b0_res, res_transport),
+            outputs_by_id=None,
+            remaining_review_calls=20,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_005.0,
+            existing_parts=reset_parts,
+            persist_part=lambda r: reset_parts.append(r) or len(reset_parts),
+            reset_window_allowance=True,
+        )
+        self.assertEqual(out_reset.new_calls, 1)
+        self.assertEqual(
+            out_reset.batch_results[1].decision_pass["candidates"][0]["verification"],
+            "supported",
+        )
+        self.assertEqual(out_reset.batch_results[1].decision_pass["status"], "complete")
+
+        # Legacy BatchOutputRecord without origin record ALSO retries on fresh grant,
+        # while staying blocked without reset_window_allowance.
+        res_legacy_missing_origin = replace(
+            res_transport, decision_origin_provenance=None
+        )
+        out_map = {
+            b0.batch_id: BatchOutputRecord(
+                record_id="out:b0",
+                operation_id="op-old",
+                batch_id=b0.batch_id,
+                plan_sha256=plan_sha,
+                hunk_ids_reviewed=b0.primary_hunk_ids,
+                findings=(),
+                summary="B0",
+                provider="cloud-ollama",
+                model="dummy",
+                review_status="complete",
+                decision_pass=b0_res.decision_pass,
+            ),
+            b1.batch_id: BatchOutputRecord(
+                record_id="out:b1",
+                operation_id="op-old",
+                batch_id=b1.batch_id,
+                plan_sha256=plan_sha,
+                hunk_ids_reviewed=b1.primary_hunk_ids,
+                findings=(serialize_v6_finding(c0),),
+                summary="B1",
+                provider="cloud-ollama",
+                model="dummy",
+                review_status="partial",
+                decision_pass=dp_unavail,
+            ),
+        }
+        legacy_no_reset = run_deferred_decision_pass(
+            context=ctx,
+            plan_sha256=plan_sha,
+            operation_id="op-leg-no-reset",
+            batch_results=(b0_res, res_legacy_missing_origin),
+            outputs_by_id=out_map,
+            verified_output_plans={"op-old": plan_sha},
+            remaining_review_calls=20,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_006.0,
+            existing_parts=[],
+            persist_part=lambda r: 1,
+            reset_window_allowance=False,
+        )
+        self.assertEqual(legacy_no_reset.new_calls, 0)
+
+        legacy_reset_parts: list[ReassessmentPartRecord] = []
+        legacy_reset = run_deferred_decision_pass(
+            context=ctx,
+            plan_sha256=plan_sha,
+            operation_id="op-leg-reset",
+            batch_results=(b0_res, res_legacy_missing_origin),
+            outputs_by_id=out_map,
+            verified_output_plans={"op-old": plan_sha},
+            remaining_review_calls=20,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_006.0,
+            existing_parts=legacy_reset_parts,
+            persist_part=lambda r: (
+                legacy_reset_parts.append(r) or len(legacy_reset_parts)
+            ),
+            reset_window_allowance=True,
+        )
+        self.assertEqual(legacy_reset.new_calls, 1)
+        self.assertIn(
+            "origin", [p.part_payload.get("kind") for p in legacy_reset_parts]
+        )
+        replayed_legacy = replay_prior_deferred_checkpoints(
+            context=ctx,
+            plan_sha256=plan_sha,
+            operation_id="op-leg-reset",
+            batch_results=(b0_res, res_legacy_missing_origin),
+            outputs_by_id=out_map,
+            existing_parts=legacy_reset_parts,
+            now_fn=lambda: 1_006.0,
+            allow_resumed_budget_or_deadline=True,
+            verified_output_plans={"op-old": plan_sha, "op-leg-reset": plan_sha},
+        )
+        self.assertIsNone(replayed_legacy.hold_blocker)
+        self.assertEqual(
+            replayed_legacy.batch_results[1].decision_pass["candidates"][0][
+                "verification"
+            ],
+            "supported",
+        )
+        self.assertEqual(
+            legacy_reset.batch_results[1].decision_pass["candidates"][0][
+                "verification"
+            ],
+            "supported",
+        )
+        self.assertEqual(
+            legacy_reset.batch_results[1].decision_pass["status"], "complete"
+        )
+
+        # invalid_response verification failure must NEVER be retried even with reset=True.
+        prov_invalid = {
+            "schema_version": "1.0",
+            "absolute_deadline_ms": 1_800_000,
+            "candidates": {"c0000": {"dispatched": True, "reason": "invalid_response"}},
+        }
+        self.assertFalse(has_defer_eligible_candidates(dp_unavail, prov_invalid))
+        out_invalid = run_deferred_decision_pass(
+            context=ctx,
+            plan_sha256=plan_sha,
+            operation_id="op-invalid-verify",
+            batch_results=(
+                b0_res,
+                replace(res_transport, decision_origin_provenance=prov_invalid),
+            ),
+            outputs_by_id=None,
+            remaining_review_calls=20,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_007.0,
+            existing_parts=[],
+            persist_part=lambda r: 1,
+            reset_window_allowance=True,
+        )
+        self.assertEqual(out_invalid.new_calls, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

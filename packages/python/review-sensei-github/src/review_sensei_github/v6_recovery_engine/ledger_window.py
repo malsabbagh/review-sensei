@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
@@ -54,6 +54,7 @@ from ..v6_recovery_ledger import (
     redact_secrets,
 )
 from ..v6_remaining_review import (
+    compute_plan_content_sha256,
     reconstruct_split_batch_plan,
 )
 from .models import (
@@ -69,6 +70,75 @@ from .models import (
     _NativeReviewWriter,
     _owner_matches_prior_analysis_hold_operation,
 )
+
+
+def _plan_content_sha256(plan: BatchPlanRecord) -> str:
+    """Return canonical plan content digest for a verified batch plan."""
+
+    return compute_plan_content_sha256(
+        base_sha=plan.base_sha,
+        merge_base_sha=plan.merge_base_sha,
+        pr_head_sha=plan.pr_head_sha,
+        inventory_sha256=plan.inventory_sha256,
+        policy_digest=plan.policy_digest,
+        configuration_digest=plan.configuration_digest,
+        batches=plan.batches,
+        non_text_changes=plan.non_text_changes,
+    )
+
+
+def _is_non_adopted_deferred_decision_op(
+    *,
+    operation_id: str,
+    pr_head_sha: str,
+    assessment_parts: Sequence[ReassessmentPartRecord],
+    adopted_output_ops: Collection[str],
+    adopted_output_record_ids: Collection[str],
+    authenticated_output_record_ids: Collection[str],
+) -> bool:
+    """Return True when ``operation_id`` has deferred parts bound only to non-adopted outputs."""
+
+    if operation_id in adopted_output_ops:
+        return False
+    op_parts = [
+        part
+        for part in assessment_parts
+        if part.operation_id == operation_id
+        and part.pr_head_sha == pr_head_sha
+        and part.record_id.startswith("deferred-decision:")
+    ]
+    if not op_parts:
+        return False
+    prefix = deferred_decision_prefix(operation_id)
+    if any(not part.record_id.startswith(prefix) for part in op_parts):
+        return False
+    non_adopted_output_ids = set(authenticated_output_record_ids) - set(
+        adopted_output_record_ids
+    )
+    non_adopted_intent_ids = {
+        part.record_id
+        for part in op_parts
+        if part.part_payload.get("kind") == "intent"
+        and isinstance(part.part_payload.get("originating_output_record_id"), str)
+        and part.part_payload["originating_output_record_id"] in non_adopted_output_ids
+    }
+    for part in op_parts:
+        payload = part.part_payload
+        kind = payload.get("kind")
+        if kind in {"origin", "window", "intent"}:
+            orig_id = payload.get("originating_output_record_id")
+            if not isinstance(orig_id, str) or orig_id not in non_adopted_output_ids:
+                return False
+        elif kind == "outcome":
+            intent_id = payload.get("intent_record_id")
+            if (
+                not isinstance(intent_id, str)
+                or intent_id not in non_adopted_intent_ids
+            ):
+                return False
+        else:
+            return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -157,6 +227,135 @@ class _CollectedLedger:
             attempts[key] = attempt
         return attempts
 
+    def _same_head_authenticated_output_record_ids(self, pr_head_sha: str) -> set[str]:
+        """Return record IDs of ``BatchOutputRecord``s bound to plans on ``pr_head_sha``."""
+
+        same_head_ops = {
+            p.operation_id for p in self.batch_plans if p.pr_head_sha == pr_head_sha
+        } | {
+            m.operation_id
+            for m in self.batch_plan_manifests
+            if m.pr_head_sha == pr_head_sha
+        }
+        return {
+            out.record_id
+            for out in self.batch_outputs
+            if out.operation_id in same_head_ops
+        }
+
+    def _deferred_hold_adopted_outputs(
+        self,
+        hold: DurableHoldRecord,
+        *,
+        slot_key: str | None,
+        plan: BatchPlanRecord,
+        plan_sha: str,
+        dispatched: Mapping[tuple[str, int], BatchDispatchRecord],
+        require_matching_plan_content: bool,
+    ) -> dict[str, BatchOutputRecord] | None:
+        """Verify full primary coverage for a deferred-decision hold and return adopted outputs."""
+
+        expected_hunks = {
+            b["batch_id"]: frozenset(b["primary_hunk_ids"]) for b in plan.batches
+        }
+        if not expected_hunks:
+            return None
+        def_charges: tuple[BatchOutputRecord | BatchAttemptRecord, ...] = (
+            *self.batch_outputs,
+            *self.batch_attempts,
+        )
+        outcomes_by_key: dict[
+            tuple[str, int], BatchOutputRecord | BatchAttemptRecord
+        ] = {}
+        for charge in def_charges:
+            if (
+                charge.operation_id != hold.operation_id
+                or charge.plan_sha256 != plan_sha
+            ):
+                continue
+            key = (charge.batch_id, charge.attempt)
+            if key in outcomes_by_key and outcomes_by_key[key] != charge:
+                return None
+            outcomes_by_key[key] = charge
+        last_dispatch: dict[str, int] = {}
+        adopted_by_batch: dict[str, BatchOutputRecord] = {}
+        adopted_order: dict[str, tuple[int, int]] = {}
+        for key in dispatched:
+            outcome = outcomes_by_key.get(key)
+            if outcome is None or outcome.batch_id not in expected_hunks:
+                return None
+            if isinstance(outcome, BatchOutputRecord):
+                if frozenset(outcome.hunk_ids_reviewed) != expected_hunks[
+                    outcome.batch_id
+                ] or not _batch_output_has_complete_analysis_coverage(outcome):
+                    return None
+                if outcome.attempt >= last_dispatch.get(outcome.batch_id, 0):
+                    adopted_by_batch[outcome.batch_id] = outcome
+            elif not outcome.confirmed_analysis_stop:
+                return None
+            last_dispatch[outcome.batch_id] = max(
+                outcome.attempt, last_dispatch.get(outcome.batch_id, 0)
+            )
+        # A confirmed stop accounts for a paid retry, not primary coverage.
+        # Only batches not dispatched here can use a retained output instead.
+        if any(
+            not isinstance(outcomes_by_key[key], BatchOutputRecord)
+            for key in last_dispatch.items()
+        ):
+            return None
+        retained = expected_hunks.keys() - last_dispatch.keys()
+        if retained:
+            allowed_ops = {hold.operation_id} | {
+                o.operation_id
+                for o in self.owners
+                if o.slot_key == slot_key
+                and o.generation <= hold.generation
+                and o.pr_head_sha == hold.pr_head_sha
+            }
+            allowed_plan_shas: dict[str, str] | None = None
+            if require_matching_plan_content:
+                hold_plan_content = _plan_content_sha256(plan)
+                allowed_plan_shas = {}
+                for op_id in allowed_ops:
+                    op_info = self.verified_plan_and_prompts(
+                        operation_id=op_id, pr_head_sha=hold.pr_head_sha
+                    )
+                    if (
+                        op_info is not None
+                        and _plan_content_sha256(op_info[0]) == hold_plan_content
+                    ):
+                        allowed_plan_shas[op_id] = op_info[1]
+            for idx, out in enumerate(self.batch_outputs):
+                if out.batch_id not in retained or out.operation_id not in allowed_ops:
+                    continue
+                if allowed_plan_shas is not None:
+                    if out.plan_sha256 != allowed_plan_shas.get(out.operation_id):
+                        continue
+                elif (
+                    out.operation_id == hold.operation_id
+                    and out.plan_sha256 != plan_sha
+                ):
+                    continue
+                if frozenset(out.hunk_ids_reviewed) != expected_hunks[
+                    out.batch_id
+                ] or not _batch_output_has_complete_analysis_coverage(out):
+                    continue
+                order = (self.comment_ids_by_record_id.get(out.record_id, 0), idx)
+                if (
+                    out.batch_id not in adopted_by_batch
+                    or order >= adopted_order[out.batch_id]
+                ):
+                    adopted_by_batch[out.batch_id] = out
+                    adopted_order[out.batch_id] = order
+            if retained - adopted_by_batch.keys():
+                return None
+        _, deferred_unknown, _ = deferred_decision_call_summary(
+            self.assessment_parts, hold.operation_id
+        )
+        if deferred_unknown:
+            return None
+        return adopted_by_batch
+
     def prior_analysis_hold(
         self,
         hold: DurableHoldRecord,
@@ -185,9 +384,9 @@ class _CollectedLedger:
             or hold.operation_id == operation_id
         ):
             return False
-        same_head_resumable = (
-            allow_same_head_review_remaining
-            and hold.reason_code in RESUMABLE_ANALYSIS_HOLD_REASON_CODES
+        same_head_resumable = allow_same_head_review_remaining and (
+            hold.reason_code in RESUMABLE_ANALYSIS_HOLD_REASON_CODES
+            or hold.reason_code == "v6_deferred_decision_checkpoint_unverified"
         )
         superseded_by_same_head_rescan = hold.pr_head_sha == head_sha and any(
             owner.slot_key == slot_key
@@ -280,8 +479,63 @@ class _CollectedLedger:
         if (
             not dispatched
             and hold.reason_code not in _DEFERRED_DECISION_HOLD_REASON_CODES
+            and hold.reason_code != "v6_deferred_decision_checkpoint_unverified"
         ):
             return False
+        if hold.reason_code == "v6_deferred_decision_checkpoint_unverified":
+            if not hold.missing_evidence or not all(
+                item.startswith(("deferred-decision:", "batch_plan:"))
+                for item in hold.missing_evidence
+            ):
+                return False
+            only_same_head_review_remaining = (
+                hold.pr_head_sha == head_sha
+                and not allow_same_head_rescan
+                and not superseded_by_same_head_rescan
+            )
+            if not only_same_head_review_remaining:
+                return True
+            if len(hold.missing_evidence) != 1:
+                return False
+            evidence = hold.missing_evidence[0]
+            prefix = "batch_plan:"
+            suffix = f":{hold.pr_head_sha[:12]}"
+            if not (evidence.startswith(prefix) and evidence.endswith(suffix)):
+                return False
+            prior_op = evidence[len(prefix) : -len(suffix)]
+            if not prior_op or prior_op == hold.operation_id:
+                return False
+            adopted_outputs = self._deferred_hold_adopted_outputs(
+                hold,
+                slot_key=slot_key,
+                plan=plan,
+                plan_sha=plan_sha,
+                dispatched=dispatched,
+                require_matching_plan_content=True,
+            )
+            if adopted_outputs is None:
+                return False
+            prior_plan_info = self.verified_plan_and_prompts(
+                operation_id=prior_op, pr_head_sha=hold.pr_head_sha
+            )
+            if prior_plan_info is None:
+                return False
+            if _plan_content_sha256(prior_plan_info[0]) == _plan_content_sha256(plan):
+                return False
+            return _is_non_adopted_deferred_decision_op(
+                operation_id=prior_op,
+                pr_head_sha=hold.pr_head_sha,
+                assessment_parts=self.assessment_parts,
+                adopted_output_ops={
+                    out.operation_id for out in adopted_outputs.values()
+                },
+                adopted_output_record_ids={
+                    out.record_id for out in adopted_outputs.values()
+                },
+                authenticated_output_record_ids=self._same_head_authenticated_output_record_ids(
+                    hold.pr_head_sha
+                ),
+            )
         if len(hold.missing_evidence) == 2:
             evidence, diag_evidence = hold.missing_evidence
             if not evidence.startswith(
@@ -379,77 +633,17 @@ class _CollectedLedger:
                 "missing reviewed coverage for expected hunk(s):"
             )
         if hold.reason_code in _DEFERRED_DECISION_HOLD_REASON_CODES:
-            expected_hunks = {
-                b["batch_id"]: frozenset(b["primary_hunk_ids"]) for b in plan.batches
-            }
-            if not expected_hunks:
-                return False
-            def_charges: tuple[BatchOutputRecord | BatchAttemptRecord, ...] = (
-                *self.batch_outputs,
-                *self.batch_attempts,
-            )
-            outcomes_by_key: dict[
-                tuple[str, int], BatchOutputRecord | BatchAttemptRecord
-            ] = {}
-            for charge in def_charges:
-                if (
-                    charge.operation_id != hold.operation_id
-                    or charge.plan_sha256 != plan_sha
-                ):
-                    continue
-                key = (charge.batch_id, charge.attempt)
-                if key in outcomes_by_key and outcomes_by_key[key] != charge:
-                    return False
-                outcomes_by_key[key] = charge
-            last_dispatch: dict[str, int] = {}
-            for key in dispatched:
-                outcome = outcomes_by_key.get(key)
-                if outcome is None or outcome.batch_id not in expected_hunks:
-                    return False
-                if isinstance(outcome, BatchOutputRecord):
-                    if frozenset(outcome.hunk_ids_reviewed) != expected_hunks[
-                        outcome.batch_id
-                    ] or not _batch_output_has_complete_analysis_coverage(outcome):
-                        return False
-                elif not outcome.confirmed_analysis_stop:
-                    return False
-                last_dispatch[outcome.batch_id] = max(
-                    outcome.attempt, last_dispatch.get(outcome.batch_id, 0)
+            if (
+                self._deferred_hold_adopted_outputs(
+                    hold,
+                    slot_key=slot_key,
+                    plan=plan,
+                    plan_sha=plan_sha,
+                    dispatched=dispatched,
+                    require_matching_plan_content=False,
                 )
-            # A confirmed stop accounts for a paid retry, not primary coverage.
-            # Only batches not dispatched here can use a retained output instead.
-            if any(
-                not isinstance(outcomes_by_key[key], BatchOutputRecord)
-                for key in last_dispatch.items()
+                is None
             ):
-                return False
-            retained = expected_hunks.keys() - last_dispatch.keys()
-            if retained:
-                allowed_ops = {hold.operation_id} | {
-                    o.operation_id
-                    for o in self.owners
-                    if o.slot_key == slot_key
-                    and o.generation <= hold.generation
-                    and o.pr_head_sha == hold.pr_head_sha
-                }
-                covered_batches = {
-                    out.batch_id
-                    for out in self.batch_outputs
-                    if out.batch_id in retained
-                    and out.operation_id in allowed_ops
-                    and (
-                        out.operation_id != hold.operation_id
-                        or out.plan_sha256 == plan_sha
-                    )
-                    and frozenset(out.hunk_ids_reviewed) == expected_hunks[out.batch_id]
-                    and _batch_output_has_complete_analysis_coverage(out)
-                }
-                if covered_batches != retained:
-                    return False
-            _, deferred_unknown, _ = deferred_decision_call_summary(
-                self.assessment_parts, hold.operation_id
-            )
-            if deferred_unknown:
                 return False
             def_prefix = deferred_decision_prefix(hold.operation_id)
             if evidence.startswith(def_prefix):

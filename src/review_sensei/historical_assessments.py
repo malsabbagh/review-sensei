@@ -56,30 +56,6 @@ def normalize_hold(value):
     return value
 
 
-def initial_hold(source, assessments):
-    if source["completion"]["human_inventory_sha256"] != digest(assessments):
-        raise ReviewInputError("historical human inventory differs from completion")
-    if not assessments:
-        return None
-    return normalize_hold(
-        {
-            "schema_version": "historical-assessment-hold-v1",
-            "source": source,
-            "assessments": assessments,
-            "scope_sha256": scope_digest(source, assessments),
-            "settlements": [],
-        }
-    )
-
-
-def pending_assessments(value):
-    value = normalize_hold(value)
-    if value is None:
-        return ()
-    settled = {d["instance"] for d in value["settlements"]}
-    return tuple(a for a in value["assessments"] if a["instance"] not in settled)
-
-
 def require_hold_successor(before, after):
     before, after = normalize_hold(before), normalize_hold(after)
     if before is None:
@@ -93,19 +69,6 @@ def require_hold_successor(before, after):
         or after["settlements"][: len(before["settlements"])] != before["settlements"]
     ):
         raise ReviewInputError("historical assessments cannot be removed or rewritten")
-
-
-def hold_view(value):
-    value = normalize_hold(value)
-    if value is None:
-        return None
-    return {
-        "scope_sha256": value["scope_sha256"],
-        "state_sha256": digest(value),
-        "pending": [a["instance"] for a in pending_assessments(value)],
-        "review_id": value["source"]["completion"]["review_id"],
-        "historical_head_sha": value["source"]["completion"]["historical_head_sha"],
-    }
 
 
 def validate_view(value):

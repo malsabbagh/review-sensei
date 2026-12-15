@@ -45,15 +45,6 @@ from .errors import (
     GitHubHTTPRateLimitError,
     GitHubHTTPTransientError,
 )
-from .publication import (
-    _FINDING_MARKER_V2_RE,
-    FINDING_INSTANCE_MARKER_PREFIX,
-    FINDING_MARKER_PREFIX,
-    FINDING_MARKER_PREFIX_V2,
-    finding_fingerprint_from_body,
-    finding_instance_from_body,
-    finding_publication_scope,
-)
 from .thread_resolution import graphql_app_author
 from .v6_coverage_evidence import restore_coverage_from_authenticated_records
 from .v6_credential_matrix import (
@@ -67,6 +58,15 @@ from .v6_finding_history import (
     exact_fixed_prior_threads,
     fixed_prior_rows,
     parse_carried_forward_findings,
+)
+from .v6_finding_markers import (
+    _FINDING_MARKER_V2_RE,
+    FINDING_INSTANCE_MARKER_PREFIX,
+    FINDING_MARKER_PREFIX,
+    FINDING_MARKER_PREFIX_V2,
+    finding_fingerprint_from_body,
+    finding_instance_from_body,
+    finding_publication_scope,
 )
 from .v6_finding_targets import FindingTarget, FindingTargets, recorded_finding_aliases
 from .v6_fresh_analysis import (

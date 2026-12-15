@@ -1939,8 +1939,6 @@ def finalize_v6_fresh_analysis_result(
         and not context.exception_eligible
         and not context.has_unsupported
         and not context.non_text_changes
-        and not context.prior_findings
-        and context.prior_head_sha is None
         and len(batch_results) == len(context.planned_batches)
         and all(batch_has_complete_analysis_coverage(r) for r in batch_results)
     ):

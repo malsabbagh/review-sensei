@@ -84,6 +84,17 @@ class DeferredCheckpointWriteError(RuntimeError):
     """Raised when persisting a deferred-decision checkpoint had an uncertain outcome."""
 
 
+_RETRYABLE_VERIFICATION_FAILURE_REASONS = frozenset(
+    {
+        DecisionReason.TRANSPORT_ERROR.value,
+        DecisionReason.TRANSPORT_TIMEOUT.value,
+        DecisionReason.HTTP_ERROR.value,
+        DecisionReason.DEADLINE.value,
+        DecisionReason.BUDGET.value,
+    }
+)
+
+
 def decision_deadline_run_kwargs(
     run_fn: Any,
     *,
@@ -465,6 +476,18 @@ def has_defer_eligible_candidates(
             ("never_sent", DecisionReason.BUDGET.value),
             ("never_sent", DecisionReason.DEADLINE.value),
         }
+    allowed_verify_states = {
+        ("completed", None),
+        ("possibly_accepted", None),
+        ("never_sent", DecisionReason.ANALYSIS.value),
+        *(
+            {("completed", r) for r in _RETRYABLE_VERIFICATION_FAILURE_REASONS}
+            | {
+                ("possibly_accepted", r)
+                for r in _RETRYABLE_VERIFICATION_FAILURE_REASONS
+            }
+        ),
+    }
     return any(
         isinstance(cand, Mapping)
         and (
@@ -477,12 +500,7 @@ def has_defer_eligible_candidates(
                 and cand.get("verification") == "unavailable"
                 and cand.get("proof") is None
                 and bool(cand.get("assessments"))
-                and cand_map.get(str(cand.get("candidate_id")))
-                in {
-                    ("completed", None),
-                    ("possibly_accepted", None),
-                    ("never_sent", DecisionReason.ANALYSIS.value),
-                }
+                and cand_map.get(str(cand.get("candidate_id"))) in allowed_verify_states
             )
         )
         for cand in raw_candidates
@@ -1216,9 +1234,51 @@ def _run_deferred_decision_pass_impl(
                     hold_missing_evidence=(missing_ref,),
                     hold_calls_unknown=True,
                 )
-            # Fail closed without dispatching when origin deadline/provenance is missing.
-            updated_results.append(res)
-            continue
+            # Legacy BatchOutputRecords emitted before verification-only origin
+            # checkpoints existed still prove all candidates were assessed on
+            # complete primary coverage; allow an explicit remaining grant to
+            # verify unavailable rows when no unprocessed rows remain.
+            if (
+                reset_window_allowance
+                and not replay_only
+                and not v2
+                and origin_rec is None
+                and res.decision_origin_provenance is None
+                and orig_dp.get("schema_version") == LEGACY_COMPLETENESS_SCHEMA
+                and orig_dp.get("primary_complete") is True
+                and orig_dp.get("unprocessed_reasons") in ({}, None)
+                and raw_candidates
+                and all(
+                    isinstance(c, Mapping)
+                    and c.get("status") == "assessed"
+                    and bool(c.get("assessments"))
+                    for c in raw_candidates
+                )
+                and any(
+                    c.get("verification") == "unavailable" and c.get("proof") is None
+                    for c in raw_candidates
+                )
+            ):
+                synthesized_origin_prov = {
+                    "schema_version": "1.0",
+                    "absolute_deadline_ms": verify_deadline_ms,
+                    "deferred_absolute_deadline_ms": verify_deadline_ms,
+                    "candidates": {
+                        str(c["candidate_id"]): {"dispatched": True, "reason": None}
+                        for c in raw_candidates
+                    },
+                }
+                res = replace(res, decision_origin_provenance=synthesized_origin_prov)
+                validated_origin = _validate_origin_provenance(
+                    orig_dp, synthesized_origin_prov
+                )
+                if validated_origin is None:
+                    updated_results.append(res)
+                    continue
+            else:
+                # Fail closed without dispatching when origin deadline/provenance is missing.
+                updated_results.append(res)
+                continue
 
         _, deferred_origin_deadline_ms, origin_cand_map = validated_origin
         eligible_origin_states = {("never_sent", DecisionReason.ANALYSIS.value)}
@@ -1233,6 +1293,18 @@ def _run_deferred_decision_pass_impl(
             if origin_cand_map.get(cid) in eligible_origin_states
         ]
         eligible_set = set(eligible_cids)
+        allowed_verify_origin_states = {
+            ("completed", None),
+            ("possibly_accepted", None),
+            ("never_sent", DecisionReason.ANALYSIS.value),
+        }
+        if reset_window_allowance or allow_resumed_budget_or_deadline:
+            allowed_verify_origin_states |= {
+                ("completed", r) for r in _RETRYABLE_VERIFICATION_FAILURE_REASONS
+            } | {
+                ("possibly_accepted", r)
+                for r in _RETRYABLE_VERIFICATION_FAILURE_REASONS
+            }
         unavailable_verify_cids = [
             str(cand["candidate_id"])
             for cand in raw_candidates
@@ -1243,11 +1315,7 @@ def _run_deferred_decision_pass_impl(
             and bool(cand.get("assessments"))
             and str(cand["candidate_id"]) not in eligible_set
             and origin_cand_map.get(str(cand["candidate_id"]))
-            in {
-                ("completed", None),
-                ("possibly_accepted", None),
-                ("never_sent", DecisionReason.ANALYSIS.value),
-            }
+            in allowed_verify_origin_states
         ]
         unavailable_verify_set = set(unavailable_verify_cids)
         locked_reasons = {

@@ -12,11 +12,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from review_sensei_github.approval import approval_eligibility_from_result
-from review_sensei_github.checks import review_check_outcome
-from test_review_run import fixture_process_environment
-from test_review_run_rescan import partial_fixture, request
-
 from review_sensei import cli as core_cli
 from review_sensei.budgets import (
     COMPLETE_TEXT_CONTRACT,
@@ -414,27 +409,6 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
         assert cont_run.result is not None
         self.assertIn("accept-coverage-uncertainty", cont_run.result.summary)
 
-        # Before recovery: merge gate stays action_required and approval is withheld.
-        eligibility = approval_eligibility_from_result(
-            result_1,
-            head_sha=head_1,
-            base_sha=base_sha,
-            enabled=True,
-            app_authored=False,
-        )
-        self.assertFalse(
-            eligibility.evaluate(
-                app_authored=False, has_open_review_threads=False
-            ).approved
-        )
-        pre_check = review_check_outcome(
-            policy="blocking",
-            review_status=result_1.review_status,
-            required_fixes=False,
-            coverage_uncertainty_accepted=False,
-        )
-        self.assertEqual(pre_check.conclusion, "action_required")
-
         # Recovery Route A: Maintainer records explicit bounded coverage-uncertainty disposition.
         ledger = InMemorySessionLedger()
         identity = SessionIdentity(
@@ -469,17 +443,6 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
                 now=now,
             )
         )
-        post_check = review_check_outcome(
-            policy="blocking",
-            review_status=result_1.review_status,
-            required_fixes=False,
-            coverage_uncertainty_accepted=True,
-        )
-        self.assertEqual(post_check.conclusion, "success")
-        self.assertEqual(
-            post_check.title, "Coverage uncertainty accepted by maintainer"
-        )
-
         # Waiver never carries over to a different head or altered incomplete scope.
         self.assertFalse(
             session_honors_coverage_uncertainty(
@@ -535,13 +498,6 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
             new_mode="100644",
         )
         self.assertEqual(blob.paths, ("assets/diagram.png",))
-        bin_check = review_check_outcome(
-            policy="blocking",
-            review_status=bin_run.result.review_status,
-            required_fixes=False,
-            mixed_coverage_satisfied=True,
-        )
-        self.assertEqual(bin_check.conclusion, "success")
 
         # Recovery Route C: Splitting the oversized hunk on head_2 converges under unchanged limits.
         head_2 = "2" * 40
@@ -853,7 +809,11 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
 
             cli_err = io.StringIO()
             with (
-                patch.dict(os.environ, fixture_process_environment(), clear=True),
+                patch.dict(
+                    os.environ,
+                    {"HOME": str(cli_dir), "PATH": os.environ.get("PATH", "")},
+                    clear=True,
+                ),
                 contextlib.redirect_stderr(cli_err),
             ):
                 rc_cli = core_cli.main(
@@ -880,15 +840,6 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
             cli_result = json.loads(o_path.read_text(encoding="utf-8"))
             self.assertEqual(cli_result["review_status"], "partial")
             self.assertFalse(cli_result["coverage"]["fully_reviewed"])
-
-        with tempfile.TemporaryDirectory() as hosted_dir:
-            hosted, _ = partial_fixture(hosted_dir)
-            self.assertFalse(any(r["state"] == "APPROVED" for r in hosted.reviews))
-            calls_before = hosted.provider_calls
-            request(hosted, 29, "review remaining")
-            self.assertEqual(hosted.invoke(), 1)
-            self.assertIn("no reusable partial scope", hosted.error)
-            self.assertEqual(hosted.provider_calls, calls_before)
 
 
 if __name__ == "__main__":

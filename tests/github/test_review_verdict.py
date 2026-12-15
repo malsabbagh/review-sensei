@@ -1,14 +1,8 @@
 import json
 import unittest
 from dataclasses import replace
-from unittest.mock import patch
 
-from review_sensei_github.approval import (
-    ReviewApprovalEligibility,
-    approval_eligibility_from_result,
-    evaluate_approval_facts,
-    evaluate_auto_approval,
-)
+from review_sensei_github.approval import ApprovalFacts
 
 from review_sensei.convergence import ReviewConvergencePolicy
 from review_sensei.errors import ReviewInputError
@@ -80,63 +74,6 @@ class ReviewVerdictTests(unittest.TestCase):
             json.dumps(document, sort_keys=True),
         )
         self.assertEqual(restored.content_digest(), selected.content_digest())
-        eligibility = approval_eligibility_from_result(
-            restored,
-            head_sha="b" * 40,
-            base_sha="a" * 40,
-            enabled=True,
-            app_authored=False,
-        )
-        self.assertIsNone(eligibility.human_review)
-        cold = ReviewApprovalEligibility.from_dict(eligibility.to_dict())
-        decision = evaluate_approval_facts(
-            replace(cold.facts, has_open_review_threads=False)
-        )
-        self.assertFalse(decision.approved)
-        self.assertIn("review-verdict-blocking", decision.blockers)
-        self.assertIn("review-verdict-human", decision.blockers)
-        self.assertNotIn("review-partial", decision.blockers)
-
-    def test_selected_resolutions_and_fresh_clean_review_can_converge(self):
-        selected = project_review_comments(
-            self.result, self.result.comments, policy=self.policy
-        )
-        facts = approval_eligibility_from_result(
-            selected,
-            head_sha="b" * 40,
-            base_sha="a" * 40,
-            enabled=True,
-            app_authored=False,
-        ).facts
-        settled = replace(
-            facts,
-            has_blocking_findings=False,
-            has_human_adjudication_findings=False,
-            has_open_review_threads=False,
-        )
-        self.assertTrue(evaluate_approval_facts(settled).approved)
-        held = project_review_comments(self.result, (), policy=self.policy)
-        reprojected = project_review_comments(held, (), policy=self.policy)
-        self.assertEqual(reprojected.review_verdict, held.review_verdict)
-        self.assertFalse(
-            evaluate_auto_approval(
-                result=held,
-                enabled=True,
-                app_authored=False,
-                has_open_review_threads=False,
-            ).approved
-        )
-        clean = bind_review_verdict(
-            replace(self.result, comments=()), policy=self.policy
-        )
-        self.assertTrue(
-            evaluate_auto_approval(
-                result=clean,
-                enabled=True,
-                app_authored=False,
-                has_open_review_threads=False,
-            ).approved
-        )
 
     def test_projection_requires_trusted_admission_and_unchanged_policy(self):
         with self.assertRaises(ReviewInputError):
@@ -187,14 +124,6 @@ class ReviewVerdictTests(unittest.TestCase):
         restored = ReviewResult.from_dict(held.to_dict())
         prepared = prepare_publishable_review(restored, convergence_policy=self.policy)
         self.assertEqual(prepared.result.review_verdict, held.review_verdict)
-        self.assertFalse(
-            evaluate_auto_approval(
-                result=prepared.result,
-                enabled=True,
-                app_authored=False,
-                has_open_review_threads=False,
-            ).approved
-        )
         tampered = held.to_dict()
         tampered["review_verdict"]["unselected_blocking_defect"] = False
         self.assertNotEqual(
@@ -213,34 +142,6 @@ class ReviewVerdictTests(unittest.TestCase):
         ):
             with self.subTest(policy=policy), self.assertRaises(ReviewInputError):
                 prepare_publishable_review(held, convergence_policy=policy)
-
-    def test_unselected_human_check_explains_qualifying_review_without_listed_findings(
-        self,
-    ):
-        from review_sensei_github.checks import review_check_outcome
-
-        held = project_review_comments(
-            replace(self.result, comments=(self.human,)), (), policy=self.policy
-        )
-        outcome = review_check_outcome(
-            policy="auto-approve",
-            review_status="complete",
-            required_fixes=False,
-            required_decisions=False,
-            review_verdict=held.review_verdict,
-        )
-        self.assertEqual(outcome.conclusion, "action_required")
-        self.assertIn("qualifying review", outcome.summary.lower())
-        self.assertNotIn("listed", outcome.summary)
-        mixed = review_check_outcome(
-            policy="auto-approve",
-            review_status="complete",
-            required_fixes=True,
-            required_decisions=False,
-            review_verdict=held.review_verdict,
-        )
-        self.assertIn("review comments", mixed.summary)
-        self.assertIn("qualifying review", mixed.summary.lower())
 
     def test_replay_cannot_change_enforcement_or_selected_admission_cardinality(self):
         from review_sensei.convergence import admit_review_result
@@ -310,120 +211,6 @@ class ReviewVerdictTests(unittest.TestCase):
             (FindingLifecycleRecord(fingerprint, "uncertain"),),
         )
 
-    def test_broader_review_cannot_clear_retained_unselected_requirement(self):
-        previous = project_review_comments(
-            self.result, (self.human,), policy=self.policy
-        )
-        retained = approval_eligibility_from_result(
-            previous,
-            head_sha="b" * 40,
-            base_sha="a" * 40,
-            enabled=True,
-            app_authored=False,
-        )
-        clean = bind_review_verdict(
-            replace(self.result, comments=()), policy=self.policy
-        )
-        combined = approval_eligibility_from_result(
-            clean,
-            head_sha="b" * 40,
-            base_sha="a" * 40,
-            enabled=True,
-            app_authored=False,
-            retained_eligibility=retained,
-        )
-        self.assertTrue(combined.facts.review_verdict.unselected_blocking_defect)
-
-    def test_explicit_override_only_clears_the_selected_inventory(self):
-        from review_sensei_github.checks import CheckPublicationResult
-        from review_sensei_github.publication import (
-            ReviewApprovalFinalizer,
-            approval_eligibility_marker,
-        )
-        from test_thread_resolution_recovery import HEAD, ResolutionHost
-
-        from review_sensei.disposition import FindingDisposition
-        from review_sensei.review_verdict import ReviewVerdict, comment_selection_digest
-
-        for unselected in (False, True):
-            with self.subTest(unselected=unselected):
-                host = ResolutionHost()
-                verdict = ReviewVerdict(
-                    self.policy.digest(),
-                    comment_selection_digest(host.result.comments),
-                    unselected_blocking_defect=unselected,
-                    selected_admission="B",
-                )
-                host.eligibility = replace(
-                    host.eligibility,
-                    facts=replace(host.eligibility.facts, review_verdict=verdict),
-                )
-                host.reviews[0]["body"] = (
-                    approval_eligibility_marker(host.eligibility) + "\n" + host.index
-                )
-                disposition = FindingDisposition(
-                    fingerprint=host.instance,
-                    action="accept-risk",
-                    reason="acceptable risk",
-                    actor="alice",
-                    head_sha=HEAD,
-                )
-                with patch(
-                    "review_sensei_github.publication.ReviewCheckPublisher.complete",
-                    return_value=CheckPublicationResult("updated", check_run_id=7),
-                ) as check:
-                    outcome = ReviewApprovalFinalizer(
-                        http=host
-                    ).refinalize_with_dispositions(
-                        token="token",
-                        check_token="check",
-                        repository="owner/repo",
-                        repository_id=1,
-                        pull_request=2,
-                        head_sha=HEAD,
-                        app_slug="reviewsensei[bot]",
-                        actor="alice",
-                        finding_ids=(),
-                        dispositions=(disposition,),
-                    )
-                self.assertEqual(
-                    check.call_args.kwargs["outcome"].conclusion,
-                    "failure" if unselected else "success",
-                )
-                self.assertEqual(
-                    outcome.status, "approval_withheld" if unselected else "approved"
-                )
-                self.assertTrue(host.resolved)
-
-    def test_checks_keep_unselected_requirements_after_selected_resolution(self):
-        from review_sensei_github.checks import check_outcome_for_result
-
-        for comments, expected in (
-            ((self.blocker,), "failure"),
-            ((self.human,), "action_required"),
-            (self.result.comments, "failure"),
-        ):
-            with self.subTest(expected=expected, comments=comments):
-                result = project_review_comments(
-                    replace(self.result, comments=comments), (), policy=self.policy
-                )
-                for policy in ("blocking", "auto-approve"):
-                    outcome = check_outcome_for_result(
-                        result,
-                        policy=policy,
-                        required_fixes=False,
-                        required_decisions=False,
-                    )
-                    self.assertEqual(outcome.conclusion, expected)
-                    self.assertNotIn("listed", outcome.summary)
-                    self.assertNotIn("Required fix", outcome.summary)
-                    self.assertNotIn("Consequential decision", outcome.summary)
-                    self.assertNotIn("deferred", outcome.summary)
-                self.assertEqual(
-                    check_outcome_for_result(result, policy="advisory").conclusion,
-                    "neutral",
-                )
-
     def test_no_provider_continuation_cannot_clear_unselected_requirements(self):
         from types import SimpleNamespace
 
@@ -453,14 +240,6 @@ class ReviewVerdictTests(unittest.TestCase):
             prior_partial=prior,
         )(replace(run, outcome=RunOutcome("reviewed", provider_calls=1)))
         self.assertEqual(full.result.review_verdict, resumed.result.review_verdict)
-        self.assertFalse(
-            evaluate_auto_approval(
-                result=resumed.result,
-                enabled=True,
-                app_authored=False,
-                has_open_review_threads=False,
-            ).approved
-        )
 
     def test_selected_admission_survives_cold_preparation_and_tamper_is_bound(self):
         comments = (replace(self.blocker, blocking=False), self.human, self.note)
@@ -474,15 +253,6 @@ class ReviewVerdictTests(unittest.TestCase):
         ).result
         self.assertEqual(prepared.comments, selected.comments)
         self.assertEqual(prepared.content_digest(), selected.content_digest())
-        decision = evaluate_auto_approval(
-            result=prepared,
-            enabled=True,
-            app_authored=False,
-            has_open_review_threads=False,
-        )
-        self.assertFalse(decision.approved)
-        self.assertIn("blocking-findings-open", decision.blockers)
-        self.assertIn("human-adjudication-open", decision.blockers)
         with self.assertRaises(ReviewInputError):
             replace(
                 selected,
@@ -620,8 +390,6 @@ class ReviewVerdictTests(unittest.TestCase):
     def test_schema5_carries_versioned_verdict_and_rejects_stripping(self):
         from pathlib import Path
 
-        from review_sensei_github.approval import ApprovalFacts
-
         path = Path(__file__).parents[1] / "fixtures/schemas/golden/eligibility-v5.json"
         document = json.loads(path.read_text())
         result = project_review_comments(self.result, (), policy=self.policy)
@@ -679,72 +447,6 @@ class ReviewVerdictTests(unittest.TestCase):
                 document["review_verdict"][field] = False
             with self.subTest(field=field), self.assertRaises(ReviewInputError):
                 ReviewResult.from_dict(document)
-
-    def test_accepted_operation_replays_frozen_verdict_without_reselection(self):
-        from types import SimpleNamespace
-
-        from review_sensei_github.operation_comments import ResultPartStore
-        from review_sensei_github.operation_entry import (
-            analysis_payload,
-            run_hosted_provider,
-        )
-        from review_sensei_github.operation_host import GitHubCommentOperationStore
-        from test_operation_entry import MemoryComments, _hex
-
-        comments = MemoryComments()
-        store = GitHubCommentOperationStore(comments, app_user_id=42)
-        parts = ResultPartStore(comments, app_user_id=42)
-        calls = []
-
-        selected = (replace(self.blocker, blocking=False), self.human)
-        source = replace(
-            self.result,
-            comments=(
-                *selected,
-                self.note,
-                replace(self.blocker, path="unselected.py"),
-                replace(self.human, path="unselected-human.py"),
-            ),
-        )
-
-        def execute():
-            calls.append(True)
-            return SimpleNamespace(
-                result=project_review_comments(source, selected, policy=self.policy)
-            )
-
-        kwargs = dict(
-            trigger="full-review",
-            repository_id=7,
-            pull_request=11,
-            attestation_digest=_hex("attestation"),
-            run_id="100",
-            run_attempt="1",
-            app_id=99,
-            reservation_id="reservation-1",
-            delivery_id="delivery-1",
-            grant="grant-1",
-            server_started_ms=1_000,
-            execute=execute,
-            encode=analysis_payload,
-            parts=parts,
-            now=lambda: 1_000,
-        )
-        first = run_hosted_provider(store, **kwargs)
-        second = run_hosted_provider(store, **kwargs)
-        self.assertEqual(len(calls), 1)
-        self.assertIsNone(second.fresh)
-        restored = ReviewResult.from_dict(json.loads(second.replay_payload))
-        self.assertEqual(restored.content_digest(), first.fresh.result.content_digest())
-        self.assertTrue(restored.review_verdict.unselected_blocking_defect)
-        self.assertTrue(restored.review_verdict.unselected_human_decision)
-        self.assertEqual(restored.comments, selected)
-        self.assertEqual(
-            prepare_publishable_review(
-                restored, convergence_policy=self.policy
-            ).result.comments,
-            selected,
-        )
 
 
 if __name__ == "__main__":

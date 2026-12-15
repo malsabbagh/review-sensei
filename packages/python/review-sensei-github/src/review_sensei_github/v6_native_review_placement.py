@@ -17,7 +17,7 @@ from review_sensei.presentation import (
 )
 from review_sensei.validation import DEFAULT_REVIEW_LIMITS
 
-from .publication import _FINDING_MARKER_V2_RE, finding_instance_marker
+from .v6_finding_markers import _FINDING_MARKER_V2_RE, finding_instance_marker
 from .v6_review_presentation import (
     PLAIN_SECTION_BREAK,
     ReviewStyle,
