@@ -3591,14 +3591,8 @@ class V6RemainingReviewTests(unittest.TestCase):
         )
         self.assertIsInstance(res3, RecoveryHold)
         assert isinstance(res3, RecoveryHold)
-        self.assertIn(
-            res3.blocker,
-            {
-                "v6_remaining_requires_retained_coverage",
-                "ambiguous_batch_inference_outcome",
-                "corrupted_pr_unresolved_result_digest",
-            },
-        )
+        self.assertEqual(res3.blocker, "corrupted_pr_unresolved_result_digest")
+        self.assertEqual(res3.missing_evidence, (manifest_op1.record_id,))
         self.assertEqual(res3.model_calls_started, 0)
 
         tampered_engine = V6RecoveryEngine(
@@ -3632,4 +3626,5 @@ class V6RemainingReviewTests(unittest.TestCase):
         self.assertIsInstance(res4, RecoveryHold)
         assert isinstance(res4, RecoveryHold)
         self.assertEqual(res4.blocker, "corrupted_pr_unresolved_result_digest")
+        self.assertEqual(res4.missing_evidence, (manifest_op1.record_id,))
         self.assertEqual(res4.model_calls_started, 0)

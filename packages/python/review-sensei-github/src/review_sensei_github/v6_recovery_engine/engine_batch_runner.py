@@ -1028,24 +1028,52 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
             receipted_result_keys = {
                 (r.operation_id, r.payload_sha256) for r in collected.receipts
             }
-            try:
-                for manifest_rec in result_manifests:
-                    key = (manifest_rec.operation_id, manifest_rec.payload_sha256)
-                    if (
-                        manifest_rec.pr_head_sha != context.head_sha
-                        or key not in receipted_result_keys
-                        or key in seen_unresolved_keys
-                    ):
-                        continue
+            for manifest_rec in result_manifests:
+                key = (manifest_rec.operation_id, manifest_rec.payload_sha256)
+                if (
+                    manifest_rec.pr_head_sha != context.head_sha
+                    or key not in receipted_result_keys
+                    or key in seen_unresolved_keys
+                ):
+                    continue
+                try:
                     reconstructed = _reconstruct_partitioned_result(
                         request=scoped_request,
                         manifest_rec=manifest_rec,
                         result_parts=result_parts,
                         comment_ids_by_record_id=comment_ids_by_record_id,
                     )
-                    retained_unresolved.append(reconstructed)
-                    seen_unresolved_keys.add(key)
+                except ReviewInputError as exc:
+                    return (
+                        scoped_request,
+                        None,
+                        calls_started_this_run,
+                        owners,
+                        owner_cid,
+                        unresolved_results,
+                        result_parts,
+                        result_manifests,
+                        comment_ids_by_record_id,
+                        self._finalize_hold(
+                            request=scoped_request,
+                            guard=guard,
+                            prior_hint=prior_hint,
+                            blocker=(
+                                exc.diagnostic
+                                or "corrupted_pr_unresolved_result_digest"
+                            ),
+                            missing_evidence=(manifest_rec.record_id,),
+                            model_calls_started=0,
+                            operation_model_calls_total=(
+                                None if op_calls_unknown else known_op_calls
+                            ),
+                            operation_model_calls_unknown=op_calls_unknown,
+                        ),
+                    )
+                retained_unresolved.append(reconstructed)
+                seen_unresolved_keys.add(key)
 
+            try:
                 retained_coverage = require_retained_coverage(
                     pr_head_sha=context.head_sha,
                     policy_digest=context.policy_digest,
