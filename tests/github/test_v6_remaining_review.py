@@ -3295,3 +3295,225 @@ class V6RemainingReviewTests(unittest.TestCase):
             unresolved_results=(res_human,),
         )
         self.assertTrue(human_summary.already_complete)
+
+    def test_engine_review_remaining_adopts_partitioned_partial_result_manifest(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_recovery_ledger import (
+            ResultManifestRecord,
+            ResultPartRecord,
+            UnresolvedResultRecord,
+            extract_v6_record_markers,
+        )
+
+        from review_sensei.review_decision_receipt import with_legacy_completeness
+
+        (
+            policy_digest,
+            config_digest,
+            inv_sha,
+            batches,
+            hunk_ids,
+            inventory,
+            combined_diff,
+        ) = _build_three_batch_fixture()
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        # Force the published envelope > 64 KiB using 24 bounded FILE findings so Run 1
+        # persists a partitioned ResultManifestRecord + ResultPartRecords (with
+        # unresolved_results=()).
+        detail_pad = "detail " * 450
+        phase = [1]
+
+        class _PartitionedPartialThenRemainingSvc:
+            def run(self, req: Any, budget: Any = None, **_: Any) -> ReviewRun:
+                if phase[0] != 1:
+                    raise AssertionError("all 3 primary batches must be adopted")
+                from review_sensei.human_assessment import finding_instance_fingerprint
+
+                if "src/a.py" in req.diff:
+                    comments_a = tuple(
+                        ReviewComment(
+                            path="src/a.py",
+                            line=None,
+                            side="FILE",
+                            body=f"Batch 0 finding {idx}: {detail_pad}",
+                            blocking=True,
+                        )
+                        for idx in range(24)
+                    )
+                    dp_partial = with_legacy_completeness(
+                        {
+                            "schema_version": "1.0",
+                            "policy_digest": policy_digest,
+                            "input_sha256": "b" * 64,
+                            "inventory_sha256": inv_sha,
+                            "status": "incomplete",
+                            "provider": "openai-compatible",
+                            "model": "gpt-4o-mini",
+                            "models": [],
+                            "candidates": [
+                                {
+                                    "candidate_id": f"c{idx:04d}",
+                                    "fingerprint": finding_instance_fingerprint(cm),
+                                    "action": "human_review",
+                                    "status": "assessed",
+                                    "assessments": {
+                                        "kind": "behavioral_defect",
+                                        "evidence": "supported",
+                                        "next": "verify_further",
+                                        "duplicate": "different_concern",
+                                    },
+                                    "suspected_duplicate": False,
+                                    "verification": "unavailable",
+                                }
+                                for idx, cm in enumerate(comments_a)
+                            ],
+                            "calls": 1,
+                            "input_bytes": 512,
+                            "output_bytes": 128,
+                            "output_reserved": 0,
+                            "elapsed_ms": 5,
+                            "verification_called": True,
+                        },
+                        head_sha=HEAD_A,
+                        claims=[finding_instance_fingerprint(cm) for cm in comments_a],
+                        primary_complete=True,
+                    )
+                    return ReviewRun(
+                        RunOutcome(status="reviewed", provider_calls=1),
+                        ReviewResult(
+                            summary="Batch 0 unavailable",
+                            comments=comments_a,
+                            provider="openai-compatible",
+                            model="gpt-4o-mini",
+                            review_status="partial",
+                            decision_pass=dp_partial,
+                        ),
+                    )
+                dp_clean = with_legacy_completeness(
+                    {
+                        "schema_version": "1.0",
+                        "policy_digest": policy_digest,
+                        "input_sha256": "b" * 64,
+                        "inventory_sha256": inv_sha,
+                        "status": "complete",
+                        "provider": "openai-compatible",
+                        "model": "gpt-4o-mini",
+                        "models": [],
+                        "candidates": [],
+                        "calls": 1,
+                        "input_bytes": 256,
+                        "output_bytes": 64,
+                        "output_reserved": 0,
+                        "elapsed_ms": 2,
+                        "verification_called": False,
+                    },
+                    head_sha=HEAD_A,
+                    claims=(),
+                    primary_complete=True,
+                )
+                return ReviewRun(
+                    RunOutcome(status="reviewed", provider_calls=1),
+                    ReviewResult(
+                        summary="Clean batch",
+                        comments=(),
+                        provider="openai-compatible",
+                        model="gpt-4o-mini",
+                        review_status="complete",
+                        decision_pass=dp_clean,
+                    ),
+                )
+
+        def _make_ctx() -> V6FreshAnalysisContext:
+            return V6FreshAnalysisContext(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                pr_title="Partitioned partial review_remaining PR",
+                base_sha=BASE_SHA,
+                merge_base_sha=BASE_SHA,
+                head_sha=HEAD_A,
+                inventory_sha256=inv_sha,
+                inventory=inventory,
+                non_text_changes=(),
+                policy_digest=policy_digest,
+                configuration_digest=config_digest,
+                max_provider_calls=8,
+                planned_batches=batches,
+                all_expected_hunk_ids=hunk_ids,
+                sub_hunks_by_parent={},
+                combined_diff_sha256=canonical_sha256(combined_diff),
+                provider_name="openai-compatible",
+                model_name="gpt-4o-mini",
+                service=_PartitionedPartialThenRemainingSvc(),
+                review_deadline_seconds=300,
+            )
+
+        engine = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                broker_app_transport=_ScriptedTransport(pr.handle_app),
+            ),
+            now_fn=lambda: 1_700_000_000.0,
+            sleeper=lambda _s: None,
+            broker_fence_verifier=_fence_verifier,
+            mutation_bound=MutationSanityBound(max_writes=64),
+        )
+        op1 = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:901"
+        owner1 = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=1,
+            lease_epoch=1,
+            operation_id=op1,
+            pr_head_sha=HEAD_A,
+        )
+        res1 = engine.recover_and_publish(
+            _make_recovery_request(
+                operation_id=op1,
+                event=GitHubEventKind.ISSUE_COMMENT,
+                review_remaining=False,
+                context_loader=_make_ctx,
+                generation=1,
+                owner_marker=owner1,
+            )
+        )
+        self.assertIsInstance(res1, RecoveryCompleted)
+        all_recs = [
+            rec
+            for c in pr.comments
+            for rec in extract_v6_record_markers(c["body"], strict=True)
+        ]
+        self.assertEqual(
+            [r for r in all_recs if isinstance(r, UnresolvedResultRecord)], []
+        )
+        self.assertEqual(
+            len([r for r in all_recs if isinstance(r, ResultManifestRecord)]), 1
+        )
+        self.assertGreaterEqual(
+            len([r for r in all_recs if isinstance(r, ResultPartRecord)]), 1
+        )
+
+        # Run 2 with review_remaining=True must reconstruct the partitioned manifest
+        # and proceed (0 model calls since all 3 primary batches are adopted), not
+        # fail closed with v6_remaining_requires_retained_coverage.
+        phase[0] = 2
+        op2 = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:902"
+        owner2 = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=2,
+            lease_epoch=2,
+            operation_id=op2,
+            pr_head_sha=HEAD_A,
+        )
+        res2 = engine.recover_and_publish(
+            _make_recovery_request(
+                operation_id=op2,
+                event=GitHubEventKind.ISSUE_COMMENT,
+                review_remaining=True,
+                context_loader=_make_ctx,
+                generation=2,
+                owner_marker=owner2,
+            )
+        )
+        self.assertIsInstance(res2, RecoveryCompleted)
+        self.assertEqual(res2.model_calls_started, 0)

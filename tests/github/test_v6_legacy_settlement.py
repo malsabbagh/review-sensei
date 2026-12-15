@@ -866,6 +866,37 @@ class LegacySettlementProofTests(unittest.TestCase):
                 repository_id=1,
             )
         )
+        # Out-of-scope candidate_updates (candidate_id not in intent candidate_ids) -> fails closed.
+        other_cand = {
+            **self.result.decision_pass["candidates"][0],
+            "candidate_id": "c9999",
+        }
+        bad_scope_outcome = replace(
+            outcome3,
+            part_payload={
+                **outcome3.part_payload,
+                "candidate_updates": [other_cand],
+            },
+        )
+        self.assertFalse(
+            verify_legacy_settlement_binding(
+                result=pub,
+                plan=p3,
+                records=[
+                    p1,
+                    out1,
+                    p2,
+                    out2,
+                    intent2,
+                    outcome2,
+                    *p3_parts,
+                    p3_manifest,
+                    intent3,
+                    bad_scope_outcome,
+                ],
+                repository_id=1,
+            )
+        )
         # Missing deferred outcome leaves verification="unavailable" -> fails closed.
         self.assertFalse(
             verify_legacy_settlement_binding(
