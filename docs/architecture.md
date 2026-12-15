@@ -316,6 +316,11 @@ Deterministic, provider-independent CI gates Ruff format/lint, mypy, compileall,
 `Required checks` status used by branch protection. The optional downstream
 canary workflow is operator-gated and is excluded from that aggregate.
 
+The source repository isolates approval-only job retries in a trusted
+default-branch workflow. Its one writer can request an Actions rerun, not
+grant approval or edit an App check. The reusable runner stays read-only
+and independently verifies the verdict ([proposed ADR 0151](adr/0151-approval-only-review-retry.md)).
+
 The public JSON schemas are structural contracts only. They reject malformed
 shapes and unknown fields, but runtime loaders (`ReviewCategory`, `Stage`, and
 `LearningEntry`) remain the semantic authority for path safety, placeholder

@@ -1,0 +1,48 @@
+name: ReviewSensei approval-only retry
+
+# Keep the pull_request_review listener read-only. This workflow runs on the
+# default branch and never loads code, artifacts or caches from the PR.
+on:
+  workflow_run:
+    workflows: [ReviewSensei App approval]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    if: >-
+      github.repository == 'malsabbagh/review-sensei' && github.repository_id == '1336322077' &&
+      github.ref == 'refs/heads/main' && github.run_attempt == '1' &&
+      github.event.workflow_run.workflow_id == 452939005 &&
+      github.event.workflow_run.path == '.github/workflows/review-sensei-app-approval.yml' &&
+      github.event.workflow_run.event == 'pull_request_review' &&
+      github.event.workflow_run.head_repository.id == 1336322077 &&
+      github.event.workflow_run.actor.id == 317764649 &&
+      github.event.workflow_run.run_attempt == 1 &&
+      github.event.workflow_run.conclusion == 'success'
+    concurrency:
+      group: reviewsensei-approval-only-${{ github.event.workflow_run.head_sha }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: write
+      contents: read
+      checks: read
+      pull-requests: read
+    steps:
+      - name: Load only the trusted default-branch retry policy and canonical caller
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/ci/retry_approved_review.py
+            /.github/workflows/review-sensei-review.yml
+      - name: Request one retry of the matching failed review job
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVAL_RUN_ID: ${{ github.event.workflow_run.id }}
+        run: python3 -I scripts/ci/retry_approved_review.py request
