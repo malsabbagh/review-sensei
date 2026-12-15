@@ -581,6 +581,7 @@ _ANALYSIS_STOP_HOLD_REASON_CODES = frozenset(
         "scope-expansion-pending",
         "v6_deferred_decision_budget_exhausted",
         "v6_deferred_decision_deadline_exceeded",
+        "v6_deferred_decision_checkpoint_unverified",
         *(
             f"v6_batch_partial:{reason}"
             for reason in PARTIAL_BATCH_REASONS
