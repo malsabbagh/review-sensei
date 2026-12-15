@@ -20,6 +20,18 @@ LISTENER = ".github/workflows/review-sensei-app-approval.yml"
 REUSABLE = f"{REPO}/.github/workflows/review-sensei-v6.yml@v6"
 MARKER = "Route ReviewSensei approval-only retry v1"
 REVIEW = "Run ReviewSensei v6 review"
+# GitHub adds its own setup and teardown steps around the declared v1 steps.
+DECLARED_STEPS = (
+    "Validate trusted v6 inputs and reject fork head execution",
+    "Load the pinned approval-only retry verifier",
+    MARKER,
+    "Check out the same trusted policy as the planner",
+    "Set up Python",
+    "Install ReviewSensei v6 runner",
+    REVIEW,
+    "Retain canary package receipt",
+    "Upload diagnostics artifact",
+)
 APP = ("reviewsensei[bot]", 317764649, "Bot")
 ACTIONS = ("github-actions[bot]", 41898282, "Bot")
 
@@ -108,8 +120,15 @@ def failed_job(run_id, head):
         "Not an isolated first-attempt review failure.",
     )
     job = next(j for j in jobs if j["name"] == "review / v6")
+    names = [step["name"] for step in job["steps"]]
+    require(
+        all(names.count(name) == 1 for name in DECLARED_STEPS),
+        "Missing or duplicate approval-only workflow step.",
+    )
+    first = names.index(DECLARED_STEPS[0])
     require(
         job["labels"] == ["ubuntu-latest"]
+        and tuple(names[first : first + len(DECLARED_STEPS)]) == DECLARED_STEPS
         and [s["conclusion"] for s in job["steps"] if s["name"] == MARKER]
         == ["success"]
         and [
@@ -233,8 +252,8 @@ def request():
         "Review run is not a matching failed first attempt.",
     )
     run_id = number(run["id"])
-    job = failed_job(run_id, head)
     confirm_workflow(run, head, base)
+    job = failed_job(run_id, head)
     approval = current_approval(target, job)
     require(
         listener["display_title"] == f"ReviewSensei App PR {pr} review {approval}",

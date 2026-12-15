@@ -98,8 +98,12 @@ class GitHub:
             "status": "completed",
             "completed_at": "2026-12-15T00:00:00Z",
             "steps": [
-                {"name": MARKER, "conclusion": "success"},
-                {"name": "Run ReviewSensei v6 review", "conclusion": "failure"},
+                {"name": s["name"], "conclusion": outcome}
+                for s, outcome in zip(
+                    workflow("v6")["jobs"]["v6"]["steps"],
+                    ["success"] * 6 + ["failure", "skipped", "skipped"],
+                    strict=True,
+                )
             ],
         }
         plan = dict(
@@ -236,9 +240,17 @@ class ApprovalRetryTest(unittest.TestCase):
             lambda g: g.job.update(name="some-other-job"),
             lambda g: g.job.update(labels=["self-hosted"]),
             lambda g: g.job["steps"].pop(0),
-            lambda g: g.job["steps"][0].update(conclusion="skipped"),
-            lambda g: g.job["steps"][1].update(name="Install ReviewSensei v6 runner"),
-            lambda g: g.job["steps"][1].update(conclusion="cancelled"),
+            lambda g: g.job["steps"][2].update(conclusion="skipped"),
+            lambda g: g.job["steps"][6].update(name="Another review"),
+            lambda g: g.job["steps"][6].update(conclusion="cancelled"),
+            lambda g: g.job["steps"].append(dict(g.job["steps"][2])),
+            lambda g: g.job["steps"].append(
+                dict(g.job["steps"][6], conclusion="success")
+            ),
+            lambda g: g.job["steps"].reverse(),
+            lambda g: g.job["steps"].insert(
+                3, {"name": "Unknown step", "conclusion": "success"}
+            ),
         ):
             with self.subTest(line=change.__code__.co_firstlineno):
                 github = GitHub("request")
