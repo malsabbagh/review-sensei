@@ -122,6 +122,7 @@ from .ledger_window import (
     _batch_output_has_complete_analysis_coverage,
     _carried_finding_intents,
     _CollectedLedger,
+    _is_non_adopted_deferred_decision_op,
     _normalize_hold_blocker,
     _PriorBatchWindow,
     _redact_batch_result_secrets,
@@ -2973,16 +2974,33 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                 ]
                 return (0 if cids else 1, min_gen, min(cids) if cids else 0, op_id)
 
-            prior_source_op_candidates = {
-                out.operation_id
-                for out in outputs_by_id.values()
-                if out.operation_id != scoped_request.operation_id
-            } | {
+            adopted_output_ops = {out.operation_id for out in outputs_by_id.values()}
+            adopted_output_record_ids = {
+                out.record_id for out in outputs_by_id.values()
+            }
+            authenticated_output_record_ids = (
+                collected._same_head_authenticated_output_record_ids(context.head_sha)
+            )
+            deferred_part_ops = {
                 dpart.operation_id
                 for dpart in collected.assessment_parts
                 if dpart.record_id.startswith("deferred-decision:")
                 and dpart.pr_head_sha == context.head_sha
                 and dpart.operation_id != scoped_request.operation_id
+            }
+            prior_source_op_candidates = (
+                adopted_output_ops - {scoped_request.operation_id}
+            ) | {
+                op_id
+                for op_id in deferred_part_ops
+                if not _is_non_adopted_deferred_decision_op(
+                    operation_id=op_id,
+                    pr_head_sha=context.head_sha,
+                    assessment_parts=collected.assessment_parts,
+                    adopted_output_ops=adopted_output_ops,
+                    adopted_output_record_ids=adopted_output_record_ids,
+                    authenticated_output_record_ids=authenticated_output_record_ids,
+                )
             }
             prior_source_ops = sorted(
                 prior_source_op_candidates, key=_prior_op_chronology_key
