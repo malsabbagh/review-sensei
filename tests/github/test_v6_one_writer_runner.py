@@ -7127,6 +7127,203 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         sleep_403.assert_not_called()
 
+    def test_complete_reconcile_resumes_worker_cursor_and_fails_closed_on_budget(
+        self,
+    ) -> None:
+        now = 1_764_200_000.0
+
+        def _reconciling_409(retry_after_ms: int) -> None:
+            raw = json.dumps(
+                {
+                    "error": "v6_lease_reconciling",
+                    "diagnostic": {"code": "v6_lease_reconciling"},
+                    "slot_state": "RECONCILING",
+                    "retry_after_ms": retry_after_ms,
+                }
+            ).encode("utf-8")
+            raise HTTPError(
+                "https://coordinator.invalid",
+                409,
+                "Conflict",
+                hdrs={},  # type: ignore[arg-type]
+                fp=io.BytesIO(raw),
+            )
+
+        def _make_cursor_opener(
+            store: _SimulatedCoordinatorStore,
+            pauses: list[int],
+        ):
+            def _open(request: Any, timeout: float | None = None) -> Any:
+                route = urlsplit(request.full_url).path
+                if route == "/github/v6/lease/complete-reconcile" and pauses:
+                    store.calls.append(
+                        (route, json.loads(request.data.decode("utf-8")))
+                    )
+                    _reconciling_409(pauses.pop(0))
+                return store.opener(request, timeout=timeout)
+
+            return _open
+
+        # 1 & 2. Seed RECONCILING predecessor (pre-publish failure), then verify BOTH
+        # takeover complete_reconcile (2 pauses @ 500ms) and post-release complete_reconcile
+        # (1 pause @ 250ms) resume to IDLE and complete the review cleanly.
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        pr.fail_review_status = 422
+        coord_store = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr)
+        sleeps: list[float] = []
+        queued_pauses: list[int] = []
+        unresolved = _make_unresolved(operation_id="op-cursor-resume")
+        seed_runner = V6PilotRunner(
+            coordinator=V6CoordinatorClient(
+                base_url="https://coordinator.example",
+                oidc_token_provider=lambda: "oidc.jwt.cursor",
+                opener=_make_cursor_opener(coord_store, queued_pauses),
+                clock=lambda: now,
+            ),
+            workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+            app_transport_factory=lambda _grant: _ScriptedTransport(pr.handle_app),
+            clock=lambda: now,
+            sleeper=sleeps.append,
+        )
+        first_out = seed_runner.run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="op-cursor-resume",
+                run_id=5101,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                initial_result_loader=lambda: (
+                    unresolved.findings_payload,
+                    (),
+                ),
+            )
+        )
+        self.assertEqual(first_out.status, "hold")
+        self.assertEqual(coord_store.state, "RECONCILING")
+
+        pr.fail_review_status = None
+        pr.run_id = 5102
+        queued_pauses.extend([500, 500, 250])
+        second_out = seed_runner.run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="op-cursor-resume",
+                run_id=5102,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                initial_result_loader=lambda: (
+                    unresolved.findings_payload,
+                    (),
+                ),
+            )
+        )
+        self.assertEqual(second_out.status, "completed")
+        self.assertTrue(second_out.lease_released)
+        self.assertEqual(second_out.coordinator_state, "IDLE")
+        self.assertEqual(second_out.generation, 2)
+        self.assertEqual(sleeps, [0.5, 0.5, 0.25])
+        self.assertEqual(queued_pauses, [])
+        self.assertEqual(len(pr.reviews), 1)
+
+        # 3. Fail closed without sleeping when retry_after_ms > 30s or continuations exhaust.
+        pr2 = _SimulatedPRSurface(head_sha=HEAD_A)
+        pr2.fail_review_status = 422
+        store_budget = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr2)
+        budget_sleeps: list[float] = []
+        budget_pauses: list[int] = []
+        budget_loader = lambda: (  # noqa: E731
+            _make_unresolved(operation_id="op-cursor-budget").findings_payload,
+            (),
+        )
+        budget_runner = V6PilotRunner(
+            coordinator=V6CoordinatorClient(
+                base_url="https://coordinator.example",
+                oidc_token_provider=lambda: "oidc.jwt.budget",
+                opener=_make_cursor_opener(store_budget, budget_pauses),
+                clock=lambda: now,
+            ),
+            workflow_token_transport=_ScriptedTransport(pr2.handle_wf),
+            app_transport_factory=lambda _grant: _ScriptedTransport(pr2.handle_app),
+            clock=lambda: now,
+            sleeper=budget_sleeps.append,
+        )
+        seed_budget = budget_runner.run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="op-cursor-budget",
+                run_id=5103,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                initial_result_loader=budget_loader,
+            )
+        )
+        self.assertEqual(seed_budget.status, "hold")
+        self.assertEqual(store_budget.state, "RECONCILING")
+
+        # 3a. Single retry_after_ms > 30s must fail closed immediately without sleeping.
+        budget_pauses.extend([35_000])
+        over_wait_out = budget_runner.run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="op-cursor-budget",
+                run_id=5104,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                initial_result_loader=budget_loader,
+            )
+        )
+        self.assertEqual(over_wait_out.status, "hold")
+        self.assertEqual(over_wait_out.diagnostic, "v6_lease_reconciling")
+        self.assertEqual(budget_sleeps, [])
+
+        # 3b. Exhausting 16 continuations fails closed to HOLD v6_lease_reconciling.
+        store_budget.calls.clear()
+        budget_pauses.clear()
+        budget_pauses.extend([0] * 20)
+        exhaust_out = budget_runner.run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="op-cursor-budget",
+                run_id=5105,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                initial_result_loader=budget_loader,
+            )
+        )
+        self.assertEqual(exhaust_out.status, "hold")
+        self.assertEqual(exhaust_out.diagnostic, "v6_lease_reconciling")
+        complete_calls = [
+            c
+            for c in store_budget.calls
+            if c[0] == "/github/v6/lease/complete-reconcile"
+        ]
+        self.assertEqual(len(complete_calls), 17)
+
 
 if __name__ == "__main__":
     unittest.main()

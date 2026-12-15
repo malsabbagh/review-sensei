@@ -677,6 +677,7 @@ const defaultRetryDelay = (ms: number): Promise<void> =>
 /** Bounded GitHub transport shared by the broker and setup adapters. */
 export class GitHubApi {
   private privateKey: Promise<CryptoKey> | undefined;
+  private cachedBotLoginPromise: Promise<string> | undefined;
   private cachedPublicWorkflowKeyInput:
     | { apiUrl: string; appId: string; rawKey: string; key: string }
     | undefined;
@@ -2458,15 +2459,21 @@ export class GitHubApi {
 
   /** App user login. Submitted reviews and operation records are matched to this bot. */
   async appBotLogin(): Promise<string> {
-    const response = await this.request("GET", "/app", await this.appJwt());
-    if (response.status < 200 || response.status >= 300 || !isObject(response.data)) {
-      throw new Error("github_app_lookup_failed");
-    }
-    const slug = response.data.slug;
-    if (typeof slug !== "string" || !/^[A-Za-z0-9-]{1,100}$/.test(slug)) {
-      throw new Error("github_app_lookup_failed");
-    }
-    return `${slug}[bot]`;
+    this.cachedBotLoginPromise ??= (async () => {
+      const response = await this.request("GET", "/app", await this.appJwt());
+      if (response.status < 200 || response.status >= 300 || !isObject(response.data)) {
+        throw new Error("github_app_lookup_failed");
+      }
+      const slug = response.data.slug;
+      if (typeof slug !== "string" || !/^[A-Za-z0-9-]{1,100}$/.test(slug)) {
+        throw new Error("github_app_lookup_failed");
+      }
+      return `${slug}[bot]`;
+    })().catch((error) => {
+      this.cachedBotLoginPromise = undefined;
+      throw error;
+    });
+    return await this.cachedBotLoginPromise;
   }
 
   /**
