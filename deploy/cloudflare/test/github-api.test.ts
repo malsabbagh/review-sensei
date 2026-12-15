@@ -2094,4 +2094,18 @@ describe("GitHubApi v6 coordinator read and revocation helpers", () => {
       complete: false,
     });
   });
+
+  it("caches GitHubApi.appBotLogin per instance and resets cache after failure", async () => {
+    const client = api();
+    const request = vi.spyOn(client, "request");
+
+    request.mockResolvedValueOnce({ status: 502, data: { message: "bad gateway" } });
+    await expect(client.appBotLogin()).rejects.toThrow("github_app_lookup_failed");
+    expect(request).toHaveBeenCalledTimes(1);
+
+    request.mockResolvedValueOnce({ status: 200, data: { slug: "reviewsensei" } });
+    await expect(client.appBotLogin()).resolves.toBe("reviewsensei[bot]");
+    await expect(client.appBotLogin()).resolves.toBe("reviewsensei[bot]");
+    expect(request).toHaveBeenCalledTimes(2);
+  });
 });

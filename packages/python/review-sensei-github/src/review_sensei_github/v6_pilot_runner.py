@@ -36,6 +36,7 @@ from .v6_coordinator_client import (
     V6CoordinatorClient,
     V6CoordinatorError,
     V6LeaseGrant,
+    V6LeaseStateTransition,
 )
 from .v6_credential_matrix import (
     WORKFLOW_READ_ONLY_SCOPES,
@@ -799,6 +800,74 @@ class V6PilotRunner:
         self.sleeper = sleeper
         self.broker_fence_verifier = broker_fence_verifier
         self.is_ghec = is_ghec
+
+    def _complete_reconcile_with_cursor_resume(
+        self,
+        *,
+        slot_key: str,
+        generation: int,
+        reconciliation_outcome: str,
+        reconciliation_evidence: Mapping[str, Any],
+        anchor_comment_id: int | None = None,
+        head_sha: str | None = None,
+        max_continuations: int = 16,
+        max_single_retry_after_seconds: float = 30.0,
+        max_total_sleep_seconds: float = 90.0,
+    ) -> V6LeaseStateTransition:
+        """Complete Gate 2 reconciliation, resuming Worker-persisted scan cursors cleanly."""
+
+        total_slept = 0.0
+        prev_cursor: tuple[int, int] | None = None
+        for attempt in range(max_continuations + 1):
+            try:
+                return self.coordinator.complete_reconcile(
+                    slot_key=slot_key,
+                    generation=generation,
+                    reconciliation_outcome=reconciliation_outcome,
+                    reconciliation_evidence=reconciliation_evidence,
+                    anchor_comment_id=anchor_comment_id,
+                    head_sha=head_sha,
+                )
+            except V6CoordinatorError as exc:
+                slot_state = (
+                    exc.slot_state.get("state")
+                    if isinstance(exc.slot_state, Mapping)
+                    else None
+                )
+                next_page = exc.reconcile_cursor_next_page
+                page_size = exc.reconcile_cursor_page_size
+                if (
+                    exc.diagnostic != "v6_lease_reconciling"
+                    or slot_state != "RECONCILING"
+                    or next_page is None
+                    or page_size is None
+                    or attempt >= max_continuations
+                ):
+                    raise
+                throttled_wait = (
+                    exc.retry_after_ms is not None and exc.retry_after_ms > 0
+                )
+                if prev_cursor is not None:
+                    prev_page_size, prev_next_page = prev_cursor
+                    if page_size > prev_page_size:
+                        raise
+                    if page_size == prev_page_size and (
+                        next_page < prev_next_page
+                        or (next_page == prev_next_page and not throttled_wait)
+                    ):
+                        raise
+                prev_cursor = (page_size, next_page)
+                if throttled_wait:
+                    assert exc.retry_after_ms is not None
+                    wait_seconds = exc.retry_after_ms / 1000.0
+                    if (
+                        wait_seconds > max_single_retry_after_seconds
+                        or total_slept + wait_seconds > max_total_sleep_seconds
+                    ):
+                        raise
+                    self.sleeper(wait_seconds)
+                    total_slept += wait_seconds
+        raise AssertionError("unreachable")
 
     def _emit_hold_summary(
         self,
@@ -2644,7 +2713,7 @@ class V6PilotRunner:
                             )
                         token_cleared = True
                     current_state = transition.state
-                comp = self.coordinator.complete_reconcile(
+                comp = self._complete_reconcile_with_cursor_resume(
                     slot_key=slot_key,
                     generation=current_generation,
                     reconciliation_outcome=takeover_recon.reconciliation_outcome,
@@ -3785,7 +3854,7 @@ class V6PilotRunner:
                     }
                     if current_gen_owner_cid is not None:
                         clean_evidence["old_owner_comment_id"] = current_gen_owner_cid
-                    comp2 = self.coordinator.complete_reconcile(
+                    comp2 = self._complete_reconcile_with_cursor_resume(
                         slot_key=grant.slot_key,
                         generation=grant.generation,
                         reconciliation_outcome=(

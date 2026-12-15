@@ -138,6 +138,8 @@ class V6CoordinatorError(GitHubBrokerClientError):
         diagnostic: str | None = None,
         slot_state: Mapping[str, Any] | None = None,
         retry_after_ms: int | None = None,
+        reconcile_cursor_next_page: int | None = None,
+        reconcile_cursor_page_size: int | None = None,
         correlation_id: str | None = None,
     ) -> None:
         super().__init__(redact_secrets(message))
@@ -152,6 +154,8 @@ class V6CoordinatorError(GitHubBrokerClientError):
             else None
         )
         self.retry_after_ms = retry_after_ms
+        self.reconcile_cursor_next_page = reconcile_cursor_next_page
+        self.reconcile_cursor_page_size = reconcile_cursor_page_size
         self.correlation_id = correlation_id
 
 
@@ -706,6 +710,8 @@ class V6CoordinatorClient:
         diagnostic: str | None = None
         slot_state: Mapping[str, Any] | None = None
         retry_after_ms: int | None = None
+        reconcile_cursor_next_page: int | None = None
+        reconcile_cursor_page_size: int | None = None
         try:
             raw = exc.read(MAX_COORDINATOR_BODY_BYTES + 1)
             if isinstance(raw, (bytes, bytearray)) and len(raw) <= (
@@ -733,6 +739,12 @@ class V6CoordinatorClient:
                     raw_retry = parsed.get("retry_after_ms")
                     if type(raw_retry) is int and raw_retry >= 0:
                         retry_after_ms = raw_retry
+                    raw_next_page = parsed.get("reconcile_cursor_next_page")
+                    if type(raw_next_page) is int and raw_next_page >= 1:
+                        reconcile_cursor_next_page = raw_next_page
+                    raw_page_size = parsed.get("reconcile_cursor_page_size")
+                    if type(raw_page_size) is int and raw_page_size >= 1:
+                        reconcile_cursor_page_size = raw_page_size
         except Exception:
             pass
         finally:
@@ -749,6 +761,8 @@ class V6CoordinatorClient:
             diagnostic=diagnostic,
             slot_state=slot_state,
             retry_after_ms=retry_after_ms,
+            reconcile_cursor_next_page=reconcile_cursor_next_page,
+            reconcile_cursor_page_size=reconcile_cursor_page_size,
             correlation_id=correlation_id,
         )
 

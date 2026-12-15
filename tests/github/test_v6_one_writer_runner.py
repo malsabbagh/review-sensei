@@ -7127,6 +7127,321 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         sleep_403.assert_not_called()
 
+    def test_complete_reconcile_resumes_worker_cursor_and_fails_closed_on_budget(
+        self,
+    ) -> None:
+        now = 1_764_200_000.0
+
+        def _reconciling_409(pause: Mapping[str, Any]) -> None:
+            raw = json.dumps(
+                {
+                    "error": "v6_lease_reconciling",
+                    "diagnostic": {"code": "v6_lease_reconciling"},
+                    "slot_state": "RECONCILING",
+                    **pause,
+                }
+            ).encode("utf-8")
+            raise HTTPError(
+                "https://coordinator.invalid",
+                409,
+                "Conflict",
+                hdrs={},  # type: ignore[arg-type]
+                fp=io.BytesIO(raw),
+            )
+
+        def _make_cursor_opener(
+            store: _SimulatedCoordinatorStore,
+            pauses: list[dict[str, Any]],
+            *,
+            pauses_by_gen: dict[int, list[dict[str, Any]]] | None = None,
+        ):
+            def _open(request: Any, timeout: float | None = None) -> Any:
+                route = urlsplit(request.full_url).path
+                if route == "/github/v6/lease/complete-reconcile":
+                    body = json.loads(request.data.decode("utf-8"))
+                    gen_pauses = (
+                        pauses_by_gen.get(body.get("generation"), [])
+                        if pauses_by_gen is not None
+                        else pauses
+                    )
+                    if gen_pauses:
+                        store.calls.append((route, body))
+                        _reconciling_409(gen_pauses.pop(0))
+                return store.opener(request, timeout=timeout)
+
+            return _open
+
+        # 1 & 2. Seed RECONCILING predecessor (pre-publish failure), then verify BOTH
+        # takeover complete_reconcile (gen 1: 2 advancing pauses @ 500ms) and
+        # post-release complete_reconcile (gen 2: 1 pause @ 250ms) resume to IDLE cleanly.
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        pr.fail_review_status = 422
+        coord_store = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr)
+        sleeps: list[float] = []
+        pauses_by_gen: dict[int, list[dict[str, Any]]] = {1: [], 2: []}
+        unresolved = _make_unresolved(operation_id="op-cursor-resume")
+        seed_runner = V6PilotRunner(
+            coordinator=V6CoordinatorClient(
+                base_url="https://coordinator.example",
+                oidc_token_provider=lambda: "oidc.jwt.cursor",
+                opener=_make_cursor_opener(
+                    coord_store, [], pauses_by_gen=pauses_by_gen
+                ),
+                clock=lambda: now,
+            ),
+            workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+            app_transport_factory=lambda _grant: _ScriptedTransport(pr.handle_app),
+            clock=lambda: now,
+            sleeper=sleeps.append,
+        )
+        first_out = seed_runner.run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="op-cursor-resume",
+                run_id=5101,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                initial_result_loader=lambda: (
+                    unresolved.findings_payload,
+                    (),
+                ),
+            )
+        )
+        self.assertEqual(first_out.status, "hold")
+        self.assertEqual(coord_store.state, "RECONCILING")
+
+        pr.fail_review_status = None
+        pr.run_id = 5102
+        pauses_by_gen[1].extend(
+            [
+                {
+                    "reconcile_cursor_next_page": 14,
+                    "reconcile_cursor_page_size": 12,
+                    "retry_after_ms": 500,
+                },
+                {
+                    "reconcile_cursor_next_page": 28,
+                    "reconcile_cursor_page_size": 12,
+                    "retry_after_ms": 500,
+                },
+            ]
+        )
+        pauses_by_gen[2].extend(
+            [
+                {
+                    "reconcile_cursor_next_page": 2,
+                    "reconcile_cursor_page_size": 12,
+                    "retry_after_ms": 250,
+                },
+            ]
+        )
+        second_out = seed_runner.run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="op-cursor-resume",
+                run_id=5102,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                initial_result_loader=lambda: (
+                    unresolved.findings_payload,
+                    (),
+                ),
+            )
+        )
+        self.assertEqual(second_out.status, "completed")
+        self.assertTrue(second_out.lease_released)
+        self.assertEqual(second_out.coordinator_state, "IDLE")
+        self.assertEqual(second_out.generation, 2)
+        self.assertEqual(sleeps, [0.5, 0.5, 0.25])
+        self.assertEqual(pauses_by_gen[1], [])
+        self.assertEqual(pauses_by_gen[2], [])
+        self.assertEqual(len(pr.reviews), 1)
+
+        # 3. Fail closed when cursor metadata is absent, stalled, >30s, or exhausted.
+        pr2 = _SimulatedPRSurface(head_sha=HEAD_A)
+        pr2.fail_review_status = 422
+        store_budget = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr2)
+        budget_sleeps: list[float] = []
+        budget_pauses: list[dict[str, Any]] = []
+        budget_loader = lambda: (  # noqa: E731
+            _make_unresolved(operation_id="op-cursor-budget").findings_payload,
+            (),
+        )
+        budget_runner = V6PilotRunner(
+            coordinator=V6CoordinatorClient(
+                base_url="https://coordinator.example",
+                oidc_token_provider=lambda: "oidc.jwt.budget",
+                opener=_make_cursor_opener(store_budget, budget_pauses),
+                clock=lambda: now,
+            ),
+            workflow_token_transport=_ScriptedTransport(pr2.handle_wf),
+            app_transport_factory=lambda _grant: _ScriptedTransport(pr2.handle_app),
+            clock=lambda: now,
+            sleeper=budget_sleeps.append,
+        )
+        seed_budget = budget_runner.run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="op-cursor-budget",
+                run_id=5103,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                initial_result_loader=budget_loader,
+            )
+        )
+        self.assertEqual(seed_budget.status, "hold")
+        self.assertEqual(store_budget.state, "RECONCILING")
+
+        # 3a. Non-resumable 409 v6_lease_reconciling WITHOUT cursor metadata fails on attempt 1.
+        store_budget.calls.clear()
+        budget_pauses.extend([{"retry_after_ms": 500}])
+        static_out = budget_runner.run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="op-cursor-budget",
+                run_id=5104,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                initial_result_loader=budget_loader,
+            )
+        )
+        self.assertEqual(static_out.status, "hold")
+        self.assertEqual(static_out.diagnostic, "v6_lease_reconciling")
+        self.assertEqual(budget_sleeps, [])
+        self.assertEqual(
+            len(
+                [
+                    c
+                    for c in store_budget.calls
+                    if c[0] == "/github/v6/lease/complete-reconcile"
+                ]
+            ),
+            1,
+        )
+
+        # 3b. Stalled unthrottled cursor (same page without retry_after_ms) fails closed on attempt 2.
+        store_budget.calls.clear()
+        budget_pauses.clear()
+        budget_pauses.extend(
+            [
+                {"reconcile_cursor_next_page": 14, "reconcile_cursor_page_size": 12},
+                {"reconcile_cursor_next_page": 14, "reconcile_cursor_page_size": 12},
+            ]
+        )
+        stalled_out = budget_runner.run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="op-cursor-budget",
+                run_id=5105,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                initial_result_loader=budget_loader,
+            )
+        )
+        self.assertEqual(stalled_out.status, "hold")
+        self.assertEqual(stalled_out.diagnostic, "v6_lease_reconciling")
+        self.assertEqual(
+            len(
+                [
+                    c
+                    for c in store_budget.calls
+                    if c[0] == "/github/v6/lease/complete-reconcile"
+                ]
+            ),
+            2,
+        )
+
+        # 3c. Single retry_after_ms > 30s must fail closed immediately without sleeping.
+        budget_pauses.clear()
+        budget_pauses.extend(
+            [
+                {
+                    "reconcile_cursor_next_page": 14,
+                    "reconcile_cursor_page_size": 12,
+                    "retry_after_ms": 35_000,
+                }
+            ]
+        )
+        over_wait_out = budget_runner.run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="op-cursor-budget",
+                run_id=5106,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                initial_result_loader=budget_loader,
+            )
+        )
+        self.assertEqual(over_wait_out.status, "hold")
+        self.assertEqual(over_wait_out.diagnostic, "v6_lease_reconciling")
+        self.assertEqual(budget_sleeps, [])
+
+        # 3d. Exhausting 16 advancing continuations fails closed to HOLD v6_lease_reconciling.
+        store_budget.calls.clear()
+        budget_pauses.clear()
+        budget_pauses.extend(
+            [
+                {
+                    "reconcile_cursor_next_page": idx + 1,
+                    "reconcile_cursor_page_size": 12,
+                }
+                for idx in range(20)
+            ]
+        )
+        exhaust_out = budget_runner.run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="op-cursor-budget",
+                run_id=5107,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                initial_result_loader=budget_loader,
+            )
+        )
+        self.assertEqual(exhaust_out.status, "hold")
+        self.assertEqual(exhaust_out.diagnostic, "v6_lease_reconciling")
+        complete_calls = [
+            c
+            for c in store_budget.calls
+            if c[0] == "/github/v6/lease/complete-reconcile"
+        ]
+        self.assertEqual(len(complete_calls), 17)
+
 
 if __name__ == "__main__":
     unittest.main()

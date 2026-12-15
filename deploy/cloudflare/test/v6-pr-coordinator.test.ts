@@ -5958,8 +5958,8 @@ describe("v6 resumable Gate 2 reconciliation", () => {
       ],
     };
 
-    // Turn 1: hits per_page=100 too_large (1 request -> remainingBudget=39, windowLimit=19),
-    // scans & verifies pages 1..19 (38 requests) and advances cursor cleanly to next_page=20!
+    // Turn 1: hits per_page=100 too_large (1 request -> remainingBudget=31 under scanMaxRequests=32, windowLimit=15),
+    // scans & verifies pages 1..15 (30 requests) and advances cursor cleanly to next_page=16!
     const turn1 = await engine.handleCompleteReconcile(env, {
       oidc_token: "oidc-run-1",
       slot_key: slotKey42,
@@ -5975,7 +5975,7 @@ describe("v6 resumable Gate 2 reconciliation", () => {
     expect(midSlot?.state).toBe("RECONCILING");
     expect(midSlot?.reconcile_scan_cursor).toMatchObject({
       page_size: 12,
-      next_page: 20,
+      next_page: 16,
     });
 
     // /acquire MUST fail closed while RECONCILING
@@ -5988,7 +5988,7 @@ describe("v6 resumable Gate 2 reconciliation", () => {
     expect(blocked.status).toBe(409);
     expect(blocked.body.slot_state).toBe("RECONCILING");
 
-    // Turn 2 on cold-restarted engine resumes at page 20 (never re-fetches 1..19), completes 20..25 -> IDLE!
+    // Turn 2 on cold-restarted engine resumes at page 16 (never re-fetches 1..15), completes 16..25 -> IDLE!
     fetchedPages.length = 0;
     const coldEngine = makeEngine();
     const turn2 = await coldEngine.handleCompleteReconcile(env, {
@@ -6000,8 +6000,478 @@ describe("v6 resumable Gate 2 reconciliation", () => {
     });
     expect(turn2.status).toBe(200);
     expect(turn2.body.state).toBe("IDLE");
-    expect(Math.min(...fetchedPages)).toBe(20);
+    expect(Math.min(...fetchedPages)).toBe(16);
     expect((await store.getSlot(slotKey42))?.reconcile_scan_cursor).toBeNull();
+  });
+
+  it("keeps 195-comment 4-intent stale-head Gate 2 reconciliation well under Cloudflare 50-subrequest limit across turns", async () => {
+    const { env, engine, makeEngine, provider, store, slotKey42 } = createHarness();
+    const escrowCrypto = new V6EscrowCrypto(SIGNING_KEY);
+
+    const acq = await engine.handleAcquire(env, {
+      oidc_token: "oidc-run-1",
+      pull_request: 42,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+    });
+    expect(acq.status).toBe(200);
+
+    const ownerCommentId = 9001;
+    const ownerBody = await buildLedgerComment(escrowCrypto, {
+      schema: "reviewsensei:v6:owner:v1",
+      record_id: "owner:op-195c:1",
+      slot_key: slotKey42,
+      generation: 1,
+      lease_epoch: 1,
+      reservation_id: acq.body.reservation_id,
+      operation_id: "op-195c",
+      run_id: "10001",
+      run_attempt: 1,
+      pr_head_sha: HEAD_SHA_1,
+      workflow_sha: WORKFLOW_SHA,
+      acquired_at: new Date(1_764_200_000_000).toISOString(),
+      expires_at: new Date(1_764_203_600_000).toISOString(),
+      coordinator_attestation_mac: await escrowCrypto.signOwnerAttestation({
+        version: 1,
+        slot_key: slotKey42,
+        generation: 1,
+        lease_epoch: 1,
+        reservation_id: acq.body.reservation_id as string,
+        operation_id: "op-195c",
+        run_id: "10001",
+        run_attempt: 1,
+        pr_head_sha: HEAD_SHA_1,
+        workflow_sha: WORKFLOW_SHA,
+      }),
+    });
+    provider.comments.set(ownerCommentId, ownerBody);
+
+    const intentResolutions: Array<Record<string, unknown>> = [];
+    const intentBodiesById = new Map<number, LiveIssueComment>();
+    for (let idx = 0; idx < 3; idx += 1) {
+      const intentId = 9100 + idx * 2;
+      const receiptId = 9101 + idx * 2;
+      const opId = `op-195c:detail:${idx}`;
+      const sha = `${idx + 1}`.repeat(64);
+      const { intentBody, receiptBody } = await buildSignedIntentAndReceipt(
+        escrowCrypto,
+        1,
+        opId,
+        sha,
+        receiptId,
+      );
+      const intentComment: LiveIssueComment = {
+        id: intentId,
+        body: intentBody,
+        login: "reviewsensei[bot]",
+        userType: "Bot",
+        association: "NONE",
+      };
+      const receiptComment: LiveIssueComment = {
+        id: receiptId,
+        body: receiptBody,
+        login: "reviewsensei[bot]",
+        userType: "Bot",
+        association: "NONE",
+      };
+      provider.comments.set(intentId, intentComment);
+      provider.comments.set(receiptId, receiptComment);
+      intentBodiesById.set(intentId, intentComment);
+      intentResolutions.push({
+        operation_id: opId,
+        intent_comment_id: intentId,
+        resolution: "receipt_present",
+        receipt_comment_id: receiptId,
+      });
+    }
+
+    const staleIntentId = 9200;
+    const stalePayload = {
+      schema: "reviewsensei:v6:intent:v1",
+      record_id: "intent:op-195c",
+      operation_id: "op-195c",
+      writer_epoch: 1,
+      pr_head_sha: HEAD_SHA_1,
+      effect_kind: "pr_review_publish",
+      payload_sha256: "9".repeat(64),
+      target_digest: "9".repeat(64),
+      generation: 1,
+      target_location: "/repos/acme/pilot-repo/pulls/42/reviews",
+    };
+    const staleIntentBody = await buildLedgerComment(escrowCrypto, stalePayload);
+    provider.comments.set(staleIntentId, { ...staleIntentBody, id: staleIntentId });
+    intentBodiesById.set(staleIntentId, { ...staleIntentBody, id: staleIntentId });
+    intentResolutions.push({
+      operation_id: "op-195c",
+      intent_comment_id: staleIntentId,
+      resolution: "proved_not_submitted",
+      stale_head_zero_effect: true,
+    });
+
+    await engine.handleRelease(env, {
+      oidc_token: "oidc-run-1",
+      slot_key: slotKey42,
+      generation: 1,
+      lease_epoch: 1,
+      reservation_id: acq.body.reservation_id,
+    });
+
+    // Move PR head to HEAD_SHA_2 so stale_head_zero_effect is valid.
+    provider.prBindings.set(42, {
+      head_sha: HEAD_SHA_2,
+      base_repo_id: 987654321,
+      state: "open",
+      head_repo_id: 987654321,
+      is_fork_pr: false,
+    });
+
+    const ghApi = new GitHubApi(env);
+    let listRequestsThisTurn = 0;
+    const reviewScanSpy = vi
+      .spyOn(provider, "pullRequestReviews");
+    const appBotSpy = vi.spyOn(provider, "appBotLogin");
+
+    vi.spyOn(ghApi, "request").mockImplementation(async (_method, path) => {
+      listRequestsThisTurn += 1;
+      const perPage = Number(/[?&]per_page=([0-9]+)/.exec(path)?.[1] ?? "100");
+      const page = Number(/[?&]page=([0-9]+)/.exec(path)?.[1] ?? "1");
+      if (perPage === 100) {
+        throw new Error("github_response_too_large");
+      }
+      // 195 total comments => 16 pages of 12 + 1 page of 3 = 17 pages at per_page=12.
+      const totalComments = 195;
+      const start = (page - 1) * perPage;
+      const count = Math.max(0, Math.min(perPage, totalComments - start));
+      const totalPages = Math.ceil(totalComments / perPage);
+      const intentIds = [...intentBodiesById.keys()];
+      return {
+        status: 200,
+        hasNextPage: page < totalPages,
+        data: Array.from({ length: count }, (_, idx) => {
+          const globalIdx = start + idx;
+          if (globalIdx === 0) {
+            return makeRawNoiseComment(ownerCommentId, ownerBody.body);
+          }
+          if (globalIdx >= 180 && globalIdx - 180 < intentIds.length) {
+            const intentId = intentIds[globalIdx - 180];
+            return makeRawNoiseComment(intentId, intentBodiesById.get(intentId)!.body);
+          }
+          return makeRawNoiseComment(50000 + globalIdx, `noise-${globalIdx}`);
+        }),
+      };
+    });
+    provider.issueCommentsSince = (repo, pr, sinceIso, token, options) =>
+      ghApi.issueCommentsSince(repo, pr, sinceIso, token, options);
+
+    const evidence = {
+      old_generation: 1,
+      old_owner_comment_id: ownerCommentId,
+      intent_resolutions: intentResolutions,
+    };
+
+    const countTurnSubrequests = (beforeCalls: FakeProviderCalls, botCalls: number, listCalls: number, reviewCalls: number) =>
+      botCalls +
+      (provider.calls.commentReads - beforeCalls.commentReads) +
+      listCalls +
+      (provider.calls.prReads - beforeCalls.prReads) +
+      reviewCalls;
+
+    // Turn 1: scanMaxRequests = 36 - 4*2 = 28 -> 1 too_large + 13 Pass 1 + 13 Pass 2 = 27 list calls, cursor next_page=14
+    const before1 = { ...provider.calls };
+    const turn1 = await engine.handleCompleteReconcile(env, {
+      oidc_token: "oidc-run-1",
+      slot_key: slotKey42,
+      generation: 1,
+      anchor_comment_id: ownerCommentId,
+      head_sha: HEAD_SHA_2,
+      reconciliation_outcome: "proved_not_submitted",
+      reconciliation_evidence: evidence,
+    });
+    expect(turn1.status).toBe(409);
+    expect(turn1.body.slot_state).toBe("RECONCILING");
+    expect(turn1.body.reconcile_cursor_next_page).toBe(14);
+    expect(turn1.body.reconcile_cursor_page_size).toBe(12);
+    expect(appBotSpy).toHaveBeenCalledTimes(1);
+    const turn1Subrequests = countTurnSubrequests(before1, appBotSpy.mock.calls.length, listRequestsThisTurn, reviewScanSpy.mock.calls.length);
+    expect(turn1Subrequests).toBeLessThan(40);
+    expect((await store.getSlot(slotKey42))?.reconcile_scan_cursor).toMatchObject({
+      page_size: 12,
+      next_page: 14,
+    });
+
+    // Turn 2: cold restart resumes pages 14..17 (8 list calls), reuses preVerifiedAnchor for old_owner_comment_id, verifies 4 intents + 3 receipts + stale_head_zero_effect -> IDLE
+    listRequestsThisTurn = 0;
+    appBotSpy.mockClear();
+    reviewScanSpy.mockClear();
+    const before2 = { ...provider.calls };
+    const coldEngine = makeEngine();
+    const turn2 = await coldEngine.handleCompleteReconcile(env, {
+      oidc_token: "oidc-run-1",
+      slot_key: slotKey42,
+      generation: 1,
+      anchor_comment_id: ownerCommentId,
+      head_sha: HEAD_SHA_2,
+      reconciliation_outcome: "proved_not_submitted",
+      reconciliation_evidence: evidence,
+    });
+    expect(turn2.status).toBe(200);
+    expect(turn2.body.state).toBe("IDLE");
+    expect(appBotSpy).toHaveBeenCalledTimes(1);
+    // anchor (1) + 4 intents + 3 receipts = 8 (old_owner_comment_id reused preVerifiedAnchor!)
+    expect(provider.calls.commentReads - before2.commentReads).toBe(8);
+    expect(reviewScanSpy).toHaveBeenCalledTimes(1);
+    const turn2Subrequests = countTurnSubrequests(before2, appBotSpy.mock.calls.length, listRequestsThisTurn, reviewScanSpy.mock.calls.length);
+    expect(turn2Subrequests).toBeLessThan(30);
+    expect((await store.getSlot(slotKey42))?.reconcile_scan_cursor).toBeNull();
+  });
+
+  it("caps >16-intent Gate 2 reconciliation under 50 subrequests via scanned reuse and fail-closed fallback limit", async () => {
+    const escrowCrypto = new V6EscrowCrypto(SIGNING_KEY);
+
+    const seed20Intents = async () => {
+      const harness = createHarness();
+      const { env, engine, provider, slotKey42 } = harness;
+      const acq = await engine.handleAcquire(env, {
+        oidc_token: "oidc-run-1",
+        pull_request: 42,
+        head_sha: HEAD_SHA_1,
+        capabilities: ["review_publish"],
+      });
+      expect(acq.status).toBe(200);
+      await engine.handleRelease(env, {
+        oidc_token: "oidc-run-1",
+        slot_key: slotKey42,
+        generation: 1,
+        lease_epoch: 1,
+        reservation_id: acq.body.reservation_id,
+      });
+
+      const resolutions: Array<Record<string, unknown>> = [];
+      const scannedComments: LiveIssueComment[] = [];
+      for (let idx = 0; idx < 20; idx += 1) {
+        const intentId = 9300 + idx * 2;
+        const receiptId = 9301 + idx * 2;
+        const opId = `op-20i:${idx}`;
+        const sha = idx.toString(16).padStart(64, "a");
+        const { intentBody, receiptBody } = await buildSignedIntentAndReceipt(
+          escrowCrypto,
+          1,
+          opId,
+          sha,
+          receiptId,
+        );
+        const ic: LiveIssueComment = {
+          id: intentId,
+          body: intentBody,
+          login: "reviewsensei[bot]",
+          userType: "Bot",
+          association: "NONE",
+        };
+        const rc: LiveIssueComment = {
+          id: receiptId,
+          body: receiptBody,
+          login: "reviewsensei[bot]",
+          userType: "Bot",
+          association: "NONE",
+        };
+        provider.comments.set(intentId, ic);
+        provider.comments.set(receiptId, rc);
+        scannedComments.push(ic, rc);
+        resolutions.push({
+          operation_id: opId,
+          intent_comment_id: intentId,
+          resolution: "receipt_present",
+          receipt_comment_id: receiptId,
+        });
+      }
+      return { ...harness, resolutions, scannedComments };
+    };
+
+    // 1. All 20 intents + 20 receipts present in scanned page -> 0 extra issueComment reads -> 200 IDLE.
+    {
+      const { env, engine, provider, store, slotKey42, resolutions, scannedComments } =
+        await seed20Intents();
+      provider.commentsSinceOverride = {
+        comments: scannedComments,
+        truncated: false,
+        incomplete: false,
+      };
+      const before = { ...provider.calls };
+      const res = await engine.handleCompleteReconcile(env, {
+        oidc_token: "oidc-run-1",
+        slot_key: slotKey42,
+        generation: 1,
+        reconciliation_outcome: "clean_receipts",
+        reconciliation_evidence: { old_generation: 1, intent_resolutions: resolutions },
+      });
+      expect(res.status).toBe(200);
+      expect(res.body.state).toBe("IDLE");
+      expect(provider.calls.commentReads - before.commentReads).toBe(0);
+      expect(provider.issueCommentsSinceOptions[0]).toMatchObject({ maxRequests: 20 });
+      expect((await store.getSlot(slotKey42))?.state).toBe("IDLE");
+    }
+
+    // 2. When 20 receipts fall outside the scanned window (>16 uncached reads), fails closed cleanly to HOLD.
+    {
+      const { env, engine, provider, store, slotKey42, resolutions, scannedComments } =
+        await seed20Intents();
+      // Scan returns all 20 intents (so matchedById succeeds) without their 20 receipts.
+      provider.commentsSinceOverride = {
+        comments: scannedComments.filter((_, idx) => idx % 2 === 0),
+        truncated: false,
+        incomplete: false,
+      };
+      const before = { ...provider.calls };
+      const res = await engine.handleCompleteReconcile(env, {
+        oidc_token: "oidc-run-1",
+        slot_key: slotKey42,
+        generation: 1,
+        reconciliation_outcome: "clean_receipts",
+        reconciliation_evidence: { old_generation: 1, intent_resolutions: resolutions },
+      });
+      expect(res.status).toBe(409);
+      expect(res.body.slot_state).toBe("HOLD");
+      expect(res.body.diagnostic).toMatchObject({
+        code: "v6_lease_reconciliation_evidence_invalid",
+      });
+      // Capped strictly at 16 live reads rather than hitting all 20.
+      expect(provider.calls.commentReads - before.commentReads).toBe(16);
+      expect((await store.getSlot(slotKey42))?.state).toBe("HOLD");
+    }
+  });
+
+  it("scopes explicit rescan handleClaimAnalysis by rescan_comment_id independently of pull_request analysis claims", async () => {
+    const { env, engine, provider, store, slotKey42 } = createHarness();
+    const acq = await engine.handleAcquire(env, {
+      oidc_token: "oidc-run-1",
+      pull_request: 42,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+    });
+    expect(acq.status).toBe(200);
+    await engine.handleRelease(env, {
+      oidc_token: "oidc-run-1",
+      slot_key: slotKey42,
+      generation: 1,
+      lease_epoch: 1,
+      reservation_id: acq.body.reservation_id,
+    });
+    const curSlot = await store.getSlot(slotKey42);
+    await store.putSlot({
+      ...curSlot!,
+      state: "HOLD",
+      last_reason_code: "v6_lease_hold",
+      owner_head_sha: HEAD_SHA_1,
+      token_cleared: true,
+      encrypted_escrow: null,
+    });
+
+    // Advance live PR to HEAD_SHA_2 for pull_request read-only claim + explicit rescan on same head.
+    provider.prBindings.set(42, {
+      head_sha: HEAD_SHA_2,
+      base_repo_id: 987654321,
+      state: "open",
+      head_repo_id: 987654321,
+      is_fork_pr: false,
+    });
+    const defaultBranchSha = "b".repeat(40);
+    const prOidc = provider.registerOidc(
+      "oidc-pr-claim",
+      makeClaims({
+        event_name: "pull_request",
+        ref: "refs/pull/42/merge",
+        sha: defaultBranchSha,
+        run_id: "30001",
+        run_attempt: "1",
+      }),
+    );
+    provider.runAttempts.set("30001:1", {
+      run_id: "30001",
+      run_attempt: 1,
+      status: "in_progress",
+      conclusion: null,
+      head_sha: HEAD_SHA_2,
+    });
+    const prClaim = await engine.handleClaimAnalysis(env, {
+      oidc_token: prOidc,
+      slot_key: slotKey42,
+      generation: 1,
+      lease_epoch: 1,
+      head_sha: HEAD_SHA_2,
+    });
+    expect(prClaim.status).toBe(200);
+    expect(prClaim.body).toMatchObject({ claimed: true, analysis_run_id: "30001" });
+
+    // Rescan comment 501 on the same HEAD_SHA_2 is NOT blocked by pull_request claim 30001.
+    provider.verifyReadOnlyRescan = async () => true;
+    const rescanOidc1 = provider.registerOidc(
+      "oidc-rescan-501",
+      makeClaims({
+        event_name: "issue_comment",
+        ref: "refs/heads/main",
+        sha: defaultBranchSha,
+        run_id: "30002",
+        run_attempt: "1",
+      }),
+    );
+    provider.runAttempts.set("30002:1", {
+      run_id: "30002",
+      run_attempt: 1,
+      status: "in_progress",
+      conclusion: null,
+      head_sha: defaultBranchSha,
+    });
+    const rescanClaim1 = await engine.handleClaimAnalysis(env, {
+      oidc_token: rescanOidc1,
+      slot_key: slotKey42,
+      generation: 1,
+      lease_epoch: 1,
+      head_sha: HEAD_SHA_2,
+      rescan_comment_id: 501,
+    });
+    expect(rescanClaim1.status).toBe(200);
+    expect(rescanClaim1.body).toMatchObject({ claimed: true, analysis_run_id: "30002" });
+
+    // Replaying the same rescan_comment_id=501 deduplicates to claimed=false.
+    const rescanOidcDup = provider.registerOidc(
+      "oidc-rescan-501-dup",
+      makeClaims({
+        event_name: "issue_comment",
+        ref: "refs/heads/main",
+        sha: defaultBranchSha,
+        run_id: "30003",
+        run_attempt: "1",
+      }),
+    );
+    provider.runAttempts.set("30003:1", {
+      run_id: "30003",
+      run_attempt: 1,
+      status: "in_progress",
+      conclusion: null,
+      head_sha: defaultBranchSha,
+    });
+    const rescanDup = await engine.handleClaimAnalysis(env, {
+      oidc_token: rescanOidcDup,
+      slot_key: slotKey42,
+      generation: 1,
+      lease_epoch: 1,
+      head_sha: HEAD_SHA_2,
+      rescan_comment_id: 501,
+    });
+    expect(rescanDup.status).toBe(200);
+    expect(rescanDup.body).toMatchObject({ claimed: false, analysis_run_id: "30002" });
+
+    // A fresh rescan comment 502 gets a fresh claim on the same HEAD_SHA_2.
+    const rescanClaim2 = await engine.handleClaimAnalysis(env, {
+      oidc_token: rescanOidcDup,
+      slot_key: slotKey42,
+      generation: 1,
+      lease_epoch: 1,
+      head_sha: HEAD_SHA_2,
+      rescan_comment_id: 502,
+    });
+    expect(rescanClaim2.status).toBe(200);
+    expect(rescanClaim2.body).toMatchObject({ claimed: true, analysis_run_id: "30003" });
   });
 
   it("enforces FakeV6Provider options tracking, rejects backwards rate-limited nextPage, recovers from transient HKDF failure, and purges bad-MAC cursors", async () => {
