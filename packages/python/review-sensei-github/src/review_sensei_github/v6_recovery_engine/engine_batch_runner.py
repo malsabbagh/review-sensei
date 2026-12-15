@@ -1028,27 +1028,24 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
             receipted_result_keys = {
                 (r.operation_id, r.payload_sha256) for r in collected.receipts
             }
-            for manifest_rec in result_manifests:
-                key = (manifest_rec.operation_id, manifest_rec.payload_sha256)
-                if (
-                    manifest_rec.pr_head_sha != context.head_sha
-                    or key not in receipted_result_keys
-                    or key in seen_unresolved_keys
-                ):
-                    continue
-                try:
+            try:
+                for manifest_rec in result_manifests:
+                    key = (manifest_rec.operation_id, manifest_rec.payload_sha256)
+                    if (
+                        manifest_rec.pr_head_sha != context.head_sha
+                        or key not in receipted_result_keys
+                        or key in seen_unresolved_keys
+                    ):
+                        continue
                     reconstructed = _reconstruct_partitioned_result(
                         request=scoped_request,
                         manifest_rec=manifest_rec,
                         result_parts=result_parts,
                         comment_ids_by_record_id=comment_ids_by_record_id,
                     )
-                except ReviewInputError:
-                    continue
-                retained_unresolved.append(reconstructed)
-                seen_unresolved_keys.add(key)
+                    retained_unresolved.append(reconstructed)
+                    seen_unresolved_keys.add(key)
 
-            try:
                 retained_coverage = require_retained_coverage(
                     pr_head_sha=context.head_sha,
                     policy_digest=context.policy_digest,

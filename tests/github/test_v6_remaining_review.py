@@ -3304,6 +3304,7 @@ class V6RemainingReviewTests(unittest.TestCase):
             ResultPartRecord,
             UnresolvedResultRecord,
             extract_v6_record_markers,
+            format_v6_record_comment,
         )
 
         from review_sensei.review_decision_receipt import with_legacy_completeness
@@ -3493,19 +3494,47 @@ class V6RemainingReviewTests(unittest.TestCase):
             len([r for r in all_recs if isinstance(r, ResultPartRecord)]), 1
         )
 
-        # Clone PR state right after op1 before op2 publishes, then drop a
-        # partitioned ResultPartRecord to verify review_remaining fails closed.
+        # Clone PR state right after op1 before op2 publishes, then construct two
+        # corruption cases across all copies of op1's first part_record_id:
+        # (a) dropped part and (b) parseable-but-corrupt part payload (valid marker
+        # digest, mismatched part_sha256). Both must fail closed.
         corrupted_pr = _SimulatedPRSurface(head_sha=HEAD_A)
-        first_part_dropped = False
+        tampered_part_pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        manifest_op1 = next(
+            r
+            for r in all_recs
+            if isinstance(r, ResultManifestRecord) and r.operation_id == op1
+        )
+        target_part_id = manifest_op1.part_record_ids[0]
+        dropped_count = 0
+        tampered_count = 0
         for c in pr.comments:
             recs = extract_v6_record_markers(c["body"], strict=True)
-            if not first_part_dropped and any(
-                isinstance(r, ResultPartRecord) and r.operation_id == op1 for r in recs
-            ):
-                first_part_dropped = True
-                continue
-            corrupted_pr.comments.append(dict(c))
-        self.assertTrue(first_part_dropped)
+            part_rec = next(
+                (
+                    r
+                    for r in recs
+                    if isinstance(r, ResultPartRecord)
+                    and r.operation_id == op1
+                    and r.record_id == target_part_id
+                ),
+                None,
+            )
+            if part_rec is not None:
+                dropped_count += 1
+                tampered_count += 1
+                bad_part = replace(part_rec, part_payload={"chunk": "truncated"})
+                tampered_part_pr.comments.append(
+                    {
+                        **dict(c),
+                        "body": f"{format_v6_record_comment(bad_part)}\n\ntampered",
+                    }
+                )
+            else:
+                corrupted_pr.comments.append(dict(c))
+                tampered_part_pr.comments.append(dict(c))
+        self.assertGreaterEqual(dropped_count, 1)
+        self.assertEqual(dropped_count, tampered_count)
 
         # Run 2 with review_remaining=True must reconstruct the partitioned manifest
         # and proceed (0 model calls since all 3 primary batches are adopted), not
@@ -3571,3 +3600,36 @@ class V6RemainingReviewTests(unittest.TestCase):
             },
         )
         self.assertEqual(res3.model_calls_started, 0)
+
+        tampered_engine = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(tampered_part_pr.handle_wf),
+                broker_app_transport=_ScriptedTransport(tampered_part_pr.handle_app),
+            ),
+            now_fn=lambda: 1_700_000_000.0,
+            sleeper=lambda _s: None,
+            broker_fence_verifier=_fence_verifier,
+            mutation_bound=MutationSanityBound(max_writes=64),
+        )
+        op4 = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:904"
+        owner4 = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=2,
+            lease_epoch=2,
+            operation_id=op4,
+            pr_head_sha=HEAD_A,
+        )
+        res4 = tampered_engine.recover_and_publish(
+            _make_recovery_request(
+                operation_id=op4,
+                event=GitHubEventKind.ISSUE_COMMENT,
+                review_remaining=True,
+                context_loader=_make_ctx,
+                generation=2,
+                owner_marker=owner4,
+            )
+        )
+        self.assertIsInstance(res4, RecoveryHold)
+        assert isinstance(res4, RecoveryHold)
+        self.assertEqual(res4.blocker, "corrupted_pr_unresolved_result_digest")
+        self.assertEqual(res4.model_calls_started, 0)
