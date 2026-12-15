@@ -10,7 +10,12 @@ from typing import TYPE_CHECKING, Any
 
 from .decision_diagnostics import DecisionReason, DecisionUnavailable
 from .decision_provider import canonical, digest
-from .errors import ProviderError, ReviewFormatError, ReviewInputError
+from .errors import (
+    ProviderError,
+    ProviderHTTPRejected,
+    ReviewFormatError,
+    ReviewInputError,
+)
 from .models import ProviderRequest
 from .request_packing import (
     EncodedRequest,
@@ -30,6 +35,9 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 _MAX_EVIDENCE_HASHES = 8
 _OUTPUT_TOKENS = 1024
+_MAX_OUTPUT_TOKENS = 2048
+_OUTPUT_TOKENS_PER_CANDIDATE = 384
+_MAX_BATCH_CANDIDATES = 5
 _RECORDS = Sequence[dict] | Mapping[str, dict]
 _VALIDATION_REASONS = frozenset(
     {
@@ -246,6 +254,16 @@ def plan_verification_batches(
     """Pack every intact candidate against the smaller route and remaining window."""
     if not packets:
         return
+    provider_token_cap = getattr(provider, "max_output_tokens", None)
+    effective_token_cap = (
+        min(_MAX_OUTPUT_TOKENS, provider_token_cap)
+        if type(provider_token_cap) is int and provider_token_cap >= 1
+        else _MAX_OUTPUT_TOKENS
+    )
+    max_batch_candidates = min(
+        _MAX_BATCH_CANDIDATES,
+        max(1, effective_token_cap // _OUTPUT_TOKENS_PER_CANDIDATE),
+    )
     template = ProviderRequest(
         prompt="?",
         model=(model or provider.model)
@@ -255,14 +273,27 @@ def plan_verification_batches(
         max_response_bytes=min(
             limits.max_provider_response_bytes, max(1, work.remaining_response_bytes())
         ),
-        max_output_tokens=_OUTPUT_TOKENS,
+        max_output_tokens=min(effective_token_cap, _OUTPUT_TOKENS),
         limits=limits,
     )
 
     def admit(
         group: tuple[dict, ...],
     ) -> tuple[VerificationRequest | None, DecisionReason | None]:
-        return _measure(group, context, template, provider, work, require_wire)
+        if len(group) > max_batch_candidates:
+            return None, DecisionReason.BUDGET
+        batch_tokens = min(
+            effective_token_cap,
+            max(_OUTPUT_TOKENS, len(group) * _OUTPUT_TOKENS_PER_CANDIDATE),
+        )
+        return _measure(
+            group,
+            context,
+            replace(template, max_output_tokens=batch_tokens),
+            provider,
+            work,
+            require_wire,
+        )
 
     for group, admitted, reason in plan_atomic_batches(packets, admit):
         if admitted is None:
@@ -333,6 +364,25 @@ def parse_and_apply_verification_response(
         )
 
 
+def _provider_error_detail(exc: ProviderError) -> str:
+    """Map provider failures to a fixed closed diagnostic without leaking error text."""
+    if isinstance(exc, ProviderHTTPRejected):
+        return "provider_http_rejected"
+    msg = str(exc).lower()
+    if (
+        "did not stop normally" in msg
+        or "token limit" in msg
+        or "token bound" in msg
+        or "completion is incomplete" in msg
+    ):
+        return "provider_output_truncated"
+    if "size limit" in msg:
+        return "provider_response_too_large"
+    if "timed out" in msg:
+        return "provider_timeout"
+    return DecisionReason.TRANSPORT_ERROR.value
+
+
 def execute_verification(
     item: VerificationRequest,
     provider: ReviewProvider,
@@ -357,11 +407,11 @@ def execute_verification(
     except DecisionUnavailable as exc:
         phase = "admission" if work.calls == before else "provider"
         reason, detail = exc.reason, exc.reason.value
-    except ProviderError:
+    except ProviderError as exc:
         phase, reason, detail = (
             "provider",
             DecisionReason.TRANSPORT_ERROR,
-            DecisionReason.TRANSPORT_ERROR.value,
+            _provider_error_detail(exc),
         )
     except (ReviewFormatError, ReviewInputError, ValueError, TypeError):
         phase, reason, detail = (
