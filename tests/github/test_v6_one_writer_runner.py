@@ -6922,6 +6922,86 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         ]
         self.assertEqual(neg_proofs, [])
 
+        # Negative control 2: GitHubResponseTooLargeError (a ReviewInputError subclass raised
+        # inside client.execute/transport) must NOT fabricate pre_dispatch_terminal_abort.
+        pr_big = _SimulatedPRSurface(head_sha=HEAD_A)
+        coord_big = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr_big)
+
+        class _OversizedPostTransport(_ScriptedTransport):
+            def request(
+                self,
+                method: str,
+                path: str,
+                **kwargs: Any,
+            ) -> tuple[int, Mapping[str, str], Any]:
+                if method == "POST" and path.endswith(f"/pulls/{PR_NUMBER}/reviews"):
+                    raise GitHubResponseTooLargeError("oversized POST reply")
+                return super().request(method, path, **kwargs)
+
+        runner_big = V6PilotRunner(
+            coordinator=V6CoordinatorClient(
+                base_url="https://coordinator.example",
+                oidc_token_provider=lambda: "oidc.jwt.big",
+                opener=coord_big.opener,
+                clock=lambda: now,
+            ),
+            workflow_token_transport=_ScriptedTransport(pr_big.handle_wf),
+            app_transport_factory=lambda _grant: _OversizedPostTransport(
+                pr_big.handle_app
+            ),
+            clock=lambda: now,
+            sleeper=lambda _sec: None,
+            broker_fence_verifier=lambda _proof: {
+                "repository_id": REPO_ID,
+                "pull_request": PR_NUMBER,
+                "pr_head_sha": HEAD_A,
+                "pr_state": "open",
+                "active_writer_epoch": coord_big.lease_epoch,
+                "active_run_id": 5094,
+                "active_run_attempt": 1,
+                "run_status": "in_progress",
+                "verified_by_broker": True,
+            },
+        )
+        out_big = runner_big.run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="v6:1:1:rescan:7004",
+                event=GitHubEventKind.ISSUE_COMMENT,
+                run_id=5094,
+                run_attempt=1,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+                workflow_operation=WorkflowOperation(
+                    HEAD_A,
+                    "review",
+                    lambda: None,
+                    review_remaining=False,
+                    full_rescan=True,
+                ),
+                initial_result_loader=lambda: (
+                    _make_unresolved(
+                        operation_id="v6:1:1:rescan:7004"
+                    ).findings_payload,
+                    (),
+                ),
+            )
+        )
+        self.assertEqual(out_big.status, "hold")
+        big_proofs = [
+            rec
+            for c in pr_big.comments
+            for rec in extract_v6_record_markers(c["body"], strict=True)
+            if isinstance(rec, NonSubmissionProofRecord)
+        ]
+        self.assertEqual(big_proofs, [])
+
     def test_workflow_event_transient_5xx_retries_while_403_fails_closed(self) -> None:
         from unittest import mock
 

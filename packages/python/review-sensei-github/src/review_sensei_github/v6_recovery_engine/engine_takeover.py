@@ -146,6 +146,7 @@ from .models import (
     _lost_write_hold_expected_effects,
     _lost_write_hold_settled_by_ledger,
     _NativeReviewWriter,
+    _PreAttemptHeadVerifierAbort,
     _ThrottlePausedSignal,
     render_v6_hold_summary,
     write_v6_step_summary,
@@ -366,6 +367,7 @@ class _V6TakeoverBase:
         endpoint_id: str,
         target_path: str | None = None,
         allow_head_mismatch: bool = False,
+        wrap_head_verifier_abort: bool = False,
     ) -> Callable[[], None]:
         """Build a pre-attempt authority and write-policy recheck hook."""
 
@@ -377,7 +379,15 @@ class _V6TakeoverBase:
                     and endpoint_id == "pr_review_publish"
                 )
             ) and request.pre_publish_head_verifier:
-                request.pre_publish_head_verifier()
+                if wrap_head_verifier_abort:
+                    try:
+                        request.pre_publish_head_verifier()
+                    except ReviewInputError as exc:
+                        if isinstance(exc, StaleWriterOwnershipError):
+                            raise
+                        raise _PreAttemptHeadVerifierAbort(exc) from exc
+                else:
+                    request.pre_publish_head_verifier()
             authorize_v6_endpoint_credential(
                 endpoint_id,
                 CredentialKind.APP_BROKER,

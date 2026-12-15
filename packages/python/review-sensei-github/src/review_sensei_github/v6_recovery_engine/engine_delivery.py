@@ -88,6 +88,7 @@ from .models import (
     _AmbiguousWriteOutcomeError,
     _facade,
     _lost_write_hold_settled_by_ledger,
+    _PreAttemptHeadVerifierAbort,
     _ThrottlePausedSignal,
     _UnconfirmedLedgerRecord,
     render_v6_hold_summary,
@@ -185,10 +186,6 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
         except GitHubHTTPRateLimitError as rate_err:
             if rate_err.http_status is not None:
                 mark_dispatched()
-            raise
-        except ReviewInputError:
-            # Preflight input/credential validation inside DualCredentialGitHubClient.execute
-            # rejects before issuing an HTTP request.
             raise
         except Exception:
             mark_dispatched()
@@ -630,6 +627,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                         prior_durable_hint=prior_hint,
                         endpoint_id="write_intent_comment",
                         target_path=detail_post_path,
+                        wrap_head_verifier_abort=True,
                     ),
                     call_fn=_post_detail_comment,
                 )
@@ -685,7 +683,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 ):
                     raise _AmbiguousWriteOutcomeError("unverified detail comment body")
                 detail_resp_body = post_resp.body
-            except ReviewInputError as hook_exc:
+            except _PreAttemptHeadVerifierAbort as hook_abort:
                 if not attempt_dispatched:
                     return (
                         tuple(detail_links),
@@ -698,7 +696,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                             guard=guard,
                             prior_hint=prior_hint,
                             payload_sha256=detail.payload_sha256,
-                            head_exc=hook_exc,
+                            head_exc=hook_abort.error,
                             operation_id=d_op_id,
                         ),
                     )
@@ -1801,6 +1799,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                         prior_durable_hint=prior_hint,
                         endpoint_id=request.effect_endpoint_id,
                         target_path=effect_path,
+                        wrap_head_verifier_abort=True,
                     ),
                     call_fn=_post_main_effect,
                 )
@@ -1890,14 +1889,14 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                     )
                 effect_id = verified_id
                 reconciled_after_lost_write = True
-            except ReviewInputError as hook_exc:
+            except _PreAttemptHeadVerifierAbort as hook_abort:
                 if not attempt_dispatched:
                     return self._hold_on_pre_dispatch_abort(
                         request=request,
                         guard=guard,
                         prior_hint=prior_hint,
                         payload_sha256=payload_sha256,
-                        head_exc=hook_exc,
+                        head_exc=hook_abort.error,
                     )
                 return self._finalize_hold(
                     request=request,

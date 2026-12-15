@@ -85,6 +85,14 @@ class MutationSanityBoundError(ReviewInputError):
     error_category = "v6_mutation_sanity_bound"
 
 
+class _PreAttemptHeadVerifierAbort(Exception):
+    """Internal signal for pre-dispatch ReviewInputError from pre_publish_head_verifier."""
+
+    def __init__(self, error: ReviewInputError) -> None:
+        super().__init__(str(error))
+        self.error = error
+
+
 @dataclass
 class MutationSanityBound:
     """Bounded per-operation write guard independent of removed read ceilings."""
