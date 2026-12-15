@@ -59,7 +59,7 @@ def with_legacy_completeness(
     primary_complete: bool,
     inventory_changed: bool = False,
     claims: Sequence[str] = (),
-    byte_limit: int = MAX_RECEIPT_BYTES,
+    byte_limit: int = DEFAULT_REVIEW_LIMITS.max_result_bytes,
 ) -> dict[str, object]:
     """Add diagnostic provenance without changing a legacy verdict or status."""
     from .review_decision_exception import is_head
@@ -384,10 +384,15 @@ def validate_decision_receipt(value: object) -> None:
             )
         ):
             raise ReviewInputError("decision model metadata is invalid")
-    # v1 remains byte-for-byte bounded as before. Additional per-candidate
-    # evidence in v2 is still subject to the existing result-document limit;
-    # do not lose all 250 dispatch receipts just because v1 was smaller.
-    byte_limit = DEFAULT_REVIEW_LIMITS.max_result_bytes if v2 else MAX_RECEIPT_BYTES
+    # v1.0/v1.1 remain bounded to MAX_RECEIPT_BYTES; v1.2 (complete/rebound
+    # legacy completeness) and v2.0 scale to max_comments = 250 using
+    # max_result_bytes so multi-batch large PRs do not fail closed with
+    # legacy_decision_receipt_capacity_exceeded after finishing inference.
+    byte_limit = (
+        DEFAULT_REVIEW_LIMITS.max_result_bytes
+        if (v2 or legacy_bound)
+        else MAX_RECEIPT_BYTES
+    )
     if utf8_size(canonical(dict(value))) > byte_limit:
         raise ReviewInputError(
             "decision receipt exceeds its byte bound",

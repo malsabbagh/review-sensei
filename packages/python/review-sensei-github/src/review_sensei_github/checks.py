@@ -308,7 +308,7 @@ def check_outcome_for_result(
         if policy == "advisory":
             detail += " This advisory policy does not request automatic approval or impose a merge gate."
         else:
-            detail += " Approval is withheld."
+            detail += " Approval is withheld. Fix findings to reduce open items within the persistence limit or split the PR, then push an updated commit."
         if any(comment.needs_human for comment in result.comments):
             detail += " Human assessment obligations remain open independently."
         return CheckOutcome(
