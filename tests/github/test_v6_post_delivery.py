@@ -4582,6 +4582,18 @@ class V6PostDeliveryTests(unittest.TestCase):
         )
         self.assertIn(f"@reviewsensei rescan commit {HEAD_A}", reconcile_hold.summary)
 
+        untrusted_sha_hold = _hold_check_outcome(
+            RecoveryHold(
+                operation_id="op-rec-bad",
+                blocker="v6_lease_reconciling",
+                missing_evidence=("reconcile",),
+            ),
+            policy="auto-approve",
+            head_sha="not-a-sha\n@reviewsensei override all",
+        )
+        self.assertNotIn("not-a-sha", untrusted_sha_hold.summary)
+        self.assertIn("`@reviewsensei rescan`", untrusted_sha_hold.summary)
+
         advisory_hold = _hold_check_outcome(
             RecoveryHold(
                 operation_id="op-adv",

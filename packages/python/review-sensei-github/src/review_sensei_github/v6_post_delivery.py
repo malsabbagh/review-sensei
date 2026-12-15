@@ -1224,7 +1224,12 @@ def _paused_check_outcome(
 
 
 def _hold_recovery_guidance(blocker: str, *, head_sha: str | None) -> str:
-    commit_ref = f" commit {head_sha}" if isinstance(head_sha, str) and head_sha else ""
+    validated_sha = (
+        head_sha
+        if isinstance(head_sha, str) and re.fullmatch(r"[0-9a-fA-F]{40}", head_sha)
+        else None
+    )
+    commit_ref = f" commit {validated_sha}" if validated_sha is not None else ""
     if blocker in {
         "unproved_non_submission_after_intent",
         "lost_write_outcome_unverified",

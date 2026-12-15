@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -157,6 +157,44 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
             missing_evidence=(f"non_submission_proof:{effective_op}:{payload_sha256}",),
             non_submission_proof_comment_id=None,
         )
+
+    def _call_tracked_mutation(
+        self,
+        *,
+        mark_dispatched: Callable[[], None],
+        endpoint_id: str,
+        method: str,
+        path: str,
+        request: RecoveryRequest,
+        body: dict[str, Any],
+        now_epoch: float,
+    ) -> DualCredentialResponse:
+        """Execute one write attempt, marking dispatch only if it reached transport."""
+        try:
+            resp = self.client.execute(
+                endpoint_id,
+                method=method,
+                path=path,
+                event=request.event,
+                visibility=request.visibility,
+                granted_scopes=request.granted_scopes,
+                credential_kind=CredentialKind.APP_BROKER,
+                body=body,
+                now_epoch=now_epoch,
+            )
+        except GitHubHTTPRateLimitError as rate_err:
+            if rate_err.http_status is not None:
+                mark_dispatched()
+            raise
+        except ReviewInputError:
+            # Preflight input/credential validation inside DualCredentialGitHubClient.execute
+            # rejects before issuing an HTTP request.
+            raise
+        except Exception:
+            mark_dispatched()
+            raise
+        mark_dispatched()
+        return resp
 
     def _deliver_detail_comments(
         self,
@@ -567,17 +605,17 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 detail_body_to_post = detail.posted_body
                 detail_post_path = detail.effect_path
 
-                def _post_detail_comment(ts: float) -> DualCredentialResponse:
+                def _mark_detail_dispatched() -> None:
                     nonlocal attempt_dispatched
                     attempt_dispatched = True
-                    return self.client.execute(
-                        "write_intent_comment",
+
+                def _post_detail_comment(ts: float) -> DualCredentialResponse:
+                    return self._call_tracked_mutation(
+                        mark_dispatched=_mark_detail_dispatched,
+                        endpoint_id="write_intent_comment",
                         method="POST",
                         path=detail_post_path,
-                        event=request.event,
-                        visibility=request.visibility,
-                        granted_scopes=request.granted_scopes,
-                        credential_kind=CredentialKind.APP_BROKER,
+                        request=request,
                         body={"body": detail_body_to_post},
                         now_epoch=ts,
                     )
@@ -664,38 +702,22 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                             operation_id=d_op_id,
                         ),
                     )
-                outcome_known, landed, verified_id, gets = (
-                    self._reconcile_effect_surface(
+                return (
+                    tuple(detail_links),
+                    tuple(detail_cids),
+                    tuple(detail_resolutions),
+                    owner_cid,
+                    readback_gets,
+                    self._finalize_hold(
                         request=request,
                         guard=guard,
                         prior_hint=prior_hint,
-                        expected_payload_sha256=detail.payload_sha256,
-                        scanned_reviews=comment_records,
-                        expected_head_sha=request.ownership_proof.pr_head_sha,
-                        rescan_before_verify=True,
-                        operation_id=d_op_id,
-                        effect_kind="issue_comment",
-                    )
-                )
-                readback_gets += gets
-                if not outcome_known or not landed or verified_id is None:
-                    return (
-                        tuple(detail_links),
-                        tuple(detail_cids),
-                        tuple(detail_resolutions),
-                        owner_cid,
-                        readback_gets,
-                        self._finalize_hold(
-                            request=request,
-                            guard=guard,
-                            prior_hint=prior_hint,
-                            blocker="lost_write_outcome_unverified",
-                            missing_evidence=(
-                                f"effect_verification:{d_op_id}:{detail.payload_sha256}",
-                            ),
+                        blocker="lost_write_outcome_unverified",
+                        missing_evidence=(
+                            f"effect_verification:{d_op_id}:{detail.payload_sha256}",
                         ),
-                    )
-                detail_effect_id = verified_id
+                    ),
+                )
             except (
                 _AmbiguousWriteOutcomeError,
                 TimeoutError,
@@ -1754,17 +1776,17 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
             attempt_dispatched = False
             try:
 
-                def _post_main_effect(ts: float) -> DualCredentialResponse:
+                def _mark_main_dispatched() -> None:
                     nonlocal attempt_dispatched
                     attempt_dispatched = True
-                    return self.client.execute(
-                        request.effect_endpoint_id,
+
+                def _post_main_effect(ts: float) -> DualCredentialResponse:
+                    return self._call_tracked_mutation(
+                        mark_dispatched=_mark_main_dispatched,
+                        endpoint_id=request.effect_endpoint_id,
                         method=request.effect_method,
                         path=effect_path,
-                        event=request.event,
-                        visibility=request.visibility,
-                        granted_scopes=request.granted_scopes,
-                        credential_kind=CredentialKind.APP_BROKER,
+                        request=request,
                         body=effect_payload,
                         now_epoch=ts,
                     )
@@ -1877,32 +1899,15 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                         payload_sha256=payload_sha256,
                         head_exc=hook_exc,
                     )
-                outcome_known, landed, verified_id, gets = (
-                    self._reconcile_effect_surface(
-                        request=request,
-                        guard=guard,
-                        prior_hint=prior_hint,
-                        expected_payload_sha256=payload_sha256,
-                        scanned_reviews=review_records,
-                        expected_head_sha=request.ownership_proof.pr_head_sha,
-                        rescan_before_verify=True,
-                        intent=current_intent,
-                        review_writer=review_writer,
-                    )
+                return self._finalize_hold(
+                    request=request,
+                    guard=guard,
+                    prior_hint=prior_hint,
+                    blocker="lost_write_outcome_unverified",
+                    missing_evidence=(
+                        f"effect_verification:{request.operation_id}:{payload_sha256}",
+                    ),
                 )
-                readback_gets += gets
-                if not outcome_known or not landed or verified_id is None:
-                    return self._finalize_hold(
-                        request=request,
-                        guard=guard,
-                        prior_hint=prior_hint,
-                        blocker="lost_write_outcome_unverified",
-                        missing_evidence=(
-                            f"effect_verification:{request.operation_id}:{payload_sha256}",
-                        ),
-                    )
-                effect_id = verified_id
-                reconciled_after_lost_write = True
             except GitHubHTTPError as http_err:
                 if (
                     not isinstance(
