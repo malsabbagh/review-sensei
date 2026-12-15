@@ -6189,6 +6189,8 @@ describe("v6 resumable Gate 2 reconciliation", () => {
     });
     expect(turn1.status).toBe(409);
     expect(turn1.body.slot_state).toBe("RECONCILING");
+    expect(turn1.body.reconcile_cursor_next_page).toBe(14);
+    expect(turn1.body.reconcile_cursor_page_size).toBe(12);
     expect(appBotSpy).toHaveBeenCalledTimes(1);
     const turn1Subrequests = countTurnSubrequests(before1, appBotSpy.mock.calls.length, listRequestsThisTurn, reviewScanSpy.mock.calls.length);
     expect(turn1Subrequests).toBeLessThan(40);
@@ -6221,6 +6223,255 @@ describe("v6 resumable Gate 2 reconciliation", () => {
     const turn2Subrequests = countTurnSubrequests(before2, appBotSpy.mock.calls.length, listRequestsThisTurn, reviewScanSpy.mock.calls.length);
     expect(turn2Subrequests).toBeLessThan(30);
     expect((await store.getSlot(slotKey42))?.reconcile_scan_cursor).toBeNull();
+  });
+
+  it("caps >16-intent Gate 2 reconciliation under 50 subrequests via scanned reuse and fail-closed fallback limit", async () => {
+    const escrowCrypto = new V6EscrowCrypto(SIGNING_KEY);
+
+    const seed20Intents = async () => {
+      const harness = createHarness();
+      const { env, engine, provider, slotKey42 } = harness;
+      const acq = await engine.handleAcquire(env, {
+        oidc_token: "oidc-run-1",
+        pull_request: 42,
+        head_sha: HEAD_SHA_1,
+        capabilities: ["review_publish"],
+      });
+      expect(acq.status).toBe(200);
+      await engine.handleRelease(env, {
+        oidc_token: "oidc-run-1",
+        slot_key: slotKey42,
+        generation: 1,
+        lease_epoch: 1,
+        reservation_id: acq.body.reservation_id,
+      });
+
+      const resolutions: Array<Record<string, unknown>> = [];
+      const scannedComments: LiveIssueComment[] = [];
+      for (let idx = 0; idx < 20; idx += 1) {
+        const intentId = 9300 + idx * 2;
+        const receiptId = 9301 + idx * 2;
+        const opId = `op-20i:${idx}`;
+        const sha = idx.toString(16).padStart(64, "a");
+        const { intentBody, receiptBody } = await buildSignedIntentAndReceipt(
+          escrowCrypto,
+          1,
+          opId,
+          sha,
+          receiptId,
+        );
+        const ic: LiveIssueComment = {
+          id: intentId,
+          body: intentBody,
+          login: "reviewsensei[bot]",
+          userType: "Bot",
+          association: "NONE",
+        };
+        const rc: LiveIssueComment = {
+          id: receiptId,
+          body: receiptBody,
+          login: "reviewsensei[bot]",
+          userType: "Bot",
+          association: "NONE",
+        };
+        provider.comments.set(intentId, ic);
+        provider.comments.set(receiptId, rc);
+        scannedComments.push(ic, rc);
+        resolutions.push({
+          operation_id: opId,
+          intent_comment_id: intentId,
+          resolution: "receipt_present",
+          receipt_comment_id: receiptId,
+        });
+      }
+      return { ...harness, resolutions, scannedComments };
+    };
+
+    // 1. All 20 intents + 20 receipts present in scanned page -> 0 extra issueComment reads -> 200 IDLE.
+    {
+      const { env, engine, provider, store, slotKey42, resolutions, scannedComments } =
+        await seed20Intents();
+      provider.commentsSinceOverride = {
+        comments: scannedComments,
+        truncated: false,
+        incomplete: false,
+      };
+      const before = { ...provider.calls };
+      const res = await engine.handleCompleteReconcile(env, {
+        oidc_token: "oidc-run-1",
+        slot_key: slotKey42,
+        generation: 1,
+        reconciliation_outcome: "clean_receipts",
+        reconciliation_evidence: { old_generation: 1, intent_resolutions: resolutions },
+      });
+      expect(res.status).toBe(200);
+      expect(res.body.state).toBe("IDLE");
+      expect(provider.calls.commentReads - before.commentReads).toBe(0);
+      expect(provider.issueCommentsSinceOptions[0]).toMatchObject({ maxRequests: 20 });
+      expect((await store.getSlot(slotKey42))?.state).toBe("IDLE");
+    }
+
+    // 2. When 20 receipts fall outside the scanned window (>16 uncached reads), fails closed cleanly to HOLD.
+    {
+      const { env, engine, provider, store, slotKey42, resolutions, scannedComments } =
+        await seed20Intents();
+      // Scan returns all 20 intents (so matchedById succeeds) without their 20 receipts.
+      provider.commentsSinceOverride = {
+        comments: scannedComments.filter((_, idx) => idx % 2 === 0),
+        truncated: false,
+        incomplete: false,
+      };
+      const before = { ...provider.calls };
+      const res = await engine.handleCompleteReconcile(env, {
+        oidc_token: "oidc-run-1",
+        slot_key: slotKey42,
+        generation: 1,
+        reconciliation_outcome: "clean_receipts",
+        reconciliation_evidence: { old_generation: 1, intent_resolutions: resolutions },
+      });
+      expect(res.status).toBe(409);
+      expect(res.body.slot_state).toBe("HOLD");
+      expect(res.body.diagnostic).toMatchObject({
+        code: "v6_lease_reconciliation_evidence_invalid",
+      });
+      // Capped strictly at 16 live reads rather than hitting all 20.
+      expect(provider.calls.commentReads - before.commentReads).toBe(16);
+      expect((await store.getSlot(slotKey42))?.state).toBe("HOLD");
+    }
+  });
+
+  it("scopes explicit rescan handleClaimAnalysis by rescan_comment_id independently of pull_request analysis claims", async () => {
+    const { env, engine, provider, store, slotKey42 } = createHarness();
+    const acq = await engine.handleAcquire(env, {
+      oidc_token: "oidc-run-1",
+      pull_request: 42,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+    });
+    expect(acq.status).toBe(200);
+    await engine.handleRelease(env, {
+      oidc_token: "oidc-run-1",
+      slot_key: slotKey42,
+      generation: 1,
+      lease_epoch: 1,
+      reservation_id: acq.body.reservation_id,
+    });
+    const curSlot = await store.getSlot(slotKey42);
+    await store.putSlot({
+      ...curSlot!,
+      state: "HOLD",
+      last_reason_code: "v6_lease_hold",
+      owner_head_sha: HEAD_SHA_1,
+      token_cleared: true,
+      encrypted_escrow: null,
+    });
+
+    // Advance live PR to HEAD_SHA_2 for pull_request read-only claim + explicit rescan on same head.
+    provider.prBindings.set(42, {
+      head_sha: HEAD_SHA_2,
+      base_repo_id: 987654321,
+      state: "open",
+      head_repo_id: 987654321,
+      is_fork_pr: false,
+    });
+    const defaultBranchSha = "b".repeat(40);
+    const prOidc = provider.registerOidc(
+      "oidc-pr-claim",
+      makeClaims({
+        event_name: "pull_request",
+        ref: "refs/pull/42/merge",
+        sha: defaultBranchSha,
+        run_id: "30001",
+        run_attempt: "1",
+      }),
+    );
+    provider.runAttempts.set("30001:1", {
+      run_id: "30001",
+      run_attempt: 1,
+      status: "in_progress",
+      conclusion: null,
+      head_sha: HEAD_SHA_2,
+    });
+    const prClaim = await engine.handleClaimAnalysis(env, {
+      oidc_token: prOidc,
+      slot_key: slotKey42,
+      generation: 1,
+      lease_epoch: 1,
+      head_sha: HEAD_SHA_2,
+    });
+    expect(prClaim.status).toBe(200);
+    expect(prClaim.body).toMatchObject({ claimed: true, analysis_run_id: "30001" });
+
+    // Rescan comment 501 on the same HEAD_SHA_2 is NOT blocked by pull_request claim 30001.
+    provider.verifyReadOnlyRescan = async () => true;
+    const rescanOidc1 = provider.registerOidc(
+      "oidc-rescan-501",
+      makeClaims({
+        event_name: "issue_comment",
+        ref: "refs/heads/main",
+        sha: defaultBranchSha,
+        run_id: "30002",
+        run_attempt: "1",
+      }),
+    );
+    provider.runAttempts.set("30002:1", {
+      run_id: "30002",
+      run_attempt: 1,
+      status: "in_progress",
+      conclusion: null,
+      head_sha: defaultBranchSha,
+    });
+    const rescanClaim1 = await engine.handleClaimAnalysis(env, {
+      oidc_token: rescanOidc1,
+      slot_key: slotKey42,
+      generation: 1,
+      lease_epoch: 1,
+      head_sha: HEAD_SHA_2,
+      rescan_comment_id: 501,
+    });
+    expect(rescanClaim1.status).toBe(200);
+    expect(rescanClaim1.body).toMatchObject({ claimed: true, analysis_run_id: "30002" });
+
+    // Replaying the same rescan_comment_id=501 deduplicates to claimed=false.
+    const rescanOidcDup = provider.registerOidc(
+      "oidc-rescan-501-dup",
+      makeClaims({
+        event_name: "issue_comment",
+        ref: "refs/heads/main",
+        sha: defaultBranchSha,
+        run_id: "30003",
+        run_attempt: "1",
+      }),
+    );
+    provider.runAttempts.set("30003:1", {
+      run_id: "30003",
+      run_attempt: 1,
+      status: "in_progress",
+      conclusion: null,
+      head_sha: defaultBranchSha,
+    });
+    const rescanDup = await engine.handleClaimAnalysis(env, {
+      oidc_token: rescanOidcDup,
+      slot_key: slotKey42,
+      generation: 1,
+      lease_epoch: 1,
+      head_sha: HEAD_SHA_2,
+      rescan_comment_id: 501,
+    });
+    expect(rescanDup.status).toBe(200);
+    expect(rescanDup.body).toMatchObject({ claimed: false, analysis_run_id: "30002" });
+
+    // A fresh rescan comment 502 gets a fresh claim on the same HEAD_SHA_2.
+    const rescanClaim2 = await engine.handleClaimAnalysis(env, {
+      oidc_token: rescanOidcDup,
+      slot_key: slotKey42,
+      generation: 1,
+      lease_epoch: 1,
+      head_sha: HEAD_SHA_2,
+      rescan_comment_id: 502,
+    });
+    expect(rescanClaim2.status).toBe(200);
+    expect(rescanClaim2.body).toMatchObject({ claimed: true, analysis_run_id: "30003" });
   });
 
   it("enforces FakeV6Provider options tracking, rejects backwards rate-limited nextPage, recovers from transient HKDF failure, and purges bad-MAC cursors", async () => {

@@ -7132,13 +7132,13 @@ class V6OneWriterRunnerTests(unittest.TestCase):
     ) -> None:
         now = 1_764_200_000.0
 
-        def _reconciling_409(retry_after_ms: int) -> None:
+        def _reconciling_409(pause: Mapping[str, Any]) -> None:
             raw = json.dumps(
                 {
                     "error": "v6_lease_reconciling",
                     "diagnostic": {"code": "v6_lease_reconciling"},
                     "slot_state": "RECONCILING",
-                    "retry_after_ms": retry_after_ms,
+                    **pause,
                 }
             ).encode("utf-8")
             raise HTTPError(
@@ -7151,33 +7151,42 @@ class V6OneWriterRunnerTests(unittest.TestCase):
 
         def _make_cursor_opener(
             store: _SimulatedCoordinatorStore,
-            pauses: list[int],
+            pauses: list[dict[str, Any]],
+            *,
+            pauses_by_gen: dict[int, list[dict[str, Any]]] | None = None,
         ):
             def _open(request: Any, timeout: float | None = None) -> Any:
                 route = urlsplit(request.full_url).path
-                if route == "/github/v6/lease/complete-reconcile" and pauses:
-                    store.calls.append(
-                        (route, json.loads(request.data.decode("utf-8")))
+                if route == "/github/v6/lease/complete-reconcile":
+                    body = json.loads(request.data.decode("utf-8"))
+                    gen_pauses = (
+                        pauses_by_gen.get(body.get("generation"), [])
+                        if pauses_by_gen is not None
+                        else pauses
                     )
-                    _reconciling_409(pauses.pop(0))
+                    if gen_pauses:
+                        store.calls.append((route, body))
+                        _reconciling_409(gen_pauses.pop(0))
                 return store.opener(request, timeout=timeout)
 
             return _open
 
         # 1 & 2. Seed RECONCILING predecessor (pre-publish failure), then verify BOTH
-        # takeover complete_reconcile (2 pauses @ 500ms) and post-release complete_reconcile
-        # (1 pause @ 250ms) resume to IDLE and complete the review cleanly.
+        # takeover complete_reconcile (gen 1: 2 advancing pauses @ 500ms) and
+        # post-release complete_reconcile (gen 2: 1 pause @ 250ms) resume to IDLE cleanly.
         pr = _SimulatedPRSurface(head_sha=HEAD_A)
         pr.fail_review_status = 422
         coord_store = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr)
         sleeps: list[float] = []
-        queued_pauses: list[int] = []
+        pauses_by_gen: dict[int, list[dict[str, Any]]] = {1: [], 2: []}
         unresolved = _make_unresolved(operation_id="op-cursor-resume")
         seed_runner = V6PilotRunner(
             coordinator=V6CoordinatorClient(
                 base_url="https://coordinator.example",
                 oidc_token_provider=lambda: "oidc.jwt.cursor",
-                opener=_make_cursor_opener(coord_store, queued_pauses),
+                opener=_make_cursor_opener(
+                    coord_store, [], pauses_by_gen=pauses_by_gen
+                ),
                 clock=lambda: now,
             ),
             workflow_token_transport=_ScriptedTransport(pr.handle_wf),
@@ -7208,7 +7217,29 @@ class V6OneWriterRunnerTests(unittest.TestCase):
 
         pr.fail_review_status = None
         pr.run_id = 5102
-        queued_pauses.extend([500, 500, 250])
+        pauses_by_gen[1].extend(
+            [
+                {
+                    "reconcile_cursor_next_page": 14,
+                    "reconcile_cursor_page_size": 12,
+                    "retry_after_ms": 500,
+                },
+                {
+                    "reconcile_cursor_next_page": 28,
+                    "reconcile_cursor_page_size": 12,
+                    "retry_after_ms": 500,
+                },
+            ]
+        )
+        pauses_by_gen[2].extend(
+            [
+                {
+                    "reconcile_cursor_next_page": 2,
+                    "reconcile_cursor_page_size": 12,
+                    "retry_after_ms": 250,
+                },
+            ]
+        )
         second_out = seed_runner.run(
             V6PilotRunConfig(
                 owner=OWNER,
@@ -7232,15 +7263,16 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         self.assertEqual(second_out.coordinator_state, "IDLE")
         self.assertEqual(second_out.generation, 2)
         self.assertEqual(sleeps, [0.5, 0.5, 0.25])
-        self.assertEqual(queued_pauses, [])
+        self.assertEqual(pauses_by_gen[1], [])
+        self.assertEqual(pauses_by_gen[2], [])
         self.assertEqual(len(pr.reviews), 1)
 
-        # 3. Fail closed without sleeping when retry_after_ms > 30s or continuations exhaust.
+        # 3. Fail closed when cursor metadata is absent, stalled, >30s, or exhausted.
         pr2 = _SimulatedPRSurface(head_sha=HEAD_A)
         pr2.fail_review_status = 422
         store_budget = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr2)
         budget_sleeps: list[float] = []
-        budget_pauses: list[int] = []
+        budget_pauses: list[dict[str, Any]] = []
         budget_loader = lambda: (  # noqa: E731
             _make_unresolved(operation_id="op-cursor-budget").findings_payload,
             (),
@@ -7275,9 +7307,10 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         self.assertEqual(seed_budget.status, "hold")
         self.assertEqual(store_budget.state, "RECONCILING")
 
-        # 3a. Single retry_after_ms > 30s must fail closed immediately without sleeping.
-        budget_pauses.extend([35_000])
-        over_wait_out = budget_runner.run(
+        # 3a. Non-resumable 409 v6_lease_reconciling WITHOUT cursor metadata fails on attempt 1.
+        store_budget.calls.clear()
+        budget_pauses.extend([{"retry_after_ms": 500}])
+        static_out = budget_runner.run(
             V6PilotRunConfig(
                 owner=OWNER,
                 repo=REPO,
@@ -7292,15 +7325,30 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 initial_result_loader=budget_loader,
             )
         )
-        self.assertEqual(over_wait_out.status, "hold")
-        self.assertEqual(over_wait_out.diagnostic, "v6_lease_reconciling")
+        self.assertEqual(static_out.status, "hold")
+        self.assertEqual(static_out.diagnostic, "v6_lease_reconciling")
         self.assertEqual(budget_sleeps, [])
+        self.assertEqual(
+            len(
+                [
+                    c
+                    for c in store_budget.calls
+                    if c[0] == "/github/v6/lease/complete-reconcile"
+                ]
+            ),
+            1,
+        )
 
-        # 3b. Exhausting 16 continuations fails closed to HOLD v6_lease_reconciling.
+        # 3b. Stalled unthrottled cursor (same page without retry_after_ms) fails closed on attempt 2.
         store_budget.calls.clear()
         budget_pauses.clear()
-        budget_pauses.extend([0] * 20)
-        exhaust_out = budget_runner.run(
+        budget_pauses.extend(
+            [
+                {"reconcile_cursor_next_page": 14, "reconcile_cursor_page_size": 12},
+                {"reconcile_cursor_next_page": 14, "reconcile_cursor_page_size": 12},
+            ]
+        )
+        stalled_out = budget_runner.run(
             V6PilotRunConfig(
                 owner=OWNER,
                 repo=REPO,
@@ -7309,6 +7357,76 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 head_sha=HEAD_A,
                 operation_id="op-cursor-budget",
                 run_id=5105,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                initial_result_loader=budget_loader,
+            )
+        )
+        self.assertEqual(stalled_out.status, "hold")
+        self.assertEqual(stalled_out.diagnostic, "v6_lease_reconciling")
+        self.assertEqual(
+            len(
+                [
+                    c
+                    for c in store_budget.calls
+                    if c[0] == "/github/v6/lease/complete-reconcile"
+                ]
+            ),
+            2,
+        )
+
+        # 3c. Single retry_after_ms > 30s must fail closed immediately without sleeping.
+        budget_pauses.clear()
+        budget_pauses.extend(
+            [
+                {
+                    "reconcile_cursor_next_page": 14,
+                    "reconcile_cursor_page_size": 12,
+                    "retry_after_ms": 35_000,
+                }
+            ]
+        )
+        over_wait_out = budget_runner.run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="op-cursor-budget",
+                run_id=5106,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                initial_result_loader=budget_loader,
+            )
+        )
+        self.assertEqual(over_wait_out.status, "hold")
+        self.assertEqual(over_wait_out.diagnostic, "v6_lease_reconciling")
+        self.assertEqual(budget_sleeps, [])
+
+        # 3d. Exhausting 16 advancing continuations fails closed to HOLD v6_lease_reconciling.
+        store_budget.calls.clear()
+        budget_pauses.clear()
+        budget_pauses.extend(
+            [
+                {
+                    "reconcile_cursor_next_page": idx + 1,
+                    "reconcile_cursor_page_size": 12,
+                }
+                for idx in range(20)
+            ]
+        )
+        exhaust_out = budget_runner.run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="op-cursor-budget",
+                run_id=5107,
                 workflow_sha=WORKFLOW_SHA,
                 expected_app_id=APP_ID,
                 expected_bot_login=BOT_LOGIN,

@@ -688,6 +688,7 @@ function diagnosticResponse(
     error?: string;
     slotState?: CoordinatorState;
     retryAfterMs?: number;
+    reconcileCursor?: { next_page: number; page_size: number };
     rayId?: string;
   } = {},
 ): V6RouteResult {
@@ -699,6 +700,12 @@ function diagnosticResponse(
       diagnostic,
       ...(options.slotState !== undefined ? { slot_state: options.slotState } : {}),
       ...(options.retryAfterMs !== undefined ? { retry_after_ms: options.retryAfterMs } : {}),
+      ...(options.reconcileCursor !== undefined
+        ? {
+            reconcile_cursor_next_page: options.reconcileCursor.next_page,
+            reconcile_cursor_page_size: options.reconcileCursor.page_size,
+          }
+        : {}),
     },
   };
 }
@@ -725,6 +732,15 @@ function stateConflictDiagnostic(state: CoordinatorState, slot: SlotRecord): V6D
 export interface ParsedPrLedgerRecord {
   sha256: string;
   payload: Record<string, unknown>;
+}
+
+interface VerifiedAnchorBinding {
+  commentId: number;
+  slotKey: string;
+  generation: number;
+  leaseEpoch: number;
+  ownerHeadSha: string | null;
+  parsed: ParsedPrLedgerRecord;
 }
 
 export async function parseAndVerifyPrLedgerMarker(
@@ -4187,13 +4203,23 @@ export class V6PrCoordinatorEngine {
     evidence: NonNullable<ReturnType<V6PrCoordinatorEngine["parseReconciliationEvidence"]>>,
     anchorCommentId: number | undefined,
     reqHeadSha: string | undefined,
-    preVerifiedAnchor?: ParsedPrLedgerRecord | null,
+    preVerifiedAnchor?: VerifiedAnchorBinding | null,
     preResolvedBotLogin?: string,
   ): Promise<
     | { kind: "verified"; owner: VerifiedOwnerComment | null }
     | { kind: "incomplete"; cursor: ReconcileScanCursor; retryAfterMs?: number }
   > {
     const botLogin = preResolvedBotLogin ?? (await this.provider.appBotLogin());
+    const expectedAnchorHeadSha = slot.owner_head_sha ?? reqHeadSha ?? null;
+    const canReusePreVerifiedOwner = (targetCommentId: number): boolean =>
+      preVerifiedAnchor !== undefined &&
+      preVerifiedAnchor !== null &&
+      preVerifiedAnchor.commentId === targetCommentId &&
+      preVerifiedAnchor.slotKey === slotKey &&
+      preVerifiedAnchor.generation === slot.generation &&
+      preVerifiedAnchor.leaseEpoch === slot.lease_epoch &&
+      preVerifiedAnchor.ownerHeadSha === expectedAnchorHeadSha &&
+      preVerifiedAnchor.parsed.payload.schema === "reviewsensei:v6:owner:v1";
     if (
       anchorCommentId !== undefined &&
       evidence.old_owner_comment_id !== null &&
@@ -4213,13 +4239,8 @@ export class V6PrCoordinatorEngine {
       }
       try {
         let parsedOldOwner: ParsedPrLedgerRecord;
-        if (
-          anchorCommentId === evidence.old_owner_comment_id &&
-          preVerifiedAnchor !== undefined &&
-          preVerifiedAnchor !== null &&
-          preVerifiedAnchor.payload.schema === "reviewsensei:v6:owner:v1"
-        ) {
-          parsedOldOwner = preVerifiedAnchor;
+        if (canReusePreVerifiedOwner(evidence.old_owner_comment_id)) {
+          parsedOldOwner = preVerifiedAnchor!.parsed;
         } else {
           const verifiedOldOwner = await this.verifyLedgerComment(
             edge,
@@ -4251,13 +4272,8 @@ export class V6PrCoordinatorEngine {
       // `slot.owner_comment_id` may be a predecessor anchor inherited at acquire time (generation <= slot.generation).
       try {
         let parsedPriorOwner: ParsedPrLedgerRecord;
-        if (
-          anchorCommentId === slot.owner_comment_id &&
-          preVerifiedAnchor !== undefined &&
-          preVerifiedAnchor !== null &&
-          preVerifiedAnchor.payload.schema === "reviewsensei:v6:owner:v1"
-        ) {
-          parsedPriorOwner = preVerifiedAnchor;
+        if (canReusePreVerifiedOwner(slot.owner_comment_id)) {
+          parsedPriorOwner = preVerifiedAnchor!.parsed;
         } else {
           const verifiedPriorOwner = await this.verifyLedgerComment(
             edge,
@@ -4367,9 +4383,13 @@ export class V6PrCoordinatorEngine {
     }
 
     // Keep each complete-reconcile invocation strictly under Cloudflare's 50-subrequest
-    // Free-plan ceiling, reserving headroom for edge/token setup, anchor/owner checks,
-    // per-intent ledger verification, and native stale-head checks.
-    const scanMaxRequests = Math.max(4, Math.min(34, 36 - evidence.intent_resolutions.length * 2));
+    // Free-plan ceiling: for <=16 intents we bound list requests to `36 - 2*N` (in [4, 34])
+    // and re-read each intent/receipt individually; for >16 intents we bound the scan to 20
+    // requests and reuse scanned verified ledger records (capping uncached live reads to 16).
+    const highIntentCount = evidence.intent_resolutions.length > 16;
+    const scanMaxRequests = highIntentCount
+      ? 20
+      : Math.min(34, 36 - evidence.intent_resolutions.length * 2);
     const page = await this.provider.issueCommentsSince(
       edge.claims.repository,
       pullRequest,
@@ -4383,6 +4403,7 @@ export class V6PrCoordinatorEngine {
       },
     );
 
+    const scannedVerifiedLedger = new Map<number, ParsedPrLedgerRecord>();
     for (const comment of page.comments) {
       if (comment.userType !== "Bot" || comment.login.toLowerCase() !== botLogin.toLowerCase()) {
         continue;
@@ -4407,6 +4428,17 @@ export class V6PrCoordinatorEngine {
           throw new Error("v6_lease_reconciliation_evidence_invalid");
         }
         matchedById.set(comment.id, await sha256Hex(expectedOpId));
+        if (highIntentCount) {
+          scannedVerifiedLedger.set(comment.id, parsed);
+        }
+      } else if (
+        highIntentCount &&
+        ((parsed.payload.schema === "reviewsensei:v6:receipt:v1" &&
+          isValidReceiptRecordShape(parsed.payload)) ||
+          (parsed.payload.schema === "reviewsensei:v6:non-submission:v1" &&
+            isValidNonSubmissionRecordShape(parsed.payload)))
+      ) {
+        scannedVerifiedLedger.set(comment.id, parsed);
       }
     }
 
@@ -4654,22 +4686,38 @@ export class V6PrCoordinatorEngine {
       throw new Error("v6_lease_reconciliation_evidence_invalid");
     };
 
+    let liveLedgerReadsRemaining = 16;
+    const resolveVerifiedLedger = async (commentId: number): Promise<ParsedPrLedgerRecord> => {
+      if (highIntentCount) {
+        const fromScan = scannedVerifiedLedger.get(commentId);
+        if (fromScan !== undefined) {
+          return fromScan;
+        }
+        if (liveLedgerReadsRemaining <= 0) {
+          throw new Error("v6_lease_reconciliation_evidence_invalid");
+        }
+        liveLedgerReadsRemaining -= 1;
+      }
+      const verified = await this.verifyLedgerComment(
+        edge,
+        pullRequest,
+        commentId,
+        "any",
+        { retryOnTransient: true, botLogin },
+      );
+      return verified.parsed;
+    };
+
     for (const item of evidence.intent_resolutions) {
       let intentRecord: ParsedPrLedgerRecord;
       try {
-        const verifiedIntent = await this.verifyLedgerComment(
-          edge,
-          pullRequest,
-          item.intent_comment_id,
-          "any",
-          { retryOnTransient: true, botLogin },
-        );
-        intentRecord = verifiedIntent.parsed;
+        intentRecord = await resolveVerifiedLedger(item.intent_comment_id);
       } catch {
         throw new Error("v6_lease_reconciliation_evidence_invalid");
       }
       if (
         intentRecord.payload.schema !== "reviewsensei:v6:intent:v1" ||
+        !isValidIntentRecordShape(intentRecord.payload) ||
         intentRecord.payload.operation_id !== item.operation_id ||
         intentRecord.payload.generation !== evidence.old_generation
       ) {
@@ -4682,19 +4730,13 @@ export class V6PrCoordinatorEngine {
       if (item.resolution === "receipt_present") {
         let receiptRecord: ParsedPrLedgerRecord;
         try {
-          const verifiedReceipt = await this.verifyLedgerComment(
-            edge,
-            pullRequest,
-            item.receipt_comment_id!,
-            "any",
-            { retryOnTransient: true, botLogin },
-          );
-          receiptRecord = verifiedReceipt.parsed;
+          receiptRecord = await resolveVerifiedLedger(item.receipt_comment_id!);
         } catch {
           throw new Error("v6_lease_reconciliation_evidence_invalid");
         }
         if (
           receiptRecord.payload.schema !== "reviewsensei:v6:receipt:v1" ||
+          !isValidReceiptRecordShape(receiptRecord.payload) ||
           receiptRecord.payload.operation_id !== item.operation_id ||
           receiptRecord.payload.payload_sha256 !== intentPayloadSha ||
           receiptRecord.payload.writer_epoch !== intentWriterEpoch
@@ -4724,19 +4766,13 @@ export class V6PrCoordinatorEngine {
         } else {
           let proofRecord: ParsedPrLedgerRecord;
           try {
-            const verifiedProof = await this.verifyLedgerComment(
-              edge,
-              pullRequest,
-              item.proof_comment_id!,
-              "any",
-              { retryOnTransient: true, botLogin },
-            );
-            proofRecord = verifiedProof.parsed;
+            proofRecord = await resolveVerifiedLedger(item.proof_comment_id!);
           } catch {
             throw new Error("v6_lease_reconciliation_evidence_invalid");
           }
           if (
             proofRecord.payload.schema !== "reviewsensei:v6:non-submission:v1" ||
+            !isValidNonSubmissionRecordShape(proofRecord.payload) ||
             proofRecord.payload.slot_key !== slotKey ||
             proofRecord.payload.generation !== evidence.old_generation ||
             proofRecord.payload.operation_id !== item.operation_id ||
@@ -5116,6 +5152,17 @@ export class V6PrCoordinatorEngine {
       | null = null;
     let verificationError: string | null = null;
     try {
+      const verifiedAnchorBinding: VerifiedAnchorBinding | null =
+        verifiedAnchor !== null && anchorCommentId !== undefined
+          ? {
+              commentId: anchorCommentId,
+              slotKey,
+              generation: slotToVerify.generation,
+              leaseEpoch: slotToVerify.lease_epoch,
+              ownerHeadSha: slotToVerify.owner_head_sha ?? reqHeadSha ?? null,
+              parsed: verifiedAnchor,
+            }
+          : null;
       const verifiedEvidence = await this.verifyReconciliationEvidence(
         edge,
         slotKey,
@@ -5124,7 +5171,7 @@ export class V6PrCoordinatorEngine {
         parsedEvidence!,
         anchorCommentId,
         reqHeadSha,
-        verifiedAnchor,
+        verifiedAnchorBinding,
         await getBotLogin(),
       );
       if (verifiedEvidence.kind === "incomplete") {
@@ -5234,6 +5281,10 @@ export class V6PrCoordinatorEngine {
           kind: "done" as const,
           result: diagnosticResponse(409, "v6_lease_reconciling", {
             slotState: "RECONCILING",
+            reconcileCursor: {
+              next_page: incompleteResult.cursor.next_page,
+              page_size: incompleteResult.cursor.page_size,
+            },
             ...(incompleteResult.retryAfterMs !== undefined
               ? { retryAfterMs: incompleteResult.retryAfterMs }
               : {}),
@@ -5430,8 +5481,9 @@ export class V6PrCoordinatorEngine {
             (rescan && (slot.token_cleared !== true || slot.encrypted_escrow !== null))) {
           return diagnosticResponse(409, "v6_lease_slot_continuity_unproved", { rayId });
         }
-        const claimed = await this.store.claimAnalysis(slotKey, headSha, run_id);
-        const analysisRun = claimed ? run_id : await this.store.analysisRun(slotKey, headSha);
+        const analysisKey = rescan ? `${headSha}:rescan:${rescanCommentId}` : headSha;
+        const claimed = await this.store.claimAnalysis(slotKey, analysisKey, run_id);
+        const analysisRun = claimed ? run_id : await this.store.analysisRun(slotKey, analysisKey);
         return { status: 200, body: {slot_key: slotKey, head_sha: headSha, claimed, analysis_run_id: analysisRun} };
       });
     } catch (error) {

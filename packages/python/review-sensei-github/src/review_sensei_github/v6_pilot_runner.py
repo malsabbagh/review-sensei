@@ -817,6 +817,7 @@ class V6PilotRunner:
         """Complete Gate 2 reconciliation, resuming Worker-persisted scan cursors cleanly."""
 
         total_slept = 0.0
+        prev_cursor: tuple[int, int] | None = None
         for attempt in range(max_continuations + 1):
             try:
                 return self.coordinator.complete_reconcile(
@@ -833,13 +834,31 @@ class V6PilotRunner:
                     if isinstance(exc.slot_state, Mapping)
                     else None
                 )
+                next_page = exc.reconcile_cursor_next_page
+                page_size = exc.reconcile_cursor_page_size
                 if (
                     exc.diagnostic != "v6_lease_reconciling"
                     or slot_state != "RECONCILING"
+                    or next_page is None
+                    or page_size is None
                     or attempt >= max_continuations
                 ):
                     raise
-                if exc.retry_after_ms is not None and exc.retry_after_ms > 0:
+                throttled_wait = (
+                    exc.retry_after_ms is not None and exc.retry_after_ms > 0
+                )
+                if prev_cursor is not None:
+                    prev_page_size, prev_next_page = prev_cursor
+                    if page_size > prev_page_size:
+                        raise
+                    if page_size == prev_page_size and (
+                        next_page < prev_next_page
+                        or (next_page == prev_next_page and not throttled_wait)
+                    ):
+                        raise
+                prev_cursor = (page_size, next_page)
+                if throttled_wait:
+                    assert exc.retry_after_ms is not None
                     wait_seconds = exc.retry_after_ms / 1000.0
                     if (
                         wait_seconds > max_single_retry_after_seconds
