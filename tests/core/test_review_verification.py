@@ -342,3 +342,120 @@ class SharedVerificationTests(unittest.TestCase):
                 for r in records.values()
             )
         )
+
+    def test_splits_large_verification_queue_into_bounded_candidate_batches_with_scaled_output_tokens(
+        self,
+    ):
+        many = tuple(
+            {
+                "candidate_id": f"c{index:04d}",
+                "original": {
+                    "path": "src/quoted.py",
+                    "body": f"Candidate {index}.",
+                },
+                "fingerprint": digest({"path": "src/quoted.py", "index": index}),
+                "evidence": [_hunk(f"+line{index}\n")],
+                "missing": ["independent_behavioral_verification"],
+            }
+            for index in range(14)
+        )
+        sent_tokens: list[int] = []
+
+        def open_large(request, timeout, context):
+            body = json.loads(request.data.decode("utf-8"))
+            sent_tokens.append(body["options"]["num_predict"])
+            prompt_obj = json.loads(body["prompt"])
+            return BytesIO(
+                canonical(
+                    {
+                        "response": canonical(_answers(prompt_obj["candidates"])),
+                        "done": True,
+                        "done_reason": "stop",
+                        "model": "verify-model",
+                        "eval_count": 10,
+                    }
+                ).encode("utf-8")
+            )
+
+        provider_8k = OllamaProvider(
+            model="verify-model",
+            max_output_tokens=8192,
+            allow_model_override=False,
+            require_completion_metadata=True,
+            opener=open_large,
+        )
+        items_8k = list(self._plan(many, _work(cap=262_144), provider_8k))
+        self.assertEqual([len(i.candidates) for i in items_8k], [5, 5, 4])
+        self.assertEqual(
+            [i.request.max_output_tokens for i in items_8k], [1920, 1920, 1536]
+        )
+        records = {p["candidate_id"]: {} for p in many}
+        work = _work(cap=262_144)
+        for item in items_8k:
+            assert isinstance(item, VerificationRequest)
+            self.assertIsNone(execute_verification(item, provider_8k, work, records))
+        self.assertEqual(sent_tokens, [1920, 1920, 1536])
+
+        provider_1k = OllamaProvider(
+            model="verify-model",
+            max_output_tokens=1024,
+            allow_model_override=False,
+            require_completion_metadata=True,
+            opener=open_large,
+        )
+        items_1k = list(self._plan(many[:5], _work(cap=262_144), provider_1k))
+        self.assertEqual([len(i.candidates) for i in items_1k], [2, 2, 1])
+        self.assertEqual(
+            [i.request.max_output_tokens for i in items_1k], [1024, 1024, 1024]
+        )
+
+    def test_provider_error_logs_closed_diagnostic_without_raw_message(self):
+        from review_sensei.errors import ProviderHTTPRejected
+
+        pkt = _packets()[:1]
+
+        def open_truncated(request, timeout, context):
+            return BytesIO(
+                canonical(
+                    {
+                        "response": '{"c0000":',
+                        "done": True,
+                        "done_reason": "length",
+                        "model": "verify-model",
+                        "eval_count": 1024,
+                    }
+                ).encode("utf-8")
+            )
+
+        prov_trunc = OllamaProvider(
+            model="verify-model",
+            allow_model_override=False,
+            require_completion_metadata=True,
+            opener=open_truncated,
+        )
+        [item] = self._plan(pkt, _work(), prov_trunc)
+        assert isinstance(item, VerificationRequest)
+        records = {"c0000": {}}
+        with self.assertLogs("review_sensei.review_verification", "WARNING") as logs:
+            failed = execute_verification(item, prov_trunc, _work(), records)
+        self.assertEqual(failed, DecisionReason.TRANSPORT_ERROR)
+        self.assertIn('"reason":"provider_output_truncated"', logs.output[0])
+        self.assertNotIn("did not stop normally", logs.output[0])
+
+        def open_rejected(request, timeout, context):
+            raise ProviderHTTPRejected("secret upstream payload body")
+
+        prov_rej = OllamaProvider(
+            model="verify-model",
+            allow_model_override=False,
+            require_completion_metadata=True,
+            opener=open_rejected,
+        )
+        [item_rej] = self._plan(pkt, _work(), prov_rej)
+        assert isinstance(item_rej, VerificationRequest)
+        records_rej = {"c0000": {}}
+        with self.assertLogs("review_sensei.review_verification", "WARNING") as logs:
+            failed_rej = execute_verification(item_rej, prov_rej, _work(), records_rej)
+        self.assertEqual(failed_rej, DecisionReason.TRANSPORT_ERROR)
+        self.assertIn('"reason":"provider_http_rejected"', logs.output[0])
+        self.assertNotIn("secret upstream payload body", logs.output[0])
