@@ -37,6 +37,33 @@ the released CLI. No Review package, hosted action or new authority is installed
    or uncertain receipt holds; never infer completion or dispatch again on
    import. Review owns batching, recovery and PR writes.
 
+## What the 0.9.4 producer can prove
+
+The [analysis CLI](../../../review-pipelines.md#verification-and-approval-are-separate-boundaries)
+emits **legacy** results. The qualified wheel and inventory operation do
+not qualify that result for live import. This version of the checker always
+holds `independent-cli`, even with complete coverage, a provider submission
+and a claimed confirmed result. Only qualification examples can be consistent.
+
+The [installed proof](../../../../tests/qualification/test_review_protocol.py)
+runs that CLI with a fixture response, pins the original result and outcome
+separately, and exercises the public `prepare_publishable_review` verifier
+without another submission. A separately retained, typed candidate matches
+the exact snapshot, changed line, selected comment, verdict and recorded
+verification decision. That verifies **one finding**, not the review:
+
+- An empty candidate sequence produces no verification decisions. A
+  publication policy label cannot establish that the input set was complete.
+- The derived publication result carries no file or hunk coverage. Never
+  replace the original result, copy its coverage onto the derivative or
+  parse legacy prose into invented candidate records.
+
+A qualified producer or trusted integration still needs to attest the
+**complete** candidate input set (including an explicit empty set), bind it
+to the original invocation, snapshot and coverage, and retain the original
+and derived bytes plus all decisions and omissions under independent pins.
+That proof is absent in the released CLI. This mapping does not add it.
+
 ## Reproduce without inference
 
 Use the independently installed 0.9.4 core, its original qualified wheel
@@ -46,7 +73,9 @@ provider is required for this command. From the repository root:
 ```sh
 N=tests/fixtures/review-correspondence/v1
 Q=tests/fixtures/review-protocol/v1
-D="$(mktemp -d)"
+# Check the catalog's exact native bytes and linked sidecars before copying.
+python -m unittest tests.qualification.test_review_protocol.ProtocolTests.test_catalog_original_and_normalized_digests || exit 1
+D="$(mktemp -d)" || exit 1
 cp "$N"/candidate.json "$N"/candidate.patch "$N"/inventory.json "$N"/result.json "$N"/outcome.json "$D/"
 cp "$Q"/request.json "$Q"/review.json "$Q"/config.yml "$Q"/context.json "$Q"/snapshot.json "$D/"
 python -I tests/qualification/qualify_review_protocol.py \
@@ -97,7 +126,9 @@ one **simulated** submission and legacy evidence, which holds.
 ## Portable fixtures and limits
 
 The [catalog](../../../../tests/fixtures/review-protocol/v1/catalog.json)
-pins both schemas and examples. The five original files are shared with
+pins both schemas and examples. The catalog pins each review envelope; the advisory envelope in turn
+pins `finding-1.json` and `verification-1.json` by their original bytes.
+The five original files are shared with
 [#758](../../../../tests/fixtures/review-correspondence/v1/). Its two private
 qualification wrappers remain unchanged and are **not** v1 envelopes. Keep
 the original UTF-8 bytes. Normalized hashes alone use sorted keys, ASCII

@@ -126,6 +126,45 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(json.loads(p.stdout), {"status": "held", "reason": "wheel"})
         self.assertEqual(p.stderr, b"")
 
+    def test_invalid_local_schema_returns_a_bounded_hold(self):
+        import contextlib
+        import io
+        import tempfile
+        from unittest.mock import patch
+
+        from tests.qualification import qualify_review_protocol as adapter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "request.json").write_bytes(self.bundle["request.json"])
+            (root / "request.schema.json").write_bytes(b'{"type":"not-a-type"}')
+            output = io.StringIO()
+            with (
+                patch.object(adapter, "SCHEMAS", root),
+                patch.object(adapter, "installed"),
+                contextlib.redirect_stdout(output),
+            ):
+                rc = adapter.main(
+                    [
+                        "--bundle",
+                        tmp,
+                        "--wheel",
+                        "unused",
+                        "--request-sha256",
+                        self.request_sha,
+                        "--review-sha256",
+                        self.review_sha,
+                    ]
+                )
+            self.assertEqual(rc, 2)
+            self.assertEqual(
+                json.loads(output.getvalue()),
+                {
+                    "status": "held",
+                    "reason": "invalid-evidence",
+                },
+            )
+
     def test_advisory_preserves_verification_but_does_not_clear_its_obligation(self):
         self.bundle.update(
             {
@@ -347,13 +386,15 @@ class ProtocolTests(unittest.TestCase):
             self.check()
         self.change(("result.model", "local-model"), ("result.provider", "ollama"))
         self.assertEqual(self.check()["reason"], "missing-submission")
+        self.change(("outcome.provider_calls", 1))
+        self.assertEqual(self.check()["reason"], "producer-unqualified")
         for value in ("model:cloud", "model-cloud", "model:cloud:tag", "model CLOUD"):
             with self.subTest(value=value):
                 self.change(("request.route.model", value))
                 with self.assertRaisesRegex(ValueError, "route"):
                     self.check()
 
-    def test_real_local_cli_retains_legacy_without_upgrading_it(self):
+    def capture_legacy_cli(self, response):
         import os
         import tempfile
         from unittest.mock import patch
@@ -365,7 +406,7 @@ class ProtocolTests(unittest.TestCase):
         for name in ("candidate.patch", "config.yml"):
             (root / name).write_bytes(self.bundle[name])
         reply = root / "fixture.json"
-        reply.write_bytes(b'{"summary":"No findings","comments":[]}')
+        reply.write_bytes(json.dumps(response).encode())
         with (
             patch.dict(os.environ, {}, clear=True),
             patch("socket.socket.connect", side_effect=AssertionError),
@@ -403,6 +444,10 @@ class ProtocolTests(unittest.TestCase):
             self.bundle[name] = (root / name).read_bytes()
         result = json.loads(self.bundle["result.json"])
         self.assertEqual(result["evidence_policy"], "legacy")
+        return result
+
+    def test_real_local_cli_retains_legacy_without_upgrading_it(self):
+        self.capture_legacy_cli({"summary": "No findings", "comments": []})
         self.change(
             ("request.repository", None),
             ("request.pull_request_number", None),
@@ -415,6 +460,77 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(fact["status"], "held")
         self.assertEqual(fact["reason"], "legacy-evidence")
         self.assertEqual(fact["provider_calls"], 1)  # Fixture backend, not live.
+
+    def test_publication_verifier_does_not_replace_the_original_cli_capture(self):
+        """Only separately retained producer inputs can exercise verification."""
+        from unittest.mock import patch
+
+        from review_sensei import CandidateFinding, prepare_publishable_review
+        from review_sensei.convergence import ReviewConvergencePolicy
+        from review_sensei.diff import analyze_diff
+        from review_sensei.models import ReviewResult
+
+        fixture = CASES / "finding"
+        req = json.loads(self.bundle["request.json"])
+        diff = analyze_diff(self.bundle["candidate.patch"].decode())
+        sidecar = json.loads((fixture / "review.json").read_bytes())["findings"][0]
+        candidate = (fixture / "finding-1.json").read_bytes()
+        decision = (fixture / "verification-1.json").read_bytes()
+        self.assertEqual(sha(candidate), sidecar["candidate_finding_sha256"])
+        self.assertEqual(sha(decision), sidecar["verification_result_sha256"])
+        self.assertEqual(sha(self.bundle["snapshot.json"]), req["snapshot_sha256"])
+        typed = CandidateFinding.from_dict(json.loads(candidate))
+        example = json.loads((fixture / "result.json").read_bytes())
+        policy = ReviewConvergencePolicy(
+            quality="high-signal", enforcement="publication"
+        )
+
+        def verify(original, candidates):
+            with (
+                patch(
+                    "review_sensei.cli._run_review_provider", side_effect=AssertionError
+                ),
+                patch("socket.socket.connect", side_effect=AssertionError),
+            ):
+                return prepare_publishable_review(
+                    original,
+                    candidates=candidates,
+                    evidence_policy="confirmed",
+                    snapshot=json.loads(self.bundle["snapshot.json"]),
+                    snapshot_sha256=req["snapshot_sha256"],
+                    changed_lines=diff.changed_lines,
+                    deleted_lines=diff.deleted_lines,
+                    convergence_policy=policy,
+                    current_head_sha=req["candidate"]["commit"],
+                )
+
+        # A clean publication label alone is NOT evidence of a verified review.
+        clean = self.capture_legacy_cli({"summary": "No findings", "comments": []})
+        empty = verify(ReviewResult.from_dict(clean), ())
+        self.assertEqual(empty.evidence_policy, "confirmed")
+        self.assertEqual(empty.verifications, ())
+        self.assertIsNone(empty.result.coverage)
+
+        # The CLI does not emit the typed sidecar. This one came independently
+        # from the pinned fixture, not from parsing a comment as a candidate.
+        raw = self.capture_legacy_cli({k: example[k] for k in ("summary", "comments")})
+        original = ReviewResult.from_dict(raw)
+        pins = {
+            name: sha(self.bundle[name]) for name in ("result.json", "outcome.json")
+        }
+        with self.assertRaisesRegex(ValueError, "requires candidates"):
+            verify(original, ())
+        derived = verify(original, (typed,))
+        self.assertEqual(len(derived.verifications), 1)
+        self.assertTrue(derived.verifications[0].evaluation_complete)
+        self.assertEqual(derived.verifications[0].to_dict(), json.loads(decision))
+        self.assertEqual(derived.result.comments, original.comments)
+        self.assertEqual(derived.result.review_verdict, original.review_verdict)
+        self.assertEqual(derived.result.evidence_policy, "confirmed")
+        self.assertIsNone(derived.result.coverage)
+        self.assertEqual(original.evidence_policy, "legacy")
+        self.assertTrue(original.coverage.fully_reviewed)
+        self.assertEqual({name: sha(self.bundle[name]) for name in pins}, pins)
 
     def test_catalog_original_and_normalized_digests(self):
         manifest = json.loads((CASES / "catalog.json").read_bytes())

@@ -15,7 +15,7 @@ import zipfile
 from importlib import metadata
 from pathlib import Path
 
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, SchemaError
 
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMAS = ROOT / "docs/protocol/review/v1"
@@ -68,6 +68,7 @@ def document(load, name, expected):
 def wire(load, name, expected):
     data = document(load, name + ".json", expected)
     schema = json.loads((SCHEMAS / (name + ".schema.json")).read_bytes())
+    Draft202012Validator.check_schema(schema)
     require(Draft202012Validator(schema).is_valid(data), "schema")
 
     # Draft 2020-12 integers include 1.0; the byte protocol does not.
@@ -451,8 +452,13 @@ def inspect_capture(load, request_sha, review_sha):
         return {**proof, "reason": "outstanding"}
     if receipt["evidence_policy"] != "confirmed":
         return {**proof, "reason": "legacy-evidence"}
-    if req["purpose"] != "qualification" and not observed.provider_calls:
-        return {**proof, "reason": "missing-submission"}
+    if req["purpose"] != "qualification":
+        # 0.9.4 emits only legacy CLI evidence. Its separate publication
+        # verifier does not bind complete candidate provenance and coverage.
+        reason = (
+            "producer-unqualified" if observed.provider_calls else "missing-submission"
+        )
+        return {**proof, "reason": reason}
     return {**proof, "status": "consistent", "assessment": "clean"}
 
 
@@ -532,6 +538,7 @@ def main(argv=None):
         OSError,
         ImportError,
         zipfile.BadZipFile,
+        SchemaError,
     ) as error:
         report = {
             "status": "held",
