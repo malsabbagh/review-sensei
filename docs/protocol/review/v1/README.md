@@ -63,6 +63,8 @@ A qualified producer or trusted integration still needs to attest the
 to the original invocation, snapshot and coverage, and retain the original
 and derived bytes plus all decisions and omissions under independent pins.
 That proof is absent in the released CLI. This mapping does not add it.
+See [the installed boundary and proposed producer prerequisite](producer-provenance.md)
+before scheduling #682.
 
 ## Reproduce without inference
 
