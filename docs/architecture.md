@@ -135,6 +135,11 @@ result. The trusted runner owns the build and Git pins, one-shot exit,
 durable capture and replay. Neither the hosted worker nor the publication
 path consumes these files. See [ADR 0039](adr/0039-verify-candidate-findings-before-publication.md).
 
+The opt-in producer shares private exit, endpoint, validation and verifier
+helpers inside the same core build. These are implementation details, not
+Python extension points. The external interface consists of the documented
+versioned files and the actual CLI exit.
+
 ## Explicit human file review (local, opt-in)
 
 [Human file review](human-file-review.md) binds an owned exact result/root, complete inventory, regular base/head blobs and current authorized source. Hosted composition reads canonical retained state after broker authorization. V1 parts keep 32 files; groups keep 32 KiB and exact union coverage. Media keeps caller accounting and independent Worker check ceilings.
@@ -1187,9 +1192,3 @@ On failure, revoke own grant only; preserve shared epochs.
 Partial epochs stay held, not reset. Independent-process tests cover winner
 preservation and post-persistence failure, not deployed all-writer containment.
 The contained-writer candidate remains disabled. See [ADR 0132](adr/archive/0132-writer-fencing-and-unstarted-action-recovery.md).
-
-The opt-in producer deliberately shares private CLI exit, endpoint checks,
-stage validation and deterministic verifier helpers inside the same core
-build. These are internal implementation dependencies, not Python extension
-points. Independent callers consume only the documented versioned files and
-actual CLI exit; they never import those helper symbols.

@@ -44,6 +44,9 @@ this is not a qualification of a live model, its privacy, or its accuracy.
   digest of the exact fixture response or JSON null on the local route.
 - `snapshot`: map of all postimage paths in the diff to complete UTF-8 Git
   blob text at the admitted head. No deleted paths or unrelated files.
+  A deleted file is present in the **diff, inventory and coverage**; it
+  has no head blob. Including its old contents (even with a recomputed
+  snapshot digest) invalidates the request.
   `snapshot_sha256` is SHA-256 over compact, key-sorted, ASCII-escaped
   JSON (`json.dumps(snapshot, sort_keys=True, separators=(",", ":"))`).
   Review checks paths, bounds and hunk postimages. Only the runner can

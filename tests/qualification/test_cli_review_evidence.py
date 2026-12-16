@@ -408,3 +408,29 @@ class EvidenceCLI(unittest.TestCase):
             self.assertEqual(self.invoke(stage), 2)
             self.assertEqual(self.evidence.read_bytes(), b"other writer")
             self.assertFalse(self.outcome.exists())
+
+    def test_deletion_is_covered_but_cannot_supply_a_stale_postimage(self):
+        stage = {"summary": "Checked all three changes.", "candidates": []}
+        files = json.loads(self.snapshot)
+        self.assertNotIn("retired.txt", files)
+        self.assertEqual(self.invoke(stage), 0)
+        proof = json.loads(self.evidence.read_bytes())
+        self.assertIn("retired.txt", proof["inventory"]["paths"])
+        for field in ("files", "hunks"):
+            self.assertEqual(
+                [
+                    row["outcome"]
+                    for row in proof["coverage"][field]
+                    if row["path"] == "retired.txt"
+                ],
+                ["reviewed"],
+            )
+        with patch.object(FixtureProvider, "complete") as dispatch:
+            for path in ("retired.txt", "./retired.txt"):
+                self.snapshot = json.dumps(
+                    files | {path: "removed\n"}, sort_keys=True, separators=(",", ":")
+                ).encode()
+                self.assertEqual(self.invoke(stage), 2)
+                self.assertFalse(self.outcome.exists())
+                self.assertFalse(self.evidence.exists())
+            dispatch.assert_not_called()
