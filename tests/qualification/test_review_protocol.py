@@ -394,7 +394,7 @@ class ProtocolTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "route"):
                     self.check()
 
-    def capture_legacy_cli(self, response):
+    def capture_legacy_cli(self, response, *, work_mode=None):
         import os
         import tempfile
         from unittest.mock import patch
@@ -405,6 +405,13 @@ class ProtocolTests(unittest.TestCase):
         req = json.loads(self.bundle["request.json"])
         for name in ("candidate.patch", "config.yml"):
             (root / name).write_bytes(self.bundle[name])
+        if work_mode is not None:
+            config = root / "config.yml"
+            config.write_bytes(
+                config.read_bytes()
+                + f"advanced:\n  review_work:\n    mode: {work_mode}\n".encode()
+            )
+            self.bundle["config.yml"] = config.read_bytes()
         reply = root / "fixture.json"
         reply.write_bytes(json.dumps(response).encode())
         with (
@@ -460,6 +467,37 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(fact["status"], "held")
         self.assertEqual(fact["reason"], "legacy-evidence")
         self.assertEqual(fact["provider_calls"], 1)  # Fixture backend, not live.
+
+    def test_installed_comment_stage_cannot_prove_an_explicit_empty_candidate_set(self):
+        """Legacy compatibility is the same in both CLI execution planners."""
+        base = self.bundle.copy()
+        for mode in ("legacy", "unified"):
+            with self.subTest(mode=mode):
+                results = []
+                for response in (
+                    {"summary": "No findings", "comments": []},
+                    {"summary": "No findings"},
+                ):
+                    self.bundle = base.copy()
+                    review = self.capture_legacy_cli(response, work_mode=mode)
+                    results.append(self.bundle["result.json"])
+                    self.assertTrue(review["coverage"]["fully_reviewed"])
+                    self.assertEqual(review["comments"], [])
+                    self.change(
+                        ("request.repository", None),
+                        ("request.pull_request_number", None),
+                        ("request.config_sha256", sha(self.bundle["config.yml"])),
+                        ("request.evidence_policy", "legacy"),
+                        ("review.evidence_policy", "legacy"),
+                        ("review.result_sha256", sha(self.bundle["result.json"])),
+                        ("review.outcome_sha256", sha(self.bundle["outcome.json"])),
+                    )
+                    proof = self.check()
+                    self.assertEqual(proof["status"], "held")
+                    self.assertEqual(proof["reason"], "legacy-evidence")
+                    self.assertEqual(proof["provider_calls"], 1)
+                # Do not infer the upstream collection existed from these bytes.
+                self.assertEqual(*results)
 
     def test_publication_verifier_does_not_replace_the_original_cli_capture(self):
         """Only separately retained producer inputs can exercise verification."""
