@@ -1,0 +1,169 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://reviewsensei.dev/protocol/review/v1/request.schema.json",
+  "title": "Sensei Protocol: sensei.review.request/1.0",
+  "description": "Structural validation only. Check trusted pins, original bytes and native semantics separately. Never grants approval.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "purpose",
+    "admission_id",
+    "operation_id",
+    "invocation_id",
+    "producer",
+    "candidate",
+    "candidate_sha256",
+    "base_sha",
+    "merge_base_sha",
+    "repository",
+    "pull_request_number",
+    "generation_profile",
+    "required_coverage",
+    "inventory_sha256",
+    "inventory",
+    "route",
+    "categories",
+    "budget",
+    "policy_sha256",
+    "evidence_policy",
+    "context_sha256",
+    "config_sha256",
+    "snapshot_sha256"
+  ],
+  "properties": {
+    "schema": {"const": "sensei.review.request/1.0"},
+    "purpose": {"enum": ["qualification", "independent-cli"]},
+    "admission_id": {"$ref": "#/$defs/id"},
+    "operation_id": {"$ref": "#/$defs/id"},
+    "invocation_id": {"$ref": "#/$defs/id"},
+    "producer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version", "wheel_sha256", "inventory_capability"],
+      "properties": {
+        "name": {"const": "review-sensei"},
+        "version": {"const": "0.9.4"},
+        "wheel_sha256": {"const": "83f64f830198ebb7f708762f9f2c8500353d978ea6f011d202c4056c16f21264"},
+        "inventory_capability": {"const": "diff-inventory/1.0"}
+      }
+    },
+    "candidate": {"$ref": "#/$defs/candidate"},
+    "candidate_sha256": {"$ref": "#/$defs/sha256"},
+    "base_sha": {"$ref": "#/$defs/git"},
+    "merge_base_sha": {"$ref": "#/$defs/git"},
+    "repository": {
+      "oneOf": [
+        {"type": "null"},
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140,
+          "pattern": "^[A-Za-z0-9_-]{1,39}/[A-Za-z0-9_.-]{1,100}$"
+        }
+      ]
+    },
+    "pull_request_number": {"oneOf": [{"type": "null"}, {"type": "integer", "minimum": 1, "maximum": 9007199254740991}]},
+    "generation_profile": {"const": "git-diff-binary-v1"},
+    "required_coverage": {"const": "full"},
+    "inventory_sha256": {"$ref": "#/$defs/sha256"},
+    "inventory": {"$ref": "#/$defs/inventory"},
+    "route": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profile", "provider", "resolved_provider", "model", "destination"],
+      "properties": {
+        "profile": {"enum": ["fixture", "local-ollama", "deep-verification"]},
+        "provider": {"enum": ["fixture", "local-ollama", "cloud-ollama"]},
+        "resolved_provider": {"enum": ["fixture", "ollama"]},
+        "model": {"type": "string", "minLength": 1, "maxLength": 256},
+        "destination": {"enum": ["fixture", "loopback", "https://ollama.com/api"]}
+      }
+    },
+    "categories": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/id"}
+    },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_provider_calls", "max_input_bytes", "deadline_seconds", "request_deadline_seconds"],
+      "properties": {
+        "max_provider_calls": {"type": "integer", "minimum": 1, "maximum": 64},
+        "max_input_bytes": {"type": "integer", "minimum": 1, "maximum": 4194304},
+        "deadline_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+        "request_deadline_seconds": {"type": "integer", "minimum": 1, "maximum": 86400}
+      }
+    },
+    "policy_sha256": {"$ref": "#/$defs/sha256"},
+    "evidence_policy": {"enum": ["confirmed", "legacy"]},
+    "context_sha256": {"$ref": "#/$defs/sha256"},
+    "config_sha256": {"$ref": "#/$defs/sha256"},
+    "snapshot_sha256": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/sha256"}]}
+  },
+  "$defs": {
+    "sha256": {"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$"},
+    "id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$"},
+    "git": {"type": "string", "minLength": 40, "maxLength": 40, "pattern": "^[0-9a-f]{40}$"},
+    "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+    "candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "repository",
+        "base_commit",
+        "commit",
+        "tree",
+        "diff_sha256",
+        "dirty",
+        "untracked_sha256",
+        "environment_sha256",
+        "fixture_sha256"
+      ],
+      "properties": {
+        "schema": {"const": "sensei.candidate/1.0"},
+        "repository": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "base_commit": {"$ref": "#/$defs/git"},
+        "commit": {"$ref": "#/$defs/git"},
+        "tree": {"$ref": "#/$defs/git"},
+        "diff_sha256": {"$ref": "#/$defs/sha256"},
+        "dirty": {"const": false},
+        "untracked_sha256": {"const": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"},
+        "environment_sha256": {"$ref": "#/$defs/sha256"},
+        "fixture_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "inventory": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "diff_sha256", "paths", "hunks"],
+      "properties": {
+        "schema_version": {"const": "1.0"},
+        "diff_sha256": {"$ref": "#/$defs/sha256"},
+        "paths": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 500,
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/path"}
+        },
+        "hunks": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 5000,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["index", "path"],
+            "properties": {"index": {"type": "integer", "minimum": 1, "maximum": 5000}, "path": {"$ref": "#/$defs/path"}}
+          }
+        }
+      }
+    }
+  }
+}

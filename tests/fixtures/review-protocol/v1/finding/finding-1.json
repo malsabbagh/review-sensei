@@ -1,0 +1,17 @@
+{
+  "schema_version": "1.0",
+  "claim": "The label no longer includes the literal text \"two words\".",
+  "triggering_conditions": "A reader displays the changed message.",
+  "impacted_path": "example.py",
+  "evidence": [
+    {
+      "path": "example.py",
+      "line": 1,
+      "snapshot_sha256": "a886d2162e37933a641198ecb172f3b1c1bb56f1ccba79c53c9b1ef284d4dd9d",
+      "excerpt": "message = \"a b\""
+    }
+  ],
+  "severity_rationale": "The changed message may be confusing.",
+  "severity": "low",
+  "remedy": "Keep the original message."
+}

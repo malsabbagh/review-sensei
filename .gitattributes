@@ -25,3 +25,7 @@ examples/github-actions/review-sensei-review.yml text eol=lf
 scripts/site_evidence/** text eol=lf
 # Compare the exact producer bytes on all platforms, including Windows.
 tests/fixtures/review-correspondence/v1/** text eol=lf
+# Cross-consumer protocol goldens, schemas and qualified producer lock.
+tests/fixtures/review-protocol/v1/** -text
+docs/protocol/review/v1/*.schema.json text eol=lf
+docs/validation/review-0.9.4.lock.json text eol=lf

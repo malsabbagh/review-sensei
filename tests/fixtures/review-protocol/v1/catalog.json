@@ -1,0 +1,37 @@
+{
+  "schema": "review-sensei.protocol-catalog/1",
+  "qualification_only": true,
+  "producer_lock_sha256": "f07ec4e5a739269a5de10b16133d4863da1ae4e2b3b65de3ceea9a9cbaca6193",
+  "schema_sha256": {
+    "request.schema.json": "a08bb743a190cc3a97d60ffdc72d7e963960b00e02371d6af621c946678dc8d4",
+    "review.schema.json": "8c14670d9b819220879444e0f7632ce804323ad23a61d3d5d9dc103c9d6ee424"
+  },
+  "native_sha256": {
+    "candidate.json": "5f297551a5e8cb26861f12247b95ad977ba5e86ab2afeb6c9e12d14029d168ae",
+    "candidate.patch": "b4e915bf7069f5007b055cb0728b08edba6dab87a2fa9c29840c28d0aec16820",
+    "inventory.json": "64e46e393202de8624e9f7edcb1b006cf6a0003799e8979411898dc4c72d561d",
+    "result.json": "6a35f0cf4cee87403aa601fb4f8954105c1061783dcb5cff346d2f9c647bc208",
+    "outcome.json": "50d7b8daa39c4924f2e2f8756acc5d687fe432a345096014ead5f173d176267b"
+  },
+  "request": {
+    "sha256": "85502e236c212fce8d2e5ed613e1261f981802304c2624892c56edfc03100d72",
+    "normalized_sha256": "47433438f76d182c54e8facdd8d3cc311cac9bd9769e9dc4fb81f813fc477553"
+  },
+  "examples": {
+    "clean": {
+      "sha256": "958d7c461468e0958cf1a5132c19fad8385ba724bba3a5f5e1ef33fc3ca0b835",
+      "normalized_sha256": "76a7bc938135e5c4a76acecd3f92f346bdf5a059668c56af78cc034fb5feda69",
+      "status": "consistent",
+      "assessment": "clean",
+      "provider_calls": 0
+    },
+    "finding": {
+      "sha256": "3cde73b4d2cb9360e011486f933eccb4893e6282353ed895afd4bc26100a93a4",
+      "normalized_sha256": "a29c28ba2f2e2c83ee795a1e04a614167d124273a774604dbfb5a27be3500953",
+      "status": "held",
+      "assessment": "findings",
+      "provider_calls": 0
+    }
+  },
+  "cases_sha256": "3a32b58571d18ed2910c0901a7fc81890b21ebecf8060a4723a7eec06d24c8f2"
+}

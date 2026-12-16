@@ -1,0 +1,71 @@
+{
+  "summary": "One finding",
+  "comments": [
+    {
+      "path": "example.py",
+      "body": "The label no longer includes the literal text \"two words\".\n\nTrigger: A reader displays the changed message.\nWhy it matters: The changed message may be confusing.\nEvidence: example.py:1 (`message = \"a b\"`)\nFix: Keep the original message.",
+      "line": 1,
+      "severity": "low"
+    }
+  ],
+  "provider": "fixture",
+  "model": "fixture-v1",
+  "learning_proposals": [],
+  "review_status": "complete",
+  "evidence_policy": "confirmed",
+  "finding_lifecycles": [
+    {
+      "fingerprint": "b31adad4706a8d61bb6c6ec306be13ef124ba46b325829a7d8f2cd0d915bbeb4",
+      "state": "new"
+    }
+  ],
+  "coverage": {
+    "schema_version": "1.0",
+    "enumeration_complete": true,
+    "fully_reviewed": true,
+    "files": [
+      {
+        "path": "café.txt",
+        "outcome": "reviewed"
+      },
+      {
+        "path": "example.py",
+        "outcome": "reviewed"
+      },
+      {
+        "path": "retired.txt",
+        "outcome": "reviewed"
+      }
+    ],
+    "hunks": [
+      {
+        "index": 1,
+        "path": "café.txt",
+        "outcome": "reviewed"
+      },
+      {
+        "index": 2,
+        "path": "example.py",
+        "outcome": "reviewed"
+      },
+      {
+        "index": 3,
+        "path": "retired.txt",
+        "outcome": "reviewed"
+      }
+    ],
+    "enumerated_paths": [
+      "café.txt",
+      "example.py",
+      "retired.txt"
+    ]
+  },
+  "review_verdict": {
+    "schema_version": "1.0",
+    "policy_digest": "2020dafacc81c79e02f134fc66d5b0f2c64a5e9c53cff1e5e66d364d3d7b3e9f",
+    "selected_comments_sha256": "0902fa0e28ce968a883bdbb4ef13045b6733731180a7f1d71c8a6a2b7e6bf2bc",
+    "selected_admission": "A",
+    "unselected_blocking_defect": false,
+    "unselected_human_decision": false
+  }
+}
