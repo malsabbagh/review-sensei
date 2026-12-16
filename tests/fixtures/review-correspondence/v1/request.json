@@ -1,0 +1,25 @@
+{
+  "schema": "review-sensei.qualification.request/1",
+  "candidate_sha256": "5f297551a5e8cb26861f12247b95ad977ba5e86ab2afeb6c9e12d14029d168ae",
+  "base_sha": "602d05d9a73861ab9536f9083ded2f31b01742a3",
+  "merge_base_sha": "602d05d9a73861ab9536f9083ded2f31b01742a3",
+  "head_sha": "ad80aae666fe399200f1bb016763b33afb7402df",
+  "tree_sha": "67c00b1145fc98bf93dc6b4480011e02fb2f88bc",
+  "diff_sha256": "b4e915bf7069f5007b055cb0728b08edba6dab87a2fa9c29840c28d0aec16820",
+  "inventory_sha256": "64e46e393202de8624e9f7edcb1b006cf6a0003799e8979411898dc4c72d561d",
+  "generation_profile": "git-diff-binary-v1",
+  "wheel_sha256": "83f64f830198ebb7f708762f9f2c8500353d978ea6f011d202c4056c16f21264",
+  "profile": "fixture",
+  "provider": "fixture",
+  "model": "fixture-v1",
+  "policy_sha256": "2020dafacc81c79e02f134fc66d5b0f2c64a5e9c53cff1e5e66d364d3d7b3e9f",
+  "context_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+  "categories": [
+    "correctness"
+  ],
+  "budget": {
+    "max_provider_calls": 1,
+    "max_input_bytes": 65536,
+    "deadline_seconds": 60
+  }
+}
