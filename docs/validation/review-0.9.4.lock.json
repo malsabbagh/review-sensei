@@ -1,0 +1,58 @@
+{
+  "schema_version": "1.0",
+  "repository": "malsabbagh/review-sensei",
+  "signing_fingerprint": "7103C254A79FA3DD6212386A7394FB081CB4D98A",
+  "release_base": "2ca4b4870008e35c60261fda4d14c124d26d67be",
+  "core": {
+    "name": "review-sensei",
+    "version": "0.9.4",
+    "filename": "review_sensei-0.9.4-py3-none-any.whl",
+    "sha256": "83f64f830198ebb7f708762f9f2c8500353d978ea6f011d202c4056c16f21264",
+    "tag": "v0.9.4",
+    "tag_object": "38793507fe37d778af77d8759ab56136212751ee",
+    "commit": "930ee374ad1d2f64174fa66f77d02735ea453b77",
+    "publish_run": "49084050263/attempts/1"
+  },
+  "hosted": {
+    "name": "review-sensei-github",
+    "version": "0.3.39",
+    "filename": "review_sensei_github-0.3.39-py3-none-any.whl",
+    "sha256": "d490c36070e97905be31db7b61d4451e7d17f5c61787a2174f7451a9dcbe7439",
+    "tag": "github-v0.3.39",
+    "tag_object": "8676684f21b6af076816ca25ed3c902d32dcf286",
+    "commit": "930ee374ad1d2f64174fa66f77d02735ea453b77",
+    "publish_run": "49084052648/attempts/1"
+  },
+  "comparison_only": [
+    {
+      "name": "review-sensei",
+      "version": "0.8.8",
+      "filename": "review_sensei-0.8.8-py3-none-any.whl",
+      "sha256": "34337c4da835f794914915aeb2a0b4521f05d4ab13120452ee6ee4e43dbbf1b0",
+      "tag": "v0.8.8",
+      "tag_object": "dec3f25493b5edca6ae2f5abec43c5f60c93996b",
+      "commit": "a69fb60915f9d3046fcbb1a4b8dc796f2e9e57ea",
+      "publish_run": "39571284523/attempts/2"
+    },
+    {
+      "name": "review-sensei",
+      "version": "0.9.0",
+      "filename": "review_sensei-0.9.0-py3-none-any.whl",
+      "sha256": "3ed3683b5daf012a2880fb6a94df2895390e69be17d0d820f08b2742ca8b19f4",
+      "tag": "v0.9.0",
+      "tag_object": "41fd3c75712ec156914baf9c529a8dad6703e9b0",
+      "commit": "b8bf8668407263e9ceff67572c7ea271c90e5d73",
+      "publish_run": "46129717088/attempts/1"
+    }
+  ],
+  "fixture_sha256": {
+    "candidate.patch": "4df4288ffcdcfc41a78da47946dbcc1647f3a6d9c7f48c5408b9f1125a413eeb",
+    "clean.json": "75f0e28cdc87a28a22da61db47a76587b5f06008a16a8fde820310de0c496528",
+    "blocking.json": "cf3ec8db2d2e78a194da19ad3a3a5a3c6e2b0969a837076276d28146baa62c41",
+    "partial.patch": "0b53826cda3603915d935a8e099d56d0c6d3b882832c177f0ea718dcb4e6edd9",
+    "config.yml": "69a63652bbf38cdfd6b9abd12b928dbaf80960689074397a2a8603c4a3c35845",
+    "ordinary-text.patch": "be23179030b3076d359f64ac5e77d6fa21439597e3610a728251e80cfff19727",
+    "diff-inventory.json": "5b713fbffcc324824eb168b0960fd858c5c4ff3a4771660223ea829d26a65497",
+    "test_v6_installed_provider_matrix.py": "be65523f6c3c776b44da1564b3c286265c80c80545b07b71093166a44bf35eba"
+  }
+}
