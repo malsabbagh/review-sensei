@@ -3690,6 +3690,46 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     expect(provider.calls.mints).toBe(1);
   });
 
+  it.each([false, true])("checks Unicode batch records during reconciliation (tampered=%s)", async (tampered) => {
+    const { env, engine, provider, slotKey42, store } = createHarness();
+    const acq = await engine.handleAcquire(env, {
+      oidc_token: "oidc-run-1",
+      pull_request: 42,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+    });
+    expect(acq.status).toBe(200);
+    const payload = {
+      schema: "reviewsensei:v6:batch-output:v1",
+      record_id: "batch-output:op:0:1",
+      summary: "first\u2028second\u2029third",
+    };
+    const record = await buildLedgerComment(new V6EscrowCrypto(SIGNING_KEY), payload);
+    const body = tampered ? record.body.replace("third", "changed") : record.body;
+    provider.comments.set(record.id, { ...record, body });
+    expect(await parseAndVerifyPrLedgerMarker(body)).toEqual(
+      tampered ? null : { sha256: await sha256Hex(canonicalJsonString(payload)), payload },
+    );
+    const released = await engine.handleRelease(env, {
+      oidc_token: "oidc-run-1",
+      slot_key: slotKey42,
+      generation: 1,
+      lease_epoch: 1,
+      reservation_id: acq.body.reservation_id,
+    });
+    expect(released.status).toBe(200);
+    const completed = await engine.handleCompleteReconcile(env, {
+      oidc_token: "oidc-run-1",
+      slot_key: slotKey42,
+      generation: 1,
+      reconciliation_outcome: "clean_receipts",
+      reconciliation_evidence: { old_generation: 1, intent_resolutions: [] },
+    });
+    expect(completed.status).toBe(tampered ? 409 : 200);
+    expect((await store.getSlot(slotKey42))?.state).toBe(tampered ? "HOLD" : "IDLE");
+    expect(provider.calls.mints).toBe(1);
+  });
+
   it("floors issueCommentsSince down by 2s to whole seconds for sub-second acquired_at_ms", async () => {
     const { env, clock, engine, provider, slotKey42 } = createHarness();
     // Set sub-second timestamp: ...005.678s -> -2000ms = ...003.678s -> floor = ...003.000s

@@ -761,7 +761,8 @@ export async function parseAndVerifyPrLedgerMarker(
     return null;
   }
   const line = markerLines[0];
-  const match = /^<!-- reviewsensei:v6:record sha256=([0-9a-f]{64}) payload=(\{.*\}) -->$/.exec(
+  // Match one physical line; JSON permits Unicode separators inside strings.
+  const match = /^<!-- reviewsensei:v6:record sha256=([0-9a-f]{64}) payload=(\{[^\r\n]*\}) -->$/.exec(
     line,
   );
   if (match === null) {
