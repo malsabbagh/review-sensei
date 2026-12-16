@@ -13,7 +13,7 @@ import hmac
 import json
 import math
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -3064,6 +3064,22 @@ def parse_v6_record_marker(marker_text: str) -> V6LedgerRecord:
     return record
 
 
+def iter_v6_ledger_lines(body: str) -> Iterator[str]:
+    """Yield physical GitHub comment lines, without their LF or CRLF terminators.
+
+    For v6 marker framing only, not general text processing. Remove LF or
+    CRLF delimiters without changing the interior of a marker. A bare CR and
+    Unicode line separators are never delimiters. A final LF does not add an
+    empty line.
+    """
+    start = 0
+    while (end := body.find("\n", start)) != -1:
+        yield body[start:end].removesuffix("\r")
+        start = end + 1
+    if start < len(body):
+        yield body[start:]
+
+
 def extract_v6_record_markers(
     body: str, *, strict: bool = True
 ) -> tuple[V6LedgerRecord, ...]:
@@ -3078,7 +3094,7 @@ def extract_v6_record_markers(
         return ()
 
     records: list[V6LedgerRecord] = []
-    for raw_line in body.splitlines():
+    for raw_line in iter_v6_ledger_lines(body):
         stripped = raw_line.strip()
         if (
             "<!-- reviewsensei:v6:" not in stripped

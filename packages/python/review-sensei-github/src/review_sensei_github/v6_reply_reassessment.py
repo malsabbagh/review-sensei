@@ -78,6 +78,7 @@ from .v6_recovery_ledger import (
     _to_json_compatible,
     canonical_sha256,
     extract_v6_record_markers,
+    iter_v6_ledger_lines,
     verify_app_authored_record,
 )
 
@@ -1070,7 +1071,7 @@ def load_v6_reassessment_context(
         ):
             continue
         parsed: list[tuple[_LedgerPosition, V6LedgerRecord]] = []
-        for line_idx, raw_line in enumerate(body.splitlines()):
+        for line_idx, raw_line in enumerate(iter_v6_ledger_lines(body)):
             stripped = raw_line.strip()
             if not (
                 stripped.startswith("<!-- reviewsensei:v6:")

@@ -76,6 +76,7 @@ from ..v6_recovery_ledger import (
     format_hold_guidance,
     format_v6_record_comment,
     format_v6_record_marker,
+    iter_v6_ledger_lines,
     reconcile_immutable_records,
     record_to_dict,
     validate_owner_lineage,
@@ -997,7 +998,7 @@ class _V6TakeoverBase:
             raw_cid = payload.get("id", item.record_id)
             cid: int | None = raw_cid if type(raw_cid) is int and raw_cid > 0 else None
             parsed_records: list[V6LedgerRecord] = []
-            for raw_line in body.splitlines():
+            for raw_line in iter_v6_ledger_lines(body):
                 stripped = raw_line.strip()
                 if not (
                     stripped.startswith("<!-- reviewsensei:v6:")

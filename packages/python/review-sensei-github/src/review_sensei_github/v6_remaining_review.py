@@ -34,6 +34,7 @@ from .v6_recovery_ledger import (
     batch_output_has_complete_analysis_coverage,
     canonical_sha256,
     extract_v6_record_markers,
+    iter_v6_ledger_lines,
     record_to_dict,
     verify_app_authored_record,
 )
@@ -249,7 +250,7 @@ def _extract_app_records_from_comments(
         ):
             continue
         parsed_records: list[V6LedgerRecord] = []
-        for raw_line in body.splitlines():
+        for raw_line in iter_v6_ledger_lines(body):
             stripped = raw_line.strip()
             if not (
                 stripped.startswith("<!-- reviewsensei:v6:")
