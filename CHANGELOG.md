@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add an opt-in, one-stage local CLI evidence record for independent
+  capture of typed candidates, original coverage and verifier decisions.
+  Ordinary reviews and GitHub publication are unchanged.
+
 ## 0.9.4 - 2026-12-13
 
 Changes since [v0.9.3](https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.3), from [31f22eecd09326513d15643bb411ffcfa05b66da](https://github.com/malsabbagh/review-sensei/commit/31f22eecd09326513d15643bb411ffcfa05b66da) through [2ca4b4870008e35c60261fda4d14c124d26d67be](https://github.com/malsabbagh/review-sensei/commit/2ca4b4870008e35c60261fda4d14c124d26d67be).

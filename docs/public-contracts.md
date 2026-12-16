@@ -757,6 +757,8 @@ The command is `review-sensei`. Supported flags are:
 | `--model` | `REVIEWSENSEI_MODEL` | Explicit model override validated against the selected backend |
 | `--api-key-env` | none | Name of environment variable holding the API key |
 | `--timeout-seconds` | none | Finite positive provider timeout; defaults to the selected backend's documented timeout. NaN/infinity are rejected before dispatch. The 3,600-second YAML ceiling does not add a new CLI override ceiling; existing request/run budget bounds still apply |
+| `--review-evidence` | none | Additional private [one-stage evidence](protocol/review/v1/typed-cli.md) output. Local CLI only; also requires `--output`, `--outcome`, `--evidence-request`, `--format json`, `--exit-semantics review` and `--no-learning-proposals` |
+| `--evidence-request` | none | Frozen trusted admission and bounded postimage snapshot; valid only with `--review-evidence` |
 | `--format` | none | Review output format: `text` (default, readable terminal text), `markdown`, or `json` (the versioned `review-result` document) |
 | `--exit-semantics` | none | `review` (default) selects the 0/1/2 review exit contract; `operational` keeps the host/launcher 0/1 contract |
 | `--local-session` | none | Run one explicit persistent-local session: opt into the identity-bound transaction and store its ledger in the platform per-user state directory |
