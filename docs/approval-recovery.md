@@ -22,6 +22,14 @@ its byte limit. Never reset a session or discard decisions to get past that limi
 
 ## Choose the operation from the retained evidence
 
+V6 ledger readers and write readback treat LF and CRLF as physical record
+boundaries. Unicode line and paragraph separators inside a valid JSON field are
+part of the original record. Its bytes, canonical digest and App-authorship
+checks remain unchanged. If an older runner reports a malformed marker for
+such a record, check the exact runner revision before retrying. Do not edit,
+replace or discard a historical comment; truly malformed or unverified
+records still hold.
+
 A short GitHub throttle while reading the PR ledger retries the affected page.
 With a verified saved checkpoint and confirmed token clearance, the running
 v6 job can wait up to one hour and resume once under a fresh lease. The claim

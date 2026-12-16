@@ -117,6 +117,7 @@ from .v6_recovery_ledger import (
     extract_v6_record_markers,
     format_v6_record_comment,
     format_v6_record_marker,
+    iter_v6_ledger_lines,
     record_to_dict,
     redact_secrets,
     verify_app_authored_record,
@@ -2085,7 +2086,7 @@ class _ReviewEvidence:
                 expected_bot_user_id=self.configured_bot_id,
                 inferred_bot_user_id=self.bot_user_id,
             )
-            for line in text.splitlines():
+            for line in iter_v6_ledger_lines(text):
                 if not line.strip().startswith("<!-- reviewsensei:v6:record "):
                     continue
                 protected_record = (
@@ -3178,7 +3179,7 @@ def _load_verified_v6_review_envelope(
             expected_bot_user_id=expected_bot_user_id,
         ):
             continue
-        for raw_line in body.splitlines():
+        for raw_line in iter_v6_ledger_lines(body):
             stripped = raw_line.strip()
             if not (
                 stripped.startswith("<!-- reviewsensei:v6:")

@@ -28,6 +28,7 @@ from .v6_recovery_ledger import (
     WriteIntentRecord,
     canonical_sha256,
     extract_v6_record_markers,
+    iter_v6_ledger_lines,
     record_to_dict,
     verify_app_authored_record,
 )
@@ -226,7 +227,7 @@ class ThrottleLedger:
     ) -> set[tuple[str, int | None]]:
         submitted = {
             (line, comment_id)
-            for line in body.splitlines()
+            for line in iter_v6_ledger_lines(body)
             if line.startswith((RECORD_MARKER_PREFIX, THROTTLE_MARKER_PREFIX))
         }
         self.pending_writes.update(submitted)
@@ -241,7 +242,7 @@ class ThrottleLedger:
         body, cid = comment.get("body"), comment.get("id")
         if not isinstance(body, str) or type(cid) is not int or cid <= 0:
             return
-        lines = set(body.splitlines())
+        lines = set(iter_v6_ledger_lines(body))
         candidates = self.pending_writes if submitted is None else submitted
         present = {
             key for key in candidates if key[0] in lines and key[1] in (None, cid)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import unittest
 from collections.abc import Mapping
@@ -13,6 +14,7 @@ from review_sensei_github.errors import (
 )
 from review_sensei_github.v6_credential_matrix import (
     WORKFLOW_READ_ONLY_SCOPES,
+    CredentialKind,
     GitHubEventKind,
     RepositoryVisibility,
 )
@@ -33,6 +35,7 @@ from review_sensei_github.v6_recovery_engine import (
     StaleWriterOwnershipError,
     TakeoverReconciliationResult,
     V6RecoveryEngine,
+    verify_write_response_readback,
 )
 from review_sensei_github.v6_recovery_ledger import (
     INTENT_SCHEMA,
@@ -52,9 +55,12 @@ from review_sensei_github.v6_recovery_ledger import (
     reconcile_immutable_records,
     verify_app_authored_record,
 )
+from review_sensei_github.v6_throttle_resume import ThrottleLedger
 from review_sensei_github.v6_transport import (
     MAINTAINER_RERUN_COMMAND,
+    CredentialQuotaTracker,
     DualCredentialGitHubClient,
+    DualCredentialResponse,
 )
 
 from review_sensei.errors import EvidenceBudgetExhausted, ReviewInputError
@@ -118,6 +124,21 @@ def _make_unresolved_record(
         findings_payload=findings,
         required_evidence_digests=required_evidence_digests,
         artifact_cache_sha256=artifact_cache_sha256,
+    )
+
+
+def _authored_unicode_review() -> UnresolvedResultRecord:
+    return _make_unresolved_record(
+        findings=(
+            {
+                "path": "src/app.py",
+                "line": 10,
+                "body": (
+                    "Show café hours.\u2028Keep the local label.\u2029"
+                    "Use the holiday schedule.\u0085Display the address."
+                ),
+            },
+        ),
     )
 
 
@@ -323,6 +344,75 @@ class RecoveryLedgerTests(unittest.TestCase):
         self.assertTrue(verify_app_authored_record(_app_meta(), expected_app_id=APP_ID))
         self.assertFalse(
             verify_app_authored_record(_human_meta(), expected_app_id=APP_ID)
+        )
+
+    def test_app_written_unicode_review_replays_unchanged_on_physical_lines(self):
+        record = _authored_unicode_review()
+        marker = format_v6_record_marker(record)
+        # Independently captured from the 0.3.39 writer, not recomputed by
+        # the parser or based on normalization of the returned body.
+        self.assertEqual(
+            hashlib.sha256(marker.encode("utf-8")).hexdigest(),
+            "1f3047d6cae0abfbbfc42a2a226592359f5e17b07a8c3274b80802ea1146889f",
+        )
+        self.assertEqual(parse_v6_record_marker(marker), record)
+        another = _make_unresolved_record(operation_id="op-2")
+        for newline in ("\n", "\r\n"):
+            with self.subTest(newline=newline):
+                body = newline.join(
+                    (marker, "", "Saved review.", format_v6_record_marker(another))
+                )
+                parsed = extract_v6_record_markers(body)
+                self.assertEqual(parsed, (record, another))
+                self.assertEqual(format_v6_record_marker(parsed[0]), marker)
+
+    def test_app_write_readback_keeps_the_original_unicode_marker(self):
+        record = _authored_unicode_review()
+        marker = format_v6_record_marker(record)
+        kind = CredentialKind.APP_BROKER
+        for newline in ("\n", "\r\n"):
+            with self.subTest(newline=newline):
+                body = newline.join((marker, "", "Saved review."))
+                response = DualCredentialResponse(
+                    status=201,
+                    headers={},
+                    body={"id": 201, "body": body, **_app_meta()},
+                    link_next_url=None,
+                    quota_snapshot=CredentialQuotaTracker(kind).snapshot(),
+                    endpoint_id="issue_comment_write",
+                    credential_kind=kind,
+                )
+                self.assertEqual(
+                    verify_write_response_readback(
+                        response,
+                        expected_marker=record,
+                        expected_app_id=APP_ID,
+                        expected_bot_login=BOT_LOGIN,
+                        expected_bot_user_id=9001,
+                    ),
+                    201,
+                )
+
+    def test_throttled_readback_requires_exact_app_written_unicode_record(self):
+        record = _authored_unicode_review()
+        marker = format_v6_record_marker(record)
+        ledger = ThrottleLedger(
+            operation_id=record.operation_id,
+            head_sha=record.pr_head_sha,
+            expected_app_id=APP_ID,
+            include_prior_batches=False,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=9001,
+        )
+        body = marker + "\r\n\r\nSaved review."
+        submitted = ledger.begin_write(body, comment_id=201)
+        self.assertEqual(submitted, {(marker, 201)})
+        ledger.confirm_writes({"id": 201, "body": body, **_human_meta()})
+        self.assertFalse(ledger.writes_verified)
+        ledger.confirm_writes({"id": 201, "body": body, **_app_meta()})
+        self.assertTrue(ledger.writes_verified)
+        self.assertEqual(
+            ledger.observe({"id": 201, "body": body, **_app_meta()}), (record,)
         )
 
     def test_reconcile_immutable_records_union_and_stale_writer_non_overwrite(
@@ -733,7 +823,7 @@ class RecoveryEngineTests(unittest.TestCase):
         self.assertTrue(all(c["method"] == "GET" for c in app_calls))
 
     def test_write_response_as_readback_emits_zero_extra_gets(self) -> None:
-        unresolved = _make_unresolved_record()
+        unresolved = _authored_unicode_review()
         unresolved_comment = {
             "id": 100,
             "body": format_v6_record_marker(unresolved),

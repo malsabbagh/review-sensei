@@ -33,6 +33,7 @@ from ..v6_recovery_ledger import (
     extract_v6_record_markers,
     format_v6_record_comment,
     format_v6_record_marker,
+    iter_v6_ledger_lines,
     verify_app_authored_record,
 )
 from ..v6_recovery_ledger import effect_tag as _effect_tag
@@ -208,7 +209,7 @@ def _confirmed_immutable_comment(
             if (
                 found is not None
                 or candidate != record
-                or marker not in body.splitlines()
+                or marker not in iter_v6_ledger_lines(body)
                 or type(cid) is not int
                 or cid <= 0
             ):
@@ -355,7 +356,7 @@ def verify_write_response_readback(
                 "mutation response missing body text for marker verification"
             )
         expected_marker_str = format_v6_record_marker(expected_marker)
-        if expected_marker_str not in resp_body_text.splitlines():
+        if expected_marker_str not in iter_v6_ledger_lines(resp_body_text):
             raise _AmbiguousWriteOutcomeError(
                 "mutation response body does not match written v6 marker byte-for-byte"
             )
@@ -1023,7 +1024,7 @@ def _match_native_effects_for_intent(
             # Ignore pure v6 ledger markers when matching native issue comment effects.
             non_ledger_lines = [
                 line
-                for line in body.splitlines()
+                for line in iter_v6_ledger_lines(body)
                 if not line.strip().startswith("<!-- reviewsensei:v6:record ")
             ]
             if not any(line.strip() for line in non_ledger_lines):
