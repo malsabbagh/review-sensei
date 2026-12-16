@@ -1,0 +1,1 @@
+{"diff_sha256":"b4e915bf7069f5007b055cb0728b08edba6dab87a2fa9c29840c28d0aec16820","hunks":[{"index":1,"path":"caf\u00e9.txt"},{"index":2,"path":"example.py"},{"index":3,"path":"retired.txt"}],"paths":["caf\u00e9.txt","example.py","retired.txt"],"schema_version":"1.0"}

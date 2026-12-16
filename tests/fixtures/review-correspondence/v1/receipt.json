@@ -1,0 +1,11 @@
+{
+  "schema": "review-sensei.qualification.receipt/1",
+  "request_sha256": "8e715457627a371d6348066e3d51082161e0fbe5505bc3d4668dac83565ed2fb",
+  "result_sha256": "6a35f0cf4cee87403aa601fb4f8954105c1061783dcb5cff346d2f9c647bc208",
+  "outcome_sha256": "50d7b8daa39c4924f2e2f8756acc5d687fe432a345096014ead5f173d176267b",
+  "exit_code": 0,
+  "recovery": "none",
+  "obligations": [],
+  "publication": null,
+  "effect": "not_requested"
+}

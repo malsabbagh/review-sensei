@@ -23,3 +23,5 @@ deploy/cloudflare/fixtures/released-v4-resolve-trigger-runner-switch.yml text eo
 examples/github-actions/review-sensei-review.yml text eol=lf
 # Preserve the byte-pinned website support claim evidence across Windows checkouts.
 scripts/site_evidence/** text eol=lf
+# Compare the exact producer bytes on all platforms, including Windows.
+tests/fixtures/review-correspondence/v1/** text eol=lf

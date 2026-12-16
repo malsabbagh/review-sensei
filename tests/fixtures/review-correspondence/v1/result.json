@@ -1,0 +1,58 @@
+{
+  "summary": "No findings",
+  "comments": [],
+  "provider": "fixture",
+  "model": "fixture-v1",
+  "learning_proposals": [],
+  "review_status": "complete",
+  "evidence_policy": "confirmed",
+  "coverage": {
+    "schema_version": "1.0",
+    "enumeration_complete": true,
+    "fully_reviewed": true,
+    "files": [
+      {
+        "path": "café.txt",
+        "outcome": "reviewed"
+      },
+      {
+        "path": "example.py",
+        "outcome": "reviewed"
+      },
+      {
+        "path": "retired.txt",
+        "outcome": "reviewed"
+      }
+    ],
+    "hunks": [
+      {
+        "index": 1,
+        "path": "café.txt",
+        "outcome": "reviewed"
+      },
+      {
+        "index": 2,
+        "path": "example.py",
+        "outcome": "reviewed"
+      },
+      {
+        "index": 3,
+        "path": "retired.txt",
+        "outcome": "reviewed"
+      }
+    ],
+    "enumerated_paths": [
+      "café.txt",
+      "example.py",
+      "retired.txt"
+    ]
+  },
+  "review_verdict": {
+    "schema_version": "1.0",
+    "policy_digest": "2020dafacc81c79e02f134fc66d5b0f2c64a5e9c53cff1e5e66d364d3d7b3e9f",
+    "selected_comments_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+    "selected_admission": "",
+    "unselected_blocking_defect": false,
+    "unselected_human_decision": false
+  }
+}

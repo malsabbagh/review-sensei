@@ -145,6 +145,10 @@ and all five installed candidate checks remain required.
 
 ## Deterministic evaluation changes
 
+For the four-tool pilot, see the
+[offline CLI and App correspondence check](docs/review-correspondence.md).
+It compares retained evidence without running a review or writing to GitHub.
+
 Run the corpus validator and fixture evaluation locally before changing corpus,
 schema, or evaluator behavior. CI intentionally runs fixture mode only and
 must not gain live-model, data-egress, or provider-secret flags. Corpus assets

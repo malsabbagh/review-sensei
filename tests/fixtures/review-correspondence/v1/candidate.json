@@ -1,0 +1,12 @@
+{
+  "schema": "sensei.candidate/1.0",
+  "repository": "/fixture/example-demo",
+  "base_commit": "602d05d9a73861ab9536f9083ded2f31b01742a3",
+  "commit": "ad80aae666fe399200f1bb016763b33afb7402df",
+  "tree": "67c00b1145fc98bf93dc6b4480011e02fb2f88bc",
+  "diff_sha256": "b4e915bf7069f5007b055cb0728b08edba6dab87a2fa9c29840c28d0aec16820",
+  "dirty": false,
+  "untracked_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+  "environment_sha256": "0c46eb879e765db9f64b8e7ade372fbf127314fa929e54b3abc230cfe0ec1494",
+  "fixture_sha256": "fc1c0e0c7ae8690bf702ade724d2543f81603a03b3956338f76ddef54ad713b9"
+}

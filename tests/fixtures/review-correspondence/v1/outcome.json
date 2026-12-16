@@ -1,0 +1,18 @@
+{
+  "schema_version": "1.0",
+  "status": "reviewed",
+  "repository": "example/demo",
+  "pull_request_number": 7,
+  "base_sha": "602d05d9a73861ab9536f9083ded2f31b01742a3",
+  "head_sha": "ad80aae666fe399200f1bb016763b33afb7402df",
+  "stage_summary": {
+    "stage": "complete"
+  },
+  "provider_calls": 0,
+  "retry_attempts": 0,
+  "structural_retries": 0,
+  "prompt_bytes": 0,
+  "response_bytes": 0,
+  "elapsed_ms": 0,
+  "diagnostic": null
+}
