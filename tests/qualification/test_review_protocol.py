@@ -406,10 +406,17 @@ class ProtocolTests(unittest.TestCase):
         for name in ("candidate.patch", "config.yml"):
             (root / name).write_bytes(self.bundle[name])
         if work_mode is not None:
+            from review_sensei.configuration import load_configuration
+
             config = root / "config.yml"
             config.write_bytes(
-                config.read_bytes()
-                + f"advanced:\n  review_work:\n    mode: {work_mode}\n".encode()
+                (
+                    "schema: 1\nreview:\n  quality: high-signal\n"
+                    f"advanced:\n  review_work:\n    mode: {work_mode}\n"
+                ).encode()
+            )
+            self.assertEqual(
+                load_configuration(config).advanced.review_work.mode, work_mode
             )
             self.bundle["config.yml"] = config.read_bytes()
         reply = root / "fixture.json"
@@ -469,7 +476,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(fact["provider_calls"], 1)  # Fixture backend, not live.
 
     def test_installed_comment_stage_cannot_prove_an_explicit_empty_candidate_set(self):
-        """Legacy compatibility is the same in both CLI execution planners."""
+        """Compare omission and explicit empty separately in each planner."""
         base = self.bundle.copy()
         for mode in ("legacy", "unified"):
             with self.subTest(mode=mode):
@@ -497,7 +504,7 @@ class ProtocolTests(unittest.TestCase):
                     self.assertEqual(proof["reason"], "legacy-evidence")
                     self.assertEqual(proof["provider_calls"], 1)
                 # Do not infer the upstream collection existed from these bytes.
-                self.assertEqual(*results)
+                self.assertEqual(results[0], results[1])
 
     def test_publication_verifier_does_not_replace_the_original_cli_capture(self):
         """Only separately retained producer inputs can exercise verification."""
