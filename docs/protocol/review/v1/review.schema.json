@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://reviewsensei.dev/protocol/review/v1/review.schema.json",
+  "title": "Sensei Protocol: sensei.review/1.0",
+  "description": "Structural validation only. Check trusted pins, original bytes and native semantics separately. Never grants approval.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "request_sha256",
+    "invocation_id",
+    "result_sha256",
+    "outcome_sha256",
+    "exit_code",
+    "coverage_sha256",
+    "verdict_sha256",
+    "evidence_policy",
+    "findings",
+    "obligations",
+    "execution_effect",
+    "publication",
+    "recovery"
+  ],
+  "properties": {
+    "schema": {"const": "sensei.review/1.0"},
+    "request_sha256": {"$ref": "#/$defs/sha256"},
+    "invocation_id": {"$ref": "#/$defs/id"},
+    "result_sha256": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/sha256"}]},
+    "outcome_sha256": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/sha256"}]},
+    "exit_code": {"enum": [null, 0, 1, 2]},
+    "coverage_sha256": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/sha256"}]},
+    "verdict_sha256": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/sha256"}]},
+    "evidence_policy": {"enum": ["confirmed", "legacy", null]},
+    "findings": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 250,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/finding"}
+    },
+    "obligations": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 512,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/id"}
+    },
+    "execution_effect": {"enum": ["confirmed", "not_sent", "unknown"]},
+    "publication": {"enum": ["not_requested", "pending", "confirmed", "not_sent", "unknown"]},
+    "recovery": {"enum": ["none", "paused", "resumable", "held"]}
+  },
+  "$defs": {
+    "sha256": {"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$"},
+    "id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$"},
+    "finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fingerprint",
+        "instance_sha256",
+        "candidate_finding_sha256",
+        "verification_result_sha256",
+        "disposition"
+      ],
+      "properties": {
+        "fingerprint": {"$ref": "#/$defs/sha256"},
+        "instance_sha256": {"$ref": "#/$defs/sha256"},
+        "candidate_finding_sha256": {"$ref": "#/$defs/sha256"},
+        "verification_result_sha256": {"$ref": "#/$defs/sha256"},
+        "disposition": {"enum": ["confirmed", "rejected", "insufficient-evidence"]}
+      }
+    }
+  }
+}

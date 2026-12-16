@@ -1,0 +1,26 @@
+{
+  "schema": "sensei.review/1.0",
+  "request_sha256": "85502e236c212fce8d2e5ed613e1261f981802304c2624892c56edfc03100d72",
+  "invocation_id": "review.run.7",
+  "result_sha256": "79676010aed6e645addf5e97f8723ad6ed7cb387249ca7fc9f5d34d68779e557",
+  "outcome_sha256": "50d7b8daa39c4924f2e2f8756acc5d687fe432a345096014ead5f173d176267b",
+  "exit_code": 0,
+  "coverage_sha256": "62fdfa36385ac40349a7b509558aa7ae0aa8bea5ea5e84ba2b36fa539f870eac",
+  "verdict_sha256": "7ae9133ccd44db936b1b8cdc0137713549e193de50aa2c69e76c715fffd9fad3",
+  "evidence_policy": "confirmed",
+  "findings": [
+    {
+      "fingerprint": "b31adad4706a8d61bb6c6ec306be13ef124ba46b325829a7d8f2cd0d915bbeb4",
+      "instance_sha256": "516e81049c301846d18019ec3484a1b5bf6b0a9777a4e81023f38fe595ce0ccf",
+      "candidate_finding_sha256": "b2cf3bce1450adeb03c0bed94663b48322a2e80de018088afea3ecf733e1a4ce",
+      "verification_result_sha256": "3a98f5855128dfc6c6ca2c6589333297c351b914d46d980c69cce0b60d84b9c0",
+      "disposition": "confirmed"
+    }
+  ],
+  "obligations": [
+    "review.finding.1"
+  ],
+  "execution_effect": "confirmed",
+  "publication": "not_requested",
+  "recovery": "none"
+}

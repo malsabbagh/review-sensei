@@ -1,5 +1,11 @@
 # Public Contracts
 
+## Sensei Protocol v1 qualification
+
+[Review request and result projections](protocol/review/v1/) bind the shared
+core wheel, original native bytes, ordered coverage and finding decisions.
+The source-only checker does not change the published CLI or authorize import.
+
 ## Controlled restart source tools
 
 `review-sensei-github restart-caller` prints an explicit manual launcher caller;

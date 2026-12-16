@@ -1,0 +1,16 @@
+{
+  "schema": "sensei.review/1.0",
+  "request_sha256": "85502e236c212fce8d2e5ed613e1261f981802304c2624892c56edfc03100d72",
+  "invocation_id": "review.run.7",
+  "result_sha256": "6a35f0cf4cee87403aa601fb4f8954105c1061783dcb5cff346d2f9c647bc208",
+  "outcome_sha256": "50d7b8daa39c4924f2e2f8756acc5d687fe432a345096014ead5f173d176267b",
+  "exit_code": 0,
+  "coverage_sha256": "62fdfa36385ac40349a7b509558aa7ae0aa8bea5ea5e84ba2b36fa539f870eac",
+  "verdict_sha256": "f75f48d0efeecdb03b8b1ebf21ecc90e35bd583ff3518d3dec68f18fd5a73a8c",
+  "evidence_policy": "confirmed",
+  "findings": [],
+  "obligations": [],
+  "execution_effect": "confirmed",
+  "publication": "not_requested",
+  "recovery": "none"
+}
