@@ -11,9 +11,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from review_sensei_github import v6_fresh_analysis as v6
 from review_sensei_github.v6_recovery_ledger import canonical_sha256
+from review_sensei_github.v6_review_reads import read_git_blob
 
 from review_sensei.cli import main as cli
 from review_sensei.diff import analyze_diff, analyze_materialized_file_diff
@@ -188,6 +191,14 @@ def fixture(root):
         hosted_policy_sha256="2" * 64,
         provider="fixture",
         evidence_policy="confirmed",
+        profile="fixture",
+        categories=["correctness"],
+        context_sha256=sha(b"[]"),
+        budget={
+            "max_provider_calls": 1,
+            "max_input_bytes": 65536,
+            "deadline_seconds": 60,
+        },
         model="fixture-v1",
         wheel_sha256=request["wheel_sha256"],
         request_sha256=sha((evidence / "request.json").read_bytes()),
@@ -291,46 +302,76 @@ class CorrespondenceTests(unittest.TestCase):
         self.assertEqual(len(proof["hosted"]["reviewed_hunk_ids"]), 4)
 
     def test_hosted_v6_blob_reconstruction_without_mode_headers(self):
-        from review_sensei_github.v6_blob_diff import BlobLineEvidence
+        # Replace only GitHub reads. Both patch framing and inventory must
+        # come from the installed V6 materializer, not the test.
+        def execute(operation, *, method, path, **kwargs):
+            self.assertEqual(method, "GET")
+            oid = path.split("?")[0].split("/")[-1]
+            self.assertRegex(oid, r"^[a-f0-9]{40}$")
+            if operation == "git_blob":
+                source = git(self.repo, "cat-file", "blob", oid)
+                body = read_git_blob(io.BytesIO(source), str(len(source)), oid)
+            else:
+                self.assertEqual(operation, "git_tree")
+                entries = []
+                for line in (
+                    git(self.repo, "ls-tree", "-rz", oid).decode().split("\0")[:-1]
+                ):
+                    meta, name = line.split("\t")
+                    mode, kind, sha = meta.split()
+                    entries.append(dict(path=name, mode=mode, type=kind, sha=sha))
+                body = dict(truncated=False, tree=entries)
+            return SimpleNamespace(status=200, body=body)
 
-        sections = []
-        for r in analyze_diff(self.raw.decode()).file_records:
-            path = r.canonical_path
-
-            def blob(revision, name):
-                return (
-                    git(self.repo, "cat-file", "blob", revision + ":" + name).decode()
-                    if name
-                    else None
-                )
-
-            diff = BlobLineEvidence(
-                blob(self.subject["merge_base_sha"], r.old_path),
-                blob(self.subject["head_sha"], r.new_path),
-            )
-            sections.append(
-                f"diff --git a/{path} b/{path}\n"
-                + diff.unified_diff(
-                    "a/" + path if r.old_path else "/dev/null",
-                    "b/" + path if r.new_path else "/dev/null",
-                )
-            )
+        sections, inventory = v6._build_authoritative_inventory_and_diffs(
+            read_client=SimpleNamespace(execute=execute),
+            owner="example",
+            repo="demo",
+            merge_base_sha=self.subject["merge_base_sha"],
+            head_sha=self.subject["head_sha"],
+            compare_files_by_path={},
+            compare_diff_records_by_path={},
+            event=v6.GitHubEventKind.PULL_REQUEST,
+            visibility=v6.RepositoryVisibility.PUBLIC,
+            granted_scopes=(),
+            clock=lambda: 0.0,
+        )
+        self.assertEqual(len(sections), 3)
+        for section, item in zip(sections, inventory, strict=True):
+            self.assertEqual(item["reason"], "blob_unified_diff")
+            self.assertTrue(section.startswith("diff --git "))
+            self.assertNotIn("\nindex ", section)
         raw = "".join(sections).encode()
         capture = hosted_capture(raw, self.subject)
-        for item, text in zip(capture["inventory"], sections, strict=True):
-            item.update(
-                reason="blob_unified_diff",
-                hunk_ids=[
-                    compute_hunk_id(item["path"], h)
-                    for h in analyze_materialized_file_diff(text).hunk_records
-                ],
-            )
-        capture["inventory_sha256"] = canonical_sha256(capture["inventory"])
+        capture["inventory"] = inventory
+        capture["inventory_sha256"] = canonical_sha256(inventory)
         (self.evidence / "hosted.patch").write_bytes(raw)
         self.repin("hosted", capture)
         proof = self.run_gate(0)
         self.assertEqual(proof["mapping"], "same-blob-edits")
-        self.assertEqual(proof["hosted"]["inventory"], capture["inventory"])
+        self.assertEqual(proof["hosted"]["inventory"], inventory)
+        # A bare unified body is not what the installed producer reviewed.
+        (self.evidence / "hosted.patch").write_bytes(raw.partition(b"\n")[2])
+        self.run_gate()
+
+    def test_path_order_is_checked_within_each_independent_capture(self):
+        rows = analyze_diff(self.raw.decode()).file_records
+        reordered = "".join(r.text for r in reversed(rows)).encode()
+        self.replace_hosted(reordered)
+        proof = self.run_gate(0)
+        self.assertEqual(
+            [r["path"] for r in proof["hosted"]["inventory"]],
+            list(reversed(proof["cli"]["inventory"]["paths"])),
+        )
+        capture = self.load("hosted")
+        capture["inventory"].reverse()
+        capture["inventory_sha256"] = canonical_sha256(capture["inventory"])
+        self.repin("hosted", capture)
+        self.assertEqual(self.run_gate()["reason"], "hosted-inventory")
+
+    def test_rehashed_request_cannot_change_admitted_categories(self):
+        self.repin("request", {**self.load("request"), "categories": ["architecture"]})
+        self.assertEqual(self.run_gate()["reason"], "cli-request")
 
     def test_native_inventory_for_git_spaces_unicode_and_literal_separator(self):
         base = self.subject["base_sha"]
@@ -533,8 +574,8 @@ class CorrespondenceTests(unittest.TestCase):
         self.assertEqual(
             (self.repo / "example.py").read_text(), "unrelated local edits"
         )
-        self.args[1] = str(self.root)
-        self.run_gate()
+        self.args[1] = str(self.root / "missing-repository")
+        self.assertEqual(self.run_gate()["reason"], "git-repository")
         self.args[1] = str(self.repo)
         (self.evidence / "result.json").write_bytes(
             (self.evidence / "result.json").read_bytes() + b" "

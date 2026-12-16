@@ -74,6 +74,7 @@ def binding(raw):
         "receipt_sha256",
         "wheel_sha256",
         "hosted_sha256",
+        "context_sha256",
     }
     require(
         set(pins)
@@ -85,6 +86,9 @@ def binding(raw):
             "provider",
             "model",
             "candidate_repository",
+            "profile",
+            "categories",
+            "budget",
             "evidence_policy",
         }
         and pins["schema"] == "review-correspondence/1"
@@ -140,7 +144,7 @@ def git(repo, *args):
         GIT_TERMINAL_PROMPT="0",
     )
     with tempfile.TemporaryFile() as output:
-        subprocess.run(
+        result = subprocess.run(
             [
                 "git",
                 "--no-optional-locks",
@@ -157,8 +161,18 @@ def git(repo, *args):
             stderr=subprocess.DEVNULL,
             stdout=output,
             timeout=10,
-            check=True,
+            check=False,
         )
+        # Do not parse Git stderr: it can include arbitrary paths or source.
+        if result.returncode:
+            raise Hold(
+                {
+                    "cat-file": "git-blob",
+                    "diff-tree": "git-tree",
+                    "merge-base": "git-merge-base",
+                    "rev-parse": "git-repository",
+                }[args[0]]
+            )
         require(output.tell() <= LIMIT, "git-output-limit")
         output.seek(0)
         return output.read()
@@ -277,10 +291,14 @@ def verify_source(repo, subject, local, hosted):
             a.added_lines == b.added_lines and a.deleted_lines == b.deleted_lines,
             "edit-map",
         )
+    # The two coverage captures each bind their own ordered paths. Git can
+    # enumerate them in a third order: match across sources by exact path.
     require(seen == local.keys() == hosted.keys(), "changed-path")
 
 
 def records(text):
+    # Both V6 materialization routes preserve the Git section header. Only
+    # blob_unified_diff omits index/mode metadata; bare unified bodies hold.
     analysis = analyze_diff(text)
     rows = {r.canonical_path: r for r in analysis.file_records}
     require(
@@ -341,7 +359,7 @@ def cli_facts(root, pins, local):
             },
             **{k: pins[k] for k in ("wheel_sha256", "provider", "model")},
             **{
-                k: request[k]
+                k: pins[k]
                 for k in ("profile", "categories", "context_sha256", "budget")
             },
             "generation_profile": "git-diff-binary-v1",
