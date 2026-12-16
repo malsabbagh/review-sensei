@@ -24,8 +24,10 @@ its byte limit. Never reset a session or discard decisions to get past that limi
 
 V6 ledger readers and write readback treat LF and CRLF as physical record
 boundaries. Unicode line and paragraph separators inside a valid JSON field are
-part of the original record. Its bytes, canonical digest and App-authorship
-checks remain unchanged. If an older runner reports a malformed marker for
+part of the original record. This framing applies to ledger markers, not
+ordinary review prose or diff text. JSON escapes control CR characters in
+field values; an escaped field is not a physical newline. The marker bytes,
+canonical digest and App-authorship checks remain unchanged. If an older runner reports a malformed marker for
 such a record, check the exact runner revision before retrying. Do not edit,
 replace or discard a historical comment; truly malformed or unverified
 records still hold.

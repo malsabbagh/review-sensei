@@ -51,6 +51,7 @@ from review_sensei_github.v6_recovery_ledger import (
     canonical_sha256,
     extract_v6_record_markers,
     format_v6_record_marker,
+    iter_v6_ledger_lines,
     parse_v6_record_marker,
     reconcile_immutable_records,
     verify_app_authored_record,
@@ -127,7 +128,7 @@ def _make_unresolved_record(
     )
 
 
-def _authored_unicode_review() -> UnresolvedResultRecord:
+def _authored_unicode_review(*, with_carriage_return=False) -> UnresolvedResultRecord:
     return _make_unresolved_record(
         findings=(
             {
@@ -136,6 +137,7 @@ def _authored_unicode_review() -> UnresolvedResultRecord:
                 "body": (
                     "Show café hours.\u2028Keep the local label.\u2029"
                     "Use the holiday schedule.\u0085Display the address."
+                    + ("\rCheck the postal code." if with_carriage_return else "")
                 ),
             },
         ),
@@ -354,7 +356,11 @@ class RecoveryLedgerTests(unittest.TestCase):
         self.assertEqual(
             hashlib.sha256(marker.encode("utf-8")).hexdigest(),
             "1f3047d6cae0abfbbfc42a2a226592359f5e17b07a8c3274b80802ea1146889f",
+            "Keep historical 0.3.39 marker bytes; investigate changes before repinning.",
         )
+        for separator in ("\u2028", "\u2029", "\u0085"):
+            self.assertIn(separator, marker)
+        self.assertEqual(list(iter_v6_ledger_lines(marker + "\n")), [marker])
         self.assertEqual(parse_v6_record_marker(marker), record)
         another = _make_unresolved_record(operation_id="op-2")
         for newline in ("\n", "\r\n"):
@@ -367,34 +373,44 @@ class RecoveryLedgerTests(unittest.TestCase):
                 self.assertEqual(format_v6_record_marker(parsed[0]), marker)
 
     def test_app_write_readback_keeps_the_original_unicode_marker(self):
-        record = _authored_unicode_review()
-        marker = format_v6_record_marker(record)
         kind = CredentialKind.APP_BROKER
-        for newline in ("\n", "\r\n"):
-            with self.subTest(newline=newline):
-                body = newline.join((marker, "", "Saved review."))
-                response = DualCredentialResponse(
-                    status=201,
-                    headers={},
-                    body={"id": 201, "body": body, **_app_meta()},
-                    link_next_url=None,
-                    quota_snapshot=CredentialQuotaTracker(kind).snapshot(),
-                    endpoint_id="issue_comment_write",
-                    credential_kind=kind,
-                )
-                self.assertEqual(
-                    verify_write_response_readback(
-                        response,
-                        expected_marker=record,
-                        expected_app_id=APP_ID,
-                        expected_bot_login=BOT_LOGIN,
-                        expected_bot_user_id=9001,
-                    ),
-                    201,
-                )
+        for with_cr in (False, True):
+            record = _authored_unicode_review(with_carriage_return=with_cr)
+            marker = format_v6_record_marker(record)
+            # JSON escapes control CR characters even with ensure_ascii=False.
+            # GitHub can frame the body with CRLF without changing its marker.
+            self.assertNotIn("\r", marker)
+            self.assertEqual(r"\r" in marker, with_cr)
+            for newline in ("\n", "\r\n"):
+                with self.subTest(newline=newline, with_cr=with_cr):
+                    body = newline.join((marker, "", "Saved review."))
+                    response = DualCredentialResponse(
+                        status=201,
+                        headers={},
+                        body=json.loads(
+                            json.dumps(
+                                {"id": 201, "body": body, **_app_meta()},
+                                ensure_ascii=False,
+                            )
+                        ),
+                        link_next_url=None,
+                        quota_snapshot=CredentialQuotaTracker(kind).snapshot(),
+                        endpoint_id="issue_comment_write",
+                        credential_kind=kind,
+                    )
+                    self.assertEqual(
+                        verify_write_response_readback(
+                            response,
+                            expected_marker=record,
+                            expected_app_id=APP_ID,
+                            expected_bot_login=BOT_LOGIN,
+                            expected_bot_user_id=9001,
+                        ),
+                        201,
+                    )
 
     def test_throttled_readback_requires_exact_app_written_unicode_record(self):
-        record = _authored_unicode_review()
+        record = _authored_unicode_review(with_carriage_return=True)
         marker = format_v6_record_marker(record)
         ledger = ThrottleLedger(
             operation_id=record.operation_id,
@@ -405,7 +421,7 @@ class RecoveryLedgerTests(unittest.TestCase):
             expected_bot_user_id=9001,
         )
         body = marker + "\r\n\r\nSaved review."
-        submitted = ledger.begin_write(body, comment_id=201)
+        submitted = ledger.begin_write(marker + "\n\nSaved review.", comment_id=201)
         self.assertEqual(submitted, {(marker, 201)})
         ledger.confirm_writes({"id": 201, "body": body, **_human_meta()})
         self.assertFalse(ledger.writes_verified)

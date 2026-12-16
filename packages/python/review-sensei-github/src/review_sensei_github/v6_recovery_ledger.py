@@ -3067,8 +3067,10 @@ def parse_v6_record_marker(marker_text: str) -> V6LedgerRecord:
 def iter_v6_ledger_lines(body: str) -> Iterator[str]:
     """Yield physical GitHub comment lines, without their LF or CRLF terminators.
 
-    Unicode line separators in a marker's JSON are payload data, not framing.
-    Keep them and all other content byte-identical for digest and readback checks.
+    For v6 marker framing only, not general text processing. Remove LF or
+    CRLF delimiters without changing the interior of a marker. A bare CR and
+    Unicode line separators are never delimiters. A final LF does not add an
+    empty line.
     """
     start = 0
     while (end := body.find("\n", start)) != -1:
