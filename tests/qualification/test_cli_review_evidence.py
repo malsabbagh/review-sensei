@@ -12,8 +12,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from review_sensei.cli import main
+from review_sensei.errors import ReviewInputError
 from review_sensei.providers.fixture import FixtureProvider
 from review_sensei.service import ReviewService
+from review_sensei.typed_review import TypedReview
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 NATIVE = FIXTURES / "review-correspondence/v1"
@@ -50,6 +52,7 @@ class EvidenceCLI(unittest.TestCase):
         legacy=False,
         local_model=None,
         stale=False,
+        omit_key=None,
     ):
         directory = self.root / str(self.calls)
         self.calls += 1
@@ -80,6 +83,8 @@ class EvidenceCLI(unittest.TestCase):
             self.evidence.write_bytes(b"existing")
         if change:
             self.request.update(change)
+        if omit_key is not None:
+            self.request.pop(omit_key)
         (directory / "input.diff").write_bytes(self.diff)
         (directory / "config.yml").write_bytes(config)
         (directory / "fixture.json").write_bytes(raw)
@@ -208,6 +213,8 @@ class EvidenceCLI(unittest.TestCase):
             FixtureProvider, "complete", side_effect=AssertionError
         ) as dispatch:
             for change in (
+                {"schema": "review-sensei.evidence-request/other"},
+                {"snapshot_sha256": "9" * 64},
                 {"invocation_id": ""},
                 {"head_sha": "0" * 40},
                 {"base_sha": "a" * 40},
@@ -226,6 +233,11 @@ class EvidenceCLI(unittest.TestCase):
             ):
                 self.assertEqual(
                     self.invoke({"summary": "ok", "candidates": []}, change=change), 2
+                )
+                self.assertFalse(self.evidence.exists())
+            for key in ("schema", "snapshot", "snapshot_sha256"):
+                self.assertEqual(
+                    self.invoke({"summary": "ok", "candidates": []}, omit_key=key), 2
                 )
                 self.assertFalse(self.evidence.exists())
             for extra in (
@@ -376,3 +388,23 @@ class EvidenceCLI(unittest.TestCase):
             self.assertEqual(self.invoke({"summary": "Checked.", "candidates": []}), 2)
             self.assertFalse(self.evidence.exists())
             provider.assert_not_called()
+
+    def test_no_successful_outcome_before_verification_and_publication(self):
+        stage = {"summary": "Checked.", "candidates": []}
+        with patch.object(TypedReview, "verify", side_effect=ReviewInputError("test")):
+            self.assertEqual(self.invoke(stage), 2)
+            self.assertFalse(self.evidence.exists())
+            self.assertFalse(self.result.exists())
+            self.assertFalse(self.outcome.exists())
+
+        original = TypedReview.verify
+
+        def claim_path(service, *args):
+            # An unexpected output at publication time must not be replaced.
+            self.evidence.write_bytes(b"other writer")
+            return original(service, *args)
+
+        with patch.object(TypedReview, "verify", claim_path):
+            self.assertEqual(self.invoke(stage), 2)
+            self.assertEqual(self.evidence.read_bytes(), b"other writer")
+            self.assertFalse(self.outcome.exists())

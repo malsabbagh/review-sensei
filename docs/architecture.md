@@ -1187,3 +1187,9 @@ On failure, revoke own grant only; preserve shared epochs.
 Partial epochs stay held, not reset. Independent-process tests cover winner
 preservation and post-persistence failure, not deployed all-writer containment.
 The contained-writer candidate remains disabled. See [ADR 0132](adr/archive/0132-writer-fencing-and-unstarted-action-recovery.md).
+
+The opt-in producer deliberately shares private CLI exit, endpoint checks,
+stage validation and deterministic verifier helpers inside the same core
+build. These are internal implementation dependencies, not Python extension
+points. Independent callers consume only the documented versioned files and
+actual CLI exit; they never import those helper symbols.

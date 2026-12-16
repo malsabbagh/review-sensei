@@ -56,9 +56,14 @@ runner must preserve the distinction between no evidence and an empty list.
 
 ## Capture and recovery
 
-Each document is at most 1 MiB. Outputs are new files, never overwritten.
-The original `result.json` and `outcome.json` remain distinct. The additional
-`review-sensei.evidence/1` record is written last. It contains:
+Each document is at most 1 MiB. Use a private filesystem supporting hard
+links. Each complete file is published create-only; the three paths are
+**not** one atomic transaction. After verification, the CLI writes
+`result.json`, the extra evidence and finally `outcome.json`. An interrupted
+write can leave earlier files. A failed native stage can emit a failed
+outcome alone for accounting. Even `reviewed` refers to analysis, not a clean
+verifier result or a successful process exit. The additional
+`review-sensei.evidence/1` record contains:
 
 - `admission` (the exact request fields except the source snapshot),
   original `inventory`, original `coverage`, `stage` (`typed-correctness-v1`),

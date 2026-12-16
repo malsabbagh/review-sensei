@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import re
+import tempfile
 from dataclasses import replace
 from pathlib import Path
 
@@ -32,20 +33,28 @@ from .inference_config import (
 )
 
 _MAX = DEFAULT_REVIEW_LIMITS.max_diff_bytes
+_REQUEST_SCHEMA = "review-sensei.evidence-request/1"
 
 
 def _write(path: Path, raw: bytes) -> None:
     require(len(raw) <= _MAX)
-    # Never truncate a pre-existing result or follow a stale output symlink.
-    with open(
-        path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)
-    ) as out:
-        out.write(raw)
-        out.flush()
-        os.fsync(out.fileno())
+    # Publish a complete private file without replacing a competing path,
+    # including a dangling symlink. Require create-only hard link support.
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+            temporary = Path(out.name)
+            out.write(raw)
+            out.flush()
+            os.fsync(out.fileno())
+        path.hardlink_to(temporary)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def _validate_options(args: argparse.Namespace, argv: list[str]) -> None:
+    # Base and head are mandatory for both the fixture and local routes.
     flags = {
         "--diff",
         "--config",
@@ -101,13 +110,15 @@ def run_evidence(args: argparse.Namespace, argv: list[str]) -> int:
     request = strict_json(
         read_bounded_utf8(args.evidence_request, maximum=_MAX, label="admission")
     )
-    if not isinstance(request, dict) or not isinstance(
-        snapshot := request.pop("snapshot", None), dict
-    ):
-        raise ValueError("missing admission")
+    if not isinstance(request, dict) or request.get("schema") != _REQUEST_SCHEMA:
+        raise ValueError("unsupported evidence request schema")
+    snapshot = request.get("snapshot")
+    if not isinstance(snapshot, dict):
+        raise ValueError("missing snapshot")
     invocation = request.get("invocation_id")
     require(isinstance(invocation, str) and re.fullmatch(r"[0-9a-f]{64}", invocation))
     snapshot_sha256 = validate_snapshot(analysis, snapshot)
+    require(request.get("snapshot_sha256") == snapshot_sha256)
     fixture_sha256 = request.get("fixture_sha256")
     if args.provider == "fixture":
         require(
@@ -117,7 +128,7 @@ def run_evidence(args: argparse.Namespace, argv: list[str]) -> int:
     else:
         require(fixture_sha256 is None)
     admission = {
-        "schema": "review-sensei.evidence-request/1",
+        "schema": _REQUEST_SCHEMA,
         "invocation_id": invocation,
         "base_sha": args.base_sha,
         "head_sha": args.head_sha,
@@ -128,7 +139,9 @@ def run_evidence(args: argparse.Namespace, argv: list[str]) -> int:
         "model": args.model,
         "fixture_sha256": fixture_sha256,
     }
-    require(request == admission)
+    # Check the complete input without mutating it. The private snapshot
+    # travels only in the request; its verified digest stays in admission.
+    require(request == {**admission, "snapshot": snapshot})
     # Reuse ordinary provider and model validation. No remote profiles, keys,
     # custom endpoints or secondary routes are admitted by this operation.
     _validate_live_profile_gates(args, argv)
@@ -185,11 +198,13 @@ def run_evidence(args: argparse.Namespace, argv: list[str]) -> int:
     )
     outcome = replace(run.outcome, base_sha=args.base_sha, head_sha=args.head_sha)
     outcome_bytes = (json.dumps(outcome.to_dict(), indent=2) + "\n").encode()
-    _write(args.outcome, outcome_bytes)
+    if outcome.status != "reviewed":
+        # Retain failed-attempt accounting without a success-like record.
+        _write(args.outcome, outcome_bytes)
+        raise ValueError("typed stage did not complete")
     result = service.completed_result(run, inventory)
     require(result.provider == settings.name and result.model == settings.model)
     result_bytes = render_review(result, output_format="json").encode()
-    _write(args.output, result_bytes)
     verification, complete = service.verify(result, analysis, snapshot, args.head_sha)
     code = _review_exit_status(
         args,
@@ -211,5 +226,12 @@ def run_evidence(args: argparse.Namespace, argv: list[str]) -> int:
         "outcome_sha256": digest(outcome_bytes),
         "exit_code": code,
     }
-    _write(args.review_evidence, canonical(record))
+    # Stage every document in memory first. No reviewed outcome can appear
+    # before the verified result and sidecar. The runner must still observe
+    # the actual exit: publication across multiple paths is not atomic.
+    evidence_bytes = canonical(record)
+    require(max(len(result_bytes), len(evidence_bytes), len(outcome_bytes)) <= _MAX)
+    _write(args.output, result_bytes)
+    _write(args.review_evidence, evidence_bytes)
+    _write(args.outcome, outcome_bytes)
     return code

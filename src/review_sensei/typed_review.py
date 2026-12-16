@@ -188,7 +188,7 @@ class TypedReview(ReviewService):
                 active_categories=active_categories,
                 propose_learnings=False,
             )
-        except (TypeError, ValueError, RecursionError) as exc:
+        except (TypeError, ValueError, RecursionError, KeyError, AttributeError) as exc:
             raise ReviewFormatError("invalid typed review response") from exc
         self.accepted = value
         self.response_sha256 = digest(text.encode())
