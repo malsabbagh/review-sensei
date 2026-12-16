@@ -251,6 +251,12 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
             "@@ -1 +1,2 @@\n"
             " version = 3\n"
             "+name = 'pkg'\n"
+            "diff --git a/yarn.lock b/yarn.lock\n"
+            "--- a/yarn.lock\n"
+            "+++ b/yarn.lock\n"
+            "@@ -1 +1 @@\n"
+            "-old\n"
+            "+new\n"
             "diff --git a/docs/old.md b/guides/new.md\n"
             "similarity index 100%\n"
             "rename from docs/old.md\n"
@@ -268,7 +274,7 @@ class IndivisibleOverflowG09Tests(unittest.TestCase):
             sorted(
                 fcov.path for fcov in plan.coverage.files if fcov.outcome == "reviewed"
             ),
-            ["docs/old.md", "guides/new.md", "src/legacy.py"],
+            ["Cargo.lock", "docs/old.md", "guides/new.md", "src/legacy.py"],
         )
 
         # Renamed file with an oversized hunk emits a single unit without alias double-counting.

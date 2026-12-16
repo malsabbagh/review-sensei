@@ -432,6 +432,54 @@ class PartialBatchProgressTests(unittest.TestCase):
                     self.assertIn("scope-expansion-pending", run.pending_reasons)
                     self.assertEqual(run.result.review_status, "partial")
 
+    def test_cargo_lock_only_batch_publishes_after_the_raw_hunk_is_reviewed(self):
+        self.single_stage = True
+        original = self.context(HEAD_A)
+        path = "src-tauri/Cargo.lock"
+        diff = (
+            f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+            '@@ -1,3 +1,3 @@\n name = "fixture"\n'
+            '-version = "1.0.0"\n+version = "1.0.1"\n'
+            f'-checksum = "{"a" * 64}"\n+checksum = "{"b" * 64}"\n'
+        )
+        batch = replace(
+            original.planned_batches[0],
+            diff_text=diff,
+            diff_sha256=canonical_sha256(diff),
+            prompt_bytes=len(diff.encode()),
+            paths=(path,),
+            primary_hunk_ids=(path,),
+            parent_hunk_ids=(path,),
+        )
+        inventory = (
+            {
+                "path": path,
+                "status": "modified",
+                "disposition": "text",
+                "hunk_ids": [path],
+            },
+        )
+        context = replace(
+            original,
+            service=ReviewService(
+                original.service.provider, stages=original.service.stages
+            ),
+            inventory=inventory,
+            inventory_sha256=canonical_sha256(inventory),
+            planned_batches=(batch,),
+            all_expected_hunk_ids=(path,),
+            combined_diff_sha256=canonical_sha256((diff,)),
+        )
+        out = self.run_pilot(
+            replace(self.config, fresh_analysis_context_loader=lambda: context)
+        )
+        self.assertEqual(out.status, "completed", out.diagnostic)
+        self.assertEqual(len(self.prompts), 1)
+        self.assertIn(diff, self.prompts[0])
+        self.assertEqual(len(self.checkpoints(BatchOutputRecord)), 1)
+        self.assertEqual(len(self.pr.reviews), 1)
+        self.assertEqual(self.pr.reviews[0]["commit_id"], HEAD_A)
+
     def test_funded_remaining_scope_finishes_once_inside_the_original_budget(self):
         out = self.run_pilot(self.config)
         self.assertEqual(out.status, "completed", out.diagnostic)

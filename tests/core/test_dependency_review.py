@@ -85,6 +85,87 @@ class Provider:
 
 
 class DependencyReviewTests(unittest.TestCase):
+    def test_cargo_lock_only_sends_the_original_version_and_checksum_hunk(self):
+        before = (
+            '[[package]]\nname = "fixture"\nversion = "1.2.3"\n'
+            'source = "registry+https://example.invalid/index"\n'
+            f'checksum = "{"a" * 64}"\n'
+        )
+        after = before.replace("1.2.3", "1.2.4").replace("a" * 64, "b" * 64)
+        for path in ("src-tauri/Cargo.lock", "generated/Cargo.lock"):
+            with self.subTest(path=path):
+                diff = patch(path, before, after)
+                provider = Provider()
+                result = ReviewService(provider).review(ReviewRequest(diff=diff))
+                self.assertEqual(result.review_status, "complete")
+                self.assertTrue(result.coverage.fully_reviewed)
+                self.assertEqual(len(result.coverage.hunks), 1)
+                self.assertEqual(result.coverage.hunks[0].outcome, "reviewed")
+                self.assertIn(diff, provider.requests[0].prompt)
+                self.assertEqual(
+                    dependency_review_note(analyze_diff(diff), max_bytes=4096), ""
+                )
+
+    def test_cargo_review_keeps_mixed_unsupported_paths_partial(self):
+        manifest = patch("Cargo.toml", 'name = "one"\n', 'name = "two"\n')
+        lock = patch("Cargo.lock", "version = 3\n", "version = 4\n")
+        other = patch("yarn.lock", "old\n", "new\n")
+        provider = Provider()
+        result = ReviewService(provider).review(
+            ReviewRequest(diff=manifest + lock + other)
+        )
+        covered = {entry.path: entry for entry in result.coverage.files}
+        self.assertEqual(result.review_status, "partial")
+        self.assertEqual(covered["Cargo.toml"].outcome, "reviewed")
+        self.assertEqual(covered["Cargo.lock"].outcome, "reviewed")
+        self.assertEqual(covered["yarn.lock"].reason, "lockfile-format")
+        self.assertIn(lock, provider.requests[0].prompt)
+
+    def test_cargo_rename_cannot_clear_an_unsupported_format_on_either_side(self):
+        for old, new in (("Cargo.lock", "yarn.lock"), ("yarn.lock", "Cargo.lock")):
+            plan = plan_change(patch(old, "old\n", "new\n", new_path=new))
+            self.assertFalse(plan.coverage.fully_reviewed)
+            self.assertEqual(
+                {entry.reason for entry in plan.coverage.files}, {"lockfile-format"}
+            )
+
+    def test_oversized_cargo_hunk_does_not_count_as_reviewed(self):
+        diff = patch(
+            "Cargo.lock", "version = 3\n", "version = 4\n# " + "b" * 2500 + "\n"
+        )
+        provider = Provider()
+        result = ReviewService(provider).review(
+            ReviewRequest(
+                diff=diff,
+                limits=ReviewLimits(max_diff_bytes=1000),
+                orchestrate_large_changes=True,
+            )
+        )
+        self.assertFalse(result.coverage.fully_reviewed)
+        self.assertEqual(result.coverage.files[0].reason, "too-large-hunk")
+        self.assertEqual(provider.requests, [])
+
+    def test_deleted_cargo_lockfile_reaches_the_provider_on_the_left(self):
+        diff = (
+            "diff --git a/Cargo.lock b/Cargo.lock\n"
+            "deleted file mode 100644\n--- a/Cargo.lock\n+++ /dev/null\n"
+            "@@ -1 +0,0 @@\n-version = 4\n"
+        )
+        provider = Provider()
+        result = ReviewService(provider).review(ReviewRequest(diff=diff))
+        self.assertTrue(result.coverage.fully_reviewed)
+        self.assertIn(diff, provider.requests[0].prompt)
+
+    def test_binary_cargo_lock_stays_unsupported(self):
+        binary = (
+            "diff --git a/Cargo.lock b/Cargo.lock\n"
+            "index 1111111..2222222 100644\n"
+            "Binary files a/Cargo.lock and b/Cargo.lock differ\n"
+        )
+        coverage = plan_change(binary).coverage
+        self.assertFalse(coverage.fully_reviewed)
+        self.assertEqual(coverage.files[0].reason, "binary")
+
     def test_npm_v2_v3_all_thirteen_hunks_are_really_sent_and_reviewed(self):
         for version in (2, 3):
             with self.subTest(version=version):
@@ -137,7 +218,6 @@ class DependencyReviewTests(unittest.TestCase):
         for name in (
             "yarn.lock",
             "pnpm-lock.yaml",
-            "Cargo.lock",
             "poetry.lock",
             "composer.lock",
             "go.sum",

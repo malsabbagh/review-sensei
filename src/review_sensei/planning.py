@@ -738,9 +738,9 @@ def _classify_file(
         return "unsupported", "incomplete-enumeration"
     if any(lockfile_kind(path) == "unsupported" for path in paths):
         return "unsupported", "lockfile-format"
-    # npm lockfiles are material review input, even below a generated directory.
-    # Keep the raw hunks rather than treating a derived summary as coverage.
-    if any(lockfile_kind(path) == "npm" for path in paths):
+    # Keep every raw hunk for supported lockfiles, even under generated paths.
+    # Only npm receives the optional JSON member annotations.
+    if any(lockfile_kind(path) in {"npm", "cargo"} for path in paths):
         return "reviewable", None
     if any(is_generated_path(path) for path in paths):
         return "excluded-by-policy", "generated"
