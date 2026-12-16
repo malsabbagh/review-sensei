@@ -178,6 +178,18 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
             return 1
         print("review-sensei: reason=invalid-input", file=sys.stderr)
         return REVIEW_EXIT_INCOMPLETE
+    if args.review_evidence is not None or args.evidence_request is not None:
+        from .review_evidence import run_evidence
+
+        try:
+            if hosted_hooks is not None:
+                raise ReviewInputError("typed evidence requires the local CLI")
+            return run_evidence(args, args_list)
+        except (OSError, ValueError, ReviewSenseiError, RecursionError):
+            _print_cli_error(
+                "review-sensei: reason=invalid-or-incomplete-review-evidence"
+            )
+            return REVIEW_EXIT_INCOMPLETE
     analysis_cleanup: Callable[[BaseException, bool], None] | None = None
     try:
         if args.version:

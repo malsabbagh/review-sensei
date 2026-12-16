@@ -48,6 +48,16 @@ def _parser(*, include_hosted: bool = False) -> argparse.ArgumentParser:
         help="Print the installed ReviewSensei version and exit",
     )
     parser.add_argument("--diff", type=Path, help="Path to a unified diff file")
+    parser.add_argument(
+        "--review-evidence",
+        type=Path,
+        help="Write private one-stage typed evidence to a new file (requires --evidence-request)",
+    )
+    parser.add_argument(
+        "--evidence-request",
+        type=Path,
+        help="Trusted frozen admission and snapshot for --review-evidence only",
+    )
     _add_work_recovery_arguments(parser)
     parser.add_argument(
         "--config",

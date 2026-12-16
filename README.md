@@ -190,6 +190,11 @@ is the validated `review-result` document containing `summary`, `comments`,
 `provider`, `model`, and `learning_proposals`; learning proposals are not
 stored or used automatically.
 
+Source builds also support an experimental [opt-in review evidence
+record](docs/protocol/review/v1/typed-cli.md) for a trusted local runner.
+It distinguishes an explicit empty typed finding list from a missing list.
+Ordinary reviews and GitHub approval do not use this route.
+
 The local `review-sensei` CLI uses these exit codes for scripts.
 
 | Code | Meaning |

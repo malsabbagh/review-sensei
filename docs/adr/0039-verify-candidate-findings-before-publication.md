@@ -129,3 +129,36 @@ package restores prior publication behavior with no stored-data migration.
   `confirmed` as a production default.
 - Enforce issue #36 run/budget limits on the verification pass.
 - Consider teaching review stages to emit candidate findings directly.
+
+## Proposed amendment: evidence from an explicit typed stage (2026-12-16)
+
+Tracking [#682](https://github.com/malsabbagh/review-sensei/issues/682).
+Owner/review: ReviewSensei maintainers. This proposal does not qualify a
+release, a live route, a GitHub App verdict, or an acceptance gate.
+
+The [producer boundary](../protocol/review/v1/producer-provenance.md)
+demonstrates why neither an empty list of legacy comments nor coverage
+alone proves intake. Add a paired CLI opt-in: `--evidence-request REQUEST`
+and `--review-evidence OUTPUT`. Admit one immutable full text diff, a
+bounded postimage snapshot supplied by a trusted runner, one correctness
+stage and a single provider call. No batches, added tools, retry, new
+endpoint, secondary model, repository reads or publication. Require a
+fresh invocation identity. Reject unsupported options rather than silently
+dropping a requested policy.
+
+Capture the explicit ordered candidate array at the native stage parser,
+before filtering or aggregation. A missing or invalid collection cannot
+authorize an empty result. Preserve the original JSON result, native run
+outcome, work coverage and separate verifier decisions; do not relabel
+legacy output. The private, versioned evidence document binds the
+admission, original digests and intended terminal status. It is not a
+signature: a trusted runner must independently pin the build and inputs,
+observe the process exit and retain the exact documents under that invocation.
+Do not trust a record presented by the provider or a different process.
+
+Test the installed CLI with synthetic empty, nonempty, malformed, incomplete,
+and substituted inputs; the consumer must demonstrate interrupted replay
+without redispatch. Roll back by disabling new opt-ins and preserving
+previous captures. Other stages, providers, work plans and promotion to
+live acceptance need separate qualification. No public stage format or
+existing protocol version changes.
