@@ -307,9 +307,13 @@ material dependency input. Every original hunk remains in the request; a
 bounded aid identifies visible dependency members with exact diff hashes and
 left/right line references. This is patch evidence, not a validated full
 dependency graph or an integrity/security audit of downloaded packages. The
-lockfile version and owning package may be unknown in isolated hunks. Other
-recognized lockfile formats currently report `unsupported` with reason
-`lockfile-format`; generated non-lockfile exclusions still report `generated`.
+lockfile version and owning package may be unknown in isolated hunks.
+
+For a text `Cargo.lock` change, the reviewer sees the original diff hunks,
+including any version, source and checksum lines in the patch. It does not
+parse the full Rust dependency graph or download crates to verify checksums.
+Other recognized lockfile formats report `unsupported` with reason
+`lockfile-format`. Generated non-lockfile exclusions still report `generated`.
 
 Validated partial results with explicit complete enumeration and evidence of
 some reviewed work can be checkpointed and published. Their findings and

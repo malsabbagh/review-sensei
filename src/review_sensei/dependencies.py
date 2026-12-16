@@ -17,7 +17,6 @@ OTHER_LOCKFILE_NAMES = frozenset(
     {
         "pnpm-lock.yaml",
         "yarn.lock",
-        "cargo.lock",
         "poetry.lock",
         "composer.lock",
         "go.sum",
@@ -59,6 +58,8 @@ def lockfile_kind(path: str) -> str | None:
     name = path.rsplit("/", 1)[-1].lower()
     if name in NPM_LOCKFILE_NAMES:
         return "npm"
+    if name == "cargo.lock":
+        return "cargo"
     if name in OTHER_LOCKFILE_NAMES:
         return "unsupported"
     return None

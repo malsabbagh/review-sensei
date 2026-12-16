@@ -32,8 +32,16 @@ the annotation is only a source aid. It cannot reconstruct a full package graph,
 pair unrelated old/new members, prove the owning package or lock version, or
 certify registry bytes. Compact, invalid, or unrecognized JSON remains raw
 review input. Annotation truncation never truncates the raw patch or creates
-coverage. Other recognized lock formats are explicitly unsupported; generated
-non-lockfiles retain their policy exclusions.
+coverage.
+
+Review text `Cargo.lock` hunks directly. A version and checksum update may be
+the only change in a dependency PR. Treating it as unsupported prevents a
+complete review even when the entire hunk fits in one request. The original
+diff is sufficient for the same text review as a manifest. Keep npm member
+annotations specific to npm. The review neither runs Cargo nor verifies
+registry bytes. Binary input, incomplete enumeration and unsupported formats
+on either side of a rename still prevent full coverage. Generated non-lockfiles
+retain their policy exclusions.
 
 Permit a validated `partial` result to checkpoint and publish only with explicit
 complete enumeration and evidence of reviewed work. Keep exact identity,
@@ -83,6 +91,11 @@ added to durable session state.
 
 ## Validation
 
+Cargo fixtures exercise a lockfile-only update, a mixed-format change,
+renames, binary input and delivery through the offline v6 runner. Check
+that the full original text reaches the fixture provider and that the
+published review binds to the expected commit.
+
 Synthetic npm v2/v3 fixtures reproduce fourteen total hunks, mixed generated
 and unsupported changes, source-bound evidence, rename/deletion handling,
 annotation limits, provider/chunk failure and complete-cache protection.
@@ -92,6 +105,10 @@ operational/review exits, partial outcomes and withheld approval/check status.
 Run repository source, coverage, schema, build and clean-wheel gates.
 
 ## Rollout and rollback
+
+Reverting Cargo classification returns future Cargo.lock changes to
+unsupported coverage. Existing evidence stays bound to the review that
+produced it. Reassess held changes through normal review recovery.
 
 Ship through the ordinary reviewed package/workflow release process. This PR
 does not move any runtime channel. Existing checkpoints retain their schemas.
