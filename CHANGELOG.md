@@ -2,9 +2,15 @@
 
 ## Unreleased
 
+## 0.9.5 - 2026-12-17
+
 - Add an opt-in, one-stage local CLI evidence record for independent
   capture of typed candidates, original coverage and verifier decisions.
   Ordinary reviews and GitHub publication are unchanged.
+
+## review-sensei-github 0.3.40 - 2026-12-17
+
+- Pin `review-sensei==0.9.5`.
 
 ## 0.9.4 - 2026-12-13
 
