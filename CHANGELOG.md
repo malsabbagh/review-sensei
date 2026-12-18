@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add `--direct-correctness` and `advanced.direct_correctness` for one optional
+  read of a small diff. Distinct validated findings enter the existing review
+  and remain subject to normal admission, coverage and exact-head checks.
+
 ## 0.9.5 - 2026-12-17
 
 - Add an opt-in, one-stage local CLI evidence record for independent

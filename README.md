@@ -260,6 +260,37 @@ The corpus also documents an exact standalone fixture-provider check. Use the
 pinned `fixture-v1` model when comparing the output to the off-by-one oracle;
 the normal CLI default is `qwen3.5:4b` in local mode.
 
+## Optional second read for small changes
+
+The normal review still runs all applicable lenses. To ask the same provider for
+one independent correctness read of a small, self-contained diff, run
+
+```bash
+review-sensei --diff pr.patch --direct-correctness --format json \
+  --output review.json --outcome outcome.json --exit-semantics review
+```
+
+The option defaults to off. For a trusted project configuration, use
+
+```yaml
+schema: 1
+advanced:
+  direct_correctness: true
+```
+
+An eligible review covers one text file in a single fresh request, with at most
+12,288 UTF-8 diff bytes, 120 added plus deleted lines and three hunks. Tighter
+limits win. The extra request contains the full diff and a short correctness
+prompt. It consumes the existing call and time budget. Larger changes, extra
+context, retries and partial coverage keep the normal review path.
+
+The second read can add findings to the same review. Normal policy may block on
+one, or require human adjudication. A clean reply never clears a lens finding
+or grants approval. Inspect `stage_summary["direct-correctness"]` in the outcome
+for additions, overlap, invalid responses or skipped work. The
+[admission and recovery rules](docs/adr/0153-supplemental-direct-correctness.md)
+explain the supported entry points and limits.
+
 ## Bounded review contract
 
 All diff text, paths, source comments, repository context, model output, and

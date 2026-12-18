@@ -157,3 +157,68 @@ class DirectCliTests(unittest.TestCase):
         self.assertEqual(p.calls, [])
         self.assertFalse(dest.exists())
         self.assertFalse(self.review.exists())
+
+    def test_same_head_local_session_skips_both_calls_on_replay(self):
+        args = (
+            "--direct-correctness",
+            "--repository",
+            "org/project",
+            "--pull-request",
+            "4",
+            "--base-sha",
+            "a" * 40,
+            "--head-sha",
+            "b" * 40,
+            "--session-ledger",
+            str(self.root / "ledger"),
+            "--review-mode",
+            "merge-focused",
+            "--local-session",
+        )
+        first, provider = self.run_cli(*args)
+        self.assertEqual((first, len(provider.calls)), (1, 2))
+        saved = self.review.read_bytes()
+        tx = json.loads(saved)["transaction"]
+        self.assertEqual((tx["base_sha"], tx["head_sha"]), ("a" * 40, "b" * 40))
+        second, replay = self.run_cli(*args)
+        self.assertEqual((second, len(replay.calls)), (2, 0))
+        self.assertEqual(self.review.read_bytes(), saved)
+        self.assertEqual(
+            json.loads(self.outcome.read_text())["diagnostic"], "already_published"
+        )
+
+    def test_high_signal_policy_still_adjudicates_a_direct_candidate(self):
+        self.config.write_text(
+            "schema: 1\nreview:\n  quality: high-signal\nadvanced:\n  direct_correctness: true\n  review_work:\n    mode: unified\n"
+        )
+        args = (
+            "--repository",
+            "org/project",
+            "--pull-request",
+            "4",
+            "--base-sha",
+            "a" * 40,
+            "--head-sha",
+            "b" * 40,
+            "--session-ledger",
+            str(self.root / "ledger"),
+            "--review-mode",
+            "merge-focused",
+            "--transaction",
+        )
+        code, p = self.run_cli(*args)
+        self.assertEqual((code, len(p.calls)), (2, 2))
+        result = json.loads(self.review.read_text())
+        self.assertEqual(len(result["comments"]), 1)
+        self.assertEqual(result["review_verdict"]["selected_admission"], "H")
+        self.assertEqual(
+            result["review_verdict"]["policy_digest"],
+            result["transaction"]["policy_digest"],
+        )
+        self.assertEqual(result["transaction"]["head_sha"], "b" * 40)
+        second, replay = self.run_cli(*args)
+        self.assertEqual((second, len(replay.calls)), (2, 0))
+        self.assertEqual(
+            json.loads(self.outcome.read_text())["diagnostic"],
+            "publication_recovery_required",
+        )

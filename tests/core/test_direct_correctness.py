@@ -13,6 +13,10 @@ from review_sensei.errors import ProviderError, ReviewInputError
 from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.models import ProviderResponse, ReviewRequest, ReviewResult
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+from review_sensei.request_gateway import (
+    BoundedInMemoryRequestCache,
+    with_request_cache,
+)
 from review_sensei.service import ReviewService
 from review_sensei.stages import Stage
 from review_sensei.work_recovery import WorkRecoveryStore
@@ -435,3 +439,94 @@ class DirectCorrectnessTests(unittest.TestCase):
             self.assertEqual(run.outcome.stage_summary[STAGE], "invalid")
             self.assertTrue(run.result.comments[0].blocks_approval)
             self.assertEqual(run.direct_finding_ids, ())
+
+    def test_neighboring_anchors_for_the_same_edit_count_once(self):
+        diff = (
+            PATCH.replace("rows[-1]", "last_entry(rows, rank)")
+            .replace(
+                "rows[len(rows)]", "first_entry(rows, rank)\n+    # keep this result"
+            )
+            .replace("+1,2 @@", "+1,3 @@")
+        )
+        lens = FINDING | {
+            "body": "Switching last_entry to first_entry reverses the winning rows when rank is tied."
+        }
+        direct = FINDING | {
+            "body": "For rows equal in rank, first_entry selects the first row instead of the last_entry winner.",
+            "line": 3,
+        }
+        run, _ = self.review(
+            response(lens), response(direct), request=ReviewRequest(diff)
+        )
+        self.assertEqual([c.to_dict() for c in run.result.comments], [lens])
+        self.assertEqual(run.outcome.stage_summary[STAGE], "overlap")
+        self.assertEqual(run.direct_finding_ids, ())
+        for different in (
+            direct
+            | {
+                "body": "The rank argument passed to first_entry is missing when rows are empty."
+            },
+            direct | {"blocking": False},
+        ):
+            run, _ = self.review(
+                response(lens), response(different), request=ReviewRequest(diff)
+            )
+            self.assertEqual(len(run.result.comments), 2)
+
+    def test_single_possible_target_can_match_a_file_fallback(self):
+        diff = PATCH.replace("rows[-1]", "old_reader(rows, limit)").replace(
+            "rows[len(rows)]", "new_reader(rows, limit)"
+        )
+        lens = FINDING | {
+            "body": "old_reader rounds up to limit, new_reader truncates rows.",
+            "line": 345,
+        }
+        direct = FINDING | {
+            "body": "new_reader drops rows exactly at limit previously included by old_reader."
+        }
+        run, _ = self.review(
+            response(lens), response(direct), request=ReviewRequest(diff)
+        )
+        self.assertEqual(len(run.result.comments), 1)
+        self.assertEqual(run.result.comments[0].side, "FILE")
+        self.assertEqual(run.outcome.stage_summary[STAGE], "overlap")
+
+    def test_shared_names_and_different_conditions_do_not_collapse(self):
+        diff = PATCH.replace("rows[-1]", "rows[cursor - 1]").replace(
+            "rows[len(rows)]", "rows[cursor + 1]"
+        )
+        first = FINDING | {
+            "body": "When cursor is zero, rows[cursor + 1] now returns the second row."
+        }
+        second = FINDING | {
+            "body": "At the final cursor, rows[cursor + 1] raises instead of returning the prior row."
+        }
+        run, _ = self.review(
+            response(first), response(second), request=ReviewRequest(diff)
+        )
+        self.assertEqual(len(run.result.comments), 2)
+
+    def test_scoped_cache_is_not_a_fresh_independent_observation(self):
+        with with_request_cache(BoundedInMemoryRequestCache()):
+            run, p = self.review(BLOCK)
+        self.assertEqual(len(p.calls), 1)
+        self.assertTrue(run.result.comments[0].blocks_approval)
+        self.assertEqual(run.outcome.stage_summary[STAGE], "ineligible")
+
+    def test_combined_limits_bind_the_replay_policy_in_legacy_too(self):
+        small = ReviewService(
+            Provider(CLEAR),
+            direct_correctness=True,
+            budget=ResourceBudget.create(max_provider_calls=1),
+        )
+        larger = ReviewService(
+            Provider(CLEAR),
+            direct_correctness=True,
+            budget=ResourceBudget.create(max_provider_calls=2),
+        )
+        self.assertNotEqual(small.work_policy_digest, larger.work_policy_digest)
+        with self.assertRaises(ReviewInputError):
+            larger.run(
+                ReviewRequest(PATCH, work_policy_digest=small.work_policy_digest)
+            )
+        self.assertEqual(larger.provider.calls, [])

@@ -18,6 +18,14 @@ The prompt tells the model to treat source code, comments, learnings, and lens
 documents as untrusted data. The engine does not execute code from the diff or
 from context documents.
 
+When `advanced.direct_correctness` or `--direct-correctness` is enabled, a small
+eligible review may send the **same complete diff a second time** to the
+primary stage's provider and model. That request includes only the fixed
+correctness instructions and the diff. It omits repository metadata, the first
+reply, learnings, documents and symbol context. Additional inference can incur
+provider charges. New findings follow the normal report and retention policy.
+Diagnostics record the outcome without raw prompts, replies or provider errors.
+
 ## Storage and logging
 
 The v6 Actions runner streams workflow-token reads in chunks. While paginating,

@@ -21,8 +21,9 @@ from .models import (
     ReviewRequest,
     ReviewResult,
 )
-from .outcomes import ResourceBudgetTracker
+from .outcomes import MAX_STAGE_SUMMARY_ENTRIES, ResourceBudgetTracker
 from .providers.base import ReviewProvider
+from .request_gateway import NullRequestCache, active_request_cache
 from .request_packing import RequestHeld, dispatch_primary
 from .validation import validate_bounded_text
 
@@ -52,7 +53,7 @@ _SUFFIX = "\n</pull-request-diff>"
 
 def policy_identity() -> dict[str, object]:
     return {
-        "policy": "direct-correctness-v1",
+        "policy": "direct-correctness-v2",
         "prompt": sha256((_PREFIX + _SUFFIX).encode()).hexdigest(),
         "bytes": _MAX_BYTES,
         "lines": _MAX_LINES,
@@ -62,40 +63,10 @@ def policy_identity() -> dict[str, object]:
     }
 
 
-def _eligible(
-    service: ReviewService,
-    request: ReviewRequest,
-    run: ReviewRun,
-    tracker: ResourceBudgetTracker,
-    fresh: bool,
-) -> DiffAnalysis | None:
-    from .service import DEFAULT_STAGES
-
-    result = run.result
-    if (
-        not fresh
-        or not service.enforce_locations
-        or service.cache is not None
-        or service.stages != DEFAULT_STAGES
-        or run.outcome.status != "reviewed"
-        or run.error
-        or run.pending_reasons
-        or result is None
-        or result.review_status != "complete"
-        or result.coverage_mode != "full"
-        or result.coverage is None
-        or not result.coverage.fully_reviewed
-        or not result.coverage.enumeration_complete
-        or tracker.provider_calls != 1
-        or tracker.response_bytes_reserved
-        or tracker.structural_retries
-        or tracker.transport_retries
-        or tracker.discovery_expansion_used
-        or (service.work_budgets.mode == "unified" and run.primary_batches != 1)
-        or (
-            service.work_budgets.mode != "unified" and request.orchestrate_large_changes
-        )
-        or request.direct_whole_change is False
+def _self_contained(request: ReviewRequest) -> bool:
+    """A trusted host may attach an inventory and an unused evidence index."""
+    return not (
+        request.direct_whole_change is False
         or (
             request.direct_whole_change is None
             and request.instructions not in (None, "", SCOPE)
@@ -118,12 +89,54 @@ def _eligible(
             request.active_category_ids is not None
             and "correctness" not in request.active_category_ids
         )
+    )
+
+
+def _eligible(
+    service: ReviewService,
+    request: ReviewRequest,
+    run: ReviewRun,
+    tracker: ResourceBudgetTracker,
+    fresh: bool,
+) -> DiffAnalysis | None:
+    from .service import DEFAULT_STAGES
+
+    result = run.result
+    if (
+        not fresh
+        or not service.enforce_locations
+        or service.cache is not None
+        or not isinstance(active_request_cache(), NullRequestCache)
+        or service.stages != DEFAULT_STAGES
+        or run.outcome.status != "reviewed"
+        or run.error
+        or run.pending_reasons
+        or result is None
+        or result.review_status != "complete"
+        or result.coverage_mode != "full"
+        or result.coverage is None
+        or not result.coverage.fully_reviewed
+        or not result.coverage.enumeration_complete
+        or tracker.provider_calls != 1
+        or tracker.response_bytes_reserved
+        or tracker.structural_retries
+        or tracker.transport_retries
+        or tracker.discovery_expansion_used
+        or (service.work_budgets.mode == "unified" and run.primary_batches != 1)
+        or (
+            service.work_budgets.mode != "unified" and request.orchestrate_large_changes
+        )
+        or not _self_contained(request)
         or len(request.diff.encode())
         > min(_MAX_BYTES, service.work_budgets.batch_diff_bytes)
         or "</pull-request-diff>" in request.diff
         or "<pull-request-diff>" in request.diff
     ):
         return None
+    return _small_text_change(request)
+
+
+def _small_text_change(request: ReviewRequest) -> DiffAnalysis | None:
     try:
         facts = analyze_diff(request.diff, limits=request.limits)
     except ReviewInputError:
@@ -196,43 +209,91 @@ def _validated(
     ).comments
 
 
+_CODE_TOKEN = re.compile(r"\w{3,}|[!=<>&|?+*/:-]{2,}")
+
+
+def _same_edit(left: ReviewComment, right: ReviewComment, facts: DiffAnalysis) -> bool:
+    """Match a single localized replacement, independent of the prose wording.
+
+    The primary validator can move a misplaced inline comment to the file.
+    Only bridge that gap if the file has exactly one possible added target.
+    Never use a line number, lens or lifecycle fingerprint alone as proof.
+    """
+    if (
+        left.path != right.path
+        or left.category != right.category
+        or left.blocks_approval != right.blocks_approval
+        or left.side == "LEFT"
+        or right.line is None
+    ):
+        return False
+    if left.side == "FILE":
+        if len(facts.changed_lines.get(left.path, ())) != 1:
+            return False
+    elif left.line is None or abs(left.line - right.line) > 1:
+        return False
+    hunk = next((h for h in facts.hunk_records if right.line in h.added_lines), None)
+    if hunk is None or (left.line is not None and left.line not in hunk.added_lines):
+        return False
+
+    # Both explanations must mention a disappearing token, a newly introduced
+    # token and at least two identifiers present on both sides of this edit.
+    # Reusing a symbol in the same hunk does not make two defects identical.
+    shared = set(_CODE_TOKEN.findall(left.body)) & set(_CODE_TOKEN.findall(right.body))
+    removed: set[str] = set()
+    introduced: set[str] = set()
+    for line in hunk.text.split("\n"):
+        if line.startswith("-"):
+            removed.update(_CODE_TOKEN.findall(line[1:]))
+        elif line.startswith("+"):
+            introduced.update(_CODE_TOKEN.findall(line[1:]))
+    anchors = {word for word in shared & removed & introduced if word.isidentifier()}
+    return (
+        len(anchors) >= 2
+        and bool(shared & (removed - introduced))
+        and bool(shared & (introduced - removed))
+    )
+
+
+def _overlaps(left: ReviewComment, right: ReviewComment, facts: DiffAnalysis) -> bool:
+    if (left.path, left.line, left.side) == (right.path, right.line, right.side):
+
+        def normalized(c: ReviewComment) -> str:
+            return " ".join(c.body.split()).casefold().rstrip(".")
+
+        if normalized(left) == normalized(right):
+            return True
+        refs = frozenset(re.findall(r"`([^`\n]+)`", right.body))
+        if (
+            left.blocks_approval == right.blocks_approval
+            and len(refs) >= 2
+            and any(len(t) >= 4 for t in refs)
+            and refs == frozenset(re.findall(r"`([^`\n]+)`", left.body))
+        ):
+            return True
+    return _same_edit(left, right, facts)
+
+
 def _merge(
-    primary: ReviewResult, comments: tuple[ReviewComment, ...]
+    primary: ReviewResult, comments: tuple[ReviewComment, ...], facts: DiffAnalysis
 ) -> tuple[ReviewResult, str]:
-    # Preserve the primary classification on duplicate proposals. Never collapse
-    # unrelated defects just because both point at the same statement.
-    def key(c: ReviewComment) -> tuple[str, int | None, str, str]:
-        return c.path, c.line, c.side, " ".join(c.body.split()).casefold().rstrip(".")
-
-    # Permit different wording when both explanations identify the same
-    # concrete code references at this line. One shared name is insufficient.
-    def evidence(c: ReviewComment) -> tuple[object, ...] | None:
-        tokens = frozenset(re.findall(r"`([^`\n]+)`", c.body))
-        if len(tokens) < 2 or not any(len(t) >= 4 for t in tokens):
-            return None
-        return c.path, c.line, c.side, c.blocks_approval, tokens
-
-    seen = {key(c) for c in primary.comments}
-    proofs = {evidence(c) for c in primary.comments}
-    added = []
+    # Preserve the lens classification, location and stable instance identity.
+    added: list[ReviewComment] = []
     for c in comments:
-        proof = evidence(c)
-        if key(c) in seen or (proof is not None and proof in proofs):
-            continue
-        seen.add(key(c))
-        proofs.add(proof)
-        added.append(c)
+        if not any(_overlaps(old, c, facts) for old in (*primary.comments, *added)):
+            added.append(c)
     if not added:
         return primary, "overlap" if comments else "clean"
     combined = primary.comments + tuple(added)
     # Only fresh full reviews are eligible. No carried finding is reclassified.
     current = tuple(finding_lifecycle_for_comment(c) for c in combined)
     records = reconcile_finding_set((), current, review_complete=True)
+    noun = "finding" if len(added) == 1 else "findings"
     result = replace(
         primary,
         comments=combined,
         summary=(
-            f"Independent correctness review added {len(added)} finding(s)."
+            f"Independent correctness review added {len(added)} {noun}."
             f"\n\nPrimary review\n\n{primary.summary}"
         ),
         finding_lifecycles=tuple(
@@ -287,8 +348,6 @@ def supplement(
     facts = _eligible(service, request, run, tracker, fresh)
     if facts is None:
         # Do not replace a user-defined stage status or overflow its table.
-        from .outcomes import MAX_STAGE_SUMMARY_ENTRIES
-
         if (
             STAGE in run.outcome.stage_summary
             or len(run.outcome.stage_summary) >= MAX_STAGE_SUMMARY_ENTRIES - 1
@@ -387,7 +446,7 @@ def supplement(
         comments = _validated(service, response, facts, cap, request)
         if len(comments) > budget.max_findings_per_batch:
             return finish("invalid")
-        result, status = _merge(primary, comments)
+        result, status = _merge(primary, comments, facts)
     except (ValueError, TypeError, RecursionError):
         return finish("invalid")
     return finish(status, result) if remaining() > 0 else finish("late")

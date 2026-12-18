@@ -126,6 +126,14 @@ and one original command read allowance.
 Optional original-context handoff requires POSIX ownership/mode enforcement; non-POSIX opt-in refuses before key access/storage, while unconfigured operation remains available. Require bounded reads, exact HMAC encoding and preservation of unauthenticated/malformed cache evidence during expiry pruning. No ACL qualification, writer authority, schema migration, budget expansion or historical settlement follows (ADR 0131; ADR 0135 stabilization addendum).
 References: [ADR 0131](adr/archive/0131-provenance-retention-representability-and-capacity-envelope.md) and [ADR 0135 stabilization addendum](adr/archive/0135-branch-state-lifecycle.md#g17-private-store-stabilization-on-pr-451).
 
+## Supplemental correctness review
+
+After complete primary coverage, `ReviewService.run` can admit one independent
+request on the same provider and shared tracker. Validated, distinct findings
+join the existing candidate set before decision and publication. The optional
+pass receives no coverage credit. V6 additionally verifies whole-change scope
+against the trusted inventory. See [ADR 0153](adr/0153-supplemental-direct-correctness.md).
+
 ## One-shot typed review evidence (opt-in)
 
 An independent local runner can select [one typed correctness
