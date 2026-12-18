@@ -59,6 +59,36 @@ UNCATALOGUED = "999.999.999"
 
 
 class BootstrapContracts(unittest.TestCase):
+    def test_comparison_rejects_crossed_targets_before_inspecting_a_release(self):
+        probe = Path(__file__).with_name("compare_review_wheels.py")
+        for target, installed in (
+            ("0.9.4", "0.9.5"),
+            ("0.9.5", "0.9.4"),
+            ("0.9.5", UNCATALOGUED),
+        ):
+            with self.subTest(target=target, installed=installed):
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-B",
+                        str(probe),
+                        "unused-release",
+                        "unused-wheels",
+                        installed,
+                        "--target",
+                        target,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(
+                    "installed version must match --target or a locked historical control",
+                    result.stderr,
+                )
+
     def test_checkout_profile_admits_its_exact_version_only(self):
         version = tomllib.loads((SOURCE_ROOT / "pyproject.toml").read_text())[
             "project"

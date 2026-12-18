@@ -27,7 +27,15 @@ matching repository, workflow, tag, commit and run. The core also matched
 [SHA256SUMS](https://github.com/malsabbagh/review-sensei/releases/download/v0.9.5/SHA256SUMS)
 and its GitHub build attestation.
 
-Each of the six fresh macOS arm64 installs passed `python -m pip check`.
+All six fresh installs on macOS 26.5.1 arm64 (25F80) passed `python -m pip check`.
+For each version we used `uv venv --offline --python X.Y ENV` with uv 0.10.10,
+cached runtime dependencies and pip 26.3.1. Neither setuptools nor wheel was
+installed. Both interpreters installed the same downloaded archive bytes by
+path, without rebuilding. Resolved interpreter executable SHA-256 values were
+
+- 3.11.15 `493ad32b1020ad9d3bb76e230451f694464d6723cc6c31ed26eb3d2634895a5c`
+- 3.14.6 `07919b0fbf82742c24420d7dcadbd459f61bc1feb638eca02b81dccab2daf4d5`
+
 Only the target included the hosted package. The probe checked local
 archive SHA-256, pip origin, signed Git package trees and installed members
 except rewritten RECORD. A changed ZIP comment alone failed the hash check.
@@ -87,10 +95,17 @@ from a full clone with a trusted release key. Set `lock` to
 to `22f452ee1e934cd95a8ac61278a4f54dbf48da32`. Run the four tag, archive and
 PyPI checks there against this lock. Replace the GitHub verification and
 installation loop with the following commands for each interpreter, using
-a new work directory each time. Use an unmodified release test tree.
+a new work directory each time. Keep the variables from that setup in the
+same shell. `work` is the absolute temporary root with `release`, `wheels`
+and `home`. `probe` is the absolute path to `tests/published_cli/compare_review_wheels.py`
+in the **checkout containing this receipt**, outside the signed release tree.
+Use an unmodified release test tree. The positional version is the installed
+wheel. It must match `--target` or be one of the two historical controls.
 
 ```sh
 set -eu
+: "${work:?set work during setup}" "${probe:?set probe during setup}"
+cd "$work"
 gh attestation verify wheels/review_sensei-0.9.5-*.whl -R malsabbagh/review-sensei \
   --signer-workflow malsabbagh/review-sensei/.github/workflows/release.yml \
   --source-ref refs/tags/v0.9.5 --source-digest 22f452ee1e934cd95a8ac61278a4f54dbf48da32 \

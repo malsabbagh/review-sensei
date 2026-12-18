@@ -302,13 +302,24 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("release", type=Path)
     parser.add_argument("wheels", type=Path)
-    parser.add_argument("version")
+    parser.add_argument(
+        "version", help="installed target or historical control (0.8.8, 0.9.0)"
+    )
     parser.add_argument("--target", choices=("0.9.4", "0.9.5"), default="0.9.4")
     args = parser.parse_args()
     release, wheels = args.release.resolve(), args.wheels.resolve()
     version, typed = args.version, args.target == "0.9.5"
     lock = json.loads((VALIDATION / f"review-{args.target}.lock.json").read_bytes())
     assert lock["core"]["version"] == args.target
+    # The historical wheels deliberately run against the target's frozen inputs.
+    # Never treat the other target or an arbitrary version as a control.
+    controls = {row["version"]: row for row in lock["comparison_only"]}
+    assert len(lock["comparison_only"]) == 2 and set(controls) == {"0.8.8", "0.9.0"}
+    if version != args.target and version not in controls:
+        parser.error(
+            "installed version must match --target or a locked historical control"
+        )
+    row = lock["core"] if version == args.target else controls[version]
     assert sys.prefix != sys.base_prefix
     assert not Path.cwd().resolve().is_relative_to(release)
     assert (
@@ -333,10 +344,8 @@ def main():
     import tests
 
     assert Path(tests.__file__).resolve() == release / "tests/__init__.py"
-    rows = {row["version"]: row for row in [lock["core"], *lock["comparison_only"]]}
-    check_install(rows[version], wheels, release, typed)
+    check_install(row, wheels, release, typed)
     # Same name, metadata, members and version; only the ZIP comment differs.
-    row = rows[version]
     with tempfile.TemporaryDirectory() as other:
         changed = Path(other) / row["filename"]
         changed.write_bytes((wheels / row["filename"]).read_bytes())
