@@ -10,6 +10,7 @@ import runpy
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from itertools import product
@@ -31,6 +32,7 @@ from qualify_published_cli import (
     HISTORICAL_PAIR,
     HISTORICAL_SUITES,
     HOSTED_MANIFEST,
+    SOURCE_ROOT,
     ReviewResourceContract,
     clean_environment,
     deadline_suite_options,
@@ -51,8 +53,25 @@ from qualify_published_cli import (
     main as qualify_main,
 )
 
+# Do not use the next patch number. A prepared release can acquire a
+# recognized source profile before its published regression lane runs.
+UNCATALOGUED = "999.999.999"
+
 
 class BootstrapContracts(unittest.TestCase):
+    def test_checkout_profile_admits_its_exact_version_only(self):
+        version = tomllib.loads((SOURCE_ROOT / "pyproject.toml").read_text())[
+            "project"
+        ]["version"]
+        for source in ("published", "called-source", "stable-published"):
+            with self.subTest(source=source):
+                self.assertEqual(
+                    expected_review_resources(version, wheel_source=source),
+                    ReviewResourceContract(64, 600, 1800, 4, 2),
+                )
+                with self.assertRaisesRegex(ValueError, "No review resource contract"):
+                    expected_review_resources(UNCATALOGUED, wheel_source=source)
+
     def test_review_resources_distinguish_same_version_wheels(self):
         for version, source, calls, default, ceiling, attempts, rejections in (
             (HISTORICAL_PAIR[0], "published", 32, 120, 600, 2, 1),
@@ -70,8 +89,8 @@ class BootstrapContracts(unittest.TestCase):
                     ),
                 )
         for version, source in (
-            ("0.9.5", "published"),
-            ("0.9.5", "called-source"),
+            (UNCATALOGUED, "published"),
+            (UNCATALOGUED, "called-source"),
             ("0.9.5", "signed-v6-baseline"),
             ("0.6.23", "called-source"),
             ("0.9.3", "other"),
@@ -196,7 +215,7 @@ class BootstrapContracts(unittest.TestCase):
                 ("0.9.3", "published", "1800", "requires a 600-second"),
                 ("0.6.23", "published", "900", "requires a 600-second"),
                 ("0.6.23", "called-source", "600", "No review resource contract"),
-                ("0.9.5", "published", "1800", "No review resource contract"),
+                (UNCATALOGUED, "published", "1800", "No review resource contract"),
             ):
                 with self.subTest(
                     suite=suite, version=version, source=source, ceiling=ceiling
@@ -294,7 +313,7 @@ class BootstrapContracts(unittest.TestCase):
                     [
                         "qualify_published_cli.py",
                         "--version",
-                        "0.9.5",
+                        UNCATALOGUED,
                         "--github-version",
                         "0.3.40",
                         "--output",
@@ -308,7 +327,8 @@ class BootstrapContracts(unittest.TestCase):
             install.assert_not_called()
             report = json.loads((output / "summary.json").read_text())
             self.assertIn(
-                "No review resource contract for published 0.9.5", report["error"]
+                f"No review resource contract for published {UNCATALOGUED}",
+                report["error"],
             )
             self.assertFalse((output / "environment").exists())
 
