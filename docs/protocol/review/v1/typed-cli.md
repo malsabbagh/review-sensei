@@ -1,6 +1,7 @@
-# Opt-in local evidence (experimental, from source)
+# Opt-in local evidence (experimental)
 
-The released 0.9.4 wheel does **not** have this option. This is a private
+The [published 0.9.5 core](../../../validation/review-0.9.5.md) supports this
+option. The 0.9.4 wheel lacks it. This is a private
 runner-to-CLI format, not an extension of the public review-result schema,
 a release qualification, or a way to import a review into Code. The existing
 protocol checker still holds independent CLI acceptance.
