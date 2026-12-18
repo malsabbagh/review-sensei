@@ -1,9 +1,9 @@
 {
   "schema_version": "2.0",
-  "last_updated": "2026-12-13",
+  "last_updated": "2026-12-17",
   "release_facts": {
-    "version": "0.9.4",
-    "tag": "v0.9.4",
+    "version": "0.9.5",
+    "tag": "v0.9.5",
     "python_package": "review-sensei",
     "npm_launcher": "@reviewsensei/cli",
     "npm_platform_packages": [
@@ -14,12 +14,6 @@
       "@reviewsensei/cli-win32-x64"
     ],
     "workflow_references": [
-      {
-        "name": "Reusable runner",
-        "path": ".github/workflows/review-sensei-run.yml",
-        "ref": "v5",
-        "notes": "Public setup-v5 callers pin this reusable workflow through the operator-managed v5 tag."
-      },
       {
         "name": "Reusable v6 runner",
         "path": ".github/workflows/review-sensei-v6.yml",
