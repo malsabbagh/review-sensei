@@ -737,6 +737,7 @@ def discover(
     actual_failure = False
     clean_limit_stop = False
     analysis_accounted = True
+    primary_batches = 0
     comment_stage = False
     context_diagnostics: list[dict[str, object]] = []
     overflow_details: list[PromptOverflowDetail] = []
@@ -1244,6 +1245,7 @@ def discover(
             continue
         if remaining_chunks is not None:
             remaining_chunks[stage.name] -= len(plan.batches)
+        primary_batches += len(plan.batches)
         execution = execute_plan(
             plan,
             provider=stage_provider,
@@ -1961,6 +1963,7 @@ def discover(
         context_admission=context_admission,
         pending_reasons=tuple(sorted(refusal_reasons)),
         analysis_accounted=analysis_accounted and coverage.enumeration_complete,
+        primary_batches=primary_batches if service.direct_correctness else None,
         bounded_stop=(
             status == "partial"
             and clean_limit_stop

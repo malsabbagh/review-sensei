@@ -306,6 +306,7 @@ def compute_trusted_policy_and_config_digests(
         None,
         decision=configuration.decision,
         generated_mirrors=configuration.advanced.generated_mirrors,
+        direct_correctness=configuration.advanced.direct_correctness,
     )
     resolved_stages = (
         stages

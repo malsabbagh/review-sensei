@@ -230,6 +230,7 @@ def _local_session_replay_context(args: argparse.Namespace) -> str:
         "stages_dir",
         "enable_symbol_context",
         "orchestrate_large_changes",
+        "direct_correctness",
     ):
         value = getattr(args, key, None)
         if value is not None and value is not False and value != "":

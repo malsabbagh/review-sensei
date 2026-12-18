@@ -392,6 +392,7 @@ def prepare_v6_fresh_analysis_context(
         .default_decision_registry()
         .create(real_decision, os.environ),
         generated_mirrors=configuration.advanced.generated_mirrors,
+        direct_correctness=configuration.advanced.direct_correctness,
     )
 
     effective_work_budget: EffectiveWorkBudget = (
@@ -1270,8 +1271,30 @@ def execute_v6_batch(
         prior_head_sha=context.prior_head_sha,
     )
     source_digest = hashlib.sha256(batch.diff_text.encode("utf-8")).hexdigest()
+    # A single file in a host batch is not necessarily a single-file PR.
+    # Only admit the original full text inventory, with no prior/rescan scope.
+    direct_scope = None
+    if getattr(context.service, "direct_correctness", False):
+        direct_scope = (
+            context.planned_batches == (batch,)
+            and len(context.inventory) == 1
+            and context.inventory[0].get("disposition") == "text"
+            and not context.non_text_changes
+            and all(
+                parts == (parent,)
+                for parent, parts in context.sub_hunks_by_parent.items()
+            )
+            and not context.prior_head_sha
+            and not context.prior_findings
+            and not context.incremental_changed_paths
+            and not context.instructions
+            and not batch.alias_paths
+            and batch.primary_hunk_ids == context.all_expected_hunk_ids
+            and source_digest == batch.diff_sha256
+        )
     req = ReviewRequest(
         diff=batch.diff_text,
+        direct_whole_change=direct_scope,
         targeted_diff_evidence=context.targeted_diff_evidence,
         repository=f"{context.owner}/{context.repo}",
         pull_request_number=context.pull_request,

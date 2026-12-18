@@ -494,6 +494,10 @@ class ReviewRun:
     # Ephemeral primary snapshot only for an explicit post-finalization shadow
     # replay. It is not serialized into real output, checkpoints or publication.
     shadow_primary: ReviewResult | None = None
+    # Runtime only. A cached batch can finish without a fresh provider call.
+    primary_batches: int | None = None
+    # Runtime-only instance digests before any downstream decision or filtering.
+    direct_finding_ids: tuple[str, ...] = ()
 
 
 def same_admitted_primary(primary: ReviewResult, admitted: ReviewResult) -> bool:
@@ -532,9 +536,30 @@ def review_work_policy_digest(
     *,
     decision: DecisionConfiguration | None = None,
     generated_mirrors: Sequence[GeneratedMirrorRule] = (),
+    direct_correctness: bool = False,
 ) -> str | None:
     """Compute review configuration identity without constructing a provider."""
 
+    if direct_correctness:
+        from .direct_correctness import policy_identity
+        from .evidence import evidence_digest
+
+        return evidence_digest(
+            {
+                "primary": review_work_policy_digest(
+                    work_budgets,
+                    budget,
+                    capabilities,
+                    decision=decision,
+                    generated_mirrors=generated_mirrors,
+                ),
+                "supplement": policy_identity(),
+                # Legacy work normally has no digest. Bind all supplemental limits.
+                "work": asdict(work_budgets),
+                "resource": asdict(budget),
+                "capabilities": asdict(capabilities) if capabilities else None,
+            }
+        )
     if decision is not None and decision.verdict_mode == "shadow":
         decision = decision.legacy_configuration()
     if decision is not None and decision.enabled:
@@ -587,6 +612,7 @@ class ReviewService:
             self.capabilities,
             decision=self.decision_configuration,
             generated_mirrors=self.generated_mirrors,
+            direct_correctness=self.direct_correctness,
         )
 
     def __init__(
@@ -603,7 +629,11 @@ class ReviewService:
         decision_provider: ReviewDecisionProvider | None = None,
         decision_configuration: DecisionConfiguration | None = None,
         generated_mirrors: Sequence[GeneratedMirrorRule] = (),
+        direct_correctness: bool = False,
     ) -> None:
+        if type(direct_correctness) is not bool:
+            raise ReviewInputError("direct_correctness must be a boolean")
+        self.direct_correctness = direct_correctness
         self.decision_configuration = decision_configuration or DecisionConfiguration()
         self.decision_provider = decision_provider
         if self.decision_configuration.enabled and (
@@ -741,7 +771,11 @@ class ReviewService:
             if not isinstance(stage_model, str) or not stage_model.strip():
                 return None
             bindings[stage.name] = (selected.name, stage_model)
-        if self.work_budgets.mode == "unified" or self.decision_configuration.enabled:
+        if (
+            self.direct_correctness
+            or self.work_budgets.mode == "unified"
+            or self.decision_configuration.enabled
+        ):
             if request.work_policy_digest not in {None, self.work_policy_digest}:
                 raise ReviewInputError("review request work policy identity is invalid")
             request = replace(request, work_policy_digest=self.work_policy_digest)
@@ -780,6 +814,8 @@ class ReviewService:
         # Bind host-provided evidence on continuation while preserving legacy empty scopes.
         if not request.discovery_hunk_record_digests:
             scope_request.pop("discovery_hunk_record_digests")
+        if request.direct_whole_change is None:
+            scope_request.pop("direct_whole_change")
         if request.decision_whole_diff_paths is None:
             scope_request.pop("decision_whole_diff_paths")
         return evidence_digest(
@@ -875,7 +911,9 @@ class ReviewService:
         )
         return _remember_result_work_policy(
             updated,
-            self.work_policy_digest if self.work_budgets.mode == "unified" else None,
+            self.work_policy_digest
+            if self.direct_correctness or self.work_budgets.mode == "unified"
+            else None,
         )
 
     @staticmethod
@@ -1352,7 +1390,7 @@ class ReviewService:
         )
         collect_shadow = kwargs.pop("collect_shadow_snapshot", False)
         admit_primary = kwargs.pop("decision_admit_primary", None)
-        if not self.decision_configuration.enabled:
+        if not self.decision_configuration.enabled and not self.direct_correctness:
             return self._run_analysis(request, **kwargs)
         from .review_decision import run_decisions
 
@@ -1365,7 +1403,24 @@ class ReviewService:
             )
             kwargs["tracker"] = tracker
         run = self._run_analysis(request, **kwargs)
-        if run.result is None:
+        if self.direct_correctness and run.result is not None:
+            from .direct_correctness import supplement
+
+            run = supplement(
+                self,
+                request,
+                run,
+                tracker=tracker,
+                provider=kwargs.get("provider_override") or self.provider,
+                fresh=kwargs.get("incremental") is None
+                and kwargs.get("prior_partial") is None
+                and kwargs.get("work_recovery") is None
+                and kwargs.get("attach_change_coverage", True),
+                wall_clock_ms=wall_clock_ms,
+                outer_deadline_ms=outer_deadline_ms,
+            )
+            self._provider_calls = tracker.provider_calls
+        if run.result is None or not self.decision_configuration.enabled:
             return run
         assert self.decision_provider is not None
         snapshot_request = replace(
@@ -1470,7 +1525,11 @@ class ReviewService:
         mismatched key before change orchestration or any provider/cache work.
         """
 
-        if self.work_budgets.mode == "unified" or self.decision_configuration.enabled:
+        if (
+            self.direct_correctness
+            or self.work_budgets.mode == "unified"
+            or self.decision_configuration.enabled
+        ):
             if (
                 request.work_policy_digest is not None
                 and request.work_policy_digest != self.work_policy_digest
@@ -2294,6 +2353,7 @@ class ReviewService:
         bounded_stop: bool = False,
         pending_reasons: tuple[str, ...] = (),
         analysis_accounted: bool = False,
+        primary_batches: int | None = None,
     ) -> ReviewRun:
         return ReviewRun(
             RunOutcome(
@@ -2315,6 +2375,7 @@ class ReviewService:
             bounded_stop_execution=tracker.execution_identity if bounded_stop else None,
             pending_reasons=pending_reasons,
             analysis_accounted=analysis_accounted,
+            primary_batches=primary_batches,
         )
 
     def _coverage_decision(
@@ -2477,7 +2538,9 @@ class ReviewService:
             )
         return _remember_result_work_policy(
             result,
-            self.work_policy_digest if self.work_budgets.mode == "unified" else None,
+            self.work_policy_digest
+            if self.direct_correctness or self.work_budgets.mode == "unified"
+            else None,
         )
 
     def admit_legacy_batch(

@@ -550,7 +550,16 @@ class ReviewRequest:
         default=None, repr=False
     )
 
+    # Hosts reviewing a batch explicitly attest whether it is the entire change.
+    # None is reserved for ordinary unbatched input.
+    direct_whole_change: bool | None = None
+
     def __post_init__(self) -> None:
+        if (
+            self.direct_whole_change is not None
+            and type(self.direct_whole_change) is not bool
+        ):
+            raise ReviewInputError("direct review scope must be a boolean")
         if self.targeted_diff_evidence is not None and (
             not isinstance(self.targeted_diff_evidence, TargetedDiffEvidence)
             or self.targeted_diff_evidence.snapshot

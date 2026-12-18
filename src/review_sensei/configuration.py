@@ -130,6 +130,7 @@ ADVANCED_FIELDS = (
     "large_changes",
     "resources",
     "review_work",
+    "direct_correctness",
     "generated_mirrors",
 )
 GENERATED_MIRROR_RULE_FIELDS = (
@@ -533,6 +534,7 @@ class AdvancedSection:
     resources: ResourceSection = field(default_factory=ResourceSection)
     review_work: ReviewWorkBudgets = field(default_factory=ReviewWorkBudgets)
     generated_mirrors: tuple[GeneratedMirrorRule, ...] = ()
+    direct_correctness: bool = False
 
     def apply_review_budget(self, budget: ResourceBudget) -> ResourceBudget:
         """Apply the unified call cap and whole-review deadline to a budget."""
@@ -1367,6 +1369,12 @@ def _build_advanced(
         ),
         review_work=_build_review_work(
             mapping.get("review_work"), lines, source=source, fail=fail
+        ),
+        direct_correctness=_bool_field(
+            mapping.get("direct_correctness"),
+            "advanced.direct_correctness",
+            False,
+            fail=fail,
         ),
         generated_mirrors=_build_generated_mirrors(
             mapping.get("generated_mirrors"), lines, source=source, fail=fail
@@ -3213,6 +3221,8 @@ def _advanced_rows(configuration: ProductConfiguration) -> list[str]:
             "resources.review_deadline_seconds: "
             f"{advanced.resources.review_deadline_seconds}"
         )
+    if configuration.is_declared("advanced.direct_correctness"):
+        rows.append(f"direct_correctness: {str(advanced.direct_correctness).lower()}")
     for field_name in REVIEW_WORK_FIELDS:
         if configuration.is_declared(f"advanced.review_work.{field_name}"):
             rows.append(

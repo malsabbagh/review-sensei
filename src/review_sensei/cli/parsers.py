@@ -190,6 +190,11 @@ def _parser(*, include_hosted: bool = False) -> argparse.ArgumentParser:
         help="Maximum relationship depth for symbol-aware context (default: 1)",
     )
     parser.add_argument(
+        "--direct-correctness",
+        action="store_true",
+        help="After a complete small review, allow one independent correctness call within the existing budget",
+    )
+    parser.add_argument(
         "--orchestrate-large-changes",
         action="store_true",
         help=(

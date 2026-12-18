@@ -274,11 +274,27 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
             raise ReviewInputError(
                 "a local-only review profile cannot enable remote decisions"
             )
+        direct_correctness = (
+            args.direct_correctness or work_configuration.advanced.direct_correctness
+        )
         work_budgets = work_configuration.advanced.review_work
         work_recovery = _work_recovery_from_cli(args, work_configuration)
         resource_budget = _facade()._configured_resource_budget(
             _facade().ResourceBudget.for_limits(limits), work_configuration
         )
+        # Legacy analyses normally use the CLI budget. A lower explicit
+        # repository limit must never buy a supplemental dispatch.
+        if (
+            direct_correctness
+            and work_configuration.advanced.resources.max_provider_calls is not None
+        ):
+            resource_budget = replace(
+                resource_budget,
+                max_provider_calls=min(
+                    resource_budget.max_provider_calls,
+                    work_configuration.advanced.resources.max_provider_calls,
+                ),
+            )
         orchestrate = (
             bool(getattr(args, "orchestrate_large_changes", False))
             or work_budgets.mode == "unified"
@@ -663,6 +679,7 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
             .default_decision_registry()
             .create(work_configuration.decision, os.environ),
             generated_mirrors=work_configuration.advanced.generated_mirrors,
+            direct_correctness=direct_correctness,
         )
         context_root = args.context_root or args.learning_root
         context_store = (
