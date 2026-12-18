@@ -1,0 +1,66 @@
+{
+  "schema_version": "1.0",
+  "repository": "malsabbagh/review-sensei",
+  "signing_fingerprint": "7103C254A79FA3DD6212386A7394FB081CB4D98A",
+  "release_base": "40916777ed718767f8afc06a51efb42d455f888a",
+  "core": {
+    "name": "review-sensei",
+    "version": "0.9.5",
+    "filename": "review_sensei-0.9.5-py3-none-any.whl",
+    "sha256": "c3c32333d2b601dc58c45f4123a0400b887cf2e407b8ddca1fa9447bad907e62",
+    "tag": "v0.9.5",
+    "tag_object": "63d9478a68b6b66f8d604f5c9228ac16c860eb64",
+    "commit": "22f452ee1e934cd95a8ac61278a4f54dbf48da32",
+    "publish_run": "50099605914/attempts/1"
+  },
+  "hosted": {
+    "name": "review-sensei-github",
+    "version": "0.3.40",
+    "filename": "review_sensei_github-0.3.40-py3-none-any.whl",
+    "sha256": "f93272123f77a63e67628e719eb71efb12a62babe12bdded930930fc859f5cdf",
+    "tag": "github-v0.3.40",
+    "tag_object": "42fec412336cefc3957761c8016784f8af3f4ddc",
+    "commit": "22f452ee1e934cd95a8ac61278a4f54dbf48da32",
+    "publish_run": "50099614863/attempts/1"
+  },
+  "comparison_only": [
+    {
+      "name": "review-sensei",
+      "version": "0.8.8",
+      "filename": "review_sensei-0.8.8-py3-none-any.whl",
+      "sha256": "34337c4da835f794914915aeb2a0b4521f05d4ab13120452ee6ee4e43dbbf1b0",
+      "tag": "v0.8.8",
+      "tag_object": "dec3f25493b5edca6ae2f5abec43c5f60c93996b",
+      "commit": "a69fb60915f9d3046fcbb1a4b8dc796f2e9e57ea",
+      "publish_run": "39571284523/attempts/2"
+    },
+    {
+      "name": "review-sensei",
+      "version": "0.9.0",
+      "filename": "review_sensei-0.9.0-py3-none-any.whl",
+      "sha256": "3ed3683b5daf012a2880fb6a94df2895390e69be17d0d820f08b2742ca8b19f4",
+      "tag": "v0.9.0",
+      "tag_object": "41fd3c75712ec156914baf9c529a8dad6703e9b0",
+      "commit": "b8bf8668407263e9ceff67572c7ea271c90e5d73",
+      "publish_run": "46129717088/attempts/1"
+    }
+  ],
+  "fixture_sha256": {
+    "candidate.patch": "4df4288ffcdcfc41a78da47946dbcc1647f3a6d9c7f48c5408b9f1125a413eeb",
+    "clean.json": "75f0e28cdc87a28a22da61db47a76587b5f06008a16a8fde820310de0c496528",
+    "blocking.json": "cf3ec8db2d2e78a194da19ad3a3a5a3c6e2b0969a837076276d28146baa62c41",
+    "partial.patch": "0b53826cda3603915d935a8e099d56d0c6d3b882832c177f0ea718dcb4e6edd9",
+    "config.yml": "69a63652bbf38cdfd6b9abd12b928dbaf80960689074397a2a8603c4a3c35845",
+    "ordinary-text.patch": "be23179030b3076d359f64ac5e77d6fa21439597e3610a728251e80cfff19727",
+    "diff-inventory.json": "5b713fbffcc324824eb168b0960fd858c5c4ff3a4771660223ea829d26a65497",
+    "github/test_v6_installed_provider_matrix.py": "ba611042ba263c299bc1baed16412098d8b7eadf3d69da8ba81612433256fb81",
+    "github/test_review_verdict.py": "827d4fb297d4871cb0d594baec87ed4a5ba7fa7112b41203cd6e45b771a29c82",
+    "core/test_plan_diff_inventory.py": "360d9e5f47c08480fdf567e22371869e986b5b84dc6b717cdf600ff282255d9a",
+    "qualification/test_cli_review_evidence.py": "7f09793461cc76450f7bfc985a25e5eb48186254e20fc10590b3c10e12696683",
+    "fixtures/review-correspondence/v1/candidate.patch": "b4e915bf7069f5007b055cb0728b08edba6dab87a2fa9c29840c28d0aec16820",
+    "fixtures/review-correspondence/v1/candidate.json": "5f297551a5e8cb26861f12247b95ad977ba5e86ab2afeb6c9e12d14029d168ae",
+    "fixtures/review-protocol/v1/snapshot.json": "a886d2162e37933a641198ecb172f3b1c1bb56f1ccba79c53c9b1ef284d4dd9d",
+    "fixtures/review-protocol/v1/finding/finding-1.json": "b2cf3bce1450adeb03c0bed94663b48322a2e80de018088afea3ecf733e1a4ce",
+    "fixtures/review-protocol/v1/finding/verification-1.json": "3a98f5855128dfc6c6ca2c6589333297c351b914d46d980c69cce0b60d84b9c0"
+  }
+}

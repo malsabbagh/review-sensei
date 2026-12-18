@@ -1,9 +1,10 @@
 """Reproduce the offline #680 observations; not a production admission function.
 
-Use a separate clean environment per version. See docs/validation/review-0.9.4.md.
+Use a separate clean environment per version. See docs/validation/.
 Only the verified release tree supplies Python test helpers, never runtime code.
 """
 
+import argparse
 import hashlib
 import importlib.metadata
 import json
@@ -16,11 +17,7 @@ import unittest
 from pathlib import Path
 from zipfile import ZipFile
 
-LOCK = json.loads(
-    (
-        Path(__file__).resolve().parents[2] / "docs/validation/review-0.9.4.lock.json"
-    ).read_bytes()
-)
+VALIDATION = Path(__file__).resolve().parents[2] / "docs/validation"
 BASE, HEAD = "a" * 40, "b" * 40
 CLI = Path(sys.executable).parent / "review-sensei"
 # Run the installed console script, not an imported approximation of main.
@@ -49,8 +46,13 @@ def digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def check_install(row, wheelhouse, release):
-    from tests.v6_qualification_transport import _verify_candidate_source
+def check_install(row, wheelhouse, release, typed):
+    if typed:
+        from tests.qualification.v6_qualification_transport import (
+            _verify_candidate_source,
+        )
+    else:
+        from tests.v6_qualification_transport import _verify_candidate_source
 
     from tests.published_cli.v6_workflow_smoke import installed_digest
 
@@ -73,20 +75,30 @@ def check_install(row, wheelhouse, release):
     print(name, dist.version, row["sha256"], executable, origin)
 
 
-def matrix():
-    from tests import test_review_verdict, test_v6_installed_provider_matrix
+def matrix(typed):
+    if typed:
+        from tests.core import test_plan_diff_inventory
+        from tests.github import test_review_verdict, test_v6_installed_provider_matrix
+        from tests.qualification import test_cli_review_evidence
 
-    for module, total in (
-        (test_v6_installed_provider_matrix, 16),
-        (test_review_verdict, 22),
-    ):
+        suites = (
+            (test_v6_installed_provider_matrix, 16),
+            (test_review_verdict, 16),
+            (test_plan_diff_inventory, 9),
+            (test_cli_review_evidence, 13),
+        )
+    else:
+        from tests import test_review_verdict, test_v6_installed_provider_matrix
+
+        suites = ((test_v6_installed_provider_matrix, 16), (test_review_verdict, 22))
+    for module, total in suites:
         suite = unittest.defaultTestLoader.loadTestsFromModule(module)
         result = unittest.TextTestRunner(verbosity=2).run(suite)
         assert result.wasSuccessful() and result.testsRun == total
         assert not result.skipped and not result.expectedFailures
 
 
-def fixtures(release):
+def fixtures(release, lock, typed):
     root = release / "tests/fixtures"
     files = {
         "candidate.patch": (
@@ -102,11 +114,25 @@ def fixtures(release):
         "diff-inventory.json": (
             root / "schemas/golden/diff-inventory.json"
         ).read_bytes(),
-        "test_v6_installed_provider_matrix.py": (
-            release / "tests/test_v6_installed_provider_matrix.py"
-        ).read_bytes(),
     }
-    assert {k: digest(v) for k, v in files.items()} == LOCK["fixture_sha256"]
+    paths = (
+        (
+            "github/test_v6_installed_provider_matrix.py",
+            "github/test_review_verdict.py",
+            "core/test_plan_diff_inventory.py",
+            "qualification/test_cli_review_evidence.py",
+            "fixtures/review-correspondence/v1/candidate.patch",
+            "fixtures/review-correspondence/v1/candidate.json",
+            "fixtures/review-protocol/v1/snapshot.json",
+            "fixtures/review-protocol/v1/finding/finding-1.json",
+            "fixtures/review-protocol/v1/finding/verification-1.json",
+        )
+        if typed
+        else ("test_v6_installed_provider_matrix.py",)
+    )
+    for path in paths:
+        files[path] = (release / "tests" / path).read_bytes()
+    assert {k: digest(v) for k, v in files.items()} == lock["fixture_sha256"]
     return files
 
 
@@ -122,9 +148,8 @@ def invoke(wd, args, code, case="normal"):
     return proc
 
 
-def check_plan(wd, version, golden):
+def check_plan(wd, current, golden):
     plan = ["plan", "--diff", "candidate.patch", "--json"]
-    current = version == LOCK["core"]["version"]
     if golden is not None:
         inventory = invoke(wd, plan + ["--diff-inventory-only"], 0 if current else 2)
         if current:
@@ -158,7 +183,8 @@ def check_plan(wd, version, golden):
     print("qualified plan:", model)
 
 
-def check_cli(wd, data, case, version):
+def check_cli(wd, data, case, version, lock):
+    current = version == lock["core"]["version"]
     from review_sensei.schemas import validate_public_document
 
     patch = {"partial": "partial.patch", "complex": "ordinary-text.patch"}.get(
@@ -171,9 +197,9 @@ def check_cli(wd, data, case, version):
         data["blocking.json" if case == "blocking" else "clean.json"]
     )
     if case == "complex":
-        check_plan(wd, version, json.loads(data["diff-inventory.json"]))
+        check_plan(wd, current, json.loads(data["diff-inventory.json"]))
     if case == "clean":
-        check_plan(wd, version, None)
+        check_plan(wd, current, None)
     args = [
         *"--diff candidate.patch --config config.yml".split(),
         "--base-sha",
@@ -208,11 +234,7 @@ def check_cli(wd, data, case, version):
     assert (o["base_sha"], o["head_sha"]) == (BASE, HEAD)
     print(case, code, o["status"], o["diagnostic"], o["provider_calls"])
     if case == "timeout":
-        expected = (
-            (1, "output_budget")
-            if version == "0.9.4"
-            else (3, "transport_retry_exhausted")
-        )
+        expected = (1, "output_budget") if current else (3, "transport_retry_exhausted")
         assert (o["provider_calls"], o["diagnostic"]) == expected
         assert o["status"] == "budget_exhausted" and not result.exists()
         return
@@ -263,7 +285,7 @@ def check_cli(wd, data, case, version):
             return (
                 result.is_file()
                 and o["head_sha"] == head
-                and digest(raw) == LOCK["fixture_sha256"][patch]
+                and digest(raw) == lock["fixture_sha256"][patch]
             )
 
         assert matches(HEAD, data[patch])
@@ -275,24 +297,30 @@ def check_cli(wd, data, case, version):
 
 
 def main():
-    if not sys.flags.isolated or sys.flags.optimize or len(sys.argv) != 4:
-        raise SystemExit(
-            "python -I -B compare_review_wheels.py RELEASE_TREE WHEELHOUSE CORE_VERSION"
-        )
-    release, wheels = map(lambda x: Path(x).resolve(), sys.argv[1:3])
-    version = sys.argv[3]
+    if not sys.flags.isolated or sys.flags.optimize:
+        raise SystemExit("run with python -I -B and assertions enabled")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("release", type=Path)
+    parser.add_argument("wheels", type=Path)
+    parser.add_argument("version")
+    parser.add_argument("--target", choices=("0.9.4", "0.9.5"), default="0.9.4")
+    args = parser.parse_args()
+    release, wheels = args.release.resolve(), args.wheels.resolve()
+    version, typed = args.version, args.target == "0.9.5"
+    lock = json.loads((VALIDATION / f"review-{args.target}.lock.json").read_bytes())
+    assert lock["core"]["version"] == args.target
     assert sys.prefix != sys.base_prefix
     assert not Path.cwd().resolve().is_relative_to(release)
     assert (
         subprocess.check_output(["git", "-C", release, "rev-parse", "HEAD"])
         .decode()
         .strip()
-        == LOCK["core"]["commit"]
+        == lock["core"]["commit"]
     )
     assert not subprocess.check_output(
-        ["git", "-C", release, "status", "--porcelain", "--", "tests"]
+        ["git", "-C", release, "status", "--porcelain", "--ignored", "--", "tests"]
     )
-    data = fixtures(release)
+    data = fixtures(release, lock, typed)
     assert CLI.resolve(strict=True).is_relative_to(Path(sys.prefix).resolve())
     print(platform.system(), platform.machine(), platform.python_version())
 
@@ -305,8 +333,8 @@ def main():
     import tests
 
     assert Path(tests.__file__).resolve() == release / "tests/__init__.py"
-    rows = {row["version"]: row for row in [LOCK["core"], *LOCK["comparison_only"]]}
-    check_install(rows[version], wheels, release)
+    rows = {row["version"]: row for row in [lock["core"], *lock["comparison_only"]]}
+    check_install(rows[version], wheels, release, typed)
     # Same name, metadata, members and version; only the ZIP comment differs.
     row = rows[version]
     with tempfile.TemporaryDirectory() as other:
@@ -315,24 +343,24 @@ def main():
         with ZipFile(changed, "a") as archive:
             archive.comment = b"different distribution"
         try:
-            check_install(row, Path(other), release)
+            check_install(row, Path(other), release, typed)
         except ValueError as exc:
             assert "wheel digest does not match" in str(exc)
         else:
             raise AssertionError("same-version replacement accepted")
-    if version == LOCK["core"]["version"]:
-        check_install(LOCK["hosted"], wheels, release)
+    if version == lock["core"]["version"]:
+        check_install(lock["hosted"], wheels, release, typed)
         assert "review-sensei==" + version in importlib.metadata.requires(
             "review-sensei-github"
         )
-        matrix()
+        matrix(typed)
     else:
         assert not (CLI.parent / "review-sensei-github").exists()
     with tempfile.TemporaryDirectory() as directory:
         wd = Path(directory)
         assert invoke(wd, ["--version"], 0).stdout.decode().strip() == version
         for case in ["clean", "blocking", "partial", "timeout", "complex"]:
-            check_cli(wd / case, data, case, version)
+            check_cli(wd / case, data, case, version, lock)
 
 
 if __name__ == "__main__":
