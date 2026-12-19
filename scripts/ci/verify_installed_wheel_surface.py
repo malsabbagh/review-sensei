@@ -65,10 +65,17 @@ def check_standalone_cli() -> None:
                 f"standalone wheel environment unexpectedly exposes {peer}"
             )
 
+    # CI uses this checkout's driver and fixtures with a separate wheel venv.
     fixtures = pathlib.Path(__file__).resolve().parents[2] / "tests" / "fixtures"
-    source = json.loads((fixtures / "diff-inventory/ordinary-text.json").read_bytes())
-    patch = source["diff_utf8"].encode("utf-8")
-    golden = json.loads((fixtures / "schemas/golden/diff-inventory.json").read_bytes())
+    source = fixtures / "diff-inventory/ordinary-text.json"
+    expected = fixtures / "schemas/golden/diff-inventory.json"
+    for fixture in (source, expected):
+        if not fixture.is_file():
+            raise SystemExit(
+                f"missing standalone fixture in the source checkout: {fixture.name}"
+            )
+    patch = json.loads(source.read_bytes())["diff_utf8"].encode("utf-8")
+    golden = json.loads(expected.read_bytes())
     if golden["diff_sha256"] != hashlib.sha256(patch).hexdigest():
         raise SystemExit("inventory fixture and golden digest disagree")
     # Preserve both hunks on item.txt and the exact path spellings, including
@@ -93,13 +100,18 @@ def check_standalone_cli() -> None:
     name = "review-sensei.exe" if os.name == "nt" else "review-sensei"
     console = pathlib.Path(sys.executable).with_name(name)
     with tempfile.TemporaryDirectory() as tmp:
-        root = pathlib.Path(tmp)
+        # Keep the read-only input directory separate from home and temp files.
+        root = pathlib.Path(tmp) / "workspace"
+        root.mkdir()
         diff = root / "candidate.patch"
         diff.write_bytes(patch)
         env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ}
         env.update(
             HOME=tmp,
             USERPROFILE=tmp,
+            TMPDIR=tmp,
+            TMP=tmp,
+            TEMP=tmp,
             PATH=str(console.parent),
             PYTHONNOUSERSITE="1",
             PYTHONSAFEPATH="1",
@@ -151,7 +163,8 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument(
         "--check-engine-wheel",
         action="store_true",
-        help="Verify core wheel isolation, bundled schemas and the standalone console.",
+        help="Check the installed core wheel, schemas and standalone console "
+        "using this checkout's fixtures.",
     )
     group.add_argument(
         "--print-project-version",
