@@ -30,6 +30,34 @@ does not qualify a live route.
 | Edited string whitespace, omitted deletion on **both** sides, extra no-op hunk, missing or unsupported path | `held` |
 | Wrong repository, PR, base, tree, approval, App, check, run, policy, receipt or incomplete coverage | `held` |
 
+## Read a typed fixture locally
+
+The [0.9.5 typed CLI](protocol/review/v1/typed-cli.md) keeps full coverage in
+the original `legacy` result and the verdict in a separate `confirmed`
+result. The [local reader](../tests/qualification/qualify_review_correspondence.py)
+checks both against one explicit empty stage. To reproduce the check with
+the installed wheels, run
+
+```sh
+python -m pytest tests/qualification/test_typed_fixture_facts.py
+```
+
+For a retained local fixture, call `typed_fixture_facts(root, admission=admission,
+capture=capture)` from the trusted qualification checkout. Keep the original
+`input.diff`, `config.yml`, `fixture.json`, `request.json`, `result.json`,
+`outcome.json` and `typed.json` (the chosen `--review-evidence` path) together.
+The runner must already have checked the wheel, candidate, policy and limits.
+Supply its admitted request fields except the snapshot, including the
+snapshot digest. For that same invocation supply the runner's observed
+`exit_code` and the SHA-256 values under `result`, `outcome` and `typed`.
+Never derive those observations from the sidecar. Missing or inconsistent
+evidence raises `Hold`. Readback starts no review.
+
+This returns separate analysis and verification facts for the fixture only.
+The full comparison still requires its own pinned qualification request,
+receipt, verdict on the original result and independent App evidence. A
+typed capture cannot supply those records or establish correspondence.
+
 ## Handoff to the live evidence collector
 
 [Review #682](https://github.com/malsabbagh/review-sensei/issues/682) and
