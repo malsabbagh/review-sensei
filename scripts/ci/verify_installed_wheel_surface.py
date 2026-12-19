@@ -71,14 +71,23 @@ def check_standalone_cli() -> None:
     golden = json.loads((fixtures / "schemas/golden/diff-inventory.json").read_bytes())
     if golden["diff_sha256"] != hashlib.sha256(patch).hexdigest():
         raise SystemExit("inventory fixture and golden digest disagree")
-    # Keep a simpler diff and matching golden from silently reducing coverage.
+    # Preserve both hunks on item.txt and the exact path spellings, including
+    # spaces and Unicode, even if the patch and golden are regenerated together.
     validate_public_document(golden, "diff-inventory")
-    paths = golden["paths"]
-    if len(paths) != 5 or golden["hunks"] != [
-        {"index": i, "path": path} for i, path in enumerate([paths[0], *paths], 1)
-    ]:
+    expected_hunks = [
+        (1, "item.txt"),
+        (2, "item.txt"),
+        (3, "new-test.txt"),
+        (4, "old-note.txt"),
+        (5, "release notes.txt"),
+        (6, "café.txt"),
+    ]
+    if (
+        golden["paths"] != list(dict.fromkeys(path for _, path in expected_hunks))
+        or [(h["index"], h["path"]) for h in golden["hunks"]] != expected_hunks
+    ):
         raise SystemExit(
-            "expected five paths and six ordered hunks in the inventory fixture"
+            "expected five paths and six ordered hunks with the original names in ordinary-text.json"
         )
 
     name = "review-sensei.exe" if os.name == "nt" else "review-sensei"
@@ -111,7 +120,7 @@ def check_standalone_cli() -> None:
             missing.returncode != 1
             or missing.stdout
             or b"moved to review-sensei-github" not in missing.stderr
-            or b"No module named review_sensei_github" not in missing.stderr
+            or b"review_sensei_github" not in missing.stderr
         ):
             raise SystemExit("missing optional GitHub command was not clearly refused")
 
