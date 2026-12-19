@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.resources
 import importlib.util
+import json
+import os
 import pathlib
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 CORE_SCHEMA_NAMES = (
@@ -50,6 +54,67 @@ def check_engine_wheel() -> None:
         raise SystemExit("engine help still exposes hosted commands")
 
 
+def check_standalone_cli() -> None:
+    """Exercise the installed console before the optional companion is installed."""
+    for peer in ("manager_sensei", "code_sensei", "qa_sensei"):
+        if importlib.util.find_spec(peer) is not None:
+            raise SystemExit(
+                f"standalone wheel environment unexpectedly exposes {peer}"
+            )
+
+    fixtures = pathlib.Path(__file__).resolve().parents[2] / "tests" / "fixtures"
+    source = json.loads((fixtures / "diff-inventory/ordinary-text.json").read_bytes())
+    patch = source["diff_utf8"].encode("utf-8")
+    golden = json.loads((fixtures / "schemas/golden/diff-inventory.json").read_bytes())
+    if golden["diff_sha256"] != hashlib.sha256(patch).hexdigest():
+        raise SystemExit("inventory fixture and golden digest disagree")
+
+    name = "review-sensei.exe" if os.name == "nt" else "review-sensei"
+    console = pathlib.Path(sys.executable).with_name(name)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        diff = root / "candidate.patch"
+        diff.write_bytes(patch)
+        env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ}
+        env.update(
+            HOME=tmp,
+            USERPROFILE=tmp,
+            PATH=str(console.parent),
+            PYTHONNOUSERSITE="1",
+            PYTHONSAFEPATH="1",
+            PYTHONDONTWRITEBYTECODE="1",
+        )
+
+        def run(*args: str) -> subprocess.CompletedProcess[bytes]:
+            proc = subprocess.run(
+                [console, *args], cwd=root, env=env, capture_output=True, timeout=30
+            )
+            if list(root.iterdir()) != [diff] or diff.read_bytes() != patch:
+                raise SystemExit(f"{args[0]} changed the standalone workspace")
+            return proc
+
+        # Help alone selects the moved command without contacting a service.
+        missing = run("github", "--help")
+        if (
+            missing.returncode != 1
+            or missing.stdout
+            or b"moved to review-sensei-github" not in missing.stderr
+            or b"No module named review_sensei_github" not in missing.stderr
+        ):
+            raise SystemExit("missing optional GitHub command was not clearly refused")
+
+        plan = run("plan", "--diff", diff.name, "--json", "--diff-inventory-only")
+        if plan.returncode:
+            raise SystemExit(f"standalone inventory exited {plan.returncode}")
+        # Preserve list order and distinguish integer hunk indices from booleans.
+        actual = json.loads(plan.stdout)
+        if json.dumps(actual, sort_keys=True) != json.dumps(golden, sort_keys=True):
+            raise SystemExit("standalone inventory did not match the ordered golden")
+        print(
+            "Core-only console refused the missing helper and matched the exact inventory"
+        )
+
+
 def print_project_version(pyproject_path: pathlib.Path) -> str:
     """Read and print `[project].version` from the given pyproject.toml."""
 
@@ -76,6 +141,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.check_engine_wheel:
         check_engine_wheel()
+        check_standalone_cli()
         return 0
     print_project_version(args.print_project_version)
     return 0
