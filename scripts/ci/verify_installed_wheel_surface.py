@@ -58,7 +58,8 @@ def check_standalone_cli() -> None:
     """Exercise the installed console before the optional companion is installed."""
     from review_sensei.schemas import validate_public_document
 
-    for peer in ("manager_sensei", "code_sensei", "qa_sensei"):
+    # The qa-sensei wheel exposes both a CLI module and a contracts package.
+    for peer in ("manager_sensei", "code_sensei", "qasensei", "qasensei_contracts"):
         if importlib.util.find_spec(peer) is not None:
             raise SystemExit(
                 f"standalone wheel environment unexpectedly exposes {peer}"
