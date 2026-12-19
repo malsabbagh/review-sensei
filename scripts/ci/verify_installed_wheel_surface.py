@@ -56,6 +56,8 @@ def check_engine_wheel() -> None:
 
 def check_standalone_cli() -> None:
     """Exercise the installed console before the optional companion is installed."""
+    from review_sensei.schemas import validate_public_document
+
     for peer in ("manager_sensei", "code_sensei", "qa_sensei"):
         if importlib.util.find_spec(peer) is not None:
             raise SystemExit(
@@ -68,6 +70,15 @@ def check_standalone_cli() -> None:
     golden = json.loads((fixtures / "schemas/golden/diff-inventory.json").read_bytes())
     if golden["diff_sha256"] != hashlib.sha256(patch).hexdigest():
         raise SystemExit("inventory fixture and golden digest disagree")
+    # Keep a simpler diff and matching golden from silently reducing coverage.
+    validate_public_document(golden, "diff-inventory")
+    paths = golden["paths"]
+    if len(paths) != 5 or golden["hunks"] != [
+        {"index": i, "path": path} for i, path in enumerate([paths[0], *paths], 1)
+    ]:
+        raise SystemExit(
+            "expected five paths and six ordered hunks in the inventory fixture"
+        )
 
     name = "review-sensei.exe" if os.name == "nt" else "review-sensei"
     console = pathlib.Path(sys.executable).with_name(name)
@@ -89,7 +100,7 @@ def check_standalone_cli() -> None:
             proc = subprocess.run(
                 [console, *args], cwd=root, env=env, capture_output=True, timeout=30
             )
-            if list(root.iterdir()) != [diff] or diff.read_bytes() != patch:
+            if set(root.iterdir()) != {diff} or diff.read_bytes() != patch:
                 raise SystemExit(f"{args[0]} changed the standalone workspace")
             return proc
 
@@ -130,7 +141,7 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument(
         "--check-engine-wheel",
         action="store_true",
-        help="Verify installed core wheel isolation and bundled schema resources.",
+        help="Verify core wheel isolation, bundled schemas and the standalone console.",
     )
     group.add_argument(
         "--print-project-version",
