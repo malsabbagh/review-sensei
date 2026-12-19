@@ -410,7 +410,6 @@ def cli_facts(root, pins, local):
     data = document(raw["result"])
     validate_public_document(data, "review-result")
     result = ReviewResult.from_dict(data)
-    verdict = result.review_verdict
     require(
         result.review_status == "complete"
         and result.coverage_mode == "full"
@@ -422,24 +421,11 @@ def cli_facts(root, pins, local):
         and data.get("evidence_policy") == pins["evidence_policy"]
         and not result.bounded_work_receipt
         and result.persistence_status is None
-        and not result.transaction
-        and verdict is not None
-        and verdict.policy_digest == pins["cli_policy_sha256"]
-        and not verdict.unselected_human_decision
-        and not verdict.unselected_blocking_defect,
+        and not result.transaction,
         "cli-result",
     )
-    coverage = result.coverage
-    require(
-        coverage
-        and coverage.fully_reviewed
-        and all(row.reason is None for row in (*coverage.files, *coverage.hunks))
-        and list(coverage.enumerated_paths) == inventory["paths"]
-        and [f.path for f in coverage.files] == inventory["paths"]
-        and [{"index": h.index, "path": h.path} for h in coverage.hunks]
-        == inventory["hunks"],
-        "cli-coverage",
-    )
+    verdict = cli_verdict(result, pins["cli_policy_sha256"])
+    coverage = cli_coverage(result, inventory)
     return {
         "receipt": receipt,
         "request": request,
@@ -453,6 +439,215 @@ def cli_facts(root, pins, local):
         "coverage": coverage.to_dict(),
         "unresolved_findings": 0,
     }
+
+
+def cli_verdict(result, policy):
+    verdict = result.review_verdict
+    require(
+        verdict is not None
+        and verdict.policy_digest == policy
+        and not verdict.unselected_human_decision
+        and not verdict.unselected_blocking_defect,
+        "cli-result",
+    )
+    return verdict
+
+
+def cli_coverage(result, inventory):
+    coverage = result.coverage
+    require(
+        coverage
+        and coverage.fully_reviewed
+        and all(row.reason is None for row in (*coverage.files, *coverage.hunks))
+        and list(coverage.enumerated_paths) == inventory["paths"]
+        and [f.path for f in coverage.files] == inventory["paths"]
+        and [{"index": h.index, "path": h.path} for h in coverage.hunks]
+        == inventory["hunks"],
+        "cli-coverage",
+    )
+    return coverage
+
+
+def typed_fixture_facts(root, *, admission, capture):
+    """Read one local fixture. The trusted runner supplies admission and terminal pins.
+
+    These are analysis and verification facts only. This profile has neither
+    a qualification receipt nor a hosted binding and never enters compare().
+    """
+    try:
+        return _typed_fixture(root, admission, capture)
+    except Hold:
+        raise
+    except (
+        OSError,
+        KeyError,
+        TypeError,
+        ValueError,
+        IndexError,
+        OverflowError,
+        RecursionError,
+    ) as exc:
+        raise Hold("typed-fixture") from exc
+
+
+def _typed_fixture(root, admission, capture):
+    from review_sensei.typed_review import POLICY, STAGE_NAME, canonical
+
+    # An intended exit in the sidecar is never proof that the process finished.
+    names = ("result", "outcome", "typed")
+    require(
+        type(capture) is dict
+        and set(capture) == {*names, "exit_code"}
+        and type(capture["exit_code"]) is int
+        and capture["exit_code"] == 0
+        and all(re.fullmatch("[0-9a-f]{64}", capture[k]) for k in names),
+        "typed-capture",
+    )
+    original, outcome, record = (
+        document(read(root / (name + ".json"), capture[name])) for name in names
+    )
+    inventory, stage, fixture_size = _fixture_inputs(root, admission)
+    native = _fixture_outcome(outcome, admission, fixture_size, STAGE_NAME)
+    verified = record["verification"]["result"]
+    coverage, verdict = _fixture_results(
+        original, verified, inventory, stage, admission, POLICY.digest()
+    )
+    exact(
+        record,
+        {
+            "schema": "review-sensei.evidence/1",
+            "admission": admission,
+            "inventory": inventory,
+            "coverage": original["coverage"],
+            "stage": STAGE_NAME,
+            "stage_output": stage,
+            "stage_output_sha256": digest(canonical(stage)),
+            "response_sha256": admission["fixture_sha256"],
+            "result_sha256": capture["result"],
+            "outcome_sha256": capture["outcome"],
+            "exit_code": capture["exit_code"],
+            "verification": {
+                "result": verified,
+                "policy_sha256": POLICY.digest(),
+                "decisions": [],
+                "unpublished": 0,
+            },
+        },
+        "typed-evidence",
+    )
+    return {
+        "capture": dict(capture),
+        "inventory": record["inventory"],
+        "outcome": native.status,
+        "provider_calls": native.provider_calls,
+        "analysis": {
+            "coverage": coverage.to_dict(),
+            "evidence_policy": original["evidence_policy"],
+        },
+        "verification": {
+            "review_verdict": verdict.to_dict(),
+            "evidence_policy": verified["evidence_policy"],
+        },
+    }
+
+
+def _fixture_inputs(root, admission):
+    from review_sensei.typed_review import validate_snapshot
+
+    diff = read(root / "input.diff").decode()
+    request = document(read(root / "request.json"))
+    fixture = read(root / "fixture.json")
+    stage = document(fixture)
+    require(
+        set(stage) == {"summary", "candidates"}
+        and stage["candidates"] == []
+        and type(stage["summary"]) is str
+        and stage["summary"].strip()
+        and read(root / "config.yml") == b"schema: 1\n"
+        and re.fullmatch("[0-9a-f]{64}", admission["invocation_id"])
+        and all(
+            re.fullmatch("[0-9a-f]{40}", admission[k]) for k in ("base_sha", "head_sha")
+        )
+        and admission["base_sha"] != admission["head_sha"],
+        "typed-request",
+    )
+    inventory = build_diff_inventory(diff)
+    snapshot = request["snapshot"]
+    require(type(snapshot) is dict, "typed-snapshot")
+    exact(
+        admission,
+        {
+            "schema": "review-sensei.evidence-request/1",
+            "invocation_id": admission["invocation_id"],
+            "base_sha": admission["base_sha"],
+            "head_sha": admission["head_sha"],
+            "provider": "fixture",
+            "model": "fixture-v1",
+            "fixture_sha256": digest(fixture),
+            "config_sha256": digest(b"schema: 1\n"),
+            "diff_sha256": inventory["diff_sha256"],
+            "snapshot_sha256": validate_snapshot(analyze_diff(diff), snapshot),
+        },
+        "typed-admission",
+    )
+    exact(request, {**admission, "snapshot": snapshot}, "typed-request")
+    return inventory, stage, len(fixture)
+
+
+def _fixture_outcome(outcome, admission, fixture_size, stage_name):
+    validate_public_document(outcome, "run-outcome")
+    native = RunOutcome(**{k: v for k, v in outcome.items() if k != "schema_version"})
+    # A field default in an older outcome is not an observed typed counter.
+    exact(outcome, native.to_dict(), "typed-outcome")
+    require(
+        native.status == "reviewed"
+        and native.diagnostic is None
+        and native.base_sha == admission["base_sha"]
+        and native.head_sha == admission["head_sha"]
+        and native.provider_calls == 1
+        and native.retry_attempts == native.structural_retries == 0
+        and native.prompt_bytes > 0
+        and native.response_bytes == fixture_size
+        and native.stage_summary == {stage_name: "complete"}
+        and native.repository is None
+        and native.pull_request_number is None,
+        "typed-outcome",
+    )
+    return native
+
+
+def _fixture_results(original, verified, inventory, stage, admission, policy):
+    # Read the two native results separately. Never copy coverage onto the derivative.
+    validate_public_document(original, "review-result")
+    validate_public_document(verified, "review-result")
+    analysis = ReviewResult.from_dict(original)
+    verification = ReviewResult.from_dict(verified)
+    exact(original, analysis.to_dict(), "typed-original")
+    exact(verified, verification.to_dict(), "typed-verification")
+    common = {
+        "summary",
+        "comments",
+        "provider",
+        "model",
+        "review_status",
+        "learning_proposals",
+    }
+    require(
+        set(original)
+        == common | {"evidence_policy", "coverage", "continuation_scope_digest"}
+        and re.fullmatch("[0-9a-f]{64}", original["continuation_scope_digest"])
+        and set(verified) == common | {"evidence_policy", "review_verdict"}
+        and all(original[k] == verified[k] for k in common)
+        and original["summary"] == stage["summary"].strip()
+        and original["provider"] == admission["provider"]
+        and original["model"] == admission["model"]
+        and original["comments"] == original["learning_proposals"] == []
+        and analysis.review_status == "complete"
+        and analysis.evidence_policy == "legacy"
+        and verification.evidence_policy == "confirmed",
+        "typed-result",
+    )
+    return cli_coverage(analysis, inventory), cli_verdict(verification, policy)
 
 
 def app_facts(root, pins, hosted, rows):
