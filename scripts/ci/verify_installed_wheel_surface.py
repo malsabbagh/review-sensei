@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.metadata
 import importlib.resources
 import importlib.util
 import json
@@ -11,6 +12,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import tomllib
 
@@ -54,19 +56,10 @@ def check_engine_wheel() -> None:
         raise SystemExit("engine help still exposes hosted commands")
 
 
-def check_standalone_cli() -> None:
-    """Exercise the installed console before the optional companion is installed."""
+def _inventory_fixture(fixtures: pathlib.Path) -> tuple[bytes, dict[str, object]]:
+    """Read the two public test inputs independently of the wheel installation."""
     from review_sensei.schemas import validate_public_document
 
-    # The qa-sensei wheel exposes both a CLI module and a contracts package.
-    for peer in ("manager_sensei", "code_sensei", "qasensei", "qasensei_contracts"):
-        if importlib.util.find_spec(peer) is not None:
-            raise SystemExit(
-                f"standalone wheel environment unexpectedly exposes {peer}"
-            )
-
-    # CI uses this checkout's driver and fixtures with a separate wheel venv.
-    fixtures = pathlib.Path(__file__).resolve().parents[2] / "tests" / "fixtures"
     source = fixtures / "diff-inventory/ordinary-text.json"
     expected = fixtures / "schemas/golden/diff-inventory.json"
     for fixture in (source, expected):
@@ -89,16 +82,35 @@ def check_standalone_cli() -> None:
         (5, "release notes.txt"),
         (6, "café.txt"),
     ]
-    if (
-        golden["paths"] != list(dict.fromkeys(path for _, path in expected_hunks))
-        or [(h["index"], h["path"]) for h in golden["hunks"]] != expected_hunks
-    ):
+    expected_paths = list(dict.fromkeys(path for _, path in expected_hunks))
+    hunks = [(h["index"], h["path"]) for h in golden["hunks"]]
+    if golden["paths"] != expected_paths or hunks != expected_hunks:
         raise SystemExit(
-            "expected five paths and six ordered hunks with the original names in ordinary-text.json"
+            f"ordinary-text.json path or hunk order mismatch "
+            f"(expected paths={len(expected_paths)}, hunks={len(expected_hunks)}, "
+            f"got paths={len(golden['paths'])}, hunks={len(hunks)})"
         )
+    return patch, golden
 
+
+def check_standalone_cli(fixtures: pathlib.Path) -> None:
+    """Exercise the installed console before the optional companion is installed."""
+    # The qa-sensei wheel exposes both a CLI module and a contracts package.
+    for peer in ("manager_sensei", "code_sensei", "qasensei", "qasensei_contracts"):
+        if importlib.util.find_spec(peer) is not None:
+            raise SystemExit(
+                f"standalone wheel environment unexpectedly exposes {peer}"
+            )
+
+    patch, golden = _inventory_fixture(fixtures)
+    dist = importlib.metadata.distribution("review-sensei")
+    recorded = {dist.locate_file(item).resolve() for item in dist.files or ()}
     name = "review-sensei.exe" if os.name == "nt" else "review-sensei"
-    console = pathlib.Path(sys.executable).with_name(name)
+    console = pathlib.Path(sysconfig.get_path("scripts")) / name
+    if not console.is_file() or console.resolve() not in recorded:
+        raise SystemExit(
+            f"review-sensei wheel is missing its installed console: {name}"
+        )
     with tempfile.TemporaryDirectory() as tmp:
         # Keep the read-only input directory separate from home and temp files.
         root = pathlib.Path(tmp) / "workspace"
@@ -117,6 +129,19 @@ def check_standalone_cli() -> None:
             PYTHONSAFEPATH="1",
             PYTHONDONTWRITEBYTECODE="1",
         )
+        origin = subprocess.check_output(
+            [
+                sys.executable,
+                "-c",
+                "import review_sensei; print(review_sensei.__file__)",
+            ],
+            cwd=root,
+            env=env,
+            text=True,
+            timeout=30,
+        )
+        if pathlib.Path(origin.strip()).resolve() not in recorded:
+            raise SystemExit("standalone interpreter did not load the installed wheel")
 
         def run(*args: str) -> subprocess.CompletedProcess[bytes]:
             proc = subprocess.run(
@@ -162,9 +187,12 @@ def main(argv: list[str] | None = None) -> int:
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument(
         "--check-engine-wheel",
-        action="store_true",
-        help="Check the installed core wheel, schemas and standalone console "
-        "using this checkout's fixtures.",
+        nargs="?",
+        type=pathlib.Path,
+        const=pathlib.Path(__file__).resolve().parent.parent.parent / "tests/fixtures",
+        metavar="FIXTURES",
+        help="Check the installed core wheel, schemas and standalone console. "
+        "For a detached driver, supply the directory containing the two inventory fixtures.",
     )
     group.add_argument(
         "--print-project-version",
@@ -173,9 +201,9 @@ def main(argv: list[str] | None = None) -> int:
         help="Print [project].version from pyproject.toml.",
     )
     args = parser.parse_args(argv)
-    if args.check_engine_wheel:
+    if args.check_engine_wheel is not None:
         check_engine_wheel()
-        check_standalone_cli()
+        check_standalone_cli(args.check_engine_wheel)
         return 0
     print_project_version(args.print_project_version)
     return 0
