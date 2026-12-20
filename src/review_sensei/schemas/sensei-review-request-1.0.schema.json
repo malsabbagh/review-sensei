@@ -63,8 +63,10 @@
     },
     "task_context_sha256": {
       "description": "Digest of untrusted task instructions kept separate from trusted policy and profile.",
-      "type": ["string", "null"],
-      "pattern": "^[0-9a-f]{64}$"
+      "anyOf": [
+        {"type": "null"},
+        {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      ]
     }
   }
 }

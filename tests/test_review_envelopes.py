@@ -284,6 +284,99 @@ def test_result_envelope_fixture_matrix_and_capability_check(tmp_path: Path) -> 
     with pytest.raises(ReviewInputError):
         validate_review_result_envelope(good, request_envelope=None)  # type: ignore[arg-type]
 
+    # RS-294C01: default effect_certainty with not_requested is 'none'; confirmed + not_requested refused.
+    assert good["publication_status"] == "not_requested"
+    assert good["effect_certainty"] == "none"
+    with pytest.raises(ReviewInputError):
+        build_review_result_envelope(
+            request_envelope=req,
+            result_bytes=b"{}",
+            outcome_bytes=b"{}",
+            exit_code=0,
+            covered_paths=paths,
+            covered_hunks=hunks,
+            findings=[],
+            verification_decisions=[],
+            publication_status="not_requested",
+            effect_certainty="confirmed",
+        )
+
+    # RS-4E1F99: validator recomputes unresolved_blocking from findings.
+    blocking_finding = {
+        "fingerprint": "fp-open-1",
+        "path": paths[0],
+        "severity": "high",
+        "blocking": True,
+        "status": "open",
+    }
+    changes_req = build_review_result_envelope(
+        request_envelope=req,
+        result_bytes=b"{}",
+        outcome_bytes=b"{}",
+        exit_code=0,
+        covered_paths=paths,
+        covered_hunks=hunks,
+        findings=[blocking_finding],
+        verification_decisions=[],
+    )
+    assert changes_req["verdict"] == "changes_requested"
+    with pytest.raises(ReviewInputError):
+        validate_review_result_envelope(
+            {
+                **changes_req,
+                "verdict": "approved",
+                "verification": {
+                    **changes_req["verification"],
+                    "unresolved_blocking": 0,
+                },
+            },
+            request_envelope=req,
+        )
+    with pytest.raises(ReviewInputError):
+        validate_review_result_envelope(
+            {**good, "findings": [blocking_finding]},
+            request_envelope=req,
+        )
+
+    # RS-F45833: non-approved verdicts also validated against derived decision tree.
+    for forged_envelope in [
+        {**good, "verdict": "changes_requested"},
+        {**good, "verdict": "incomplete"},
+        {**changes_req, "verdict": "failed"},
+    ]:
+        with pytest.raises(ReviewInputError):
+            validate_review_result_envelope(forged_envelope, request_envelope=req)
+
+    # RS-42D003: malformed findings and verification_decisions rejected before hashing.
+    with pytest.raises(ReviewInputError):
+        build_review_result_envelope(
+            request_envelope=req,
+            result_bytes=b"{}",
+            outcome_bytes=b"{}",
+            exit_code=0,
+            covered_paths=paths,
+            covered_hunks=hunks,
+            findings=[{**blocking_finding, "blocking": "yes"}],  # type: ignore[dict-item]
+            verification_decisions=[],
+        )
+    with pytest.raises(ReviewInputError):
+        build_review_result_envelope(
+            request_envelope=req,
+            result_bytes=b"{}",
+            outcome_bytes=b"{}",
+            exit_code=0,
+            covered_paths=paths,
+            covered_hunks=hunks,
+            findings=[],
+            verification_decisions=["not-a-dict"],  # type: ignore[list-item]
+        )
+
+    # RS-95E73C: task_context_sha256 accepts null and rejects invalid hex string.
+    req_null_ctx = {**req, "task_context_sha256": None}
+    assert validate_review_request_envelope(req_null_ctx) == req_null_ctx
+    with pytest.raises(ReviewInputError):
+        validate_review_request_envelope({**req, "task_context_sha256": "abc"})
+
     # Recovery states: resumable, paused, held/unknown.
     res = build_review_result_envelope(
         request_envelope=req,
