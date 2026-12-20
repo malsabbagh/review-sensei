@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://reviewsensei.dev/schemas/v1/sensei-review-1.0.schema.json",
+  "title": "ReviewSensei thin result envelope v1.0 (sensei.review/1.0)",
+  "description": "Closed wrapper preserving native exit code, exact byte digests, complete coverage manifest, finding fingerprints, verification decision, publication status, effect certainty, and recovery state.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "request_sha256",
+    "candidate",
+    "policy_sha256",
+    "inventory_sha256",
+    "result_sha256",
+    "outcome_sha256",
+    "exit_code",
+    "coverage_complete",
+    "covered_paths",
+    "covered_hunks",
+    "findings",
+    "verification",
+    "verdict",
+    "obligations",
+    "publication_status",
+    "effect_certainty",
+    "recovery_state"
+  ],
+  "properties": {
+    "schema": {"const": "sensei.review/1.0"},
+    "request_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["base_sha", "merge_base_sha", "head_sha", "diff_sha256"],
+      "properties": {
+        "base_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "merge_base_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "head_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "diff_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "policy_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "inventory_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "result_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "outcome_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "exit_code": {"type": "integer", "minimum": 0, "maximum": 255},
+    "coverage_complete": {"type": "boolean"},
+    "covered_paths": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"type": "string", "minLength": 1, "maxLength": 4096}
+    },
+    "covered_hunks": {"type": "integer", "minimum": 0, "maximum": 5000},
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["fingerprint", "path", "severity", "blocking", "status"],
+        "properties": {
+          "fingerprint": {"type": "string", "minLength": 1, "maxLength": 256},
+          "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+          "severity": {"type": "string", "minLength": 1, "maxLength": 32},
+          "blocking": {"type": "boolean"},
+          "status": {"type": "string", "minLength": 1, "maxLength": 64}
+        }
+      }
+    },
+    "verification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "decisions_sha256", "unresolved_blocking"],
+      "properties": {
+        "status": {"enum": ["verified", "incomplete", "held", "failed"]},
+        "decisions_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "unresolved_blocking": {"type": "integer", "minimum": 0}
+      }
+    },
+    "verdict": {"enum": ["approved", "changes_requested", "incomplete", "held", "failed"]},
+    "obligations": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1, "maxLength": 256}
+    },
+    "publication_status": {"enum": ["unpublished", "published", "not_requested", "unknown"]},
+    "effect_certainty": {"enum": ["none", "confirmed", "unknown"]},
+    "recovery_state": {"enum": ["none", "resumable", "paused", "held"]}
+  }
+}
