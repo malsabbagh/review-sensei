@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import tomllib
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from hashlib import sha256
@@ -20,6 +21,7 @@ import qualify_v6_candidate
 import release_docs as docs
 import release_docs_bot as bot
 import sign_release as signer
+from qualify_published_cli import ENGINE, HOSTED_MANIFEST, exact_version, hosted_version
 
 REPO_ID = 1336322077
 CI_ID = 337032349
@@ -32,14 +34,14 @@ TAG = "v6"
 TAG_REF = "refs/tags/v6"
 ACTIVATE = "V6_SOURCE_AUTO_PROMOTION"
 MAX_EVENT_BYTES = 2 * 1024 * 1024
-SURFACE = frozenset(
+CORE_MANIFEST = "pyproject.toml"
+WORKFLOW_SURFACE = frozenset(
     {
-        "pyproject.toml",
-        "packages/python/review-sensei-github/pyproject.toml",
         ".github/workflows/review-sensei-review.yml",
         ".github/workflows/review-sensei-v6.yml",
     }
 )
+SURFACE = WORKFLOW_SURFACE | {CORE_MANIFEST, HOSTED_MANIFEST}
 
 
 class Refused(ValueError):
@@ -137,18 +139,67 @@ def require_exact_ci(selected: SourceRun) -> dict[str, Any]:
     return run
 
 
-def surface_hashes(source: str) -> dict[str, str]:
-    return {
-        path: sha256(gate.source_file(source, path)).hexdigest()
-        for path in sorted(SURFACE)
-    }
+def surface_files(source: str) -> dict[str, bytes]:
+    return {path: gate.source_file(source, path) for path in sorted(SURFACE)}
 
 
-def require_same_surface(previous: str, candidate: dict[str, str]) -> None:
-    if candidate != surface_hashes(previous):
+def manifest_versions(files: dict[str, bytes]) -> tuple[str, str]:
+    try:
+        core = tomllib.loads(files[CORE_MANIFEST].decode("utf-8"))["project"]
+        if core["name"] != ENGINE:
+            raise ValueError("unexpected engine project")
+        version = exact_version(core["version"])
+        return version, hosted_version(files[HOSTED_MANIFEST].decode("utf-8"), version)
+    except (argparse.ArgumentTypeError, KeyError, TypeError, ValueError) as exc:
         raise Refused(
-            "caller, callable or manifest changed; qualify the manual cutover"
-        )
+            "bare v6 candidate requires a valid matched Python package pair"
+        ) from exc
+
+
+def replace_release_value(raw: bytes, old: str, new: str) -> bytes:
+    if old == new:
+        return raw
+    before = old.encode("utf-8")
+    if raw.count(before) != 1:
+        raise Refused("ambiguous release field; qualify the manual cutover")
+    return raw.replace(before, new.encode("utf-8"), 1)
+
+
+def require_automatic_surface(
+    previous: str, candidate: str, *, receipt_hashes: dict[str, str] | None = None
+) -> None:
+    current = surface_files(candidate)
+    if receipt_hashes is not None and receipt_hashes != {
+        path: sha256(raw).hexdigest() for path, raw in current.items()
+    }:
+        raise Refused("the bare v6 candidate receipt does not bind the exact surface")
+    prior = surface_files(previous)
+    if any(current[path] != prior[path] for path in WORKFLOW_SURFACE):
+        raise Refused("caller or callable changed; qualify the manual cutover")
+
+    # Only permit the exact manifest edits made by ordinary Release Marshal
+    # preparation. Do not admit changed dependency declarations, build
+    # backends, entry points or executable workflow steps on the basis of CI.
+    old_core, old_hosted = manifest_versions(prior)
+    new_core, new_hosted = manifest_versions(current)
+    expected_core = replace_release_value(
+        prior[CORE_MANIFEST],
+        f'\nversion = "{old_core}"\n',
+        f'\nversion = "{new_core}"\n',
+    )
+    expected_hosted = replace_release_value(
+        prior[HOSTED_MANIFEST],
+        f'\nversion = "{old_hosted}"\n',
+        f'\nversion = "{new_hosted}"\n',
+    )
+    expected_hosted = replace_release_value(
+        expected_hosted, f'"{ENGINE}=={old_core}"', f'"{ENGINE}=={new_core}"'
+    )
+    if (current[CORE_MANIFEST], current[HOSTED_MANIFEST]) != (
+        expected_core,
+        expected_hosted,
+    ):
+        raise Refused("non-version package manifest change; qualify the manual cutover")
 
 
 def verify_forward(previous: str, source: str) -> None:
@@ -190,7 +241,9 @@ def admit(selected: SourceRun, output: Path) -> dict[str, Any]:
         or set(candidate_hashes) != SURFACE
     ):
         raise Refused("the bare v6 candidate receipt does not bind the exact run")
-    require_same_surface(previous, candidate_hashes)
+    require_automatic_surface(
+        previous, selected.source, receipt_hashes=candidate_hashes
+    )
     require_lease(old, previous)
     protected_main(selected.source)
     return {
@@ -265,7 +318,7 @@ def promote(
     # The preflight job is useful for refusing bad events before key access,
     # but its outputs alone cannot authorize the current promotion.
     qualify_v6_candidate.installed_entry_smoke(run, selected.source)
-    require_same_surface(previous, surface_hashes(selected.source))
+    require_automatic_surface(previous, selected.source)
     protected_main(selected.source)
 
     app_id = environ.get("RELEASE_DOCS_APP_ID", "")

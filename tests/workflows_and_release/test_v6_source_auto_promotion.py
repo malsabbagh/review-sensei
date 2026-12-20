@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 
@@ -29,7 +30,30 @@ FINGERPRINT = "A" * 40
 RUN = source.SourceRun(CANDIDATE, 12345, 2)
 APP = {"RELEASE_DOCS_APP_ID": "19", "RELEASE_DOCS_APP_SLUG": "synthetic-app"}
 OWNER = {"id": source.REPO_ID, "full_name": source.docs.REPOSITORY}
-DIGESTS = {name: "8" * 64 for name in source.SURFACE}
+
+
+def fixture_files(core: str, hosted: str) -> dict[str, bytes]:
+    return {
+        **{name: b"unchanged workflow" for name in source.WORKFLOW_SURFACE},
+        source.CORE_MANIFEST: (
+            '[project]\nname = "review-sensei"\n'
+            f'version = "{core}"\n'
+            'dependencies = ["certifi>=2024.8.30"]\n'
+        ).encode(),
+        source.HOSTED_MANIFEST: (
+            '[project]\nname = "review-sensei-github"\n'
+            f'version = "{hosted}"\n'
+            f'dependencies = ["ijson>=3.6,<4", "review-sensei=={core}"]\n'
+        ).encode(),
+    }
+
+
+def hashes(files: dict[str, bytes]) -> dict[str, str]:
+    return {name: sha256(raw).hexdigest() for name, raw in files.items()}
+
+
+BASELINE = fixture_files("0.9.4", "0.3.39")
+BUMPED = fixture_files("0.9.5", "0.3.40")
 
 
 def run_payload() -> dict:
@@ -80,7 +104,7 @@ def candidate_receipt() -> dict:
         "tag_object": OLD_TAG,
         "previous_source_sha": BEFORE,
         "installed_ci": {"run_id": RUN.run_id, "attempt": RUN.run_attempt},
-        "source_data_sha256": dict(DIGESTS),
+        "source_data_sha256": hashes(BUMPED),
     }
 
 
@@ -218,17 +242,16 @@ class AdmissionTests(unittest.TestCase):
                 source.qualify_v6_candidate, "qualify", return_value=candidate_receipt()
             )
         )
-        self.old_hashes = dict(DIGESTS)
-
-        def prior_surface(previous):
-            self.assertEqual(previous, BEFORE)
-            return self.old_hashes
-
+        self.files = {BEFORE: dict(BASELINE), CANDIDATE: dict(BUMPED)}
         self.enterContext(
-            patch.object(source, "surface_hashes", side_effect=prior_surface)
+            patch.object(source, "surface_files", side_effect=self.files.__getitem__)
         )
 
-    def test_actual_cli_admits_only_the_known_source_and_exact_old_object(self):
+    def set_candidate_files(self, files):
+        self.files[CANDIDATE] = files
+        self.candidate.return_value["source_data_sha256"] = hashes(files)
+
+    def test_actual_cli_admits_the_paired_version_bump_and_exact_old_object(self):
         payload = self.directory / "event.json"
         payload.write_text(json.dumps(event_payload()), encoding="utf-8")
         output = self.directory / "output"
@@ -310,13 +333,52 @@ class AdmissionTests(unittest.TestCase):
         with self.assertRaisesRegex(source.Refused, "does not bind"):
             source.admit(RUN, self.directory)
 
-    def test_changed_surface_and_absent_or_replaced_lease_cannot_auto_promote(self):
-        for name in source.SURFACE:
+    def test_unchanged_manifests_and_hosted_only_version_updates_are_eligible(self):
+        for files in (BASELINE, fixture_files("0.9.4", "0.3.40")):
+            with self.subTest(files=files):
+                self.set_candidate_files(files)
+                self.assertIs(source.admit(RUN, self.directory)["eligible"], True)
+
+    def test_changed_workflows_and_non_version_manifest_bytes_require_cutover(self):
+        cases = (
+            *((name, b"workflow changed") for name in source.WORKFLOW_SURFACE),
+            (
+                source.CORE_MANIFEST,
+                BUMPED[source.CORE_MANIFEST].replace(b"certifi>=", b"certifi=="),
+            ),
+            (
+                source.HOSTED_MANIFEST,
+                BUMPED[source.HOSTED_MANIFEST]
+                + b'\n[build-system]\nbuild-backend = "changed"\n',
+            ),
+        )
+        for name, raw in cases:
             with self.subTest(name=name):
-                self.old_hashes = {**DIGESTS, name: "9" * 64}
+                self.set_candidate_files({**BUMPED, name: raw})
                 with self.assertRaisesRegex(source.Refused, "manual cutover"):
                     source.admit(RUN, self.directory)
-        self.old_hashes = dict(DIGESTS)
+
+    def test_inconsistent_pin_and_wrong_candidate_surface_receipt_are_refused(self):
+        self.set_candidate_files(
+            {
+                **BUMPED,
+                source.HOSTED_MANIFEST: BUMPED[source.HOSTED_MANIFEST].replace(
+                    b"review-sensei==0.9.5", b"review-sensei==0.9.4"
+                ),
+            }
+        )
+        with self.assertRaisesRegex(
+            source.Refused, "valid matched Python package pair"
+        ):
+            source.admit(RUN, self.directory)
+        self.set_candidate_files(BUMPED)
+        self.candidate.return_value["source_data_sha256"][source.CORE_MANIFEST] = (
+            "9" * 64
+        )
+        with self.assertRaisesRegex(source.Refused, "exact surface"):
+            source.admit(RUN, self.directory)
+
+    def test_changed_old_signed_lease_cannot_auto_promote(self):
         self.tag.side_effect = [(OLD_TAG, BEFORE), (OTHER, BEFORE)]
         with self.assertRaisesRegex(source.Refused, "lease changed"):
             source.admit(RUN, self.directory)
@@ -366,8 +428,9 @@ class PromotionTests(unittest.TestCase):
         self.smoke = self.enterContext(
             patch.object(source.qualify_v6_candidate, "installed_entry_smoke")
         )
-        self.surface = self.enterContext(
-            patch.object(source, "surface_hashes", return_value=DIGESTS)
+        self.files = {BEFORE: dict(BASELINE), CANDIDATE: dict(BUMPED)}
+        self.enterContext(
+            patch.object(source, "surface_files", side_effect=self.files.__getitem__)
         )
         self.identity = self.enterContext(
             patch.object(
@@ -404,7 +467,7 @@ class PromotionTests(unittest.TestCase):
     def invoke(self):
         return source.promote(self.directory, RUN, OLD_TAG, BEFORE, self.env)
 
-    def test_bound_signed_update_has_a_single_leased_write_and_exact_readback(self):
+    def test_paired_bump_has_a_single_leased_write_and_exact_signed_readback(self):
         result = self.invoke()
         self.assertEqual(result["tag_object"], NEW_TAG)
         self.assertEqual(result["status"], "promoted")
@@ -427,14 +490,27 @@ class PromotionTests(unittest.TestCase):
         self.sign.assert_not_called()
         self.push.assert_not_called()
 
-    def test_write_job_independently_refuses_mismatched_surface_or_smoke(self):
-        self.surface.side_effect = [DIGESTS, {**DIGESTS, "pyproject.toml": "9" * 64}]
-        with self.assertRaisesRegex(source.Refused, "manual cutover"):
-            self.invoke()
+    def test_write_job_independently_refuses_workflow_and_build_changes(self):
+        cases = (
+            (".github/workflows/review-sensei-v6.yml", b"different workflow"),
+            (
+                source.CORE_MANIFEST,
+                BUMPED[source.CORE_MANIFEST]
+                + b'\n[build-system]\nbuild-backend = "changed"\n',
+            ),
+        )
+        for name, raw in cases:
+            with self.subTest(name=name):
+                self.files[CANDIDATE] = {**BUMPED, name: raw}
+                self.git.side_effect = [CANDIDATE, source.REPOSITORY_URL]
+                self.tags = iter([(OLD_TAG, BEFORE)])
+                with self.assertRaisesRegex(source.Refused, "manual cutover"):
+                    self.invoke()
         self.identity.assert_not_called()
+        self.sign.assert_not_called()
         self.push.assert_not_called()
-        self.git.side_effect = [CANDIDATE, source.REPOSITORY_URL]
-        self.tags = iter([(OLD_TAG, BEFORE)])
+
+    def test_write_job_independently_refuses_missing_installed_smoke(self):
         self.smoke.side_effect = ValueError("installed v6 candidate smoke skipped")
         with self.assertRaisesRegex(ValueError, "smoke skipped"):
             self.invoke()
