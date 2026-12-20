@@ -339,6 +339,63 @@ class AdmissionTests(unittest.TestCase):
                 self.set_candidate_files(files)
                 self.assertIs(source.admit(RUN, self.directory)["eligible"], True)
 
+    def test_version_fields_are_bound_to_project_not_toml_formatting(self):
+        # The prior tag can contain CRLF, single-quoted values and a project
+        # dotted key on the very first line. The candidate uses ordinary TOML.
+        self.files[BEFORE] = {
+            **BASELINE,
+            source.CORE_MANIFEST: (
+                b"project.version\t= '0.9.4'\r\n"
+                b"project.name='review-sensei'\r\n"
+                b"project.dependencies = [ 'certifi>=2024.8.30' ]\r\n"
+            ),
+            source.HOSTED_MANIFEST: (
+                b"[project]\r\nname='review-sensei-github'\r\n"
+                b"version  =  '0.3.39'\r\n"
+                b"dependencies = [ 'ijson>=3.6,<4', 'review-sensei==0.9.4' ]\r\n"
+            ),
+        }
+        self.assertIs(source.admit(RUN, self.directory)["eligible"], True)
+
+    def test_only_project_version_and_hosted_pin_can_change(self):
+        core = source.CORE_MANIFEST
+        # Unrelated keys bearing the same value remain ordinary data, NOT
+        # version or dependency fields eligible for replacement.
+        unrelated = (
+            b'\n[tool.example]\nversion = "0.9.4"\n'
+            b'build_hint = "review-sensei==0.9.4"\ncount = 1\n'
+        )
+        self.files[BEFORE] = {**BASELINE, core: BASELINE[core] + unrelated}
+        self.set_candidate_files({**BUMPED, core: BUMPED[core] + unrelated})
+        self.assertIs(source.admit(RUN, self.directory)["eligible"], True)
+        for changed in (
+            unrelated.replace(b'version = "0.9.4"', b'version = "0.9.5"'),
+            unrelated.replace(b"review-sensei==0.9.4", b"review-sensei==0.9.5"),
+            unrelated.replace(b"count = 1", b"count = true"),
+            unrelated.replace(b"count = 1", b"count = 1.0"),
+        ):
+            with self.subTest(changed=changed):
+                self.set_candidate_files({**BUMPED, core: BUMPED[core] + changed})
+                with self.assertRaisesRegex(source.Refused, "manual cutover"):
+                    source.admit(RUN, self.directory)
+
+    def test_candidate_cannot_add_a_second_hosted_engine_pin(self):
+        hosted = source.HOSTED_MANIFEST
+        for extra_pin in (b'"review-sensei==0.9.5"', b'"review-sensei>=0.9.4"'):
+            with self.subTest(extra_pin=extra_pin):
+                self.set_candidate_files(
+                    {
+                        **BUMPED,
+                        hosted: BUMPED[hosted].replace(
+                            b'0.9.5"]', b'0.9.5", ' + extra_pin + b"]", 1
+                        ),
+                    }
+                )
+                with self.assertRaisesRegex(
+                    source.Refused, "valid matched Python package pair"
+                ):
+                    source.admit(RUN, self.directory)
+
     def test_changed_workflows_and_non_version_manifest_bytes_require_cutover(self):
         cases = (
             *((name, b"workflow changed") for name in source.WORKFLOW_SURFACE),
@@ -468,6 +525,8 @@ class PromotionTests(unittest.TestCase):
         return source.promote(self.directory, RUN, OLD_TAG, BEFORE, self.env)
 
     def test_paired_bump_has_a_single_leased_write_and_exact_signed_readback(self):
+        for path in (source.CORE_MANIFEST, source.HOSTED_MANIFEST):
+            self.files[BEFORE][path] = BASELINE[path].replace(b"\n", b"\r\n")
         result = self.invoke()
         self.assertEqual(result["tag_object"], NEW_TAG)
         self.assertEqual(result["status"], "promoted")

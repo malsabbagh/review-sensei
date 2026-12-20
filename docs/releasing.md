@@ -599,9 +599,10 @@ permits a retry with another source or a lease reset.
 This automatic lane is for forward source updates. An unchanged source is a
 no-op. Ordinary Release Marshal version bumps, including a matching update
 to the GitHub package's exact engine pin, do not hold bare `v6` once full CI
-is green. The candidate manifests and installed entry points are still
-qualified. A change to either public workflow, another kind of manifest
-change, a missing or invalid signed old `v6`, or a rollback requires the
+is green. The gate compares parsed TOML values, permitting formatting-only
+differences without ignoring changes to other fields. The raw candidate files
+and installed entry points are still qualified. A change to either public
+workflow, another kind of manifest change, a missing or invalid signed old `v6`, or a rollback requires the
 manual owner procedure above. Workflow edits can change what executes in
 downstream repositories; full CI and a compatible entry point alone are
 not a substitute for cutover qualification.
