@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://reviewsensei.dev/schemas/v1/sensei-review-request-1.0.schema.json",
+  "title": "ReviewSensei thin request envelope v1.0 (sensei.review.request/1.0)",
+  "description": "Closed wrapper binding a frozen candidate, ordered text diff inventory, trusted policy/profile/budget, and separate untrusted task context digest.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "request_id",
+    "candidate",
+    "generation_profile",
+    "inventory",
+    "requested_categories",
+    "qualified_route",
+    "policy_sha256",
+    "budget",
+    "task_context_sha256"
+  ],
+  "properties": {
+    "schema": {"const": "sensei.review.request/1.0"},
+    "request_id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["base_sha", "merge_base_sha", "head_sha", "diff_sha256"],
+      "properties": {
+        "base_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "merge_base_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "head_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "diff_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "generation_profile": {"type": "string", "minLength": 1, "maxLength": 128},
+    "inventory": {"$ref": "https://reviewsensei.dev/schemas/v1/diff-inventory.schema.json"},
+    "requested_categories": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"type": "string", "minLength": 1, "maxLength": 64}
+    },
+    "qualified_route": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "model", "stage", "mode"],
+      "properties": {
+        "provider": {"type": "string", "minLength": 1, "maxLength": 128},
+        "model": {"type": "string", "minLength": 1, "maxLength": 128},
+        "stage": {"type": "string", "minLength": 1, "maxLength": 128},
+        "mode": {"enum": ["fixture", "live"]}
+      }
+    },
+    "policy_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_calls", "max_retries", "timeout_seconds"],
+      "properties": {
+        "max_calls": {"type": "integer", "minimum": 1, "maximum": 100},
+        "max_retries": {"type": "integer", "minimum": 0, "maximum": 10},
+        "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600}
+      }
+    },
+    "task_context_sha256": {
+      "description": "Digest of untrusted task instructions kept separate from trusted policy and profile.",
+      "anyOf": [
+        {"type": "null"},
+        {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      ]
+    }
+  }
+}

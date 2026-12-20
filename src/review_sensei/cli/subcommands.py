@@ -671,11 +671,55 @@ def _run_config_command(arguments: list[str]) -> int:
         return 2
 
 
+def _run_envelope_command(arguments: list[str]) -> int:
+    import argparse
+
+    from ..review_envelopes import (
+        validate_review_request_envelope,
+        validate_review_result_envelope,
+        verify_installed_inventory_capability,
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="review-sensei envelope",
+        description="Validate sensei.review.request/1.0 and sensei.review/1.0 envelopes offline (no inference).",
+    )
+    parser.add_argument(
+        "kind",
+        choices=("request", "result", "capability"),
+    )
+    parser.add_argument("--input", type=Path, required=True)
+    parser.add_argument("--request", type=Path, default=None)
+    args = parser.parse_args(arguments)
+    try:
+        payload = json.loads(args.input.read_text(encoding="utf-8"))
+        if args.kind == "request":
+            out = validate_review_request_envelope(payload)
+        elif args.kind == "result":
+            if args.request is None:
+                raise ReviewInputError(
+                    "--request is required when validating a result envelope"
+                )
+            req = json.loads(args.request.read_text(encoding="utf-8"))
+            out = validate_review_result_envelope(payload, request_envelope=req)
+        else:
+            out = verify_installed_inventory_capability(payload)
+        sys.stdout.write(
+            json.dumps({"ok": True, "kind": args.kind, "data": out}, sort_keys=True)
+            + "\n"
+        )
+        return 0
+    except (OSError, ValueError, TypeError, ReviewSenseiError) as exc:
+        _print_offline_error(exc)
+        return 2
+
+
 _OFFLINE_COMMANDS = {
     "doctor": _run_doctor_command,
     "plan": _run_plan_command,
     "learnings": _run_learnings_command,
     "evaluate-convergence": _run_evaluate_convergence_command,
+    "envelope": _run_envelope_command,
 }
 
 
