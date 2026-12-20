@@ -59,12 +59,16 @@ def _build_git_diff_repo(tmp_path: Path) -> tuple[str, str, str]:
 
     (repo / "keep.py").write_text("x = 2\n# café \u2028 line\n", encoding="utf-8")
     (repo / "dir with space").mkdir()
-    (repo / "dir with space" / "new file.py").write_text("ok = True\n", encoding="utf-8")
+    (repo / "dir with space" / "new file.py").write_text(
+        "ok = True\n", encoding="utf-8"
+    )
     (repo / "old.txt").unlink()
     _git(repo, "add", "-A")
     _git(repo, "commit", "-m", "head")
     head = _git(repo, "rev-parse", "HEAD").strip()
-    diff = _git(repo, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", base, head, "--")
+    diff = _git(
+        repo, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", base, head, "--"
+    )
     return base, head, diff
 
 
@@ -77,7 +81,12 @@ def _make_request(base: str, head: str, diff: str) -> dict:
         head_sha=head,
         generation_profile="typed-correctness-v1",
         requested_categories=["correctness", "security"],
-        qualified_route={"provider": "fixture", "model": "fixture-v1", "stage": "typed-correctness-v1", "mode": "fixture"},
+        qualified_route={
+            "provider": "fixture",
+            "model": "fixture-v1",
+            "stage": "typed-correctness-v1",
+            "mode": "fixture",
+        },
         policy_sha256=_sha_hex("policy-v1"),
         budget={"max_calls": 1, "max_retries": 0, "timeout_seconds": 120},
         task_context_sha256=_sha_hex("untrusted task prompt"),
@@ -96,7 +105,9 @@ def test_real_git_diff_add_modify_delete_spaces_unicode_u2028(tmp_path: Path) ->
     # Plan CLI --diff-inventory-only preserves the same diff digest and paths.
     patch_file = tmp_path / "candidate.patch"
     patch_file.write_bytes(diff.encode("utf-8"))
-    rc = cli_main(["plan", "--diff", str(patch_file), "--json", "--diff-inventory-only"])
+    rc = cli_main(
+        ["plan", "--diff", str(patch_file), "--json", "--diff-inventory-only"]
+    )
     assert rc == 0
 
 
@@ -120,7 +131,12 @@ def test_reject_unsupported_or_malformed_diffs_without_inference(bad_diff: str) 
             head_sha="b" * 40,
             generation_profile="typed-correctness-v1",
             requested_categories=["correctness"],
-            qualified_route={"provider": "fixture", "model": "fixture-v1", "stage": "s1", "mode": "fixture"},
+            qualified_route={
+                "provider": "fixture",
+                "model": "fixture-v1",
+                "stage": "s1",
+                "mode": "fixture",
+            },
             policy_sha256="c" * 64,
             budget={"max_calls": 1, "max_retries": 0, "timeout_seconds": 60},
         )
@@ -160,7 +176,9 @@ def test_result_envelope_fixture_matrix_and_capability_check(tmp_path: Path) -> 
     )
     assert partial["verdict"] == "incomplete"
     with pytest.raises(ReviewInputError):
-        validate_review_result_envelope({**partial, "verdict": "approved"})
+        validate_review_result_envelope(
+            {**partial, "verdict": "approved"}, request_envelope=req
+        )
 
     miss_hunk = build_review_result_envelope(
         request_envelope=req,
@@ -173,6 +191,98 @@ def test_result_envelope_fixture_matrix_and_capability_check(tmp_path: Path) -> 
         verification_decisions=[],
     )
     assert miss_hunk["verdict"] == "incomplete"
+
+    # Negative coverage/bounds/duplicate-path checks in both builder and validator.
+    for bad_paths, bad_hunks in [
+        (paths, hunks + 1),
+        (paths, -1),
+        (paths + ["unknown.py"], hunks),
+        (paths + [paths[0]], hunks),
+    ]:
+        with pytest.raises(ReviewInputError):
+            build_review_result_envelope(
+                request_envelope=req,
+                result_bytes=b"{}",
+                outcome_bytes=b"{}",
+                exit_code=0,
+                covered_paths=bad_paths,
+                covered_hunks=bad_hunks,
+                findings=[],
+                verification_decisions=[],
+            )
+        with pytest.raises(ReviewInputError):
+            validate_review_result_envelope(
+                {**good, "covered_paths": bad_paths, "covered_hunks": bad_hunks},
+                request_envelope=req,
+            )
+
+    # Unsettled effect/publication/verification cannot be approved.
+    for bad_envelope in [
+        {**good, "effect_certainty": "unknown"},
+        {**good, "publication_status": "unknown"},
+        {
+            **good,
+            "verification": {**good["verification"], "status": "failed"},
+        },
+        {
+            **good,
+            "effect_certainty": "none",
+            "publication_status": "published",
+        },
+    ]:
+        with pytest.raises(ReviewInputError):
+            validate_review_result_envelope(bad_envelope, request_envelope=req)
+
+    # Unknown publication with effect_certainty='none' stays held, not approved.
+    unknown_pub = build_review_result_envelope(
+        request_envelope=req,
+        result_bytes=b"{}",
+        outcome_bytes=b"{}",
+        exit_code=0,
+        covered_paths=paths,
+        covered_hunks=hunks,
+        findings=[],
+        verification_decisions=[],
+        effect_certainty="none",
+        publication_status="unknown",
+    )
+    assert unknown_pub["verdict"] == "held"
+    assert "reconcile_effect" in unknown_pub["obligations"]
+
+    # Contradictory none + published refused at build time.
+    with pytest.raises(ReviewInputError):
+        build_review_result_envelope(
+            request_envelope=req,
+            result_bytes=b"{}",
+            outcome_bytes=b"{}",
+            exit_code=0,
+            covered_paths=paths,
+            covered_hunks=hunks,
+            findings=[],
+            verification_decisions=[],
+            effect_certainty="none",
+            publication_status="published",
+        )
+
+    # expect_publication=True refuses unpublished approval.
+    unpub = build_review_result_envelope(
+        request_envelope=req,
+        result_bytes=b"{}",
+        outcome_bytes=b"{}",
+        exit_code=0,
+        covered_paths=paths,
+        covered_hunks=hunks,
+        findings=[],
+        verification_decisions=[],
+        publication_status="unpublished",
+        expect_publication=True,
+    )
+    assert unpub["verdict"] == "incomplete"
+    assert "reconcile_publication" in unpub["obligations"]
+
+    # Missing request_envelope fails closed.
+    with pytest.raises(ReviewInputError):
+        validate_review_result_envelope(good, request_envelope=None)  # type: ignore[arg-type]
 
     # Recovery states: resumable, paused, held/unknown.
     res = build_review_result_envelope(
@@ -213,7 +323,11 @@ def test_result_envelope_fixture_matrix_and_capability_check(tmp_path: Path) -> 
         effect_certainty="unknown",
         recovery_state="held",
     )
-    assert (held["verdict"], held["recovery_state"], held["effect_certainty"]) == ("held", "held", "unknown")
+    assert (held["verdict"], held["recovery_state"], held["effect_certainty"]) == (
+        "held",
+        "held",
+        "unknown",
+    )
 
     # Stale subject & conflicting policy refused.
     with pytest.raises(ReviewInputError):
@@ -241,19 +355,39 @@ def test_result_envelope_fixture_matrix_and_capability_check(tmp_path: Path) -> 
             subject_override={**req["candidate"], "head_sha": "0" * 40},
         )
 
-    # Same-version artifact lacking inventory capability is refused.
-    assert verify_installed_inventory_capability({"version": "0.9.5", "capabilities": [INVENTORY_CAPABILITY]})["ok"] is True
-    with pytest.raises(ReviewInputError):
-        verify_installed_inventory_capability({"version": "0.9.5", "capabilities": []})
+    # Same-version artifact lacking inventory capability or invalid shape is refused.
+    assert (
+        verify_installed_inventory_capability(
+            {"version": "0.9.5", "capabilities": [INVENTORY_CAPABILITY]}
+        )["ok"]
+        is True
+    )
+    for bad_cap in [
+        {"version": "0.9.5", "capabilities": []},
+        {"capabilities": [INVENTORY_CAPABILITY]},
+        {"version": 123, "capabilities": [INVENTORY_CAPABILITY]},
+        {"version": "0.9.5", "capabilities": [1]},
+    ]:
+        with pytest.raises(ReviewInputError):
+            verify_installed_inventory_capability(bad_cap)
 
-    # Offline CLI envelope validation round-trip.
+    # Offline CLI envelope validation round-trip and required --request enforcement.
     with tempfile.TemporaryDirectory() as d:
         req_p = Path(d) / "req.json"
         res_p = Path(d) / "res.json"
         cap_p = Path(d) / "cap.json"
         req_p.write_text(json.dumps(req), encoding="utf-8")
         res_p.write_text(json.dumps(good), encoding="utf-8")
-        cap_p.write_text(json.dumps({"version": "0.9.5", "capabilities": [INVENTORY_CAPABILITY]}), encoding="utf-8")
+        cap_p.write_text(
+            json.dumps({"version": "0.9.5", "capabilities": [INVENTORY_CAPABILITY]}),
+            encoding="utf-8",
+        )
         assert cli_main(["envelope", "request", "--input", str(req_p)]) == 0
-        assert cli_main(["envelope", "result", "--input", str(res_p), "--request", str(req_p)]) == 0
+        assert (
+            cli_main(
+                ["envelope", "result", "--input", str(res_p), "--request", str(req_p)]
+            )
+            == 0
+        )
+        assert cli_main(["envelope", "result", "--input", str(res_p)]) == 2
         assert cli_main(["envelope", "capability", "--input", str(cap_p)]) == 0

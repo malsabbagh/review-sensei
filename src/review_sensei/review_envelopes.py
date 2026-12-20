@@ -44,15 +44,24 @@ def verify_installed_inventory_capability(
     """Reject a same-version Review artifact lacking the diff-inventory capability."""
     if not isinstance(capabilities, dict):
         raise ReviewInputError("capabilities payload must be a JSON object")
+    version = capabilities.get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise ReviewInputError(
+            "capabilities payload requires a non-empty string version"
+        )
     items = capabilities.get("capabilities")
-    if not isinstance(items, list) or INVENTORY_CAPABILITY not in items:
+    if (
+        not isinstance(items, list)
+        or any(not isinstance(item, str) or not item.strip() for item in items)
+        or INVENTORY_CAPABILITY not in items
+    ):
         raise ReviewInputError(
             f"installed review artifact lacks required capability '{INVENTORY_CAPABILITY}'"
         )
     return {
         "ok": True,
         "capability": INVENTORY_CAPABILITY,
-        "version": capabilities.get("version"),
+        "version": version,
     }
 
 
@@ -104,8 +113,38 @@ def validate_review_request_envelope(envelope: dict[str, Any]) -> dict[str, Any]
     path_set = set(paths)
     for idx, hunk in enumerate(hunks, start=1):
         if hunk["index"] != idx or hunk["path"] not in path_set:
-            raise ReviewInputError("inventory hunks are not contiguous or reference unknown path")
+            raise ReviewInputError(
+                "inventory hunks are not contiguous or reference unknown path"
+            )
     return envelope
+
+
+def _validate_coverage_inputs(
+    covered_paths: Any,
+    covered_hunks: Any,
+    expected_paths: set[str],
+    expected_hunks: int,
+) -> list[str]:
+    if not isinstance(covered_paths, list) or any(
+        not isinstance(p, str) or not p.strip() for p in covered_paths
+    ):
+        raise ReviewInputError("covered_paths must be a list of non-empty strings")
+    if len(set(covered_paths)) != len(covered_paths):
+        raise ReviewInputError("covered_paths must not contain duplicate entries")
+    unknown_paths = set(covered_paths) - expected_paths
+    if unknown_paths:
+        raise ReviewInputError(
+            f"covered_paths contains unknown path(s): {sorted(unknown_paths)}"
+        )
+    if (
+        type(covered_hunks) is not int
+        or covered_hunks < 0
+        or covered_hunks > expected_hunks
+    ):
+        raise ReviewInputError(
+            f"covered_hunks must be an integer in [0, {expected_hunks}]"
+        )
+    return list(covered_paths)
 
 
 def build_review_result_envelope(
@@ -121,6 +160,7 @@ def build_review_result_envelope(
     publication_status: str = "not_requested",
     effect_certainty: str = "confirmed",
     recovery_state: str = "none",
+    expect_publication: bool = False,
     obligations: list[str] | None = None,
     policy_sha256: str | None = None,
     subject_override: dict[str, Any] | None = None,
@@ -129,24 +169,45 @@ def build_review_result_envelope(
     validate_review_request_envelope(request_envelope)
     effective_policy = policy_sha256 or request_envelope["policy_sha256"]
     if effective_policy != request_envelope["policy_sha256"]:
-        raise ReviewInputError("result policy_sha256 conflicts with request policy_sha256")
-    if subject_override is not None and subject_override != request_envelope["candidate"]:
-        raise ReviewInputError("result candidate subject is stale or mismatches request")
+        raise ReviewInputError(
+            "result policy_sha256 conflicts with request policy_sha256"
+        )
+    if (
+        subject_override is not None
+        and subject_override != request_envelope["candidate"]
+    ):
+        raise ReviewInputError(
+            "result candidate subject is stale or mismatches request"
+        )
     if recovery_state not in RECOVERY_STATES:
         raise ReviewInputError(f"unsupported recovery_state: {recovery_state!r}")
+    if effect_certainty == "none" and publication_status == "published":
+        raise ReviewInputError(
+            "publication_status 'published' contradicts effect_certainty 'none'"
+        )
 
     req_inv = request_envelope["inventory"]
     expected_paths = set(req_inv["paths"])
     expected_hunks = len(req_inv["hunks"])
-    coverage_complete = set(covered_paths) == expected_paths and covered_hunks == expected_hunks
+    validated_paths = _validate_coverage_inputs(
+        covered_paths, covered_hunks, expected_paths, expected_hunks
+    )
+    coverage_complete = (
+        set(validated_paths) == expected_paths and covered_hunks == expected_hunks
+    )
     unresolved_blocking = sum(
         1
         for item in findings
-        if item.get("blocking") is True and item.get("status") not in {"resolved", "overridden", "disproven"}
+        if item.get("blocking") is True
+        and item.get("status") not in {"resolved", "overridden", "disproven"}
     )
 
     result_obligations = list(obligations or [])
-    if recovery_state == "held" or effect_certainty == "unknown":
+    if (
+        recovery_state == "held"
+        or effect_certainty == "unknown"
+        or publication_status == "unknown"
+    ):
         ver_status = "held"
         verdict = "held"
         if "reconcile_effect" not in result_obligations:
@@ -167,6 +228,11 @@ def build_review_result_envelope(
     elif unresolved_blocking > 0:
         ver_status = "verified"
         verdict = "changes_requested"
+    elif expect_publication and publication_status != "published":
+        ver_status = "incomplete"
+        verdict = "incomplete"
+        if "reconcile_publication" not in result_obligations:
+            result_obligations.append("reconcile_publication")
     else:
         ver_status = "verified"
         verdict = "approved"
@@ -181,7 +247,7 @@ def build_review_result_envelope(
         "outcome_sha256": _bytes_sha256(outcome_bytes),
         "exit_code": exit_code,
         "coverage_complete": coverage_complete,
-        "covered_paths": list(covered_paths),
+        "covered_paths": validated_paths,
         "covered_hunks": covered_hunks,
         "findings": [dict(f) for f in findings],
         "verification": {
@@ -202,25 +268,70 @@ def build_review_result_envelope(
 def validate_review_result_envelope(
     envelope: dict[str, Any],
     *,
-    request_envelope: dict[str, Any] | None = None,
+    request_envelope: dict[str, Any],
 ) -> dict[str, Any]:
-    """Validate ``sensei.review/1.0`` and refuse empty-but-partial approvals."""
+    """Validate ``sensei.review/1.0`` against its request and refuse partial/unsettled approvals."""
+    if not isinstance(request_envelope, dict):
+        raise ReviewInputError(
+            "request_envelope is required to validate a review result envelope"
+        )
+    validate_review_request_envelope(request_envelope)
     validate_public_document(envelope, RESULT_SCHEMA_NAME)
+
+    if envelope["request_sha256"] != _canonical_sha256(request_envelope):
+        raise ReviewInputError("result request_sha256 does not match request envelope")
+    if envelope["candidate"] != request_envelope["candidate"]:
+        raise ReviewInputError("result candidate does not match request envelope")
+    if envelope["policy_sha256"] != request_envelope["policy_sha256"]:
+        raise ReviewInputError("result policy_sha256 does not match request envelope")
+    req_inv = request_envelope["inventory"]
+    if envelope["inventory_sha256"] != _canonical_sha256(req_inv):
+        raise ReviewInputError(
+            "result inventory_sha256 does not match request envelope"
+        )
+
+    expected_paths = set(req_inv["paths"])
+    expected_hunks = len(req_inv["hunks"])
+    validated_paths = _validate_coverage_inputs(
+        envelope["covered_paths"],
+        envelope["covered_hunks"],
+        expected_paths,
+        expected_hunks,
+    )
+    actual_complete = (
+        set(validated_paths) == expected_paths
+        and envelope["covered_hunks"] == expected_hunks
+    )
+    if envelope["coverage_complete"] != actual_complete:
+        raise ReviewInputError(
+            "coverage_complete does not match covered_paths/covered_hunks vs inventory"
+        )
+    if (
+        envelope["effect_certainty"] == "none"
+        and envelope["publication_status"] == "published"
+    ):
+        raise ReviewInputError(
+            "publication_status 'published' contradicts effect_certainty 'none'"
+        )
     if envelope["verdict"] == "approved":
         if not envelope["coverage_complete"]:
             raise ReviewInputError("approved verdict requires complete native coverage")
+        if envelope["exit_code"] != 0:
+            raise ReviewInputError("approved verdict requires exit_code == 0")
+        if envelope["verification"]["status"] != "verified":
+            raise ReviewInputError(
+                "approved verdict requires verification.status == 'verified'"
+            )
         if envelope["verification"]["unresolved_blocking"] != 0:
-            raise ReviewInputError("approved verdict cannot retain unresolved blocking findings")
-        if envelope["recovery_state"] != "none" or envelope["effect_certainty"] == "unknown":
-            raise ReviewInputError("approved verdict requires settled recovery_state and known effects")
-    if request_envelope is not None:
-        validate_review_request_envelope(request_envelope)
-        if envelope["request_sha256"] != _canonical_sha256(request_envelope):
-            raise ReviewInputError("result request_sha256 does not match request envelope")
-        if envelope["candidate"] != request_envelope["candidate"]:
-            raise ReviewInputError("result candidate does not match request envelope")
-        if envelope["policy_sha256"] != request_envelope["policy_sha256"]:
-            raise ReviewInputError("result policy_sha256 does not match request envelope")
-        if envelope["inventory_sha256"] != _canonical_sha256(request_envelope["inventory"]):
-            raise ReviewInputError("result inventory_sha256 does not match request envelope")
+            raise ReviewInputError(
+                "approved verdict cannot retain unresolved blocking findings"
+            )
+        if (
+            envelope["recovery_state"] != "none"
+            or envelope["effect_certainty"] not in {"confirmed", "none"}
+            or envelope["publication_status"] == "unknown"
+        ):
+            raise ReviewInputError(
+                "approved verdict requires settled recovery_state and known effects"
+            )
     return envelope

@@ -696,15 +696,18 @@ def _run_envelope_command(arguments: list[str]) -> int:
         if args.kind == "request":
             out = validate_review_request_envelope(payload)
         elif args.kind == "result":
-            req = (
-                json.loads(args.request.read_text(encoding="utf-8"))
-                if args.request is not None
-                else None
-            )
+            if args.request is None:
+                raise ReviewInputError(
+                    "--request is required when validating a result envelope"
+                )
+            req = json.loads(args.request.read_text(encoding="utf-8"))
             out = validate_review_result_envelope(payload, request_envelope=req)
         else:
             out = verify_installed_inventory_capability(payload)
-        sys.stdout.write(json.dumps({"ok": True, "kind": args.kind, "data": out}, sort_keys=True) + "\n")
+        sys.stdout.write(
+            json.dumps({"ok": True, "kind": args.kind, "data": out}, sort_keys=True)
+            + "\n"
+        )
         return 0
     except (OSError, ValueError, TypeError, ReviewSenseiError) as exc:
         _print_offline_error(exc)
