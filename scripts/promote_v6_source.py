@@ -8,8 +8,10 @@ import json
 import os
 import subprocess
 import sys
+import tomllib
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
+from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,13 @@ import qualify_v6_candidate
 import release_docs as docs
 import release_docs_bot as bot
 import sign_release as signer
+from qualify_published_cli import (
+    ENGINE,
+    HOSTED,
+    HOSTED_MANIFEST,
+    exact_version,
+    require_hosted_pin,
+)
 
 REPO_ID = 1336322077
 CI_ID = 337032349
@@ -32,14 +41,14 @@ TAG = "v6"
 TAG_REF = "refs/tags/v6"
 ACTIVATE = "V6_SOURCE_AUTO_PROMOTION"
 MAX_EVENT_BYTES = 2 * 1024 * 1024
-SURFACE = frozenset(
+CORE_MANIFEST = "pyproject.toml"
+WORKFLOW_SURFACE = frozenset(
     {
-        "pyproject.toml",
-        "packages/python/review-sensei-github/pyproject.toml",
         ".github/workflows/review-sensei-review.yml",
         ".github/workflows/review-sensei-v6.yml",
     }
 )
+SURFACE = WORKFLOW_SURFACE | {CORE_MANIFEST, HOSTED_MANIFEST}
 
 
 class Refused(ValueError):
@@ -137,18 +146,83 @@ def require_exact_ci(selected: SourceRun) -> dict[str, Any]:
     return run
 
 
-def surface_hashes(source: str) -> dict[str, str]:
-    return {
-        path: sha256(gate.source_file(source, path)).hexdigest()
-        for path in sorted(SURFACE)
-    }
+def surface_files(source: str) -> dict[str, bytes]:
+    return {path: gate.source_file(source, path) for path in sorted(SURFACE)}
 
 
-def require_same_surface(previous: str, candidate: dict[str, str]) -> None:
-    if candidate != surface_hashes(previous):
+def manifest_without_release_fields(
+    files: dict[str, bytes],
+) -> dict[str, dict[str, Any]]:
+    """Mask only verified release fields; leave all other TOML data in place."""
+    try:
+        manifests = {
+            path: tomllib.loads(files[path].decode("utf-8"), parse_float=Decimal)
+            for path in (CORE_MANIFEST, HOSTED_MANIFEST)
+        }
+        core = manifests[CORE_MANIFEST]["project"]
+        hosted = manifests[HOSTED_MANIFEST]["project"]
+        if (core["name"], hosted["name"]) != (ENGINE, HOSTED):
+            raise ValueError("unexpected distribution name")
+        version = exact_version(core.pop("version"))
+        exact_version(hosted.pop("version"))
+        dependencies = hosted["dependencies"]
+        if not isinstance(dependencies, list) or any(
+            not isinstance(dependency, str) for dependency in dependencies
+        ):
+            raise ValueError("invalid hosted dependencies")
+        require_hosted_pin(dependencies, version)
+        # TOML cannot contain None: mask the exact pin without dropping its slot
+        # or overlooking a change to the remaining entries.
+        dependencies[dependencies.index(f"{ENGINE}=={version}")] = None
+        return manifests
+    except (argparse.ArgumentTypeError, KeyError, TypeError, ValueError) as exc:
         raise Refused(
-            "caller, callable or manifest changed; qualify the manual cutover"
+            "bare v6 candidate requires a valid matched Python package pair"
+        ) from exc
+
+
+def same_manifest_values(prior: Any, current: Any) -> bool:
+    if type(prior) is not type(current):
+        return False
+    if isinstance(prior, dict):
+        return prior.keys() == current.keys() and all(
+            same_manifest_values(value, current[key]) for key, value in prior.items()
         )
+    if isinstance(prior, list):
+        return len(prior) == len(current) and all(
+            same_manifest_values(old, new)
+            for old, new in zip(prior, current, strict=True)
+        )
+    if isinstance(prior, Decimal):
+        # Compare without floating-point rounding or NaN equality.
+        return prior.as_tuple() == current.as_tuple()
+    # TOML date/time values are not needed for the current manifests. Do not
+    # guess equivalence for unfamiliar scalar types in a changed manifest.
+    return (prior is None or isinstance(prior, (str, bool, int))) and prior == current
+
+
+def require_automatic_surface(
+    previous: str, candidate: str, *, receipt_hashes: dict[str, str] | None = None
+) -> None:
+    current = surface_files(candidate)
+    if receipt_hashes is not None and receipt_hashes != {
+        path: sha256(raw).hexdigest() for path, raw in current.items()
+    }:
+        raise Refused("the bare v6 candidate receipt does not bind the exact surface")
+    prior = surface_files(previous)
+    if any(current[path] != prior[path] for path in WORKFLOW_SURFACE):
+        raise Refused("caller or callable changed; qualify the manual cutover")
+
+    # Signer jobs use only the standard-library TOML reader; no package or
+    # workflow from the candidate is loaded as executable code.
+    prior_manifests = manifest_without_release_fields(prior)
+    current_manifests = manifest_without_release_fields(current)
+    if any(
+        prior[path] != current[path]
+        and not same_manifest_values(prior_manifests[path], current_manifests[path])
+        for path in prior_manifests
+    ):
+        raise Refused("non-version package manifest change; qualify the manual cutover")
 
 
 def verify_forward(previous: str, source: str) -> None:
@@ -190,7 +264,9 @@ def admit(selected: SourceRun, output: Path) -> dict[str, Any]:
         or set(candidate_hashes) != SURFACE
     ):
         raise Refused("the bare v6 candidate receipt does not bind the exact run")
-    require_same_surface(previous, candidate_hashes)
+    require_automatic_surface(
+        previous, selected.source, receipt_hashes=candidate_hashes
+    )
     require_lease(old, previous)
     protected_main(selected.source)
     return {
@@ -265,7 +341,7 @@ def promote(
     # The preflight job is useful for refusing bad events before key access,
     # but its outputs alone cannot authorize the current promotion.
     qualify_v6_candidate.installed_entry_smoke(run, selected.source)
-    require_same_surface(previous, surface_hashes(selected.source))
+    require_automatic_surface(previous, selected.source)
     protected_main(selected.source)
 
     app_id = environ.get("RELEASE_DOCS_APP_ID", "")

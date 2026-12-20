@@ -596,13 +596,23 @@ The App push starts the normal downstream major-channel validator; its green
 result is separate from the signed readback. A failure or uncertain write never
 permits a retry with another source or a lease reset.
 
-This initial automatic lane is for forward, source-only updates. An unchanged
-source is a no-op. Changes to either public workflow or package manifest, a
-missing or invalid signed old `v6`, and a rollback require the manual owner
-procedure above. Keep the flag unset until read-only admission has been observed
-on a green main push. Turn it off and let any active promotion finish before a
-manual cutover, cohort/drain operation or rollback. Protected approvals and
-provider/Worker validation still apply to such operations.
+This automatic lane is for forward source updates. An unchanged source is a
+no-op. Ordinary Release Marshal version bumps, including a matching update
+to the GitHub package's exact engine pin, do not hold bare `v6` once full CI
+is green. The gate compares parsed TOML values, permitting formatting-only
+differences without ignoring changes to other fields. The raw candidate files
+and installed entry points are still qualified. A change to either public
+workflow, another kind of manifest change, a missing or invalid signed old `v6`, or a rollback requires the
+manual owner procedure above. Workflow edits can change what executes in
+downstream repositories; full CI and a compatible entry point alone are
+not a substitute for cutover qualification.
+
+Keep the flag unset until read-only admission has been observed on a green
+main push. Turn it off and let any active promotion finish before a manual
+cutover, cohort/drain operation or rollback. Protected approvals and
+provider/Worker validation still apply. Use the separate [Release Marshal
+stable procedure](v6-stable-promotion.md) for published-pair validation,
+canaries and signed `v6-stable` advancement.
 
 ### Verify the candidate before an authorized move
 
