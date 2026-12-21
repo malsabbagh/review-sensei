@@ -2,12 +2,15 @@ import json
 import shutil
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from itertools import repeat
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import URLError
 from urllib.request import Request
 
+from review_sensei_github import cli, setup
 from review_sensei_github.checks import REVIEW_CHECK_NAME
 from review_sensei_github.doctor import with_github_checks
 
@@ -62,6 +65,48 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertIn(REVIEW_CHECK_NAME, gate["detail"])
         self.assertIn("administrator", gate["detail"])
         self.assertIn("required", gate["detail"])
+
+    def _doctor_caller(self, content: str):
+        with tempfile.TemporaryDirectory() as temporary:
+            caller = Path(temporary) / setup.WORKFLOW_PATH
+            caller.parent.mkdir(parents=True)
+            caller.write_text(content, encoding="utf-8")
+            stdout = StringIO()
+            with patch.dict("os.environ", {}, clear=True), redirect_stdout(stdout):
+                cli.main(["doctor", "--json", "--context-root", temporary])
+            report = json.loads(stdout.getvalue())
+            return next(c for c in report["checks"] if c["name"] == "caller-workflow")
+
+    def test_doctor_reports_the_installed_caller_contract(self):
+        for channel, content, version in (
+            ("v6", setup._v6_channel_caller("v6"), "v6"),
+            ("v6-stable", setup._v6_channel_caller("v6-stable"), "v6"),
+            ("v5", setup._tagged_workflow("v5"), "5.2"),
+        ):
+            with self.subTest(channel=channel):
+                check = self._doctor_caller(content)
+                self.assertEqual(check["status"], "pass")
+                self.assertIn(f"matches caller contract {version} (", check["detail"])
+
+    def test_doctor_reports_the_stale_callers_target_contract(self):
+        for channel, content, detected, target in (
+            ("v6", setup._v6_channel_caller("v6") + "# local edit\n", "unknown", "v6"),
+            (
+                "v6-stable",
+                setup._v6_channel_caller("v6-stable") + "# local edit\n",
+                "unknown",
+                "v6",
+            ),
+            ("v5", setup._sensei_only_v5_workflow("v5"), "5.0", "5.2"),
+            ("v4", setup._merge_focused_v4_caller_bytes(), "legacy", "5.2"),
+        ):
+            with self.subTest(channel=channel):
+                check = self._doctor_caller(content)
+                self.assertEqual(check["status"], "action")
+                self.assertIn(
+                    f"is at caller contract {detected} (target {target})",
+                    check["detail"],
+                )
 
     def test_plan_never_enables_writes_or_provider_calls(self):
         report = build_plan(diff=DIFF, repository="owner/repo", pull_request=3)

@@ -12,7 +12,6 @@ from typing import Any
 from review_sensei.diagnostics import DiagnosticCheck
 from review_sensei_github.checks import REVIEW_CHECK_NAME, required_check_identity
 from review_sensei_github.setup import (
-    CALLER_CONTRACT_VERSION,
     LOCAL_TRIGGER_OVERRIDE_PATH,
     SETUP_APP_LOGIN,
     WORKFLOW_PATH,
@@ -53,7 +52,7 @@ def github_caller_workflow_check(context_root: Path) -> DiagnosticCheck | None:
             "caller-workflow",
             "pass",
             (
-                f"{WORKFLOW_PATH} matches caller contract {CALLER_CONTRACT_VERSION} "
+                f"{WORKFLOW_PATH} matches caller contract {drift.contract_version} "
                 f"(setup_version={drift.setup_version}, "
                 f"recovery_inputs={drift.recovery_inputs_enabled})"
             ),
@@ -64,7 +63,8 @@ def github_caller_workflow_check(context_root: Path) -> DiagnosticCheck | None:
         "action",
         (
             f"{WORKFLOW_PATH} is at caller contract {drift.contract_version} "
-            f"(target {CALLER_CONTRACT_VERSION}); stale capabilities: {stale_list}"
+            f"(target {drift.target_contract_version}); "
+            f"stale capabilities: {stale_list}"
         ),
     )
 
