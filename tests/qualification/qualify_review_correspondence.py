@@ -25,6 +25,14 @@ from review_sensei.models import ReviewResult
 from review_sensei.outcomes import RunOutcome
 from review_sensei.primary_diff_planner import compute_hunk_id
 from review_sensei.review_decision_contract import strict_json
+from review_sensei.review_envelopes import (
+    _canonical_sha256 as envelope_canonical_sha256,
+)
+from review_sensei.review_envelopes import (
+    validate_review_request_envelope,
+    validate_review_result_envelope,
+    verify_installed_inventory_capability,
+)
 from review_sensei.schemas import validate_public_document
 
 LIMIT = 1 << 20
@@ -64,6 +72,27 @@ def exact(actual, expected, reason):
     require(canonical_sha256(actual) == canonical_sha256(expected), reason)
 
 
+def _validate_subject(s):
+    refs = {"base_sha", "merge_base_sha", "head_sha", "tree_sha"}
+    require(
+        type(s) is dict
+        and set(s)
+        == refs
+        | {"repository", "repository_id", "pull_request_number", "candidate_sha256"}
+        and re.fullmatch(
+            r"[A-Za-z0-9_-]{1,39}/(?!\.\.?$)[A-Za-z0-9_.-]{1,100}", s["repository"]
+        )
+        and all(re.fullmatch("[0-9a-f]{40}", s[k]) for k in refs)
+        and type(s["repository_id"]) is int
+        and s["repository_id"] > 0
+        and type(s["pull_request_number"]) is int
+        and s["pull_request_number"] > 0
+        and re.fullmatch("[0-9a-f]{64}", s["candidate_sha256"]),
+        "subject",
+    )
+    return s
+
+
 def binding(raw):
     pins = document(raw)
     ids = {"app_id", "bot_user_id", "review_id", "check_id", "run_id"}
@@ -95,35 +124,87 @@ def binding(raw):
         and pins["evidence_policy"] in ("confirmed", "legacy"),
         "binding",
     )
-    s = pins["subject"]
-    refs = {"base_sha", "merge_base_sha", "head_sha", "tree_sha"}
+    _validate_subject(pins["subject"])
     require(
-        type(s) is dict
-        and set(s)
-        == refs
-        | {"repository", "repository_id", "pull_request_number", "candidate_sha256"}
-        and re.fullmatch(
-            r"[A-Za-z0-9_-]{1,39}/(?!\.\.?$)[A-Za-z0-9_.-]{1,100}", s["repository"]
-        )
-        and all(re.fullmatch("[0-9a-f]{40}", s[k]) for k in refs),
-        "subject",
-    )
-    require(
-        all(
-            type(v) is int and v > 0
-            for v in [
-                s["repository_id"],
-                s["pull_request_number"],
-                *(pins[k] for k in ids),
-            ]
-        )
-        and all(
-            re.fullmatch("[0-9a-f]{64}", h)
-            for h in [s["candidate_sha256"], *(pins[k] for k in hashes)]
-        )
+        all(type(pins[k]) is int and pins[k] > 0 for k in ids)
+        and all(re.fullmatch("[0-9a-f]{64}", pins[k]) for k in hashes)
         and all(
             type(pins[k]) is str and pins[k].strip()
             for k in ("provider", "model", "candidate_repository")
+        ),
+        "binding",
+    )
+    return pins
+
+
+def binding_v2(raw):
+    pins = document(raw)
+    ids = {"app_id", "bot_user_id", "review_id", "check_id", "run_id"}
+    hashes = {
+        "cli_policy_sha256",
+        "hosted_policy_sha256",
+        "hosted_sha256",
+        "invocation_id",
+        "request_envelope_sha256",
+        "result_envelope_sha256",
+        "evidence_request_sha256",
+        "capabilities_sha256",
+    }
+    strings = {
+        "candidate_repository",
+        "provider",
+        "model",
+        "stage",
+        "generation_profile",
+    }
+    require(
+        set(pins)
+        == ids
+        | hashes
+        | strings
+        | {
+            "schema",
+            "subject",
+            "mode",
+            "requested_categories",
+            "budget",
+            "task_context_sha256",
+            "capture",
+        }
+        and pins["schema"] == "review-correspondence/2"
+        and pins["mode"] == "fixture",
+        "binding",
+    )
+    _validate_subject(pins["subject"])
+    cats = pins["requested_categories"]
+    budget = pins["budget"]
+    capture = pins["capture"]
+    ctx = pins["task_context_sha256"]
+    capture_hashes = ("result", "outcome", "typed")
+    require(
+        all(type(pins[k]) is int and pins[k] > 0 for k in ids)
+        and all(re.fullmatch("[0-9a-f]{64}", pins[k]) for k in hashes)
+        and (ctx is None or (type(ctx) is str and re.fullmatch("[0-9a-f]{64}", ctx)))
+        and all(type(pins[k]) is str and pins[k].strip() for k in strings)
+        and type(cats) is list
+        and bool(cats)
+        and all(type(c) is str and c.strip() for c in cats)
+        and len(cats) == len(set(cats))
+        and type(budget) is dict
+        and set(budget) == {"max_calls", "max_retries", "timeout_seconds"}
+        and type(budget["max_calls"]) is int
+        and 1 <= budget["max_calls"] <= 100
+        and type(budget["max_retries"]) is int
+        and 0 <= budget["max_retries"] <= 10
+        and type(budget["timeout_seconds"]) is int
+        and 1 <= budget["timeout_seconds"] <= 3600
+        and type(capture) is dict
+        and set(capture) == {*capture_hashes, "exit_code"}
+        and type(capture["exit_code"]) is int
+        and capture["exit_code"] == 0
+        and all(
+            type(capture[k]) is str and re.fullmatch("[0-9a-f]{64}", capture[k])
+            for k in capture_hashes
         ),
         "binding",
     )
@@ -178,7 +259,7 @@ def git(repo, *args):
         return output.read()
 
 
-def verify_source(repo, subject, local, hosted):
+def verify_source(repo, subject, local, hosted, *, snapshot=None):
     """Reconcile each serialization against every changed blob, not patch-id."""
     base, merge, head = (subject[k] for k in ("base_sha", "merge_base_sha", "head_sha"))
     require(
@@ -236,6 +317,7 @@ def verify_source(repo, subject, local, hosted):
         return data.decode()
 
     seen = set()
+    postimage_paths = set()
     for i in range(0, len(metadata) - 1, 2):
         before, after, old, new, kind = metadata[i].removeprefix(":").split()
         path = metadata[i + 1]
@@ -251,7 +333,15 @@ def verify_source(repo, subject, local, hosted):
         require(
             mode in ("100644", "100755") and (kind != "M" or before == after), "mode"
         )
-        witness = BlobLineEvidence(blob(old), blob(new))
+        old_blob = blob(old)
+        new_blob = blob(new)
+        if snapshot is not None and new_blob is not None:
+            postimage_paths.add(path)
+            require(
+                path in snapshot and snapshot[path] == new_blob,
+                "typed-snapshot",
+            )
+        witness = BlobLineEvidence(old_blob, new_blob)
         a, b = local[path], hosted[path]
         for record in (a, b):
             require(
@@ -294,6 +384,8 @@ def verify_source(repo, subject, local, hosted):
     # The two coverage captures each bind their own ordered paths. Git can
     # enumerate them in a third order: match across sources by exact path.
     require(seen == local.keys() == hosted.keys(), "changed-path")
+    if snapshot is not None:
+        require(set(snapshot) == postimage_paths, "typed-snapshot")
 
 
 def records(text):
@@ -725,13 +817,9 @@ def app_facts(root, pins, hosted, rows):
     return app
 
 
-def compare(repo, trusted, evidence):
-    raw = read(trusted)
-    pins = binding(raw)
+def _verify_candidate(evidence, pins, local):
     subject = pins["subject"]
     candidate = document(read(evidence / "candidate.json", subject["candidate_sha256"]))
-    local = read(evidence / "candidate.patch")
-    hosted = read(evidence / "hosted.patch")
     require(
         all(
             re.fullmatch("[0-9a-f]{64}", candidate[k])
@@ -755,6 +843,231 @@ def compare(repo, trusted, evidence):
         },
         "candidate",
     )
+
+
+def envelope_typed_cli_facts(evidence, pins, local, local_text):
+    """Validate #772 closed envelopes bound to a 0.9.5 split typed-CLI capture."""
+    subject = pins["subject"]
+    capabilities = document(
+        read(evidence / "capabilities.json", pins["capabilities_sha256"])
+    )
+    try:
+        capability_result = verify_installed_inventory_capability(capabilities)
+    except ValueError as exc:
+        raise Hold("cli-capability") from exc
+
+    request_env = document(
+        read(evidence / "request-envelope.json", pins["request_envelope_sha256"])
+    )
+    try:
+        validate_review_request_envelope(request_env)
+    except ValueError as exc:
+        raise Hold("request-envelope") from exc
+
+    expected_candidate = {
+        "base_sha": subject["base_sha"],
+        "merge_base_sha": subject["merge_base_sha"],
+        "head_sha": subject["head_sha"],
+        "diff_sha256": digest(local),
+    }
+    expected_route = {
+        "provider": pins["provider"],
+        "model": pins["model"],
+        "stage": pins["stage"],
+        "mode": pins["mode"],
+    }
+    exact(request_env["candidate"], expected_candidate, "request-envelope")
+    exact(request_env["qualified_route"], expected_route, "request-envelope")
+    exact(
+        request_env["requested_categories"],
+        pins["requested_categories"],
+        "request-envelope",
+    )
+    exact(request_env["budget"], pins["budget"], "request-envelope")
+    require(
+        request_env["generation_profile"] == pins["generation_profile"]
+        and request_env["policy_sha256"] == pins["cli_policy_sha256"]
+        and request_env["task_context_sha256"] == pins["task_context_sha256"],
+        "request-envelope",
+    )
+    rebuilt_inventory = build_diff_inventory(local_text)
+    exact(request_env["inventory"], rebuilt_inventory, "cli-inventory")
+
+    result_env = document(
+        read(evidence / "result-envelope.json", pins["result_envelope_sha256"])
+    )
+    try:
+        validate_review_result_envelope(result_env, request_envelope=request_env)
+    except ValueError as exc:
+        raise Hold("result-envelope") from exc
+
+    capture = pins["capture"]
+    require(
+        result_env["exit_code"] == 0
+        and result_env["coverage_complete"] is True
+        and result_env["covered_paths"] == request_env["inventory"]["paths"]
+        and result_env["covered_hunks"] == len(request_env["inventory"]["hunks"])
+        and result_env["findings"] == []
+        and result_env["verification"]["status"] == "verified"
+        and result_env["verification"]["unresolved_blocking"] == 0
+        and result_env["verdict"] == "approved"
+        and result_env["obligations"] == []
+        and result_env["publication_status"] == "not_requested"
+        and result_env["effect_certainty"] == "none"
+        and result_env["recovery_state"] == "none"
+        and result_env["result_sha256"] == capture["result"]
+        and result_env["outcome_sha256"] == capture["outcome"]
+        and result_env["policy_sha256"] == pins["cli_policy_sha256"],
+        "result-envelope",
+    )
+
+    require(read(evidence / "input.diff") == local, "typed-diff")
+    typed_request = document(
+        read(evidence / "request.json", pins["evidence_request_sha256"])
+    )
+    snapshot = typed_request.get("snapshot")
+    require(type(snapshot) is dict, "typed-snapshot")
+    admission = {k: v for k, v in typed_request.items() if k != "snapshot"}
+    require(
+        admission.get("invocation_id") == pins["invocation_id"]
+        and admission.get("base_sha") == subject["merge_base_sha"]
+        and admission.get("head_sha") == subject["head_sha"]
+        and admission.get("provider") == pins["provider"]
+        and admission.get("model") == pins["model"]
+        and admission.get("diff_sha256") == digest(local),
+        "typed-admission",
+    )
+
+    typed_facts = typed_fixture_facts(evidence, admission=admission, capture=capture)
+    typed_record = document(read(evidence / "typed.json", capture["typed"]))
+    exact(typed_facts["inventory"], request_env["inventory"], "cli-inventory")
+    require(
+        typed_facts["verification"]["review_verdict"]["policy_digest"]
+        == pins["cli_policy_sha256"]
+        and result_env["inventory_sha256"]
+        == envelope_canonical_sha256(typed_record["inventory"])
+        and result_env["verification"]["decisions_sha256"]
+        == envelope_canonical_sha256(typed_record["verification"]["decisions"]),
+        "result-envelope",
+    )
+    cli = {
+        "assessment": {
+            "verdict": result_env["verdict"],
+            "verification_status": result_env["verification"]["status"],
+            "review_status": "complete",
+            "exit_code": result_env["exit_code"],
+            "outcome": typed_facts["outcome"],
+            "provider_calls": typed_facts["provider_calls"],
+            "recovery_state": result_env["recovery_state"],
+            "publication_status": result_env["publication_status"],
+            "effect_certainty": result_env["effect_certainty"],
+            "obligations": result_env["obligations"],
+            "evidence_policy": typed_facts["verification"]["evidence_policy"],
+            "analysis_evidence_policy": typed_facts["analysis"]["evidence_policy"],
+            "finding_verification": "not-applicable-empty",
+            "review_verdict": typed_facts["verification"]["review_verdict"],
+        },
+        "head_sha": subject["head_sha"],
+        "coverage": {
+            "complete": result_env["coverage_complete"],
+            "covered_paths": result_env["covered_paths"],
+            "covered_hunks": result_env["covered_hunks"],
+            "analysis": typed_facts["analysis"]["coverage"],
+        },
+        "unresolved_findings": result_env["verification"]["unresolved_blocking"],
+        "generation_profile": request_env["generation_profile"],
+        "inventory": request_env["inventory"],
+        "request_envelope_sha256": pins["request_envelope_sha256"],
+        "result_envelope_sha256": pins["result_envelope_sha256"],
+        "typed_capture": typed_facts["capture"],
+        "capabilities": capability_result,
+        "envelopes": {
+            "request": request_env,
+            "result": result_env,
+        },
+    }
+    return cli, snapshot
+
+
+def _compare_envelope_typed(repo, raw, evidence):
+    pins = binding_v2(raw)
+    subject = pins["subject"]
+    local = read(evidence / "candidate.patch")
+    hosted = read(evidence / "hosted.patch")
+    _verify_candidate(evidence, pins, local)
+    local_text = local.decode()
+    cli, snapshot = envelope_typed_cli_facts(evidence, pins, local, local_text)
+    rows = records(hosted.decode())
+    app = app_facts(evidence, pins, hosted, rows)
+    verify_source(repo, subject, records(local_text), rows, snapshot=snapshot)
+    mapping = "identical" if local == hosted else "same-blob-edits"
+    return {
+        "schema": pins["schema"],
+        "binding_sha256": digest(raw),
+        "subject": subject,
+        "mapping": mapping,
+        "status": "corresponds",
+        "cli": cli,
+        "hosted": app,
+        "facts": {
+            "corresponds": True,
+            "mapping": mapping,
+            "head_sha": subject["head_sha"],
+            "cli_assessment": {
+                "verdict": cli["assessment"]["verdict"],
+                "verification_status": cli["assessment"]["verification_status"],
+                "analysis_evidence_policy": cli["assessment"][
+                    "analysis_evidence_policy"
+                ],
+                "verification_evidence_policy": cli["assessment"]["evidence_policy"],
+                "exit_code": cli["assessment"]["exit_code"],
+                "provider_calls": cli["assessment"]["provider_calls"],
+            },
+            "app_review": {
+                "id": app["review"]["id"],
+                "verdict": app["review"]["state"],
+                "commit_id": app["review"]["commit_id"],
+                "html_url": app["review"]["html_url"],
+            },
+            "check_run": {
+                "check_id": app["check"]["id"],
+                "check_name": app["check"]["name"],
+                "check_head_sha": app["check"]["head_sha"],
+                "check_conclusion": app["check"]["conclusion"],
+                "run_id": app["run"]["id"],
+                "run_head_sha": app["run"]["head_sha"],
+                "run_html_url": app["run"]["html_url"],
+            },
+            "coverage": {
+                "cli_complete": cli["coverage"]["complete"],
+                "cli_paths": cli["coverage"]["covered_paths"],
+                "cli_hunks": cli["coverage"]["covered_hunks"],
+                "hosted_complete": app["coverage_complete"],
+                "hosted_hunk_ids": app["reviewed_hunk_ids"],
+            },
+            "unresolved_findings": {
+                "cli": cli["unresolved_findings"],
+                "hosted": app["unresolved_findings"],
+            },
+        },
+    }
+
+
+def compare_envelope_typed(repo, trusted, evidence):
+    """Compare #772 closed envelopes + 0.9.5 split typed CLI against hosted V6 App."""
+    return _compare_envelope_typed(repo, read(trusted), evidence)
+
+
+def compare(repo, trusted, evidence):
+    raw = read(trusted)
+    header = document(raw)
+    if header.get("schema") == "review-correspondence/2":
+        return _compare_envelope_typed(repo, raw, evidence)
+    pins = binding(raw)
+    subject = pins["subject"]
+    local = read(evidence / "candidate.patch")
+    hosted = read(evidence / "hosted.patch")
+    _verify_candidate(evidence, pins, local)
     local_text = local.decode()
     cli = cli_facts(evidence, pins, local_text)
     rows = records(hosted.decode())
