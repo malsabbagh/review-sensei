@@ -121,6 +121,12 @@ _MAX_TOTAL_BLOB_BYTES = 8 * _MAX_ARTIFACT_BYTES
 _MAX_CHANGED_FILES = 32
 _MAX_STRING_BYTES = 256
 _MAX_DIFF_BYTES = 4 * _MAX_ARTIFACT_BYTES
+_GIT_FAILURE_CODES = {
+    "rev-parse": "git-rev-parse-failed",
+    "merge-base": "git-merge-base-failed",
+    "diff-tree": "git-diff-tree-failed",
+    "cat-file": "git-cat-file-failed",
+}
 
 
 class PortableV2Error(ReviewInputError):
@@ -624,7 +630,7 @@ def _git_readonly(repo: Path, *args: str) -> bytes:
             check=False,
         )
         if result.returncode:
-            raise PortableV2Error(f"git-{args[0]}-failed")
+            raise PortableV2Error(_GIT_FAILURE_CODES.get(args[0], "git-command-failed"))
         _require(output.tell() <= _MAX_ARTIFACT_BYTES, "git-output-limit")
         output.seek(0)
         return output.read()
@@ -668,6 +674,13 @@ def _verify_record_metadata(
         "diff-metadata",
     )
     extra = lines[1:-2]
+    _require(
+        all(
+            line.startswith(("new file mode ", "deleted file mode ", "index "))
+            for line in extra
+        ),
+        "diff-metadata",
+    )
     if not extra and not require_extra:
         return
     if kind != "M":
@@ -817,10 +830,7 @@ def compare_portable_v2_correspondence(
     local_diff_sha256 = bytes_sha256(local_diff)
     hosted_diff_sha256 = bytes_sha256(hosted_diff)
     _require(ls["diff_sha256"] == local_diff_sha256, "local-diff-digest-mismatch")
-    _require(
-        hs["diff_sha256"] in {local_diff_sha256, hosted_diff_sha256},
-        "hosted-diff-digest-mismatch",
-    )
+    _require(hs["diff_sha256"] == hosted_diff_sha256, "hosted-diff-digest-mismatch")
 
     try:
         local_text = local_diff.decode("utf-8")

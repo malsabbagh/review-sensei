@@ -566,7 +566,18 @@ def test_rejects_missing_extra_ambiguous_changes_subjects_and_coverage(
             hosted_diff=extra_hosted,
         )
 
-    # Ambiguous / tampered edit content in hosted diff.
+    # Mismatched hosted diff digest (claims local digest while hosted bytes differ).
+    tampered_hosted_bytes = local_diff.replace(b"line_15 = 1500", b"line_15 = 9999")
+    with pytest.raises(PortableV2Error, match="hosted-diff-digest-mismatch"):
+        compare_portable_v2_correspondence(
+            repo,
+            local_candidate=local_env,
+            hosted_candidate=hosted_env,
+            local_diff=local_diff,
+            hosted_diff=tampered_hosted_bytes,
+        )
+
+    # Ambiguous / tampered edit content in hosted diff (even with matching digest).
     tampered_hosted = local_diff.replace(b"line_15 = 1500", b"line_15 = 9999")
     with pytest.raises(PortableV2Error, match="blob-mismatch"):
         compare_portable_v2_correspondence(
@@ -855,8 +866,7 @@ def test_trailing_newline_transitions_correspond(tmp_path: Path) -> None:
     assert report["changed_paths"] == ["add_nl.txt", "drop_nl.txt"]
 
 
-def test_rejects_change_limit_and_blob_limit_and_mode_change(tmp_path: Path) -> None:
-    # 1. >32 changed files fails explicitly with git-change-limit.
+def test_rejects_more_than_32_changed_files(tmp_path: Path) -> None:
     many_repo = tmp_path / "many"
     many_repo.mkdir()
     _git(many_repo, "init", "-b", "main")
@@ -895,7 +905,8 @@ def test_rejects_change_limit_and_blob_limit_and_mode_change(tmp_path: Path) -> 
             hosted_diff=many_diff,
         )
 
-    # 2. >1 MiB blob fails explicitly with git-blob-limit.
+
+def test_rejects_blob_exceeding_1mib(tmp_path: Path) -> None:
     big_repo = tmp_path / "big"
     big_repo.mkdir()
     _git(big_repo, "init", "-b", "main")
@@ -939,7 +950,8 @@ def test_rejects_change_limit_and_blob_limit_and_mode_change(tmp_path: Path) -> 
             hosted_diff=big_diff,
         )
 
-    # 3. Mode change (100644 -> 100755) fails explicitly with diff-mode.
+
+def test_rejects_mode_change_cross_platform(tmp_path: Path) -> None:
     mode_repo = tmp_path / "mode"
     mode_repo.mkdir()
     _git(mode_repo, "init", "-b", "main")
@@ -949,8 +961,9 @@ def test_rejects_change_limit_and_blob_limit_and_mode_change(tmp_path: Path) -> 
     _git(mode_repo, "commit", "-m", "base")
     m_base = _git(mode_repo, "rev-parse", "HEAD").decode("ascii").strip()
     target.write_text("#!/bin/sh\necho two\n", encoding="utf-8")
-    target.chmod(0o755)
-    _git(mode_repo, "add", ".")
+    _git(mode_repo, "add", "script.sh")
+    # Use git update-index so executable mode bit is recorded on Windows too.
+    _git(mode_repo, "update-index", "--chmod=+x", "script.sh")
     _git(mode_repo, "commit", "-m", "head")
     m_head = _git(mode_repo, "rev-parse", "HEAD").decode("ascii").strip()
     m_tree = _git(mode_repo, "rev-parse", f"{m_head}^{{tree}}").decode("ascii").strip()
@@ -963,6 +976,7 @@ def test_rejects_change_limit_and_blob_limit_and_mode_change(tmp_path: Path) -> 
         m_base,
         m_head,
     )
+    assert b"old mode 100644" in mode_diff and b"new mode 100755" in mode_diff
     mode_info = {
         "repo": mode_repo,
         "base": m_base,

@@ -287,9 +287,12 @@ def invoke_once(
 ) -> TransportResponse:
     """Invoke ``transport.send`` at most once with zero retry, fallback, or new authority.
 
-    Unexpected exceptions are captured as ``interrupted`` with
-    ``effect_certainty="unknown"``, unknown usage (all ``None``), and a fixed
-    diagnostic code without leaking exception messages or paths.
+    Unexpected ``Exception`` subclasses (including ``TimeoutError`` and
+    ``ConnectionError``) are conservatively captured as ``interrupted`` with
+    ``interruption_stage="in_flight"``, ``effect_certainty="unknown"``, unknown
+    usage (all ``None``), and a fixed diagnostic code without leaking exception
+    messages or paths. Fail-closed mapping never claims ``effect_certainty="none"``
+    unless the transport explicitly returns ``interruption_stage="before_send"``.
     """
     try:
         raw_response = transport.send(request)
@@ -345,12 +348,16 @@ class ReviewProviderTransportAdapter:
 
     Dispatches exclusively through ``request_packing.pack_primary`` and
     ``request_packing.complete_primary`` so Review retains sole ownership of
-    provider dispatch, admission, and single-attempt enforcement. Keeps batching,
-    policy, findings, writer fencing, coordinator, and ledger recovery outside
-    the transport boundary. Never invents token counts or cost USD.
+    provider dispatch, admission, and single-use admission tokens
+    (``request_packing.dispatch`` claims each ``PlannedRequest`` exactly once
+    and performs no retries). Keeps batching, policy, findings, writer fencing,
+    coordinator, and ledger recovery outside the transport boundary. Never
+    invents token counts or cost USD.
 
-    Note: ``effect_certainty="confirmed"`` here means the adapter observed a
-    returned ``ProviderResponse``; it does not claim independent provider-side
+    Note: ``attempts=1`` records one invocation through ``complete_primary``
+    and cannot observe internal retries inside an opaque third-party provider.
+    ``effect_certainty="confirmed"`` here means the adapter observed a returned
+    ``ProviderResponse``; it does not claim independent provider-side
     completion verification.
     """
 

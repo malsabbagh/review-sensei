@@ -127,6 +127,23 @@ def test_positive_fixture_preserves_observed_model_and_partial_usage() -> None:
     assert resp.response_sha256 == _sha256_text('{"ok":true}')
 
 
+def test_adapter_dispatches_once_even_when_provider_raises() -> None:
+    provider = _FakeProvider(TimeoutError("wire timeout"))
+    adapter = ReviewProviderTransportAdapter(provider)
+    req = TransportRequest(
+        request_id="req-once-err",
+        prompt="review prompt",
+        requested_model="preferred-model",
+    )
+    resp = invoke_once(adapter, req)
+    assert provider.calls == 1
+    assert resp.status == "interrupted"
+    assert resp.error_code == "transport-timeout"
+    assert resp.effect_certainty == "unknown"
+    assert resp.attempts == 1
+    assert resp.fallback_used is False
+
+
 @pytest.mark.parametrize(
     ("overrides", "expected_error"),
     [

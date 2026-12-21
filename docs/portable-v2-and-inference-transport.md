@@ -94,9 +94,14 @@ evaluates a minimal single-call passive `InferenceTransport` boundary:
 - **Adapter dispatch and certainty**: `ReviewProviderTransportAdapter`
   dispatches exclusively through `request_packing.pack_primary` and
   `request_packing.complete_primary` (preserving `request_packing.py` as the
-  sole provider dispatch site). In this evaluation harness,
+  sole provider dispatch site; `request_packing.dispatch` claims each
+  `PlannedRequest` exactly once with no retries). In this evaluation harness,
+  `attempts: 1` records one call through `complete_primary` (it cannot observe
+  internal retries inside an opaque provider), and
   `effect_certainty: "confirmed"` means the adapter observed a returned
   `ProviderResponse`, not independent provider-side completion verification.
+  Exception-based interruptions conservatively report `interruption_stage:
+  "in_flight"` and `effect_certainty: "unknown"`.
 - **Shared fixture categories**: `positive`, `negative`, and `interruption`
   descriptors tested in
   [`tests/test_inference_transport_eval.py`](../tests/test_inference_transport_eval.py).
