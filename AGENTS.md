@@ -13,12 +13,12 @@ change affects durable contracts; documentation alone need not create a new ADR.
 
 ## Development tools and context
 
-The user chooses whether to use TaskAlong, ReviewSensei or ReleaseMarshal through
+The user chooses whether to use Code Sensei, ReviewSensei or ReleaseMarshal through
 current task instructions. They are permitted workflow options, not mandatory
 steps. This guidance does not grant execution permission, force a custom approval
 rule, bypass tool/platform policy, or waive repository protections.
 
-- **TaskAlong:** use it for development orchestration when selected by the user.
+- **Code Sensei:** use it for development orchestration when selected by the user.
   Keep the configured provider, model, account, default development context and
   approved budgets. Normal task context can include relevant source, diffs,
   tests, task instructions, and the configured development tool catalog, rules

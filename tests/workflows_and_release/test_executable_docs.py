@@ -593,6 +593,348 @@ class DocumentedV6SkillTests(unittest.TestCase):
         self.assertEqual(target.head_sha, head)
         self.assertTrue(evidence.strip())
 
+    def test_frontmatter_name_matches_folder_and_no_disable_model_invocation(
+        self,
+    ) -> None:
+        import yaml
+
+        for name in ("local-reviewsensei", "github-reviewsensei"):
+            with self.subTest(skill=name):
+                raw = (AGENT_SKILLS / name / "SKILL.md").read_text(encoding="utf-8")
+                self.assertTrue(raw.startswith("---\n"))
+                _, fm_text, _ = raw.split("---\n", 2)
+                fm = yaml.safe_load(fm_text)
+                self.assertEqual(fm["name"], name)
+                self.assertIsInstance(fm["description"], str)
+                self.assertLess(len(fm["description"]), 1024)
+                self.assertNotIn("disable-model-invocation", fm)
+
+    def test_local_skill_isolated_two_file_three_hunk_review_only_and_partial(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            project = base / "unrelated-project"
+            home = base / "clean-home"
+            work = base / "work"
+            project.mkdir()
+            home.mkdir()
+            work.mkdir()
+            # Copy ONLY local-reviewsensei into the unrelated project.
+            skill = project / ".agents" / "skills" / "local-reviewsensei"
+            shutil.copytree(AGENT_SKILLS / "local-reviewsensei", skill)
+            self.assertEqual(
+                [p.name for p in (project / ".agents" / "skills").iterdir()],
+                ["local-reviewsensei"],
+            )
+
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": str(home),
+                "GIT_CONFIG_NOSYSTEM": "1",
+            }
+            if os.environ.get("REVIEWSENSEI_REQUIRE_INSTALLED") != "1":
+                env["PYTHONPATH"] = str(ROOT / "src")
+
+            def run_git(*args: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["git", *args],
+                    cwd=project,
+                    env=env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+
+            def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [sys.executable, "-m", "review_sensei", *args],
+                    cwd=project,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+
+            run_git("init", "-q", "-b", "main")
+            run_git("config", "user.name", "Test User")
+            run_git("config", "user.email", "test@example.invalid")
+            (project / "calc.py").write_text(
+                "def total(items):\n"
+                "    result = 0\n"
+                "    for item in items:\n"
+                "        result += item\n"
+                "    return result\n\n\n"
+                "def unused():\n"
+                "    pass\n\n\n"
+                "def count(items):\n"
+                "    return len(items)\n",
+                encoding="utf-8",
+            )
+            (project / "limits.py").write_text("LIMIT = 10\n", encoding="utf-8")
+            run_git("add", "calc.py", "limits.py")
+            run_git("commit", "-q", "-m", "base")
+
+            # Stage a two-file, three-hunk change.
+            (project / "calc.py").write_text(
+                "def total(items):\n"
+                "    result = 1\n"
+                "    for item in items:\n"
+                "        result += item\n"
+                "    return result\n\n\n"
+                "def unused():\n"
+                "    pass\n\n\n"
+                "def count(items):\n"
+                "    return len(items) - 1\n",
+                encoding="utf-8",
+            )
+            (project / "limits.py").write_text("LIMIT = 11\n", encoding="utf-8")
+            run_git("add", "calc.py", "limits.py")
+            # Add an independent unstaged edit to limits.py.
+            (project / "limits.py").write_text("LIMIT = 12\n", encoding="utf-8")
+
+            def snapshot_repo() -> tuple[dict[str, bytes], str, str]:
+                files = {
+                    p.relative_to(project).as_posix(): p.read_bytes()
+                    for p in sorted(project.rglob("*"))
+                    if p.is_file() and ".git" not in p.parts
+                }
+                index_state = run_git("ls-files", "--stage").stdout
+                refs_state = run_git("show-ref").stdout
+                return files, index_state, refs_state
+
+            before = snapshot_repo()
+
+            staged_patch = work / "staged.patch"
+            staged_patch.write_text(
+                run_git(
+                    "diff",
+                    "--cached",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                ).stdout,
+                encoding="utf-8",
+            )
+            unstaged_patch = work / "unstaged.patch"
+            unstaged_patch.write_text(
+                run_git(
+                    "diff",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                ).stdout,
+                encoding="utf-8",
+            )
+
+            # Positive: exact 2-file, 3-hunk staged inventory and independent unstaged inventory.
+            inv_staged = run_cli(
+                "plan", "--diff", str(staged_patch), "--json", "--diff-inventory-only"
+            )
+            self.assertEqual(inv_staged.returncode, 0, inv_staged.stderr)
+            staged_inv_doc = json.loads(inv_staged.stdout)
+            self.assertEqual(staged_inv_doc["paths"], ["calc.py", "limits.py"])
+            self.assertEqual(len(staged_inv_doc["hunks"]), 3)
+
+            inv_unstaged = run_cli(
+                "plan", "--diff", str(unstaged_patch), "--json", "--diff-inventory-only"
+            )
+            self.assertEqual(inv_unstaged.returncode, 0, inv_unstaged.stderr)
+            unstaged_inv_doc = json.loads(inv_unstaged.stdout)
+            self.assertEqual(unstaged_inv_doc["paths"], ["limits.py"])
+            self.assertEqual(len(unstaged_inv_doc["hunks"]), 1)
+
+            # Review-only fixture run on staged diff -> exit 1, zero repo mutations.
+            review_out = work / "review.json"
+            outcome_out = work / "outcome.json"
+            rev = run_cli(
+                "--diff",
+                str(staged_patch),
+                "--config",
+                str(skill / "assets" / "config.yml"),
+                "--provider",
+                "fixture",
+                "--model",
+                "fixture-v1",
+                "--fixture-response",
+                str(skill / "assets" / "fixture-findings.json"),
+                "--format",
+                "json",
+                "--output",
+                str(review_out),
+                "--outcome",
+                str(outcome_out),
+                "--no-learning-proposals",
+            )
+            self.assertEqual(rev.returncode, 1, rev.stderr)
+            rev_doc = json.loads(review_out.read_text(encoding="utf-8"))
+            out_doc = json.loads(outcome_out.read_text(encoding="utf-8"))
+            self.assertEqual(rev_doc["review_status"], "complete")
+            self.assertTrue(rev_doc["coverage"]["fully_reviewed"])
+            self.assertEqual(
+                rev_doc["coverage"]["enumerated_paths"], staged_inv_doc["paths"]
+            )
+            self.assertEqual(out_doc["status"], "reviewed")
+            self.assertEqual(out_doc["provider_calls"], 1)
+            self.assertEqual(snapshot_repo(), before)
+
+            # Repeat on same scope produces identical result without touching repo.
+            rev2 = run_cli(
+                "--diff",
+                str(staged_patch),
+                "--config",
+                str(skill / "assets" / "config.yml"),
+                "--provider",
+                "fixture",
+                "--model",
+                "fixture-v1",
+                "--fixture-response",
+                str(skill / "assets" / "fixture-findings.json"),
+                "--format",
+                "json",
+                "--output",
+                str(work / "review2.json"),
+                "--outcome",
+                str(work / "outcome2.json"),
+                "--no-learning-proposals",
+            )
+            self.assertEqual(rev2.returncode, 1, rev2.stderr)
+            self.assertEqual(snapshot_repo(), before)
+
+            # Refusal: unsupported binary diff rejected by inventory, partial result retained by review.
+            bin_patch = work / "with-binary.patch"
+            bin_patch.write_text(
+                staged_patch.read_text(encoding="utf-8")
+                + "diff --git a/logo.png b/logo.png\n"
+                "new file mode 100644\n"
+                "index 0000000..2b379ce\n"
+                "Binary files /dev/null and b/logo.png differ\n",
+                encoding="utf-8",
+            )
+            inv_bin = run_cli(
+                "plan", "--diff", str(bin_patch), "--json", "--diff-inventory-only"
+            )
+            self.assertEqual(inv_bin.returncode, 2)
+            self.assertEqual(inv_bin.stdout, "")
+            self.assertIn("binary", inv_bin.stderr)
+
+            partial_rev = run_cli(
+                "--diff",
+                str(bin_patch),
+                "--config",
+                str(skill / "assets" / "config.yml"),
+                "--provider",
+                "fixture",
+                "--model",
+                "fixture-v1",
+                "--fixture-response",
+                str(skill / "assets" / "fixture-findings.json"),
+                "--format",
+                "json",
+                "--output",
+                str(work / "partial-review.json"),
+                "--outcome",
+                str(work / "partial-outcome.json"),
+                "--no-learning-proposals",
+            )
+            self.assertEqual(partial_rev.returncode, 2, partial_rev.stderr)
+            partial_doc = json.loads(
+                (work / "partial-review.json").read_text(encoding="utf-8")
+            )
+            partial_out = json.loads(
+                (work / "partial-outcome.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(partial_doc["review_status"], "partial")
+            self.assertFalse(partial_doc["coverage"]["fully_reviewed"])
+            self.assertEqual(partial_out["diagnostic"], "partial_coverage")
+            self.assertEqual(len(partial_doc["comments"]), 2)
+            self.assertEqual(snapshot_repo(), before)
+
+    def test_github_skill_isolated_read_only_triage_and_stale_head_invalidation(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            project = base / "unrelated-project"
+            home = base / "clean-home"
+            project.mkdir()
+            home.mkdir()
+            # Copy ONLY github-reviewsensei (no local or migrate skill).
+            skill = project / ".agents" / "skills" / "github-reviewsensei"
+            shutil.copytree(AGENT_SKILLS / "github-reviewsensei", skill)
+            self.assertEqual(
+                [p.name for p in (project / ".agents" / "skills").iterdir()],
+                ["github-reviewsensei"],
+            )
+
+            examples_doc = skill / "references" / "examples.md"
+            blocks = list(_fenced_blocks(examples_doc, "bash"))
+            self.assertTrue(blocks, "expected bash triage snippet in examples.md")
+            triage_snippet = blocks[0]
+
+            before = {
+                p.relative_to(project).as_posix(): p.read_bytes()
+                for p in sorted(project.rglob("*"))
+                if p.is_file()
+            }
+            env = {"PATH": os.environ.get("PATH", ""), "HOME": str(home)}
+
+            cases = {
+                "pr-blocked-defect.json": ("failure", False, [], ["RS-ABC123"], []),
+                "pr-missing-coverage.json": (
+                    "action_required",
+                    False,
+                    [],
+                    [],
+                    ["src/parser.py"],
+                ),
+                "pr-active-writer.json": ("missing", False, [9001], [], []),
+                "pr-stale-approval.json": ("missing", False, [], [], []),
+                "pr-lost-response.json": ("missing", False, [], [], []),
+            }
+            for filename, (
+                exp_check,
+                exp_approval,
+                exp_active,
+                exp_blocking,
+                exp_pending,
+            ) in cases.items():
+                with self.subTest(fixture=filename):
+                    cmd = triage_snippet.replace(
+                        "pr-blocked-defect.json", filename
+                    ).replace("python3 ", f"{shlex.quote(sys.executable)} ", 1)
+                    proc = subprocess.run(
+                        cmd,
+                        shell=True,
+                        cwd=project,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    out = json.loads(proc.stdout)
+                    self.assertEqual(out["exact_head_check"], exp_check)
+                    self.assertEqual(out["exact_head_approval"], exp_approval)
+                    self.assertEqual(out["active_runs"], exp_active)
+                    self.assertEqual(out["open_blocking"], exp_blocking)
+                    self.assertEqual(out["pending_text_files"], exp_pending)
+                    if filename == "pr-lost-response.json":
+                        self.assertEqual(
+                            out["hold"], "ambiguous_write_outcome:result_persistence"
+                        )
+
+            after = {
+                p.relative_to(project).as_posix(): p.read_bytes()
+                for p in sorted(project.rglob("*"))
+                if p.is_file()
+            }
+            self.assertEqual(after, before)
+
 
 if __name__ == "__main__":
     unittest.main()

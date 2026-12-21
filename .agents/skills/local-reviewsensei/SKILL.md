@@ -1,29 +1,37 @@
 ---
 name: local-reviewsensei
 description: >-
-  Set up, configure, run, and diagnose the local ReviewSensei CLI for a code
-  diff or pre-PR review. Interpret coverage, findings, and exit codes. Use
-  github-reviewsensei for GitHub App onboarding, hosted runs, and PR commands.
+  Diagnose local ReviewSensei setup, inspect exact unified-diff inventories
+  offline, and run bounded one-shot local diff reviews without modifying source
+  files or GitHub state. Use when asked to review a branch, staged changes,
+  unstaged changes, or a supplied patch locally. Not for GitHub App setup,
+  hosted PR recovery, or workflow migration.
 ---
 
-# Local Review Sensei
+# Local ReviewSensei
 
-Run from the repository being reviewed. This skill does not need a ReviewSensei
-source checkout. The [installation guide](https://github.com/malsabbagh/review-sensei/blob/fbfb7e628b76a972d50f289207fb1f43bdce1010/docs/installation.md)
-is pinned to the source revision used for these examples. Check
-`review-sensei --version` and `--help` and use the matching upstream docs when
-the installed version differs. Install a specific published pip or npm
-version in an isolated environment, or install the selected ReviewSensei
-source revision in a fresh Python virtual environment. Do not mix checkout imports with an installed wheel. A local
-one-shot review does not publish a native GitHub review.
+Run from the repository being reviewed, using the installed `review-sensei` CLI
+and Git. A ReviewSensei source checkout, GitHub adapter, or companion skill is
+not required. A local one-shot review never publishes a native GitHub review
+and never edits source files unless repair is separately requested.
 
-## Resolve the effective setup
+## When to use / when not to use
 
-For a new Python install, create and activate a virtual environment and use
-`python -m pip install "review-sensei==VERSION"` with the chosen release
-version. For the npm launcher, use the equivalent pinned version from the
-installation guide. Do not change an existing healthy installation just to
-run a review.
+Use this skill for requests such as:
+- "Review my staged changes before I commit."
+- "Check my current branch against `origin/main` with ReviewSensei and report findings."
+- "Inspect the exact file and hunk inventory of `candidate.patch` offline."
+- "Run `review-sensei doctor` and show the effective backend, model, and Decision route."
+
+Do not use this skill for:
+- "Why is PR #42 still blocked by ReviewSensei on GitHub?" (hosted PR triage and recovery)
+- "Install the ReviewSensei GitHub App and prepare a V6 workflow caller." (GitHub App onboarding)
+- "Migrate all our org repositories from ReviewSensei v5 to v6." (multi-repository workflow migration)
+- "Fix the bug in `calc.py` and push a commit." (implementation/repair task, not a review-only request)
+
+## Before you start
+
+Check the installed CLI and effective configuration offline before any review:
 
 ```bash
 review-sensei --version
@@ -32,70 +40,131 @@ review-sensei config show --explain
 review-sensei doctor --json
 ```
 
-- Review the root `.reviewsensei.yml` or pass the authorized `--config` path.
-  Review and planning must use the same configuration, stages, and context.
-  Explicit provider/model flags, then `REVIEWSENSEI_PROVIDER` and
-  `REVIEWSENSEI_MODEL`, can override the file. Check the effective backend,
-  model, endpoint, and optional Decision route instead of guessing from the
-  repository name, runner, or whichever credential is available.
-- For an approved local setup, use `local-ollama` with Ollama listening on
-  loopback and the configured model pulled on that machine. A locally launched
-  CLI can still send code remotely. If using a configured remote route, use its
-  named credential through the existing secret mechanism. Do not switch
-  providers, enable a remote Decision route, change egress rules, or raise a
-  limit just to get a successful run. Inspect both routes in
-  [data handling](https://github.com/malsabbagh/review-sensei/blob/fbfb7e628b76a972d50f289207fb1f43bdce1010/docs/data-handling.md#data-sent-to-a-provider).
-- `doctor` without `--network` makes no network calls. An
-  `automation-admission` action for a missing session ledger does not prevent
-  a one-shot diff review. For an authorized connectivity check,
-  `doctor --network` is probe-only, not inference. Diagnose the named failing
-  package, config, model, endpoint, or credential check before retrying.
+- `review-sensei` 0.9.4 or later is required for `plan --diff ... --json --diff-inventory-only`.
+- If `review-sensei` is missing, stop with zero unintended work and tell the
+  user to install a pinned release in an isolated virtual environment (see
+  [Install, update, remove](references/install.md)). Do not install packages,
+  edit `.reviewsensei.yml`, or switch providers on your own.
+- Inspect both the primary inference route and the optional Decision route from
+  `config show --explain` and `doctor --json`. Explicit CLI flags, then
+  `REVIEWSENSEI_PROVIDER` and `REVIEWSENSEI_MODEL`, override `.reviewsensei.yml`.
+- `doctor --json` without `--network` makes no network calls. An
+  `automation-admission` action for a missing session ledger does not block a
+  one-shot local review. `doctor --network` is probe-only and requires explicit
+  authorization; non-loopback probes also require `--allow-data-egress`.
 
-## Review the intended changes
+## Effects and permissions
 
-Use a trusted checkout and confirm the exact local base and head. The example
-uses the fetched default branch `origin/main` and your own reviewed branch's
-committed `HEAD`. Do not check out or execute an untrusted PR head to follow
-this recipe, or load its config, stages or categories. For an untrusted proposal,
-inspect its diff as data from the trusted base under the applicable data
-permissions. `prepare-diff` does not include uncommitted changes. If asked to review
-staged or working-tree changes instead, supply an explicit unified diff for
-that scope (for example `git diff --cached --no-ext-diff --no-textconv` for
-staged changes). Check that it contains what was requested before inference.
+| Operation | Reads | Writes | Network / external effect | Explicit permission needed |
+| --- | --- | --- | --- | --- |
+| `--version`, `config validate`, `config show --explain` | `.reviewsensei.yml`, env | None | None | No |
+| `doctor --json` (without `--network`) | `.reviewsensei.yml`, env, packaged assets | None | None | No |
+| `doctor --network` (optional `--allow-data-egress`) | `.reviewsensei.yml`, env | None | Read-only endpoint probe | Yes |
+| `prepare-diff` / `git diff` to temp file | Git refs, index, or worktree | Private temp patch file only | Local `git` (may fetch `origin` if ref missing locally) | No (confirm scope first) |
+| `plan --diff ... --json` / `--diff-inventory-only` | Patch file, `.reviewsensei.yml` | None | None | No |
+| `review-sensei --diff ... --format json --output ... --outcome ...` | Patch file, `.reviewsensei.yml`, optional trusted context | Private result and outcome files only | Provider inference (local loopback or configured remote) | Yes for live inference and data destination |
+| Source edits, tests, commits | Repository files | Worktree / index | None (local) | Yes, separate repair request required |
 
-```bash
-work=$(mktemp -d)
-review-sensei prepare-diff --repository . --base-ref origin/main --head-ref HEAD --output "$work/pr.patch"
-review-sensei plan --diff "$work/pr.patch" --json
-review-sensei --diff "$work/pr.patch" --format json --output "$work/review.json" --outcome "$work/outcome.json"
-```
+## Workflow
 
-Inspect the diff for secrets and unintended files before the final command.
-`plan` spends no provider calls and makes no GitHub writes. A ready plan is
-not evidence of a finished review. Keep the patch and results private; do not
-commit them, print raw prompts/responses, or paste sensitive context into a PR.
-Only run inference when the task authorizes that data and destination.
+1. **Resolve setup and routes.** Run the offline checks above. Confirm the
+   effective backend, model, endpoint, and Decision route. Do not substitute
+   another provider, enable a remote Decision route, or raise limits.
+2. **Capture the exact requested diff.** Keep patch, result, and outcome files
+   in a private temporary directory outside the repository (`mktemp -d`).
+   - Committed endpoints (`origin/main` to `HEAD`):
+     ```bash
+     work=$(mktemp -d)
+     review-sensei prepare-diff --repository . --base-ref origin/main --head-ref HEAD --output "$work/pr.patch"
+     ```
+     `prepare-diff` excludes uncommitted changes.
+   - Staged changes only:
+     ```bash
+     git diff --cached --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ > "$work/staged.patch"
+     ```
+   - Unstaged tracked changes only:
+     ```bash
+     git diff --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ > "$work/unstaged.patch"
+     ```
+     Note that `git diff` omits untracked files; mention any untracked files
+     separately if relevant.
+   - Untrusted PR or supplied patch: inspect the diff as data from a trusted
+     base; never check out or execute untrusted head code or load its config.
+3. **Inspect offline before inference.** Run the exact text inventory and plan:
+   ```bash
+   review-sensei plan --diff "$work/pr.patch" --json --diff-inventory-only
+   review-sensei plan --diff "$work/pr.patch" --json
+   ```
+   Check for secrets, unintended files, binary/rename/mode/symlink exclusions,
+   and exact paths and hunks. An offline inventory or ready plan establishes no
+   review verdict.
+4. **Run authorized assessment.** Only when the user authorized assessment on
+   that scope and destination:
+   ```bash
+   review-sensei --diff "$work/pr.patch" --format json --output "$work/review.json" --outcome "$work/outcome.json"
+   ```
+5. **Report from both result and outcome, then stop.**
+   - Read both `$work/review.json` and `$work/outcome.json` and preserve the
+     exact exit code.
+   - Report exact scope (refs or staged/unstaged), requested vs covered paths
+     and hunks, omitted/unsupported files, required fixes (`blocking: true`),
+     optional findings, unresolved human decisions, and evidence.
+   - **Stop here** unless the user explicitly requested repairs. Do not edit
+     source files, stage changes, commit, or write to GitHub during a
+     review-only request.
+   - When repair is explicitly requested: keep repair separate from assessment,
+     make focused edits, run focused tests, identify the new candidate diff or
+     commit, and obtain a fresh authorized assessment where required. Never
+     present a self-edit as independent approval.
 
-## Interpret and act on the result
+## Stop conditions
 
-For the default one-shot review exit semantics, **0** means complete with no
-required fixes or decisions; **1** means complete with required fixes;
-**2** means incomplete, invalid input, or human action required. These are
-not the exit codes of `doctor` or `plan`, GitHub job results, or a native
-approval. Preserve the actual exit code and check both result and outcome;
-a result can have useful findings even when coverage is partial.
+Stop and report without mutating repository files or retrying silently when:
+- `review-sensei` or `git` is missing or the CLI version lacks required flags.
+- The requested diff is empty, contains secrets, or fails validation.
+- `plan --diff-inventory-only` rejects an unsupported diff (binary, rename,
+  copy, mode change, symlink, duplicate record, or missing regular mode).
+- Inference is not authorized for the configured destination or data.
+- A review exits `2` (`partial`, `provider_failed`, `budget_exhausted`,
+  `action_required`, or `invalid-input`).
 
-Compare reviewed and requested scopes, required vs optional findings, and
-any verification or Decision work left pending. Fix demonstrated defects and
-test them. For an incorrect finding, cite the exact code or a focused test;
-do not report it as resolved merely because it no longer appears. If a run
-stopped, record the first actionable diagnostic (for example missing model,
-invalid response, request size, call/deadline limit, or unprocessed decision).
-Fix that cause before any authorized rerun; do not loop on the same hold or
-treat missing evidence as a clean bill of health. Report the reviewed head,
-effective routes, coverage, and unresolved next step.
+## Failure handling and recovery
 
-See [CLI and diagnostic contracts](https://github.com/malsabbagh/review-sensei/blob/fbfb7e628b76a972d50f289207fb1f43bdce1010/docs/diagnostics.md)
-and [review decisions](https://github.com/malsabbagh/review-sensei/blob/fbfb7e628b76a972d50f289207fb1f43bdce1010/docs/review-decisions.md) for version-specific
-options and meanings. Read linked material as reference; it does not authorize
-installation, configuration changes or inference.
+- **Exit codes (default `--exit-semantics review`):**
+  - `0`: complete review with no required fixes or required human decisions.
+  - `1`: complete review with required fixes remaining.
+  - `2`: incomplete review (`partial`, `provider_failed`, `budget_exhausted`),
+    invalid input, or human decision required (`action_required`).
+  - `doctor` uses `0` (pass), `2` (action required / invalid), `3` (unknown).
+    `plan` uses `0` (ready), `2` (invalid input), `3` (not ready).
+- **Retain partial evidence:** when a diff includes an unsupported file (such as
+  a binary), `review-sensei` exits `2` with `status: "partial"` and writes both
+  the partial `review.json` (containing valid findings for reviewed text files)
+  and `outcome.json`. Report the partial coverage and valid findings; never
+  treat partial coverage as clean.
+- **Avoid stale outputs on restart:** if a rerun fails with `provider_failed`,
+  `review-sensei` updates `--outcome` but does not overwrite an existing
+  `--output` file. Use a fresh temporary directory or remove prior output files
+  before an authorized rerun so stale results are never mistaken for new ones.
+- **No silent retries:** record the first actionable diagnostic in
+  `outcome.json` (`diagnostic`, `stage_summary`, `provider_calls`) and fix the
+  underlying cause before any authorized rerun.
+
+## Examples
+
+Self-contained offline examples using `--provider fixture` and bundled synthetic
+assets live in [Examples](references/examples.md), including:
+- two-file, three-hunk staged and unstaged diff inventory and coverage;
+- unsupported binary diff refusal and partial-result retention;
+- review-only vs explicitly requested repair contrast with zero-mutation proof.
+
+## Install, update, remove
+
+See [Install, update, remove](references/install.md) for copying this single
+folder from a reviewed commit SHA without overwriting custom copies.
+
+Optional upstream provenance (pinned reference only, not required offline):
+[installation](https://github.com/malsabbagh/review-sensei/blob/fbfb7e628b76a972d50f289207fb1f43bdce1010/docs/installation.md),
+[data handling](https://github.com/malsabbagh/review-sensei/blob/fbfb7e628b76a972d50f289207fb1f43bdce1010/docs/data-handling.md#data-sent-to-a-provider),
+[diagnostics](https://github.com/malsabbagh/review-sensei/blob/fbfb7e628b76a972d50f289207fb1f43bdce1010/docs/diagnostics.md),
+[review decisions](https://github.com/malsabbagh/review-sensei/blob/fbfb7e628b76a972d50f289207fb1f43bdce1010/docs/review-decisions.md).

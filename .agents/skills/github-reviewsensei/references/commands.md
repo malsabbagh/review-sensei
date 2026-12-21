@@ -81,8 +81,9 @@ where supported rather than asking for unrestricted context.
 
 ## Clear real blockers without hiding incomplete work
 
-- For a real defect, fix and test the code, then inspect the new head's
-  review. Keep optional notes distinct from required fixes and decisions.
+- For a real defect, report the finding and evidence. Only edit and test code
+  if the user explicitly requested repairs; then inspect the new head's review.
+  Keep optional notes distinct from required fixes and decisions.
 - For an independently disproved finding, document the exact code/test
   contradiction. Do not infer a maintainer's risk decision. Use the documented
   `@reviewsensei override RS-ABC123 acceptable risk` form only through an eligible
