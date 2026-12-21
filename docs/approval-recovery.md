@@ -278,10 +278,20 @@ A qualifying continuation stores a distinct checkpoint, retains the original
 review content, and enters normal native publication with zero new model calls.
 It does not change the verdict: a retained blocking finding still blocks.
 Only a matched native intent and completion receipt settle the predecessor.
-Existing holds for other effects remain. On missing original data, active
-ownership, changed policy/base/head, unknown calls or an uncertain second
-write, stop; repeated commands cannot supply the missing evidence. Source
-merge does not update a pinned Action or verify a historical pull request.
+Pre-witness multipart fragments can prove a complete aggregate — including
+carried-forward prior findings — when every saved part matches the rebuilt
+payload byte-for-byte. Existing holds for other effects remain.
+
+When a proved pre-intent `result_persistence` hold (verified owner/plan,
+accounted batch dispatches, known provider calls, zero unconfirmed deferred
+decisions, and no native `pr_review_publish` intent or receipt) cannot be
+recovered by `review remaining` — either because it is a pre-witness hold with
+no saved root, manifest, or result parts, or because the PR head, base commit,
+policy, or configuration changed — an explicit maintainer `@reviewsensei rescan`
+(or a new commit push) can supersede the hold and run a fresh review while
+retaining the original hold and call accounting. Same-head holds that remain
+recoverable on unchanged scope still require `review remaining`. Source merge
+does not update a pinned Action or verify a historical pull request.
 
 With an accounted `v6_batch_unverified:<reason>` stop (for example
 `v6_batch_unverified:deadline_exceeded` or `v6_batch_unverified:invalid_provider_output`,

@@ -974,7 +974,10 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 PublicationReplay,
                 recover_publication_candidate,
             )
-            from .result_persistence_recovery import settled_publication_recovery
+            from .result_persistence_recovery import (
+                settled_publication_recovery,
+                superseded_unrecoverable_result_persistence_hold,
+            )
 
             replay: PublicationReplay | None = None
             if request.recovered_publication_hold is not None:
@@ -1019,6 +1022,19 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                         blocker="unresolved_durable_hold",
                         missing_evidence=("original_publication_witness",),
                     )
+            delivery_scope: dict[str, str | None] = (
+                dict(request.current_scope) if request.current_scope is not None else {}
+            )
+            for _scope_field in (
+                "base_sha",
+                "merge_base_sha",
+                "inventory_sha256",
+                "policy_digest",
+                "configuration_digest",
+            ):
+                _scope_val = getattr(request, _scope_field)
+                if _scope_val is not None:
+                    delivery_scope[_scope_field] = _scope_val
             unresolved_holds = [
                 h
                 for h in holds
@@ -1041,6 +1057,23 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                                 request=request,
                                 validated_owners=validated_owners,
                             )
+                        )
+                        or (
+                            h.reason_code == "ambiguous_write_outcome"
+                            and lineage_login is not None
+                            and superseded_unrecoverable_result_persistence_hold(
+                                collected,
+                                h,
+                                request=request,
+                                validated_owners=validated_owners,
+                                max_generation=request.generation - 1,
+                                current_head_sha=request.ownership_proof.pr_head_sha,
+                                operation_id=request.operation_id,
+                                fresh_pull_request_review=request.fresh_pull_request_review,
+                                allow_same_head_rescan=request.full_rescan,
+                                current_scope=delivery_scope or None,
+                            )
+                            is not None
                         )
                         or collected.prior_analysis_hold(
                             h,

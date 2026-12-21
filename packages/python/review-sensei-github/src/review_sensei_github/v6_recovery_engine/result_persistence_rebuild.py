@@ -168,7 +168,6 @@ def _rebuild(
             source_request.repository_id,
             source_request.pull_request,
         )
-        or (context.prior_findings and witness is None)
         or (
             rescan is not None
             and (context.prior_head_sha is not None or context.prior_findings)

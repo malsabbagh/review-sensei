@@ -47,7 +47,16 @@ def source(scenario):  # noqa: F811
     return _source(scenario)
 
 
-def _source(s, *, oversized=False, packed=False, ordinary=False, with_finding=False):
+def _source(
+    s,
+    *,
+    oversized=False,
+    packed=False,
+    ordinary=False,
+    with_finding=False,
+    prior_findings=(),
+    prior_head_sha=None,
+):
     suffix = f"{HEAD_A[:12]}:pr_review_publish" if ordinary else "rescan:7001"
     op = f"v6:{s.request.repository_id}:{s.request.pull_request}:{suffix}"
     request = replace(s.request, operation_id=op)
@@ -113,6 +122,8 @@ def _source(s, *, oversized=False, packed=False, ordinary=False, with_finding=Fa
         model_name=None,
         service=SimpleNamespace(),
         request_window_bytes=packed_bytes,
+        prior_head_sha=prior_head_sha,
+        prior_findings=tuple(prior_findings),
     )
     plan_digest = canonical_sha256(record_to_dict(plan))
     records, batch_results = [], []
@@ -393,6 +404,62 @@ def test_partitioned_batch_output_must_be_complete_and_authenticated(scenario): 
     assert (
         _rebuild(
             s, records=(dispatch, *records, packed, *remaining), outsider=records[0]
+        )
+        is None
+    )
+
+
+def test_legacy_multipart_with_prior_findings_rebuilds_only_on_exact_match(scenario):  # noqa: F811
+    from review_sensei_github.v6_finding_history import PriorFinding
+
+    prior = PriorFinding(
+        fingerprint="a" * 64,
+        path="test-0.txt",
+        line=1,
+        side="RIGHT",
+        body="Carried-forward required fix from earlier commit.",
+        severity="high",
+        blocking=True,
+        effective_blocking=True,
+        prior_head_sha="1" * 40,
+    )
+    s = _source(
+        scenario,
+        oversized=True,
+        ordinary=True,
+        prior_findings=(prior,),
+        prior_head_sha="1" * 40,
+    )
+    legacy_hold = replace(s.hold, missing_evidence=s.hold.missing_evidence[:1])
+    assert len(s.parts) > 1
+    assert s.raw_payload[0]["carried_forward_findings"]
+
+    result = _rebuild(s, s.parts[0], hold=legacy_hold)
+    assert result is not None
+    assert result.payload_sha256 == canonical_sha256(s.raw_payload)
+    assert (
+        result.findings_payload[0]["carried_forward_findings"]
+        == (s.raw_payload[0]["carried_forward_findings"])
+    )
+    # Without authenticated result parts, pre-witness holds with priors still refuse.
+    assert _rebuild(s, hold=legacy_hold) is None
+    # Altered or dropped prior findings break the cryptographic part match.
+    altered = replace(prior, body="Different explanation.")
+    assert (
+        _rebuild(
+            s,
+            s.parts[0],
+            hold=legacy_hold,
+            context=replace(s.context, prior_findings=(altered,)),
+        )
+        is None
+    )
+    assert (
+        _rebuild(
+            s,
+            s.parts[0],
+            hold=legacy_hold,
+            context=replace(s.context, prior_findings=()),
         )
         is None
     )

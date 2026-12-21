@@ -2628,6 +2628,7 @@ class _V6TakeoverBase:
         token_cleared: bool = False,
         publication_context: Callable[[bool], V6FreshAnalysisContext | None]
         | None = None,
+        current_scope: Mapping[str, str | None] | None = None,
     ) -> TakeoverReconciliationResult:
         """Execute read-only takeover reconciliation strictly on ``GITHUB_TOKEN``."""
 
@@ -2865,7 +2866,10 @@ class _V6TakeoverBase:
             return items
 
         from .result_persistence_flow import recover_publication_candidate
-        from .result_persistence_recovery import settled_publication_recovery
+        from .result_persistence_recovery import (
+            settled_publication_recovery,
+            superseded_unrecoverable_result_persistence_hold,
+        )
 
         recovered_publication_hold = None
         unresolved_holds = []
@@ -2928,6 +2932,28 @@ class _V6TakeoverBase:
                     if publication_proof is not None:
                         recovered_publication_hold = publication_proof.fingerprint
                         prior_analysis_hold_cid = publication_proof.hold_comment_id
+                        continue
+                if expected_app_id is not None and lineage_login is not None:
+                    superseded_cid = superseded_unrecoverable_result_persistence_hold(
+                        collected,
+                        hold,
+                        request=recovery_request,
+                        validated_owners=validated_owners,
+                        max_generation=effective_old_gen,
+                        current_head_sha=current_head_sha,
+                        operation_id=operation_id,
+                        fresh_pull_request_review=fresh_pull_request_review,
+                        allow_same_head_rescan=allow_same_head_rescan,
+                        current_scope=current_scope,
+                    )
+                    if superseded_cid is not None:
+                        if hold.generation == effective_old_gen:
+                            superseded_analysis_operations.add(hold.operation_id)
+                            if (
+                                prior_analysis_hold_cid is None
+                                or superseded_cid > prior_analysis_hold_cid
+                            ):
+                                prior_analysis_hold_cid = superseded_cid
                         continue
             same_generation = hold.generation == effective_old_gen
             if (

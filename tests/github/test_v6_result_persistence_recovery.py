@@ -577,3 +577,300 @@ def test_result_recovery_never_copies_nonzero_or_unknown_post_batch_charges(scen
         request=s.request,
         validated_owners=(s.owner, successor),
     )
+
+
+def test_superseded_unrecoverable_result_persistence_hold_rules(scenario):
+    from review_sensei_github.v6_recovery_engine.result_persistence_rebuild import (
+        result_persistence_witness,
+    )
+    from review_sensei_github.v6_recovery_engine.result_persistence_recovery import (
+        superseded_unrecoverable_result_persistence_hold,
+    )
+    from review_sensei_github.v6_recovery_ledger import (
+        BatchOutputRecord,
+        ReassessmentPartRecord,
+    )
+
+    s = scenario
+    source_request = replace(s.request, operation_id=s.hold.operation_id)
+    witness = result_persistence_witness(
+        source_request, s.result.findings_payload, s.result.required_evidence_digests
+    )
+    witnessed_hold = replace(
+        s.hold, missing_evidence=(*s.hold.missing_evidence, witness)
+    )
+    batch_output = BatchOutputRecord(
+        record_id=f"batch-output:{s.hold.operation_id}:{s.dispatch.batch_id}:1",
+        operation_id=s.hold.operation_id,
+        batch_id=s.dispatch.batch_id,
+        plan_sha256=s.dispatch.plan_sha256,
+        hunk_ids_reviewed=("h1",),
+        summary="Batch complete.",
+        findings=(),
+        provider="fixture-provider",
+        provider_calls=1,
+    )
+
+    def check(
+        *extra,
+        hold=s.hold,
+        extra_owners=(),
+        max_generation=1,
+        current_head_sha=HEAD_A,
+        operation_id="v6:101:1:rescan:9001",
+        fresh_pull_request_review=False,
+        allow_same_head_rescan=False,
+        current_scope=None,
+    ):
+        collected = _collect(
+            s.owner,
+            s.plan,
+            s.dispatch,
+            batch_output,
+            *extra,
+            hold,
+            *extra_owners,
+        )
+        return superseded_unrecoverable_result_persistence_hold(
+            collected,
+            hold,
+            request=replace(s.request, operation_id=operation_id),
+            validated_owners=(s.owner, *extra_owners),
+            max_generation=max_generation,
+            current_head_sha=current_head_sha,
+            operation_id=operation_id,
+            fresh_pull_request_review=fresh_pull_request_review,
+            allow_same_head_rescan=allow_same_head_rescan,
+            current_scope=current_scope,
+        )
+
+    # Unrecoverable pre-witness hold (no witness, no root, no manifest, no parts).
+    assert check(allow_same_head_rescan=True) is not None
+    # Non-rescan same-head operations (verify / override / review remaining) stay held.
+    assert check(allow_same_head_rescan=False, fresh_pull_request_review=False) is None
+    assert check(allow_same_head_rescan=False, fresh_pull_request_review=True) is None
+
+    # Recoverable same-head holds on unchanged scope MUST remain held on rescan.
+    assert check(s.result, allow_same_head_rescan=True) is None
+    assert check(hold=witnessed_hold, allow_same_head_rescan=True) is None
+    parts, _ = _parts(s)
+    assert check(parts[0], allow_same_head_rescan=True) is None
+
+    # Changed scope allows explicit same-head full rescan even when recoverable.
+    for field in ("base_sha", "policy_digest", "configuration_digest"):
+        changed = {field: "9" * (40 if field == "base_sha" else 64)}
+        assert changed[field] != getattr(s.plan, field)
+        assert (
+            check(s.result, allow_same_head_rescan=True, current_scope=changed)
+            is not None
+        )
+        assert (
+            check(
+                hold=witnessed_hold,
+                allow_same_head_rescan=True,
+                current_scope=changed,
+            )
+            is not None
+        )
+        assert (
+            check(parts[0], allow_same_head_rescan=True, current_scope=changed)
+            is not None
+        )
+        # Changed scope still refuses without explicit full rescan.
+        assert (
+            check(s.result, allow_same_head_rescan=False, current_scope=changed) is None
+        )
+
+    # New head push supersedes even a recoverable hold on the old head.
+    assert (
+        check(
+            s.result,
+            current_head_sha=HEAD_B,
+            fresh_pull_request_review=True,
+            allow_same_head_rescan=False,
+        )
+        is not None
+    )
+    assert (
+        check(
+            s.result,
+            current_head_sha=HEAD_B,
+            fresh_pull_request_review=False,
+            allow_same_head_rescan=True,
+        )
+        is not None
+    )
+    assert (
+        check(
+            s.result,
+            current_head_sha=HEAD_B,
+            fresh_pull_request_review=False,
+            allow_same_head_rescan=False,
+        )
+        is None
+    )
+
+    # _prove_source failures always hold (e.g., native pr_review_publish intent).
+    native_intent = WriteIntentRecord(
+        record_id=f"intent:{s.hold.operation_id}:1",
+        operation_id=s.hold.operation_id,
+        writer_epoch=1,
+        generation=1,
+        pr_head_sha=HEAD_A,
+        effect_kind="pr_review_publish",
+        payload_sha256="1" * 64,
+        target_digest="2" * 64,
+        target_location=f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
+    )
+    assert check(native_intent, allow_same_head_rescan=True) is None
+
+    # Unconfirmed deferred decision intent keeps the hold in force.
+    from review_sensei_github.v6_deferred_decision import deferred_decision_prefix
+
+    deferred_intent = ReassessmentPartRecord(
+        record_id=f"{deferred_decision_prefix(s.hold.operation_id)}0001",
+        operation_id=s.hold.operation_id,
+        pr_head_sha=HEAD_A,
+        binding="3" * 64,
+        part_payload={
+            "kind": "intent",
+            "originating_batch_id": s.dispatch.batch_id,
+            "request_seq": 0,
+            "request_digest": "4" * 64,
+        },
+    )
+    assert check(deferred_intent, allow_same_head_rescan=True) is None
+
+    # Already superseded in an earlier generation (gen N+2+ verify/override):
+    # (a) later owner on a newer head clears the old hold.
+    moved_owner = _make_owner_record(
+        slot_key=s.owner.slot_key,
+        operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_B[:12]}:pr_review_publish",
+        generation=2,
+        lease_epoch=2,
+        pr_head_sha=HEAD_B,
+    )
+    assert (
+        check(
+            extra_owners=(moved_owner,),
+            max_generation=2,
+            current_head_sha=HEAD_B,
+            operation_id="v6:101:1:command:9999",
+            allow_same_head_rescan=False,
+        )
+        is not None
+    )
+    # (b) aborted same-head rescan owner with no plan/receipt does NOT clear it.
+    aborted_rescan_owner = _make_owner_record(
+        slot_key=s.owner.slot_key,
+        operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:rescan:8001",
+        generation=2,
+        lease_epoch=2,
+        pr_head_sha=HEAD_A,
+    )
+    assert (
+        check(
+            extra_owners=(aborted_rescan_owner,),
+            max_generation=2,
+            current_head_sha=HEAD_A,
+            operation_id="v6:101:1:command:9999",
+            allow_same_head_rescan=False,
+        )
+        is None
+    )
+    # (c) same-head rescan owner WITH its own verified batch plan DOES clear it.
+    rescan_plan, _, _ = _build_batch_plan(
+        operation_id=aborted_rescan_owner.operation_id
+    )
+    collected_with_plan = _collect(
+        s.owner,
+        s.plan,
+        s.dispatch,
+        batch_output,
+        s.hold,
+        aborted_rescan_owner,
+        rescan_plan,
+    )
+    assert (
+        superseded_unrecoverable_result_persistence_hold(
+            collected_with_plan,
+            s.hold,
+            request=replace(s.request, operation_id="v6:101:1:command:9999"),
+            validated_owners=(s.owner, aborted_rescan_owner),
+            max_generation=2,
+            current_head_sha=HEAD_A,
+            operation_id="v6:101:1:command:9999",
+            fresh_pull_request_review=False,
+            allow_same_head_rescan=False,
+        )
+        is not None
+    )
+
+    # Fail-closed: absent or partial current_scope does NOT clear a witnessed hold.
+    assert (
+        check(
+            hold=witnessed_hold,
+            allow_same_head_rescan=True,
+            current_scope=None,
+        )
+        is None
+    )
+    assert (
+        check(
+            hold=witnessed_hold,
+            allow_same_head_rescan=True,
+            current_scope={"base_sha": s.plan.base_sha},
+        )
+        is None
+    )
+
+    # A same-head rescan successor with a matching-scope plan must NOT clear a
+    # recoverable witnessed hold; a verified plan with a different scope DOES.
+    collected_witnessed_same_scope = _collect(
+        s.owner,
+        s.plan,
+        s.dispatch,
+        batch_output,
+        witnessed_hold,
+        aborted_rescan_owner,
+        rescan_plan,
+    )
+    assert (
+        superseded_unrecoverable_result_persistence_hold(
+            collected_witnessed_same_scope,
+            witnessed_hold,
+            request=replace(s.request, operation_id="v6:101:1:command:9999"),
+            validated_owners=(s.owner, aborted_rescan_owner),
+            max_generation=2,
+            current_head_sha=HEAD_A,
+            operation_id="v6:101:1:command:9999",
+            fresh_pull_request_review=False,
+            allow_same_head_rescan=False,
+        )
+        is None
+    )
+    changed_rescan_plan = replace(rescan_plan, policy_digest="9" * 64)
+    assert changed_rescan_plan.policy_digest != s.plan.policy_digest
+    collected_witnessed_diff_scope = _collect(
+        s.owner,
+        s.plan,
+        s.dispatch,
+        batch_output,
+        witnessed_hold,
+        aborted_rescan_owner,
+        changed_rescan_plan,
+    )
+    assert (
+        superseded_unrecoverable_result_persistence_hold(
+            collected_witnessed_diff_scope,
+            witnessed_hold,
+            request=replace(s.request, operation_id="v6:101:1:command:9999"),
+            validated_owners=(s.owner, aborted_rescan_owner),
+            max_generation=2,
+            current_head_sha=HEAD_A,
+            operation_id="v6:101:1:command:9999",
+            fresh_pull_request_review=False,
+            allow_same_head_rescan=False,
+        )
+        is not None
+    )
