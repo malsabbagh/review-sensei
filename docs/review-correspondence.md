@@ -58,11 +58,84 @@ The full comparison still requires its own pinned qualification request,
 receipt, verdict on the original result and independent App evidence. A
 typed capture cannot supply those records or establish correspondence.
 
+## Compare `#772` closed envelopes with split typed-CLI and hosted App evidence
+
+The `review-correspondence/2` binding combines the
+[`sensei.review.request/1.0` and `sensei.review/1.0` envelopes](review-envelopes.md)
+from [#681](https://github.com/malsabbagh/review-sensei/issues/681) / `#772`
+with the `0.9.5` split typed-CLI capture (`result.json` carrying legacy
+`coverage` without `review_verdict`, `typed.json` carrying the separate
+`confirmed` `review_verdict` without `coverage`) and the hosted V6 App capture.
+To reproduce offline with zero live provider calls:
+
+```sh
+python -m pytest tests/qualification/test_envelope_correspondence.py
+```
+
+Invoke the same isolated entry point with a `review-correspondence/2` trusted
+binding:
+
+```sh
+python -I tests/qualification/qualify_review_correspondence.py \
+  --repo "$GIT_MIRROR" --trusted "$TRUSTED_BINDING_V2" --evidence "$CAPTURES"
+```
+
+Retain these files in `$CAPTURES` by their original names:
+
+- Shared candidate and hosted records: `candidate.json`, `candidate.patch`,
+  `hosted.patch`, and `hosted.json`.
+- Closed `#772` envelope and capability records: `capabilities.json` (must
+  advertise `diff_inventory_v1`), `request-envelope.json`
+  (`sensei.review.request/1.0`), and `result-envelope.json`
+  (`sensei.review/1.0`).
+- Split `0.9.5` typed-CLI capture: `input.diff` (must byte-match
+  `candidate.patch`), `config.yml`, `fixture.json`, `request.json`,
+  `result.json`, `outcome.json`, and `typed.json`.
+
+The trusted `review-correspondence/2` binding pins `subject`, hosted App IDs
+(`app_id`, `bot_user_id`, `review_id`, `check_id`, `run_id`,
+`hosted_policy_sha256`, `hosted_sha256`), local route/policy/budget
+(`candidate_repository`, `provider`, `model`, `stage`, `mode`,
+`generation_profile`, `requested_categories`, `budget`, `cli_policy_sha256`,
+`task_context_sha256`), `invocation_id`, `capabilities_sha256`,
+`request_envelope_sha256`, `result_envelope_sha256`, `evidence_request_sha256`,
+and the runner-observed `capture` (`exit_code: 0` plus exact byte digests for
+`result`, `outcome`, and `typed`).
+
+Every postimage path in `request.json`'s `snapshot` is verified against the
+real Git blob at `subject.head_sha` in `$GIT_MIRROR`, so even an edit outside
+hunk context holds. On success (exit `0`), the report emits `status:
+"corresponds"` and a top-level `facts` object keeping every signal separate:
+
+| Field | Meaning |
+| --- | --- |
+| `facts.corresponds`, `facts.mapping` | `true`, plus `identical` or `same-blob-edits` (both raw diff digests retained) |
+| `facts.head_sha` | Pinned immutable head commit SHA |
+| `facts.cli_assessment` | Envelope `verdict`, `verification_status`, separate `analysis_evidence_policy` (`legacy`) and `verification_evidence_policy` (`confirmed`), `exit_code`, and offline `provider_calls` |
+| `facts.app_review` | Native GitHub App review `id`, `verdict` (`APPROVED`), `commit_id`, and `html_url` |
+| `facts.check_run` | Linked `ReviewSensei` check (`check_id`, `check_name`, `check_head_sha`, `check_conclusion`) and Actions run (`run_id`, `run_head_sha`, `run_html_url`) |
+| `facts.coverage` | Local CLI `cli_complete`, ordered `cli_paths`, `cli_hunks`, separate from hosted `hosted_complete` and `hosted_hunk_ids` |
+| `facts.unresolved_findings` | Separate `cli` and `hosted` unresolved blocking counts |
+
+A green workflow check, local CLI verdict, or `provider_calls: 1` offline
+fixture run never substitutes for the native GitHub App review. Missing or
+mismatched split evidence, missing `diff_inventory_v1`, stale candidate/base/
+head/policy/context, non-approved or recoverable (`resumable`/`paused`/`held`)
+envelopes, unknown effect/publication state, partial coverage, missing or extra
+hunks, renamed/copy/mode-only/binary entries, tampered postimage snapshots,
+outdated approvals, and unrelated checks all exit `2` with `status: "held"`.
+
 ## Handoff to the live evidence collector
 
 [Review #682](https://github.com/malsabbagh/review-sensei/issues/682) and
 [Manager #10](https://github.com/malsabbagh/manager-sensei/issues/10) must
-authenticate the inputs **before** invoking this check. Use a trusted complete
+authenticate the inputs **before** invoking this check. Use `review-correspondence/2`
+for `#772` closed envelopes paired with the `0.9.5` split typed-CLI output
+(and keep `review-correspondence/1` for the original combined-result fixture
+vectors). Do not collect live evidence or promote a candidate until the
+corresponding trusted pins, installed wheel capability (`diff_inventory_v1`),
+and independent native GitHub App readback are authenticated outside the
+candidate checkout. Use a trusted complete
 Git mirror, not the contributor's working copy or a shallow clone. Do not
 execute a comparison script supplied by the candidate. From an approved
 checkout, with private input and output locations:
