@@ -3381,10 +3381,13 @@ def validate_owner_lineage(
     """Validate App-authored PR owner marker lineage, MACs, and monotonicity.
 
     Accepts comment mappings, ``PaginatedRecord`` instances wrapping comment
-    mappings, or ``(OwnerMarkerRecord, metadata)`` pairs. Fails closed with
-    ``V6LedgerIntegrityError`` on spoofed/untrusted authors, malformed owner
-    markers, invalid MACs, slot/repo/PR mismatches, competing owner records,
-    or broken/non-monotonic predecessor lineage.
+    mappings, or ``(OwnerMarkerRecord, metadata)`` pairs. Sparse/ownerless
+    generations (generations that settled without writing an ``owner:v1``
+    marker, e.g. pre-dispatch aborts, mint-uncertain takeovers, or ownerless
+    holds) are valid. Fails closed with ``V6LedgerIntegrityError`` on
+    spoofed/untrusted authors, malformed owner markers, invalid MACs,
+    slot/repo/PR mismatches, competing owner records, or non-monotonic
+    generation/lease_epoch ordering.
     """
 
     try:
@@ -3495,22 +3498,11 @@ def validate_owner_lineage(
                 f"reused reservation_id {owner.reservation_id!r} in owner lineage",
                 diagnostic="v6_competing_owner_marker",
             )
-        if prev is None:
-            if owner.generation != 1:
-                raise V6LedgerIntegrityError(
-                    f"owner lineage missing predecessor: first observed generation is {owner.generation}",
-                    diagnostic="v6_broken_owner_lineage",
-                )
-        else:
+        if prev is not None:
             if owner.generation < prev.generation:
                 raise V6LedgerIntegrityError(
                     f"non-monotonic owner generation {owner.generation} after {prev.generation}",
                     diagnostic="v6_non_monotonic_owner_lineage",
-                )
-            if owner.generation != prev.generation + 1:
-                raise V6LedgerIntegrityError(
-                    f"broken owner predecessor linkage: generation {owner.generation} after {prev.generation}",
-                    diagnostic="v6_broken_owner_lineage",
                 )
             if owner.lease_epoch < prev.lease_epoch:
                 raise V6LedgerIntegrityError(

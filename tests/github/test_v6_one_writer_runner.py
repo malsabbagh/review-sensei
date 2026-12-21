@@ -58,15 +58,18 @@ from review_sensei_github.v6_recovery_engine import (
 )
 from review_sensei_github.v6_recovery_ledger import (
     HOLD_SCHEMA,
+    INTENT_SCHEMA,
     MAX_MARKER_ENCODED_BYTES,
     NON_SUBMISSION_SCHEMA,
     OWNER_SCHEMA,
+    RECEIPT_SCHEMA,
     BatchAttemptRecord,
     BatchDispatchRecord,
     BatchOutputRecord,
     BatchPlanRecord,
     CompletionReceiptRecord,
     DurableHoldRecord,
+    MaintainerStateRecord,
     NonSubmissionProofRecord,
     OwnerMarkerRecord,
     UnresolvedResultRecord,
@@ -2054,15 +2057,76 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 app_login=BOT_LOGIN,
             )
 
-        # Missing predecessor generation=1 rejected.
-        with self.assertRaises(V6LedgerIntegrityError):
+        # Sparse/ownerless generations (e.g. pre-dispatch abort before owner:v1) are valid.
+        o3 = _make_owner_record(
+            slot_key=slot_key,
+            generation=3,
+            lease_epoch=3,
+            reservation_id="res-gen3",
+        )
+        self.assertEqual(
             validate_owner_lineage(
                 [{"body": format_v6_record_marker(o2), **_app_meta()}],
                 slot_key=slot_key,
                 repository_id=REPO_ID,
                 pull_request=PR_NUMBER,
                 app_login=BOT_LOGIN,
+            ),
+            (o2,),
+        )
+        self.assertEqual(
+            validate_owner_lineage(
+                [
+                    {"body": format_v6_record_marker(o1), **_app_meta()},
+                    {"body": format_v6_record_marker(o3), **_app_meta()},
+                ],
+                slot_key=slot_key,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                app_login=BOT_LOGIN,
+            ),
+            (o1, o3),
+        )
+
+        # Non-monotonic generation rejected.
+        with self.assertRaises(V6LedgerIntegrityError) as ctx_gen:
+            validate_owner_lineage(
+                [
+                    {"body": format_v6_record_marker(o2), **_app_meta()},
+                    {"body": format_v6_record_marker(o1), **_app_meta()},
+                ],
+                slot_key=slot_key,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                app_login=BOT_LOGIN,
             )
+        self.assertEqual(ctx_gen.exception.diagnostic, "v6_non_monotonic_owner_lineage")
+
+        # Non-monotonic lease_epoch rejected.
+        o1_ep2 = _make_owner_record(
+            slot_key=slot_key,
+            generation=1,
+            lease_epoch=2,
+            reservation_id="res-gen1-ep2",
+        )
+        o2_ep1 = _make_owner_record(
+            slot_key=slot_key,
+            generation=2,
+            lease_epoch=1,
+            reservation_id="res-gen2-ep1",
+        )
+        with self.assertRaises(V6LedgerIntegrityError) as ctx_ep:
+            validate_owner_lineage(
+                [
+                    {"body": format_v6_record_marker(o1_ep2), **_app_meta()},
+                    {"body": format_v6_record_marker(o2_ep1), **_app_meta()},
+                ],
+                slot_key=slot_key,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                app_login=BOT_LOGIN,
+            )
+        self.assertEqual(ctx_ep.exception.diagnostic, "v6_non_monotonic_owner_lineage")
 
         # Non-App / human-authored owner marker rejected.
         with self.assertRaises(V6LedgerIntegrityError):
@@ -7408,6 +7472,289 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             if c[0] == "/github/v6/lease/complete-reconcile"
         ]
         self.assertEqual(len(complete_calls), 17)
+
+    def test_sparse_owner_lineage_takeover_ignores_trailing_maintainer_state_comment(
+        self,
+    ) -> None:
+        now = 1_764_200_000.0
+        slot_key = build_v6_slot_key(
+            host="github.com",
+            app_id=APP_ID,
+            installation_id=INSTALLATION_ID,
+            base_repo_id=REPO_ID,
+            pr_number=PR_NUMBER,
+        )
+        o1 = _make_owner_record(
+            slot_key=slot_key,
+            generation=1,
+            lease_epoch=1,
+            operation_id="op-gen1",
+        )
+        # Generation 2 aborted pre-dispatch without writing an owner:v1 comment.
+        o3 = _make_owner_record(
+            slot_key=slot_key,
+            generation=3,
+            lease_epoch=3,
+            operation_id="op-gen3",
+            reservation_id="res-3-3",
+        )
+        ms = MaintainerStateRecord(
+            record_id="maintainer-state:op-gen3:abc123",
+            operation_id="op-gen3",
+            pr_head_sha=HEAD_A,
+            paused=False,
+            dispositions=(),
+            accepted_coverage_heads=(),
+            accepted_media_heads=(),
+            reassessed_human_fingerprints=(),
+            actor="octo",
+            updated_at="2026-11-27T00:05:00Z",
+        )
+        pr = _SimulatedPRSurface()
+        pr.add_comment(format_v6_record_marker(o1), is_app=True)
+        pr.add_comment(
+            format_v6_record_marker(_make_unresolved(operation_id="op-gen4")),
+            is_app=True,
+        )
+        o3_comment = pr.add_comment(format_v6_record_marker(o3), is_app=True)
+        ms_comment = pr.add_comment(format_v6_record_marker(ms), is_app=True)
+        self.assertGreater(ms_comment["id"], o3_comment["id"])
+
+        coord_store = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr)
+        coord_store.state = "RECONCILING"
+        coord_store.generation = 3
+        coord_store.lease_epoch = 3
+        coord_store.token_cleared = True
+        coord_store.owner_comment_id = o3_comment["id"]
+        coord_store.owner_head_sha = HEAD_A
+
+        read_only_client = DualCredentialGitHubClient(
+            workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+            broker_app_transport=_ScriptedTransport(pr.handle_app),
+        )
+        recon = V6RecoveryEngine(read_only_client).reconcile_takeover_read_only(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            slot_key=slot_key,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            visibility=RepositoryVisibility.PRIVATE,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            old_generation=3,
+            old_lease_epoch=3,
+            expected_app_id=APP_ID,
+            operation_id="op-gen4",
+            current_head_sha=HEAD_A,
+            token_cleared=True,
+        )
+        self.assertEqual(recon.reconciliation_outcome, "clean_receipts")
+        self.assertIsNone(recon.blocker)
+        self.assertEqual(recon.old_owner_comment_id, o3_comment["id"])
+        self.assertEqual(len(recon.owner_lineage), 2)
+
+        def strict_anchor_opener(req: Any, timeout: float = 0.0) -> Any:
+            if req.full_url.endswith("/github/v6/lease/complete-reconcile"):
+                body = json.loads((req.data or b"{}").decode("utf-8"))
+                anchor_id = body.get("anchor_comment_id")
+                if anchor_id is not None:
+                    allowed = {
+                        OWNER_SCHEMA,
+                        INTENT_SCHEMA,
+                        RECEIPT_SCHEMA,
+                        NON_SUBMISSION_SCHEMA,
+                        HOLD_SCHEMA,
+                    }
+                    c = next(
+                        (item for item in pr.comments if item["id"] == anchor_id),
+                        None,
+                    )
+                    parsed = (
+                        extract_v6_record_markers(c["body"], strict=True)
+                        if c is not None
+                        else ()
+                    )
+                    if not parsed or getattr(parsed[0], "schema", None) not in allowed:
+                        coord_store.state = "HOLD"
+                        coord_store.last_reason_code = (
+                            "v6_lease_slot_continuity_unproved"
+                        )
+                        return coord_store._err(
+                            409,
+                            "v6_lease_slot_continuity_unproved",
+                            "v6_lease_slot_continuity_unproved",
+                        )
+            return coord_store.opener(req, timeout=timeout)
+
+        runner = V6PilotRunner(
+            coordinator=V6CoordinatorClient(
+                base_url="https://coordinator.invalid",
+                oidc_token_provider=lambda: "oidc-jwt-token",
+                opener=strict_anchor_opener,
+                clock=lambda: now,
+            ),
+            workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+            app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
+            clock=lambda: now,
+        )
+        outcome = runner.run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="op-gen4",
+                run_id=5002,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+            )
+        )
+        self.assertEqual(outcome.status, "completed", outcome)
+        self.assertEqual(outcome.coordinator_state, "IDLE")
+        complete_calls = [
+            p
+            for path, p in coord_store.calls
+            if path == "/github/v6/lease/complete-reconcile"
+        ]
+        self.assertEqual(complete_calls[0].get("anchor_comment_id"), o3_comment["id"])
+
+    def test_early_integrity_holds_omit_non_owner_anchor_comment_id(self) -> None:
+        now = 1_764_200_000.0
+        slot_key = build_v6_slot_key(
+            host="github.com",
+            app_id=APP_ID,
+            installation_id=INSTALLATION_ID,
+            base_repo_id=REPO_ID,
+            pr_number=PR_NUMBER,
+        )
+        o1 = _make_owner_record(slot_key=slot_key, generation=1, lease_epoch=1)
+        o1_competing = _make_owner_record(
+            slot_key=slot_key,
+            generation=1,
+            lease_epoch=2,
+            reservation_id="res-competing",
+        )
+        ms = MaintainerStateRecord(
+            record_id="maintainer-state:op-1:def456",
+            operation_id="op-1",
+            pr_head_sha=HEAD_A,
+            paused=False,
+            dispositions=(),
+            accepted_coverage_heads=(),
+            accepted_media_heads=(),
+            reassessed_human_fingerprints=(),
+            actor="octo",
+            updated_at="2026-11-27T00:05:00Z",
+        )
+        pr = _SimulatedPRSurface()
+        pr.add_comment(format_v6_record_marker(o1), is_app=True)
+        pr.add_comment(format_v6_record_marker(o1_competing), is_app=True)
+        pr.add_comment(format_v6_record_marker(ms), is_app=True)
+
+        coord_store = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr)
+        coord_store.state = "RECONCILING"
+        coord_store.generation = 1
+        coord_store.token_cleared = True
+
+        def strict_anchor_opener(req: Any, timeout: float = 0.0) -> Any:
+            if req.full_url.endswith("/github/v6/lease/complete-reconcile"):
+                body = json.loads((req.data or b"{}").decode("utf-8"))
+                anchor_id = body.get("anchor_comment_id")
+                if anchor_id is not None:
+                    allowed = {
+                        OWNER_SCHEMA,
+                        INTENT_SCHEMA,
+                        RECEIPT_SCHEMA,
+                        NON_SUBMISSION_SCHEMA,
+                        HOLD_SCHEMA,
+                    }
+                    c = next(
+                        (item for item in pr.comments if item["id"] == anchor_id),
+                        None,
+                    )
+                    parsed = (
+                        extract_v6_record_markers(c["body"], strict=True)
+                        if c is not None
+                        else ()
+                    )
+                    if not parsed or getattr(parsed[0], "schema", None) not in allowed:
+                        coord_store.state = "HOLD"
+                        coord_store.last_reason_code = (
+                            "v6_lease_slot_continuity_unproved"
+                        )
+                        return coord_store._err(
+                            409,
+                            "v6_lease_slot_continuity_unproved",
+                            "v6_lease_slot_continuity_unproved",
+                        )
+            return coord_store.opener(req, timeout=timeout)
+
+        runner = V6PilotRunner(
+            coordinator=V6CoordinatorClient(
+                base_url="https://coordinator.invalid",
+                oidc_token_provider=lambda: "oidc-jwt-token",
+                opener=strict_anchor_opener,
+                clock=lambda: now,
+            ),
+            workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+            app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
+            clock=lambda: now,
+        )
+        outcome = runner.run(
+            V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="op-early-integrity",
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+            )
+        )
+        self.assertEqual(outcome.status, "hold")
+        self.assertEqual(outcome.coordinator_state, "HOLD")
+        self.assertEqual(outcome.diagnostic, "v6_competing_owner_marker")
+        complete_calls = [
+            p
+            for path, p in coord_store.calls
+            if path == "/github/v6/lease/complete-reconcile"
+        ]
+        self.assertEqual(len(complete_calls), 1)
+        self.assertNotIn("anchor_comment_id", complete_calls[0])
+
+        # Malformed App marker with a trailing maintainer-state:v1 comment also omits old_owner_comment_id.
+        pr_malformed = _SimulatedPRSurface()
+        pr_malformed.add_comment(
+            '<!-- reviewsensei:v6:record sha256=deadbeef payload={"broken":true} -->',
+            is_app=True,
+        )
+        pr_malformed.add_comment(format_v6_record_marker(ms), is_app=True)
+        ro_client = DualCredentialGitHubClient(
+            workflow_token_transport=_ScriptedTransport(pr_malformed.handle_wf),
+            broker_app_transport=_ScriptedTransport(pr_malformed.handle_app),
+        )
+        recon = V6RecoveryEngine(ro_client).reconcile_takeover_read_only(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            slot_key=slot_key,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            visibility=RepositoryVisibility.PRIVATE,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            old_generation=1,
+            old_lease_epoch=1,
+            expected_app_id=APP_ID,
+            operation_id="op-malformed",
+            current_head_sha=HEAD_A,
+            token_cleared=True,
+        )
+        self.assertEqual(recon.blocker, "corrupted_app_ledger_marker")
+        self.assertIsNone(recon.old_owner_comment_id)
 
 
 if __name__ == "__main__":
