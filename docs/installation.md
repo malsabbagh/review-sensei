@@ -102,8 +102,8 @@ install lifecycle hook. An external `git` executable is also required for
 
 <!-- release-installation:package-npm-1:start -->
 ```bash
-npx --yes @reviewsensei/cli@0.9.5 --version
-npx --yes @reviewsensei/cli@0.9.5 prepare-diff \
+npx --yes @reviewsensei/cli@0.9.6 --version
+npx --yes @reviewsensei/cli@0.9.6 prepare-diff \
   --repository . --base-ref main --head-ref feature --output pr.patch
 ```
 <!-- release-installation:package-npm-1:end -->

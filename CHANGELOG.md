@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+## 0.9.6 - 2026-12-21
+
+Changes since [v0.9.5](https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.5), from [22f452ee1e934cd95a8ac61278a4f54dbf48da32](https://github.com/malsabbagh/review-sensei/commit/22f452ee1e934cd95a8ac61278a4f54dbf48da32) through [00fdb06dc865eb4928814a91821d77d48c45fd3f](https://github.com/malsabbagh/review-sensei/commit/00fdb06dc865eb4928814a91821d77d48c45fd3f).
+
+Previous annotated tag object: `63d9478a68b6b66f8d604f5c9228ac16c860eb64`.
+
+- docs: record released v0.9.5 ([dde0940f4cabce8ac634c826876e84f6f45ebaa1](https://github.com/malsabbagh/review-sensei/commit/dde0940f4cabce8ac634c826876e84f6f45ebaa1)).
+- Qualify published ReviewSensei 0.9.5 and its typed CLI for Code and Manager \(\#768\) ([12054803528f7e9853c3a06096bffa485bcec90a](https://github.com/malsabbagh/review-sensei/commit/12054803528f7e9853c3a06096bffa485bcec90a)).
+- Read the separate verdict and original coverage of a typed Review fixture \(\#769\) ([6ffa2ac10902d2f0a2b1b2204fc1a0b3ecae2b7d](https://github.com/malsabbagh/review-sensei/commit/6ffa2ac10902d2f0a2b1b2204fc1a0b3ecae2b7d)).
+- Check installed Review inventory and missing helper without Manager \(\#770\) ([3b9c75b95c2dc69969b13090d837c5bd3591d9a3](https://github.com/malsabbagh/review-sensei/commit/3b9c75b95c2dc69969b13090d837c5bd3591d9a3)).
+- Add closed sensei.review.request/1.0 and sensei.review/1.0 envelopes \(\#681\) \(\#772\) ([599ea813f7cd0e813e2b4e40125f08bfc44f7c13](https://github.com/malsabbagh/review-sensei/commit/599ea813f7cd0e813e2b4e40125f08bfc44f7c13)).
+- chore\(deps-dev\): bump vite from 8.3.5 to 8.4.4 in /deploy/cloudflare \(\#766\) ([1424e8057de5774df51eb2dda0208b321b9e05c3](https://github.com/malsabbagh/review-sensei/commit/1424e8057de5774df51eb2dda0208b321b9e05c3)).
+- Let bare v6 follow green main when Python versions change \(\#771\) ([478e3e5ba12144bef35ccefc9eb0519182e6d2f0](https://github.com/malsabbagh/review-sensei/commit/478e3e5ba12144bef35ccefc9eb0519182e6d2f0)).
+- Extend correspondence checker for \#772 envelopes and split typed CLI \(\#733\) \(\#773\) ([2bc7239bef3fa5afedfb739827a35fda8127ab7a](https://github.com/malsabbagh/review-sensei/commit/2bc7239bef3fa5afedfb739827a35fda8127ab7a)).
+- Recover authenticated interrupted review publication without repeating inference \(\#774\) ([8b3fc3c8884f906adac9f8f63946f83b949ed2df](https://github.com/malsabbagh/review-sensei/commit/8b3fc3c8884f906adac9f8f63946f83b949ed2df)).
+- Extend review-correspondence/2 to accept mode=live \(\#682\) \(\#775\) ([33910cc7f89343ee42fded3c74496d59e56150ad](https://github.com/malsabbagh/review-sensei/commit/33910cc7f89343ee42fded3c74496d59e56150ad)).
+- Unblock unrecoverable and pre-witness multipart result\_persistence holds \(\#776\) ([4edd9006f046161fd7561d922cf898691d98db1b](https://github.com/malsabbagh/review-sensei/commit/4edd9006f046161fd7561d922cf898691d98db1b)).
+- Add portable candidate v2 correspondence and InferenceTransport evaluation \(\#683\) \(\#777\) ([00fdb06dc865eb4928814a91821d77d48c45fd3f](https://github.com/malsabbagh/review-sensei/commit/00fdb06dc865eb4928814a91821d77d48c45fd3f)).
+
+## review-sensei-github 0.3.41 - 2026-12-21
+
+- Pin `review-sensei==0.9.6`.
+
 ## 0.9.5 - 2026-12-17
 
 - Add an opt-in, one-stage local CLI evidence record for independent
