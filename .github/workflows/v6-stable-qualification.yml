@@ -126,12 +126,15 @@ jobs:
             "${args[@]}" | tee "$RUNNER_TEMP/stable-canary-proof.json"
 
       - name: Retain exact package receipts and installed qualification
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stable-release-qualification-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/stable-wheels/publication.json
             ${{ runner.temp }}/stable-installed/summary.json
+            ${{ runner.temp }}/stable-installed/*.stderr.txt
+            ${{ runner.temp }}/stable-installed/*/results.json
             ${{ runner.temp }}/stable-canary-proof.json
           if-no-files-found: error
           retention-days: 30

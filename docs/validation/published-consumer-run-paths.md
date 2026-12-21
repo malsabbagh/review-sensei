@@ -1,74 +1,61 @@
 # Published consumer entry contracts
 
-The default six-suite harness selects the current installed `review-run` and
-`reply-run` entry points. `operations` runs the original 39 scenario identities
-plus 15 current-entry/refusal cases and four unanchored/dense-history controls (58 total). Product code must load from the
-isolated exact wheels; only test fixture modules load from the qualification
-checkout. No `src` directory enters the import path.
+The default published and stable paths run six suites. The signed release
+checkout supplies the stable harness. The published CLI workflow takes its
+harness from the trusted workflow checkout. Both install the selected engine
+and GitHub adapter wheels in a fresh environment. Test code comes from the
+checkout. Neither runtime source tree is added to the import path.
 
-`run_fixture.py` reuses the existing synthetic GitHub and broker response
-fixtures. It invokes the installed CLI, real broker client, single caller
-transport, authority parser, session ledger, engine, actual Ollama adapter,
-review/reply publisher and finalizer. Only external HTTP responses, transport
-endpoint construction and the clock are supplied by the fixture. It does not
-replace `publish_review`, `generate_and_publish_reply`, operation admission,
-session activation, engine execution or a lifecycle continuation. A synthetic
-broker response does not qualify production Worker signatures or deployment.
+## Current v6 operation contracts
 
-## Original oracle mapping
+The two hosted suites invoke the installed CLI and exercise its underlying
+adapters with simulated GitHub, coordinator and provider transports. They
+block outbound connections. Counts below refer to unittest methods, including
+parameterized cases, not the number of hosted requests.
 
-Every `complete`/`partial` suffix in the original 39 scenarios is retained.
-Partial cases now obtain real partial coverage from two review batches and a
-one-call provider budget; a handcrafted partial result is no longer supplied
-directly to a mocked publisher.
+| Suite | Cases | Expected behavior |
+| --- | ---: | --- |
+| `operations` | 14 | Select only the configured provider for reviews and mentions. Enforce entry, authorization, policy, credential and write restrictions. |
+| `operations` | 44 | Require one active writer. Refuse stale or ambiguous ownership and incomplete readback. Resume recorded operations, reconcile lost writes and conserve provider calls. |
+| `operation_state` | 5 | Recover interrupted batches and native reviews or mentions from the PR ledger. Withhold incomplete coverage and reject unrelated legacy effects. |
+| `operation_state` | 73 | Check review receipts, review and thread pagination, historical findings, pause and continue, approval readback and published verdicts. |
+| `operation_state` | 4 | Start an independent runner with only serialized remote state after losing a native review response. Require one original provider request, zero on deterministic recovery or verification, one review and one approval. Refuse changed effects and withhold verification if the review receipt disappears. |
 
-| Original case family | Current oracle |
-| --- | --- |
-| `workflow-token-missing-appid-{empty,99}-{complete,partial}` | `review-run` refuses missing workflow read capability before any external request, inference or publication. Exact startup diagnostic is required. |
-| `workflow-token-present-appid-{empty,99}-{complete,partial}` | Real broker-returned App identity authorizes the current root regardless of the ambient App-ID hint. Actual provider, durable publication and terminal accounting run; partial coverage withholds native approval. |
-| `readback-matching-{complete,partial}` | Create a genuine accepted current root, then authenticate a fresh run against the same head and proven stopped predecessor. Retained completion must close the new owner without another provider call or approval. |
-| `readback-mismatch-{complete,partial}` | Corrupt the genuine root's integrity digest. The current native ledger refuses before new inference or native review writes. |
-| `readback-{403,wrong-type,timeout}-{complete,partial}` | Inject denial, malformed listing or transport timeout at actual root discovery. Require the requested fault to be observed and no inference. |
-| `readback-second-page-{matching,mismatch,absent}-{complete,partial}` | Place current retained evidence, corrupt evidence or no evidence after a full page of unrelated PR-associated comments. Require page two to be reached; actual current-root completion/refusal replaces the old mocked continuation count. With no root and staggered historical update dates, require an unfiltered second page before enrollment, a real incremental refresh, publication and terminal completion. |
-| `readback-second-page-absent-{undated,tied}-{complete,partial}` | Preserve the original no-timestamp, unfiltered history; separately exercise 100 valid rows updated in the same second. Both must read page two before enrollment. A tied cursor must really reach page two on a `since` query. The frozen 512 caller must conserve its accounting and refuse the unfunded whole publication without posting a native review or check. Neither case qualifies dense-history publication. |
-| `readback-second-page-{403,malformed,timeout}-{complete,partial}` | Reach page two and its exact injected failure; refuse before inference or native publication. |
-| `readback-scan-limit-{complete,partial}` | An endless complete page must stop within the unchanged ten-request startup discovery envelope; no provider call or native approval. |
-| `readback-oversized-page-{complete,partial}` | Return more rows than requested at discovery; malformed evidence must not authorize provider/publication work. |
-| `readback-shared-deadline-{complete,partial}` | Advance the external clock past the actual caller request's original deadline. The current root has no replacement phase allowance; an expired response cannot fund progress. |
-| `non-actions-no-token` | The current run-owned route requires authenticated Actions identity and read capability. The old local `publish` continuation expectation is retired. Local engine behavior remains covered by the console/component suites. |
-| `disabled-entry-no-token` | Missing current read authority refuses instead of allowing a disabled legacy gate to bypass run ownership. A supplementary authenticated disabled-policy reply case separately reaches the trusted-policy refusal. |
-| `wrong-author-mismatching-record` | A foreign author's historical operation marker cannot supply current authority. A fresh authenticated root, engine and partial publication must execute; the foreign marker is never replayed as an accepted result. |
+The fresh runner uses `v6-run --analyze-fresh-pr --require-published-verdict`.
+A successful `@reviewsensei verify` command may still report
+`action_required`. The negative control checks that conclusion and the missing
+approval ID. The complete case must reuse the same approval. These are offline
+contracts. A live deployment and both live canary results require separate
+evidence.
 
-Additional reply cases reach actual typed action intent, provider entry,
-publication journal and terminal completion. Missing capability, mismatched
-grant purpose/head, overlapping writers, source author mismatch, unfunded
-allocation and disabled trusted policy refuse before inference. Incomplete
-provider output, unknown reply delivery and unknown reaction cleanup remain
-pending; a proven stopped successor cannot reinfer or duplicate the reply.
-Unknown write charges remain retained. Three explicit Actions `review`,
-`publish` and `reply` cases require the retirement diagnostic before effects.
+The launcher compares loaded, executed and reported test identities with the
+declared classes in `scripts/qualify_published_cli.py`. A failed suite or a changed operation fixture blocks
+qualification. The artifact includes per-suite stderr, available results and
+the summary even on failure. A missing receipt has no test count.
 
-The shared, unchanged `operation_state` suite retains its 17 low-level component
-contracts. Those component passes are not evidence that a current public entry
-point ran; the new operations cases provide that separate evidence. Other
-console, transport, boundary and lifecycle suites remain selected and unchanged.
+The four-suite bare `v6` source check does not load these hosted fixtures.
+Only the full six-suite run can satisfy the installed portion of stable
+promotion. The former v5 `review-run` and `reply-run` harness and its
+[scenario mapping](https://github.com/malsabbagh/review-sensei/blob/1bf6fbc50a7aead0c69443245b3c597c27b9e907/docs/validation/published-consumer-run-paths.md)
+describe retired entry points.
 
 ## Historical major-validator baseline
 
 `--historical-baseline` is an explicit regression mode restricted to exactly
 engine `0.6.23`, adapter `0.1.1`, both existing pinned wheel digests, and the five
 explicit original suites. Invalid combinations refuse before installation. It
-selects `historical_operations.py` and the unchanged `operation_child.py`:
+selects the three preserved fixtures below.
 
-- Original operations SHA256: `e42b435753425f9a055ac9a14fc3c2b5bba2f17a0541c3af9458e009685b84d9`.
-- Original child SHA256: `e9b5f50e1ff777c342031d768fef9e18d9ab718ffb462624808e78f442bd587a`.
+- `historical_operations.py` SHA-256 `e42b435753425f9a055ac9a14fc3c2b5bba2f17a0541c3af9458e009685b84d9`.
+- `historical_operation_state.py` SHA-256 `8d4c960afed34f61bb9e701424060dc8cc97148d8ed891e6221ebd055d2e3589`.
+- `operation_child.py` SHA-256 `e9b5f50e1ff777c342031d768fef9e18d9ab718ffb462624808e78f442bd587a`.
 
 Receipts record the mode and fixture identities. Default current qualification
 never auto-detects an old version or falls back after a failure. The current
 published-consumer workflow has no baseline-mode flag. The historical baseline
 does not assert current lifecycle support for immutable old packages.
 
-## Recovery of the published pair
+## Historical v5 recovery procedure
 
 The original failed run `40358649231` remains failed evidence. After normal
 review and merge of the corrected harness, only the sole publisher dispatches

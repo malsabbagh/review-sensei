@@ -2296,6 +2296,15 @@ class V6TwoChannelContractMatrixTests(_MatrixTestBase):
                 self.assertIs(step["with"]["persist-credentials"], False)
         self.assertIn("scripts/install_v6_stable_runner.sh", qualify_text)
         self.assertIn("--stable-published", qualify_text)
+        evidence = next(
+            step
+            for step in q_job["steps"]
+            if step.get("uses", "").startswith("actions/upload-artifact@")
+        )
+        self.assertEqual(evidence["if"], "always()")
+        for path in ("summary.json", "*.stderr.txt", "*/results.json"):
+            self.assertIn("stable-installed/" + path, evidence["with"]["path"])
+        self.assertNotIn("continue-on-error", qualify_text)
 
         # 3. promote-v6-source.yml: isolated to bare @v6 only, never references v6-stable.
         promote_source_text = (ROOT / self.PROMOTE_SOURCE_PATH).read_text(

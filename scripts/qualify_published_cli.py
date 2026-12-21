@@ -2,6 +2,7 @@
 """Install exact PyPI engine and hosted wheels and qualify them without credentials."""
 
 import argparse
+import ast
 import hashlib
 import importlib.metadata
 import json
@@ -41,6 +42,99 @@ HISTORICAL_DIGESTS = (
     "139f40dc5778af743e868616a1eb9a3cd2d8ab4eda564ab514f35720edaed0ba",
 )
 HISTORICAL_SUITES = SUITES[:-1]
+
+
+# These are checkout test classes only. Resolve their methods independently of
+# unittest and of the selected wheels so a partial discovery cannot pass.
+OPERATION_CONTRACTS = {
+    "operations": (
+        ("test_v6_operation_provider_routes", "InstalledOperationProviderRoutesTest"),
+        (
+            "test_v6_installed_provider_matrix",
+            "InstalledProviderRouteAndCredentialMatrixTests",
+        ),
+        ("test_v6_installed_provider_matrix", "InstalledPolicyAndLearningMatrixTests"),
+        ("test_v6_installed_provider_matrix", "InstalledReadOnlyAndRefusalMatrixTests"),
+        ("test_v6_one_writer_runner", "V6OneWriterRunnerTests"),
+    ),
+    "operation_state": (
+        (
+            "test_v6_installed_provider_matrix",
+            "InstalledRestartCoverageAndLedgerReconciliationTests",
+        ),
+        ("test_v6_wave2b_integration", "V6Wave2BIntegrationTests"),
+        ("test_v6_installed_recovery", "InstalledRecoveryTests"),
+    ),
+}
+
+
+def operation_inventory(name):
+    ids = []
+    for module, contract in OPERATION_CONTRACTS[name]:
+        path = SOURCE_ROOT / "tests/github" / (module + ".py")
+        tree = ast.parse(path.read_bytes(), filename=str(path))
+        classes = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.ClassDef) and node.name == contract
+        ]
+        if len(classes) != 1:
+            raise ValueError("missing or ambiguous operation contract: " + contract)
+        methods = sorted(
+            node.name
+            for node in classes[0].body
+            if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
+        )
+        if not methods:
+            raise ValueError("empty operation contract: " + contract)
+        ids.extend(f"tests.github.{module}.{contract}.{method}" for method in methods)
+    if not ids or len(set(ids)) != len(ids):
+        raise ValueError("invalid operation inventory")
+    return ids
+
+
+def suite_script(name, mode):
+    if mode == "historical-regression" and name in OPERATION_CONTRACTS:
+        return "historical_" + name + ".py"
+    return name + ".py"
+
+
+def operation_fixture(tests, suites, mode):
+    selected = set(suites).intersection(OPERATION_CONTRACTS)
+    if not selected:
+        return None
+    files = {"published_cli/" + suite_script(name, mode) for name in selected}
+    if mode == "historical-regression":
+        if "operations" in selected:
+            files.update(
+                ("published_cli/operation_child.py", "published_cli/qualify.py")
+            )
+    else:
+        # Both installed matrices share the PR, provider and one-writer fakes.
+        files.update(
+            (
+                "__init__.py",
+                "github/__init__.py",
+                "packaging_guard.py",
+                "published_cli/operations.py",
+                "published_cli/lifecycle.py",
+                "github/test_v6_installed_provider_matrix.py",
+                "github/test_v6_operation_provider_routes.py",
+                "github/test_v6_wave2b_integration.py",
+                "github/test_v6_one_writer_runner.py",
+            )
+        )
+        for name in selected:
+            files.update(
+                f"github/{module}.py" for module, _ in OPERATION_CONTRACTS[name]
+            )
+    digests = {}
+    for name in sorted(files):
+        path = tests / name
+        if not path.is_file() or path.resolve() != tests.resolve() / name:
+            raise ValueError("qualification fixture is missing or redirected: " + name)
+        digests[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return digests
 
 
 class ReviewResourceContract(NamedTuple):
@@ -166,7 +260,7 @@ def deadline_suite_options(suite, *, wheel_source):
 def qualification_mode(args, suites):
     """An explicit pinned regression is never a fallback for a current release."""
     if not args.historical_baseline:
-        return "current-lifecycle", "operations.py"
+        return "current-lifecycle"
     if (
         (args.version, args.github_version) != HISTORICAL_PAIR
         or (args.expected_wheel_sha256, args.expected_github_wheel_sha256)
@@ -177,7 +271,7 @@ def qualification_mode(args, suites):
             f"historical baseline requires exactly {' / '.join(HISTORICAL_PAIR)}, "
             "both pinned wheel digests and all five explicit historical suites"
         )
-    return "historical-regression", "historical_operations.py"
+    return "historical-regression"
 
 
 def selected_suites(requested):
@@ -350,7 +444,9 @@ def validate_receipt(data, version):
     return data
 
 
-def summarize_suite(name, code, result, version, github_version):
+def summarize_suite(
+    name, code, result, version, github_version, *, mode="current-lifecycle"
+):
     """Keep the process outcome even when the child cannot produce a receipt."""
     entry = {"name": name, "exit": code, "total": None, "pass": None, "fail": None}
     if not result.is_file():
@@ -361,7 +457,33 @@ def summarize_suite(name, code, result, version, github_version):
         )
         return entry
     try:
-        data = validate_receipt(json.loads(result.read_text(encoding="utf-8")), version)
+        data = json.loads(result.read_text(encoding="utf-8"))
+        if (
+            isinstance(data, dict)
+            and data.get("execution_complete") is False
+            and isinstance(data.get("error_type"), str)
+            and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", data["error_type"])
+        ):
+            raise ValueError("suite aborted before completion: " + data["error_type"])
+        validate_receipt(data, version)
+        if name in OPERATION_CONTRACTS and mode != "historical-regression":
+            if (
+                data.get("github_version") != github_version
+                or data.get("suite") != name
+            ):
+                raise ValueError("wrong hosted version or suite in operation receipt")
+            if code == 0:
+                ids = operation_inventory(name)
+                if (
+                    data.get("execution_complete") is not True
+                    or type(data.get("tests_run")) is not int
+                    or data["tests_run"] != len(ids)
+                    or data.get("executed_ids") != ids
+                    or [row.get("id") for row in data["rows"]] != ids
+                ):
+                    raise ValueError(
+                        "operation receipt does not confirm its exact inventory"
+                    )
         if name == "lifecycle":
             if data.get("github_version") != github_version:
                 raise ValueError("wrong hosted version in lifecycle receipt")
@@ -431,7 +553,7 @@ def main():
     args = parser.parse_args()
     try:
         suites = selected_suites(args.suite)
-        mode, operation_script = qualification_mode(args, suites)
+        mode = qualification_mode(args, suites)
         if args.stable_published:
             if args.historical_baseline or not (
                 args.expected_wheel_sha256 and args.expected_github_wheel_sha256
@@ -450,7 +572,6 @@ def main():
         args.github_version,
         suites=suites,
         mode=mode,
-        operation_script=operation_script,
         expected_wheel_sha256=args.expected_wheel_sha256,
         expected_github_wheel_sha256=args.expected_github_wheel_sha256,
     )
@@ -463,7 +584,6 @@ def qualify_installed(
     *,
     suites=SUITES,
     mode="current-lifecycle",
-    operation_script="operations.py",
     expected_wheel_sha256=None,
     expected_github_wheel_sha256=None,
     workflow_source=None,
@@ -519,26 +639,7 @@ def qualify_installed(
         report["expected_review_deadline_ceiling_seconds"] = (
             resources.deadline_ceiling_seconds
         )
-        child = (
-            "operation_child.py" if mode == "historical-regression" else "run_child.py"
-        )
-        fixtures = (operation_script, child)
-        if mode != "historical-regression":
-            fixtures += ("run_fixture.py", "entry_child.py")
-        for name in fixtures:
-            if not (scripts / name).is_file():
-                raise ValueError("qualification fixture is missing: " + name)
-        digests = {
-            name: hashlib.sha256((scripts / name).read_bytes()).hexdigest()
-            for name in fixtures
-        }
-        report["operation_fixture"] = {
-            "file": operation_script,
-            "sha256": digests[operation_script],
-            "child_file": child,
-            "child_sha256": digests[child],
-            "support_sha256": {name: digests[name] for name in fixtures[2:]},
-        }
+        report["operation_fixture"] = operation_fixture(scripts.parent, suites, mode)
         environment = root / "environment"
         # Match `python -m venv`: on POSIX keep relocatable interpreter
         # launchers bound to their base runtime. Copies can lose libpython.
@@ -638,10 +739,7 @@ def qualify_installed(
             destination = root / name
             command = [
                 str(python),
-                str(
-                    scripts
-                    / (operation_script if name == "operations" else name + ".py")
-                ),
+                str(scripts / suite_script(name, mode)),
                 "--expected-version",
                 version,
                 "--report",
@@ -663,6 +761,12 @@ def qualify_installed(
                 )
             (root / (name + ".stdout.txt")).write_bytes(stdout)
             (root / (name + ".stderr.txt")).write_bytes(stderr)
+            if code != 0:
+                print(
+                    f"{name} exited {code}. See {name}.stderr.txt and {name}/results.json if written.",
+                    file=sys.stderr,
+                    flush=True,
+                )
             report["suites"].append(
                 summarize_suite(
                     name,
@@ -670,8 +774,13 @@ def qualify_installed(
                     destination / "results.json",
                     version,
                     github_version,
+                    mode=mode,
                 )
             )
+        if report["operation_fixture"] != operation_fixture(
+            scripts.parent, suites, mode
+        ):
+            raise ValueError("operation fixtures changed during qualification")
         receipt_errors = [
             s["name"] + ": " + s["receipt_error"]
             for s in report["suites"]
