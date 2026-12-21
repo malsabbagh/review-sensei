@@ -28,6 +28,7 @@ from typing import Protocol, runtime_checkable
 from .errors import ReviewInputError
 from .models import ProviderRequest
 from .providers.base import ReviewProvider
+from .request_packing import complete_primary, pack_primary
 
 EVAL_SCHEMA = "review-sensei.inference-transport-eval/0.1"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -292,6 +293,8 @@ def invoke_once(
     """
     try:
         raw_response = transport.send(request)
+    # Only Exception is converted: BaseException (KeyboardInterrupt, SystemExit,
+    # asyncio.CancelledError) must propagate unmodified.
     except TimeoutError:
         return TransportResponse(
             request_id=request.request_id,
@@ -340,9 +343,15 @@ def invoke_once(
 class ReviewProviderTransportAdapter:
     """Adapt an existing ``ReviewProvider`` to the narrow ``InferenceTransport`` seam.
 
-    Keeps Review batching, policy, findings, writer fencing, coordinator, and
-    ledger recovery outside the transport boundary. Never invents token counts
-    or cost USD.
+    Dispatches exclusively through ``request_packing.pack_primary`` and
+    ``request_packing.complete_primary`` so Review retains sole ownership of
+    provider dispatch, admission, and single-attempt enforcement. Keeps batching,
+    policy, findings, writer fencing, coordinator, and ledger recovery outside
+    the transport boundary. Never invents token counts or cost USD.
+
+    Note: ``effect_certainty="confirmed"`` here means the adapter observed a
+    returned ``ProviderResponse``; it does not claim independent provider-side
+    completion verification.
     """
 
     def __init__(self, provider: ReviewProvider) -> None:
@@ -357,7 +366,18 @@ class ReviewProviderTransportAdapter:
             max_output_tokens=request.max_output_tokens,
             timeout_seconds=request.timeout_seconds,
         )
-        result = self._provider.complete(provider_req)
+        plan = pack_primary(self._provider, provider_req)
+        remaining = (
+            float(request.timeout_seconds)
+            if request.timeout_seconds is not None
+            else 60.0
+        )
+        result = complete_primary(
+            self._provider,
+            provider_req,
+            plan,
+            lambda: remaining,
+        )
         actual_model = (
             result.observed_model if result.observed_model is not None else result.model
         )

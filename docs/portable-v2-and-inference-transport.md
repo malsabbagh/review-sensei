@@ -15,7 +15,8 @@ All digests use lowercase 64-hex SHA-256 over canonical UTF-8 JSON:
 json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 ```
 
-Closed object schemas implemented in
+Runtime validators (not yet registered packaged JSON schema files under
+`src/review_sensei/schemas/`) implemented in
 [`src/review_sensei/portable_v2.py`](../src/review_sensei/portable_v2.py):
 
 1. **`SourceSubject` (`sensei.source-subject/2.0`)**: closed keys `schema`,
@@ -62,8 +63,10 @@ Global invariants enforced on every output:
   `generation_profile` via `verify_shared_portable_identity(...)`.
 - Reconciles both the local Git diff and the reconstructed hosted diff (with or
   without Git mode/index headers, and in any file order) against immutable Git
-  objects using a read-only Git invocation, retaining both original diff digests
-  and both generation profiles.
+  objects using a bounded read-only Git invocation against a **trusted**
+  mirror/checkout (at most 32 changed paths, 1 MiB per artifact or blob, and
+  8 MiB total changed blob bytes), retaining both original diff digests and both
+  generation profiles.
 - Rejects missing, extra, duplicate, ambiguous, binary, renamed, or
   mode-changed entries; mismatched subjects or contracts; dirty subjects;
   local-path `repository_id` values; and mismatched local or hosted coverage
@@ -83,9 +86,17 @@ evaluates a minimal single-call passive `InferenceTransport` boundary:
   estimated or derived.
 - **Actual model identity preserved**: `actual_model` retains the provider's
   observed model identifier separately from `requested_model`.
-- **Safe interruption handling**: exceptions become `status: "interrupted"`
-  with `effect_certainty: "unknown"`, unknown usage, and fixed diagnostic codes
-  without leaking exception messages or paths.
+- **Safe interruption handling**: `Exception` subclasses become
+  `status: "interrupted"` with `effect_certainty: "unknown"`, unknown usage, and
+  fixed diagnostic codes without leaking exception messages or paths.
+  `BaseException` subclasses (`KeyboardInterrupt`, `SystemExit`,
+  `asyncio.CancelledError`) propagate unmodified.
+- **Adapter dispatch and certainty**: `ReviewProviderTransportAdapter`
+  dispatches exclusively through `request_packing.pack_primary` and
+  `request_packing.complete_primary` (preserving `request_packing.py` as the
+  sole provider dispatch site). In this evaluation harness,
+  `effect_certainty: "confirmed"` means the adapter observed a returned
+  `ProviderResponse`, not independent provider-side completion verification.
 - **Shared fixture categories**: `positive`, `negative`, and `interruption`
   descriptors tested in
   [`tests/test_inference_transport_eval.py`](../tests/test_inference_transport_eval.py).

@@ -47,13 +47,13 @@ class _FakeProvider:
 class _StaticTransport:
     name = "static-eval"
 
-    def __init__(self, outcome: TransportResponse | Exception) -> None:
+    def __init__(self, outcome: TransportResponse | BaseException) -> None:
         self._outcome = outcome
         self.calls = 0
 
     def send(self, request: TransportRequest) -> TransportResponse:
         self.calls += 1
-        if isinstance(self._outcome, Exception):
+        if isinstance(self._outcome, BaseException):
             raise self._outcome
         return self._outcome
 
@@ -231,6 +231,15 @@ def test_interruption_fixtures_and_no_secret_leak_or_retry() -> None:
         }
         serialized = json.dumps(resp.to_dict())
         assert "secret" not in serialized
+
+    # BaseException subclasses (KeyboardInterrupt, asyncio.CancelledError) propagate.
+    import asyncio
+
+    for fatal in (KeyboardInterrupt(), asyncio.CancelledError()):
+        transport = _StaticTransport(fatal)  # type: ignore[arg-type]
+        with pytest.raises(type(fatal)):
+            invoke_once(transport, req)
+        assert transport.calls == 1
 
 
 def test_request_and_usage_input_validation() -> None:

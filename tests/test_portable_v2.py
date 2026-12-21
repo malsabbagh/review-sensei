@@ -3,21 +3,23 @@
 from __future__ import annotations
 
 import copy
+import difflib
 import json
 import subprocess
+from io import StringIO
 from pathlib import Path
 
 import pytest
 
 from review_sensei.diff import analyze_diff, analyze_materialized_file_diff
 from review_sensei.diff_inventory import build_diff_inventory
+from review_sensei.errors import ReviewInputError
 from review_sensei.portable_v2 import (
     CANDIDATE_V2_SCHEMA,
     EXECUTION_BINDING_SCHEMA,
     SOURCE_SUBJECT_SCHEMA,
     VERIFICATION_CONTRACT_SCHEMA,
     PortableV2Error,
-    _BlobLineEvidence,
     build_candidate_v2,
     build_execution_binding,
     build_source_subject,
@@ -110,7 +112,7 @@ def _reconstruct_hosted_diff(
     *,
     reverse_order: bool = False,
 ) -> bytes:
-    """Reconstruct a hosted blob diff without mode/index lines (like V6 blob materializer)."""
+    """Reconstruct a hosted blob diff independently using stdlib difflib."""
     analysis = analyze_diff(local_diff.decode("utf-8"))
     parts: list[str] = []
     records = list(analysis.file_records)
@@ -120,21 +122,26 @@ def _reconstruct_hosted_diff(
         path = rec.canonical_path
         assert path is not None
         if rec.old_path is None:
-            old_text = None
+            old_lines: list[str] = []
             fromfile = "/dev/null"
         else:
             old_text = _git(repo, "show", f"HEAD~1:{path}").decode("utf-8")
+            old_lines = list(StringIO(old_text, newline="\n"))
             fromfile = f"a/{path}"
         if rec.new_path is None:
-            new_text = None
+            new_lines: list[str] = []
             tofile = "/dev/null"
         else:
             new_text = _git(repo, "show", f"HEAD:{path}").decode("utf-8")
+            new_lines = list(StringIO(new_text, newline="\n"))
             tofile = f"b/{path}"
-        body = _BlobLineEvidence(old_text, new_text).unified_diff(fromfile, tofile)
-        header_a = f"a/{path}"
-        header_b = f"b/{path}"
-        parts.append(f"diff --git {header_a} {header_b}\n{body}")
+        body = "".join(
+            row if row.endswith("\n") else f"{row}\n\\ No newline at end of file\n"
+            for row in difflib.unified_diff(
+                old_lines, new_lines, fromfile=fromfile, tofile=tofile
+            )
+        )
+        parts.append(f"diff --git a/{path} b/{path}\n{body}")
     return "".join(parts).encode("utf-8")
 
 
@@ -783,4 +790,197 @@ def test_rejects_bad_git_state_and_unsupported_diffs(tmp_path: Path) -> None:
             hosted_candidate=binary_env,
             local_diff=binary_diff,
             hosted_diff=binary_diff,
+        )
+
+
+def test_trailing_newline_transitions_correspond(tmp_path: Path) -> None:
+    repo = tmp_path / "nl-repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    (repo / "add_nl.txt").write_text("alpha\nbeta", encoding="utf-8")
+    (repo / "drop_nl.txt").write_text("gamma\ndelta\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base")
+    base = _git(repo, "rev-parse", "HEAD").decode("ascii").strip()
+
+    (repo / "add_nl.txt").write_text("alpha\nbeta\n", encoding="utf-8")
+    (repo / "drop_nl.txt").write_text("gamma\ndelta", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "head")
+    head = _git(repo, "rev-parse", "HEAD").decode("ascii").strip()
+    tree = _git(repo, "rev-parse", f"{head}^{{tree}}").decode("ascii").strip()
+    diff_bytes = _git(
+        repo,
+        "diff",
+        "--binary",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        base,
+        head,
+        "--",
+    )
+    hosted_diff = _reconstruct_hosted_diff(repo, diff_bytes)
+    git_info = {
+        "repo": repo,
+        "base": base,
+        "merge_base": base,
+        "head": head,
+        "tree": tree,
+        "diff": diff_bytes,
+    }
+    contract = _sample_contract()
+    local_env = build_candidate_v2(
+        source_subject=_sample_subject(git_info),
+        verification_contract=contract,
+        execution_binding=_sample_binding(execution_id="nl-local"),
+    )
+    hosted_env = build_candidate_v2(
+        source_subject=_sample_subject(git_info, diff_sha256=bytes_sha256(hosted_diff)),
+        verification_contract=contract,
+        execution_binding=_sample_binding(
+            execution_id="nl-hosted",
+            workspace="hosted-nl",
+            generation_profile="v6-materialized-v1",
+        ),
+    )
+    report = compare_portable_v2_correspondence(
+        repo,
+        local_candidate=local_env,
+        hosted_candidate=hosted_env,
+        local_diff=diff_bytes,
+        hosted_diff=hosted_diff,
+    )
+    assert report["status"] == "corresponds"
+    assert report["changed_paths"] == ["add_nl.txt", "drop_nl.txt"]
+
+
+def test_rejects_change_limit_and_blob_limit_and_mode_change(tmp_path: Path) -> None:
+    # 1. >32 changed files fails explicitly with git-change-limit.
+    many_repo = tmp_path / "many"
+    many_repo.mkdir()
+    _git(many_repo, "init", "-b", "main")
+    (many_repo / "seed.txt").write_text("seed\n", encoding="utf-8")
+    _git(many_repo, "add", ".")
+    _git(many_repo, "commit", "-m", "base")
+    base = _git(many_repo, "rev-parse", "HEAD").decode("ascii").strip()
+    for i in range(33):
+        (many_repo / f"f{i:02d}.txt").write_text(f"{i}\n", encoding="utf-8")
+    _git(many_repo, "add", ".")
+    _git(many_repo, "commit", "-m", "head")
+    head = _git(many_repo, "rev-parse", "HEAD").decode("ascii").strip()
+    tree = _git(many_repo, "rev-parse", f"{head}^{{tree}}").decode("ascii").strip()
+    many_diff = _git(
+        many_repo, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", base, head
+    )
+    many_info = {
+        "repo": many_repo,
+        "base": base,
+        "merge_base": base,
+        "head": head,
+        "tree": tree,
+        "diff": many_diff,
+    }
+    many_env = build_candidate_v2(
+        source_subject=_sample_subject(many_info),
+        verification_contract=_sample_contract(),
+        execution_binding=_sample_binding(execution_id="many-1"),
+    )
+    with pytest.raises(PortableV2Error, match="git-change-limit"):
+        compare_portable_v2_correspondence(
+            many_repo,
+            local_candidate=many_env,
+            hosted_candidate=many_env,
+            local_diff=many_diff,
+            hosted_diff=many_diff,
+        )
+
+    # 2. >1 MiB blob fails explicitly with git-blob-limit.
+    big_repo = tmp_path / "big"
+    big_repo.mkdir()
+    _git(big_repo, "init", "-b", "main")
+    (big_repo / "big.txt").write_text("a\n", encoding="utf-8")
+    _git(big_repo, "add", ".")
+    _git(big_repo, "commit", "-m", "base")
+    b_base = _git(big_repo, "rev-parse", "HEAD").decode("ascii").strip()
+    (big_repo / "big.txt").write_text("x" * ((1 << 20) + 10) + "\n", encoding="utf-8")
+    _git(big_repo, "add", ".")
+    _git(big_repo, "commit", "-m", "head")
+    b_head = _git(big_repo, "rev-parse", "HEAD").decode("ascii").strip()
+    b_tree = _git(big_repo, "rev-parse", f"{b_head}^{{tree}}").decode("ascii").strip()
+    big_diff = (
+        "diff --git a/big.txt b/big.txt\n"
+        "index 7898192..1111111 100644\n"
+        "--- a/big.txt\n"
+        "+++ b/big.txt\n"
+        "@@ -1 +1 @@\n"
+        "-a\n"
+        "+x\n"
+    ).encode("utf-8")
+    big_info = {
+        "repo": big_repo,
+        "base": b_base,
+        "merge_base": b_base,
+        "head": b_head,
+        "tree": b_tree,
+        "diff": big_diff,
+    }
+    big_env = build_candidate_v2(
+        source_subject=_sample_subject(big_info),
+        verification_contract=_sample_contract(),
+        execution_binding=_sample_binding(execution_id="big-1"),
+    )
+    with pytest.raises(PortableV2Error, match="git-blob-limit"):
+        compare_portable_v2_correspondence(
+            big_repo,
+            local_candidate=big_env,
+            hosted_candidate=big_env,
+            local_diff=big_diff,
+            hosted_diff=big_diff,
+        )
+
+    # 3. Mode change (100644 -> 100755) fails explicitly with diff-mode.
+    mode_repo = tmp_path / "mode"
+    mode_repo.mkdir()
+    _git(mode_repo, "init", "-b", "main")
+    target = mode_repo / "script.sh"
+    target.write_text("#!/bin/sh\necho one\n", encoding="utf-8")
+    _git(mode_repo, "add", ".")
+    _git(mode_repo, "commit", "-m", "base")
+    m_base = _git(mode_repo, "rev-parse", "HEAD").decode("ascii").strip()
+    target.write_text("#!/bin/sh\necho two\n", encoding="utf-8")
+    target.chmod(0o755)
+    _git(mode_repo, "add", ".")
+    _git(mode_repo, "commit", "-m", "head")
+    m_head = _git(mode_repo, "rev-parse", "HEAD").decode("ascii").strip()
+    m_tree = _git(mode_repo, "rev-parse", f"{m_head}^{{tree}}").decode("ascii").strip()
+    mode_diff = _git(
+        mode_repo,
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        m_base,
+        m_head,
+    )
+    mode_info = {
+        "repo": mode_repo,
+        "base": m_base,
+        "merge_base": m_base,
+        "head": m_head,
+        "tree": m_tree,
+        "diff": mode_diff,
+    }
+    mode_env = build_candidate_v2(
+        source_subject=_sample_subject(mode_info),
+        verification_contract=_sample_contract(),
+        execution_binding=_sample_binding(execution_id="mode-1"),
+    )
+    with pytest.raises(ReviewInputError, match="mode changes"):
+        compare_portable_v2_correspondence(
+            mode_repo,
+            local_candidate=mode_env,
+            hosted_candidate=mode_env,
+            local_diff=mode_diff,
+            hosted_diff=mode_diff,
         )

@@ -574,6 +574,14 @@ class _BlobLineEvidence:
 
 
 def _git_readonly(repo: Path, *args: str) -> bytes:
+    """Run a bounded read-only Git object query against a trusted mirror.
+
+    Caller must supply a trusted checkout/mirror (never an attacker-controlled
+    ``.git`` directory). Ambient ``GIT_DIR`` / ``GIT_WORK_TREE`` variables are
+    excluded, system/global configs and attributes are disabled, and filters,
+    external diffs, hooks, fsmonitor, and pagers are neutralized. Stdout is
+    capped at ``_MAX_ARTIFACT_BYTES`` (1 MiB per Git call).
+    """
     env = {
         k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "TMPDIR") if k in os.environ
     }
@@ -594,6 +602,16 @@ def _git_readonly(repo: Path, *args: str) -> bytes:
                 "core.hooksPath=" + os.devnull,
                 "-c",
                 "core.fsmonitor=false",
+                "-c",
+                "core.attributesFile=" + os.devnull,
+                "-c",
+                "core.pager=cat",
+                "-c",
+                "diff.external=",
+                "-c",
+                "filter.lfs.smudge=",
+                "-c",
+                "filter.lfs.clean=",
                 "-C",
                 str(repo),
                 *args,
@@ -758,6 +776,9 @@ def compare_portable_v2_correspondence(
     - Verifies independent local and hosted coverage inventories.
     - Always reports ``delivery_authorized: False``, ``publication: None``, and
       ``fabricated_passes: 0``.
+    - Enforces bounded read-only limits: at most 32 changed paths, 1 MiB per
+      artifact or blob, and 8 MiB total changed blob bytes. ``repo`` must be a
+      trusted Git mirror/checkout.
     """
     _require(
         type(local_diff) is bytes and 0 < len(local_diff) <= _MAX_DIFF_BYTES,
@@ -846,8 +867,7 @@ def compare_portable_v2_correspondence(
             "--no-ext-diff",
             "--no-textconv",
             "--ignore-submodules=none",
-            "-M",
-            f"-l{_MAX_CHANGED_FILES}",
+            "--no-renames",
             ls["merge_base_commit"],
             ls["commit"],
             "--",
