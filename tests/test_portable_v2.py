@@ -567,14 +567,15 @@ def test_rejects_missing_extra_ambiguous_changes_subjects_and_coverage(
         )
 
     # Mismatched hosted diff digest (claims local digest while hosted bytes differ).
-    tampered_hosted_bytes = local_diff.replace(b"line_15 = 1500", b"line_15 = 9999")
+    reconstructed_hosted = _reconstruct_hosted_diff(repo, local_diff)
+    assert reconstructed_hosted != local_diff
     with pytest.raises(PortableV2Error, match="hosted-diff-digest-mismatch"):
         compare_portable_v2_correspondence(
             repo,
             local_candidate=local_env,
             hosted_candidate=hosted_env,
             local_diff=local_diff,
-            hosted_diff=tampered_hosted_bytes,
+            hosted_diff=reconstructed_hosted,
         )
 
     # Ambiguous / tampered edit content in hosted diff (even with matching digest).

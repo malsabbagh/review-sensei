@@ -898,7 +898,9 @@ def compare_portable_v2_correspondence(
         nonlocal remaining
         if oid == "0" * 40:
             return None
-        size = int(_git_readonly(repo_path, "cat-file", "-s", oid))
+        raw_size = _git_readonly(repo_path, "cat-file", "-s", oid).strip()
+        _require(raw_size.isdigit(), "git-blob-size-invalid")
+        size = int(raw_size)
         _require(0 <= size <= min(remaining, _MAX_ARTIFACT_BYTES), "git-blob-limit")
         remaining -= size
         data = _git_readonly(repo_path, "cat-file", "blob", oid)
