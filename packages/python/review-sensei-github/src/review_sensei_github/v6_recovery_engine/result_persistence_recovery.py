@@ -810,6 +810,20 @@ def superseded_unrecoverable_result_persistence_hold(
     if unconfirmed_deferred:
         return None
 
+    unrecoverable_legacy = (
+        len(hold.missing_evidence) == 1
+        and not any(
+            r.operation_id == hold.operation_id for r in collected.unresolved_results
+        )
+        and not any(
+            m.operation_id == hold.operation_id for m in collected.result_manifests
+        )
+        and not any(
+            p.operation_id == hold.operation_id
+            and not p.record_id.startswith("batch-part:")
+            for p in collected.result_parts
+        )
+    )
     namespace = re.escape(f"v6:{request.repository_id}:{request.pull_request}")
     rescan_or_dispatch_re = re.compile(rf"{namespace}:(?:rescan|dispatch):[1-9][0-9]*")
     if hold.generation < max_generation:
@@ -827,25 +841,17 @@ def superseded_unrecoverable_result_persistence_hold(
                 return hold_cid
             if rescan_or_dispatch_re.fullmatch(owner.operation_id) is None:
                 continue
-            has_verified_plan = (
-                collected.verified_plan_and_prompts(
-                    operation_id=owner.operation_id,
-                    pr_head_sha=owner.pr_head_sha,
-                )
-                is not None
+            succ_plan_info = collected.verified_plan_and_prompts(
+                operation_id=owner.operation_id,
+                pr_head_sha=owner.pr_head_sha,
             )
-            has_publish_receipt = any(
-                intent.operation_id == owner.operation_id
-                and intent.effect_kind == "pr_review_publish"
-                and any(
-                    receipt.operation_id == owner.operation_id
-                    and receipt.payload_sha256 == intent.payload_sha256
-                    and receipt.writer_epoch == intent.writer_epoch
-                    for receipt in collected.receipts
-                )
-                for intent in collected.intents
+            if succ_plan_info is None:
+                continue
+            succ_scope_differs = any(
+                getattr(succ_plan_info[0], field) != getattr(plan, field)
+                for field in _PLAN_SCOPE_FIELDS
             )
-            if has_verified_plan or has_publish_receipt:
+            if unrecoverable_legacy or succ_scope_differs:
                 return hold_cid
 
     if current_head_sha is None:
@@ -863,19 +869,5 @@ def superseded_unrecoverable_result_persistence_hold(
         and bool(val)
         and val != getattr(plan, field)
         for field in _PLAN_SCOPE_FIELDS
-    )
-    unrecoverable_legacy = (
-        len(hold.missing_evidence) == 1
-        and not any(
-            r.operation_id == hold.operation_id for r in collected.unresolved_results
-        )
-        and not any(
-            m.operation_id == hold.operation_id for m in collected.result_manifests
-        )
-        and not any(
-            p.operation_id == hold.operation_id
-            and not p.record_id.startswith("batch-part:")
-            for p in collected.result_parts
-        )
     )
     return hold_cid if (scope_changed or unrecoverable_legacy) else None

@@ -284,3 +284,16 @@ def test_new_head_push_supersedes_unrecovered_result_persistence_hold(hosted):
     assert inference.call_count == 1
     assert hold in hosted.records(DurableHoldRecord)
     assert any(r.get("commit_id") == hosted.next_head for r in hosted.pr.reviews)
+
+
+def test_unchanged_scope_rescan_refuses_witnessed_hold_without_inference(hosted):
+    hold, _, saved_batch = _lose_entire_aggregate(hosted)
+    with patch.object(
+        ReviewService, "run", side_effect=AssertionError("unexpected inference")
+    ) as inference:
+        rc, result = hosted.dispatch(5003, remaining=False)
+    assert (rc, result.get("status")) == (1, "hold"), result
+    inference.assert_not_called()
+    assert hosted.records(BatchOutputRecord) == [saved_batch]
+    assert hosted.records(DurableHoldRecord) == [hold]
+    assert not hosted.pr.reviews

@@ -805,3 +805,72 @@ def test_superseded_unrecoverable_result_persistence_hold_rules(scenario):
         )
         is not None
     )
+
+    # Fail-closed: absent or partial current_scope does NOT clear a witnessed hold.
+    assert (
+        check(
+            hold=witnessed_hold,
+            allow_same_head_rescan=True,
+            current_scope=None,
+        )
+        is None
+    )
+    assert (
+        check(
+            hold=witnessed_hold,
+            allow_same_head_rescan=True,
+            current_scope={"base_sha": s.plan.base_sha},
+        )
+        is None
+    )
+
+    # A same-head rescan successor with a matching-scope plan must NOT clear a
+    # recoverable witnessed hold; a verified plan with a different scope DOES.
+    collected_witnessed_same_scope = _collect(
+        s.owner,
+        s.plan,
+        s.dispatch,
+        batch_output,
+        witnessed_hold,
+        aborted_rescan_owner,
+        rescan_plan,
+    )
+    assert (
+        superseded_unrecoverable_result_persistence_hold(
+            collected_witnessed_same_scope,
+            witnessed_hold,
+            request=replace(s.request, operation_id="v6:101:1:command:9999"),
+            validated_owners=(s.owner, aborted_rescan_owner),
+            max_generation=2,
+            current_head_sha=HEAD_A,
+            operation_id="v6:101:1:command:9999",
+            fresh_pull_request_review=False,
+            allow_same_head_rescan=False,
+        )
+        is None
+    )
+    changed_rescan_plan = replace(rescan_plan, policy_digest="9" * 64)
+    assert changed_rescan_plan.policy_digest != s.plan.policy_digest
+    collected_witnessed_diff_scope = _collect(
+        s.owner,
+        s.plan,
+        s.dispatch,
+        batch_output,
+        witnessed_hold,
+        aborted_rescan_owner,
+        changed_rescan_plan,
+    )
+    assert (
+        superseded_unrecoverable_result_persistence_hold(
+            collected_witnessed_diff_scope,
+            witnessed_hold,
+            request=replace(s.request, operation_id="v6:101:1:command:9999"),
+            validated_owners=(s.owner, aborted_rescan_owner),
+            max_generation=2,
+            current_head_sha=HEAD_A,
+            operation_id="v6:101:1:command:9999",
+            fresh_pull_request_review=False,
+            allow_same_head_rescan=False,
+        )
+        is not None
+    )
