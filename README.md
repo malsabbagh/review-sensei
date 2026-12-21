@@ -685,14 +685,13 @@ a hosted review service, webhook receiver, or durable delivery store.
 
 ### Legacy `@v5` / `setup-v5` (being sunset)
 
-Legacy `@v5` (`malsabbagh/review-sensei/.github/workflows/review-sensei-run.yml@v5`)
-is being sunset; its workflows and runtime have been removed from `main`.
-Unmigrated `setup-v5` callers and receipt-gated migrations continue referencing
-the operator-managed `v5` git tag only until they move to v6 (which required the
-exact core package from PyPI and fell back to its own source only on
-package-not-found). New setups should use v6. See
-[`docs/installation.md`](docs/installation.md) and
-[`docs/github-app-registration.md`](docs/github-app-registration.md) for v6
+Legacy `@v5` (`malsabbagh/review-sensei/.github/workflows/review-sensei-run.yml@v5`,
+which installs the exact core package from PyPI and falls back to its own source
+only on package-not-found) is being sunset; its workflows and runtime have been
+removed from `main`. Unmigrated `setup-v5` callers and receipt-gated migrations
+continue referencing the operator-managed `v5` git tag only until they move to
+v6. New setups should use v6. See [`docs/installation.md`](docs/installation.md)
+and [`docs/github-app-registration.md`](docs/github-app-registration.md) for v6
 first-review, migration, and broker details.
 
 Setup creates no repository variables and manages 3 generated files: the
