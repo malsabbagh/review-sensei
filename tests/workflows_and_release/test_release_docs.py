@@ -566,7 +566,17 @@ class ReleaseDocsBuildTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("@reviewsensei/cli@0.6.17", onboarding)
+        self.assertIn("review-sensei-v6.yml@v6-stable", onboarding)
+        self.assertIn("review-sensei-v6.yml@v6</code>", onboarding)
         self.assertIn("review-sensei-run.yml@v5", onboarding)
+        self.assertIn("@v6-stable", home)
+        releases = (self.bundle / "site/releases/index.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("@v6-stable", releases)
+        self.assertIn("@v6<", releases)
+        self.assertIn("Legacy v5", releases)
+
         examples = (self.bundle / "site/examples/index.html").read_text(
             encoding="utf-8"
         )
@@ -776,8 +786,12 @@ class ReleaseDocsBuildTests(unittest.TestCase):
             )
         )
         validator = Draft202012Validator(schema)
+        self.assertEqual(provenance["workflow_channel"], "v6-stable")
         validator.validate(provenance)
+        validator.validate(dict(provenance, workflow_channel="v5"))
         for key, value in (
+            ("workflow_channel", "main"),
+            ("workflow_channel", "v6"),
             ("source_sha", "main"),
             (
                 "source_examples",

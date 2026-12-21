@@ -15,16 +15,22 @@
     ],
     "workflow_references": [
       {
-        "name": "Reusable v6 runner",
+        "name": "Production v6 runner",
         "path": ".github/workflows/review-sensei-v6.yml",
-        "ref": "v6",
-        "notes": "Standard v6 App installs do not require an enrollment receipt. See docs/installation.md#first-review-on-github for standard and receipt-gated callers."
+        "ref": "v6-stable",
+        "notes": "New production installs use the verified published wheels for the executing workflow commit. Promotion can trail a package release."
       },
       {
-        "name": "Example caller",
+        "name": "Source-built v6 runner",
+        "path": ".github/workflows/review-sensei-v6.yml",
+        "ref": "v6",
+        "notes": "This channel follows qualified main. Existing @v6 callers keep their channel unless the owner requests a migration."
+      },
+      {
+        "name": "Legacy v5 example caller",
         "path": "examples/github-actions/review-sensei-review.yml",
         "ref": "v5",
-        "notes": "The complete v5 caller supplies event inputs, read permissions and OIDC for the App broker. The tagged workflow pins both packages and requires its exact core on PyPI."
+        "notes": "For existing v5 installations and migration only. The caller requires the App broker, read permissions and OIDC."
       }
     ],
     "documentation": [

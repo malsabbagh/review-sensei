@@ -23,7 +23,7 @@ finally:
     sys.path.pop(0)
 
 
-def make_bundle(bundle: Path, tag: str = "v0.6.17", attempt: int = 1):
+def make_bundle(bundle: Path, tag: str = "v0.6.17", attempt: int = 1, *, channel="v5"):
     selection = {
         "schema_version": "1.0",
         "repository": SYNC.docs.REPOSITORY,
@@ -44,6 +44,7 @@ def make_bundle(bundle: Path, tag: str = "v0.6.17", attempt: int = 1):
         if key not in {"artifact_id", "release_run_attempt"}
     }
     provenance["build_run_attempt"] = attempt
+    provenance["workflow_channel"] = channel
     (site / "data/release-provenance.json").write_text(
         json.dumps(provenance), encoding="utf-8"
     )
@@ -88,6 +89,31 @@ class ReleaseDocsSnapshotTests(unittest.TestCase):
             (self.root / "pyproject.toml").read_text(),
             "future development is preserved\n",
         )
+
+    def test_v5_index_remains_verifiable_before_a_stable_channel_writeback(self):
+        self.assertTrue(SYNC.prepare(self.root, self.bundle, self.selection))
+        index = self.root / SYNC.INDEX
+        self.assertIn("The workflow channel remains `@v5`.", index.read_text())
+        newer = self.bundle.with_name("current")
+        selection = make_bundle(newer, "v0.6.18", channel="v6-stable")
+        self.assertTrue(SYNC.prepare(self.root, newer, selection))
+        text = index.read_text()
+        self.assertIn("`@v6-stable`", text)
+        self.assertIn("`@v6`", text)
+        self.assertNotIn("`@v5`", text)
+        self.assertFalse(SYNC.prepare(self.root, newer, selection))
+        index.write_text(text.replace("@v6-stable", "@v5"))
+        with self.assertRaisesRegex(ValueError, "index was modified"):
+            SYNC.prepare(self.root, newer, selection)
+
+    def test_unknown_release_workflow_channel_refuses_before_replacing_snapshot(self):
+        SYNC.prepare(self.root, self.bundle, self.selection)
+        before = SYNC.docs.file_inventory(self.root)
+        newer = self.bundle.with_name("unknown")
+        selection = make_bundle(newer, "v0.6.18", channel="main")
+        with self.assertRaisesRegex(ValueError, "workflow channel"):
+            SYNC.prepare(self.root, newer, selection)
+        self.assertEqual(SYNC.docs.file_inventory(self.root), before)
 
     def test_newer_snapshot_replaces_old_but_older_and_changed_identity_fail(self):
         SYNC.prepare(self.root, self.bundle, self.selection)

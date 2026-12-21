@@ -662,7 +662,7 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
       <button class="tab" data-command="action" role="tab" aria-selected="false" aria-controls="command" id="tab-action" tabindex="-1">GitHub Action</button>
       <button class="tab" data-command="cli" role="tab" aria-selected="false" aria-controls="command" id="tab-cli" tabindex="-1">CLI</button>
     </div>
-      <div class="command" id="command" role="tabpanel" aria-labelledby="tab-gh"><a href="https://github.com/apps/reviewsensei">Install the ReviewSensei GitHub App →</a><br/>Inspect the caller in its setup PR and follow the <a href="/getting-started/">first-review steps for its channel</a>.</div>
+      <div class="command" id="command" role="tabpanel" aria-labelledby="tab-gh"><a href="https://github.com/apps/reviewsensei">Install the ReviewSensei GitHub App →</a><br/>Look for <code>@v6-stable</code> in a new production setup PR and follow the <a href="/getting-started/">first-review steps for its channel</a>.</div>
       <div class="install-grid">
         <div class="mini"><b>Your model credentials stay yours</b><p>Configure your provider in your own execution environment. ReviewSensei should not need to become the owner of your model account.</p></div>
         <div class="mini"><b>Your review memory stays portable</b><p>Repository-specific learnings can live in Git so they remain reviewable, versioned, and independent from any individual LLM vendor.</p></div>
@@ -717,8 +717,8 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
 
 <script>
 const commands = {
-  gh: '<a href="https://github.com/apps/reviewsensei">Install the ReviewSensei GitHub App →</a><br>Inspect the caller in its setup PR and follow the <a href="/getting-started/">first-review steps for its channel</a>.',
-  action: '<a href="/getting-started/#panel-actions">Manual Actions setup →</a><br>Use the complete v5 caller with the App installation and broker. An admitted v6 installation uses its generated setup PR.',
+  gh: '<a href="https://github.com/apps/reviewsensei">Install the ReviewSensei GitHub App →</a><br>Look for <code>@v6-stable</code> in a new production setup PR and follow the <a href="/getting-started/">first-review steps for its channel</a>.',
+  action: '<a href="/getting-started/#panel-actions">Manual Actions setup →</a><br>For new production installs, use the App-generated <code>@v6-stable</code> caller. The v5 download is for legacy setups.',
   cli: '<span class="accent"># In a Python virtual environment on a feature branch based on main</span><br><!-- release-installation:home-cli:start -->pip install review-sensei==0.9.6<!-- release-installation:home-cli:end --><br># With local Ollama running:<br>ollama pull qwen3.5:4b<br>review-sensei prepare-diff --repository . --base-ref main --head-ref HEAD --output pr.patch<br>review-sensei --diff pr.patch --format json --output review.json'
 };
 const tabs = Array.from(document.querySelectorAll(".tab"));
