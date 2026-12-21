@@ -374,6 +374,7 @@ class BootstrapContracts(unittest.TestCase):
             "operations.py",
             "operation_state.py",
             "v6_operations.py",
+            "v6_workflow_smoke.py",
             "lifecycle.py",
             "test_v6_installed_recovery.py",
             "test_v6_installed_reply_receipts.py",
@@ -420,6 +421,103 @@ class BootstrapContracts(unittest.TestCase):
                 self.assertEqual(report["status"], "ERROR")
                 self.assertIn(missing, report["error"])
                 self.assertFalse((output / "environment").exists())
+
+    def test_current_operations_launch_isolated_children_with_the_selected_wheels(self):
+        from qualify_published_cli import run_installed_suite
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name, mode, isolated in (
+                ("operations", "current-lifecycle", True),
+                ("operation_state", "stable-published", True),
+                ("operations", "historical-regression", False),
+                ("operation_state", "historical-regression", False),
+            ):
+                with (
+                    self.subTest(name=name, mode=mode),
+                    patch(
+                        "subprocess.run",
+                        return_value=subprocess.CompletedProcess([], 0, b"", b""),
+                    ) as launch,
+                ):
+                    run_installed_suite(
+                        sys.executable,
+                        root,
+                        clean_environment(root),
+                        name,
+                        "1",
+                        "2",
+                        mode=mode,
+                        wheel_source="published",
+                    )
+                    args = launch.call_args.args[0]
+                    self.assertEqual("-I" in args, isolated)
+                    self.assertEqual("--wheels" in args, isolated)
+                    if isolated:
+                        self.assertEqual(
+                            args[args.index("--wheels") + 1], str(root / "wheels")
+                        )
+
+    def test_operation_wheels_match_the_installed_bytes(self):
+        from zipfile import ZipFile
+
+        fixtures = Path(__file__).resolve().parent
+        with patch.object(sys, "path", [str(fixtures), *sys.path]):
+            from v6_operations import verified_product_files
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            wheel = root / "example.whl"
+            path = "example/main.py"
+            (root / "example").mkdir()
+            (root / path).write_bytes(b"original")
+            with ZipFile(wheel, "w") as archive:
+                archive.writestr(path, b"original")
+                archive.writestr("example.dist-info/RECORD", b"rewritten by pip")
+            info = {
+                "url": wheel.resolve().as_uri(),
+                "archive_info": {
+                    "hashes": {"sha256": hashlib.sha256(wheel.read_bytes()).hexdigest()}
+                },
+            }
+            dist = SimpleNamespace(
+                locate_file=lambda name: root / name,
+                read_text=lambda name: json.dumps(info),
+            )
+            with (
+                patch.object(sys, "prefix", str(root)),
+                patch("importlib.metadata.distribution", return_value=dist),
+            ):
+                self.assertEqual(verified_product_files("example", wheel), 1)
+                with self.assertRaisesRegex(ValueError, "no product files"):
+                    verified_product_files("empty", wheel)
+                (root / path).write_bytes(b"edited")
+                with self.assertRaisesRegex(ValueError, "main.py"):
+                    verified_product_files("example", wheel)
+                info["archive_info"]["hashes"]["sha256"] = "0" * 64
+                with self.assertRaisesRegex(ValueError, "selected local wheel"):
+                    verified_product_files("example", wheel)
+
+    def test_operation_socket_guard_records_swallowed_errors(self):
+        import socket
+
+        fixtures = Path(__file__).resolve().parent
+        with patch.object(sys, "path", [str(fixtures), *sys.path]):
+            from v6_operations import offline
+
+        with socket.socket() as sock:
+            for target, method in (
+                (socket, "create_connection"),
+                (sock, "connect"),
+                (sock, "connect_ex"),
+            ):
+                with (
+                    self.subTest(method=method),
+                    self.assertRaisesRegex(AssertionError, "network attempted"),
+                    offline(),
+                ):
+                    with self.assertRaisesRegex(AssertionError, "unexpected network"):
+                        getattr(target, method)(("127.0.0.1", 1))
 
     def test_operation_bootstrap_failure_keeps_diagnostics_without_test_counts(self):
         for name in ("operations", "operation_state"):
@@ -486,6 +584,7 @@ class BootstrapContracts(unittest.TestCase):
         self.assertIn(replies, state)
         for shared in (
             "tests/published_cli/v6_operations.py",
+            "tests/published_cli/v6_workflow_smoke.py",
             "tests/published_cli/lifecycle.py",
         ):
             self.assertIn(shared, state)
@@ -554,6 +653,10 @@ class BootstrapContracts(unittest.TestCase):
                     "pass": count,
                     "fail": 0,
                     "tests_run": count,
+                    "verified_product_files": {
+                        "review-sensei": 1,
+                        "review-sensei-github": 1,
+                    },
                     "executed_ids": ids,
                     "execution_complete": True,
                     "rows": [{"id": test, "status": "PASS"} for test in ids],
@@ -567,6 +670,20 @@ class BootstrapContracts(unittest.TestCase):
                     {"suite": "wrong"},
                     {"execution_complete": False},
                     {"tests_run": count - 1},
+                    {"verified_product_files": None},
+                    {"verified_product_files": {"review-sensei": 1}},
+                    {
+                        "verified_product_files": {
+                            "review-sensei": True,
+                            "review-sensei-github": 1,
+                        }
+                    },
+                    {
+                        "verified_product_files": {
+                            "review-sensei": 1,
+                            "review-sensei-github": 0,
+                        }
+                    },
                     {"executed_ids": ids[::-1]},
                     {"rows": [valid["rows"][0]] * count},
                     {

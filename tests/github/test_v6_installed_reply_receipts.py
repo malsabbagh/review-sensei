@@ -1,6 +1,7 @@
 """Verify human reply boundaries and native receipts through installed v6-run."""
 
 import copy
+import importlib.metadata
 import json
 from contextlib import contextmanager
 from unittest.mock import patch
@@ -68,17 +69,35 @@ class InstalledReplyReceiptTests(_MatrixHarnessMixin):
                 ],
             )
             before = copy.deepcopy((h.pr.reviews, h.pr.review_threads))
-            plan = self.plan_event(h, "issue_comment")
-            yield h, requests, plan["plan_sha"]
-            self.assertEqual((h.pr.reviews, h.pr.review_threads), before)
-            state = load_v6_maintainer_state(
-                h.pr.comments, head_sha=HEAD_A, expected_app_id=APP_ID
-            )
-            self.assertFalse(state.reassessed_fingerprints_for_head(HEAD_A))
-            self.assertFalse(state.dispositions_for_head(HEAD_A))
+
+            def assert_authority():
+                self.assertEqual((h.pr.reviews, h.pr.review_threads), before)
+                state = load_v6_maintainer_state(
+                    h.pr.comments, head_sha=HEAD_A, expected_app_id=APP_ID
+                )
+                self.assertFalse(state.reassessed_fingerprints_for_head(HEAD_A))
+                self.assertFalse(state.dispositions_for_head(HEAD_A))
+
+            self.assertEqual(native_replies(h.pr), [])
+            self.assertEqual(receipt_ids(h.pr), [])
+            assert_authority()
+            try:
+                plan = self.plan_event(h, "issue_comment")
+                yield h, requests, plan["plan_sha"]
+            finally:
+                assert_authority()
 
     def invoke(self, h, plan, run):
-        return self.invoke_v6(h, "issue_comment", plan_sha=plan, run_id=run)
+        # Exercise the wheel's registered console entry with synthetic transports.
+        dist = importlib.metadata.distribution("review-sensei-github")
+        (entry,) = dist.entry_points.select(
+            group="console_scripts", name="review-sensei-github"
+        )
+        command = entry.load()
+        self.assertTrue(callable(command))
+        return self.invoke_v6(
+            h, "issue_comment", plan_sha=plan, run_id=run, entry_point=command
+        )
 
     def test_complete_source_reaches_provider_and_replay_reuses_one_receipt(self):
         for unit in ("x", "😀", "\\"):

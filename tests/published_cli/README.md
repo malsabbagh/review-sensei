@@ -46,6 +46,13 @@ It also exercises `issue_comment` through `v6-run` for the 32 KiB human
 reply boundary and verifies native reply receipts during replay and recovery.
 See [the installed operation contracts](../../docs/validation/published-consumer-run-paths.md).
 
+Each current operation suite runs in its own isolated Python process with
+socket connections blocked. Before discovery, it checks pip's installation
+receipt and compares the installed bytes to both wheels, except for the
+pip-generated RECORD. The suite records each package's product file count.
+The reply cases load the registered `review-sensei-github` console entry
+point and pass it the real `v6-run` arguments with synthetic transports.
+
 The launcher records SHA-256 digests for the selected operation fixtures only.
 It runs current operation suites in a separate tree containing only those
 verified files. The staged tree contains neither runtime source package.
@@ -93,7 +100,7 @@ Cases test numeric/type limits, canonical config precedence, diff admission,
 chunking and cumulative calls, normalized output, retry/correction, persistence
 replay, CLI help/version, and coverage safety. Nine very large packing cases are
 available with `qualify.py --large-total-work`; they are excluded from this bounded
-default lane. Native/npm packages, injected GitHub reply regression suites, real
+default lane. Native/npm packages, additional checkout-only reply reassessment and race tests, real
 provider quality and all combinatorial interactions need separate evidence.
 
 The lifecycle inventory also loads `test_provider_common_flow_contract`: one

@@ -118,6 +118,7 @@ def operation_fixture(checkout, suites, mode):
                 "github/__init__.py",
                 "packaging_guard.py",
                 "published_cli/v6_operations.py",
+                "published_cli/v6_workflow_smoke.py",
                 "published_cli/lifecycle.py",
                 "github/test_v6_installed_provider_matrix.py",
                 "github/test_v6_operation_provider_routes.py",
@@ -492,6 +493,12 @@ def summarize_suite(
             ):
                 raise ValueError("wrong hosted version or suite in operation receipt")
             if code == 0:
+                verified = data.get("verified_product_files")
+                if not isinstance(verified, dict) or any(
+                    type(verified.get(project)) is not int or verified[project] <= 0
+                    for project in (ENGINE, HOSTED)
+                ):
+                    raise ValueError("operation receipt lacks installed wheel checks")
                 ids = operation_inventory(name)
                 if (
                     data.get("execution_complete") is not True
@@ -611,14 +618,18 @@ def run_installed_suite(
     """Run one installed suite and retain its diagnostics even without a receipt."""
     scripts = checkout / "tests/published_cli"
     destination = root / name
+    current_operation = name in OPERATION_CONTRACTS and mode != "historical-regression"
     command = [
         str(python),
+        *(["-I", "-B"] if current_operation else []),
         str(scripts / suite_script(name, mode)),
         "--expected-version",
         version,
         "--report",
         str(destination),
     ]
+    if current_operation:
+        command += ["--wheels", str(root / "wheels")]
     command += deadline_suite_options(name, wheel_source=wheel_source)
     if name in HOSTED_SUITES:
         command += ["--expected-github-version", github_version]
@@ -678,7 +689,7 @@ def qualify_installed(
             "No live providers or GitHub writes; loopback and fixture providers only",
             "Native/npm packaging is outside this installed-wheel lane",
             "Nine large total-work packing cases excluded from the default bounded lane",
-            "Supplemental release-source reply/regression suites are outside this portable lane",
+            "Additional checkout-only reply reassessment and race tests run separately",
             "Windows cancellation and Linux/macOS architectures other than the runner are not proven",
         ],
     }

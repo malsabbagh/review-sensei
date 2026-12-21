@@ -152,7 +152,7 @@ class _MatrixHarnessMixin(unittest.TestCase):
                 return old_read(call)
 
             h.pr.handle_wf = workflow_read
-            h.sandbox.enter_context(
+            attempted_connect = h.sandbox.enter_context(
                 patch(
                     "socket.socket.connect",
                     side_effect=AssertionError("unexpected network"),
@@ -262,6 +262,7 @@ class _MatrixHarnessMixin(unittest.TestCase):
                     )
                 )
             yield h, requests
+            attempted_connect.assert_not_called()
         finally:
             h.doCleanups()
 
@@ -317,6 +318,7 @@ class _MatrixHarnessMixin(unittest.TestCase):
         extra_args: list[str] | None = None,
         analyze_fresh_pr: bool = True,
         run_id: int | None = None,
+        entry_point=None,
     ) -> tuple[int, dict]:
         if run_id is not None:
             h.pr.run_id = run_id
@@ -386,7 +388,8 @@ class _MatrixHarnessMixin(unittest.TestCase):
             redirect_stdout(stdout),
             redirect_stderr(stderr),
         ):
-            rc = github_cli(cli_args)
+            command = github_cli if entry_point is None else entry_point
+            rc = command(cli_args)
         h.cli_streams.extend([stdout, stderr])
         if not outcome_path.exists():
             return rc, {"stderr": stderr.getvalue(), "stdout": stdout.getvalue()}

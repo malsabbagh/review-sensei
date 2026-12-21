@@ -10,7 +10,10 @@ checkout. Neither runtime source tree is added to the import path.
 
 The two hosted suites invoke the installed CLI and exercise its underlying
 adapters with simulated GitHub, coordinator and provider transports. They
-block outbound connections. Counts below refer to unittest methods, including
+block outbound connections. Each suite runs in an isolated child process
+and checks installed files against both selected wheels. Reply cases load
+the registered `review-sensei-github` console entry point.
+Counts below refer to unittest methods, including
 parameterized cases, not the number of hosted requests.
 
 | Suite | Cases | Expected behavior |
