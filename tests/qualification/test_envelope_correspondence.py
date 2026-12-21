@@ -554,8 +554,11 @@ class EnvelopeCorrespondenceTests(unittest.TestCase):
         self.pins = dict(orig_pins)
         save(self.trusted, self.pins)
 
-        # RS-DAABAE: mode="live" cannot be accepted by the offline fixture v2 path.
+        # mode="live" without config_sha256 or with fixture provider/model holds.
         self.pins["mode"] = "live"
+        save(self.trusted, self.pins)
+        self.assertEqual(self.run_gate()["reason"], "binding")
+        self.pins["config_sha256"] = sha(b"schema: 1\n")
         save(self.trusted, self.pins)
         self.assertEqual(self.run_gate()["reason"], "binding")
         self.pins = dict(orig_pins)
@@ -869,6 +872,808 @@ class EnvelopeCorrespondenceTests(unittest.TestCase):
                 self.run_gate()
 
     def test_immutable_replay_ignores_working_tree_and_holds_missing_repo(self):
+        report = self.run_gate(0)
+        (self.repo / "example.py").write_text("unrelated local edits", encoding="utf-8")
+        self.assertEqual(report, self.run_gate(0))
+        self.args[1] = str(self.root / "missing-repository")
+        self.assertEqual(self.run_gate()["reason"], "git-repository")
+
+
+def _build_split_typed_cli_live(
+    root: Path,
+    diff: bytes,
+    base: str,
+    head: str,
+    *,
+    provider: str = "local-ollama",
+    model: str = "qwen3.5:4b",
+    snapshot_dict: dict[str, str] | None = None,
+    stage: dict | None = None,
+) -> tuple[dict, dict, bytes, bytes, bytes, bytes]:
+    """Run the real 0.9.5 split typed-CLI local-ollama path offline (zero network)."""
+    from review_sensei.cli import main as cli_main
+
+    config = b"schema: 1\n"
+    if snapshot_dict is None:
+        snap_raw = (PROTOCOL / "snapshot.json").read_bytes()
+        snapshot_dict = json.loads(snap_raw)
+    else:
+        snap_raw = json.dumps(
+            snapshot_dict, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+    stage_payload = stage or {
+        "summary": "Checked live review offline.",
+        "candidates": [],
+    }
+    invocation_id = sha(b"correspondence-v2-live-invocation:" + root.name.encode())
+    admission = {
+        "schema": "review-sensei.evidence-request/1",
+        "invocation_id": invocation_id,
+        "provider": provider,
+        "model": model,
+        "base_sha": base,
+        "head_sha": head,
+        "config_sha256": sha(config),
+        "diff_sha256": sha(diff),
+        "snapshot_sha256": sha(snap_raw),
+        "fixture_sha256": None,
+    }
+    request = admission | {"snapshot": snapshot_dict}
+    (root / "input.diff").write_bytes(diff)
+    (root / "config.yml").write_bytes(config)
+    (root / "request.json").write_text(json.dumps(request), encoding="utf-8")
+    assert not (root / "fixture.json").exists()
+
+    def fake_ollama(_, req, *, timeout):
+        if req.full_url != "http://127.0.0.1:11434/api/generate":
+            raise AssertionError(f"unexpected URL: {req.full_url}")
+        return io.BytesIO(
+            json.dumps(
+                {
+                    "response": json.dumps(stage_payload),
+                    "model": model,
+                    "done": True,
+                    "done_reason": "stop",
+                    "eval_count": 12,
+                }
+            ).encode("utf-8")
+        )
+
+    cli_args = [
+        "--diff",
+        str(root / "input.diff"),
+        "--config",
+        str(root / "config.yml"),
+        "--base-sha",
+        base,
+        "--head-sha",
+        head,
+        "--provider",
+        provider,
+        "--model",
+        model,
+        "--format",
+        "json",
+        "--exit-semantics",
+        "review",
+        "--no-learning-proposals",
+        "--output",
+        str(root / "result.json"),
+        "--outcome",
+        str(root / "outcome.json"),
+        "--evidence-request",
+        str(root / "request.json"),
+        "--review-evidence",
+        str(root / "typed.json"),
+    ]
+    with patch("urllib.request.OpenerDirector.open", fake_ollama):
+        rc = cli_main(cli_args)
+    if rc != 0:
+        raise AssertionError(f"Live offline typed CLI exited {rc}")
+    result_bytes = (root / "result.json").read_bytes()
+    outcome_bytes = (root / "outcome.json").read_bytes()
+    typed_bytes = (root / "typed.json").read_bytes()
+    capture = {
+        "exit_code": rc,
+        "result": sha(result_bytes),
+        "outcome": sha(outcome_bytes),
+        "typed": sha(typed_bytes),
+    }
+    return admission, capture, result_bytes, outcome_bytes, typed_bytes, config
+
+
+def fixture_v2_live(
+    root: Path,
+    *,
+    provider: str = "local-ollama",
+    model: str = "qwen3.5:4b",
+    task_context_sha256: str | None = "default",
+) -> list[str]:
+    repo, evidence = root / "checkout", root / "evidence"
+    repo.mkdir()
+    evidence.mkdir()
+    git(repo, "init", "-q", "--object-format=sha1")
+    before = 'message = "two words"\n' + "middle\n" * 5 + "old\n"
+    after = before.replace("two words", "a b").replace("old", "new")
+    base = snapshot(repo, {"example.py": before, "retired.txt": "removed\n"})
+    head = snapshot(
+        repo, {"example.py": after, "café.txt": "Value\u2028separator\n"}, base
+    )
+    tree = git(repo, "rev-parse", head + "^{tree}").decode().strip()
+    raw = git(
+        repo, "diff", "--binary", "--no-textconv", "--no-ext-diff", base, head, "--"
+    )
+    if raw != (VECTOR / "candidate.patch").read_bytes():
+        raise AssertionError("Git diff does not reproduce the producer fixture")
+
+    (evidence / "candidate.patch").write_bytes(raw)
+    (evidence / "hosted.patch").write_bytes(raw)
+    candidate_doc = json.loads((VECTOR / "candidate.json").read_bytes())
+    candidate_sha = save(evidence / "candidate.json", candidate_doc)
+
+    admission, capture, result_bytes, outcome_bytes, typed_bytes, config = (
+        _build_split_typed_cli_live(
+            evidence, raw, base, head, provider=provider, model=model
+        )
+    )
+    typed_record = json.loads(typed_bytes)
+    policy_sha = POLICY.digest()
+    ctx_sha = (
+        hashlib.sha256(b"untrusted-live-task-context").hexdigest()
+        if task_context_sha256 == "default"
+        else task_context_sha256
+    )
+    budget = {"max_calls": 1, "max_retries": 0, "timeout_seconds": 60}
+    categories = ["correctness"]
+
+    request_env = build_review_request_envelope(
+        request_id="req-682-live-envelope-1",
+        diff=raw.decode("utf-8"),
+        base_sha=base,
+        merge_base_sha=base,
+        head_sha=head,
+        generation_profile="git-diff-binary-v1",
+        requested_categories=categories,
+        qualified_route={
+            "provider": provider,
+            "model": model,
+            "stage": STAGE_NAME,
+            "mode": "live",
+        },
+        policy_sha256=policy_sha,
+        budget=budget,
+        task_context_sha256=ctx_sha,
+    )
+    result_env = build_review_result_envelope(
+        request_envelope=request_env,
+        result_bytes=result_bytes,
+        outcome_bytes=outcome_bytes,
+        exit_code=capture["exit_code"],
+        covered_paths=list(request_env["inventory"]["paths"]),
+        covered_hunks=len(request_env["inventory"]["hunks"]),
+        findings=[],
+        verification_decisions=typed_record["verification"]["decisions"],
+    )
+    capabilities = {"version": "0.9.5", "capabilities": [INVENTORY_CAPABILITY]}
+
+    subject = {
+        "repository": "example/demo",
+        "repository_id": 101,
+        "pull_request_number": 7,
+        "base_sha": base,
+        "merge_base_sha": base,
+        "head_sha": head,
+        "tree_sha": tree,
+        "candidate_sha256": candidate_sha,
+    }
+    pins = {
+        "schema": "review-correspondence/2",
+        "subject": subject,
+        "app_id": 12,
+        "bot_user_id": 15,
+        "review_id": 32,
+        "check_id": 33,
+        "run_id": 34,
+        "candidate_repository": "/fixture/example-demo",
+        "cli_policy_sha256": policy_sha,
+        "hosted_policy_sha256": "2" * 64,
+        "provider": provider,
+        "model": model,
+        "stage": STAGE_NAME,
+        "mode": "live",
+        "config_sha256": sha(config),
+        "generation_profile": "git-diff-binary-v1",
+        "requested_categories": categories,
+        "budget": budget,
+        "task_context_sha256": ctx_sha,
+        "invocation_id": admission["invocation_id"],
+        "request_envelope_sha256": save(
+            evidence / "request-envelope.json", request_env
+        ),
+        "result_envelope_sha256": save(evidence / "result-envelope.json", result_env),
+        "evidence_request_sha256": sha((evidence / "request.json").read_bytes()),
+        "capabilities_sha256": save(evidence / "capabilities.json", capabilities),
+        "capture": capture,
+        "hosted_sha256": save(evidence / "hosted.json", hosted_capture(raw, subject)),
+    }
+    save(root / "trusted.json", pins)
+    return [
+        "--repo",
+        str(repo),
+        "--trusted",
+        str(root / "trusted.json"),
+        "--evidence",
+        str(evidence),
+    ]
+
+
+class LiveEnvelopeCorrespondenceTests(unittest.TestCase):
+    def setUp(self):
+        connect = self.enterContext(
+            patch("socket.socket.connect", side_effect=AssertionError)
+        )
+        self.addCleanup(connect.assert_not_called)
+        resolve = self.enterContext(
+            patch("socket.getaddrinfo", side_effect=AssertionError)
+        )
+        self.addCleanup(resolve.assert_not_called)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.args = fixture_v2_live(self.root)
+        self.repo = self.root / "checkout"
+        self.evidence = self.root / "evidence"
+        self.trusted = self.root / "trusted.json"
+        self.pins = json.loads(self.trusted.read_bytes())
+        self.subject = self.pins["subject"]
+        self.raw = (self.evidence / "candidate.patch").read_bytes()
+
+    def run_gate(self, code=2):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            actual = main(self.args)
+        body = json.loads(stdout.getvalue())
+        self.assertEqual(actual, code, body.get("reason"))
+        if code:
+            self.assertEqual(set(body), {"status", "reason"})
+            self.assertEqual(body["status"], "held")
+        return body
+
+    def load(self, name):
+        return json.loads((self.evidence / f"{name}.json").read_bytes())
+
+    def repin_file(self, filename, value, pin_key):
+        self.pins[pin_key] = save(self.evidence / filename, value)
+        save(self.trusted, self.pins)
+
+    def repin_result_env(self, result_env):
+        self.repin_file("result-envelope.json", result_env, "result_envelope_sha256")
+
+    def repin_request_env(self, req_env, *, rebuild_result=True):
+        self.repin_file("request-envelope.json", req_env, "request_envelope_sha256")
+        if rebuild_result:
+            typed_record = self.load("typed")
+            res_env = build_review_result_envelope(
+                request_envelope=req_env,
+                result_bytes=(self.evidence / "result.json").read_bytes(),
+                outcome_bytes=(self.evidence / "outcome.json").read_bytes(),
+                exit_code=0,
+                covered_paths=list(req_env["inventory"]["paths"]),
+                covered_hunks=len(req_env["inventory"]["hunks"]),
+                findings=[],
+                verification_decisions=typed_record["verification"]["decisions"],
+            )
+            self.repin_result_env(res_env)
+
+    def replace_hosted(self, raw):
+        (self.evidence / "hosted.patch").write_bytes(raw)
+        self.repin_file(
+            "hosted.json", hosted_capture(raw, self.subject), "hosted_sha256"
+        )
+
+    def test_live_identical_corresponds_without_fixture_file(self):
+        self.assertFalse((self.evidence / "fixture.json").exists())
+        command = [sys.executable, "-I", str(SCRIPT), *self.args]
+        process = subprocess.run(command, cwd=self.root, capture_output=True)
+        self.assertEqual(process.returncode, 0, process.stderr + process.stdout)
+        proof = json.loads(process.stdout)
+        self.assertEqual(proof, self.run_gate(0))
+        self.assertEqual(proof["schema"], "review-correspondence/2")
+        self.assertEqual(proof["status"], "corresponds")
+        self.assertEqual(proof["mapping"], "identical")
+        self.assertEqual(
+            proof["cli"]["envelopes"]["request"]["qualified_route"],
+            {
+                "provider": "local-ollama",
+                "model": "qwen3.5:4b",
+                "stage": STAGE_NAME,
+                "mode": "live",
+            },
+        )
+        self.assertEqual(self.load("result")["provider"], "ollama")
+        self.assertEqual(self.load("request")["fixture_sha256"], None)
+        self.assertNotIn("review_verdict", self.load("result"))
+        self.assertNotIn("coverage", self.load("typed")["verification"]["result"])
+        self.assertIs(proof["facts"]["corresponds"], True)
+        self.assertEqual(proof["facts"]["cli_assessment"]["provider_calls"], 1)
+        self.assertEqual(proof["facts"]["app_review"]["verdict"], "APPROVED")
+        self.assertNotIn(b"two words", process.stdout)
+        self.assertNotIn(b"/fixture/", process.stdout)
+
+    def test_live_custom_config_bytes_accepted_when_pinned(self):
+        custom_config = b"schema: 1\nprofile: live-qualification\n"
+        (self.evidence / "config.yml").write_bytes(custom_config)
+        new_cfg_sha = sha(custom_config)
+        req = self.load("request")
+        req["config_sha256"] = new_cfg_sha
+        self.repin_file("request.json", req, "evidence_request_sha256")
+        typed_doc = self.load("typed")
+        typed_doc["admission"]["config_sha256"] = new_cfg_sha
+        self.pins["capture"] = {
+            **self.pins["capture"],
+            "typed": save(self.evidence / "typed.json", typed_doc),
+        }
+        self.pins["config_sha256"] = new_cfg_sha
+        save(self.trusted, self.pins)
+        proof = self.run_gate(0)
+        self.assertIs(proof["facts"]["corresponds"], True)
+        # Wrong config_sha256 pin holds.
+        self.pins["config_sha256"] = "c" * 64
+        save(self.trusted, self.pins)
+        self.assertEqual(self.run_gate()["reason"], "typed-admission")
+
+    def test_live_unified_zero_same_blob_edits_retains_both_digests(self):
+        split = git(
+            self.repo,
+            "diff",
+            "--unified=0",
+            self.subject["merge_base_sha"],
+            self.subject["head_sha"],
+            "--",
+        )
+        self.replace_hosted(split)
+        proof = self.run_gate(0)
+        self.assertEqual(proof["facts"]["corresponds"], True)
+        self.assertEqual(proof["mapping"], "same-blob-edits")
+        self.assertEqual(proof["cli"]["inventory"]["diff_sha256"], sha(self.raw))
+        self.assertEqual(proof["hosted"]["combined_diff_sha256"], sha(split))
+        self.assertNotEqual(sha(self.raw), sha(split))
+        self.assertEqual(proof["facts"]["coverage"]["cli_hunks"], 3)
+        self.assertEqual(len(proof["facts"]["coverage"]["hosted_hunk_ids"]), 4)
+
+    def test_live_hosted_v6_blob_reconstruction_without_mode_headers(self):
+        def execute(operation, *, method, path, **kwargs):
+            self.assertEqual(method, "GET")
+            oid = path.split("?")[0].split("/")[-1]
+            if operation == "git_blob":
+                source = git(self.repo, "cat-file", "blob", oid)
+                body = read_git_blob(io.BytesIO(source), str(len(source)), oid)
+            else:
+                entries = []
+                for line in (
+                    git(self.repo, "ls-tree", "-rz", oid).decode().split("\0")[:-1]
+                ):
+                    meta, name = line.split("\t")
+                    mode, kind, blob_sha = meta.split()
+                    entries.append(dict(path=name, mode=mode, type=kind, sha=blob_sha))
+                body = dict(truncated=False, tree=entries)
+            return SimpleNamespace(status=200, body=body)
+
+        sections, inventory = v6._build_authoritative_inventory_and_diffs(
+            read_client=SimpleNamespace(execute=execute),
+            owner="example",
+            repo="demo",
+            merge_base_sha=self.subject["merge_base_sha"],
+            head_sha=self.subject["head_sha"],
+            compare_files_by_path={},
+            compare_diff_records_by_path={},
+            event=v6.GitHubEventKind.PULL_REQUEST,
+            visibility=v6.RepositoryVisibility.PUBLIC,
+            granted_scopes=(),
+            clock=lambda: 0.0,
+        )
+        raw = "".join(sections).encode()
+        capture = hosted_capture(raw, self.subject)
+        capture["inventory"] = inventory
+        capture["inventory_sha256"] = canonical_sha256(inventory)
+        (self.evidence / "hosted.patch").write_bytes(raw)
+        self.repin_file("hosted.json", capture, "hosted_sha256")
+        proof = self.run_gate(0)
+        self.assertEqual(proof["mapping"], "same-blob-edits")
+        self.assertIs(proof["facts"]["corresponds"], True)
+        # Bare unified body without diff --git header holds.
+        (self.evidence / "hosted.patch").write_bytes(raw.partition(b"\n")[2])
+        self.run_gate()
+
+    def test_live_rejects_fixture_provider_model_and_invalid_mode(self):
+        orig_pins = dict(self.pins)
+        for update in (
+            {"provider": "fixture"},
+            {"model": "fixture-v1"},
+            {"mode": "invalid"},
+            {"mode": None},
+            {"mode": ""},
+        ):
+            with self.subTest(update=update):
+                self.pins = {**orig_pins, **update}
+                save(self.trusted, self.pins)
+                self.assertEqual(self.run_gate()["reason"], "binding")
+        # Missing config_sha256 in live mode holds.
+        self.pins = {k: v for k, v in orig_pins.items() if k != "config_sha256"}
+        save(self.trusted, self.pins)
+        self.assertEqual(self.run_gate()["reason"], "binding")
+
+    def test_live_rejects_wrong_config_sha256_and_fixture_sha256(self):
+        orig_pins = dict(self.pins)
+        orig_cfg = (self.evidence / "config.yml").read_bytes()
+        # Wrong config_sha256 in pins.
+        self.pins["config_sha256"] = "0" * 64
+        save(self.trusted, self.pins)
+        self.assertEqual(self.run_gate()["reason"], "typed-admission")
+        self.pins = dict(orig_pins)
+        save(self.trusted, self.pins)
+        # Tampered config.yml bytes on disk.
+        (self.evidence / "config.yml").write_bytes(b"schema: 1\ntampered: true\n")
+        self.assertEqual(self.run_gate()["reason"], "artifact-digest")
+        # Missing config.yml.
+        (self.evidence / "config.yml").unlink()
+        self.assertEqual(self.run_gate()["reason"], "missing-artifact")
+        (self.evidence / "config.yml").write_bytes(orig_cfg)
+        # Non-null fixture_sha256 smuggled into live admission.
+        orig_req = self.load("request")
+        self.repin_file(
+            "request.json",
+            {**orig_req, "fixture_sha256": "a" * 64},
+            "evidence_request_sha256",
+        )
+        self.assertEqual(self.run_gate()["reason"], "typed-admission")
+
+    def test_live_rejects_route_mode_publication_and_provider_mismatches(self):
+        orig_req_env = self.load("request-envelope")
+        orig_res_env = self.load("result-envelope")
+        for route_update in (
+            {"mode": "fixture"},
+            {"provider": "ollama"},
+            {"provider": "fixture"},
+            {"model": "other-model"},
+        ):
+            with self.subTest(route_update=route_update):
+                self.repin_request_env(
+                    {
+                        **orig_req_env,
+                        "qualified_route": {
+                            **orig_req_env["qualified_route"],
+                            **route_update,
+                        },
+                    }
+                )
+                self.assertEqual(self.run_gate()["reason"], "request-envelope")
+        self.repin_request_env(orig_req_env)
+
+        # Result envelope publication_status / effect_certainty / stale hashes.
+        paths = orig_req_env["inventory"]["paths"]
+        hunks = len(orig_req_env["inventory"]["hunks"])
+        res_bytes = (self.evidence / "result.json").read_bytes()
+        out_bytes = (self.evidence / "outcome.json").read_bytes()
+        decisions = self.load("typed")["verification"]["decisions"]
+
+        def build(**kw):
+            params = dict(
+                request_envelope=orig_req_env,
+                result_bytes=res_bytes,
+                outcome_bytes=out_bytes,
+                exit_code=0,
+                covered_paths=paths,
+                covered_hunks=hunks,
+                findings=[],
+                verification_decisions=decisions,
+            )
+            params.update(kw)
+            return build_review_result_envelope(**params)
+
+        for label, bad_res in (
+            (
+                "published",
+                build(publication_status="published", effect_certainty="confirmed"),
+            ),
+            (
+                "unknown_pub",
+                build(publication_status="unknown", effect_certainty="none"),
+            ),
+            (
+                "unknown_effect",
+                build(publication_status="not_requested", effect_certainty="unknown"),
+            ),
+            ("stale_inventory_sha", {**orig_res_env, "inventory_sha256": "0" * 64}),
+            (
+                "stale_decisions_sha",
+                {
+                    **orig_res_env,
+                    "verification": {
+                        **orig_res_env["verification"],
+                        "decisions_sha256": "0" * 64,
+                    },
+                },
+            ),
+        ):
+            with self.subTest(label=label):
+                self.repin_result_env(bad_res)
+                self.assertEqual(self.run_gate()["reason"], "result-envelope")
+        self.repin_result_env(orig_res_env)
+
+        # input.diff mismatch against candidate.patch.
+        orig_diff = (self.evidence / "input.diff").read_bytes()
+        (self.evidence / "input.diff").write_bytes(orig_diff + b"\n")
+        self.assertEqual(self.run_gate()["reason"], "typed-diff")
+        (self.evidence / "input.diff").write_bytes(orig_diff)
+
+        # Missing diff_inventory_v1 capability.
+        orig_caps = self.load("capabilities")
+        self.repin_file(
+            "capabilities.json",
+            {"version": "0.9.5", "capabilities": []},
+            "capabilities_sha256",
+        )
+        self.assertEqual(self.run_gate()["reason"], "cli-capability")
+        self.repin_file("capabilities.json", orig_caps, "capabilities_sha256")
+
+        # Result provider mismatch (fixture or raw backend alias instead of adapter name).
+        orig_result = self.load("result")
+        orig_typed = self.load("typed")
+        orig_outcome = self.load("outcome")
+        for bad_provider in ("fixture", "local-ollama"):
+            with self.subTest(bad_provider=bad_provider):
+                bad_res_doc = {**orig_result, "provider": bad_provider}
+                bad_res_bytes = json.dumps(bad_res_doc).encode("utf-8")
+                (self.evidence / "result.json").write_bytes(bad_res_bytes)
+                bad_typed_doc = {
+                    **orig_typed,
+                    "result_sha256": sha(bad_res_bytes),
+                    "verification": {
+                        **orig_typed["verification"],
+                        "result": {
+                            **orig_typed["verification"]["result"],
+                            "provider": bad_provider,
+                        },
+                    },
+                }
+                bad_typed_bytes = json.dumps(bad_typed_doc).encode("utf-8")
+                (self.evidence / "typed.json").write_bytes(bad_typed_bytes)
+                self.pins["capture"] = {
+                    **self.pins["capture"],
+                    "result": sha(bad_res_bytes),
+                    "typed": sha(bad_typed_bytes),
+                }
+                save(self.trusted, self.pins)
+                self.repin_result_env(
+                    build_review_result_envelope(
+                        request_envelope=orig_req_env,
+                        result_bytes=bad_res_bytes,
+                        outcome_bytes=out_bytes,
+                        exit_code=0,
+                        covered_paths=paths,
+                        covered_hunks=hunks,
+                        findings=[],
+                        verification_decisions=decisions,
+                    )
+                )
+                self.assertEqual(self.run_gate()["reason"], "typed-result")
+
+        # Zero response_bytes in outcome holds in live mode.
+        (self.evidence / "result.json").write_bytes(res_bytes)
+        (self.evidence / "typed.json").write_bytes(json.dumps(orig_typed).encode())
+        bad_out_doc = {**orig_outcome, "response_bytes": 0}
+        bad_out_bytes = json.dumps(bad_out_doc).encode("utf-8")
+        (self.evidence / "outcome.json").write_bytes(bad_out_bytes)
+        bad_typed_doc = {**orig_typed, "outcome_sha256": sha(bad_out_bytes)}
+        bad_typed_bytes = json.dumps(bad_typed_doc).encode("utf-8")
+        (self.evidence / "typed.json").write_bytes(bad_typed_bytes)
+        self.pins["capture"] = {
+            "exit_code": 0,
+            "result": sha(res_bytes),
+            "outcome": sha(bad_out_bytes),
+            "typed": sha(bad_typed_bytes),
+        }
+        save(self.trusted, self.pins)
+        self.repin_result_env(
+            build_review_result_envelope(
+                request_envelope=orig_req_env,
+                result_bytes=res_bytes,
+                outcome_bytes=bad_out_bytes,
+                exit_code=0,
+                covered_paths=paths,
+                covered_hunks=hunks,
+                findings=[],
+                verification_decisions=decisions,
+            )
+        )
+        self.assertEqual(self.run_gate()["reason"], "typed-outcome")
+
+    def test_live_rejects_tampered_snapshot_outside_hunk_context(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            trepo, tevid = troot / "checkout", troot / "evidence"
+            trepo.mkdir()
+            tevid.mkdir()
+            git(trepo, "init", "-q", "--object-format=sha1")
+            before = 'header = "one"\n' + "middle\n" * 10 + "old\n"
+            after = before.replace("one", "two").replace("old", "new")
+            tbase = snapshot(trepo, {"example.py": before})
+            thead = snapshot(trepo, {"example.py": after}, tbase)
+            ttree = git(trepo, "rev-parse", thead + "^{tree}").decode().strip()
+            traw = git(
+                trepo,
+                "diff",
+                "--binary",
+                "--no-textconv",
+                "--no-ext-diff",
+                tbase,
+                thead,
+                "--",
+            )
+            (tevid / "candidate.patch").write_bytes(traw)
+            (tevid / "hosted.patch").write_bytes(traw)
+            tcand_sha = save(
+                tevid / "candidate.json",
+                {
+                    "schema": "sensei.candidate/1.0",
+                    "repository": "/fixture/example-demo",
+                    "base_commit": tbase,
+                    "commit": thead,
+                    "tree": ttree,
+                    "dirty": False,
+                    "untracked_sha256": sha(b"[]"),
+                    "diff_sha256": sha(traw),
+                    "fixture_sha256": sha(b"fixture"),
+                    "environment_sha256": sha(b"env"),
+                },
+            )
+            # Flip line 6 ("middle\n"), strictly outside both unified=3 hunks.
+            lines = after.splitlines(keepends=True)
+            lines[5] = "TAMPERED\n"
+            snap = {"example.py": "".join(lines)}
+            admission, capture, tres_bytes, tout_bytes, ttyped_bytes, config = (
+                _build_split_typed_cli_live(
+                    tevid, traw, tbase, thead, snapshot_dict=snap
+                )
+            )
+            tpolicy = POLICY.digest()
+            tbudget = {"max_calls": 1, "max_retries": 0, "timeout_seconds": 60}
+            treq_env = build_review_request_envelope(
+                request_id="req-live-tampered-snap",
+                diff=traw.decode("utf-8"),
+                base_sha=tbase,
+                merge_base_sha=tbase,
+                head_sha=thead,
+                generation_profile="git-diff-binary-v1",
+                requested_categories=["correctness"],
+                qualified_route={
+                    "provider": "local-ollama",
+                    "model": "qwen3.5:4b",
+                    "stage": STAGE_NAME,
+                    "mode": "live",
+                },
+                policy_sha256=tpolicy,
+                budget=tbudget,
+                task_context_sha256=None,
+            )
+            tres_env = build_review_result_envelope(
+                request_envelope=treq_env,
+                result_bytes=tres_bytes,
+                outcome_bytes=tout_bytes,
+                exit_code=0,
+                covered_paths=list(treq_env["inventory"]["paths"]),
+                covered_hunks=len(treq_env["inventory"]["hunks"]),
+                findings=[],
+                verification_decisions=json.loads(ttyped_bytes)["verification"][
+                    "decisions"
+                ],
+            )
+            tsubject = {
+                "repository": "example/demo",
+                "repository_id": 101,
+                "pull_request_number": 7,
+                "base_sha": tbase,
+                "merge_base_sha": tbase,
+                "head_sha": thead,
+                "tree_sha": ttree,
+                "candidate_sha256": tcand_sha,
+            }
+            save(
+                troot / "trusted.json",
+                {
+                    "schema": "review-correspondence/2",
+                    "subject": tsubject,
+                    "app_id": 12,
+                    "bot_user_id": 15,
+                    "review_id": 32,
+                    "check_id": 33,
+                    "run_id": 34,
+                    "candidate_repository": "/fixture/example-demo",
+                    "cli_policy_sha256": tpolicy,
+                    "hosted_policy_sha256": "2" * 64,
+                    "provider": "local-ollama",
+                    "model": "qwen3.5:4b",
+                    "stage": STAGE_NAME,
+                    "mode": "live",
+                    "config_sha256": sha(config),
+                    "generation_profile": "git-diff-binary-v1",
+                    "requested_categories": ["correctness"],
+                    "budget": tbudget,
+                    "task_context_sha256": None,
+                    "invocation_id": admission["invocation_id"],
+                    "request_envelope_sha256": save(
+                        tevid / "request-envelope.json", treq_env
+                    ),
+                    "result_envelope_sha256": save(
+                        tevid / "result-envelope.json", tres_env
+                    ),
+                    "evidence_request_sha256": sha(
+                        (tevid / "request.json").read_bytes()
+                    ),
+                    "capabilities_sha256": save(
+                        tevid / "capabilities.json",
+                        {"version": "0.9.5", "capabilities": [INVENTORY_CAPABILITY]},
+                    ),
+                    "capture": capture,
+                    "hosted_sha256": save(
+                        tevid / "hosted.json", hosted_capture(traw, tsubject)
+                    ),
+                },
+            )
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc = main(
+                    [
+                        "--repo",
+                        str(trepo),
+                        "--trusted",
+                        str(troot / "trusted.json"),
+                        "--evidence",
+                        str(tevid),
+                    ]
+                )
+            self.assertEqual(rc, 2)
+            self.assertEqual(
+                json.loads(stdout.getvalue()),
+                {"status": "held", "reason": "typed-snapshot"},
+            )
+
+    def test_live_rejects_changed_base_same_head_and_outdated_approval(self):
+        original = self.load("hosted")
+        for field, key, invalid in (
+            ("subject", "base_sha", "e" * 40),
+            ("subject", "merge_base_sha", "e" * 40),
+            ("subject", "tree_sha", "e" * 40),
+            ("review", "commit_id", self.subject["base_sha"]),
+            ("review", "id", 31),
+            ("review", "state", "CHANGES_REQUESTED"),
+            ("review", "app_id", 19),
+            ("review", "bot_user_id", 16),
+            ("check", "id", 12),
+            ("check", "name", "Lint"),
+            ("check", "head_sha", self.subject["base_sha"]),
+            ("check", "conclusion", "failure"),
+            ("run", "id", 7),
+            ("run", "head_sha", self.subject["base_sha"]),
+        ):
+            with self.subTest(field=field, key=key):
+                self.repin_file(
+                    "hosted.json",
+                    {**original, field: {**original[field], key: invalid}},
+                    "hosted_sha256",
+                )
+                self.run_gate()
+        for key, invalid in (
+            ("coverage_complete", False),
+            ("unresolved_findings", 1),
+            ("reviewed_hunk_ids", original["reviewed_hunk_ids"][:-1]),
+        ):
+            with self.subTest(key=key):
+                self.repin_file(
+                    "hosted.json", {**original, key: invalid}, "hosted_sha256"
+                )
+                self.run_gate()
+
+    def test_live_immutable_replay_ignores_working_tree_and_holds_missing_repo(self):
         report = self.run_gate(0)
         (self.repo / "example.py").write_text("unrelated local edits", encoding="utf-8")
         self.assertEqual(report, self.run_gate(0))

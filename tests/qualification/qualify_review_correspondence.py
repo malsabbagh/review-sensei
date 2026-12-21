@@ -36,6 +36,13 @@ from review_sensei.review_envelopes import (
 from review_sensei.schemas import validate_public_document
 
 LIMIT = 1 << 20
+_LIVE_PROVIDER_ADAPTERS = {
+    "local-ollama": "ollama",
+    "cloud-ollama": "ollama",
+    "gemini": "gemini",
+    "openrouter": "openrouter",
+    "openai-compatible": "openai-compatible",
+}
 
 
 class Hold(ValueError):
@@ -139,6 +146,8 @@ def binding(raw):
 
 def binding_v2(raw):
     pins = document(raw)
+    mode = pins.get("mode")
+    require(mode in ("fixture", "live"), "binding")
     ids = {"app_id", "bot_user_id", "review_id", "check_id", "run_id"}
     hashes = {
         "cli_policy_sha256",
@@ -150,6 +159,8 @@ def binding_v2(raw):
         "evidence_request_sha256",
         "capabilities_sha256",
     }
+    if mode == "live":
+        hashes.add("config_sha256")
     strings = {
         "candidate_repository",
         "provider",
@@ -171,8 +182,7 @@ def binding_v2(raw):
             "task_context_sha256",
             "capture",
         }
-        and pins["schema"] == "review-correspondence/2"
-        and pins["mode"] == "fixture",
+        and pins["schema"] == "review-correspondence/2",
         "binding",
     )
     _validate_subject(pins["subject"])
@@ -183,9 +193,19 @@ def binding_v2(raw):
     capture_hashes = ("result", "outcome", "typed")
     require(
         all(type(pins[k]) is int and pins[k] > 0 for k in ids)
-        and all(re.fullmatch("[0-9a-f]{64}", pins[k]) for k in hashes)
+        and all(
+            type(pins[k]) is str and re.fullmatch("[0-9a-f]{64}", pins[k])
+            for k in hashes
+        )
         and (ctx is None or (type(ctx) is str and re.fullmatch("[0-9a-f]{64}", ctx)))
         and all(type(pins[k]) is str and pins[k].strip() for k in strings)
+        and (
+            mode == "fixture"
+            or (
+                pins["provider"].strip().lower() != "fixture"
+                and pins["model"].strip().lower() != "fixture-v1"
+            )
+        )
         and type(cats) is list
         and bool(cats)
         and all(type(c) is str and c.strip() for c in cats)
@@ -582,7 +602,7 @@ def typed_fixture_facts(root, *, admission, capture):
         raise Hold("typed-fixture") from exc
 
 
-def _typed_fixture(root, admission, capture):
+def _typed_evidence(root, admission, capture, *, mode="fixture", config_sha256=None):
     from review_sensei.typed_review import POLICY, STAGE_NAME, canonical
 
     # An intended exit in the sidecar is never proof that the process finished.
@@ -592,17 +612,51 @@ def _typed_fixture(root, admission, capture):
         and set(capture) == {*names, "exit_code"}
         and type(capture["exit_code"]) is int
         and capture["exit_code"] == 0
-        and all(re.fullmatch("[0-9a-f]{64}", capture[k]) for k in names),
+        and all(
+            type(capture[k]) is str and re.fullmatch("[0-9a-f]{64}", capture[k])
+            for k in names
+        ),
         "typed-capture",
     )
     original, outcome, record = (
         document(read(root / (name + ".json"), capture[name])) for name in names
     )
-    inventory, stage, fixture_size = _fixture_inputs(root, admission)
+    if mode == "fixture":
+        inventory, stage, fixture_size = _fixture_inputs(root, admission)
+        response_sha256 = admission["fixture_sha256"]
+        result_provider = admission["provider"]
+    else:
+        require(
+            type(config_sha256) is str and re.fullmatch("[0-9a-f]{64}", config_sha256),
+            "typed-admission",
+        )
+        inventory = _live_inputs(root, admission, config_sha256)
+        stage = record.get("stage_output")
+        response_sha256 = record.get("response_sha256")
+        require(
+            type(stage) is dict
+            and set(stage) == {"summary", "candidates"}
+            and stage["candidates"] == []
+            and type(stage["summary"]) is str
+            and stage["summary"].strip()
+            and type(response_sha256) is str
+            and re.fullmatch("[0-9a-f]{64}", response_sha256),
+            "typed-evidence",
+        )
+        fixture_size = None
+        result_provider = _LIVE_PROVIDER_ADAPTERS.get(
+            admission["provider"], admission["provider"]
+        )
     native = _fixture_outcome(outcome, admission, fixture_size, STAGE_NAME)
     verified = record["verification"]["result"]
     coverage, verdict = _fixture_results(
-        original, verified, inventory, stage, admission, POLICY.digest()
+        original,
+        verified,
+        inventory,
+        stage,
+        admission,
+        POLICY.digest(),
+        expected_provider=result_provider,
     )
     exact(
         record,
@@ -614,7 +668,7 @@ def _typed_fixture(root, admission, capture):
             "stage": STAGE_NAME,
             "stage_output": stage,
             "stage_output_sha256": digest(canonical(stage)),
-            "response_sha256": admission["fixture_sha256"],
+            "response_sha256": response_sha256,
             "result_sha256": capture["result"],
             "outcome_sha256": capture["outcome"],
             "exit_code": capture["exit_code"],
@@ -641,6 +695,74 @@ def _typed_fixture(root, admission, capture):
             "evidence_policy": verified["evidence_policy"],
         },
     }
+
+
+def _typed_fixture(root, admission, capture):
+    return _typed_evidence(root, admission, capture, mode="fixture")
+
+
+def _typed_live_facts(root, *, admission, capture, config_sha256):
+    try:
+        return _typed_evidence(
+            root, admission, capture, mode="live", config_sha256=config_sha256
+        )
+    except Hold:
+        raise
+    except (
+        OSError,
+        KeyError,
+        TypeError,
+        ValueError,
+        IndexError,
+        OverflowError,
+        RecursionError,
+    ) as exc:
+        raise Hold("typed-live") from exc
+
+
+def _live_inputs(root, admission, expected_config_sha256):
+    from review_sensei.typed_review import validate_snapshot
+
+    diff = read(root / "input.diff").decode()
+    request = document(read(root / "request.json"))
+    read(root / "config.yml", expected_config_sha256)
+    require(
+        type(admission.get("invocation_id")) is str
+        and re.fullmatch("[0-9a-f]{64}", admission["invocation_id"])
+        and all(
+            type(admission.get(k)) is str and re.fullmatch("[0-9a-f]{40}", admission[k])
+            for k in ("base_sha", "head_sha")
+        )
+        and admission["base_sha"] != admission["head_sha"]
+        and type(admission.get("provider")) is str
+        and admission["provider"].strip()
+        and admission["provider"].strip().lower() != "fixture"
+        and type(admission.get("model")) is str
+        and admission["model"].strip()
+        and admission["model"].strip().lower() != "fixture-v1",
+        "typed-request",
+    )
+    inventory = build_diff_inventory(diff)
+    snapshot = request["snapshot"]
+    require(type(snapshot) is dict, "typed-snapshot")
+    exact(
+        admission,
+        {
+            "schema": "review-sensei.evidence-request/1",
+            "invocation_id": admission["invocation_id"],
+            "base_sha": admission["base_sha"],
+            "head_sha": admission["head_sha"],
+            "provider": admission["provider"],
+            "model": admission["model"],
+            "fixture_sha256": None,
+            "config_sha256": expected_config_sha256,
+            "diff_sha256": inventory["diff_sha256"],
+            "snapshot_sha256": validate_snapshot(analyze_diff(diff), snapshot),
+        },
+        "typed-admission",
+    )
+    exact(request, {**admission, "snapshot": snapshot}, "typed-request")
+    return inventory
 
 
 def _fixture_inputs(root, admission):
@@ -699,7 +821,11 @@ def _fixture_outcome(outcome, admission, fixture_size, stage_name):
         and native.provider_calls == 1
         and native.retry_attempts == native.structural_retries == 0
         and native.prompt_bytes > 0
-        and native.response_bytes == fixture_size
+        and (
+            native.response_bytes > 0
+            if fixture_size is None
+            else native.response_bytes == fixture_size
+        )
         and native.stage_summary == {stage_name: "complete"}
         and native.repository is None
         and native.pull_request_number is None,
@@ -708,7 +834,16 @@ def _fixture_outcome(outcome, admission, fixture_size, stage_name):
     return native
 
 
-def _fixture_results(original, verified, inventory, stage, admission, policy):
+def _fixture_results(
+    original,
+    verified,
+    inventory,
+    stage,
+    admission,
+    policy,
+    *,
+    expected_provider=None,
+):
     # Read the two native results separately. Never copy coverage onto the derivative.
     validate_public_document(original, "review-result")
     validate_public_document(verified, "review-result")
@@ -716,6 +851,7 @@ def _fixture_results(original, verified, inventory, stage, admission, policy):
     verification = ReviewResult.from_dict(verified)
     exact(original, analysis.to_dict(), "typed-original")
     exact(verified, verification.to_dict(), "typed-verification")
+    provider = admission["provider"] if expected_provider is None else expected_provider
     common = {
         "summary",
         "comments",
@@ -731,7 +867,7 @@ def _fixture_results(original, verified, inventory, stage, admission, policy):
         and set(verified) == common | {"evidence_policy", "review_verdict"}
         and all(original[k] == verified[k] for k in common)
         and original["summary"] == stage["summary"].strip()
-        and original["provider"] == admission["provider"]
+        and original["provider"] == provider
         and original["model"] == admission["model"]
         and original["comments"] == original["learning_proposals"] == []
         and analysis.review_status == "complete"
@@ -938,7 +1074,22 @@ def envelope_typed_cli_facts(evidence, pins, local, local_text):
         "typed-admission",
     )
 
-    typed_facts = typed_fixture_facts(evidence, admission=admission, capture=capture)
+    if pins["mode"] == "fixture":
+        typed_facts = typed_fixture_facts(
+            evidence, admission=admission, capture=capture
+        )
+    else:
+        require(
+            admission.get("config_sha256") == pins["config_sha256"]
+            and admission.get("fixture_sha256") is None,
+            "typed-admission",
+        )
+        typed_facts = _typed_live_facts(
+            evidence,
+            admission=admission,
+            capture=capture,
+            config_sha256=pins["config_sha256"],
+        )
     typed_record = document(read(evidence / "typed.json", capture["typed"]))
     exact(typed_facts["inventory"], request_env["inventory"], "cli-inventory")
     require(

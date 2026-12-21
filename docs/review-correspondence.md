@@ -89,18 +89,36 @@ Retain these files in `$CAPTURES` by their original names:
   (`sensei.review.request/1.0`), and `result-envelope.json`
   (`sensei.review/1.0`).
 - Split `0.9.5` typed-CLI capture: `input.diff` (must byte-match
-  `candidate.patch`), `config.yml`, `fixture.json`, `request.json`,
-  `result.json`, `outcome.json`, and `typed.json`.
+  `candidate.patch`), `config.yml`, `request.json`, `result.json`,
+  `outcome.json`, and `typed.json`. For `mode: "fixture"`, also retain
+  `fixture.json` (and `config.yml` must equal `schema: 1\n`). For
+  `mode: "live"`, omit `fixture.json` (`admission.fixture_sha256` must be
+  `null`), pin `config_sha256` matching the exact retained `config.yml` bytes,
+  and supply an explicit non-fixture `provider` (not `"fixture"`) and `model`
+  (not `"fixture-v1"`).
 
 The trusted `review-correspondence/2` binding pins `subject`, hosted App IDs
 (`app_id`, `bot_user_id`, `review_id`, `check_id`, `run_id`,
 `hosted_policy_sha256`, `hosted_sha256`), local route/policy/budget
-(`candidate_repository`, `provider`, `model`, `stage`, `mode: "fixture"`,
-`generation_profile`, `requested_categories`, `budget`, `cli_policy_sha256`,
-`task_context_sha256`), `invocation_id`, `capabilities_sha256`,
-`request_envelope_sha256`, `result_envelope_sha256`, `evidence_request_sha256`,
-and the runner-observed `capture` (`exit_code: 0` plus exact byte digests for
-`result`, `outcome`, and `typed`).
+(`candidate_repository`, `provider`, `model`, `stage`, `mode` in
+`{"fixture", "live"}`, `generation_profile`, `requested_categories`, `budget`,
+`cli_policy_sha256`, `task_context_sha256`), `invocation_id`,
+`capabilities_sha256`, `request_envelope_sha256`, `result_envelope_sha256`,
+`evidence_request_sha256`, and the runner-observed `capture` (`exit_code: 0`
+plus exact byte digests for `result`, `outcome`, and `typed`). When `mode` is
+`"live"`, the binding also requires `config_sha256` matching the retained
+`config.yml`, rejects `provider: "fixture"` or `model: "fixture-v1"`, requires
+`request-envelope.json` `qualified_route.mode == "live"` matching the pinned
+`provider` and `model`, maps canonical backend aliases (e.g. `local-ollama` to
+native adapter `ollama`) when verifying `result.json` and `typed.json`, and
+requires `outcome.json` `response_bytes > 0` and a valid 64-hex
+`response_sha256` in `typed.json`. Both modes preserve every closed `#772`
+envelope check, including `publication_status: "not_requested"`,
+`effect_certainty: "none"`, `recovery_state: "none"`, canonical
+`inventory_sha256` / `decisions_sha256`, byte-exact `input.diff ==
+candidate.patch`, full Git head blob verification for every postimage path,
+hosted PR/base/merge-base/head/tree/App review ID/`APPROVED`/coverage/findings
+checks, and immutable replay.
 
 Every postimage path in `request.json`'s `snapshot` is verified against the
 real Git blob at `subject.head_sha` in `$GIT_MIRROR`, so even an edit outside
@@ -117,11 +135,13 @@ hunk context holds. On success (exit `0`), the report emits `status:
 | `facts.coverage` | Local CLI `cli_complete`, ordered `cli_paths`, `cli_hunks`, separate from hosted `hosted_complete` and `hosted_hunk_ids` |
 | `facts.unresolved_findings` | Separate `cli` and `hosted` unresolved blocking counts |
 
-A green workflow check, local CLI verdict, or `provider_calls: 1` offline
-fixture run never substitutes for the native GitHub App review. Missing or
-mismatched split evidence, missing `diff_inventory_v1`, stale candidate/base/
-head/policy/context, non-approved or recoverable (`resumable`/`paused`/`held`)
-envelopes, unknown effect/publication state, partial coverage, missing or extra
+A green workflow check, local CLI verdict, or `provider_calls: 1` run (whether
+offline `mode: "fixture"` or `mode: "live"`) never substitutes for the native
+GitHub App review. Missing or mismatched split evidence, missing
+`diff_inventory_v1`, invalid `mode`, fixture provider/model or missing/wrong
+`config_sha256` in `mode: "live"`, stale candidate/base/head/policy/context,
+non-approved or recoverable (`resumable`/`paused`/`held`) envelopes, unknown or
+non-`not_requested` effect/publication state, partial coverage, missing or extra
 hunks, renamed/copy/mode-only/binary entries, tampered postimage snapshots,
 outdated approvals, and unrelated checks all exit `2` with `status: "held"`.
 
@@ -131,8 +151,10 @@ outdated approvals, and unrelated checks all exit `2` with `status: "held"`.
 [Manager #10](https://github.com/malsabbagh/manager-sensei/issues/10) must
 authenticate the inputs **before** invoking this check. Use `review-correspondence/2`
 for `#772` closed envelopes paired with the `0.9.5` split typed-CLI output
-(and keep `review-correspondence/1` for the original combined-result fixture
-vectors). Do not collect live evidence or promote a candidate until the
+(with `mode: "fixture"` for offline vectors and `mode: "live"` with pinned
+`provider`, `model`, and `config_sha256` for authenticated live captures; keep
+`review-correspondence/1` for the original combined-result fixture vectors).
+Do not collect live evidence or promote a candidate until the
 corresponding trusted pins, installed wheel capability (`diff_inventory_v1`),
 and independent native GitHub App readback are authenticated outside the
 candidate checkout. Use a trusted complete
