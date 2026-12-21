@@ -8,7 +8,7 @@ checkout, configures credentials, or makes paid model/GitHub calls. Expectations
 are ordinary contracts: known released defects remain failures.
 
 ```sh
-python scripts/qualify_published_cli.py --version 0.8.14 --github-version 0.3.20 \
+python scripts/qualify_published_cli.py --version 0.9.6 --github-version 0.3.41 \
   --output /tmp/qualification-unique
 ```
 
@@ -36,24 +36,25 @@ selected suites still run and report independently.
 
 `qualify.py` drives the installed console process with deterministic fixture
 responses. `transports.py` drives real loopback HTTP and POSIX SIGINT with fake
-Ollama responses. `operations.py` exercises actual installed `review-run` and
-`reply-run` authorization, accounting, ledger, provider adapter and publication
-through synthetic external HTTP, including partial-result withholding and
-explicit refusal of retired Actions phases. It does not replace a publication
-continuation. `operation_state.py` retains its unchanged low-level operation
-port/state components; these are not current public-entry qualification.
+Ollama responses. The two hosted suites use the installed v6 runner and
+synthetic GitHub, coordinator and provider transports. `operations.py` exercises
+routing, authorization, single-writer ownership, interruption and resume.
+`operation_state.py` exercises durable publication and independent verification.
+It starts fresh fixtures with only serialized remote state, checks the actual
+provider request count and asserts the native verdict or a hold for each case.
+See [the installed operation contracts](../../docs/validation/published-consumer-run-paths.md).
 
-The page-two absent-root review cases exercise one stable 100-comment history,
-then the real installed incremental refresh against the [GitHub issue-comment
-`since` contract](https://docs.github.com/en/rest/issues/comments#list-issue-comments).
-With staggered update times, complete review must publish its approval and success
-check; partial review must withhold approval and require action. The undated
-control retains the old unfiltered fixture. A second control gives every row the
-same valid server timestamp so even a `since` query returns a full first page.
-In both dense cases the frozen 512-call original budget can refuse the whole
-publication: these checks require that refusal without native review/check
-effects, not successful publication or a universal 100-comment capacity claim.
-See the [complete old-to-current oracle mapping](../../docs/validation/published-consumer-run-paths.md).
+The launcher records SHA-256 digests for the selected operation fixtures only.
+It runs current operation suites in a separate tree containing only those
+verified files. The staged tree contains neither runtime source package.
+The four-suite source lane excludes both operation suites. The pinned historical
+regression retains its original five suites and old hosted fixtures. A passing
+current receipt must identify both exact versions and every declared test
+method in order. A skip, missing method, duplicate or partial run fails.
+A bootstrap exception leaves the counts unknown and its traceback in the
+suite stderr file. The stable workflow retains available receipts and stderr
+on failure without allowing canary verification to proceed.
+
 `seam_boundaries.py` supplements console tests with installed
 model/budget constructor boundaries; those are not evidence of live inference.
 The launcher supplies the wheel's provenance (`published`, `called-source`, or

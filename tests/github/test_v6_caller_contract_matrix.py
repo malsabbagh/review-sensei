@@ -68,6 +68,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 try:
     import major_tag_surface as surface
+    import qualify_published_cli as qualifier
 finally:
     sys.path.pop(0)
 
@@ -2296,6 +2297,21 @@ class V6TwoChannelContractMatrixTests(_MatrixTestBase):
                 self.assertIs(step["with"]["persist-credentials"], False)
         self.assertIn("scripts/install_v6_stable_runner.sh", qualify_text)
         self.assertIn("--stable-published", qualify_text)
+        evidence = next(
+            step
+            for step in q_job["steps"]
+            if step.get("uses", "").startswith("actions/upload-artifact@")
+        )
+        self.assertEqual(evidence["if"], "always()")
+        for path in ("summary.json", "*.stderr.txt", "*/results.json"):
+            self.assertIn("stable-installed/" + path, evidence["with"]["path"])
+        self.assertNotIn("continue-on-error", q_job)
+        installed_step = next(
+            step
+            for step in q_job["steps"]
+            if "--stable-published" in step.get("run", "")
+        )
+        self.assertNotIn("continue-on-error", installed_step)
 
         # 3. promote-v6-source.yml: isolated to bare @v6 only, never references v6-stable.
         promote_source_text = (ROOT / self.PROMOTE_SOURCE_PATH).read_text(
@@ -2321,6 +2337,78 @@ class V6TwoChannelContractMatrixTests(_MatrixTestBase):
         # Credential isolation in review-sensei-v6.yml: plan job never sees secrets.*.
         callee = surface.workflow_data((ROOT / CALLEE_PATH).read_text(encoding="utf-8"))
         self.assertNotIn("secrets.", json.dumps(callee["jobs"]["plan"]))
+
+    def test_stable_artifact_paths_match_actual_aborted_suite_outputs(self):
+        workflow = surface.workflow_data((ROOT / self.QUALIFY_STABLE_PATH).read_text())
+        steps = workflow["jobs"]["qualify-published-pair"]["steps"]
+        upload = next(
+            step
+            for step in steps
+            if step.get("uses", "").startswith("actions/upload-artifact@")
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory)
+            root = temp / "stable-installed"
+            root.mkdir()
+            for name in ("operations", "operation_state"):
+                # Request an impossible installed version. No install or external service.
+                with redirect_stderr(io.StringIO()):
+                    entry = qualifier.run_installed_suite(
+                        sys.executable,
+                        root,
+                        qualifier.clean_environment(temp),
+                        name,
+                        "999.999.999",
+                        "999.999.999",
+                        mode=qualifier.STABLE_PUBLISHED,
+                        wheel_source=qualifier.STABLE_PUBLISHED,
+                    )
+                self.assertNotEqual(entry["exit"], 0)
+                self.assertIsNone(entry["total"])
+                self.assertIn("receipt_error", entry)
+            # upload-artifact checks the aggregate match set, not each glob.
+            # If creation of the receipt itself fails, stderr still matches.
+            self.assertEqual(upload["with"]["if-no-files-found"], "error")
+
+            def matched_files():
+                return {
+                    path
+                    for pattern in upload["with"]["path"].splitlines()
+                    if pattern.startswith("${{ runner.temp }}/stable-installed/")
+                    for path in temp.glob(pattern.removeprefix("${{ runner.temp }}/"))
+                }
+
+            matches = matched_files()
+            for name in ("operations", "operation_state"):
+                stderr = root / (name + ".stderr.txt")
+                result = root / name / "results.json"
+                self.assertIn(stderr, matches)
+                self.assertIn(result, matches)
+                self.assertIn("Traceback", stderr.read_text())
+                self.assertIs(
+                    json.loads(result.read_text())["execution_complete"], False
+                )
+                result.unlink()
+            # Reusing an existing report directory fails before a receipt exists.
+            with redirect_stderr(io.StringIO()):
+                entry = qualifier.run_installed_suite(
+                    sys.executable,
+                    root,
+                    qualifier.clean_environment(temp),
+                    "operations",
+                    "999.999.999",
+                    "999.999.999",
+                    mode=qualifier.STABLE_PUBLISHED,
+                    wheel_source=qualifier.STABLE_PUBLISHED,
+                )
+            self.assertIn("did not write", entry["receipt_error"])
+            self.assertIn(
+                "FileExistsError", (root / "operations.stderr.txt").read_text()
+            )
+            self.assertEqual(
+                matched_files(),
+                {root / "operations.stderr.txt", root / "operation_state.stderr.txt"},
+            )
 
     def test_worker_two_channel_bindings_and_idempotent_v6_stable_upgrades(self):
         onboarding_ts = (WORKER_DIR / "src/v6-onboarding.ts").read_text(
