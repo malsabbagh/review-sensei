@@ -2366,12 +2366,19 @@ class V6TwoChannelContractMatrixTests(_MatrixTestBase):
                 self.assertNotEqual(entry["exit"], 0)
                 self.assertIsNone(entry["total"])
                 self.assertIn("receipt_error", entry)
-            matches = {
-                path
-                for pattern in upload["with"]["path"].splitlines()
-                if pattern.startswith("${{ runner.temp }}/stable-installed/")
-                for path in temp.glob(pattern.removeprefix("${{ runner.temp }}/"))
-            }
+            # upload-artifact checks the aggregate match set, not each glob.
+            # If creation of the receipt itself fails, stderr still matches.
+            self.assertEqual(upload["with"]["if-no-files-found"], "error")
+
+            def matched_files():
+                return {
+                    path
+                    for pattern in upload["with"]["path"].splitlines()
+                    if pattern.startswith("${{ runner.temp }}/stable-installed/")
+                    for path in temp.glob(pattern.removeprefix("${{ runner.temp }}/"))
+                }
+
+            matches = matched_files()
             for name in ("operations", "operation_state"):
                 stderr = root / (name + ".stderr.txt")
                 result = root / name / "results.json"
@@ -2381,6 +2388,27 @@ class V6TwoChannelContractMatrixTests(_MatrixTestBase):
                 self.assertIs(
                     json.loads(result.read_text())["execution_complete"], False
                 )
+                result.unlink()
+            # Reusing an existing report directory fails before a receipt exists.
+            with redirect_stderr(io.StringIO()):
+                entry = qualifier.run_installed_suite(
+                    sys.executable,
+                    root,
+                    qualifier.clean_environment(temp),
+                    "operations",
+                    "999.999.999",
+                    "999.999.999",
+                    mode=qualifier.STABLE_PUBLISHED,
+                    wheel_source=qualifier.STABLE_PUBLISHED,
+                )
+            self.assertIn("did not write", entry["receipt_error"])
+            self.assertIn(
+                "FileExistsError", (root / "operations.stderr.txt").read_text()
+            )
+            self.assertEqual(
+                matched_files(),
+                {root / "operations.stderr.txt", root / "operation_state.stderr.txt"},
+            )
 
     def test_worker_two_channel_bindings_and_idempotent_v6_stable_upgrades(self):
         onboarding_ts = (WORKER_DIR / "src/v6-onboarding.ts").read_text(

@@ -45,6 +45,8 @@ provider request count and asserts the native verdict or a hold for each case.
 See [the installed operation contracts](../../docs/validation/published-consumer-run-paths.md).
 
 The launcher records SHA-256 digests for the selected operation fixtures only.
+It runs current operation suites in a separate tree containing only those
+verified files. The staged tree contains neither runtime source package.
 The four-suite source lane excludes both operation suites. The pinned historical
 regression retains its original five suites and old hosted fixtures. A passing
 current receipt must identify both exact versions and every declared test

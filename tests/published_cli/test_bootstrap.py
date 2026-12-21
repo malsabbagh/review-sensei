@@ -376,6 +376,7 @@ class BootstrapContracts(unittest.TestCase):
             "v6_operations.py",
             "lifecycle.py",
             "test_v6_installed_recovery.py",
+            "test_v6_restartable_batching_and_delivery.py",
         ):
             with (
                 self.subTest(missing=missing),
@@ -385,13 +386,13 @@ class BootstrapContracts(unittest.TestCase):
                 driver = root / "scripts/qualify_published_cli.py"
                 driver.parent.mkdir()
                 shutil.copyfile(source, driver)
-                original = SOURCE_ROOT / "tests"
+                original = SOURCE_ROOT
                 fixtures = operation_fixture(
                     original, selected_suites(None), "current-lifecycle"
                 )
                 for name in fixtures:
                     if Path(name).name != missing:
-                        path = root / "tests" / name
+                        path = root / name
                         path.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copyfile(original / name, path)
                 output = root / "qualification"
@@ -457,44 +458,87 @@ class BootstrapContracts(unittest.TestCase):
             self.assertIsNone(
                 operation_fixture(Path(empty), source, "v6-workflow-source")
             )
-        tests = SOURCE_ROOT / "tests"
-        current = operation_fixture(tests, selected_suites(None), "current-lifecycle")
-        self.assertEqual(
-            current, operation_fixture(tests, selected_suites(None), "stable-published")
+        checkout = SOURCE_ROOT
+        current = operation_fixture(
+            checkout, selected_suites(None), "current-lifecycle"
         )
-        self.assertIn("published_cli/operation_state.py", current)
-        self.assertIn("github/test_v6_installed_recovery.py", current)
+        self.assertEqual(
+            current,
+            operation_fixture(checkout, selected_suites(None), "stable-published"),
+        )
+        self.assertIn("tests/published_cli/operation_state.py", current)
+        self.assertIn("tests/github/test_v6_installed_recovery.py", current)
         for path, digest in current.items():
             self.assertEqual(
-                digest, hashlib.sha256((tests / path).read_bytes()).hexdigest()
+                digest, hashlib.sha256((checkout / path).read_bytes()).hexdigest()
             )
             self.assertNotIn("historical", path)
-        review = operation_fixture(tests, ("operations",), "current-lifecycle")
-        self.assertNotIn("published_cli/operation_state.py", review)
-        self.assertNotIn("github/test_v6_installed_recovery.py", review)
-        state = operation_fixture(tests, ("operation_state",), "current-lifecycle")
-        self.assertNotIn("published_cli/operations.py", state)
-        self.assertIn("published_cli/operation_state.py", state)
-        for shared in ("published_cli/v6_operations.py", "published_cli/lifecycle.py"):
+        review = operation_fixture(checkout, ("operations",), "current-lifecycle")
+        self.assertNotIn("tests/published_cli/operation_state.py", review)
+        self.assertNotIn("tests/github/test_v6_installed_recovery.py", review)
+        state = operation_fixture(checkout, ("operation_state",), "current-lifecycle")
+        self.assertNotIn("tests/published_cli/operations.py", state)
+        self.assertIn("tests/published_cli/operation_state.py", state)
+        for shared in (
+            "tests/published_cli/v6_operations.py",
+            "tests/published_cli/lifecycle.py",
+        ):
             self.assertIn(shared, state)
             self.assertIn(shared, review)
         historical = operation_fixture(
-            tests, HISTORICAL_SUITES, "historical-regression"
+            checkout, HISTORICAL_SUITES, "historical-regression"
         )
         self.assertEqual(
             set(historical),
             {
-                "published_cli/qualify.py",
-                "published_cli/historical_operations.py",
-                "published_cli/historical_operation_state.py",
-                "published_cli/operation_child.py",
+                "tests/published_cli/qualify.py",
+                "tests/published_cli/historical_operations.py",
+                "tests/published_cli/historical_operation_state.py",
+                "tests/published_cli/operation_child.py",
             },
         )
+
+    def test_operation_stage_binds_executed_files_and_rejects_mutation(self):
+        from qualify_published_cli import stage_operations
+
+        mode = "stable-published"
+        suites = ("operation_state",)
+        manifest = operation_fixture(SOURCE_ROOT, suites, mode)
+        with tempfile.TemporaryDirectory() as temp:
+            stage = Path(temp) / "fixtures"
+            stage_operations(stage, manifest)
+            self.assertEqual(operation_fixture(stage, suites, mode), manifest)
+            self.assertFalse((stage / "tests/published_cli/operations.py").exists())
+            helper = "tests/github/test_v6_restartable_batching_and_delivery.py"
+            (stage / helper).write_text("raise RuntimeError")
+            self.assertNotEqual(operation_fixture(stage, suites, mode), manifest)
+            with self.assertRaisesRegex(ValueError, "fixture changed"):
+                stage_operations(Path(temp) / "changed", {**manifest, helper: "0" * 64})
+
+    def test_duplicate_operation_methods_cannot_collapse_into_one_result(self):
+        import qualify_published_cli as driver
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "tests/github/test_fixture.py"
+            path.parent.mkdir(parents=True)
+            path.write_text(
+                "class Contract:\n    def test_same(self): pass\n    def test_same(self): pass\n"
+            )
+            with (
+                patch.object(driver, "SOURCE_ROOT", root),
+                patch.dict(
+                    driver.OPERATION_CONTRACTS,
+                    {"operations": (("test_fixture", "Contract"),)},
+                ),
+                self.assertRaisesRegex(ValueError, "invalid operation inventory"),
+            ):
+                operation_inventory("operations")
 
     def test_current_operation_receipts_require_the_declared_inventory(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "results.json"
-            for name, count in (("operations", 58), ("operation_state", 82)):
+            for name, count in (("operations", 58), ("operation_state", 83)):
                 ids = operation_inventory(name)
                 self.assertEqual(len(ids), count)
                 valid = {

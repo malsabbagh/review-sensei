@@ -2,11 +2,13 @@
 
 import copy
 import json
+from dataclasses import replace
 from unittest.mock import patch
 
 from review_sensei_github.v6_recovery_ledger import (
     CompletionReceiptRecord,
     extract_v6_record_markers,
+    format_v6_record_marker,
 )
 
 from tests.github.test_v6_installed_provider_matrix import _MatrixHarnessMixin
@@ -160,3 +162,51 @@ class InstalledRecoveryTests(_MatrixHarnessMixin):
 
     def test_independent_verify_withholds_when_review_receipt_is_missing(self):
         self.verify(remove_receipt=True)
+
+    def test_independent_verify_requires_a_matching_approval_receipt(self):
+        recovered = self.recover_review()
+        for missing in (True, False):
+            with self.subTest(missing=missing), self.matrix_fixture() as (h, requests):
+                self.restore(h, recovered)
+                before = copy.deepcopy(h.pr.reviews)
+                approval_id = before[1]["id"]
+                ((comment, receipt),) = [
+                    (c, r)
+                    for c in h.pr.comments
+                    for r in extract_v6_record_markers(c["body"])
+                    if isinstance(r, CompletionReceiptRecord)
+                    and r.github_effect_id == approval_id
+                ]
+                if missing:
+                    h.pr.comments.remove(comment)
+                else:
+                    comment["body"] = format_v6_record_marker(
+                        replace(receipt, github_effect_id=approval_id + 1000)
+                    )
+                h.source_comment.update(id=301, body="@reviewsensei verify")
+                rc, result = self.invoke(h, "issue_comment", 5004)
+                self.assertEqual(rc, 0, result)
+                self.assertEqual(result["model_calls_started"], 0)
+                self.assertEqual(requests, [])
+                self.assertEqual(h.pr.reviews, before)
+                self.assertTrue(result["lease_released"])
+                if missing:
+                    # A confirmed native approval can repair its lost receipt.
+                    # It cannot supply a missing finding-review receipt.
+                    self.assertEqual(result["approval_review_id"], approval_id)
+                    self.assertEqual(
+                        [
+                            r.github_effect_id
+                            for c in h.pr.comments
+                            for r in extract_v6_record_markers(c["body"])
+                            if isinstance(r, CompletionReceiptRecord)
+                            and r.operation_id == receipt.operation_id
+                        ],
+                        [approval_id],
+                    )
+                else:
+                    self.assertNotIn("approval_review_id", result)
+                    self.assertIn(
+                        "approval_receipt_ambiguous",
+                        result["post_delivery_diagnostics"],
+                    )

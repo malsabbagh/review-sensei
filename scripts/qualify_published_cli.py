@@ -99,7 +99,7 @@ def suite_script(name, mode):
     return name + ".py"
 
 
-def operation_fixture(tests, suites, mode):
+def operation_fixture(checkout, suites, mode):
     selected = set(suites).intersection(OPERATION_CONTRACTS)
     if not selected:
         return None
@@ -121,6 +121,7 @@ def operation_fixture(tests, suites, mode):
                 "github/test_v6_installed_provider_matrix.py",
                 "github/test_v6_operation_provider_routes.py",
                 "github/test_v6_wave2b_integration.py",
+                "github/test_v6_restartable_batching_and_delivery.py",
                 "github/test_v6_one_writer_runner.py",
             )
         )
@@ -128,13 +129,30 @@ def operation_fixture(tests, suites, mode):
             files.update(
                 f"github/{module}.py" for module, _ in OPERATION_CONTRACTS[name]
             )
+    files = {"tests/" + name for name in files}
+    if mode != "historical-regression":
+        # v6_operations loads the class inventory from the trusted launcher.
+        files.add("scripts/qualify_published_cli.py")
     digests = {}
     for name in sorted(files):
-        path = tests / name
-        if not path.is_file() or path.resolve() != tests.resolve() / name:
+        path = checkout / name
+        if not path.is_file() or path.resolve() != checkout.resolve() / name:
             raise ValueError("qualification fixture is missing or redirected: " + name)
         digests[name] = hashlib.sha256(path.read_bytes()).hexdigest()
     return digests
+
+
+def stage_operations(destination, manifest):
+    """Run only declared test files in a fresh tree without runtime source."""
+    destination.mkdir()
+    for name, digest in manifest.items():
+        data = (SOURCE_ROOT / name).read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError("operation fixture changed before staging: " + name)
+        path = destination / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as stream:
+            stream.write(data)
 
 
 class ReviewResourceContract(NamedTuple):
@@ -578,10 +596,19 @@ def main():
 
 
 def run_installed_suite(
-    python, root, env, name, version, github_version, *, mode, wheel_source
+    python,
+    root,
+    env,
+    name,
+    version,
+    github_version,
+    *,
+    mode,
+    wheel_source,
+    checkout=SOURCE_ROOT,
 ):
     """Run one installed suite and retain its diagnostics even without a receipt."""
-    scripts = SOURCE_ROOT / "tests/published_cli"
+    scripts = checkout / "tests/published_cli"
     destination = root / name
     command = [
         str(python),
@@ -635,7 +662,6 @@ def qualify_installed(
     home = root / "isolated-home"
     home.mkdir()
     env = clean_environment(home)
-    scripts = Path(__file__).resolve().parents[1] / "tests/published_cli"
     report = {
         "requested_version": version,
         "requested_github_version": github_version,
@@ -680,7 +706,12 @@ def qualify_installed(
         report["expected_review_deadline_ceiling_seconds"] = (
             resources.deadline_ceiling_seconds
         )
-        report["operation_fixture"] = operation_fixture(scripts.parent, suites, mode)
+        manifest = operation_fixture(SOURCE_ROOT, suites, mode)
+        report["operation_fixture"] = manifest
+        staged = None
+        if manifest and mode != "historical-regression":
+            staged = root / "operation-fixtures"
+            stage_operations(staged, manifest)
         environment = root / "environment"
         # Match `python -m venv`: on POSIX keep relocatable interpreter
         # launchers bound to their base runtime. Copies can lose libpython.
@@ -777,6 +808,13 @@ def qualify_installed(
                     "installed v6 wheel digests differ from the source build"
                 )
         for name in suites:
+            checkout = SOURCE_ROOT
+            if name in OPERATION_CONTRACTS and staged is not None:
+                checkout = staged
+                if operation_fixture(staged, suites, mode) != manifest:
+                    raise ValueError(
+                        "staged operation fixtures changed before execution"
+                    )
             report["suites"].append(
                 run_installed_suite(
                     python,
@@ -787,11 +825,12 @@ def qualify_installed(
                     github_version,
                     mode=mode,
                     wheel_source=wheel_source,
+                    checkout=checkout,
                 )
             )
-        if report["operation_fixture"] != operation_fixture(
-            scripts.parent, suites, mode
-        ):
+        if staged is not None and operation_fixture(staged, suites, mode) != manifest:
+            raise ValueError("staged operation fixtures changed during qualification")
+        if operation_fixture(SOURCE_ROOT, suites, mode) != manifest:
             raise ValueError("operation fixtures changed during qualification")
         receipt_errors = [
             s["name"] + ": " + s["receipt_error"]
