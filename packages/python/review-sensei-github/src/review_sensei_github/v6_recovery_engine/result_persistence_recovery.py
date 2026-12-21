@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 
 from review_sensei.bounded_evidence import partition_evidence
 from review_sensei.errors import ReviewInputError
 
-from ..v6_deferred_decision import deferred_decision_prefix
+from ..v6_deferred_decision import (
+    deferred_decision_call_summary,
+    deferred_decision_prefix,
+)
 from ..v6_finding_markers import finding_publication_scope
 from ..v6_fresh_analysis.decision_scoping import (
     require_classified_review_findings,
@@ -726,3 +729,153 @@ def _matches_source_storage(
     except (ReviewInputError, TypeError, ValueError):
         return False
     return True
+
+
+def superseded_unrecoverable_result_persistence_hold(
+    collected: _CollectedLedger,
+    hold: DurableHoldRecord,
+    *,
+    request: RecoveryRequest,
+    validated_owners: Sequence[OwnerMarkerRecord],
+    max_generation: int,
+    current_head_sha: str | None,
+    operation_id: str,
+    fresh_pull_request_review: bool,
+    allow_same_head_rescan: bool,
+    current_scope: Mapping[str, str | None] | None = None,
+) -> int | None:
+    """Return hold comment ID when a proved pre-intent persistence hold may be superseded.
+
+    Only holds verified by ``_prove_source`` (zero native ``pr_review_publish``
+    intents/receipts, fully accounted batch dispatches, known provider calls,
+    and zero unconfirmed deferred decision intents) are eligible. Same-head
+    recovery remains held unless an explicit full rescan runs against changed
+    scope or an unrecoverable pre-witness hold with no saved result/parts.
+    """
+    if (
+        request.expected_app_id is None
+        or hold.resolved_by_record_id is not None
+        or request.slot_key is None
+        or hold.slot_key != request.slot_key
+        or hold.reason_code != "ambiguous_write_outcome"
+        or hold.operation_id == operation_id
+        or hold.generation > max_generation
+    ):
+        return None
+    historical_owners = [
+        owner
+        for owner in validated_owners
+        if owner.slot_key == hold.slot_key
+        and owner.generation == hold.generation
+        and owner.lease_epoch == hold.lease_epoch
+        and owner.operation_id == hold.operation_id
+        and owner.pr_head_sha == hold.pr_head_sha
+    ]
+    if len(historical_owners) != 1:
+        return None
+    historical_owner = historical_owners[0]
+    owner_cid = _comment_id(collected, request, historical_owner)
+    if owner_cid is None:
+        return None
+    historical_request = replace(
+        request,
+        operation_id=hold.operation_id,
+        ownership_proof=replace(request.ownership_proof, pr_head_sha=hold.pr_head_sha),
+        effect_kind="pr_review_publish",
+        observed_evidence_digests=None,
+        base_sha=None,
+        merge_base_sha=None,
+        inventory_sha256=None,
+        policy_digest=None,
+        configuration_digest=None,
+    )
+    source = _prove_source(
+        collected,
+        hold,
+        request=historical_request,
+        owner_comment_id=owner_cid,
+        verified_owner=historical_owner,
+    )
+    if source is None:
+        return None
+    plan, hold_cid = source
+    known_calls, unknown_calls, _ = _summarize_operation_provider_calls(
+        collected, operation_id=hold.operation_id
+    )
+    if unknown_calls or known_calls is None:
+        return None
+    _, _, unconfirmed_deferred = deferred_decision_call_summary(
+        collected.assessment_parts, hold.operation_id
+    )
+    if unconfirmed_deferred:
+        return None
+
+    namespace = re.escape(f"v6:{request.repository_id}:{request.pull_request}")
+    rescan_or_dispatch_re = re.compile(rf"{namespace}:(?:rescan|dispatch):[1-9][0-9]*")
+    if hold.generation < max_generation:
+        for owner in validated_owners:
+            if (
+                owner.slot_key != hold.slot_key
+                or not (hold.generation < owner.generation <= max_generation)
+                or owner.operation_id in {hold.operation_id, operation_id}
+            ):
+                continue
+            succ_cid = _comment_id(collected, request, owner)
+            if succ_cid is None or succ_cid <= hold_cid:
+                continue
+            if owner.pr_head_sha != hold.pr_head_sha:
+                return hold_cid
+            if rescan_or_dispatch_re.fullmatch(owner.operation_id) is None:
+                continue
+            has_verified_plan = (
+                collected.verified_plan_and_prompts(
+                    operation_id=owner.operation_id,
+                    pr_head_sha=owner.pr_head_sha,
+                )
+                is not None
+            )
+            has_publish_receipt = any(
+                intent.operation_id == owner.operation_id
+                and intent.effect_kind == "pr_review_publish"
+                and any(
+                    receipt.operation_id == owner.operation_id
+                    and receipt.payload_sha256 == intent.payload_sha256
+                    and receipt.writer_epoch == intent.writer_epoch
+                    for receipt in collected.receipts
+                )
+                for intent in collected.intents
+            )
+            if has_verified_plan or has_publish_receipt:
+                return hold_cid
+
+    if current_head_sha is None:
+        return None
+    if hold.pr_head_sha != current_head_sha:
+        return (
+            hold_cid if (fresh_pull_request_review or allow_same_head_rescan) else None
+        )
+
+    if not allow_same_head_rescan:
+        return None
+
+    scope_changed = current_scope is not None and any(
+        isinstance((val := current_scope.get(field)), str)
+        and bool(val)
+        and val != getattr(plan, field)
+        for field in _PLAN_SCOPE_FIELDS
+    )
+    unrecoverable_legacy = (
+        len(hold.missing_evidence) == 1
+        and not any(
+            r.operation_id == hold.operation_id for r in collected.unresolved_results
+        )
+        and not any(
+            m.operation_id == hold.operation_id for m in collected.result_manifests
+        )
+        and not any(
+            p.operation_id == hold.operation_id
+            and not p.record_id.startswith("batch-part:")
+            for p in collected.result_parts
+        )
+    )
+    return hold_cid if (scope_changed or unrecoverable_legacy) else None

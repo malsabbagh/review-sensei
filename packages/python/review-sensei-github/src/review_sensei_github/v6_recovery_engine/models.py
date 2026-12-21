@@ -356,6 +356,7 @@ class RecoveryRequest:
     inventory_sha256: str | None = None
     policy_digest: str | None = None
     configuration_digest: str | None = None
+    current_scope: Mapping[str, str | None] | None = None
     max_native_review_body_bytes: int = DEFAULT_MAX_NATIVE_REVIEW_BODY_BYTES
     max_native_review_inline_comments: int = DEFAULT_MAX_NATIVE_REVIEW_INLINE_COMMENTS
     fresh_analysis_context_loader: Callable[[], V6FreshAnalysisContext] | None = None

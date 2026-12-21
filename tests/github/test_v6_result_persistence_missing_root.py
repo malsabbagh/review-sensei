@@ -1,5 +1,6 @@
 """Hosted publication recovery when the entire aggregate write was lost."""
 
+import os
 from dataclasses import replace
 from unittest.mock import patch
 
@@ -168,3 +169,118 @@ def test_legacy_missing_root_without_parts_cannot_publish_or_restart_inference(h
     ]
     assert not hosted.pr.reviews
     assert (hosted.store.state, hosted.store.generation) == ("HOLD", hold.generation)
+
+
+def test_legacy_missing_root_rescan_unblocks_and_next_head_runs(hosted):
+    hold, _, saved_batch = _lose_entire_aggregate(hosted)
+    legacy_hold = replace(hold, missing_evidence=hold.missing_evidence[:1])
+    (original_comment,) = [
+        comment
+        for comment in hosted.pr.comments
+        if hold in extract_v6_record_markers(comment["body"])
+    ]
+    original_comment["body"] = format_v6_record_marker(legacy_hold)
+
+    # Zero-inference replay stays on hold because there is no witness or parts.
+    with patch.object(
+        ReviewService, "run", side_effect=AssertionError("unexpected inference")
+    ):
+        rc_rem, rem = hosted.dispatch(5003, remaining=True)
+    assert (rc_rem, rem.get("status")) == (1, "hold"), rem
+
+    # Explicit full rescan supersedes the unrecoverable pre-witness hold.
+    clean = ReviewRun(
+        RunOutcome(status="reviewed", provider_calls=1),
+        ReviewResult(
+            "Clean after rescan.",
+            (),
+            "fixture",
+            review_status="complete",
+        ),
+    )
+    with patch.object(ReviewService, "run", return_value=clean) as inference:
+        rc, result = hosted.dispatch(5004, remaining=False)
+    assert (rc, result.get("status")) == (0, "completed"), result
+    assert inference.call_count == 1
+    assert saved_batch in hosted.records(BatchOutputRecord)
+    assert legacy_hold in hosted.records(DurableHoldRecord)
+    assert [r["state"] for r in hosted.pr.reviews] == ["COMMENTED", "APPROVED"]
+    assert all(r["commit_id"] == hold.pr_head_sha for r in hosted.pr.reviews)
+
+    # Next head push proceeds without tripping on the historical hold.
+    hosted.pull["head"]["sha"] = hosted.pr.head_sha = hosted.store.live_head_sha = (
+        hosted.next_head
+    )
+    hosted.pr.run_id = 5005
+    next_event = hosted._event("pull_request")
+    next_event["action"] = "synchronize"
+    with (
+        patch.dict(os.environ, {"GITHUB_RUN_ID": "5005"}),
+        patch.object(ReviewService, "run", return_value=clean),
+    ):
+        rc_next, next_result = hosted._invoke_cli(
+            "pull_request", next_event, require_published_verdict=True
+        )
+    assert (rc_next, next_result.get("status")) == (0, "completed"), next_result
+    assert any(r.get("commit_id") == hosted.next_head for r in hosted.pr.reviews)
+
+
+def test_changed_policy_scope_rescan_supersedes_witnessed_hold(hosted):
+    hold, _, saved_batch = _lose_entire_aggregate(hosted)
+    (hosted.tmp / ".reviewsensei.yml").write_text(
+        "schema: 1\ngithub:\n  writes: true\n  reviews: advisory\n",
+        encoding="utf-8",
+    )
+    with patch.object(
+        ReviewService, "run", side_effect=AssertionError("unexpected inference")
+    ):
+        rc_rem, rem = hosted.dispatch(5003, remaining=True)
+    assert (rc_rem, rem.get("status")) == (1, "hold"), rem
+
+    clean = ReviewRun(
+        RunOutcome(status="reviewed", provider_calls=1),
+        ReviewResult(
+            "Clean under updated policy.",
+            (),
+            "fixture",
+            review_status="complete",
+        ),
+    )
+    with patch.object(ReviewService, "run", return_value=clean) as inference:
+        rc, result = hosted.dispatch(5004, remaining=False)
+    assert (rc, result.get("status")) == (0, "completed"), result
+    assert inference.call_count == 1
+    assert saved_batch in hosted.records(BatchOutputRecord)
+    assert hold in hosted.records(DurableHoldRecord)
+    assert len(hosted.pr.reviews) == 1
+    assert hosted.pr.reviews[0]["commit_id"] == hold.pr_head_sha
+
+
+def test_new_head_push_supersedes_unrecovered_result_persistence_hold(hosted):
+    hold, _, _ = _lose_entire_aggregate(hosted)
+    hosted.pull["head"]["sha"] = hosted.pr.head_sha = hosted.store.live_head_sha = (
+        hosted.next_head
+    )
+    hosted.pr.run_id = 5003
+    clean = ReviewRun(
+        RunOutcome(status="reviewed", provider_calls=1),
+        ReviewResult(
+            "Clean on new head.",
+            (),
+            "fixture",
+            review_status="complete",
+        ),
+    )
+    next_event = hosted._event("pull_request")
+    next_event["action"] = "synchronize"
+    with (
+        patch.dict(os.environ, {"GITHUB_RUN_ID": "5003"}),
+        patch.object(ReviewService, "run", return_value=clean) as inference,
+    ):
+        rc, result = hosted._invoke_cli(
+            "pull_request", next_event, require_published_verdict=True
+        )
+    assert (rc, result.get("status")) == (0, "completed"), result
+    assert inference.call_count == 1
+    assert hold in hosted.records(DurableHoldRecord)
+    assert any(r.get("commit_id") == hosted.next_head for r in hosted.pr.reviews)

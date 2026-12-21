@@ -139,6 +139,59 @@ def _iso_utc_from_ms(epoch_ms: int) -> str:
     )
 
 
+def _resolve_current_scope(
+    config: V6PilotRunConfig,
+    effective_configuration: Any,
+) -> tuple[str | None, str | None, dict[str, str | None]]:
+    """Resolve trusted policy/config digests and base SHA without external I/O."""
+    resolved_policy_digest = config.policy_digest
+    resolved_config_digest = config.configuration_digest
+    hosted_env = filtered_hosted_environ()
+    if config.policy_root is not None:
+        effective_configuration = _load_trusted_configuration(config.policy_root)
+    if (
+        resolved_policy_digest is None or resolved_config_digest is None
+    ) and config.policy_root is not None:
+        computed_pol, computed_cfg = compute_trusted_policy_and_config_digests(
+            effective_configuration,
+            provider_name=config.provider,
+            model_name=config.model,
+            base_url=config.provider_base_url,
+            allow_custom_endpoint=config.allow_custom_endpoint,
+            environ=hosted_env,
+            policy_root=config.policy_root,
+        )
+        resolved_policy_digest = resolved_policy_digest or computed_pol
+        resolved_config_digest = resolved_config_digest or computed_cfg
+    elif resolved_policy_digest is None and resolved_config_digest is None:
+        computed_pol, computed_cfg = compute_trusted_policy_and_config_digests(
+            effective_configuration,
+            provider_name=config.provider,
+            model_name=config.model,
+            base_url=config.provider_base_url,
+            allow_custom_endpoint=config.allow_custom_endpoint,
+            environ=hosted_env,
+            policy_root=config.policy_root,
+        )
+        resolved_policy_digest = computed_pol
+        resolved_config_digest = computed_cfg
+    effective_base_sha = (
+        config.workflow_operation.base_sha
+        if config.workflow_operation is not None
+        and config.workflow_operation.base_sha is not None
+        else config.base_sha
+    )
+    return (
+        resolved_policy_digest,
+        resolved_config_digest,
+        {
+            "base_sha": effective_base_sha,
+            "policy_digest": resolved_policy_digest,
+            "configuration_digest": resolved_config_digest,
+        },
+    )
+
+
 def _app_id_from_slot_key(slot_key: str) -> int | None:
     """Extract positive GitHub App ID from canonical ``v6-pr:<host>:<app_id>:...`` key."""
 
@@ -2278,6 +2331,27 @@ class V6PilotRunner:
                 return loader() if loader is not None else None
 
             try:
+                _, _, takeover_scope = _resolve_current_scope(
+                    config, default_configuration()
+                )
+            except (ReviewSenseiError, OSError, ValueError):
+                fallback_base = (
+                    config.workflow_operation.base_sha
+                    if config.workflow_operation is not None
+                    and config.workflow_operation.base_sha is not None
+                    else config.base_sha
+                )
+                takeover_scope = {
+                    k: v
+                    for k, v in (
+                        ("base_sha", fallback_base),
+                        ("policy_digest", config.policy_digest),
+                        ("configuration_digest", config.configuration_digest),
+                    )
+                    if v is not None
+                }
+
+            try:
                 takeover_recon = read_only_engine.reconcile_takeover_read_only(
                     owner=config.owner,
                     repo=config.repo,
@@ -2309,6 +2383,7 @@ class V6PilotRunner:
                     publication_context=publication_context
                     if same_head_review_remaining
                     else None,
+                    current_scope=takeover_scope or None,
                 )
             except _ThrottlePausedSignal as paused:
                 return self._write_outcome(
@@ -3045,39 +3120,13 @@ class V6PilotRunner:
                 if not is_full_rescan
                 else None
             )
-            resolved_policy_digest = config.policy_digest
-            resolved_config_digest = config.configuration_digest
-            hosted_env = filtered_hosted_environ()
             if config.policy_root is not None:
                 effective_configuration = _load_trusted_configuration(
                     config.policy_root
                 )
-            if (
-                resolved_policy_digest is None or resolved_config_digest is None
-            ) and config.policy_root is not None:
-                computed_pol, computed_cfg = compute_trusted_policy_and_config_digests(
-                    effective_configuration,
-                    provider_name=config.provider,
-                    model_name=config.model,
-                    base_url=config.provider_base_url,
-                    allow_custom_endpoint=config.allow_custom_endpoint,
-                    environ=hosted_env,
-                    policy_root=config.policy_root,
-                )
-                resolved_policy_digest = resolved_policy_digest or computed_pol
-                resolved_config_digest = resolved_config_digest or computed_cfg
-            elif resolved_policy_digest is None and resolved_config_digest is None:
-                computed_pol, computed_cfg = compute_trusted_policy_and_config_digests(
-                    effective_configuration,
-                    provider_name=config.provider,
-                    model_name=config.model,
-                    base_url=config.provider_base_url,
-                    allow_custom_endpoint=config.allow_custom_endpoint,
-                    environ=hosted_env,
-                    policy_root=config.policy_root,
-                )
-                resolved_policy_digest = computed_pol
-                resolved_config_digest = computed_cfg
+            resolved_policy_digest, resolved_config_digest, _ = _resolve_current_scope(
+                config, effective_configuration
+            )
 
             current_binding = V6ReviewBinding(
                 config.workflow_operation.base_sha
@@ -3214,6 +3263,11 @@ class V6PilotRunner:
                 base_sha=config.base_sha,
                 policy_digest=resolved_policy_digest,
                 configuration_digest=resolved_config_digest,
+                current_scope={
+                    "base_sha": current_binding.base_sha,
+                    "policy_digest": resolved_policy_digest,
+                    "configuration_digest": resolved_config_digest,
+                },
                 recovered_publication_hold=(
                     takeover_recon.recovered_publication_hold
                     if takeover_recon is not None
