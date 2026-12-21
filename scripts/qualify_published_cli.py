@@ -64,6 +64,7 @@ OPERATION_CONTRACTS = {
         ),
         ("test_v6_wave2b_integration", "V6Wave2BIntegrationTests"),
         ("test_v6_installed_recovery", "InstalledRecoveryTests"),
+        ("test_v6_installed_reply_receipts", "InstalledReplyReceiptTests"),
     ),
 }
 

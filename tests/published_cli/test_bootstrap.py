@@ -376,6 +376,7 @@ class BootstrapContracts(unittest.TestCase):
             "v6_operations.py",
             "lifecycle.py",
             "test_v6_installed_recovery.py",
+            "test_v6_installed_reply_receipts.py",
             "test_v6_restartable_batching_and_delivery.py",
         ):
             with (
@@ -468,6 +469,8 @@ class BootstrapContracts(unittest.TestCase):
         )
         self.assertIn("tests/published_cli/operation_state.py", current)
         self.assertIn("tests/github/test_v6_installed_recovery.py", current)
+        replies = "tests/github/test_v6_installed_reply_receipts.py"
+        self.assertIn(replies, current)
         for path, digest in current.items():
             self.assertEqual(
                 digest, hashlib.sha256((checkout / path).read_bytes()).hexdigest()
@@ -476,9 +479,11 @@ class BootstrapContracts(unittest.TestCase):
         review = operation_fixture(checkout, ("operations",), "current-lifecycle")
         self.assertNotIn("tests/published_cli/operation_state.py", review)
         self.assertNotIn("tests/github/test_v6_installed_recovery.py", review)
+        self.assertNotIn(replies, review)
         state = operation_fixture(checkout, ("operation_state",), "current-lifecycle")
         self.assertNotIn("tests/published_cli/operations.py", state)
         self.assertIn("tests/published_cli/operation_state.py", state)
+        self.assertIn(replies, state)
         for shared in (
             "tests/published_cli/v6_operations.py",
             "tests/published_cli/lifecycle.py",
@@ -538,7 +543,7 @@ class BootstrapContracts(unittest.TestCase):
     def test_current_operation_receipts_require_the_declared_inventory(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "results.json"
-            for name, count in (("operations", 58), ("operation_state", 83)):
+            for name, count in (("operations", 60), ("operation_state", 86)):
                 ids = operation_inventory(name)
                 self.assertEqual(len(ids), count)
                 valid = {

@@ -16,10 +16,11 @@ parameterized cases, not the number of hosted requests.
 | Suite | Cases | Expected behavior |
 | --- | ---: | --- |
 | `operations` | 14 | Select only the configured provider for reviews and mentions. Enforce entry, authorization, policy, credential and write restrictions. |
-| `operations` | 44 | Require one active writer. Refuse stale or ambiguous ownership and incomplete readback. Resume recorded operations, reconcile lost writes and conserve provider calls. |
+| `operations` | 46 | Require one active writer. Recover sparse owner generations and omit non-owner anchors on early holds. Refuse stale or ambiguous ownership and incomplete readback. Resume recorded operations, reconcile lost writes and conserve provider calls. |
 | `operation_state` | 5 | Recover interrupted batches and native reviews or mentions from the PR ledger. Withhold incomplete coverage and reject unrelated legacy effects. |
 | `operation_state` | 73 | Check review receipts, review and thread pagination, historical findings, pause and continue, approval readback and published verdicts. |
 | `operation_state` | 5 | Start an independent runner with only serialized remote state after losing a native review response. Require one original provider request, zero on deterministic recovery or verification, one review and one approval. Refuse changed effects or a conflicting approval receipt. Withhold verification on a missing review receipt. Recover a lost approval receipt only from confirmed native evidence. |
+| `operation_state` | 3 | Preserve complete ASCII, multibyte and escaped human replies through 32 KiB. Reject one byte over before inference. Reuse a matching native reply receipt on replay and hold a conflicting interrupted write without another provider request. |
 
 The fresh runner uses `v6-run --analyze-fresh-pr --require-published-verdict`.
 A successful `@reviewsensei verify` command may still report
