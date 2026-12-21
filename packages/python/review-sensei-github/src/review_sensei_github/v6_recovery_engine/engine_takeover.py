@@ -34,6 +34,7 @@ from ..v6_deferred_decision import (
 )
 from ..v6_fresh_analysis import (
     V6_FINDING_CLASSIFICATION,
+    V6FreshAnalysisContext,
     require_saved_review_classification,
 )
 from ..v6_pagination import (
@@ -2365,6 +2366,7 @@ class _V6TakeoverBase:
         findings_tuple: tuple[dict[str, Any], ...],
         raw_digests: Sequence[str],
         collected: _CollectedLedger,
+        recovered_from: DurableHoldRecord | None = None,
     ) -> tuple[
         tuple[UnresolvedResultRecord, ...],
         tuple[ResultPartRecord, ...],
@@ -2379,6 +2381,9 @@ class _V6TakeoverBase:
             if has_explicit_inputs
             else ""
         )
+        if recovered_from is not None:
+            # Distinct, immutable successor checkpoint: do not retry the predecessor's POST.
+            id_suffix = f":recovered:{canonical_sha256(record_to_dict(recovered_from))}{id_suffix}"
         effective_digests: list[str] = list(raw_digests)
         if has_explicit_inputs:
             for tag in _input_binding_tags(request, pr_head_sha=head_sha):
@@ -2621,6 +2626,8 @@ class _V6TakeoverBase:
         allow_same_head_rescan: bool = False,
         allow_same_head_review_remaining: bool = False,
         token_cleared: bool = False,
+        publication_context: Callable[[bool], V6FreshAnalysisContext | None]
+        | None = None,
     ) -> TakeoverReconciliationResult:
         """Execute read-only takeover reconciliation strictly on ``GITHUB_TOKEN``."""
 
@@ -2760,15 +2767,20 @@ class _V6TakeoverBase:
             )
 
         # Validate App-authored owner lineage if slot/bot login is configured or owners exist.
+        from .result_persistence_flow import publication_owner_login
+
         validated_owners: tuple[OwnerMarkerRecord, ...] = owners
-        if expected_bot_login is not None:
+        lineage_login = expected_bot_login or publication_owner_login(
+            collected, expected_app_id
+        )
+        if lineage_login is not None:
             try:
                 validated_owners = validate_owner_lineage(
                     app_marker_comments,
                     slot_key=slot_key,
                     repository_id=repository_id,
                     pull_request=pull_request,
-                    app_login=expected_bot_login,
+                    app_login=lineage_login,
                     mac_verifier=mac_verifier,
                 )
             except V6LedgerIntegrityError as exc:
@@ -2852,6 +2864,10 @@ class _V6TakeoverBase:
                     )
             return items
 
+        from .result_persistence_flow import recover_publication_candidate
+        from .result_persistence_recovery import settled_publication_recovery
+
+        recovered_publication_hold = None
         unresolved_holds = []
         prior_analysis_hold_cid: int | None = None
         reconciled_zero_call_mention_hold = False
@@ -2868,6 +2884,51 @@ class _V6TakeoverBase:
         for hold in holds:
             if hold.resolved_by_record_id is not None:
                 continue
+            if (
+                hold.slot_key == slot_key
+                and hold.reason_code == "ambiguous_write_outcome"
+            ):
+                recovery_request = replace(
+                    req,
+                    slot_key=slot_key,
+                    ownership_proof=replace(
+                        dummy_proof,
+                        pr_head_sha=current_head_sha or dummy_proof.pr_head_sha,
+                    ),
+                )
+                if (
+                    expected_app_id is not None
+                    and lineage_login is not None
+                    and settled_publication_recovery(
+                        collected,
+                        hold,
+                        request=recovery_request,
+                        validated_owners=validated_owners,
+                    )
+                ):
+                    continue
+                if (
+                    allow_same_head_review_remaining
+                    and publication_context is not None
+                    and current_head_sha == hold.pr_head_sha
+                    and hold.generation == effective_old_gen
+                    and hold.lease_epoch == old_lease_epoch
+                    and hold.operation_id != operation_id
+                    and recovered_publication_hold is None
+                    and expected_app_id is not None
+                    and lineage_login is not None
+                ):
+                    publication_proof = recover_publication_candidate(
+                        collected,
+                        hold,
+                        request=recovery_request,
+                        validated_owners=validated_owners,
+                        load_context=publication_context,
+                    )
+                    if publication_proof is not None:
+                        recovered_publication_hold = publication_proof.fingerprint
+                        prior_analysis_hold_cid = publication_proof.hold_comment_id
+                        continue
             same_generation = hold.generation == effective_old_gen
             if (
                 (not same_generation or hold.lease_epoch == old_lease_epoch)
@@ -3523,4 +3584,5 @@ class _V6TakeoverBase:
             operation_model_calls_unknown=op_calls_unknown,
             verified_lost_write_hold_comment_id=verified_lost_write_hold_cid,
             reconciled_zero_call_mention_hold=reconciled_zero_call_mention_hold,
+            recovered_publication_hold=recovered_publication_hold,
         )

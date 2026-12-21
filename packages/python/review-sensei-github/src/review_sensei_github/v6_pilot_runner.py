@@ -1204,6 +1204,7 @@ class V6PilotRunner:
                     dual_client=dual_client,
                     owner=config.owner,
                     repo=config.repo,
+                    repository_id=config.repository_id,
                     pull_request=config.pull_request,
                     head_sha=config.head_sha,
                     event=config.event,
@@ -2262,6 +2263,20 @@ class V6PilotRunner:
             )
 
         if current_state == "RECONCILING" or inspect_held_predecessor:
+
+            def publication_context(
+                source_was_rescan: bool,
+            ) -> V6FreshAnalysisContext | None:
+                # Preparation reads frozen GitHub inputs. The proof never invokes the provider.
+                loader = _build_fresh_analysis_context_loader(
+                    replace(config, expected_app_id=effective_expected_app_id),
+                    workflow_token_transport=self.workflow_token_transport,
+                    is_ghec=self.is_ghec,
+                    clock=self.clock,
+                    include_prior_findings=not source_was_rescan,
+                )
+                return loader() if loader is not None else None
+
             try:
                 takeover_recon = read_only_engine.reconcile_takeover_read_only(
                     owner=config.owner,
@@ -2291,6 +2306,9 @@ class V6PilotRunner:
                     allow_same_head_rescan=explicit_full_rescan,
                     allow_same_head_review_remaining=same_head_review_remaining,
                     token_cleared=token_cleared,
+                    publication_context=publication_context
+                    if same_head_review_remaining
+                    else None,
                 )
             except _ThrottlePausedSignal as paused:
                 return self._write_outcome(
@@ -3196,6 +3214,11 @@ class V6PilotRunner:
                 base_sha=config.base_sha,
                 policy_digest=resolved_policy_digest,
                 configuration_digest=resolved_config_digest,
+                recovered_publication_hold=(
+                    takeover_recon.recovered_publication_hold
+                    if takeover_recon is not None
+                    else None
+                ),
                 fresh_analysis_context_loader=fresh_context_loader,
                 fresh_analysis_context_loader_no_prior=fresh_context_loader_no_prior,
                 required_throttle_checkpoint=resume,
@@ -3570,6 +3593,7 @@ class V6PilotRunner:
                                             dual_client=dual_client,
                                             owner=config.owner,
                                             repo=config.repo,
+                                            repository_id=config.repository_id,
                                             pull_request=config.pull_request,
                                             head_sha=config.head_sha,
                                             event=config.event,

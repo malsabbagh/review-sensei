@@ -105,6 +105,7 @@ from .v6_recovery_ledger import (
     BatchPlanManifestRecord,
     BatchPlanRecord,
     CompletionReceiptRecord,
+    DurableHoldRecord,
     NonSubmissionProofRecord,
     OwnerMarkerRecord,
     ResultManifestRecord,
@@ -118,6 +119,7 @@ from .v6_recovery_ledger import (
     format_v6_record_comment,
     format_v6_record_marker,
     iter_v6_ledger_lines,
+    parse_v6_slot_key,
     record_to_dict,
     redact_secrets,
     verify_app_authored_record,
@@ -3101,6 +3103,7 @@ def load_latest_v6_review_envelope(
     reviews: Sequence[Mapping[str, Any]] | None = None,
     replayed_receipt: CompletionReceiptRecord | None = None,
     current_binding: V6ReviewBinding | None = None,
+    repository_id: int | None = None,
 ) -> tuple[tuple[Mapping[str, Any], ...], str | None]:
     """Load the latest verified App-authored review envelope and its inventory digest."""
     verified = _load_verified_v6_review_envelope(
@@ -3120,8 +3123,129 @@ def load_latest_v6_review_envelope(
         reviews=reviews,
         replayed_receipt=replayed_receipt,
         current_binding=current_binding,
+        publication_recovery_repository_id=repository_id,
     )
     return verified.payloads, verified.inventory_sha256
+
+
+def _verified_recovered_review_origin(
+    dual_client: DualCredentialGitHubClient,
+    *,
+    comments: Sequence[Mapping[str, Any]],
+    all_records: Sequence[V6LedgerRecord],
+    result: UnresolvedResultRecord,
+    plan: BatchPlanRecord,
+    owner: str,
+    repo: str,
+    repository_id: int,
+    pull_request: int,
+    event: GitHubEventKind,
+    visibility: RepositoryVisibility,
+    granted_scopes: Collection[str],
+    expected_app_id: int,
+    expected_bot_login: str | None,
+    expected_bot_user_id: int | None,
+) -> tuple[UnresolvedResultRecord, int] | None:
+    """Authenticate the one exceptional plan/result operation relationship."""
+
+    from .v6_pagination import PaginatedRecord
+    from .v6_recovery_engine import RecoveryRequest, V6RecoveryEngine
+    from .v6_recovery_engine.result_persistence_flow import publication_owner_login
+    from .v6_recovery_engine.result_persistence_recovery import (
+        settled_publication_recovery,
+    )
+    from .v6_recovery_ledger import WriterOwnershipProof, validate_owner_lineage
+
+    match = re.search(r":recovered:([0-9a-f]{64}):[0-9a-f]{12}$", result.record_id)
+    if match is None:
+        return None
+    sources = [
+        (idx, record)
+        for idx, record in enumerate(all_records)
+        if isinstance(record, DurableHoldRecord)
+        and record.pr_head_sha == result.pr_head_sha
+        and record.operation_id == plan.operation_id
+        and canonical_sha256(record_to_dict(record)) == match[1]
+    ]
+    if len(sources) != 1:
+        return None
+    position, hold = sources[0]
+    try:
+        _, slot_app_id, _, slot_repo_id, slot_pr = parse_v6_slot_key(hold.slot_key)
+        if (slot_app_id, slot_repo_id, slot_pr) != (
+            expected_app_id,
+            repository_id,
+            pull_request,
+        ):
+            return None
+        entries = []
+        comment_ids: set[int] = set()
+        for comment in comments:
+            cid = comment.get("id")
+            if type(cid) is not int or cid <= 0 or cid in comment_ids:
+                return None
+            comment_ids.add(cid)
+            entries.append(PaginatedRecord(cid, canonical_sha256(comment), comment))
+        ledger = V6RecoveryEngine(dual_client)._collect_full_ledger(
+            entries,
+            expected_app_id=expected_app_id,
+            expected_bot_login=expected_bot_login,
+            expected_bot_user_id=expected_bot_user_id,
+        )
+        login = expected_bot_login or publication_owner_login(ledger, expected_app_id)
+        if login is None:
+            return None
+        owners = validate_owner_lineage(
+            ledger.app_marker_comments,
+            slot_key=hold.slot_key,
+            repository_id=repository_id,
+            pull_request=pull_request,
+            app_login=login,
+        )
+        successors = [row for row in owners if row.operation_id == result.operation_id]
+        source_plan = ledger.verified_plan_and_prompts(
+            operation_id=hold.operation_id,
+            pr_head_sha=result.pr_head_sha,
+        )
+        if len(successors) != 1 or source_plan is None or source_plan[0] != plan:
+            return None
+        successor = successors[0]
+        request = RecoveryRequest(
+            owner=owner,
+            repo=repo,
+            repository_id=repository_id,
+            pull_request=pull_request,
+            operation_id=result.operation_id,
+            ownership_proof=WriterOwnershipProof(
+                repository_id=repository_id,
+                pull_request=pull_request,
+                operation_id=result.operation_id,
+                run_id=int(successor.run_id),
+                run_attempt=successor.run_attempt,
+                writer_epoch=successor.lease_epoch,
+                pr_head_sha=result.pr_head_sha,
+                # This describes past evidence, not an active write grant.
+                verified_by_broker=False,
+            ),
+            event=event,
+            visibility=visibility,
+            granted_scopes=granted_scopes,
+            expected_app_id=expected_app_id,
+            expected_bot_login=expected_bot_login,
+            expected_bot_user_id=expected_bot_user_id,
+            slot_key=hold.slot_key,
+            has_active_write_lease=False,
+        )
+        if not settled_publication_recovery(
+            ledger, hold, request=request, validated_owners=owners
+        ):
+            return None
+        # Historical verdict and legacy proof validation refer to the original
+        # operation. The real successor remains the authority for live receipt,
+        # rendered text, native review state, and detailed finding evidence.
+        return replace(result, operation_id=hold.operation_id), position
+    except (ReviewInputError, TypeError, ValueError):
+        return None
 
 
 def _load_verified_v6_review_envelope(
@@ -3143,6 +3267,7 @@ def _load_verified_v6_review_envelope(
     replayed_receipt: CompletionReceiptRecord | None = None,
     current_binding: V6ReviewBinding | None = None,
     legacy_settlement_repository_id: int | None = None,
+    publication_recovery_repository_id: int | None = None,
     require_live_review: bool = False,
 ) -> _VerifiedReviewEnvelope:
     if comments is None:
@@ -3302,13 +3427,53 @@ def _load_verified_v6_review_envelope(
             "The hosted verdict has no verified batch plan.",
             diagnostic="v6_review_binding_unverified",
         )
+    binding_result = latest_result
+    publication_position = first_result_position[
+        (latest_result.operation_id, latest_result.payload_sha256)
+    ]
+    source_position = publication_position
     if (
         latest_plan is not None
         and latest_result.operation_id != latest_plan.operation_id
     ):
-        raise ReviewInputError(
-            "The latest review evidence does not match the latest batch plan.",
-            diagnostic="v6_review_binding_unverified",
+        recovery_repo_id = (
+            publication_recovery_repository_id
+            if publication_recovery_repository_id is not None
+            else legacy_settlement_repository_id
+        )
+        recovered = (
+            _verified_recovered_review_origin(
+                dual_client,
+                comments=resolved_comments,
+                all_records=all_records,
+                result=latest_result,
+                plan=latest_plan,
+                owner=owner,
+                repo=repo,
+                repository_id=recovery_repo_id,
+                pull_request=pull_request,
+                event=event,
+                visibility=visibility,
+                granted_scopes=granted_scopes,
+                expected_app_id=expected_app_id,
+                expected_bot_login=expected_bot_login,
+                expected_bot_user_id=expected_bot_user_id,
+            )
+            if recovery_repo_id is not None and expected_app_id is not None
+            else None
+        )
+        if recovered is None:
+            raise ReviewInputError(
+                "The latest review evidence does not match the latest batch plan.",
+                diagnostic="v6_review_binding_unverified",
+            )
+        binding_result, hold_position = recovered
+        source_position = min(
+            hold_position,
+            first_result_position.get(
+                (binding_result.operation_id, binding_result.payload_sha256),
+                hold_position,
+            ),
         )
     completed = _completed_finding_review(all_records, latest_result, review_path)
     if completed is None:
@@ -3393,19 +3558,18 @@ def _load_verified_v6_review_envelope(
                 diagnostic="approval_review_details_unverified",
             )
     if current_binding is not None:
-        start = first_result_position[
-            (latest_result.operation_id, latest_result.payload_sha256)
-        ]
-        if latest_plan is not None and latest_plan_position > start:
+        if latest_plan is not None and latest_plan_position > source_position:
             try:
-                original_plan = latest_v6_batch_plan(all_records[:start], head_sha)
+                original_plan = latest_v6_batch_plan(
+                    all_records[:source_position], head_sha
+                )
             except ReviewInputError:
                 original_plan = None
             if original_plan != latest_plan:
                 # A later plan cannot supply missing provenance for old analysis.
                 # A result with its own complete binding can still qualify.
-                current_binding.verify(latest_result, None)
-        current_binding.verify(latest_result, latest_plan)
+                current_binding.verify(binding_result, None)
+        current_binding.verify(binding_result, latest_plan)
     # A receipt can attest publication without attesting the batch inputs.
     require_saved_review_classification(latest_payloads)
     raw_inv = latest_payloads[0].get("inventory_sha256")
@@ -3416,18 +3580,11 @@ def _load_verified_v6_review_envelope(
         and current_binding is not None
         and legacy_settlement_repository_id is not None
         and latest_plan is not None
-        and latest_plan_position
-        < first_result_position[
-            (latest_result.operation_id, latest_result.payload_sha256)
-        ]
+        and latest_plan_position < source_position
         and verify_legacy_settlement_binding(
-            result=latest_result,
+            result=binding_result,
             plan=latest_plan,
-            records=all_records[
-                : first_result_position[
-                    (latest_result.operation_id, latest_result.payload_sha256)
-                ]
-            ],
+            records=all_records[:source_position],
             repository_id=legacy_settlement_repository_id,
         )
     )
