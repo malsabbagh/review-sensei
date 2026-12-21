@@ -1790,5 +1790,660 @@ class V6LegacyV5RejectionFixturesTests(_MatrixTestBase):
         self.assertEqual(outputs["credential"], "")
 
 
+class V6TwoChannelContractMatrixTests(_MatrixTestBase):
+    """Two-channel contract parity & mismatch matrix (@v6 main vs @v6-stable releases)."""
+
+    PROMOTE_STABLE_PATH = ".github/workflows/promote-v6-stable.yml"
+    QUALIFY_STABLE_PATH = ".github/workflows/v6-stable-qualification.yml"
+    PROMOTE_SOURCE_PATH = ".github/workflows/promote-v6-source.yml"
+    STABLE_INSTALL_SCRIPT = "scripts/install_v6_stable_runner.sh"
+
+    @staticmethod
+    def _extract_channel_router_bash(step_run: str) -> str:
+        """Extract the exact workflow-ref & canary routing block from review-sensei-v6.yml."""
+        start_marker = (
+            'if [[ "$REVIEW_SENSEI_WORKFLOW_REF" != '
+            "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@?* ]]; then"
+        )
+        start = step_run.index(start_marker)
+        tail = step_run[start:]
+        end_marker = "\nfi\n"
+        # Match the outer routing block ending right after the source/stable branch.
+        branch_pos = tail.index(
+            'if [[ "$REVIEW_SENSEI_WORKFLOW_REF" == '
+            '"malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6-stable"'
+        )
+        after_branch = tail.index(end_marker, branch_pos) + len(end_marker)
+        return tail[:after_branch]
+
+    def test_two_channel_caller_ref_parity_and_rejection_of_drifted_refs(self):
+        bare_text = (ROOT / CALLER_PATH).read_text(encoding="utf-8")
+        self.assertEqual(bare_text.count("review-sensei-v6.yml@v6\n"), 1)
+        stable_text = bare_text.replace(
+            "review-sensei-v6.yml@v6\n", "review-sensei-v6.yml@v6-stable\n", 1
+        )
+        bare_doc = surface.workflow_data(bare_text)
+        stable_doc = surface.workflow_data(stable_text)
+
+        # Everything except the single channel tag in jobs.review.uses must be identical.
+        bare_uses = bare_doc["jobs"]["review"].pop("uses")
+        stable_uses = stable_doc["jobs"]["review"].pop("uses")
+        self.assertEqual(
+            bare_uses,
+            f"malsabbagh/review-sensei/{CALLEE_PATH}@v6",
+        )
+        self.assertEqual(
+            stable_uses,
+            f"malsabbagh/review-sensei/{CALLEE_PATH}@v6-stable",
+        )
+        self.assertEqual(bare_doc, stable_doc)
+
+        # Both @v6 and @v6-stable are recognized as current v6 callers.
+        for label, text in (("v6", bare_text), ("v6-stable", stable_text)):
+            with self.subTest(current_channel=label):
+                for target_tag in ("v5", "v6", "v6-stable"):
+                    drift = inspect_installed_caller_drift(
+                        text, public_workflow_tag=target_tag
+                    )
+                    self.assertTrue(drift.is_current)
+                    self.assertEqual(drift.contract_version, "v6")
+                    self.assertEqual(drift.target_contract_version, "v6")
+                    self.assertEqual(
+                        migrate_caller_preserving_customizations(
+                            text, public_workflow_tag=target_tag
+                        ),
+                        (text, ""),
+                    )
+
+        # Drifted, sunset, full-ref, pinned, and receipt-headed stable refs fail closed.
+        receipt = (
+            "# ReviewSensei v6 installation ID: 42\n"
+            "# ReviewSensei v6 repository ID: 101\n"
+            f"# ReviewSensei v6 enrollment receipt: {'R' * 43}\n"
+        )
+        drifted_callers = (
+            (
+                "sunset-v5-tag",
+                bare_text.replace("@v6\n", "@v5\n", 1),
+            ),
+            (
+                "unknown-v6-next",
+                bare_text.replace("@v6\n", "@v6-next\n", 1),
+            ),
+            (
+                "unknown-v6-canary",
+                bare_text.replace("@v6\n", "@v6-canary\n", 1),
+            ),
+            (
+                "full-ref-v6-stable",
+                bare_text.replace("@v6\n", "@refs/tags/v6-stable\n", 1),
+            ),
+            (
+                "pinned-semver-tag",
+                bare_text.replace("@v6\n", "@v0.9.5\n", 1),
+            ),
+            (
+                "branch-main-ref",
+                bare_text.replace("@v6\n", "@main\n", 1),
+            ),
+            (
+                "raw-commit-sha",
+                bare_text.replace("@v6\n", f"@{'a' * 40}\n", 1),
+            ),
+            (
+                "wrong-workflow-on-stable",
+                stable_text.replace("review-sensei-v6.yml", "review-sensei-run.yml", 1),
+            ),
+            (
+                "receipt-headed-stable-caller",
+                receipt + stable_text,
+            ),
+        )
+        for label, bad_text in drifted_callers:
+            for target_tag in ("v6", "v6-stable"):
+                with self.subTest(drifted=label, target_tag=target_tag):
+                    drift = inspect_installed_caller_drift(
+                        bad_text, public_workflow_tag=target_tag
+                    )
+                    self.assertFalse(drift.is_current)
+                    expected_target = (
+                        "5.2" if label == "wrong-workflow-on-stable" else "v6"
+                    )
+                    self.assertEqual(drift.target_contract_version, expected_target)
+                    with self.assertRaisesRegex(
+                        GitHubSetupError, "unrecognized caller"
+                    ):
+                        migrate_caller_preserving_customizations(
+                            bad_text, public_workflow_tag=target_tag
+                        )
+
+        # Repository source surface accepts @v6 only and rejects @v6-stable and @v5.
+        callee_bytes = (ROOT / CALLEE_PATH).read_bytes()
+        for label, text in (
+            ("stable-in-source", stable_text),
+            ("v5-in-source", bare_text.replace("@v6\n", "@v5\n", 1)),
+        ):
+            with self.subTest(surface_reject=label):
+                sandbox_root = Path(
+                    self.sandbox.enter_context(tempfile.TemporaryDirectory())
+                )
+                (sandbox_root / ".github/workflows").mkdir(parents=True)
+                (sandbox_root / CALLER_PATH).write_text(
+                    text, encoding="utf-8", newline="\n"
+                )
+                (sandbox_root / CALLEE_PATH).write_bytes(callee_bytes)
+                with self.assertRaises(ValueError):
+                    surface.validate_v6_source_surface(sandbox_root)
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Bash")
+    def test_review_sensei_v6_two_channel_install_routing_and_canary_identity_gate(
+        self,
+    ):
+        callee = surface.workflow_data((ROOT / CALLEE_PATH).read_text(encoding="utf-8"))
+        plan_step = next(
+            step
+            for step in callee["jobs"]["plan"]["steps"]
+            if step.get("id") == "entry"
+        )
+        install_step = next(
+            step
+            for step in callee["jobs"]["v6"]["steps"]
+            if step.get("id") == "runner-install"
+        )
+        receipt_step = next(
+            step
+            for step in callee["jobs"]["v6"]["steps"]
+            if step.get("name") == "Retain canary package receipt"
+        )
+        # Retain canary receipt only for verified published pair on the exact canary repo/id.
+        receipt_if = receipt_step["if"]
+        for needle in (
+            "steps.runner-install.outputs.verified_published_pair == 'true'",
+            "github.repository == 'malsabbagh/review-sensei-stable-canary'",
+            "github.repository_id == '1492927857'",
+        ):
+            self.assertIn(needle, receipt_if)
+        # runner-install must record verified_published_pair=true and exit before source pip wheel.
+        install_run = install_step["run"]
+        self.assertIn(
+            'echo "verified_published_pair=true" >> "$GITHUB_OUTPUT"\n  exit 0',
+            install_run,
+        )
+        self.assertLess(
+            install_run.index("install_v6_stable_runner.sh"),
+            install_run.index("pip wheel"),
+        )
+
+        # Verify plan and v6 share the exact same stable-release regex & canary guard.
+        plan_block = self._extract_channel_router_bash(plan_step["run"])
+        install_block = self._extract_channel_router_bash(install_step["run"])
+        for block in (plan_block, install_block):
+            self.assertIn(
+                "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6-stable",
+                block,
+            )
+            self.assertIn("install_v6_stable_runner.sh", block)
+
+        # Execute each extracted routing block against stubbed commands (zero network).
+        bash = shutil.which("bash")
+        assert bash is not None
+        stub_dir = Path(self.sandbox.enter_context(tempfile.TemporaryDirectory()))
+        (stub_dir / "source/scripts").mkdir(parents=True)
+        (stub_dir / "src_checkout/scripts").mkdir(parents=True)
+        (stub_dir / "review-sensei-v6-venv/bin").mkdir(parents=True)
+        (stub_dir / "v6-plan/bin").mkdir(parents=True)
+        for script_path in (
+            stub_dir / "source/scripts/install_v6_stable_runner.sh",
+            stub_dir / "src_checkout/scripts/install_v6_stable_runner.sh",
+        ):
+            script_path.write_text(
+                'echo "ROUTE=stable" >> "$MARKER"\n', encoding="utf-8"
+            )
+        bin_dir = stub_dir / "bin"
+        bin_dir.mkdir()
+        git_stub = bin_dir / "git"
+        git_stub.write_text(
+            "#!/usr/bin/env bash\necho " + ("c" * 40) + "\n", encoding="utf-8"
+        )
+        git_stub.chmod(0o755)
+        py_stub = bin_dir / "python"
+        py_stub.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [[ "$1" == "-m" && "$2" == "venv" ]]; then\n'
+            '  echo "ROUTE=source" >> "$MARKER"\n'
+            'elif [[ "$1" == "-I" && "$2" == "-m" && "$3" == "venv" ]]; then\n'
+            '  echo "ROUTE=source" >> "$MARKER"\n'
+            "fi\n",
+            encoding="utf-8",
+        )
+        py_stub.chmod(0o755)
+        for py_bin in (
+            stub_dir / "v6-plan/bin/python",
+            stub_dir / "review-sensei-v6-venv/bin/python",
+            stub_dir / "review-sensei-v6-venv/bin/pip",
+            stub_dir / "review-sensei-v6-venv/bin/review-sensei-github",
+        ):
+            py_bin.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            py_bin.chmod(0o755)
+
+        canonical_ref = (
+            "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml"
+        )
+        cases = (
+            (
+                "bare-v6-source",
+                "acme/widgets",
+                "17",
+                f"{canonical_ref}@refs/tags/v6",
+                "source",
+                None,
+            ),
+            (
+                "branch-main-source",
+                "acme/widgets",
+                "17",
+                f"{canonical_ref}@refs/heads/main",
+                "source",
+                None,
+            ),
+            (
+                "stable-tag-wheel",
+                "acme/widgets",
+                "17",
+                f"{canonical_ref}@refs/tags/v6-stable",
+                "stable",
+                None,
+            ),
+            (
+                "canary-exact-semver-wheel",
+                "malsabbagh/review-sensei-stable-canary",
+                "1492927857",
+                f"{canonical_ref}@refs/tags/v0.9.5",
+                "stable",
+                None,
+            ),
+            (
+                "canary-wrong-repo-id",
+                "malsabbagh/review-sensei-stable-canary",
+                "999999",
+                f"{canonical_ref}@refs/tags/v0.9.5",
+                None,
+                "stable canary repository identity does not match",
+            ),
+            (
+                "non-canary-semver-stays-source",
+                "acme/widgets",
+                "17",
+                f"{canonical_ref}@refs/tags/v0.9.5",
+                "source",
+                None,
+            ),
+            (
+                "canary-prerelease-stays-source",
+                "malsabbagh/review-sensei-stable-canary",
+                "1492927857",
+                f"{canonical_ref}@refs/tags/v0.9.5-rc.1",
+                "source",
+                None,
+            ),
+            (
+                "canary-v5-stays-source",
+                "malsabbagh/review-sensei-stable-canary",
+                "1492927857",
+                f"{canonical_ref}@refs/tags/v5",
+                "source",
+                None,
+            ),
+            (
+                "wrong-workflow-path-rejected",
+                "acme/widgets",
+                "17",
+                "malsabbagh/review-sensei/.github/workflows/review-sensei-run.yml@refs/tags/v6-stable",
+                None,
+                "unexpected v6 reusable workflow reference",
+            ),
+            (
+                "wrong-owner-rejected",
+                "acme/widgets",
+                "17",
+                "evil/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6-stable",
+                None,
+                "unexpected v6 reusable workflow reference",
+            ),
+            (
+                "empty-ref-suffix-rejected",
+                "acme/widgets",
+                "17",
+                f"{canonical_ref}@",
+                None,
+                "unexpected v6 reusable workflow reference",
+            ),
+        )
+        for lane, block in (("plan", plan_block), ("v6-install", install_block)):
+            # Map install_step variables into our isolated stub paths.
+            wrapper = (
+                "set -euo pipefail\n"
+                f'src_checkout="{stub_dir}/src_checkout"\n'
+                f'workflow_commit="{"c" * 40}"\n'
+                f'wheel_dir="{stub_dir}/wheels"\n'
+                f'python_bin="{stub_dir}/v6-plan/bin/python"\n'
+                f"{block}\n"
+                'if [[ "${ROUTE_CHECK:-}" == "install" ]]; then echo "ROUTE=source" >> "$MARKER"; fi\n'
+            )
+            for (
+                label,
+                repo_slug,
+                repo_id,
+                wf_ref,
+                expected_route,
+                expected_err,
+            ) in cases:
+                with self.subTest(lane=lane, case=label):
+                    marker = self.repo / f"{lane}-{label}.marker"
+                    marker.unlink(missing_ok=True)
+                    gh_out = self.repo / f"{lane}-{label}.out"
+                    gh_out.unlink(missing_ok=True)
+                    run_env = {
+                        "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                        "GITHUB_REPOSITORY": repo_slug,
+                        "GITHUB_REPOSITORY_ID": repo_id,
+                        "REVIEW_SENSEI_WORKFLOW_REF": wf_ref,
+                        "GITHUB_WORKSPACE": str(stub_dir / "workspace"),
+                        "RUNNER_TEMP": str(stub_dir),
+                        "GITHUB_OUTPUT": str(gh_out),
+                        "MARKER": str(marker),
+                        "ROUTE_CHECK": "install" if lane == "v6-install" else "plan",
+                    }
+                    # Plan uses "$GITHUB_WORKSPACE/v6-source".
+                    ws_link = stub_dir / "workspace/v6-source"
+                    if not ws_link.exists():
+                        ws_link.parent.mkdir(parents=True, exist_ok=True)
+                        ws_link.symlink_to(stub_dir / "source")
+                    run_script = wrapper
+                    res = subprocess.run(
+                        [bash, "-c", run_script],
+                        env=run_env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if expected_err is not None:
+                        self.assertNotEqual(res.returncode, 0)
+                        self.assertIn(expected_err, res.stderr)
+                        self.assertFalse(marker.exists())
+                    else:
+                        self.assertEqual(res.returncode, 0, res.stderr)
+                        routes = marker.read_text(encoding="utf-8").splitlines()
+                        self.assertEqual(routes, [f"ROUTE={expected_route}"])
+                        if lane == "v6-install" and expected_route == "stable":
+                            self.assertEqual(
+                                gh_out.read_text(encoding="utf-8"),
+                                "verified_published_pair=true\n",
+                            )
+                        elif gh_out.exists():
+                            self.assertNotIn(
+                                "verified_published_pair=true",
+                                gh_out.read_text(encoding="utf-8"),
+                            )
+
+        # scripts/install_v6_stable_runner.sh enforces binary-only, fresh dirs, and 2 URLs.
+        install_sh = (ROOT / self.STABLE_INSTALL_SCRIPT).read_text(encoding="utf-8")
+        for needle in (
+            "Stable runner requires fresh staging, verifier, and runtime paths",
+            "--only-binary=:all:",
+            "--index-url https://pypi.org/simple",
+            'if [[ "${#verified_wheels[@]}" != 2 ]]; then',
+            "-I -m pip check",
+        ):
+            self.assertIn(needle, install_sh)
+
+    def test_promote_and_qualification_workflows_enforce_two_channel_isolation(self):
+        # All three channel-governance workflows must pin third-party Actions by SHA.
+        for wf_path in (
+            self.PROMOTE_STABLE_PATH,
+            self.QUALIFY_STABLE_PATH,
+            self.PROMOTE_SOURCE_PATH,
+        ):
+            with self.subTest(action_pins=wf_path):
+                text = (ROOT / wf_path).read_text(encoding="utf-8")
+                self.assertEqual(surface.check_workflow_text(text, source=wf_path), [])
+
+        # 1. promote-v6-stable.yml: manual dispatch only, read-only top level, leased sign.
+        promote_stable_text = (ROOT / self.PROMOTE_STABLE_PATH).read_text(
+            encoding="utf-8"
+        )
+        promote_stable = surface.workflow_data(promote_stable_text)
+        self.assertEqual(set(promote_stable["on"]), {"workflow_dispatch"})
+        self.assertIs(
+            promote_stable["on"]["workflow_dispatch"]["inputs"]["promote"]["default"],
+            False,
+        )
+        self.assertEqual(
+            promote_stable["permissions"], {"contents": "read", "actions": "read"}
+        )
+        self.assertEqual(promote_stable["cache-mode"], "none")
+        for job_name in ("preflight", "sign"):
+            cond = promote_stable["jobs"][job_name]["if"]
+            for needle in (
+                "github.repository == 'malsabbagh/review-sensei'",
+                "github.repository_id == '1336322077'",
+                "github.ref == 'refs/heads/main'",
+                "github.run_attempt == '1'",
+                "github.actor == 'malsabbagh'",
+                "github.triggering_actor == 'malsabbagh'",
+            ):
+                self.assertIn(needle, cond)
+        sign_job = promote_stable["jobs"]["sign"]
+        self.assertEqual(sign_job["environment"], "release-docs-main")
+        self.assertIn("inputs.promote", sign_job["if"])
+        self.assertIn("needs.preflight.result == 'success'", sign_job["if"])
+        token_step = next(
+            s for s in sign_job["steps"] if s.get("id") == "release-token"
+        )
+        self.assertEqual(token_step["with"]["owner"], "malsabbagh")
+        self.assertEqual(token_step["with"]["repositories"], "review-sensei")
+        self.assertEqual(token_step["with"]["permission-contents"], "write")
+        self.assertIs(token_step["with"]["skip-token-revoke"], False)
+        for job_name, job in promote_stable["jobs"].items():
+            for step in job["steps"]:
+                if step.get("uses", "").startswith("actions/checkout@"):
+                    self.assertIs(step["with"]["persist-credentials"], False)
+            if job_name in ("preflight", "smoke"):
+                self.assertNotIn("secrets.", json.dumps(job))
+        self.assertEqual(
+            promote_stable["jobs"]["smoke"]["needs"], ["preflight", "sign"]
+        )
+
+        # 2. v6-stable-qualification.yml: read-only, zero secrets, verified signed tag.
+        qualify_text = (ROOT / self.QUALIFY_STABLE_PATH).read_text(encoding="utf-8")
+        qualify = surface.workflow_data(qualify_text)
+        self.assertEqual(
+            qualify["permissions"], {"contents": "read", "actions": "read"}
+        )
+        self.assertNotIn("secrets.", json.dumps(qualify))
+        self.assertEqual(
+            qualify["on"]["workflow_run"]["workflows"],
+            ["Release", "Release review-sensei-github"],
+        )
+        q_job = qualify["jobs"]["qualify-published-pair"]
+        for needle in (
+            "github.repository == 'malsabbagh/review-sensei'",
+            "github.event.workflow_run.conclusion == 'success'",
+            "github.event.workflow_run.event == 'push'",
+            "github.event.workflow_run.head_repository.full_name == github.repository",
+            ".github/workflows/release.yml",
+            ".github/workflows/release-github.yml",
+        ):
+            self.assertIn(needle, q_job["if"])
+        release_step = next(s for s in q_job["steps"] if s.get("id") == "release")
+        self.assertIn('.type == "tag"', release_step["run"])
+        self.assertIn(".verification.verified == true", release_step["run"])
+        self.assertIn('.type == "commit"', release_step["run"])
+        tag_regex_match = re.search(
+            r'\[\[\s+!\s+"\$RELEASE_TAG"\s+=~\s+(\S+)\s+\]\]', release_step["run"]
+        )
+        self.assertIsNotNone(tag_regex_match)
+        tag_re = re.compile(tag_regex_match.group(1))
+        for valid_tag in ("v0.9.5", "github-v0.3.40", "v1.0.0"):
+            self.assertIsNotNone(tag_re.fullmatch(valid_tag), valid_tag)
+        for bad_tag in ("v6", "v6-stable", "v5", "v0.9.5-rc.1", "main", "v09.1.0"):
+            self.assertIsNone(tag_re.fullmatch(bad_tag), bad_tag)
+        for step in q_job["steps"]:
+            if step.get("uses", "").startswith("actions/checkout@"):
+                self.assertEqual(
+                    step["with"]["ref"], "${{ steps.release.outputs.source }}"
+                )
+                self.assertIs(step["with"]["persist-credentials"], False)
+        self.assertIn("scripts/install_v6_stable_runner.sh", qualify_text)
+        self.assertIn("--stable-published", qualify_text)
+
+        # 3. promote-v6-source.yml: isolated to bare @v6 only, never references v6-stable.
+        promote_source_text = (ROOT / self.PROMOTE_SOURCE_PATH).read_text(
+            encoding="utf-8"
+        )
+        promote_source = surface.workflow_data(promote_source_text)
+        self.assertEqual(
+            promote_source["permissions"], {"actions": "read", "contents": "read"}
+        )
+        self.assertEqual(promote_source["cache-mode"], "none")
+        self.assertNotIn("v6-stable", promote_source_text)
+        self.assertNotIn("promote_v6_stable", promote_source_text)
+        self.assertNotIn("secrets.", json.dumps(promote_source["jobs"]["admit"]))
+        self.assertIn(
+            "vars.V6_SOURCE_AUTO_PROMOTION == 'true'",
+            promote_source["jobs"]["promote"]["if"],
+        )
+        for job in promote_source["jobs"].values():
+            for step in job["steps"]:
+                if step.get("uses", "").startswith("actions/checkout@"):
+                    self.assertIs(step["with"]["persist-credentials"], False)
+
+        # Credential isolation in review-sensei-v6.yml: plan job never sees secrets.*.
+        callee = surface.workflow_data((ROOT / CALLEE_PATH).read_text(encoding="utf-8"))
+        self.assertNotIn("secrets.", json.dumps(callee["jobs"]["plan"]))
+
+    def test_worker_two_channel_bindings_and_idempotent_v6_stable_upgrades(self):
+        onboarding_ts = (WORKER_DIR / "src/v6-onboarding.ts").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('export const V6_ONBOARDING_TAG = "v6";', onboarding_ts)
+        self.assertIn('export const V6_STABLE_TAG = "v6-stable";', onboarding_ts)
+        self.assertIn(
+            'export const V6_STABLE_CANARY_REPOSITORY = "malsabbagh/review-sensei-stable-canary";',
+            onboarding_ts,
+        )
+        self.assertIn("export const V6_STABLE_CANARY_ID = 1492927857;", onboarding_ts)
+        self.assertIn(
+            "const STABLE_RELEASE_TAG = /^v(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)$/;",
+            onboarding_ts,
+        )
+        self.assertIn('env.V6_WORKFLOW_TAG?.trim() === "v6"', onboarding_ts)
+        self.assertIn(
+            'claims.job_workflow_ref !== PUBLIC_REPOSITORY + "/" + V6_ONBOARDING_WORKFLOW + "@refs/tags/" + V6_ONBOARDING_TAG',
+            onboarding_ts,
+        )
+
+        # Managed CLI upgrade v5 -> v6-stable preserves disabled controls and is idempotent.
+        v5_caller = V5_EXAMPLE.read_bytes()
+        bare_v6 = (ROOT / CALLER_PATH).read_text(encoding="utf-8")
+        expected_stable = bare_v6.replace(
+            "review-sensei-v6.yml@v6\n", "review-sensei-v6.yml@v6-stable\n", 1
+        ).encode("utf-8")
+        disabled_policy = (
+            b"schema: 1\ngithub:\n  writes: false\n  automatic_reviews: false\n"
+        )
+
+        work = Path(self.sandbox.enter_context(tempfile.TemporaryDirectory()))
+        caller = work / CALLER_PATH
+        caller.parent.mkdir(parents=True)
+        caller.write_bytes(v5_caller)
+        policy = work / ".reviewsensei.yml"
+        policy.write_bytes(disabled_policy)
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = cli(
+                [
+                    "setup",
+                    "--context-root",
+                    str(work),
+                    "--public-workflow-tag",
+                    "v6-stable",
+                    "--migrate",
+                    "--write",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        first = json.loads(out.getvalue())
+        self.assertTrue(first["written"])
+        self.assertEqual(caller.read_bytes(), expected_stable)
+        self.assertEqual(policy.read_bytes(), disabled_policy)
+
+        # Re-running with v6-stable, v6, or default (v5) must make zero writes.
+        with (
+            patch.object(
+                Path, "write_bytes", side_effect=AssertionError("unexpected rewrite")
+            ),
+            patch.object(
+                Path, "write_text", side_effect=AssertionError("unexpected rewrite")
+            ),
+        ):
+            for tag_args in (
+                ["--public-workflow-tag", "v6-stable"],
+                ["--public-workflow-tag", "v6"],
+                [],
+            ):
+                repeat_out = io.StringIO()
+                with redirect_stdout(repeat_out):
+                    rc2 = cli(
+                        [
+                            "setup",
+                            "--context-root",
+                            str(work),
+                            *tag_args,
+                            "--migrate",
+                            "--write",
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc2, 0)
+                payload = json.loads(repeat_out.getvalue())
+                self.assertFalse(payload["written"])
+                self.assertEqual(payload["diff"], "")
+                self.assertTrue(payload["drift"]["is_current"])
+                self.assertEqual(payload["drift"]["target_contract_version"], "v6")
+
+        # Existing @v6 caller is never silently switched to @v6-stable.
+        caller.write_text(bare_v6, encoding="utf-8", newline="\n")
+        with (
+            patch.object(
+                Path, "write_bytes", side_effect=AssertionError("unexpected rewrite")
+            ),
+            patch.object(
+                Path, "write_text", side_effect=AssertionError("unexpected rewrite")
+            ),
+        ):
+            cross_out = io.StringIO()
+            with redirect_stdout(cross_out):
+                rc3 = cli(
+                    [
+                        "setup",
+                        "--context-root",
+                        str(work),
+                        "--public-workflow-tag",
+                        "v6-stable",
+                        "--migrate",
+                        "--write",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc3, 0)
+            cross = json.loads(cross_out.getvalue())
+            self.assertFalse(cross["written"])
+            self.assertEqual(cross["diff"], "")
+            self.assertEqual(caller.read_text(encoding="utf-8"), bare_v6)
+
+
 if __name__ == "__main__":
     unittest.main()
