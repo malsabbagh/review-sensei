@@ -95,7 +95,7 @@ Retain these files in `$CAPTURES` by their original names:
 The trusted `review-correspondence/2` binding pins `subject`, hosted App IDs
 (`app_id`, `bot_user_id`, `review_id`, `check_id`, `run_id`,
 `hosted_policy_sha256`, `hosted_sha256`), local route/policy/budget
-(`candidate_repository`, `provider`, `model`, `stage`, `mode`,
+(`candidate_repository`, `provider`, `model`, `stage`, `mode: "fixture"`,
 `generation_profile`, `requested_categories`, `budget`, `cli_policy_sha256`,
 `task_context_sha256`), `invocation_id`, `capabilities_sha256`,
 `request_envelope_sha256`, `result_envelope_sha256`, `evidence_request_sha256`,

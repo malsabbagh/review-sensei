@@ -172,7 +172,7 @@ def binding_v2(raw):
             "capture",
         }
         and pins["schema"] == "review-correspondence/2"
-        and pins["mode"] in ("fixture", "live"),
+        and pins["mode"] == "fixture",
         "binding",
     )
     _validate_subject(pins["subject"])
@@ -848,7 +848,9 @@ def _verify_candidate(evidence, pins, local):
 def envelope_typed_cli_facts(evidence, pins, local, local_text):
     """Validate #772 closed envelopes bound to a 0.9.5 split typed-CLI capture."""
     subject = pins["subject"]
-    capabilities = document(read(evidence / "capabilities.json", pins["capabilities_sha256"]))
+    capabilities = document(
+        read(evidence / "capabilities.json", pins["capabilities_sha256"])
+    )
     try:
         capability_result = verify_installed_inventory_capability(capabilities)
     except ValueError as exc:

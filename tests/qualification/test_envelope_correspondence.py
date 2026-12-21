@@ -39,7 +39,9 @@ from tests.qualification.test_review_correspondence import (
 PROTOCOL = Path(__file__).parents[1] / "fixtures" / "review-protocol" / "v1"
 
 
-def _build_split_typed_cli(root: Path, diff: bytes, base: str, head: str) -> tuple[dict, dict, bytes, bytes, bytes]:
+def _build_split_typed_cli(
+    root: Path, diff: bytes, base: str, head: str
+) -> tuple[dict, dict, bytes, bytes, bytes]:
     """Run the real 0.9.5 split typed-CLI fixture once (zero live provider calls)."""
     snap_raw = (PROTOCOL / "snapshot.json").read_bytes()
     config = b"schema: 1\n"
@@ -280,7 +282,9 @@ class EnvelopeCorrespondenceTests(unittest.TestCase):
 
     def replace_hosted(self, raw):
         (self.evidence / "hosted.patch").write_bytes(raw)
-        self.repin_file("hosted.json", hosted_capture(raw, self.subject), "hosted_sha256")
+        self.repin_file(
+            "hosted.json", hosted_capture(raw, self.subject), "hosted_sha256"
+        )
 
     def test_identical_envelope_and_split_typed_cli_emits_separate_facts(self):
         command = [sys.executable, "-I", str(SCRIPT), *self.args]
@@ -429,7 +433,9 @@ class EnvelopeCorrespondenceTests(unittest.TestCase):
     def test_missing_or_mismatched_envelope_artifacts_hold(self):
         # Missing capability or artifact holds.
         self.repin_file(
-            "capabilities.json", {"version": "0.9.5", "capabilities": []}, "capabilities_sha256"
+            "capabilities.json",
+            {"version": "0.9.5", "capabilities": []},
+            "capabilities_sha256",
         )
         self.assertEqual(self.run_gate()["reason"], "cli-capability")
         self.repin_file(
@@ -510,7 +516,10 @@ class EnvelopeCorrespondenceTests(unittest.TestCase):
             ("resumable", build(recovery_state="resumable")),
             ("paused", build(recovery_state="paused")),
             ("held", build(recovery_state="held", effect_certainty="unknown")),
-            ("unknown_pub", build(publication_status="unknown", effect_certainty="none")),
+            (
+                "unknown_pub",
+                build(publication_status="unknown", effect_certainty="none"),
+            ),
             ("exit_nonzero", build(exit_code=1)),
             ("unresolved_finding", build(findings=[blocking])),
             ("extra_obligation", build(obligations=["manual-followup"])),
@@ -540,6 +549,13 @@ class EnvelopeCorrespondenceTests(unittest.TestCase):
         save(self.trusted, self.pins)
 
         self.pins["capture"] = {**orig_pins["capture"], "exit_code": 2}
+        save(self.trusted, self.pins)
+        self.assertEqual(self.run_gate()["reason"], "binding")
+        self.pins = dict(orig_pins)
+        save(self.trusted, self.pins)
+
+        # RS-DAABAE: mode="live" cannot be accepted by the offline fixture v2 path.
+        self.pins["mode"] = "live"
         save(self.trusted, self.pins)
         self.assertEqual(self.run_gate()["reason"], "binding")
         self.pins = dict(orig_pins)
@@ -601,7 +617,9 @@ class EnvelopeCorrespondenceTests(unittest.TestCase):
             lines = after.splitlines(keepends=True)
             lines[5] = "TAMPERED\n"
             snap = {"example.py": "".join(lines)}
-            snap_bytes = json.dumps(snap, sort_keys=True, separators=(",", ":")).encode()
+            snap_bytes = json.dumps(
+                snap, sort_keys=True, separators=(",", ":")
+            ).encode()
             fixture_resp = b'{"summary":"Checked the fixture.","candidates":[]}'
             config = b"schema: 1\n"
             admission = {
@@ -692,7 +710,9 @@ class EnvelopeCorrespondenceTests(unittest.TestCase):
                 covered_paths=list(treq_env["inventory"]["paths"]),
                 covered_hunks=len(treq_env["inventory"]["hunks"]),
                 findings=[],
-                verification_decisions=json.loads(ttyped_bytes)["verification"]["decisions"],
+                verification_decisions=json.loads(ttyped_bytes)["verification"][
+                    "decisions"
+                ],
             )
             tsubject = {
                 "repository": "example/demo",
@@ -763,9 +783,14 @@ class EnvelopeCorrespondenceTests(unittest.TestCase):
                     ]
                 )
             self.assertEqual(rc, 2)
-            self.assertEqual(json.loads(stdout.getvalue()), {"status": "held", "reason": "typed-snapshot"})
+            self.assertEqual(
+                json.loads(stdout.getvalue()),
+                {"status": "held", "reason": "typed-snapshot"},
+            )
 
-    def test_different_pr_repo_changed_base_outdated_approval_and_unrelated_check_hold(self):
+    def test_different_pr_repo_changed_base_outdated_approval_and_unrelated_check_hold(
+        self,
+    ):
         original = self.load("hosted")
         for field, key, invalid in (
             ("subject", "repository", "other/demo"),
