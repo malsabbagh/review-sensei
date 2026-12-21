@@ -210,6 +210,7 @@ export interface RevocationResult {
 
 export interface PullRequestBinding {
   created_at?: string;
+  draft?: boolean;
   head_sha: string;
   base_repo_id: number;
   state: "open" | "closed";
@@ -971,6 +972,7 @@ export class GitHubApi {
     const head = response.data.head;
     const base = response.data.base;
     const state = response.data.state;
+    const draft = response.data.draft;
     if (
       !isObject(head) ||
       typeof head.sha !== "string" ||
@@ -980,7 +982,8 @@ export class GitHubApi {
       typeof base.repo.id !== "number" ||
       !Number.isSafeInteger(base.repo.id) ||
       base.repo.id <= 0 ||
-      (state !== "open" && state !== "closed")
+      (state !== "open" && state !== "closed") ||
+      (draft !== undefined && typeof draft !== "boolean")
     ) {
       throw new PullRequestLookupError("github_pull_request_response_invalid", "malformed", response.status);
     }
@@ -1002,6 +1005,7 @@ export class GitHubApi {
       head_sha: head.sha,
       base_repo_id: baseRepoId,
       state,
+      ...(typeof draft === "boolean" ? { draft } : {}),
       head_repo_id: headRepoId,
       is_fork_pr: isForkPr,
       ...(typeof response.data.created_at === "string" ? { created_at: response.data.created_at } : {}),

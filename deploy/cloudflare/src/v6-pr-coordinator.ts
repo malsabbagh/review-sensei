@@ -1708,8 +1708,10 @@ export class V6PrCoordinatorEngine {
       return false;
     }
     const defaultRef = `refs/heads/${edge.defaultBranch}`;
+    const expectedWorkflowPrefix = `${edge.claims.repository.toLowerCase()}/.github/workflows/`;
     if (
       edge.claims.ref !== defaultRef ||
+      !edge.claims.workflow_ref.toLowerCase().startsWith(expectedWorkflowPrefix) ||
       !edge.claims.workflow_ref.endsWith(`@${defaultRef}`)
     ) {
       return false;
@@ -2915,7 +2917,12 @@ export class V6PrCoordinatorEngine {
         pullRequest,
         edge.readToken,
       );
-      if (prBinding === null || prBinding.base_repo_id !== edge.baseRepoId || prBinding.state !== "open") {
+      if (
+        prBinding === null ||
+        prBinding.base_repo_id !== edge.baseRepoId ||
+        prBinding.state !== "open" ||
+        prBinding.draft === true
+      ) {
         return await abortBeforeMint(403, "v6_lease_unauthorized_tuple");
       }
       if (edge.firstPrAfter !== undefined &&
@@ -2924,6 +2931,9 @@ export class V6PrCoordinatorEngine {
       }
       const isForkPr = prBinding.is_fork_pr || prBinding.head_repo_id !== prBinding.base_repo_id;
       if (isForkPr) {
+        if (prBinding.draft !== false) {
+          return await abortBeforeMint(403, "v6_lease_unauthorized_tuple");
+        }
         const allowedReadOnlyPr =
           !requestedScope.hasWriteScope && edge.claims.event_name === "pull_request";
         if (!allowedReadOnlyPr && !(await this.isAuthorizedMaintainerForkTrigger(edge))) {
@@ -5462,10 +5472,10 @@ export class V6PrCoordinatorEngine {
         }
         const pr = await this.provider.pullRequestBinding(edge.claims.repository, body.pull_request, edge.readToken);
         const isForkPr = pr !== null && (pr.is_fork_pr || pr.head_repo_id !== edge.baseRepoId);
-        if (pr === null || pr.state !== "open" || pr.base_repo_id !== edge.baseRepoId ||
+        if (pr === null || pr.state !== "open" || pr.draft === true || pr.base_repo_id !== edge.baseRepoId ||
             pr.head_sha !== body.analysis_head_sha ||
             (edge.firstPrAfter !== undefined && !(Date.parse(pr.created_at ?? "") > edge.firstPrAfter)) ||
-            (isForkPr && !(await this.isAuthorizedMaintainerForkTrigger(edge)))) {
+            (isForkPr && (pr.draft !== false || !(await this.isAuthorizedMaintainerForkTrigger(edge))))) {
           return diagnosticResponse(403, "v6_lease_unauthorized_tuple", { rayId });
         }
         view.analysis_head_sha = pr.head_sha;
@@ -5507,10 +5517,10 @@ export class V6PrCoordinatorEngine {
       }
       const pr = await this.provider.pullRequestBinding(repository, pullRequest, edge.readToken);
       const isForkPr = pr !== null && (pr.is_fork_pr || pr.head_repo_id !== edge.baseRepoId);
-      if (pr === null || pr.state !== "open" ||
+      if (pr === null || pr.state !== "open" || pr.draft === true ||
           pr.base_repo_id !== edge.baseRepoId || pr.head_sha !== headSha ||
           (edge.firstPrAfter !== undefined && !(Date.parse(pr.created_at ?? "") > edge.firstPrAfter)) ||
-          (isForkPr && (!rescan || !(await this.isAuthorizedMaintainerForkTrigger(edge))))) {
+          (isForkPr && (pr.draft !== false || !rescan || !(await this.isAuthorizedMaintainerForkTrigger(edge))))) {
         return diagnosticResponse(403, "v6_lease_unauthorized_tuple", { rayId });
       }
       // issue_comment executes on the default branch. Bind that Actions run

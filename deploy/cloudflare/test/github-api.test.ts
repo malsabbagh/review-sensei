@@ -1248,6 +1248,39 @@ describe("GitHubApi v6 coordinator read and revocation helpers", () => {
 
     request.mockResolvedValueOnce({ status: 404, data: null });
     await expect(client.pullRequestBinding("acme/widgets", 42, "read-tok")).resolves.toBeNull();
+
+    for (const draft of [false, true]) {
+      request.mockResolvedValueOnce({
+        status: 200,
+        data: {
+          state: "open",
+          draft,
+          head: { sha: SHA, repo: { id: 200, fork: true } },
+          base: { repo: { id: 100, fork: false } },
+        },
+      });
+      await expect(client.pullRequestBinding("acme/widgets", 42, "read-tok")).resolves.toEqual({
+        head_sha: SHA,
+        base_repo_id: 100,
+        state: "open",
+        draft,
+        head_repo_id: 200,
+        is_fork_pr: true,
+      });
+    }
+
+    request.mockResolvedValueOnce({
+      status: 200,
+      data: {
+        state: "open",
+        draft: "yes",
+        head: { sha: SHA, repo: { id: 200, fork: true } },
+        base: { repo: { id: 100, fork: false } },
+      },
+    });
+    await expect(client.pullRequestBinding("acme/widgets", 42, "read-tok")).rejects.toThrow(
+      "github_pull_request_response_invalid",
+    );
   });
 
   it("resolves workflowRunAttempt directly and with /actions/runs fallback", async () => {

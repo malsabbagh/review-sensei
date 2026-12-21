@@ -1313,6 +1313,9 @@ class InstalledWorkflowTests(unittest.TestCase):
         self.assertEqual(self.pr.comments, [])
 
     def test_fork_maintainer_issue_comment_mention_and_rescan_allowed(self):
+        from review_sensei_github.v6_credential_matrix import GitHubEventKind
+        from review_sensei_github.v6_workflow_event import resolve_workflow_event
+
         self.pull["head"]["repo"] = {
             **self.repo,
             "id": 99,
@@ -1320,6 +1323,68 @@ class InstalledWorkflowTests(unittest.TestCase):
             "fork": True,
         }
         self.check_mention("issue_comment")
+
+        rescan_comment = {
+            **self.source,
+            "id": 19,
+            "body": f"@reviewsensei rescan commit {HEAD_A}",
+            "created_at": "2026-01-02T05:00:00Z",
+            "updated_at": "2026-01-02T05:00:00Z",
+        }
+        rescan_event = self.event("issue_comment")
+        rescan_event["comment"] = rescan_comment
+        orig_get = self.get
+
+        def rescan_get(method, path, *, token):
+            if path.endswith("/comments/19"):
+                return 200, rescan_comment
+            return orig_get(method, path, token=token)
+
+        self.http.request = Mock(side_effect=rescan_get)
+        output = self.invoke("issue_comment", rescan_event, plan=True)
+        self.assertIn("enabled=true", output)
+        self.assertIn(f"head_sha={HEAD_A}", output)
+
+        op = resolve_workflow_event(
+            event=GitHubEventKind.ISSUE_COMMENT,
+            payload=rescan_event,
+            repository=self.slug,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            expected_head="",
+            ref="refs/heads/main",
+            http=self.http,
+            token="fixture",
+        )
+        self.assertEqual(op.operation, "review")
+        self.assertTrue(op.full_rescan)
+        self.assertEqual(op.head_sha, HEAD_A)
+
+        edited_comment = {
+            **rescan_comment,
+            "updated_at": "2026-01-02T05:01:00Z",
+        }
+        edited_event = {**rescan_event, "comment": edited_comment}
+
+        def edited_get(method, path, *, token):
+            if path.endswith("/comments/19"):
+                return 200, edited_comment
+            return orig_get(method, path, token=token)
+
+        self.http.request = Mock(side_effect=edited_get)
+        with self.assertRaisesRegex(ReviewInputError, "v6_mention_edited_rescan"):
+            self.invoke("issue_comment", edited_event, plan=True)
+
+        def read_only_rescan_get(method, path, *, token):
+            if path.endswith("/collaborators/maintainer/permission"):
+                return 200, {"permission": "read", "user": self.actor}
+            return rescan_get(method, path, token=token)
+
+        self.http.request = Mock(side_effect=read_only_rescan_get)
+        with self.assertRaisesRegex(
+            ReviewInputError, "v6_rescan_permission_unverified"
+        ):
+            self.invoke("issue_comment", rescan_event, plan=True)
 
     def test_fork_maintainer_workflow_dispatch_head_repository_binding(self):
         self.pull["head"]["repo"] = {

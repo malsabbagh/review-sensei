@@ -635,6 +635,7 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
       head_sha: HEAD_SHA_1,
       base_repo_id: 987654321,
       state: "open",
+      draft: false,
       head_repo_id: 555555,
       is_fork_pr: true,
     });
@@ -8797,6 +8798,7 @@ describe("v6 maintainer-triggered fork PR reviews", () => {
       head_sha: HEAD_SHA_1,
       base_repo_id: 987654321,
       state: "open",
+      draft: false,
       head_repo_id: 555555,
       is_fork_pr: true,
     });
@@ -8952,5 +8954,131 @@ describe("v6 maintainer-triggered fork PR reviews", () => {
     });
     expect(rescanClaim.status, `${JSON.stringify(curSlot)} -> ${JSON.stringify(rescanClaim.body)}`).toBe(200);
     expect(rescanClaim.body).toMatchObject({ claimed: true, analysis_run_id: "20005" });
+
+    // Draft and unknown-draft fork PRs fail closed in acquire, status, and rescan claim.
+    for (const draftValue of [true, undefined] as const) {
+      provider.prBindings.set(42, {
+        head_sha: HEAD_SHA_1,
+        base_repo_id: 987654321,
+        state: "open",
+        ...(draftValue === undefined ? {} : { draft: draftValue }),
+        head_repo_id: 555555,
+        is_fork_pr: true,
+      });
+      for (const oidcToken of ["oidc-comment-main", "oidc-dispatch-main"]) {
+        const draftStatus = await engine.handleStatus(env, {
+          oidc_token: oidcToken,
+          pull_request: 42,
+          slot_key: slotKey42,
+          analysis_head_sha: HEAD_SHA_1,
+        });
+        expect(draftStatus.status).toBe(403);
+        expect(draftStatus.body.diagnostic).toMatchObject({ code: "v6_lease_unauthorized_tuple" });
+      }
+      const draftClaim = await engine.handleClaimAnalysis(env, {
+        oidc_token: rescanOidc,
+        slot_key: slotKey42,
+        generation: curSlot!.generation,
+        lease_epoch: curSlot!.lease_epoch,
+        head_sha: HEAD_SHA_1,
+        rescan_comment_id: 5002,
+      });
+      expect(draftClaim.status).toBe(403);
+      expect(draftClaim.body.diagnostic).toMatchObject({ code: "v6_lease_unauthorized_tuple" });
+
+      await store.putSlot({ ...curSlot!, state: "IDLE", last_reason_code: null });
+      const draftAcquire = await engine.handleAcquire(env, {
+        oidc_token: "oidc-dispatch-main",
+        pull_request: 42,
+        head_sha: HEAD_SHA_1,
+        capabilities: ["review_publish"],
+      });
+      expect(draftAcquire.status).toBe(403);
+      expect(draftAcquire.body.diagnostic).toMatchObject({ code: "v6_lease_unauthorized_tuple" });
+      await store.putSlot({ ...curSlot!, state: "HOLD", last_reason_code: "v6_lease_hold", token_cleared: true, encrypted_escrow: null });
+    }
+
+    // Restore valid non-draft fork PR for workflow_ref prefix & stale-head checks.
+    provider.prBindings.set(42, {
+      head_sha: HEAD_SHA_1,
+      base_repo_id: 987654321,
+      state: "open",
+      draft: false,
+      head_repo_id: 555555,
+      is_fork_pr: true,
+    });
+    await store.putSlot({ ...curSlot!, state: "IDLE", last_reason_code: null });
+
+    provider.registerOidc(
+      "oidc-foreign-workflow",
+      makeClaims({
+        event_name: "issue_comment",
+        ref: "refs/heads/main",
+        workflow_ref: "other/repo/.github/workflows/caller.yml@refs/heads/main",
+        run_id: "20006",
+      }),
+    );
+    const foreignWf = await engine.handleAcquire(env, {
+      oidc_token: "oidc-foreign-workflow",
+      pull_request: 42,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+    });
+    expect(foreignWf.status).toBe(403);
+    expect(foreignWf.body.diagnostic).toMatchObject({ code: "v6_lease_unauthorized_tuple" });
+
+    // Stale head_sha on a maintainer-triggered fork PR is rejected with 409 v6_lease_head_changed.
+    const mintsBeforeStale = provider.calls.mints;
+    const staleHead = await engine.handleAcquire(env, {
+      oidc_token: "oidc-dispatch-main",
+      pull_request: 42,
+      head_sha: HEAD_SHA_2,
+      capabilities: ["review_publish"],
+    });
+    expect(staleHead.status).toBe(409);
+    expect(staleHead.body.diagnostic).toMatchObject({ code: "v6_lease_head_changed" });
+    expect(provider.calls.mints).toBe(mintsBeforeStale);
+  });
+
+  it("binds GitHubV6ProviderAdapter.verifyMaintainerActor strictly to actor_id and actor permission", async () => {
+    const claims = makeClaims({
+      event_name: "issue_comment",
+      ref: "refs/heads/main",
+      workflow_ref: `${PILOT_REPO}/.github/workflows/caller.yml@refs/heads/main`,
+    });
+    const actorRepositoryPermission = vi.fn(async () => ({
+      repository_permission: "write",
+      repository_role: "write",
+    }));
+    const provider = new GitHubV6ProviderAdapter({
+      actorRepositoryPermission,
+    } as unknown as GitHubApi);
+
+    expect(await provider.verifyMaintainerActor(claims, "read-token")).toBe(true);
+    expect(actorRepositoryPermission).toHaveBeenCalledWith(
+      claims.repository,
+      "read-token",
+      claims.actor_id,
+      claims.actor,
+    );
+
+    for (const [permission, role, expected] of [
+      ["admin", "admin", true],
+      ["write", "write", true],
+      ["read", "maintain", true],
+      ["read", "read", false],
+      ["none", "none", false],
+    ] as const) {
+      actorRepositoryPermission.mockResolvedValueOnce({
+        repository_permission: permission,
+        repository_role: role,
+      });
+      expect(await provider.verifyMaintainerActor(claims, "read-token")).toBe(expected);
+    }
+
+    actorRepositoryPermission.mockRejectedValueOnce(new Error("github_actor_permission_invalid"));
+    await expect(provider.verifyMaintainerActor(claims, "read-token")).rejects.toThrow(
+      "github_actor_permission_invalid",
+    );
   });
 });
