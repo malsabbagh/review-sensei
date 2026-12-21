@@ -6,10 +6,13 @@ workstation. Local Ollama is the default. You can also select Ollama Cloud,
 OpenRouter or an OpenAI-compatible endpoint.
 
 For GitHub reviews, install the [ReviewSensei App](https://github.com/apps/reviewsensei)
-on the repository and inspect the caller in its setup PR. The `@v5` and V6
-callers have different first-review steps. A standard v6 install has no enrollment
+on the repository and inspect the caller in its setup PR. V6 uses two
+independent channels: `@v6` moves with the latest qualified `main` commit, and
+`@v6-stable` moves with signed library releases. Legacy `@v5` is being sunset
+and has different first-review steps. A standard v6 install has no enrollment
 receipt. If the setup PR includes one, follow the operator-gated rollout instead.
-See [First review on GitHub](docs/installation.md#first-review-on-github).
+See [First review on GitHub](docs/installation.md#first-review-on-github) and
+[Review Sensei workflow channels](docs/review-channel-references.md).
 
 For source-linked sequence diagrams, limits, lens behavior, and valid
 configuration examples, see [Review pipelines and customization](docs/review-pipelines.md).
@@ -98,9 +101,10 @@ inference:
 Hosted `v6` runs use GitHub-governed, PR-resident recovery
 ([ADR 0144](docs/adr/0144-github-governed-recovery.md)) and per-invocation
 `advanced.resources` limits (`max_provider_calls`, `review_deadline_seconds`,
-`timeout_seconds`) rather than a fixed caller HTTP allowance. Legacy `v5`
-(`caller-requests-v2`) callers still honor `api_request_limit` (default `512`;
-see [the accounting decision](docs/adr/archive/0111-caller-api-work-allowance.md)).
+`timeout_seconds`) rather than a fixed caller HTTP allowance. Legacy `@v5`
+(being sunset; `caller-requests-v2`) callers still honor `api_request_limit`
+(default `512`; see
+[the accounting decision](docs/adr/archive/0111-caller-api-work-allowance.md)).
 
 Select a backend on the command line when one run needs a different one:
 
@@ -651,11 +655,20 @@ network egress path for Ollama deployments.
 
 ### GitHub App v6 integration (standard)
 
-Production uses the signed `v6-stable` runner
-(`malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6-stable`),
-which installs only the verified packages published from its executing workflow
-commit. Existing bare `@v6` callers continue running source-built wheels from
-the latest qualified `main` commit; the two refs are promoted independently.
+V6 uses two independently promoted channels (see
+[workflow channel references](docs/review-channel-references.md)):
+
+- **`@v6-stable`** (`malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6-stable`)
+  moves with signed library releases. It installs only the verified packages
+  published from its executing workflow commit and does not fall back to source
+  or a newer registry version. Because promotion requires signed canary and
+  smoke verification, `@v6-stable` can temporarily trail the latest published
+  library release tag.
+- **`@v6`** (`malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6`)
+  moves with the latest qualified `main` commit and runs source-built wheels.
+
+Check the live GitHub `v6` and `v6-stable` tags to see the exact commit each
+channel currently serves.
 
 Under `v6`, the pull request holds the durable review and recovery ledger
 (findings, intents, receipts, and holds; Actions artifacts remain optional)
@@ -670,15 +683,17 @@ Optional App-identity publication is documented in
 authentication adapter for GitHub App JWTs and installation access tokens, not
 a hosted review service, webhook receiver, or durable delivery store.
 
-### Legacy `@v5` / `setup-v5` compatibility
+### Legacy `@v5` / `setup-v5` (being sunset)
 
-Existing `setup-v5` callers and receipt-gated migrations continue using the
-operator-managed `v5` git tag as a legacy compatibility channel:
-`malsabbagh/review-sensei/.github/workflows/review-sensei-run.yml@v5` (which
-requires the exact core package from PyPI and falls back to its own source only
-on package-not-found). See [`docs/installation.md`](docs/installation.md) and
-[`docs/github-app-registration.md`](docs/github-app-registration.md) for full
-`@v5` setup, migration, and broker details.
+Legacy `@v5` (`malsabbagh/review-sensei/.github/workflows/review-sensei-run.yml@v5`)
+is being sunset; its workflows and runtime have been removed from `main`.
+Unmigrated `setup-v5` callers and receipt-gated migrations continue referencing
+the operator-managed `v5` git tag only until they move to v6 (which required the
+exact core package from PyPI and fell back to its own source only on
+package-not-found). New setups should use v6. See
+[`docs/installation.md`](docs/installation.md) and
+[`docs/github-app-registration.md`](docs/github-app-registration.md) for v6
+first-review, migration, and broker details.
 
 Setup creates no repository variables and manages 3 generated files: the
 caller, the uninstall workflow, and the root `.reviewsensei.yml` that lists the
@@ -719,8 +734,8 @@ runner. The local Ollama job keeps `[self-hosted, linux, x64, ollama]`; this
 infrastructure input does not select an inference backend or grant permissions.
 ReviewSensei's own repository workflows retain their existing runner routing.
 
-After the public `v5` channel includes this input, an operator can opt a trusted
-caller into Ubicloud with its existing repository variable:
+On legacy `@v5` (being sunset), callers that already use a workflow tag with
+this input can opt into Ubicloud with their existing repository variable:
 
 ```yml
     with:
@@ -730,9 +745,9 @@ caller into Ubicloud with its existing repository variable:
 
 Do not add this argument to a caller of an older reusable workflow that does
 not declare it: GitHub rejects unknown workflow inputs. Updating `main` alone
-does not activate tag-pinned callers; the approved `v5` release and broker
-workflow identity must advance together. No setup variable or credential is
-created by this feature.
+does not activate tag-pinned callers; new installations should migrate to v6
+rather than targeting `@v5`. No setup variable or credential is created by this
+feature.
 
 When explicitly enabled, same-repository pull requests can run automatic review
 with either provider mode: cloud on a GitHub-hosted runner or local Ollama on
@@ -828,9 +843,9 @@ See the [bounded approval recovery guide](docs/approval-recovery.md)
 for batching, retained evidence, thread retries and actual native approval receipts;
 its version applicability distinguishes released behavior from pending repairs.
 `review.json` is uploaded only when
-`github.artifacts: diagnostics` is set in `.reviewsensei.yml`; setup-v5 does not
-create a separate version artifact. See
-[installation and migration](docs/installation.md) and the reviewable
+`github.artifacts: diagnostics` is set in `.reviewsensei.yml`; legacy
+`setup-v5` (being sunset) does not create a separate version artifact. See
+[installation and migration](docs/installation.md) and the historical
 [`setup-v5 example`](examples/github-actions/review-sensei-review.yml).
 
 ### Retry a published incomplete review
