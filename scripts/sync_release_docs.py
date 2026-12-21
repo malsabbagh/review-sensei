@@ -43,7 +43,7 @@ def index_text(selection: dict[str, Any]) -> str:
     # Previous indices are checked byte for byte, including on a retry of a
     # historical release. Render the wording attested by that bundle.
     channel = selection["workflow_channel"]
-    if channel == "v5":
+    if channel == docs.LEGACY_WORKFLOW_CHANNEL:
         channel_note = (
             "The workflow channel remains `@v5`. Current source documentation on "
             "main may describe later development; this generated snapshot remains "
@@ -101,8 +101,8 @@ def stored_selection(snapshot: Path) -> dict[str, Any]:
     ):
         raise ValueError("stored released docs identity is invalid")
     result["release_run_attempt"] = provenance["build_run_attempt"]
+    result["workflow_channel"] = provenance.get("workflow_channel")
     docs.verify_bundle(snapshot, result)
-    result["workflow_channel"] = provenance["workflow_channel"]
     return result
 
 

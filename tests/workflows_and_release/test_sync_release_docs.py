@@ -106,6 +106,20 @@ class ReleaseDocsSnapshotTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "index was modified"):
             SYNC.prepare(self.root, newer, selection)
 
+    def test_explicit_channel_must_match_before_replacing_a_snapshot(self):
+        SYNC.prepare(self.root, self.bundle, self.selection)
+        before = SYNC.docs.file_inventory(self.root)
+        for actual, declared in (("v5", "v6-stable"), ("v6-stable", "v5")):
+            with self.subTest(actual=actual):
+                newer = self.bundle.with_name(actual)
+                selection = make_bundle(newer, "v0.6.18", channel=actual)
+                selection["workflow_channel"] = declared
+                with self.assertRaisesRegex(ValueError, "workflow_channel"):
+                    SYNC.prepare(self.root, newer, selection)
+                self.assertEqual(SYNC.docs.file_inventory(self.root), before)
+                selection["workflow_channel"] = actual
+                SYNC.docs.verify_bundle(newer, selection)
+
     def test_unknown_release_workflow_channel_refuses_before_replacing_snapshot(self):
         SYNC.prepare(self.root, self.bundle, self.selection)
         before = SYNC.docs.file_inventory(self.root)

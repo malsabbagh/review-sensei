@@ -22,7 +22,9 @@ from typing import Any
 from urllib.parse import urlencode
 
 REPOSITORY = "malsabbagh/review-sensei"
+LEGACY_WORKFLOW_CHANNEL = "v5"
 PUBLISHED_WORKFLOW_CHANNEL = "v6-stable"
+RELEASE_WORKFLOW_CHANNELS = (LEGACY_WORKFLOW_CHANNEL, PUBLISHED_WORKFLOW_CHANNEL)
 TAG = re.compile(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\Z")
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 ARTIFACT = "review-sensei-release-docs"
@@ -712,12 +714,17 @@ def verify_bundle(bundle: Path, selection: dict[str, Any]) -> None:
     ):
         if provenance.get(key) != selection[key]:
             raise ValueError(f"release docs provenance mismatch: {key}")
-    if provenance.get("workflow_channel") not in ("v5", PUBLISHED_WORKFLOW_CHANNEL):
-        raise ValueError("invalid release docs workflow channel")
     attempt = provenance.get("build_run_attempt")
     # Re-running a failed publisher keeps the earlier successful docs artifact.
     if type(attempt) is not int or not 1 <= attempt <= selection["release_run_attempt"]:
         raise ValueError("release docs build attempt is invalid")
+    # The run selection predates artifact retrieval. A stored selection also
+    # binds the workflow channel, which must agree with the verified bundle.
+    channel = provenance.get("workflow_channel")
+    if channel not in RELEASE_WORKFLOW_CHANNELS:
+        raise ValueError("invalid release docs workflow channel")
+    if "workflow_channel" in selection and selection["workflow_channel"] != channel:
+        raise ValueError("release docs provenance mismatch: workflow_channel")
     manifest = json.loads(
         (site / "data/site-manifest.json").read_text(encoding="utf-8")
     )

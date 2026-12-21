@@ -786,6 +786,10 @@ class ReleaseDocsBuildTests(unittest.TestCase):
             )
         )
         validator = Draft202012Validator(schema)
+        self.assertCountEqual(
+            schema["properties"]["workflow_channel"]["enum"],
+            DOCS.RELEASE_WORKFLOW_CHANNELS,
+        )
         self.assertEqual(provenance["workflow_channel"], "v6-stable")
         validator.validate(provenance)
         validator.validate(dict(provenance, workflow_channel="v5"))
