@@ -1,7 +1,7 @@
 # Architecture Decision Records
 
 Project: ReviewSensei
-Last updated: 2026-12-16
+Last updated: 2026-12-21
 
 ADRs capture durable architecture decisions for this repository. Active and foundational ADRs live directly under `docs/adr/NNNN-short-title.md`; superseded and historical single-PR ADRs are archived under `docs/adr/archive/`.
 
@@ -11,6 +11,7 @@ Process: `docs/process/adr-process.md`
 
 | ADR | Status | Decision | Related issue | Notes |
 | --- | --- | --- | --- | --- |
+| [0153](0153-recover-verified-publication.md) | Proposed | Recover a demonstrably identical staged review under a newly fenced continuation | Hosted v6 publication | No funding, duplicate native write, or transfer of approval |
 | [0152](0152-review-protocol.md) | Proposed | Bind Review projections to original native evidence | [#681](https://github.com/malsabbagh/review-sensei/issues/681) | Offline catalog and trust boundaries; no live settlement |
 | [0151](0151-approval-only-review-retry.md) | Proposed | Retry one failed review after exact-head App approval | [#747](https://github.com/malsabbagh/review-sensei/pull/747) | Source repository only; no inference on the automated retry |
 | [0150](0150-hosted-provider-call-reserve.md) | Proposed | Allow a bounded, opt-in reserve for hosted primary calls | [#727](https://github.com/malsabbagh/review-sensei/pull/727) | Preserve retry, byte, deadline and Decision limits across recovery |

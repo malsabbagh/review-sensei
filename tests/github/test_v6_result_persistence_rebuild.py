@@ -1,0 +1,398 @@
+"""Synthetic reconstruction fixtures use the live finalizer and ledger parser."""
+
+from dataclasses import replace
+from hashlib import sha256
+from types import SimpleNamespace
+
+import pytest
+from review_sensei_github.v6_batch_usage import BatchAccounting, BatchUsage
+from review_sensei_github.v6_fresh_analysis import (
+    V6FreshAnalysisContext,
+    finalize_v6_fresh_analysis_result,
+    serialize_v6_finding,
+)
+from review_sensei_github.v6_fresh_analysis.models import V6PlannedBatch
+from review_sensei_github.v6_pagination import PaginatedRecord
+from review_sensei_github.v6_recovery_engine import V6RecoveryEngine
+from review_sensei_github.v6_recovery_engine.batch_planning import (
+    _evidence_binding_for_request,
+    _input_binding_tags,
+    _partition_storage_id,
+    _request_input_digest,
+)
+from review_sensei_github.v6_recovery_engine.ledger_window import (
+    _POST_BATCH_CALLS,
+    _POST_BATCH_PRIMARY_CALLS,
+)
+from review_sensei_github.v6_recovery_engine.result_persistence_rebuild import (
+    rebuild_result_persistence,
+    result_persistence_witness,
+)
+from review_sensei_github.v6_recovery_ledger import (
+    BatchOutputRecord,
+    ResultPartRecord,
+    canonical_sha256,
+    format_v6_record_marker,
+    record_to_dict,
+)
+
+from review_sensei.bounded_evidence import evidence_manifest, partition_evidence
+from review_sensei.models import ReviewComment, ReviewResult
+from tests.github.test_v6_one_writer_runner import HEAD_A, _SimulatedPRSurface
+from tests.github.test_v6_result_persistence_recovery import scenario  # noqa: F401
+
+
+@pytest.fixture
+def source(scenario):  # noqa: F811
+    return _source(scenario)
+
+
+def _source(s, *, oversized=False, packed=False, ordinary=False, with_finding=False):
+    suffix = f"{HEAD_A[:12]}:pr_review_publish" if ordinary else "rescan:7001"
+    op = f"v6:{s.request.repository_id}:{s.request.pull_request}:{suffix}"
+    request = replace(s.request, operation_id=op)
+    owner = replace(s.owner, operation_id=op)
+    source_hold = replace(
+        s.hold,
+        operation_id=op,
+        missing_evidence=(f"result_persistence:{op}:{HEAD_A}",),
+    )
+    packed_bytes = 64 * 1024 if packed else None
+    batches = tuple(
+        V6PlannedBatch(
+            batch_id=f"batch-{idx}",
+            diff_text=f"Test diff {idx}.",
+            diff_sha256=sha256(f"Test diff {idx}.".encode()).hexdigest(),
+            prompt_bytes=123,
+            paths=(f"test-{idx}.txt",),
+            primary_hunk_ids=(f"h{idx}",),
+            parent_hunk_ids=(f"h{idx}",),
+            input_window_bytes=packed_bytes,
+            sized_request_bytes=123 if packed else None,
+        )
+        for idx in range(2)
+    )
+    inventory = (
+        tuple(
+            {"path": f"example/{sha256(str(i).encode()).hexdigest()}.txt"}
+            for i in range(1650)
+        )
+        if oversized
+        else ()
+    )
+    request = replace(request, inventory_sha256=canonical_sha256(inventory))
+    suffix = f"{request.operation_id}:{HEAD_A[:12]}:{_request_input_digest(request, pr_head_sha=HEAD_A)}"
+    plan = replace(
+        s.plan,
+        record_id=f"batch-plan:{suffix}",
+        batches=tuple(b.to_plan_dict() for b in batches),
+        inventory_sha256=request.inventory_sha256,
+        operation_id=op,
+        primary_call_budget=packed,
+    )
+    context = V6FreshAnalysisContext(
+        owner=request.owner,
+        repo=request.repo,
+        pull_request=request.pull_request,
+        repository_id=request.repository_id,
+        pr_title=None,
+        base_sha=plan.base_sha,
+        merge_base_sha=plan.merge_base_sha,
+        head_sha=HEAD_A,
+        inventory_sha256=plan.inventory_sha256,
+        inventory=inventory,
+        non_text_changes=(),
+        policy_digest=plan.policy_digest,
+        configuration_digest=plan.configuration_digest,
+        max_provider_calls=plan.max_provider_calls,
+        planned_batches=batches,
+        all_expected_hunk_ids=tuple(f"h{idx}" for idx in range(2)),
+        sub_hunks_by_parent={},
+        combined_diff_sha256="9" * 64,
+        provider_name="synthetic",
+        model_name=None,
+        service=SimpleNamespace(),
+        request_window_bytes=packed_bytes,
+    )
+    plan_digest = canonical_sha256(record_to_dict(plan))
+    records, batch_results = [], []
+    for idx, b in enumerate(batches):
+        comments = (
+            (
+                ReviewComment(
+                    path=b.paths[0],
+                    line=1,
+                    body="A real retained finding.",
+                    blocking=True,
+                ),
+            )
+            if with_finding and idx == 0
+            else ()
+        )
+        batch = ReviewResult(
+            summary=f"Reviewed {b.paths[0]}",
+            comments=comments,
+            provider="synthetic",
+            review_status="complete",
+        )
+        dispatch = replace(
+            s.dispatch,
+            record_id=f"batch-dispatch:{suffix}:{b.batch_id}:1",
+            batch_id=b.batch_id,
+            operation_id=op,
+            plan_sha256=plan_digest,
+            prompt_sha256=canonical_sha256(b.to_plan_dict()),
+            accounting=BatchAccounting(
+                8000,
+                BatchUsage(
+                    provider_calls=idx, input_bytes=100 * idx, decision_api_calls=0
+                ),
+            )
+            if packed
+            else None,
+        )
+        output = BatchOutputRecord(
+            record_id=f"batch-output:{suffix}:{b.batch_id}:1",
+            operation_id=request.operation_id,
+            batch_id=b.batch_id,
+            plan_sha256=plan_digest,
+            hunk_ids_reviewed=b.primary_hunk_ids,
+            summary=batch.summary,
+            findings=tuple(serialize_v6_finding(c) for c in comments),
+            provider=batch.provider,
+            accounting=BatchAccounting(
+                8000,
+                BatchUsage(
+                    provider_calls=idx + 1,
+                    input_bytes=100 * (idx + 1),
+                    decision_api_calls=0,
+                ),
+            )
+            if packed
+            else None,
+        )
+        records.extend((dispatch, output))
+        batch_results.append(batch)
+    raw_payload, raw_digests = finalize_v6_fresh_analysis_result(
+        context,
+        batch_results,
+        assessments={},
+        legacy_settlement_plan_sha256=plan_digest,
+        legacy_settlement_covered_hunks=context.all_expected_hunk_ids,
+    )
+    raw_digests = (*raw_digests, f"{_POST_BATCH_CALLS}0")
+    if packed:
+        raw_digests = (*raw_digests, f"{_POST_BATCH_PRIMARY_CALLS}0")
+    hold = replace(
+        source_hold,
+        missing_evidence=(
+            *source_hold.missing_evidence,
+            result_persistence_witness(request, raw_payload, raw_digests),
+        ),
+    )
+    parts = ()
+    if oversized:
+        values = partition_evidence(
+            {"findings_payload": list(raw_payload)},
+            binding=_evidence_binding_for_request(request, pr_head_sha=HEAD_A),
+            item_count=1,
+        )
+        parts = tuple(
+            ResultPartRecord(
+                record_id=f"result-part:{suffix}:{idx:03d}",
+                operation_id=request.operation_id,
+                pr_head_sha=HEAD_A,
+                payload_sha256=canonical_sha256(raw_payload),
+                part_index=idx,
+                part_count=len(values),
+                part_sha256=canonical_sha256(value),
+                part_payload=value,
+            )
+            for idx, value in enumerate(values)
+        )
+    return SimpleNamespace(
+        request=request,
+        context=context,
+        owner=owner,
+        plan=plan,
+        hold=hold,
+        records=records,
+        raw_payload=raw_payload,
+        raw_digests=raw_digests,
+        parts=parts,
+    )
+
+
+def _rebuild(s, *parts, records=None, hold=None, context=None, outsider=None):
+    pr = _SimulatedPRSurface(head_sha=HEAD_A)
+    hold = hold or s.hold
+    evidence = (
+        s.owner,
+        s.plan,
+        *(s.records if records is None else records),
+        *parts,
+        hold,
+    )
+    for record in evidence:
+        pr.add_comment(format_v6_record_marker(record), is_app=record is not outsider)
+    collected = V6RecoveryEngine._collect_full_ledger(
+        SimpleNamespace(throttle_ledger=None),
+        [PaginatedRecord(c["id"], canonical_sha256(c), c) for c in pr.comments],
+        expected_app_id=s.request.expected_app_id,
+        expected_bot_login=s.request.expected_bot_login,
+        expected_bot_user_id=s.request.expected_bot_user_id,
+    )
+    return rebuild_result_persistence(
+        collected,
+        hold,
+        source_request=s.request,
+        source_plan=s.plan,
+        context=context or s.context,
+        owner_comment_id=pr.comments[0]["id"],
+        hold_comment_id=pr.comments[-1]["id"],
+    )
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_witness_rebuilds_exact_zero_finding_result(scenario, packed):  # noqa: F811
+    s = _source(scenario, packed=packed)
+    result = _rebuild(s)
+    assert result is not None
+    assert result.payload_sha256 == canonical_sha256(s.raw_payload)
+    assert result.findings_payload[0]["findings"] == []
+    assert result.findings_payload[0]["event"] == "COMMENT"
+    assert result.required_evidence_digests == (
+        *s.raw_digests,
+        *_input_binding_tags(s.request, pr_head_sha=HEAD_A),
+    )
+
+
+def test_legacy_partial_fragments_prove_only_a_complete_aggregate(scenario):  # noqa: F811
+    s = _source(scenario, oversized=True)
+    legacy_hold = replace(s.hold, missing_evidence=s.hold.missing_evidence[:1])
+    assert len(s.parts) > 1
+    result = _rebuild(s, s.parts[0], hold=legacy_hold)
+    assert result is not None
+    assert result.payload_sha256 == canonical_sha256(s.raw_payload)
+    assert _rebuild(s, hold=legacy_hold) is None
+    assert _rebuild(s, s.parts[0], hold=legacy_hold, records=s.records[:-1]) is None
+    assert (
+        _rebuild(s, replace(s.parts[0], payload_sha256="7" * 64), hold=legacy_hold)
+        is None
+    )
+    assert (
+        _rebuild(
+            s,
+            s.parts[0],
+            replace(s.parts[1], payload_sha256="7" * 64),
+            hold=legacy_hold,
+        )
+        is None
+    )
+    assert _rebuild(s, s.parts[0], hold=legacy_hold, outsider=s.parts[0]) is None
+
+
+def test_rejects_conflicts_unknown_spend_missing_hunks_and_untrusted_output(source):
+    s = source
+    assert _rebuild(s, records=s.records[:-1]) is None
+    assert _rebuild(s, records=(*s.records, s.records[-1])) is None
+    assert _rebuild(s, outsider=s.records[-1]) is None
+    assert (
+        _rebuild(s, records=(*s.records[:-1], replace(s.records[-1], attempt=2)))
+        is None
+    )
+    assert (
+        _rebuild(
+            s,
+            records=(
+                *s.records[:-1],
+                replace(s.records[-1], hunk_ids_reviewed=("other",)),
+            ),
+        )
+        is None
+    )
+    assert (
+        _rebuild(
+            s, context=replace(s.context, all_expected_hunk_ids=("h0", "h1", "h2"))
+        )
+        is None
+    )
+    assert _rebuild(s, context=replace(s.context, policy_digest="6" * 64)) is None
+    assert (
+        _rebuild(
+            s,
+            hold=replace(
+                s.hold,
+                missing_evidence=(
+                    *s.hold.missing_evidence[:1],
+                    "result_witness:v1:" + "0" * 64,
+                ),
+            ),
+        )
+        is None
+    )
+
+
+def test_ordinary_legacy_retains_real_blocking_finding(scenario):  # noqa: F811
+    s = _source(scenario, oversized=True, ordinary=True, with_finding=True)
+    legacy_hold = replace(s.hold, missing_evidence=s.hold.missing_evidence[:1])
+    result = _rebuild(s, s.parts[0], hold=legacy_hold)
+    assert result is not None
+    assert result.payload_sha256 == canonical_sha256(s.raw_payload)
+    assert result.findings_payload[0]["findings"][0]["blocking"] is True
+    assert result.findings_payload[0]["event"] == "COMMENT"
+
+
+def test_primary_accounting_cannot_be_reconstructed_from_calls_alone(scenario):  # noqa: F811
+    s = _source(scenario, packed=True)
+    invalid = replace(s.records[-1], accounting=None)
+    assert _rebuild(s, records=(*s.records[:-1], invalid)) is None
+
+
+def test_partitioned_batch_output_must_be_complete_and_authenticated(scenario):  # noqa: F811
+    s = _source(scenario, packed=True, with_finding=True)
+    dispatch, output, *remaining = s.records
+    binding = _evidence_binding_for_request(s.request, pr_head_sha=HEAD_A)
+    batch_value = {
+        "summary": output.summary,
+        "findings": [dict(f) for f in output.findings],
+    }
+    digest = canonical_sha256(batch_value)
+    partitions = partition_evidence(
+        batch_value, binding=binding, item_count=len(output.findings)
+    )
+    prefix = output.record_id.removeprefix("batch-output:").removesuffix(":1")
+    ids = tuple(f"batch-part:{prefix}:{i:03d}" for i in range(len(partitions)))
+    manifest = evidence_manifest(
+        batch_value,
+        binding=binding,
+        item_count=len(output.findings),
+        parts=partitions,
+        storage_ids=tuple(_partition_storage_id(i, rid) for i, rid in enumerate(ids)),
+    )
+    records = []
+    for i, (rid, part) in enumerate(zip(ids, partitions, strict=True)):
+        document = {**part, **({"_batch_manifest": manifest} if i == 0 else {})}
+        records.append(
+            ResultPartRecord(
+                record_id=rid,
+                operation_id=s.request.operation_id,
+                pr_head_sha=HEAD_A,
+                payload_sha256=digest,
+                part_index=i,
+                part_count=len(ids),
+                part_sha256=canonical_sha256(document),
+                part_payload=document,
+            )
+        )
+    packed = replace(
+        output, findings=(), summary=f"__partitioned__:{digest}:{len(ids)}"
+    )
+    assert _rebuild(s, records=(dispatch, *records, packed, *remaining)) is not None
+    assert _rebuild(s, records=(dispatch, packed, *remaining)) is None
+    assert (
+        _rebuild(
+            s, records=(dispatch, *records, packed, *remaining), outsider=records[0]
+        )
+        is None
+    )

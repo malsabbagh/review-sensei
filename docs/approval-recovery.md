@@ -255,6 +255,34 @@ unknown accounting and an existing coordinator `HOLD` follow writer recovery.
 A legacy partial marker records call counts but cannot prove that a response
 was accounted for. A maintainer pause continues until a maintainer resumes the PR.
 
+### Interrupted result publication
+
+A saved batch is not a published review. If the workflow reports
+`ambiguous_write_outcome` with `result_persistence` (and, on newer runs, a
+`result_witness:v1` digest), do not edit the hold, post an approval, or reset
+the coordinator. A timed-out comment POST is not proof that GitHub rejected it.
+
+On a caller containing the publication-recovery change, a maintainer can
+request **one** `@reviewsensei review remaining` on the unchanged head. When
+the prior writer can safely relinquish the slot, this checks the original
+result against its plan, the current inputs and the authenticated GitHub
+records. A complete original result can be reused. In supported cases, the complete
+set of saved batches can be reassembled **only** when the rebuilt result matches an
+authenticated commitment and the original accounting is known. This route
+requires explicit zero post-batch charges; unknown or nonzero charges stay on
+hold to avoid double-counting. Older multipart
+fragments can provide a payload commitment; a lone historical zero-findings
+batch is not one. Post-batch decisions and carried findings must not be guessed.
+
+A qualifying continuation stores a distinct checkpoint, retains the original
+review content, and enters normal native publication with zero new model calls.
+It does not change the verdict: a retained blocking finding still blocks.
+Only a matched native intent and completion receipt settle the predecessor.
+Existing holds for other effects remain. On missing original data, active
+ownership, changed policy/base/head, unknown calls or an uncertain second
+write, stop; repeated commands cannot supply the missing evidence. Source
+merge does not update a pinned Action or verify a historical pull request.
+
 With an accounted `v6_batch_unverified:<reason>` stop (for example
 `v6_batch_unverified:deadline_exceeded` or `v6_batch_unverified:invalid_provider_output`,
 excluding `v6_batch_unverified:unknown`), the batch stopped before producing verified

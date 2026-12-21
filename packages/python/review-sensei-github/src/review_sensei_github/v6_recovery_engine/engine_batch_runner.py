@@ -3452,6 +3452,8 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                 f"{_POST_BATCH_PRIMARY_CALLS}{deferred_primary_calls + verify_primary_calls}",
             )
         findings_tuple = tuple(dict(entry) for entry in raw_findings)
+        from .result_persistence_rebuild import result_persistence_witness
+
         persisted_collected = replace(
             collected,
             unresolved_results=unresolved_results,
@@ -3496,6 +3498,9 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                     blocker="ambiguous_write_outcome",
                     missing_evidence=(
                         f"result_persistence:{scoped_request.operation_id}:{context.head_sha}",
+                        result_persistence_witness(
+                            scoped_request, findings_tuple, raw_digests
+                        ),
                     ),
                     model_calls_started=calls_started_this_run,
                     operation_model_calls_total=(

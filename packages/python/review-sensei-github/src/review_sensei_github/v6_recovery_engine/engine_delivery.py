@@ -19,6 +19,7 @@ from ..v6_credential_matrix import (
     CredentialKind,
 )
 from ..v6_fresh_analysis import (
+    V6FreshAnalysisContext,
     V6FreshAnalysisError,
 )
 from ..v6_pagination import (
@@ -938,14 +939,20 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                     )
                 guard.ensure_not_stalled()
 
-            if request.slot_key is not None and request.expected_bot_login is not None:
+            from .result_persistence_flow import publication_owner_login
+
+            validated_owners: tuple[OwnerMarkerRecord, ...] = ()
+            lineage_login = request.expected_bot_login or publication_owner_login(
+                collected, request.expected_app_id
+            )
+            if request.slot_key is not None and lineage_login is not None:
                 try:
-                    validate_owner_lineage(
+                    validated_owners = validate_owner_lineage(
                         app_marker_comments,
                         slot_key=request.slot_key,
                         repository_id=request.repository_id,
                         pull_request=request.pull_request,
-                        app_login=request.expected_bot_login,
+                        app_login=lineage_login,
                         mac_verifier=request.mac_verifier,
                     )
                 except V6LedgerIntegrityError as exc:
@@ -963,6 +970,55 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 )
             )
             summary = reconcile_immutable_records(intents, receipts)
+            from .result_persistence_flow import (
+                PublicationReplay,
+                recover_publication_candidate,
+            )
+            from .result_persistence_recovery import settled_publication_recovery
+
+            replay: PublicationReplay | None = None
+            if request.recovered_publication_hold is not None:
+
+                def source_context(
+                    source_was_rescan: bool,
+                ) -> V6FreshAnalysisContext | None:
+                    loader = (
+                        request.fresh_analysis_context_loader_no_prior
+                        if source_was_rescan
+                        else request.fresh_analysis_context_loader
+                    )
+                    return loader() if loader is not None else None
+
+                if request.review_remaining and request.has_active_write_lease:
+                    for old_hold in holds:
+                        if (
+                            request.generation is None
+                            or old_hold.generation >= request.generation
+                            or old_hold.slot_key != request.slot_key
+                        ):
+                            continue
+                        candidate = recover_publication_candidate(
+                            collected,
+                            old_hold,
+                            request=request,
+                            validated_owners=validated_owners,
+                            load_context=source_context,
+                        )
+                        if (
+                            candidate is not None
+                            and candidate.fingerprint
+                            == request.recovered_publication_hold
+                        ):
+                            replay = candidate
+                            break
+                if replay is None:
+                    return self._finalize_hold(
+                        request=replace(request, emit_durable_hold_on_pr=False),
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        blocker="unresolved_durable_hold",
+                        missing_evidence=("original_publication_witness",),
+                    )
             unresolved_holds = [
                 h
                 for h in holds
@@ -976,7 +1032,17 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                     and request.generation is not None
                     and h.generation < request.generation
                     and (
-                        collected.prior_analysis_hold(
+                        (replay is not None and replay.hold == h)
+                        or (
+                            h.reason_code == "ambiguous_write_outcome"
+                            and settled_publication_recovery(
+                                collected,
+                                h,
+                                request=request,
+                                validated_owners=validated_owners,
+                            )
+                        )
+                        or collected.prior_analysis_hold(
                             h,
                             slot_key=request.slot_key,
                             # Bound superseding owners strictly before the currently admitted
@@ -1239,7 +1305,81 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
             result_manifests = collected.result_manifests
             effective_request = request
             validated: UnresolvedResultRecord | RecoveryHold
-            if (
+            if replay is not None:
+                # No provider entry in this branch. Record the original result under the
+                # authorized successor, never POST an uncertain predecessor record again.
+                effective_request = replay.request
+                existing = (
+                    any(
+                        r.operation_id == request.operation_id
+                        for r in unresolved_results
+                    )
+                    or any(
+                        m.operation_id == request.operation_id for m in result_manifests
+                    )
+                    or any(p.operation_id == request.operation_id for p in result_parts)
+                )
+                if not existing and existing_intent is None:
+                    if owner_cid is None:
+                        owner_cid = self._persist_owner_marker_if_needed(
+                            request=effective_request,
+                            guard=guard,
+                            prior_hint=prior_hint,
+                            existing_owners=owners,
+                            comment_ids_by_record_id=comment_ids_by_record_id,
+                        )
+                    try:
+                        (
+                            unresolved_results,
+                            result_parts,
+                            result_manifests,
+                            comment_ids_by_record_id,
+                        ) = self._persist_initial_result(
+                            request=effective_request,
+                            guard=guard,
+                            prior_hint=prior_hint,
+                            collected=collected,
+                            findings_tuple=tuple(
+                                dict(row) for row in replay.result.findings_payload
+                            ),
+                            raw_digests=replay.result.required_evidence_digests,
+                            recovered_from=replay.hold,
+                        )
+                    except (
+                        _AmbiguousWriteOutcomeError,
+                        TimeoutError,
+                        ConnectionError,
+                        GitHubHTTPTransientError,
+                    ):
+                        return self._finalize_hold(
+                            request=effective_request,
+                            guard=guard,
+                            prior_hint=prior_hint,
+                            blocker="ambiguous_write_outcome",
+                            missing_evidence=(
+                                f"publication_recovery_checkpoint:{replay.hold.record_id}",
+                            ),
+                        )
+                validated = self._validate_pr_resident_result(
+                    request=effective_request,
+                    unresolved_results=unresolved_results,
+                    result_parts=result_parts,
+                    result_manifests=result_manifests,
+                    comment_ids_by_record_id=comment_ids_by_record_id,
+                )
+                if isinstance(validated, UnresolvedResultRecord) and (
+                    validated.payload_sha256 != replay.result.payload_sha256
+                    or validated.required_evidence_digests
+                    != replay.result.required_evidence_digests
+                ):
+                    return self._finalize_hold(
+                        request=effective_request,
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        blocker="unresolved_durable_hold",
+                        missing_evidence=("successor_publication_result_mismatch",),
+                    )
+            elif (
                 existing_intent is None
                 and request.operation_id not in summary.completed_operations
                 and request.fresh_analysis_context_loader is not None
