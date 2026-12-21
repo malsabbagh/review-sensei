@@ -373,6 +373,7 @@ class BootstrapContracts(unittest.TestCase):
         for missing in (
             "operations.py",
             "operation_state.py",
+            "v6_operations.py",
             "lifecycle.py",
             "test_v6_installed_recovery.py",
         ):
@@ -471,6 +472,12 @@ class BootstrapContracts(unittest.TestCase):
         review = operation_fixture(tests, ("operations",), "current-lifecycle")
         self.assertNotIn("published_cli/operation_state.py", review)
         self.assertNotIn("github/test_v6_installed_recovery.py", review)
+        state = operation_fixture(tests, ("operation_state",), "current-lifecycle")
+        self.assertNotIn("published_cli/operations.py", state)
+        self.assertIn("published_cli/operation_state.py", state)
+        for shared in ("published_cli/v6_operations.py", "published_cli/lifecycle.py"):
+            self.assertIn(shared, state)
+            self.assertIn(shared, review)
         historical = operation_fixture(
             tests, HISTORICAL_SUITES, "historical-regression"
         )

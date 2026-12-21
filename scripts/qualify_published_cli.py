@@ -116,7 +116,7 @@ def operation_fixture(tests, suites, mode):
                 "__init__.py",
                 "github/__init__.py",
                 "packaging_guard.py",
-                "published_cli/operations.py",
+                "published_cli/v6_operations.py",
                 "published_cli/lifecycle.py",
                 "github/test_v6_installed_provider_matrix.py",
                 "github/test_v6_operation_provider_routes.py",
@@ -577,6 +577,47 @@ def main():
     )
 
 
+def run_installed_suite(
+    python, root, env, name, version, github_version, *, mode, wheel_source
+):
+    """Run one installed suite and retain its diagnostics even without a receipt."""
+    scripts = SOURCE_ROOT / "tests/published_cli"
+    destination = root / name
+    command = [
+        str(python),
+        str(scripts / suite_script(name, mode)),
+        "--expected-version",
+        version,
+        "--report",
+        str(destination),
+    ]
+    command += deadline_suite_options(name, wheel_source=wheel_source)
+    if name in HOSTED_SUITES:
+        command += ["--expected-github-version", github_version]
+    try:
+        proc = subprocess.run(
+            command, cwd=root, env=env, capture_output=True, timeout=300
+        )
+        code, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired as error:
+        code, stdout, stderr = (
+            "TIMEOUT",
+            error.stdout or b"",
+            error.stderr or b"",
+        )
+    (root / (name + ".stdout.txt")).write_bytes(stdout)
+    (root / (name + ".stderr.txt")).write_bytes(stderr)
+    if code != 0:
+        print(
+            f"{name} exited {code}. See {name}.stderr.txt and {name}/results.json if written.",
+            file=sys.stderr,
+            flush=True,
+        )
+    return summarize_suite(
+        name, code, destination / "results.json", version, github_version, mode=mode
+    )
+
+
 def qualify_installed(
     output,
     version=None,
@@ -736,45 +777,16 @@ def qualify_installed(
                     "installed v6 wheel digests differ from the source build"
                 )
         for name in suites:
-            destination = root / name
-            command = [
-                str(python),
-                str(scripts / suite_script(name, mode)),
-                "--expected-version",
-                version,
-                "--report",
-                str(destination),
-            ]
-            command += deadline_suite_options(name, wheel_source=wheel_source)
-            if name in HOSTED_SUITES:
-                command += ["--expected-github-version", github_version]
-            try:
-                proc = subprocess.run(
-                    command, cwd=root, env=env, capture_output=True, timeout=300
-                )
-                code, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
-            except subprocess.TimeoutExpired as error:
-                code, stdout, stderr = (
-                    "TIMEOUT",
-                    error.stdout or b"",
-                    error.stderr or b"",
-                )
-            (root / (name + ".stdout.txt")).write_bytes(stdout)
-            (root / (name + ".stderr.txt")).write_bytes(stderr)
-            if code != 0:
-                print(
-                    f"{name} exited {code}. See {name}.stderr.txt and {name}/results.json if written.",
-                    file=sys.stderr,
-                    flush=True,
-                )
             report["suites"].append(
-                summarize_suite(
+                run_installed_suite(
+                    python,
+                    root,
+                    env,
                     name,
-                    code,
-                    destination / "results.json",
                     version,
                     github_version,
                     mode=mode,
+                    wheel_source=wheel_source,
                 )
             )
         if report["operation_fixture"] != operation_fixture(

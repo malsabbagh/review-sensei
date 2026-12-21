@@ -3,7 +3,7 @@
 
 import sys
 
-from operations import run
+from v6_operations import run
 
 if __name__ == "__main__":
     sys.exit(run("operation_state"))
