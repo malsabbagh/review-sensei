@@ -11,6 +11,7 @@ Process: `docs/process/adr-process.md`
 
 | ADR | Status | Decision | Related issue | Notes |
 | --- | --- | --- | --- | --- |
+| [0154](0154-maintainer-triggered-fork-pr-reviews.md) | Proposed | Permit maintainer-triggered v6 fork PR reviews on the default branch | Hosted v6 fork PRs | No `pull_request_target`, no head execution, live maintainer auth, fork base/deleted forks rejected |
 | [0153](0153-recover-verified-publication.md) | Proposed | Recover a demonstrably identical staged review under a newly fenced continuation | Hosted v6 publication | No funding, duplicate native write, or transfer of approval |
 | [0152](0152-review-protocol.md) | Proposed | Bind Review projections to original native evidence | [#681](https://github.com/malsabbagh/review-sensei/issues/681) | Offline catalog and trust boundaries; no live settlement |
 | [0151](0151-approval-only-review-retry.md) | Proposed | Retry one failed review after exact-head App approval | [#747](https://github.com/malsabbagh/review-sensei/pull/747) | Source repository only; no inference on the automated retry |

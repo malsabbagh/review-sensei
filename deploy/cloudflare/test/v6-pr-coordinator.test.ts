@@ -162,6 +162,8 @@ class FakeV6Provider implements V6ProviderAdapter {
   mintedPermissionsHistory: Array<Record<string, "read" | "write">> = [];
   commentCreatedAtMs = new Map<number, number>();
   botLogin = "reviewsensei[bot]";
+  maintainerActorResult: boolean | Error = true;
+  verifyReadOnlyRescanResult = true;
   mintQueue: Array<() => Promise<{ token: string; permissions: Record<string, string>; expiresAt: string; expiresAtMs: number }>> = [];
   revokeQueue: Array<(token: string) => Promise<RevocationResult>> = [];
   prReadHook: ((pr: number) => Promise<void>) | undefined;
@@ -203,6 +205,17 @@ class FakeV6Provider implements V6ProviderAdapter {
 
   async appBotLogin(): Promise<string> {
     return this.botLogin;
+  }
+
+  async verifyMaintainerActor(): Promise<boolean> {
+    if (this.maintainerActorResult instanceof Error) {
+      throw this.maintainerActorResult;
+    }
+    return this.maintainerActorResult;
+  }
+
+  async verifyReadOnlyRescan(): Promise<boolean> {
+    return this.verifyReadOnlyRescanResult;
   }
 
   async installationFor(): Promise<number | null> {
@@ -8774,5 +8787,170 @@ describe("v6 resumable Gate 2 reconciliation", () => {
       expect(sameGenOwner.status).toBe(409);
       expect((await store.getSlot(slotKey42))?.state).toBe("HOLD");
     }
+  });
+});
+
+describe("v6 maintainer-triggered fork PR reviews", () => {
+  it("allows fork PR acquire, status, and rescan claim only for maintainer default-branch triggers", async () => {
+    const { env, engine, provider, store, slotKey42 } = createHarness();
+    provider.prBindings.set(42, {
+      head_sha: HEAD_SHA_1,
+      base_repo_id: 987654321,
+      state: "open",
+      head_repo_id: 555555,
+      is_fork_pr: true,
+    });
+    provider.registerOidc(
+      "oidc-comment-main",
+      makeClaims({
+        event_name: "issue_comment",
+        ref: "refs/heads/main",
+        workflow_ref: `${PILOT_REPO}/.github/workflows/caller.yml@refs/heads/main`,
+        run_id: "20001",
+      }),
+    );
+    provider.registerOidc(
+      "oidc-dispatch-main",
+      makeClaims({
+        event_name: "workflow_dispatch",
+        ref: "refs/heads/main",
+        workflow_ref: `${PILOT_REPO}/.github/workflows/caller.yml@refs/heads/main`,
+        run_id: "20002",
+      }),
+    );
+    provider.registerOidc(
+      "oidc-comment-nondefault",
+      makeClaims({
+        event_name: "issue_comment",
+        ref: "refs/heads/other",
+        workflow_ref: `${PILOT_REPO}/.github/workflows/caller.yml@refs/heads/other`,
+        run_id: "20003",
+      }),
+    );
+    provider.registerOidc(
+      "oidc-inline-fork",
+      makeClaims({
+        event_name: "pull_request_review_comment",
+        ref: "refs/pull/42/merge",
+        workflow_ref: `${PILOT_REPO}/.github/workflows/caller.yml@refs/pull/42/merge`,
+        run_id: "20004",
+      }),
+    );
+
+    // Non-maintainer denied with 0 mints.
+    provider.maintainerActorResult = false;
+    const nonMaintainer = await engine.handleAcquire(env, {
+      oidc_token: "oidc-comment-main",
+      pull_request: 42,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+    });
+    expect(nonMaintainer.status).toBe(403);
+    expect(nonMaintainer.body.diagnostic).toMatchObject({ code: "v6_lease_unauthorized_tuple" });
+
+    // Permission lookup error fails closed with 0 mints.
+    provider.maintainerActorResult = new Error("github_actor_permission_invalid");
+    const lookupError = await engine.handleAcquire(env, {
+      oidc_token: "oidc-dispatch-main",
+      pull_request: 42,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+    });
+    expect(lookupError.status).toBe(403);
+    expect(lookupError.body.diagnostic).toMatchObject({ code: "v6_lease_unauthorized_tuple" });
+
+    provider.maintainerActorResult = true;
+
+    // Non-default branch ref denied.
+    const nonDefault = await engine.handleAcquire(env, {
+      oidc_token: "oidc-comment-nondefault",
+      pull_request: 42,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+    });
+    expect(nonDefault.status).toBe(403);
+
+    // Inline pull_request_review_comment denied even for maintainer.
+    const inlineFork = await engine.handleAcquire(env, {
+      oidc_token: "oidc-inline-fork",
+      pull_request: 42,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+    });
+    expect(inlineFork.status).toBe(403);
+    expect(provider.calls.mints).toBe(0);
+
+    // Base repo itself is a fork -> still denied even on maintainer issue_comment/workflow_dispatch.
+    provider.repoInfo = { id: 987654321, fork: true, default_branch: "main" };
+    const forkBase = await engine.handleAcquire(env, {
+      oidc_token: "oidc-comment-main",
+      pull_request: 42,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+    });
+    expect(forkBase.status).toBe(403);
+    expect(provider.calls.mints).toBe(0);
+    provider.repoInfo = { id: 987654321, fork: false, default_branch: "main" };
+
+    // Maintainer status check with analysis_head_sha allowed on issue_comment and workflow_dispatch.
+    for (const token of ["oidc-comment-main", "oidc-dispatch-main"]) {
+      const statusOk = await engine.handleStatus(env, {
+        oidc_token: token,
+        pull_request: 42,
+        slot_key: slotKey42,
+        analysis_head_sha: HEAD_SHA_1,
+      });
+      expect(statusOk.status).toBe(200);
+      expect(statusOk.body.analysis_head_sha).toBe(HEAD_SHA_1);
+    }
+
+    // Maintainer issue_comment acquire with write scope succeeds on a fresh fork PR slot.
+    const acquired = await engine.handleAcquire(env, {
+      oidc_token: "oidc-comment-main",
+      pull_request: 42,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+    });
+    expect(acquired.status, JSON.stringify(acquired.body)).toBe(200);
+    expect(provider.calls.mints).toBe(1);
+
+    const releaseRes = await engine.handleRelease(env, {
+      oidc_token: "oidc-comment-main",
+      slot_key: slotKey42,
+      generation: acquired.body.generation,
+      lease_epoch: acquired.body.lease_epoch,
+      reservation_id: acquired.body.reservation_id,
+    });
+    expect(releaseRes.status, JSON.stringify(releaseRes.body)).toBe(200);
+    const curSlot = await store.getSlot(slotKey42);
+    await store.putSlot({
+      ...curSlot!,
+      state: "HOLD",
+      last_reason_code: "v6_lease_hold",
+      owner_head_sha: HEAD_SHA_1,
+      token_cleared: true,
+      encrypted_escrow: null,
+    });
+
+    // Maintainer issue_comment rescan claim succeeds on a held fork PR slot.
+    const rescanOidc = provider.registerOidc(
+      "oidc-comment-rescan",
+      makeClaims({
+        event_name: "issue_comment",
+        ref: "refs/heads/main",
+        workflow_ref: `${PILOT_REPO}/.github/workflows/caller.yml@refs/heads/main`,
+        run_id: "20005",
+      }),
+    );
+    const rescanClaim = await engine.handleClaimAnalysis(env, {
+      oidc_token: rescanOidc,
+      slot_key: slotKey42,
+      generation: curSlot!.generation,
+      lease_epoch: curSlot!.lease_epoch,
+      head_sha: HEAD_SHA_1,
+      rescan_comment_id: 5001,
+    });
+    expect(rescanClaim.status, `${JSON.stringify(curSlot)} -> ${JSON.stringify(rescanClaim.body)}`).toBe(200);
+    expect(rescanClaim.body).toMatchObject({ claimed: true, analysis_run_id: "20005" });
   });
 });

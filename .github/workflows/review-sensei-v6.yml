@@ -6,7 +6,9 @@ name: ReviewSensei v6 runner
 # Security & isolation invariants:
 #  * Read-only GITHUB_TOKEN scopes plus id-token: write only.
 #  * Never checks out pull-request head code, actions, or config in the write job.
-#  * Rejects fork-controlled pull requests before any OIDC/coordinator call.
+#  * Rejects automatic/inline fork pull requests before any OIDC/coordinator call;
+#    maintainer-triggered issue_comment/workflow_dispatch on the default branch
+#    may target fork PR heads without checking out or executing PR-head code.
 #  * Pins every third-party Action to an exact 40-hex commit SHA + release tag.
 on:
   workflow_call:
@@ -134,7 +136,10 @@ jobs:
           REVIEWSENSEI_MODEL: ${{ vars.REVIEWSENSEI_MODEL }}
         run: |
           set -euo pipefail
-          [[ -z "$HEAD_REPOSITORY" || "$HEAD_REPOSITORY" == "$GITHUB_REPOSITORY" ]]
+          if [[ -n "$HEAD_REPOSITORY" && "$HEAD_REPOSITORY" != "$GITHUB_REPOSITORY" ]]; then
+            [[ "$EVENT_KIND" == "workflow_dispatch" || "$EVENT_KIND" == "issue_comment" ]]
+            [[ "$HEAD_REPOSITORY" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]
+          fi
           export POLICY_ROOT="$GITHUB_WORKSPACE/trusted-policy"
           policy="$(git -C "$POLICY_ROOT" rev-parse HEAD)"
           [[ "$policy" =~ ^[0-9a-f]{40}$ ]]
@@ -196,8 +201,14 @@ jobs:
             exit 1
           fi
           if [[ -n "$HEAD_REPOSITORY" && "$HEAD_REPOSITORY" != "$REPOSITORY" ]]; then
-            echo '::error::v6 pilot refuses fork/untrusted head repository execution in write job' >&2
-            exit 1
+            if [[ "$EVENT_KIND" != "workflow_dispatch" && "$EVENT_KIND" != "issue_comment" ]]; then
+              echo '::error::v6 pilot refuses fork/untrusted head repository execution in write job' >&2
+              exit 1
+            fi
+            if [[ ! "$HEAD_REPOSITORY" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+              echo '::error::head_repository input is invalid' >&2
+              exit 1
+            fi
           fi
           if [[ ! "$REPOSITORY_ID" =~ ^[1-9][0-9]*$ ]]; then
             echo '::error::repository_id must be a positive decimal integer' >&2

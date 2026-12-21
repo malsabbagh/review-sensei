@@ -56,7 +56,11 @@ With a completed v6 review, `@reviewsensei verify` checks its delivery receipt,
 base commit, trusted policy and configuration before applying the current head's
 maintainer decisions. A changed base, policy or configuration starts fresh
 verification. Missing evidence withholds approval. Fresh verification can start
-model calls. The workflow outcome
+model calls. For an open, non-draft fork PR targeting a non-fork base
+repository, automatic `pull_request` reviews are skipped, so a maintainer
+(`admin`, `maintain`, or `write`) triggers review from the default branch using
+`@reviewsensei rescan commit <40-hex-sha>` or `workflow_dispatch` (ADR 0154).
+The workflow outcome
 reports the review check in `check_conclusion`, a confirmed native approval in
 `approval_review_id`, and withheld or uncertain finalization in
 `post_delivery_diagnostics` and the Actions step summary.

@@ -1255,26 +1255,101 @@ class InstalledWorkflowTests(unittest.TestCase):
         self.assertEqual(result["status"], "hold", result)
         self.assertEqual(len(self.writes), 1)
 
-    def test_fork_manual_and_inline_refused_before_coordinator(self):
-        events = {
+    def test_fork_auto_inline_non_maintainer_and_deleted_fork_refused(self):
+        same_repo_events = {
             kind: self.event(kind)
-            for kind in (
-                "workflow_dispatch",
-                "issue_comment",
-                "pull_request_review_comment",
-            )
+            for kind in ("pull_request", "pull_request_review_comment")
         }
-        self.pull["head"]["repo"] = {**self.repo, "id": 99, "fork": True}
-        for kind, event in events.items():
+        fork_repo = {
+            **self.repo,
+            "id": 99,
+            "full_name": "external/widgets",
+            "fork": True,
+        }
+        self.pull["head"]["repo"] = fork_repo
+        for kind, event in same_repo_events.items():
             with (
-                self.subTest(kind=kind),
+                self.subTest(live_fork=kind),
                 self.assertRaisesRegex(
                     ReviewInputError, "v6_untrusted_head_repository"
                 ),
             ):
                 self.invoke(kind, event)
+        for kind in ("pull_request", "pull_request_review_comment"):
+            with (
+                self.subTest(payload_fork=kind),
+                self.assertRaisesRegex(ReviewInputError, "v6_event_binding_invalid"),
+            ):
+                self.invoke(kind, self.event(kind))
+
+        orig_get = self.get
+
+        def read_only_get(method, path, *, token):
+            if path.endswith("/collaborators/maintainer/permission"):
+                return 200, {"permission": "read", "user": self.actor}
+            return orig_get(method, path, token=token)
+
+        self.http.request = Mock(side_effect=read_only_get)
+        for kind in ("workflow_dispatch", "issue_comment"):
+            with (
+                self.subTest(non_maintainer=kind),
+                self.assertRaisesRegex(
+                    ReviewInputError, "v6_rescan_permission_unverified"
+                ),
+            ):
+                self.invoke(kind, self.event(kind))
+
+        self.http.request = Mock(side_effect=self.get)
+        self.pull["head"]["repo"] = None
+        for kind in ("workflow_dispatch", "issue_comment"):
+            with (
+                self.subTest(deleted_fork=kind),
+                self.assertRaisesRegex(
+                    ReviewInputError, "v6_untrusted_head_repository"
+                ),
+            ):
+                self.invoke(kind, self.event(kind))
         self.provider.complete.assert_not_called()
         self.assertEqual(self.pr.comments, [])
+
+    def test_fork_maintainer_issue_comment_mention_and_rescan_allowed(self):
+        self.pull["head"]["repo"] = {
+            **self.repo,
+            "id": 99,
+            "full_name": "external/widgets",
+            "fork": True,
+        }
+        self.check_mention("issue_comment")
+
+    def test_fork_maintainer_workflow_dispatch_head_repository_binding(self):
+        self.pull["head"]["repo"] = {
+            **self.repo,
+            "id": 99,
+            "full_name": "external/widgets",
+            "fork": True,
+        }
+        for head_repo in ("", "external/widgets"):
+            event = self.event("workflow_dispatch")
+            event["inputs"]["head_repository"] = head_repo
+            with self.subTest(head_repository=head_repo):
+                output = self.invoke(
+                    "workflow_dispatch",
+                    event,
+                    plan=True,
+                    env_overrides={"HEAD_REPOSITORY": head_repo},
+                )
+                self.assertIn("enabled=true", output)
+                self.assertIn(f"head_sha={HEAD_A}", output)
+
+        mismatched = self.event("workflow_dispatch")
+        mismatched["inputs"]["head_repository"] = "other/widgets"
+        with self.assertRaisesRegex(ReviewInputError, "v6_dispatch_binding_invalid"):
+            self.invoke(
+                "workflow_dispatch",
+                mismatched,
+                plan=True,
+                env_overrides={"HEAD_REPOSITORY": "other/widgets"},
+            )
 
     def test_missing_edited_cross_pr_bot_and_wrong_root_fail_closed(self):
         for key, value in [
