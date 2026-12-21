@@ -78,6 +78,10 @@ jobs:
           python -m pip install -r requirements/ci.txt
           python -m pip install -e .
           python -m pip install -e packages/python/review-sensei-github --no-deps
+      # Checkout pytest shards exclude tests/published_cli. New methods in
+      # tests/github can change the installed inventory on any pull request.
+      - name: Check published CLI fixtures and receipt inventory
+        run: python -m unittest tests.published_cli.test_bootstrap
       - name: Format check
         run: python -m ruff format --check setup.py src tests scripts packages/python/review-sensei-github
       - name: Lint check

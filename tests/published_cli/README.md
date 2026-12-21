@@ -42,7 +42,16 @@ routing, authorization, single-writer ownership, interruption and resume.
 `operation_state.py` exercises durable publication and independent verification.
 It starts fresh fixtures with only serialized remote state, checks the actual
 provider request count and asserts the native verdict or a hold for each case.
+It also exercises `issue_comment` through `v6-run` for the 32 KiB human
+reply boundary and verifies native reply receipts during replay and recovery.
 See [the installed operation contracts](../../docs/validation/published-consumer-run-paths.md).
+
+Each current operation suite runs in its own isolated Python process with
+socket connections blocked. Before discovery, it checks pip's installation
+receipt and compares the installed bytes to both wheels, except for the
+pip-generated RECORD. The suite records each package's product file count.
+The reply cases load the registered `review-sensei-github` console entry
+point and pass it the real `v6-run` arguments with synthetic transports.
 
 The launcher records SHA-256 digests for the selected operation fixtures only.
 It runs current operation suites in a separate tree containing only those
@@ -51,6 +60,11 @@ The four-suite source lane excludes both operation suites. The pinned historical
 regression retains its original five suites and old hosted fixtures. A passing
 current receipt must identify both exact versions and every declared test
 method in order. A skip, missing method, duplicate or partial run fails.
+Required checkout CI runs `python -m unittest tests.published_cli.test_bootstrap`
+because the ordinary pytest shards exclude this directory. When adding a
+method to a selected class, update the tested totals and the published
+operation contract table together. A newer contract can expose a real failure
+in an earlier wheel. Keep that failure visible.
 A bootstrap exception leaves the counts unknown and its traceback in the
 suite stderr file. The stable workflow retains available receipts and stderr
 on failure without allowing canary verification to proceed.
@@ -86,7 +100,7 @@ Cases test numeric/type limits, canonical config precedence, diff admission,
 chunking and cumulative calls, normalized output, retry/correction, persistence
 replay, CLI help/version, and coverage safety. Nine very large packing cases are
 available with `qualify.py --large-total-work`; they are excluded from this bounded
-default lane. Native/npm packages, injected GitHub reply regression suites, real
+default lane. Native/npm packages, additional checkout-only reply reassessment and race tests, real
 provider quality and all combinatorial interactions need separate evidence.
 
 The lifecycle inventory also loads `test_provider_common_flow_contract`: one

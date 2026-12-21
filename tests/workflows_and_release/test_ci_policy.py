@@ -447,6 +447,22 @@ class ActionPinPolicyTests(unittest.TestCase):
                 self.assertEqual(jobs[aggregate]["needs"], expected_needs)
                 self.assertEqual(jobs[aggregate]["if"], "${{ !cancelled() }}")
 
+    def test_regular_ci_checks_the_published_cli_inventory(self):
+        import yaml
+
+        workflow = Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml"
+        jobs = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]
+        self.assertIn("static-quality", jobs["required-checks"]["needs"])
+        command = "python -m unittest tests.published_cli.test_bootstrap"
+        steps = [
+            step
+            for step in jobs["static-quality"]["steps"]
+            if step.get("run", "").strip() == command
+        ]
+        self.assertEqual(len(steps), 1)
+        self.assertNotIn("if", steps[0])
+        self.assertNotIn("continue-on-error", steps[0])
+
     def test_compatibility_matrix_and_pytest_xdist_gates(self):
         import yaml
 
