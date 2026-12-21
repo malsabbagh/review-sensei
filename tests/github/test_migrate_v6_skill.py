@@ -488,28 +488,32 @@ class MigrateRepoToV6Tests(unittest.TestCase):
         payload = json.dumps(
             [
                 {
-                    "nameWithOwner": self.mod.SELF_REPOSITORY,
-                    "defaultBranchRef": {"name": "main"},
-                    "isArchived": False,
-                    "isFork": False,
+                    "id": 1,
+                    "full_name": self.mod.SELF_REPOSITORY,
+                    "default_branch": "main",
+                    "archived": False,
+                    "fork": False,
                 },
                 {
-                    "nameWithOwner": "acme/archived",
-                    "defaultBranchRef": {"name": "main"},
-                    "isArchived": True,
-                    "isFork": False,
+                    "id": 2,
+                    "full_name": "acme/archived",
+                    "default_branch": "main",
+                    "archived": True,
+                    "fork": False,
                 },
                 {
-                    "nameWithOwner": "acme/forked",
-                    "defaultBranchRef": {"name": "main"},
-                    "isArchived": False,
-                    "isFork": True,
+                    "id": 3,
+                    "full_name": "acme/forked",
+                    "default_branch": "main",
+                    "archived": False,
+                    "fork": True,
                 },
                 {
-                    "nameWithOwner": "acme/active",
-                    "defaultBranchRef": {"name": "master"},
-                    "isArchived": False,
-                    "isFork": False,
+                    "id": 4,
+                    "full_name": "acme/active",
+                    "default_branch": "master",
+                    "archived": False,
+                    "fork": False,
                 },
             ]
         )
@@ -523,6 +527,352 @@ class MigrateRepoToV6Tests(unittest.TestCase):
             [t.slug for t in included],
             [self.mod.SELF_REPOSITORY, "acme/active"],
         )
+
+    def test_paginated_discovery_0_100_101_multipage_dedup_and_page_failure(
+        self,
+    ) -> None:
+        def make_row(
+            idx: int,
+            *,
+            archived: bool = False,
+            fork: bool = False,
+            branch: str = "main",
+            slug: str | None = None,
+        ) -> dict:
+            return {
+                "id": idx,
+                "full_name": slug or f"acme/repo-{idx:03d}",
+                "default_branch": branch,
+                "archived": archived,
+                "fork": fork,
+            }
+
+        for total in (0, 100, 101, 205):
+            with self.subTest(total=total):
+                rows = [make_row(i) for i in range(1, total + 1)]
+
+                def fake_pages(args, *, cwd=None, check=True, _rows=rows):
+                    self.assertEqual(args[:2], ["gh", "api"])
+                    path = args[2]
+                    page = int(path.split("&page=")[1].split("&")[0])
+                    start = (page - 1) * 100
+                    chunk = _rows[start : start + 100]
+                    return _proc(args, stdout=json.dumps(chunk))
+
+                with mock.patch.object(self.mod, "_run", side_effect=fake_pages):
+                    summary = self.mod._discover_owner_repos_paginated(
+                        "acme", include_self=False
+                    )
+                self.assertEqual(len(summary.targets), total)
+                self.assertEqual(summary.total_visible, total)
+
+        # Filtered entries on page 1 + repeated entry across pages + missing branch + org->user fallback.
+        page1 = (
+            [make_row(1, archived=True), make_row(2, fork=True)]
+            + [make_row(3, slug=self.mod.SELF_REPOSITORY)]
+            + [make_row(4, branch="")]
+            + [make_row(i) for i in range(5, 101)]
+        )
+        page2 = [make_row(5), make_row(101)]  # id=5 repeated from page 1
+
+        def fake_user_fallback(args, *, cwd=None, check=True):
+            path = args[2]
+            if path.startswith("orgs/"):
+                return _proc(args, returncode=1, stderr="Not Found (HTTP 404)")
+            if "page=1&" in path:
+                return _proc(args, stdout=json.dumps(page1))
+            if "page=2&" in path:
+                return _proc(args, stdout=json.dumps(page2))
+            self.fail(f"unexpected page: {path}")
+
+        with mock.patch.object(self.mod, "_run", side_effect=fake_user_fallback):
+            summary = self.mod._discover_owner_repos_paginated(
+                "alice", include_self=False
+            )
+        self.assertEqual(summary.pages_fetched, 2)
+        self.assertEqual(summary.duplicates_removed, 1)
+        self.assertEqual(summary.excluded_archived, 1)
+        self.assertEqual(summary.excluded_forks, 1)
+        self.assertEqual(summary.excluded_self, 1)
+        self.assertEqual(summary.excluded_missing_branch, 1)
+        self.assertEqual(len(summary.targets), 97)  # 5..100 (96) + 101 (1)
+
+        # Page 2 failure must abort discovery and exit 1 without applying.
+        def fake_page2_fail(args, *, cwd=None, check=True):
+            if "&page=1&" in args[2]:
+                return _proc(
+                    args, stdout=json.dumps([make_row(i) for i in range(1, 101)])
+                )
+            return _proc(args, returncode=1, stderr="HTTP 500 Server Error")
+
+        with (
+            mock.patch.object(self.mod, "_run", side_effect=fake_page2_fail),
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            rc = self.mod.main(["--scan-owner", "acme", "--apply", "--json"])
+        self.assertEqual(rc, 1)
+        self.assertIn("incomplete discovery", err.getvalue())
+
+    def test_preview_bound_apply_blocks_new_repo_changed_branch_and_existing_pr(
+        self,
+    ) -> None:
+        predecessor = (
+            (ROOT / "examples/github-actions/review-sensei-review.yml")
+            .read_bytes()
+            .decode("utf-8")
+        )
+        callee = (
+            (ROOT / self.mod.CONTRACT["workflow_path"]).read_bytes().decode("utf-8")
+        )
+        tag, source = "a" * 40, "b" * 40
+
+        with tempfile.TemporaryDirectory() as tmp:
+            preview_path = Path(tmp) / "preview.json"
+
+            # Phase 1: dry-run preview sees acme/ok (main), acme/moved (main), acme/has-pr (main).
+            phase = {"mode": "preview"}
+            mutations: list[str] = []
+
+            def fake_run(args, *, cwd=None, check=True):
+                if args[:2] == ["gh", "api"]:
+                    path = args[2]
+                    if path.startswith("orgs/acme/repos"):
+                        if "page=1" not in path:
+                            return _proc(args, stdout="[]")
+                        rows = [
+                            {
+                                "id": 10,
+                                "full_name": "acme/ok",
+                                "default_branch": "main",
+                                "archived": False,
+                                "fork": False,
+                            },
+                            {
+                                "id": 11,
+                                "full_name": "acme/moved",
+                                "default_branch": (
+                                    "main" if phase["mode"] == "preview" else "trunk"
+                                ),
+                                "archived": False,
+                                "fork": False,
+                            },
+                            {
+                                "id": 12,
+                                "full_name": "acme/has-pr",
+                                "default_branch": "main",
+                                "archived": False,
+                                "fork": False,
+                            },
+                        ]
+                        if phase["mode"] == "apply":
+                            rows.append(
+                                {
+                                    "id": 13,
+                                    "full_name": "acme/new-repo",
+                                    "default_branch": "main",
+                                    "archived": False,
+                                    "fork": False,
+                                }
+                            )
+                        return _proc(args, stdout=json.dumps(rows))
+                    if path == "repos/malsabbagh/review-sensei/git/ref/tags/v6-stable":
+                        return _proc(
+                            args,
+                            stdout=json.dumps(
+                                {
+                                    "ref": "refs/tags/v6-stable",
+                                    "object": {"type": "tag", "sha": tag},
+                                }
+                            ),
+                        )
+                    if path == "repos/malsabbagh/review-sensei/git/tags/" + tag:
+                        return _proc(
+                            args,
+                            stdout=json.dumps(
+                                {
+                                    "sha": tag,
+                                    "tag": "v6-stable",
+                                    "verification": {"verified": True},
+                                    "object": {"type": "commit", "sha": source},
+                                }
+                            ),
+                        )
+                    if (
+                        path
+                        == "repos/malsabbagh/review-sensei/contents/"
+                        + self.mod.CONTRACT["workflow_path"]
+                        + "?ref="
+                        + source
+                    ):
+                        return _proc(args, stdout=_b64(callee))
+                    if f"/contents/{self.mod.WORKFLOW_PATH}" in path:
+                        return _proc(args, stdout=_b64(predecessor))
+                    if f"/contents/{self.mod.CONFIG_PATH}" in path:
+                        return _proc(args, stdout=_b64("schema: 1\n"))
+                    return _proc(args, returncode=1, stderr="Not Found (HTTP 404)")
+                if args[:3] == ["gh", "pr", "list"]:
+                    repo = args[args.index("--repo") + 1]
+                    if repo == "acme/has-pr" and phase["mode"] == "apply":
+                        return _proc(
+                            args, stdout="https://github.com/acme/has-pr/pull/5\n"
+                        )
+                    return _proc(args, stdout="")
+                if args[:2] == ["git", "config"]:
+                    return _proc(args, stdout="fixture")
+                if args[:2] in (
+                    ["git", "checkout"],
+                    ["git", "add"],
+                    ["git", "commit"],
+                    ["git", "push"],
+                ):
+                    return _proc(args, stdout="")
+                if args[:3] == ["gh", "pr", "create"]:
+                    repo = args[args.index("--repo") + 1]
+                    mutations.append(repo)
+                    return _proc(args, stdout=f"https://github.com/{repo}/pull/1\n")
+                self.fail(f"unexpected command: {args}")
+
+            def fake_clone(_repo, _base, directory):
+                wf = directory / self.mod.WORKFLOW_PATH
+                wf.parent.mkdir(parents=True)
+                wf.write_bytes(predecessor.encode("utf-8"))
+
+            with (
+                mock.patch.object(self.mod, "_run", side_effect=fake_run),
+                mock.patch.object(self.mod, "_clone_repo", side_effect=fake_clone),
+                redirect_stdout(io.StringIO()) as out1,
+            ):
+                rc1 = self.mod.main(
+                    [
+                        "--scan-owner",
+                        "acme",
+                        "--dry-run",
+                        "--preview-output",
+                        str(preview_path),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc1, 0)
+            self.assertEqual(mutations, [])
+            self.assertTrue(preview_path.is_file())
+            self.assertEqual(len(json.loads(out1.getvalue())), 3)
+
+            # Phase 2: apply --from-preview only mutates acme/ok.
+            phase["mode"] = "apply"
+            with (
+                mock.patch.object(self.mod, "_run", side_effect=fake_run),
+                mock.patch.object(self.mod, "_clone_repo", side_effect=fake_clone),
+                redirect_stdout(io.StringIO()) as out2,
+            ):
+                rc2 = self.mod.main(
+                    [
+                        "--scan-owner",
+                        "acme",
+                        "--apply",
+                        "--from-preview",
+                        str(preview_path),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc2, 0)
+            by_repo = {
+                item["repo"]: item["status"] for item in json.loads(out2.getvalue())
+            }
+            self.assertEqual(
+                by_repo,
+                {
+                    "acme/ok": "pr_created",
+                    "acme/moved": "stale_preview",
+                    "acme/has-pr": "open_pr_exists",
+                    "acme/new-repo": "unapproved_target",
+                },
+            )
+            self.assertEqual(mutations, ["acme/ok"])
+
+    def test_copied_skill_runs_isolated_outside_checkout_with_recording_fake_gh(
+        self,
+    ) -> None:
+        import os
+        import shutil
+        import stat
+
+        import yaml
+
+        skill_src = ROOT / ".agents" / "skills" / "migrate-reviewsensei-v6"
+        raw_skill = (skill_src / "SKILL.md").read_text(encoding="utf-8")
+        _, fm_text, _ = raw_skill.split("---\n", 2)
+        fm = yaml.safe_load(fm_text)
+        self.assertEqual(fm["name"], "migrate-reviewsensei-v6")
+        self.assertNotIn("disable-model-invocation", fm)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            project = base / "unrelated-project"
+            home = base / "clean-home"
+            fake_bin = base / "bin"
+            project.mkdir()
+            home.mkdir()
+            fake_bin.mkdir()
+
+            copied = project / ".agents" / "skills" / "migrate-reviewsensei-v6"
+            shutil.copytree(skill_src, copied)
+            log_file = base / "gh-calls.jsonl"
+            preview_file = base / "preview.json"
+
+            # Recording fake gh executable (101 repos across 2 pages, all no_workflow).
+            fake_gh = fake_bin / "gh"
+            fake_gh.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "log = os.environ['FAKE_GH_LOG']\n"
+                "with open(log, 'a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['api', 'orgs/acme/repos?per_page=100&page=1&type=all']:\n"
+                "    rows = [{'id': i, 'full_name': f'acme/r{i:03d}', 'default_branch': 'main', 'archived': False, 'fork': False} for i in range(1, 101)]\n"
+                "    print(json.dumps(rows))\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['api', 'orgs/acme/repos?per_page=100&page=2&type=all']:\n"
+                "    print(json.dumps([{'id': 101, 'full_name': 'acme/r101', 'default_branch': 'main', 'archived': False, 'fork': False}]))\n"
+                "    sys.exit(0)\n"
+                "sys.stderr.write('gh: Not Found (HTTP 404)\\n')\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            fake_gh.chmod(fake_gh.stat().st_mode | stat.S_IXUSR)
+
+            env = {
+                "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+                "HOME": str(home),
+                "FAKE_GH_LOG": str(log_file),
+            }
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(copied / "scripts" / "migrate_repo_to_v6.py"),
+                    "--scan-owner",
+                    "acme",
+                    "--dry-run",
+                    "--preview-output",
+                    str(preview_file),
+                ],
+                cwd=project,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("pages=2 visible=101 eligible=101", proc.stdout)
+            calls = [
+                json.loads(line)
+                for line in log_file.read_text(encoding="utf-8").splitlines()
+            ]
+            # 2 discovery page calls + 101 workflow content checks; zero PR or push calls.
+            self.assertEqual(len(calls), 103)
+            self.assertFalse(any("pr" in c for c in calls))
+            preview_doc = json.loads(preview_file.read_text(encoding="utf-8"))
+            self.assertEqual(len(preview_doc["targets"]), 101)
 
     def test_clone_disables_autocrlf_and_apply_preserves_lf_under_crlf_defaults(
         self,

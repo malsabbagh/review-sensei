@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Paginate `migrate-reviewsensei-v6` owner discovery across all visible pages, fail closed on incomplete discovery, bind `--apply` to approved `--preview-output` targets via `--from-preview`, and make the skill folder self-contained (#787).
+
 ## 0.9.6 - 2026-12-21
 
 Changes since [v0.9.5](https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.5), from [22f452ee1e934cd95a8ac61278a4f54dbf48da32](https://github.com/malsabbagh/review-sensei/commit/22f452ee1e934cd95a8ac61278a4f54dbf48da32) through [00fdb06dc865eb4928814a91821d77d48c45fd3f](https://github.com/malsabbagh/review-sensei/commit/00fdb06dc865eb4928814a91821d77d48c45fd3f).

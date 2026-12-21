@@ -13,6 +13,7 @@ import sys
 import tempfile
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from typing import Any
 
 WORKFLOW_PATH = ".github/workflows/review-sensei-review.yml"
 CONFIG_PATH = ".reviewsensei.yml"
@@ -25,6 +26,8 @@ V6_REUSABLE_REF = SOURCE_V6_REUSABLE_REF + "-stable"
 SELF_REPOSITORY = "malsabbagh/review-sensei"
 DEFAULT_BRANCH = "chore/migrate-reviewsensei-v6"
 MAX_WORKFLOW_BYTES = 262_144
+PAGE_SIZE = 100
+PREVIEW_SCHEMA_VERSION = "1.0"
 RESOURCE_CALLER = (
     Path(__file__).resolve().parent.parent / "resources" / "review-sensei-review-v6.yml"
 )
@@ -47,6 +50,7 @@ _USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)")
 _HOSTED_RUNNER_RE = re.compile(r"^\s*hosted_runner\s*:")
 _INLINE_COMMENT_RE = re.compile(r"\s+#.*$")
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_OWNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
 
 
 def _digest(content: str) -> str:
@@ -57,12 +61,35 @@ class ApiLookupError(RuntimeError):
     """Raised when a GitHub API lookup fails for reasons other than HTTP 404."""
 
 
+class DiscoveryIncompleteError(RuntimeError):
+    """Raised when paginated repository discovery fails or is ambiguous."""
+
+
 @dataclass(frozen=True)
 class RepoTarget:
-    """Target repository slug and default branch."""
+    """Target repository slug, stable identity, and default branch."""
 
     slug: str
     default_branch: str
+    repo_id: int | None = None
+
+
+@dataclass(frozen=True)
+class DiscoverySummary:
+    """Complete paginated owner discovery result with exclusion counts."""
+
+    owner: str
+    targets: list[RepoTarget]
+    pages_fetched: int
+    total_visible: int
+    duplicates_removed: int
+    excluded_archived: int
+    excluded_forks: int
+    excluded_self: int
+    excluded_missing_branch: int
+    visibility_note: str = (
+        "Discovery includes only repositories visible to the authenticated gh token."
+    )
 
 
 @dataclass(frozen=True)
@@ -78,6 +105,9 @@ class RepoInspection:
     custom_overrides: list[str]
     pr_url: str | None = None
     note: str | None = None
+    repo_id: int | None = None
+    caller_sha256: str | None = None
+    target_caller_sha256: str | None = None
 
 
 def _run(
@@ -153,7 +183,7 @@ def _require_v6_contract(caller: str) -> None:
     if V6_REUSABLE_REF + "\n" not in caller or not _is_exact_v6_caller(caller):
         raise ApiLookupError("v6_setup_caller_contract_mismatch")
 
-    def read(path: str) -> dict:
+    def read(path: str) -> dict[str, Any]:
         result = json.loads(
             _run(["gh", "api", f"repos/{SELF_REPOSITORY}/{path}"]).stdout
         )
@@ -231,31 +261,113 @@ def _open_pr_url(slug: str, branch: str) -> str | None:
     return url or None
 
 
-def _discover_owner_repos(owner: str, *, include_self: bool) -> list[RepoTarget]:
-    proc = _run(
-        [
-            "gh",
-            "repo",
-            "list",
-            owner,
-            "--limit",
-            "100",
-            "--json",
-            "nameWithOwner,defaultBranchRef,isArchived,isFork",
-        ]
+def _parse_repo_row(row: Any) -> tuple[str, int | None, str, bool, bool]:
+    if not isinstance(row, dict):
+        raise DiscoveryIncompleteError("repository listing entry is not a JSON object")
+    slug = str(row.get("full_name") or row.get("nameWithOwner") or "").strip()
+    raw_id = row.get("id")
+    repo_id = (
+        raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else None
     )
-    rows = json.loads(proc.stdout)
+    if "default_branch" in row:
+        branch = str(row.get("default_branch") or "").strip()
+    else:
+        branch = str(((row.get("defaultBranchRef") or {}).get("name")) or "").strip()
+    archived = bool(row.get("archived", row.get("isArchived", False)))
+    fork = bool(row.get("fork", row.get("isFork", False)))
+    return slug, repo_id, branch, archived, fork
+
+
+def _discover_owner_repos_paginated(
+    owner: str, *, include_self: bool
+) -> DiscoverySummary:
+    if not _OWNER_RE.fullmatch(owner):
+        raise DiscoveryIncompleteError(f"invalid owner selector: {owner!r}")
+
+    endpoint_kind = "orgs"
+    raw_rows: list[dict[str, Any]] = []
+    pages_fetched = 0
+    page = 1
+    while True:
+        path = (
+            f"{endpoint_kind}/{owner}/repos?per_page={PAGE_SIZE}&page={page}&type=all"
+        )
+        proc = _run(["gh", "api", path], check=False)
+        if proc.returncode != 0:
+            if page == 1 and endpoint_kind == "orgs" and _is_not_found_error(proc):
+                endpoint_kind = "users"
+                continue
+            detail = (
+                proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            )
+            raise DiscoveryIncompleteError(
+                f"incomplete discovery for {owner!r} on page {page}: {detail}"
+            )
+        try:
+            page_rows = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            raise DiscoveryIncompleteError(
+                f"incomplete discovery for {owner!r} on page {page}: invalid JSON"
+            ) from exc
+        if not isinstance(page_rows, list):
+            raise DiscoveryIncompleteError(
+                f"incomplete discovery for {owner!r} on page {page}: expected JSON array"
+            )
+        pages_fetched += 1
+        raw_rows.extend(page_rows)
+        if len(page_rows) < PAGE_SIZE:
+            break
+        page += 1
+
+    seen_keys: set[tuple[str, int | None] | str] = set()
+    duplicates_removed = 0
+    excluded_archived = 0
+    excluded_forks = 0
+    excluded_self = 0
+    excluded_missing_branch = 0
     targets: list[RepoTarget] = []
-    for row in rows:
-        if row.get("isArchived") or row.get("isFork"):
+
+    for row in raw_rows:
+        slug, repo_id, branch, archived, fork = _parse_repo_row(row)
+        dedup_key: tuple[str, int | None] | str = (
+            ("id", repo_id) if repo_id is not None else slug.lower()
+        )
+        if dedup_key in seen_keys:
+            duplicates_removed += 1
             continue
-        slug = row.get("nameWithOwner", "")
+        seen_keys.add(dedup_key)
+
+        if archived:
+            excluded_archived += 1
+            continue
+        if fork:
+            excluded_forks += 1
+            continue
         if not include_self and slug == SELF_REPOSITORY:
+            excluded_self += 1
             continue
-        branch = ((row.get("defaultBranchRef") or {}).get("name") or "").strip()
-        if slug and branch:
-            targets.append(RepoTarget(slug=slug, default_branch=branch))
-    return targets
+        if not slug or not branch:
+            excluded_missing_branch += 1
+            continue
+        targets.append(RepoTarget(slug=slug, default_branch=branch, repo_id=repo_id))
+
+    return DiscoverySummary(
+        owner=owner,
+        targets=targets,
+        pages_fetched=pages_fetched,
+        total_visible=len(seen_keys),
+        duplicates_removed=duplicates_removed,
+        excluded_archived=excluded_archived,
+        excluded_forks=excluded_forks,
+        excluded_self=excluded_self,
+        excluded_missing_branch=excluded_missing_branch,
+    )
+
+
+def _discover_owner_repos(owner: str, *, include_self: bool) -> list[RepoTarget]:
+    """Return all eligible repositories across every visible page for ``owner``."""
+
+    return _discover_owner_repos_paginated(owner, include_self=include_self).targets
 
 
 def _resolve_explicit_repo(slug: str) -> RepoTarget:
@@ -275,7 +387,13 @@ def _resolve_explicit_repo(slug: str) -> RepoTarget:
     branch = ((data.get("defaultBranchRef") or {}).get("name") or "").strip()
     if not branch:
         raise RuntimeError(f"could not resolve default branch for {slug}")
-    return RepoTarget(slug=data["nameWithOwner"], default_branch=branch)
+    raw_id = data.get("id")
+    repo_id = (
+        raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else None
+    )
+    return RepoTarget(
+        slug=data["nameWithOwner"], default_branch=branch, repo_id=repo_id
+    )
 
 
 def _active_yaml_lines(workflow_text: str) -> list[str]:
@@ -307,7 +425,9 @@ def _detect_custom_overrides(workflow_text: str) -> list[str]:
     return overrides
 
 
-def inspect_repo(target: RepoTarget, *, branch: str) -> RepoInspection:
+def inspect_repo(
+    target: RepoTarget, *, branch: str, target_caller_sha256: str | None = None
+) -> RepoInspection:
     """Inspect a repository's current ReviewSensei setup on its default branch."""
 
     try:
@@ -321,6 +441,7 @@ def inspect_repo(target: RepoTarget, *, branch: str) -> RepoInspection:
                 has_config=False,
                 has_uninstall=False,
                 custom_overrides=[],
+                repo_id=target.repo_id,
             )
         has_config = (
             _gh_api_content(target.slug, CONFIG_PATH, target.default_branch) is not None
@@ -339,10 +460,12 @@ def inspect_repo(target: RepoTarget, *, branch: str) -> RepoInspection:
             has_uninstall=False,
             custom_overrides=[],
             note=str(exc),
+            repo_id=target.repo_id,
         )
 
     uses_lines = _extract_review_sensei_uses(workflow)
     overrides = _detect_custom_overrides(workflow)
+    digest = _digest(workflow)
 
     if V6_REUSABLE_REF in uses_lines or SOURCE_V6_REUSABLE_REF in uses_lines:
         return RepoInspection(
@@ -355,6 +478,8 @@ def inspect_repo(target: RepoTarget, *, branch: str) -> RepoInspection:
             has_config=has_config,
             has_uninstall=has_uninstall,
             custom_overrides=overrides,
+            repo_id=target.repo_id,
+            caller_sha256=digest,
         )
 
     existing_pr = _open_pr_url(target.slug, branch)
@@ -368,9 +493,10 @@ def inspect_repo(target: RepoTarget, *, branch: str) -> RepoInspection:
             has_uninstall=has_uninstall,
             custom_overrides=overrides,
             pr_url=existing_pr,
+            repo_id=target.repo_id,
+            caller_sha256=digest,
         )
 
-    digest = _digest(workflow)
     manual_runner = digest in _MANUAL_RUNNER_CALLERS
     if manual_runner:
         status = "manual_runner_migration"
@@ -387,6 +513,11 @@ def inspect_repo(target: RepoTarget, *, branch: str) -> RepoInspection:
         has_uninstall=has_uninstall,
         custom_overrides=overrides,
         note=_RUNNER_MIGRATION_NOTE if manual_runner else None,
+        repo_id=target.repo_id,
+        caller_sha256=digest,
+        target_caller_sha256=(
+            target_caller_sha256 if status == "ready_to_migrate" else None
+        ),
     )
 
 
@@ -461,26 +592,12 @@ def apply_migration(
     try:
         branch_exists = _gh_branch_exists(info.repo, branch)
     except ApiLookupError as exc:
-        return RepoInspection(
-            repo=info.repo,
-            default_branch=info.default_branch,
-            status="apply_error",
-            current_uses=info.current_uses,
-            has_config=info.has_config,
-            has_uninstall=info.has_uninstall,
-            custom_overrides=info.custom_overrides,
-            note=str(exc),
-        )
+        return replace(info, status="apply_error", note=str(exc))
 
     if branch_exists:
-        return RepoInspection(
-            repo=info.repo,
-            default_branch=info.default_branch,
+        return replace(
+            info,
             status="branch_exists_without_pr",
-            current_uses=info.current_uses,
-            has_config=info.has_config,
-            has_uninstall=info.has_uninstall,
-            custom_overrides=info.custom_overrides,
             note=f"remote branch {branch!r} already exists without an open PR",
         )
 
@@ -505,15 +622,7 @@ def apply_migration(
             return replace(info, status="unmanaged_workflow")
         # Short-circuit if the branch already transitioned to the exact v6 caller.
         if _is_exact_v6_caller(existing_text):
-            return RepoInspection(
-                repo=info.repo,
-                default_branch=info.default_branch,
-                status="already_v6",
-                current_uses=info.current_uses,
-                has_config=info.has_config,
-                has_uninstall=info.has_uninstall,
-                custom_overrides=info.custom_overrides,
-            )
+            return replace(info, status="already_v6", note=None)
         # Recheck the checked-out base. It can change between inspection and clone.
         digest = hashlib.sha256(existing_bytes).hexdigest()
         if digest in _MANUAL_RUNNER_CALLERS:
@@ -522,6 +631,12 @@ def apply_migration(
             )
         if digest not in _MANAGED_CALLERS:
             return replace(info, status="unmanaged_workflow")
+        if info.caller_sha256 is not None and digest != info.caller_sha256:
+            return replace(
+                info,
+                status="stale_preview",
+                note="caller changed between preview and clone; reinspect before apply",
+            )
         _run(["git", "checkout", "-b", branch], cwd=repo_dir)
         wf_file.write_bytes(target_bytes)
         _ensure_git_identity(repo_dir)
@@ -537,14 +652,9 @@ def apply_migration(
         )
         if push_proc.returncode != 0:
             detail = push_proc.stderr.strip() or push_proc.stdout.strip()
-            return RepoInspection(
-                repo=info.repo,
-                default_branch=info.default_branch,
+            return replace(
+                info,
                 status="branch_exists_without_pr",
-                current_uses=info.current_uses,
-                has_config=info.has_config,
-                has_uninstall=info.has_uninstall,
-                custom_overrides=info.custom_overrides,
                 note=detail or f"failed to push branch {branch!r}",
             )
         pr_proc = _run(
@@ -568,27 +678,78 @@ def apply_migration(
         )
         if pr_proc.returncode != 0:
             detail = pr_proc.stderr.strip() or pr_proc.stdout.strip()
-            return RepoInspection(
-                repo=info.repo,
-                default_branch=info.default_branch,
+            return replace(
+                info,
                 status="pr_create_failed",
-                current_uses=info.current_uses,
-                has_config=info.has_config,
-                has_uninstall=info.has_uninstall,
-                custom_overrides=info.custom_overrides,
                 note=detail or f"pushed branch {branch!r} but gh pr create failed",
             )
         pr_url = _extract_pr_url(pr_proc.stdout, info.repo, branch)
-        return RepoInspection(
-            repo=info.repo,
-            default_branch=info.default_branch,
+        return replace(
+            info,
             status="pr_created" if pr_url else "pr_created_unknown_url",
-            current_uses=info.current_uses,
-            has_config=info.has_config,
-            has_uninstall=info.has_uninstall,
-            custom_overrides=info.custom_overrides,
             pr_url=pr_url,
         )
+
+
+def _write_preview_file(
+    path: Path,
+    *,
+    branch: str,
+    target_caller_sha256: str,
+    discovery: DiscoverySummary | None,
+    results: list[RepoInspection],
+) -> None:
+    payload: dict[str, Any] = {
+        "schema_version": PREVIEW_SCHEMA_VERSION,
+        "branch": branch,
+        "target_caller_ref": V6_REUSABLE_REF,
+        "target_caller_sha256": target_caller_sha256,
+        "discovery": asdict(discovery) if discovery is not None else None,
+        "targets": [asdict(r) for r in results],
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def _load_preview_file(path: Path) -> dict[str, Any]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(data, dict)
+        or data.get("schema_version") != PREVIEW_SCHEMA_VERSION
+        or not isinstance(data.get("targets"), list)
+    ):
+        raise ValueError(f"invalid preview file: {path}")
+    return data
+
+
+def _preview_entry_matches(
+    approved: dict[str, Any],
+    live: RepoInspection,
+    *,
+    target_caller_sha256: str,
+) -> str | None:
+    if approved.get("status") != "ready_to_migrate":
+        return "not approved as ready_to_migrate in preview"
+    if approved.get("repo_id") is not None and live.repo_id is not None:
+        if approved["repo_id"] != live.repo_id:
+            return "repository identity changed since preview"
+    if approved.get("default_branch") != live.default_branch:
+        return (
+            f"default branch changed from {approved.get('default_branch')!r} "
+            f"to {live.default_branch!r}; reinspect before apply"
+        )
+    if approved.get("caller_sha256") is not None and live.caller_sha256 != approved.get(
+        "caller_sha256"
+    ):
+        return "caller revision changed since preview; reinspect before apply"
+    if (
+        approved.get("target_caller_sha256") is not None
+        and approved.get("target_caller_sha256") != target_caller_sha256
+    ):
+        return (
+            "intended replacement caller changed since preview; reinspect before apply"
+        )
+    return None
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -597,7 +758,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument(
         "--scan-owner",
-        help="GitHub user or organization to scan (non-archived, non-fork repos).",
+        help="GitHub user or organization to scan (all visible pages; non-archived, non-fork repos).",
     )
     parser.add_argument(
         "--repo",
@@ -625,6 +786,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.set_defaults(apply=False)
     parser.add_argument(
+        "--preview-output",
+        type=Path,
+        default=None,
+        help="Write a structured preview record during --dry-run for later --from-preview apply.",
+    )
+    parser.add_argument(
+        "--from-preview",
+        type=Path,
+        default=None,
+        help="Restrict --apply to the approved ready_to_migrate targets recorded in a preview file.",
+    )
+    parser.add_argument(
         "--include-self",
         action="store_true",
         help=f"Include {SELF_REPOSITORY} when running --scan-owner.",
@@ -635,8 +808,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Emit results as JSON.",
     )
     args = parser.parse_args(argv)
-    if not args.scan_owner and not args.repo:
-        parser.error("provide at least one of --scan-owner or --repo")
+    if args.from_preview is not None and not args.apply:
+        parser.error("--from-preview requires --apply")
+    if args.preview_output is not None and args.apply:
+        parser.error("--preview-output is only valid with --dry-run")
+    if not args.scan_owner and not args.repo and args.from_preview is None:
+        parser.error("provide at least one of --scan-owner, --repo, or --from-preview")
     return args
 
 
@@ -646,37 +823,94 @@ def main(argv: list[str] | None = None) -> int:
         print(f"missing v6 caller template: {RESOURCE_CALLER}", file=sys.stderr)
         return 1
     caller_text = _stable_caller(RESOURCE_CALLER.read_bytes().decode("utf-8"))
+    target_caller_sha256 = _digest(caller_text)
 
+    approved_by_slug: dict[str, dict[str, Any]] | None = None
+    if args.from_preview is not None:
+        try:
+            preview_doc = _load_preview_file(args.from_preview)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f"invalid preview file: {exc}", file=sys.stderr)
+            return 1
+        if preview_doc.get("branch") and preview_doc["branch"] != args.branch:
+            print(
+                f"preview branch {preview_doc['branch']!r} does not match --branch {args.branch!r}",
+                file=sys.stderr,
+            )
+            return 1
+        approved_by_slug = {
+            entry["repo"]: entry
+            for entry in preview_doc["targets"]
+            if isinstance(entry, dict) and isinstance(entry.get("repo"), str)
+        }
+
+    discovery: DiscoverySummary | None = None
     targets_by_slug: dict[str, RepoTarget] = {}
-    if args.scan_owner:
-        for target in _discover_owner_repos(
-            args.scan_owner, include_self=args.include_self
-        ):
+    try:
+        if args.scan_owner:
+            discovery = _discover_owner_repos_paginated(
+                args.scan_owner, include_self=args.include_self
+            )
+            for target in discovery.targets:
+                targets_by_slug[target.slug] = target
+        for slug in args.repo:
+            target = _resolve_explicit_repo(slug)
             targets_by_slug[target.slug] = target
-    for slug in args.repo:
-        target = _resolve_explicit_repo(slug)
-        targets_by_slug[target.slug] = target
+        if approved_by_slug is not None and not args.scan_owner and not args.repo:
+            for slug, entry in approved_by_slug.items():
+                if entry.get("status") == "ready_to_migrate":
+                    targets_by_slug[slug] = _resolve_explicit_repo(slug)
+    except (DiscoveryIncompleteError, ValueError, RuntimeError) as exc:
+        print(f"discovery failed: {exc}", file=sys.stderr)
+        return 1
 
     results: list[RepoInspection] = []
     for target in targets_by_slug.values():
-        info = inspect_repo(target, branch=args.branch)
+        if approved_by_slug is not None and target.slug not in approved_by_slug:
+            results.append(
+                RepoInspection(
+                    repo=target.slug,
+                    default_branch=target.default_branch,
+                    status="unapproved_target",
+                    current_uses=[],
+                    has_config=False,
+                    has_uninstall=False,
+                    custom_overrides=[],
+                    note="repository was not in the approved preview; reinspect before apply",
+                    repo_id=target.repo_id,
+                )
+            )
+            continue
+
+        info = inspect_repo(
+            target, branch=args.branch, target_caller_sha256=target_caller_sha256
+        )
         if args.apply and info.status == "ready_to_migrate":
+            if approved_by_slug is not None:
+                mismatch = _preview_entry_matches(
+                    approved_by_slug[target.slug],
+                    info,
+                    target_caller_sha256=target_caller_sha256,
+                )
+                if mismatch is not None:
+                    results.append(replace(info, status="stale_preview", note=mismatch))
+                    continue
             try:
                 info = apply_migration(
                     info, branch=args.branch, caller_text=caller_text
                 )
             except Exception as exc:
-                info = RepoInspection(
-                    repo=info.repo,
-                    default_branch=info.default_branch,
-                    status="apply_error",
-                    current_uses=info.current_uses,
-                    has_config=info.has_config,
-                    has_uninstall=info.has_uninstall,
-                    custom_overrides=info.custom_overrides,
-                    note=str(exc),
-                )
+                info = replace(info, status="apply_error", note=str(exc))
         results.append(info)
+
+    if args.preview_output is not None:
+        _write_preview_file(
+            args.preview_output,
+            branch=args.branch,
+            target_caller_sha256=target_caller_sha256,
+            discovery=discovery,
+            results=results,
+        )
 
     failed = any(
         r.status in {"inspect_error", "apply_error", "pr_create_failed"}
@@ -686,6 +920,17 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps([asdict(r) for r in results], indent=2))
         return int(failed)
 
+    if discovery is not None:
+        print(
+            f"# discovery owner={discovery.owner} pages={discovery.pages_fetched} "
+            f"visible={discovery.total_visible} eligible={len(discovery.targets)} "
+            f"duplicates={discovery.duplicates_removed} "
+            f"excluded_archived={discovery.excluded_archived} "
+            f"excluded_forks={discovery.excluded_forks} "
+            f"excluded_self={discovery.excluded_self} "
+            f"excluded_missing_branch={discovery.excluded_missing_branch}"
+        )
+        print(f"# {discovery.visibility_note}")
     for item in results:
         if not args.scan_owner or item.status != "no_workflow":
             extras: list[str] = [f"branch={item.default_branch}"]
