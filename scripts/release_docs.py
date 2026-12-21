@@ -22,6 +22,9 @@ from typing import Any
 from urllib.parse import urlencode
 
 REPOSITORY = "malsabbagh/review-sensei"
+LEGACY_WORKFLOW_CHANNEL = "v5"
+PUBLISHED_WORKFLOW_CHANNEL = "v6-stable"
+RELEASE_WORKFLOW_CHANNELS = (LEGACY_WORKFLOW_CHANNEL, PUBLISHED_WORKFLOW_CHANNEL)
 TAG = re.compile(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\Z")
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 ARTIFACT = "review-sensei-release-docs"
@@ -637,8 +640,8 @@ def build(root: Path, output: Path, tag: str, run_id: int, attempt: int) -> None
     )
     rewrite_installation_versions(site, version)
     # Public docs/example links point to immutable source, including snippets
-    # embedded in JS strings. The separate operator-managed @v5 channel stays
-    # as documented; a package tag never promotes that channel.
+    # embedded in JS strings. Publishing a package does not promote either
+    # independently qualified workflow channel.
     prefix = f"https://github.com/{REPOSITORY}/"
     for path in site.rglob("*.html"):
         content = path.read_text(encoding="utf-8")
@@ -669,7 +672,7 @@ def build(root: Path, output: Path, tag: str, run_id: int, attempt: int) -> None
         "build_run_attempt": attempt,
         "source_docs": f"{prefix}tree/{source_sha}/docs",
         "source_examples": f"{prefix}tree/{source_sha}/examples",
-        "workflow_channel": "v5",
+        "workflow_channel": PUBLISHED_WORKFLOW_CHANNEL,
     }
     from jsonschema import Draft202012Validator
 
@@ -715,6 +718,13 @@ def verify_bundle(bundle: Path, selection: dict[str, Any]) -> None:
     # Re-running a failed publisher keeps the earlier successful docs artifact.
     if type(attempt) is not int or not 1 <= attempt <= selection["release_run_attempt"]:
         raise ValueError("release docs build attempt is invalid")
+    # The run selection predates artifact retrieval. A stored selection also
+    # binds the workflow channel, which must agree with the verified bundle.
+    channel = provenance.get("workflow_channel")
+    if channel not in RELEASE_WORKFLOW_CHANNELS:
+        raise ValueError("invalid release docs workflow channel")
+    if "workflow_channel" in selection and selection["workflow_channel"] != channel:
+        raise ValueError("release docs provenance mismatch: workflow_channel")
     manifest = json.loads(
         (site / "data/site-manifest.json").read_text(encoding="utf-8")
     )

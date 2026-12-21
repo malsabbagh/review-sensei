@@ -78,6 +78,15 @@ class GettingStartedSiteTests(unittest.TestCase):
         for label in PATH_LABELS:
             self.assertIn(label, self.html, f"missing installation path: {label}")
 
+    def test_new_install_and_legacy_workflow_download_are_distinguished(self):
+        manual = self.html.split('id="panel-actions"', 1)[1].split("</section>", 1)[0]
+        self.assertIn("review-sensei-v6.yml@v6-stable", manual)
+        self.assertIn("Legacy v5", manual)
+        self.assertLess(manual.index("Legacy v5"), manual.index("curl --fail"))
+        self.assertIn("review-sensei-run.yml@v5", manual)
+        self.assertIn("review-sensei-v6.yml@v6</code>", self.html)
+        self.assertNotIn("The v6 callable builds its own runtime", self.html)
+
     def test_setup_can_be_read_before_script_enhancement(self) -> None:
         class StaticTags(HTMLParser):
             def __init__(self):

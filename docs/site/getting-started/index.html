@@ -170,7 +170,7 @@ ul.checks strong,ol.steps strong{color:#ece8de}
       Pick a route, understand the control matrix, and know what writes are enabled before you merge.
     </p>
     <p class="note">
-      Inspect the caller in the App's setup PR. An admitted <code>@v6</code> caller can produce a read-only review in the Actions summary. The <code>@v5</code> review jobs require GitHub writes. Both need a runner and a reachable model.
+      Inspect the caller in the App's setup PR. New production installs use <code>@v6-stable</code> with verified published wheels. Existing <code>@v6</code> callers build from qualified main. Both v6 channels can produce a read-only review in the Actions summary. Legacy <code>@v5</code> review jobs require GitHub writes. Each setup needs a runner and a reachable model.
     </p>
   </div>
 </section>
@@ -179,7 +179,7 @@ ul.checks strong,ol.steps strong{color:#ece8de}
   <div class="container">
     <div class="section-head">
       <div class="kicker">Operational controls</div>
-      <h2>Setup-v5 control matrix</h2>
+      <h2>Legacy setup-v5 control matrix</h2>
       <p>These settings live in <code>.reviewsensei.yml</code> on the default branch. For v6, see the <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/installation.md#first-review-on-github">first-review guide</a>.</p>
     </div>
     <div class="card matrix-wrap" role="region" aria-label="Scrollable setup-v5 control matrix" tabindex="0">
@@ -269,16 +269,17 @@ ul.checks strong,ol.steps strong{color:#ece8de}
           <div class="meta-item"><dt>Credentials</dt><dd>Local Ollama needs no key. Set the matching Actions secret for a hosted backend: <code>OLLAMA_API_KEY</code>, <code>OPENROUTER_API_KEY</code>, or <code>OPENAI_API_KEY</code>. <code>REVIEWSENSEI_PROVIDER</code> and <code>REVIEWSENSEI_MODEL</code> are optional variable overrides.</dd></div>
           <div class="meta-item"><dt>Compute / inference cost</dt><dd>You supply runner capacity or Actions minutes and pay for model usage.</dd></div>
           <div class="meta-item"><dt>Enabled writes (defaults)</dt><dd>The setup pull request writes <code>.reviewsensei.yml</code> with <code>github.writes: false</code>, so nothing publishes until you enable it.</dd></div>
-          <div class="meta-item"><dt>First-success output</dt><dd>For an admitted <code>@v6</code> caller with writes off, open the Actions run summary and find <strong>ReviewSensei read-only review</strong> with the PR head SHA. For <code>@v5</code> with writes on, look for the App-authored review on the PR.</dd></div>
+          <div class="meta-item"><dt>First-success output</dt><dd>For <code>@v6-stable</code> or <code>@v6</code> with writes off, open the Actions run summary and find <strong>ReviewSensei read-only review</strong> with the PR head SHA. For <code>@v5</code> with writes on, look for the App-authored review on the PR.</dd></div>
         </dl>
         <h4>Setup steps</h4>
         <ol class="steps">
           <li><strong>Provision inference.</strong> For the generated defaults, start Ollama and run <code>ollama pull qwen3.5:4b</code> on the labelled runner. For a hosted backend, select it in <code>.reviewsensei.yml</code>, remove the generated local model or select a compatible one, and configure its secret.</li>
           <li><strong>Check the generated caller.</strong> Read the <code>uses:</code> line and headers in the setup PR. Do not add or remove headers yourself.
             <ul>
-              <li><strong>Standard v6:</strong> <code>review-sensei-v6.yml@v6</code> has no enrollment receipt or one-hour wait. Keep writes off for a read-only first review.</li>
+              <li><strong>New production installs</strong> use <code>review-sensei-v6.yml@v6-stable</code> for the published wheel pair. Keep writes off for a read-only first review.</li>
+              <li><strong>Existing source-built callers</strong> can stay on <code>review-sensei-v6.yml@v6</code>. Neither standard v6 channel requires an enrollment receipt or a one-hour wait.</li>
               <li><strong>Receipt-gated v6:</strong> If the caller includes <code># ReviewSensei v6 enrollment receipt:</code>, wait for the operator to verify its receipt, v5 writer fence and one-hour drain before merging.</li>
-              <li><strong>v5:</strong> For <code>review-sensei-run.yml@v5</code>, set <code>github.writes: true</code> and choose <code>github.reviews: advisory</code> for publication without automatic approval.</li>
+              <li><strong>Legacy v5</strong> uses <code>review-sensei-run.yml@v5</code>. Set <code>github.writes: true</code> and choose <code>github.reviews: advisory</code> for publication without automatic approval.</li>
             </ul>
           </li>
           <li><strong>Open a new, non-draft PR</strong> from the same repository after setup is on the default branch. Use a small text change and check the output for the channel above.</li>
@@ -301,7 +302,9 @@ github:
 
       <section class="path-panel" id="panel-actions" aria-labelledby="heading-actions">
         <h3 id="heading-actions">Manual Actions setup</h3>
-        <p style="color:#a4a8a5">To install the v5 caller manually, start on a setup branch in a repository that has no caller yet. Use the complete workflow below. The App installation, OIDC and broker are required for the PR session and publication. For v6, use the App-generated setup proposal; do not copy a caller from another repository.</p>
+        <p style="color:#a4a8a5">For a new production setup, use <code>review-sensei-v6.yml@v6-stable</code> in the <a href="#panel-app">App-generated setup PR</a> for this repository. Check the <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/review-channel-references.md">workflow channel guide</a> before migrating an existing caller.</p>
+        <h4>Legacy v5 workflow download</h4>
+        <p style="color:#a4a8a5">Use the following example only for legacy v5 setup or migration. Start on a setup branch and avoid overwriting an existing caller. The App installation, OIDC and broker are required for the PR session and publication.</p>
         <dl class="meta-grid">
           <div class="meta-item"><dt>Execution location</dt><dd>GitHub Actions. For local Ollama use the runner labels <code>self-hosted, linux, x64, ollama</code>.</dd></div>
           <div class="meta-item"><dt>Provider destination</dt><dd>Local Ollama on the runner by default, or the hosted endpoint you select. Use the same model and runner prerequisites as the App setup above.</dd></div>
@@ -405,7 +408,7 @@ review-sensei plan --diff pr.patch --json</pre>
         <p>Read the planner’s selected backend and model. Compare the trusted root policy to any <code>REVIEWSENSEI_PROVIDER</code> or <code>REVIEWSENSEI_MODEL</code> repository variable overrides. For hosted review, check the selected backend’s Actions <em>secret name</em> and its binding in the caller; repair only that mapping. Do not print the key or store it in a variable or tracked file. For local Ollama, check the model is installed on the analysis runner, not just on your laptop; for the CLI, check its own environment. For an offline check, use <code>review-sensei doctor --json</code> and, with a <a href="#cmd-cli-plan">prepared patch</a>, <code>review-sensei plan --diff pr.patch --json</code>. Check the selected model and whether its credential is present; this does not prove provider access. Actual success is the intended model producing review output for this head.</p>
       </section>
       <section id="review-support"><h4>Unsupported provider, model, or caller</h4>
-        <p>Check the reusable workflow file and revision that the run used. The v6 callable builds its own runtime; your published CLI version and today’s <code>main</code> are not evidence that this caller supports a route. Compare the <a href="/providers/">provider support evidence</a> and <a href="#panel-app">generated caller types</a>. Use the supported mapping for your installed route; if none exists under your strict policy, stop there. A receipt-gated caller needs its operator’s confirmation; do not strip the receipt or relax privacy settings. Success is admission on the intended caller and backend.</p>
+        <p>Check the reusable workflow file and revision that the run used. <code>@v6-stable</code> installs the verified wheel pair for its workflow commit. Bare <code>@v6</code> builds from its qualified source commit. Compare the <a href="/providers/">provider support evidence</a> and <a href="#panel-app">generated caller types</a>. Use the supported mapping for your installed route; if none exists under your strict policy, stop there. A receipt-gated caller needs its operator’s confirmation; do not strip the receipt or relax privacy settings. Success is admission on the intended caller and backend.</p>
       </section>
       <section id="review-read-only"><h4>Green run, no review comment, check or artifact</h4>
         <p>For admitted v6 with <code>github.writes: false</code>, the expected result is <strong>ReviewSensei read-only review</strong> in the Actions job summary with the current head SHA and review text. No PR review is required; keep writes off. On v5, writes off skips the review jobs instead. With <code>github.artifacts: none</code> no diagnostic artifact is expected. A green job or an absent artifact alone proves neither coverage nor approval. See the <a href="#matrix">control matrix</a>.</p>
