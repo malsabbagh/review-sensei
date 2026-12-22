@@ -9,6 +9,32 @@ from unittest.mock import patch
 from review_sensei.providers.decision import OllamaDecisionProvider
 from review_sensei.providers.ollama import OllamaProvider
 
+_REASSESSMENT_PREAMBLE = (
+    "Reassess the pending ReviewSensei human-review findings for this exact head."
+)
+_REASSESSMENT_FIELDS = frozenset(
+    {
+        "head_sha",
+        "base_sha",
+        "pending_findings",
+        "human_reply",
+        "current_file_diffs",
+    }
+)
+
+
+def _parse_reassessment(prompt):
+    first_line, separator, body = prompt.partition("\n")
+    if not separator or first_line.rstrip("\r") != _REASSESSMENT_PREAMBLE:
+        return None
+    try:
+        packet = json.loads(body)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(packet, dict) or not _REASSESSMENT_FIELDS.issubset(packet):
+        return None
+    return packet
+
 
 def install(stack, scenario, events):
     def respond(request, **kwargs):
@@ -20,7 +46,24 @@ def install(stack, scenario, events):
         prompt = query["prompt"]
         event = {"model": query["model"]}
         marker = "<untrusted-candidate-findings>\n"
-        if marker in prompt:
+        reassessment = _parse_reassessment(prompt)
+        if reassessment is not None:
+            event.update(
+                kind="infer_reassessment",
+                packet={
+                    "head_sha": reassessment["head_sha"],
+                    "base_sha": reassessment["base_sha"],
+                    "current_file_diffs": reassessment["current_file_diffs"],
+                },
+            )
+            result = scenario.get("reassessment_response")
+            if result is None:
+                # An empty assessment list leaves every pending finding open.
+                result = {
+                    "head_sha": reassessment["head_sha"],
+                    "assessments": [],
+                }
+        elif marker in prompt:
             packet = json.loads(prompt.split(marker)[1].split("\n</untrusted-")[0])
             answers = []
             candidates = packet["candidates"]
