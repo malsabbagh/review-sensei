@@ -6,6 +6,7 @@ import base64
 import hashlib
 import importlib.metadata
 import json
+import math
 import os
 import re
 import runpy
@@ -100,11 +101,20 @@ def _changed_files(repo, base, head):
     return files
 
 
-def _git_reader(repo, original, git_reads=None):
+def _git_reader(repo, original, git_reads=None, missing_blob_path=None):
     def read(call):
         path = urlsplit(call["path"]).path
         oid = path.rsplit("/", 1)[-1]
-        if "/compare/" in path:
+        if (
+            missing_blob_path is not None
+            and call["method"] == "GET"
+            and path == missing_blob_path
+        ):
+            # The one permitted cold issue-comment fault hides exactly this
+            # immutable object at its GitHub API path; every other object still
+            # serves the checkout's real Git bytes.
+            response = (404, {}, {"message": "Not Found"})
+        elif "/compare/" in path:
             old, new = oid.split("...")
             merge_base = _git(repo, "merge-base", old, new).decode().strip()
             if "diff" in call["headers"].get("Accept", ""):
@@ -168,6 +178,31 @@ def _git_reader(repo, original, git_reads=None):
         return response
 
     read.git_reads = git_reads
+    return read
+
+
+def _budgeted_fixture_read(original):
+    """Accept the installed feedback reader's bodiless, budgeted GET contract.
+
+    The harness mock owns the authoritative PR, permission, comment and native
+    state, but declares only ``token``. The installed publisher wraps it in a
+    budgeted reader that also passes ``body`` and ``timeout_seconds``. Forward
+    genuine reads to the same fixture handler so its responses and path checks
+    stay authoritative, while writes and read bodies remain rejected.
+    """
+
+    def read(method, path, *, token, body=None, timeout_seconds=None):
+        if method != "GET" or body is not None:
+            raise AssertionError("qualified reads require a bodiless GET")
+        if timeout_seconds is not None and (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(timeout_seconds)
+            or timeout_seconds <= 0
+        ):
+            raise AssertionError("qualified reads require a positive timeout")
+        return original(method, path, token=token)
+
     return read
 
 
@@ -369,6 +404,7 @@ def _qualification_artifacts(candidate_archives=None, source_sha=None):
 def _worker(request_file, mode, argv):
     # Import both installed distributions before making checkout-only test helpers available.
     import review_sensei_github
+    from review_sensei_github import v6_workflow_event
     from review_sensei_github.v6_workflow_event import plan_workflow
 
     import review_sensei
@@ -384,6 +420,7 @@ def _worker(request_file, mode, argv):
             "runner imported product code from outside the installed environment"
         )
     sys.path.append(str(Path(__file__).resolve().parents[2]))
+    from tests.github.test_v6_one_writer_runner import _ScriptedTransport
     from tests.github.test_v6_wave2b_integration import _Wave2BHarness
 
     request = json.loads(request_file.read_text())
@@ -394,6 +431,10 @@ def _worker(request_file, mode, argv):
     run_env = dict(os.environ)
     repo, state_dir = Path(request["repo"]), Path(request["state_dir"])
     ledger = state_dir / "host.json"
+    # Capture the installed registry before the inherited harness replaces it
+    # with its canned provider factory. Cold issue_comment execution restores
+    # it so the existing loopback-only qualification responder is used.
+    real_registry = v6_workflow_event.default_registry
     h = _Wave2BHarness()
     h.setUp()
     try:
@@ -446,6 +487,13 @@ def _worker(request_file, mode, argv):
         events = []
         git_reads = [] if issue_comment is not None else None
         fault = request.get("fault") or {}
+        missing_blob = fault.get("missing_blob") if issue_comment is not None else None
+        missing_blob_path = (
+            f"/repos/{h.slug}/git/blobs/{missing_blob}"
+            if isinstance(missing_blob, str)
+            and re.fullmatch(r"[0-9a-f]{40}", missing_blob)
+            else None
+        )
 
         def checkpoint(rc, *, interrupted=None):
             # The two simulated remote services survive, not this runner's
@@ -478,7 +526,12 @@ def _worker(request_file, mode, argv):
         if git_reads is None:
             read = _git_reader(repo, h.pr.handle_wf)
         else:
-            read = _git_reader(repo, h.pr.handle_wf, git_reads)
+            read = _git_reader(
+                repo,
+                h.pr.handle_wf,
+                git_reads,
+                missing_blob_path=missing_blob_path,
+            )
         original_write = h.pr.handle_app
 
         def permitted_write(call):
@@ -568,19 +621,45 @@ def _worker(request_file, mode, argv):
                 )
             return response
 
-        h.sandbox.enter_context(
-            patch.object(
-                h.pr,
-                "handle_wf",
-                read_at_head_change if advance_to or after_scan else read,
-            )
-        )
+        effective_read = read_at_head_change if advance_to or after_scan else read
+        h.sandbox.enter_context(patch.object(h.pr, "handle_wf", effective_read))
         h.sandbox.enter_context(
             patch.object(
                 h.pr, "handle_app", crash_after_accepted_write if kill_after else write
             )
         )
         install(h.sandbox, request["scenario"], events)
+        if issue_comment is not None:
+            # The inherited harness answers cold Git reads with fixture objects
+            # from unrelated paths and builds providers from a canned registry.
+            # Cold issue_comment preparation and execution instead use the same
+            # recording Git-backed workflow-token transport as the installed
+            # qualification job, plus the installed provider registry behind the
+            # existing loopback-only qualification responder.
+            h.sandbox.enter_context(
+                patch(
+                    "review_sensei_github.v6_pilot_runner.UrllibGitHubTransport",
+                    new=lambda *args, **kwargs: _ScriptedTransport(effective_read),
+                )
+            )
+            h.sandbox.enter_context(
+                patch(
+                    "review_sensei_github.v6_workflow_event.default_registry",
+                    new=real_registry,
+                )
+            )
+            # The installed feedback publisher budgets authenticated reads
+            # through this same workflow-token HTTP fixture. The inherited
+            # mock serves the authoritative PR state but declares only a
+            # token, so accept its bodiless, budgeted GET contract here while
+            # still rejecting writes or read bodies.
+            h.sandbox.enter_context(
+                patch.object(
+                    h.http.request,
+                    "side_effect",
+                    _budgeted_fixture_read(h._http_get),
+                )
+            )
         sys.argv = [request["launcher"], *argv]
         try:
             runpy.run_path(request["launcher"], run_name="__main__")
@@ -696,6 +775,13 @@ def run_installed(
             set(fault) in ({"advance_during_check_read"}, {"advance_after_thread_scan"})
             and re.fullmatch(r"[0-9a-f]{40}", next(iter(fault.values())))
             and next(iter(fault.values())) != head
+        ):
+            pass
+        elif (
+            issue_comment is not None
+            and set(fault) == {"missing_blob"}
+            and isinstance(fault["missing_blob"], str)
+            and re.fullmatch(r"[0-9a-f]{40}", fault["missing_blob"])
         ):
             pass
         else:
