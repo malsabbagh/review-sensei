@@ -12,17 +12,30 @@ from unittest.mock import patch
 from tests.qualification.check_v6_cold_issue_comment_qa import observe_jobs
 
 
+class _PlannerLauncher(os.PathLike[str]):
+    """Model the fixture's launcher and its selected interpreter, not a filesystem link."""
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    def __fspath__(self) -> str:
+        return os.fspath(self.path)
+
+    def with_name(self, name: str) -> Path:
+        if name != "python":
+            raise AssertionError(f"unexpected fixture sibling {name!r}")
+        return Path(sys.executable)
+
+
 class EarlyPlannerFailure(unittest.TestCase):
     def run_with_no_event(self, root, exit_status, jobs):
-        # Only the checked-in workflow lookup is stubbed. The planning child is
-        # an actual process that exits before it creates the fixture event.
-        # Keep the sibling identity check, but start the real executable so
-        # Windows finds the Python DLL beside it instead of in the temp dir.
-        (root / "python").symlink_to(sys.executable)
-        launcher = root / "review-sensei"
-        launcher.write_bytes(b"plan-only launcher binding")
+        # Stub the workflow lookup; use a real launcher file and real Python
+        # child without requiring filesystem link privileges or a shared volume.
+        launcher_file = root / "review-sensei"
+        launcher_file.write_bytes(b"plan-only launcher binding")
+        launcher = _PlannerLauncher(launcher_file)
         request = root / "request.json"
-        request.write_text(json.dumps({"launcher": str(launcher)}))
+        request.write_text(json.dumps({"launcher": os.fspath(launcher)}))
         env = {
             "FIXTURE_REQUEST": str(request),
             "GITHUB_EVENT_NAME": "issue_comment",
