@@ -943,9 +943,7 @@ class MigrateRepoToV6Tests(unittest.TestCase):
             preview_file = base / "preview.json"
 
             # Recording fake gh executable (101 repos across 2 pages, all no_workflow).
-            fake_gh = fake_bin / "gh"
-            fake_gh.write_text(
-                f"#!{sys.executable}\n"
+            fake_gh_source = (
                 "import json, os, sys\n"
                 "log = os.environ['FAKE_GH_LOG']\n"
                 "with open(log, 'a', encoding='utf-8') as f:\n"
@@ -959,16 +957,60 @@ class MigrateRepoToV6Tests(unittest.TestCase):
                 "    print(json.dumps([{'id': 101, 'full_name': 'acme/r101', 'default_branch': 'main', 'archived': False, 'fork': False}]))\n"
                 "    sys.exit(0)\n"
                 "sys.stderr.write('gh: Not Found (HTTP 404)\\n')\n"
-                "sys.exit(1)\n",
-                encoding="utf-8",
+                "sys.exit(1)\n"
             )
-            fake_gh.chmod(fake_gh.stat().st_mode | stat.S_IXUSR)
-
             env = {
-                "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
                 "HOME": str(home),
                 "FAKE_GH_LOG": str(log_file),
             }
+            if os.name == "nt":
+                # Windows CreateProcessW ignores extensionless and .cmd shims when
+                # args[0] is bare "gh", and cmd.exe splits unquoted "&" in API
+                # query strings. Intercept "gh" via a test-only sitecustomize shim
+                # and drop the real PATH so gh.exe can never be invoked.
+                fake_gh_script = fake_bin / "fake_gh.py"
+                fake_gh_script.write_text(fake_gh_source, encoding="utf-8")
+                pyshim = base / "pyshim"
+                pyshim.mkdir()
+                (pyshim / "sitecustomize.py").write_text(
+                    "import os, subprocess, sys\n"
+                    "_orig_run = subprocess.run\n"
+                    "_fake_gh = os.environ['FAKE_GH_SCRIPT']\n"
+                    "def _patched_run(args, *popenargs, **kwargs):\n"
+                    "    if isinstance(args, (list, tuple)) and args and args[0] == 'gh':\n"
+                    "        args = [sys.executable, _fake_gh, *args[1:]]\n"
+                    "        child_env = dict(os.environ if kwargs.get('env') is None else kwargs['env'])\n"
+                    "        child_env.pop('PYTHONPATH', None)\n"
+                    "        child_env.pop('FAKE_GH_SCRIPT', None)\n"
+                    "        kwargs['env'] = child_env\n"
+                    "    return _orig_run(args, *popenargs, **kwargs)\n"
+                    "subprocess.run = _patched_run\n",
+                    encoding="utf-8",
+                )
+                for key in (
+                    "SYSTEMROOT",
+                    "WINDIR",
+                    "COMSPEC",
+                    "PATHEXT",
+                    "TEMP",
+                    "TMP",
+                ):
+                    if key in os.environ:
+                        env[key] = os.environ[key]
+                env["USERPROFILE"] = str(home)
+                env["APPDATA"] = str(home)
+                env["LOCALAPPDATA"] = str(home)
+                env["PATH"] = str(fake_bin)
+                env["FAKE_GH_SCRIPT"] = str(fake_gh_script)
+                env["PYTHONPATH"] = str(pyshim)
+            else:
+                fake_gh = fake_bin / "gh"
+                fake_gh.write_text(
+                    f"#!{sys.executable}\n{fake_gh_source}",
+                    encoding="utf-8",
+                )
+                fake_gh.chmod(fake_gh.stat().st_mode | stat.S_IXUSR)
+                env["PATH"] = f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"
             proc = subprocess.run(
                 [
                     sys.executable,
