@@ -100,7 +100,10 @@ def _changed_files(repo, base, head):
     return files
 
 
-def _git_reader(repo, original):
+def _git_reader(repo, original, git_reads=None):
+    if git_reads is None:
+        git_reads = []
+
     def read(call):
         path = urlsplit(call["path"]).path
         oid = path.rsplit("/", 1)[-1]
@@ -108,7 +111,7 @@ def _git_reader(repo, original):
             old, new = oid.split("...")
             merge_base = _git(repo, "merge-base", old, new).decode().strip()
             if "diff" in call["headers"].get("Accept", ""):
-                return (
+                response = (
                     200,
                     {},
                     _git(
@@ -121,16 +124,17 @@ def _git_reader(repo, original):
                         new,
                     ).decode(),
                 )
-            return (
-                200,
-                {},
-                {
-                    "merge_base_commit": {"sha": merge_base},
-                    "status": "identical" if old == new else "ahead",
-                    "files": _changed_files(repo, merge_base, new),
-                },
-            )
-        if "/git/trees/" in path:
+            else:
+                response = (
+                    200,
+                    {},
+                    {
+                        "merge_base_commit": {"sha": merge_base},
+                        "status": "identical" if old == new else "ahead",
+                        "files": _changed_files(repo, merge_base, new),
+                    },
+                )
+        elif "/git/trees/" in path:
             tree = []
             for entry in _git(repo, "ls-tree", "-r", "-z", oid).split(b"\0"):
                 if not entry:
@@ -145,10 +149,10 @@ def _git_reader(repo, original):
                         "path": filename.decode("utf-8"),
                     }
                 )
-            return 200, {}, {"sha": oid, "tree": tree, "truncated": False}
-        if "/git/blobs/" in path:
+            response = (200, {}, {"sha": oid, "tree": tree, "truncated": False})
+        elif "/git/blobs/" in path:
             blob = _git(repo, "cat-file", "blob", oid)
-            return (
+            response = (
                 200,
                 {},
                 {
@@ -158,8 +162,14 @@ def _git_reader(repo, original):
                     "content": base64.b64encode(blob).decode(),
                 },
             )
-        return original(call)
+        else:
+            return original(call)
+        git_reads.append(
+            {"method": call["method"], "path": path, "status": response[0]}
+        )
+        return response
 
+    read.git_reads = git_reads
     return read
 
 
@@ -379,6 +389,7 @@ def _worker(request_file, mode, argv):
     from tests.github.test_v6_wave2b_integration import _Wave2BHarness
 
     request = json.loads(request_file.read_text())
+    issue_comment = request.get("issue_comment")
     artifacts = _qualification_artifacts(
         request.get("candidate_archives"), request["workflow_sha"]
     )
@@ -388,6 +399,18 @@ def _worker(request_file, mode, argv):
     h = _Wave2BHarness()
     h.setUp()
     try:
+        if issue_comment is not None:
+            h.source_comment.update(
+                {"id": issue_comment["id"], "body": issue_comment["body"]}
+            )
+            h.actor_permission = issue_comment["permission"]
+            run_env.update(
+                {
+                    "GITHUB_ACTOR": h.actor["login"],
+                    "GITHUB_ACTOR_ID": str(h.actor["id"]),
+                    "GITHUB_TRIGGERING_ACTOR": h.actor["login"],
+                }
+            )
         h.sandbox.enter_context(patch.dict(os.environ, run_env))
         h.sandbox.enter_context(
             patch(
@@ -404,15 +427,27 @@ def _worker(request_file, mode, argv):
         h.pr.base_sha = h.pull["base"]["sha"] = base
         h.pr.run_id = request["run_id"]
         h.files = _changed_files(repo, base, head)
+
+        def write_event():
+            if issue_comment is None:
+                event = h._event("pull_request")
+                event["action"] = request["event_action"]
+                text = json.dumps(event)
+            else:
+                text = json.dumps(h._event("issue_comment"))
+            Path(os.environ["GITHUB_EVENT_PATH"]).write_text(text)
+
         if mode == "plan":
-            event = h._event("pull_request")
-            event["action"] = request["event_action"]
-            Path(os.environ["GITHUB_EVENT_PATH"]).write_text(json.dumps(event))
+            write_event()
             plan_workflow()
             return
+        if issue_comment is not None:
+            write_event()
+
         from tests.qualification.v6_qualification_provider import install
 
         events = []
+        git_reads = []
         fault = request.get("fault") or {}
 
         def checkpoint(rc, *, interrupted=None):
@@ -440,11 +475,12 @@ def _worker(request_file, mode, argv):
                         "imports": imports,
                         "artifacts": artifacts,
                         "coordinator_calls": [path for path, _ in h.store.calls],
+                        "git_reads": git_reads,
                     }
                 )
             )
 
-        read = _git_reader(repo, h.pr.handle_wf)
+        read = _git_reader(repo, h.pr.handle_wf, git_reads)
         original_write = h.pr.handle_app
 
         def permitted_write(call):
@@ -560,6 +596,25 @@ def _worker(request_file, mode, argv):
         h.doCleanups()
 
 
+def _validate_issue_comment(issue_comment):
+    if not isinstance(issue_comment, dict):
+        raise ValueError("issue_comment must be a mapping")
+    comment_id = issue_comment.get("id")
+    body = issue_comment.get("body")
+    permission = issue_comment.get("permission")
+    if (
+        type(comment_id) is not int
+        or comment_id <= 0
+        or not isinstance(body, str)
+        or not body.strip()
+        or permission not in ("read", "write")
+    ):
+        raise ValueError(
+            "issue_comment requires a positive integer id, a public command body, "
+            "and read or write permission"
+        )
+
+
 def run_installed(
     *,
     launcher: Path,
@@ -573,8 +628,11 @@ def run_installed(
     candidate_archives: dict[str, str] | None = None,
     event_action: str = "synchronize",
     fault: dict[str, str] | None = None,
+    issue_comment: dict[str, int | str] | None = None,
 ) -> dict:
     """Execute a planner and a runner process; keep the synthetic PR and coordinator between jobs."""
+    if issue_comment is not None:
+        _validate_issue_comment(issue_comment)
     if fault:
         if set(fault) == {"kill_after"} and fault["kill_after"] in {
             "COMMENT",
@@ -638,6 +696,7 @@ def run_installed(
                     "workflow_sha": workflow_sha,
                     "candidate_archives": candidate_archives,
                     "event_action": event_action,
+                    "issue_comment": issue_comment,
                     "launcher": str(launcher),
                     "report": str(report),
                     "fault": fault,
@@ -650,6 +709,8 @@ def run_installed(
             '#!/bin/sh\nexec "$FIXTURE_PYTHON" -I "$FIXTURE_DRIVER" "$FIXTURE_REQUEST" run "$@"\n'
         )
         shim.chmod(0o700)
+        comment_job = issue_comment is not None
+        event_kind = "issue_comment" if comment_job else "pull_request"
         env = {
             "PATH": os.defpath,
             "HOME": scratch,
@@ -658,9 +719,11 @@ def run_installed(
             "FIXTURE_PYTHON": str(launcher.with_name("python")),
             "FIXTURE_DRIVER": str(Path(__file__).resolve()),
             "FIXTURE_REQUEST": str(request),
-            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_EVENT_NAME": event_kind,
             "GITHUB_EVENT_PATH": str(job / "event.json"),
-            "GITHUB_REF": "refs/pull/12/merge",
+            "GITHUB_REF": (
+                "refs/heads/main" if comment_job else "refs/pull/12/merge"
+            ),
             "GITHUB_RUN_ID": str(run_id),
             "GITHUB_OUTPUT": str(job / "outputs"),
             "GITHUB_STEP_SUMMARY": str(job / "summary"),
@@ -668,9 +731,9 @@ def run_installed(
             "REPOSITORY": "octo/repo",
             "REPOSITORY_ID": "101",
             "PULL_REQUEST": "12",
-            "HEAD_SHA": head,
+            "HEAD_SHA": "" if comment_job else head,
             "REVIEW_SENSEI_WORKFLOW_SHA": workflow_sha,
-            "EVENT_KIND": "pull_request",
+            "EVENT_KIND": event_kind,
             "EFFECT_KIND": "pr_review_publish",
             "OPERATION_ID": "",
         }
@@ -686,6 +749,8 @@ def run_installed(
         )
         if plan["head_sha"] != head or plan["enabled"] != "true":
             raise AssertionError(f"workflow did not enable this exact head: {plan}")
+        if comment_job:
+            env["HEAD_SHA"] = plan["head_sha"]
         env["V6_EXPECTED_PLAN_SHA"] = plan["plan_sha"]
         if fault == {"invalid_runner_input": "pull_request"}:
             env["PULL_REQUEST"] = "invalid-number"
