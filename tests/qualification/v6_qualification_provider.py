@@ -8,10 +8,8 @@ from unittest.mock import patch
 
 from review_sensei.providers.decision import OllamaDecisionProvider
 from review_sensei.providers.ollama import OllamaProvider
+from review_sensei_github import v6_reply_reassessment
 
-_REASSESSMENT_PREAMBLE = (
-    "Reassess the pending ReviewSensei human-review findings for this exact head."
-)
 _REASSESSMENT_FIELDS = frozenset(
     {
         "head_sha",
@@ -23,22 +21,54 @@ _REASSESSMENT_FIELDS = frozenset(
 )
 
 
-def _parse_reassessment(prompt):
-    lines = prompt.split("\n")
-    if lines[0].rstrip("\r") != _REASSESSMENT_PREAMBLE:
-        return None
-    for line in reversed(lines[1:]):
-        candidate = line.strip()
-        if not candidate:
-            continue
+def _matches_producer_reassessment(packet, candidate, text):
+    """Match the producer's complete prompt framing, not only its packet keys."""
+    render = getattr(v6_reply_reassessment, "_render_reassessment_prompt", None)
+    if render is None:
+        return False
+    # Reuse the producer's renderer instead of copying its mutable prompt prose.
+    attempts = (
+        lambda: render(packet),
+        lambda: render(**packet),
+        lambda: render(packet=packet),
+        lambda: render(
+            packet["head_sha"],
+            packet["base_sha"],
+            packet["pending_findings"],
+            packet["human_reply"],
+            packet["current_file_diffs"],
+        ),
+        lambda: render(candidate),
+    )
+    for attempt in attempts:
         try:
-            packet = json.loads(candidate)
-        except (TypeError, ValueError):
-            return None
-        if not isinstance(packet, dict) or not _REASSESSMENT_FIELDS.issubset(packet):
-            return None
-        return packet
-    return None
+            rendered = attempt()
+        except Exception:
+            continue
+        if isinstance(rendered, str) and text == rendered.rstrip():
+            return True
+    return False
+
+
+def _parse_reassessment(prompt):
+    """Return the packet when ``prompt`` carries the producer's framing."""
+    text = prompt.rstrip()
+    correction = getattr(v6_reply_reassessment, "_JSON_CORRECTION", "").strip()
+    if correction and text.endswith(correction):
+        body = text[: -len(correction)]
+        stripped = body.rstrip()
+        if body[len(stripped) :].count("\n") >= 2:
+            text = stripped
+    candidate = text.split("\n")[-1].strip()
+    try:
+        packet = json.loads(candidate)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(packet, dict) or not _REASSESSMENT_FIELDS.issubset(packet):
+        return None
+    if not _matches_producer_reassessment(packet, candidate, text):
+        return None
+    return packet
 
 
 def install(stack, scenario, events):
