@@ -100,6 +100,30 @@ class IndivisibleControls(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "its own reaction"):
             proof.replay_reaction(before, after, 12)
 
+    def test_synthetic_fixture_mismatch_is_a_failed_scenario(self):
+        argv = [
+            "proof",
+            "--source",
+            "a" * 40,
+            "--core-sha256",
+            "b" * 64,
+            "--hosted-sha256",
+            "c" * 64,
+        ]
+
+        def mismatch(*args):
+            proof.require(False, "indivisible Git evidence changed")
+
+        with (
+            patch("sys.argv", argv),
+            patch.object(proof, "bind"),
+            patch.object(proof.subprocess, "check_output", return_value=b""),
+            patch.object(proof, "qualify", side_effect=mismatch),
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertEqual(proof.main(), 1)
+        self.assertEqual(json.loads(output.getvalue())["status"], "failed")
+
     def test_source_read_failure_blocks_before_execution(self):
         argv = [
             "proof",

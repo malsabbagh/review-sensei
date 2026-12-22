@@ -16,6 +16,10 @@ from tests.qualification.check_v6_cold_issue_comment_qa import (
     attested_reads,
     bind,
 )
+from tests.qualification.v6_qualification_transport import (
+    _git,
+    _qualification_artifacts,
+)
 
 TARGET, EXTRA = "inventory.py", "warehouse_snapshot.py"
 QUESTION = "Please confirm that selling more units than available leaves zero stock rather than a negative number."
@@ -60,7 +64,7 @@ def prepare(case):
     case.git("commit", "-qm", "Original stock inputs")
     base = case.base = case.git("rev-parse", "HEAD")
     (case.repo / TARGET).write_text(AFTER)
-    (case.repo / EXTRA).write_text(LARGE)
+    (case.repo / EXTRA).write_bytes(LARGE.encode("utf-8"))
     case.git("add", "--", TARGET, EXTRA)
     case.git("commit", "-qm", "Floor remaining stock")
     head = case.first = case.git("rev-parse", "HEAD")
@@ -78,8 +82,7 @@ def prepare(case):
     )
     oid = blobs[EXTRA][1]
     require(
-        case.git("cat-file", "blob", oid).splitlines() == LARGE.splitlines()
-        and int(case.git("cat-file", "-s", oid)) == len(LARGE.encode()),
+        _git(case.repo, "cat-file", "blob", oid) == LARGE.encode("utf-8"),
         "indivisible Git evidence changed",
     )
     return base, head, blobs
@@ -207,6 +210,14 @@ def execute(case, base, head, comment, scenario, run_id):
         scenario=scenario,
     )
     verify_installation(result, case.candidate_archives)
+    # The worker checks both wheels before running. Re-read the local
+    # installation after it exits, before accepting its reported identities.
+    try:
+        current = _qualification_artifacts(case.candidate_archives, case.workflow_sha)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise Blocked("cannot revalidate the installed archives") from exc
+    if result["artifacts"] != current:
+        raise Blocked("worker and local archive identities differ")
     infer = [e for e in result["events"] if e["kind"].startswith("infer")]
     require(
         len(infer) == result["outcome"]["model_calls_started"],
