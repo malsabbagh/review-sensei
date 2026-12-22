@@ -363,6 +363,7 @@ class RecoveryRequest:
     fresh_analysis_context_loader_no_prior: (
         Callable[[], V6FreshAnalysisContext] | None
     ) = None
+    remaining_disposed_instances: frozenset[str] = frozenset()
     review_remaining: bool = False
     full_rescan: bool = False
     recovered_publication_hold: str | None = None

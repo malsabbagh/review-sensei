@@ -103,6 +103,7 @@ from ..v6_deferred_decision import (
 from ..v6_finding_equivalence import assess_associations
 from ..v6_finding_history import (
     _MAX_PRIOR_INSTRUCTIONS_BYTES,
+    PriorFinding,
     PriorFindingHistory,
     PriorFindingResolution,
     build_prior_findings_metadata,
@@ -693,37 +694,50 @@ def prepare_v6_fresh_analysis_context(
         )
 
     record_stage("batch_planning")
-    probe_prompt_bytes = _measure_fn_with_instructions(
-        _PROBE_DIFF_TEXT, prior_instructions
-    )
-    base_prompt_bytes = max(
-        0, probe_prompt_bytes - len(_PROBE_DIFF_TEXT.encode("utf-8"))
-    )
-    available_headroom = max(0, prompt_ceiling_bytes - base_prompt_bytes)
-    prior_bytes = len(prior_instructions.encode("utf-8")) if prior_instructions else 0
-    base_instr_bytes = len(instructions.encode("utf-8")) + 2 if instructions else 0
-    max_prior_bytes = prior_bytes
-    if (
-        prior_history.prior_findings
-        and prior_instructions is not None
-        and "additional prior finding(s) omitted)" in prior_instructions
-    ):
-        prior_cap = base_instr_bytes + min(
-            _MAX_PRIOR_INSTRUCTIONS_BYTES,
-            max(0, DEFAULT_REVIEW_LIMITS.max_instructions_bytes - base_instr_bytes),
+
+    def inventory_limits(
+        selected: tuple[PriorFinding, ...],
+        prior_text: str | None,
+        metadata: Mapping[str, str],
+    ) -> tuple[int, int]:
+        probe_prompt_bytes = _measure_fn_with_instructions(
+            _PROBE_DIFF_TEXT, prior_text, metadata=metadata
         )
-        max_prior_bytes = max(prior_bytes, prior_cap)
-    prior_slack = max(0, max_prior_bytes - prior_bytes)
-    remaining_instr_bytes = max(
-        0,
-        DEFAULT_REVIEW_LIMITS.max_instructions_bytes
-        - max_prior_bytes
-        - (2 if max_prior_bytes else 0),
-    )
-    inventory_budget_bytes = _compute_inventory_budget_cap(
-        prompt_ceiling_bytes=prompt_ceiling_bytes,
-        available_headroom=available_headroom,
-        remaining_instr_bytes=remaining_instr_bytes,
+        base_prompt_bytes = max(
+            0, probe_prompt_bytes - len(_PROBE_DIFF_TEXT.encode("utf-8"))
+        )
+        available_headroom = max(0, prompt_ceiling_bytes - base_prompt_bytes)
+        prior_bytes = len(prior_text.encode("utf-8")) if prior_text else 0
+        base_instr_bytes = len(instructions.encode("utf-8")) + 2 if instructions else 0
+        max_prior_bytes = prior_bytes
+        if (
+            selected
+            and prior_text is not None
+            and "additional prior finding(s) omitted)" in prior_text
+        ):
+            prior_cap = base_instr_bytes + min(
+                _MAX_PRIOR_INSTRUCTIONS_BYTES,
+                max(0, DEFAULT_REVIEW_LIMITS.max_instructions_bytes - base_instr_bytes),
+            )
+            max_prior_bytes = max(prior_bytes, prior_cap)
+        prior_slack = max(0, max_prior_bytes - prior_bytes)
+        remaining_instr_bytes = max(
+            0,
+            DEFAULT_REVIEW_LIMITS.max_instructions_bytes
+            - max_prior_bytes
+            - (2 if max_prior_bytes else 0),
+        )
+        inventory_budget_bytes = _compute_inventory_budget_cap(
+            prompt_ceiling_bytes=prompt_ceiling_bytes,
+            available_headroom=available_headroom,
+            remaining_instr_bytes=remaining_instr_bytes,
+        )
+        return inventory_budget_bytes, prior_slack
+
+    inventory_budget_bytes, prior_slack = inventory_limits(
+        prior_history.prior_findings,
+        prior_instructions,
+        prior_metadata,
     )
     sizing_instructions = _pad_sizing_instructions(
         prior_instructions,
@@ -825,17 +839,19 @@ def prepare_v6_fresh_analysis_context(
 
     def _finalize_batch_prompt_bytes(
         cap_bytes: int,
+        selected: tuple[PriorFinding, ...],
+        partition: tuple[V6PlannedBatch, ...],
     ) -> tuple[tuple[V6PlannedBatch, ...], int]:
         updated: list[V6PlannedBatch] = []
         max_excess = 0
-        for batch_idx, batch in enumerate(planned_batches):
+        for batch_idx, batch in enumerate(partition):
             batch_instructions = _facade().build_v6_batch_instructions(
                 context_instructions=instructions,
-                prior_findings=prior_history.prior_findings,
+                prior_findings=selected,
                 prior_head_sha=prior_history.prior_head_sha,
                 incremental_renames=prior_history.incremental_renames,
                 inventory=file_inventory,
-                planned_batches=planned_batches,
+                planned_batches=partition,
                 batch=batch,
                 batch_index=batch_idx,
                 max_inventory_bytes=cap_bytes,
@@ -845,7 +861,7 @@ def prepare_v6_fresh_analysis_context(
             if use_serialized_sizing:
                 batch_metadata = build_prior_findings_metadata(
                     _batch_prior_findings(
-                        prior_history.prior_findings,
+                        selected,
                         batch,
                         prior_history.incremental_renames,
                     ),
@@ -881,9 +897,15 @@ def prepare_v6_fresh_analysis_context(
             )
         return tuple(updated), max_excess
 
-    if planned_batches:
+    def size_partition(
+        selected: tuple[PriorFinding, ...],
+        partition: tuple[V6PlannedBatch, ...],
+        inventory_budget_bytes: int,
+    ) -> tuple[tuple[V6PlannedBatch, ...], int]:
+        if not partition:
+            return (), inventory_budget_bytes
         finalized_batches, max_excess = _finalize_batch_prompt_bytes(
-            inventory_budget_bytes
+            inventory_budget_bytes, selected, partition
         )
         for _ in range(4):
             if max_excess <= 0 or inventory_budget_bytes <= 0:
@@ -900,18 +922,43 @@ def prepare_v6_fresh_analysis_context(
                     inventory_budget_bytes, max_excess
                 )
             finalized_batches, max_excess = _finalize_batch_prompt_bytes(
-                inventory_budget_bytes
+                inventory_budget_bytes, selected, partition
             )
         if max_excess > 0 and inventory_budget_bytes > 0:
             inventory_budget_bytes = 0
-            finalized_batches, max_excess = _finalize_batch_prompt_bytes(0)
+            finalized_batches, max_excess = _finalize_batch_prompt_bytes(
+                0, selected, partition
+            )
         if use_serialized_sizing and max_excess > 0:
             raise V6FreshAnalysisError(
                 "v6_primary_wire_plan_unfit",
                 "The final required primary request does not fit the wire window.",
                 provider_calls=0,
             )
-        planned_batches = finalized_batches
+        return finalized_batches, inventory_budget_bytes
+
+    planned_batches, inventory_budget_bytes = size_partition(
+        prior_history.prior_findings,
+        planned_batches,
+        inventory_budget_bytes,
+    )
+
+    def measure_retained_priors(
+        selected: tuple[PriorFinding, ...],
+        partition: tuple[V6PlannedBatch, ...],
+    ) -> tuple[V6PlannedBatch, ...]:
+        # Remeasure historical inputs with the ordinary local wire encoder.
+        # No original size is copied or ignored; do not restore live findings.
+        prior_text = format_prior_findings_instructions(
+            selected,
+            prior_head_sha=prior_history.prior_head_sha,
+            base_instructions=instructions,
+        )
+        metadata = build_prior_findings_metadata(
+            selected, prior_head_sha=prior_history.prior_head_sha
+        )
+        cap, _ = inventory_limits(selected, prior_text, metadata)
+        return size_partition(selected, partition, cap)[0]
 
     inventory_tuple = tuple(dict(entry) for entry in file_inventory)
     inventory_sha256 = canonical_sha256(inventory_tuple)
@@ -1009,6 +1056,13 @@ def prepare_v6_fresh_analysis_context(
         incremental_renames=prior_history.incremental_renames,
         batch_inventory_max_bytes=inventory_budget_bytes,
         request_window_bytes=prompt_ceiling_bytes if unified_wire else None,
+        measure_retained_priors=(
+            measure_retained_priors
+            if unified_wire
+            and event == GitHubEventKind.ISSUE_COMMENT
+            and prior_history.prior_head_sha
+            else None
+        ),
         legacy_prompt_ceiling_bytes=(
             prompt_ceiling_bytes if use_serialized_sizing and not unified_wire else None
         ),

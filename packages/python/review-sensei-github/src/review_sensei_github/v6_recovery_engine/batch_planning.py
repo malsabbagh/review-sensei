@@ -137,6 +137,15 @@ def _input_binding_tags(
     )
 
 
+def _has_exact_result_tags(digests: Sequence[str], expected: Sequence[str]) -> bool:
+    """Each binding must appear once, with no conflicting value under its prefix."""
+    return all(
+        [item for item in digests if item.startswith(tag.rsplit(":", 1)[0] + ":")]
+        == [tag]
+        for tag in expected
+    )
+
+
 def _split_v6_binding_tags(
     digests: Sequence[str],
 ) -> tuple[dict[str, str], tuple[str, ...]]:
@@ -231,6 +240,8 @@ def _read_partitioned_batch_output(
     parts: Sequence[ResultPartRecord],
     request: RecoveryRequest,
     input_digest: str,
+    *,
+    original_window: tuple[Mapping[str, int], int, int] | None = None,
 ) -> Mapping[str, Any]:
     """Verify the authenticated batch parts against their plan, manifest and output."""
     _, expected_sha, count = output.summary.split(":", 2)
@@ -248,6 +259,18 @@ def _read_partitioned_batch_output(
         ),
         key=lambda part: part.part_index,
     )
+    if original_window is not None:
+        positions, start, end = original_window
+        physical = [positions.get(p.record_id, 0) for p in ordered]
+        if len(ordered) != sum(
+            p.operation_id == output.operation_id and p.record_id.startswith(prefix)
+            for p in parts
+        ) or not all(
+            a < b for a, b in zip((start, *physical), (*physical, end), strict=True)
+        ):
+            raise ReviewInputError(
+                "Batch parts do not precede their originating output"
+            )
     if not ordered or len(ordered) != expected_count:
         raise ReviewInputError("missing batch output part(s)")
     binding = _evidence_binding_for_request(request, pr_head_sha=head)

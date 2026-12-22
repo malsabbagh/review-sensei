@@ -617,6 +617,35 @@ class V6PilotRunConfig:
     review_remaining: bool = False
 
 
+def _historical_remaining_dispositions(
+    config: V6PilotRunConfig,
+    state: V6MaintainerState | None,
+    *,
+    eligible: bool,
+) -> frozenset[str]:
+    """Only a new verified exact-head comment may open a separate base-only window."""
+    op = config.workflow_operation
+    if (
+        not eligible
+        or state is None
+        or state.paused
+        or state.head_sha != config.head_sha
+        or config.event != GitHubEventKind.ISSUE_COMMENT
+        or config.run_attempt != 1
+        or op is None
+        or op.operation != "review"
+        or not op.review_remaining
+        or op.full_rescan
+        or op.head_sha != config.head_sha
+        or type(op.source_id) is not int
+        or op.source_id <= 0
+        or config.operation_id
+        != f"v6:{config.repository_id}:{config.pull_request}:rescan:{op.source_id}"
+    ):
+        return frozenset()
+    return state.disposed_fingerprints_for_head(config.head_sha)
+
+
 def _is_command_operation(config: V6PilotRunConfig) -> bool:
     """Return True when the config targets a PR-resident maintainer command."""
 
@@ -2925,6 +2954,7 @@ class V6PilotRunner:
             config.event == GitHubEventKind.PULL_REQUEST
             or resume is not None
             or config.require_published_verdict
+            or same_head_review_remaining
         ):
             try:
                 pre_loaded_maintainer_state = read_maintainer_state(
@@ -3275,6 +3305,11 @@ class V6PilotRunner:
                     takeover_recon.recovered_publication_hold
                     if takeover_recon is not None
                     else None
+                ),
+                remaining_disposed_instances=_historical_remaining_dispositions(
+                    config,
+                    pre_loaded_maintainer_state,
+                    eligible=same_head_review_remaining,
                 ),
                 fresh_analysis_context_loader=fresh_context_loader,
                 fresh_analysis_context_loader_no_prior=fresh_context_loader_no_prior,
