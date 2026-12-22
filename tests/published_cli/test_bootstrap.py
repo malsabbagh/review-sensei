@@ -602,6 +602,38 @@ class BootstrapContracts(unittest.TestCase):
             },
         )
 
+    def test_staged_operations_can_import_their_shared_fixture_identity(self):
+        from qualify_published_cli import stage_operations
+
+        with tempfile.TemporaryDirectory() as temp:
+            for suite in ("operations", "operation_state"):
+                with self.subTest(suite=suite):
+                    stage = Path(temp) / suite
+                    archive = operation_fixture(
+                        SOURCE_ROOT, (suite,), "stable-published"
+                    )
+                    stage_operations(stage, archive)
+                    # -I -S rules out the checkout, an editable install, and site-packages.
+                    result = subprocess.run(
+                        [
+                            sys.executable,
+                            "-I",
+                            "-S",
+                            "-c",
+                            "import sys; from pathlib import Path;"
+                            "root = Path(sys.argv[1]).resolve(); sys.path.insert(0, str(root));"
+                            "from tests.support import v6_fixture_identity as ident;"
+                            "assert Path(ident.__file__).resolve() == "
+                            "root / 'tests/support/v6_fixture_identity.py'",
+                            str(stage),
+                        ],
+                        cwd=temp,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_operation_stage_binds_executed_files_and_rejects_mutation(self):
         from qualify_published_cli import stage_operations
 
