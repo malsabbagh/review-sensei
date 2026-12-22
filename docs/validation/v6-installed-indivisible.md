@@ -8,9 +8,9 @@ python -m tests.qualification.qualify_v6_installed_indivisible \
   --core-sha256 "$CORE_WHEEL_SHA256" --hosted-sha256 "$HOSTED_WHEEL_SHA256"
 ```
 
-One disposable Git head changes a stock calculation and a single-line warehouse snapshot. One real installed review publishes a pending stock question. Each arm starts with a byte-identical copy of that same PR and coordinator state, on the same immutable base and head, with the same finding, exact thread, factual reply, and comment ID.
+One disposable Git head changes a stock calculation and a single-line warehouse snapshot. One real installed review publishes a pending stock question. Its receipt and unresolved thread must be present when the workflow reports `v6_published_verdict_unverified`. Each arm starts with a byte-identical copy of that same PR and coordinator state, on the same immutable base and head, with the same finding, exact thread, factual reply, and comment ID.
 
-- **Target only:** the maintainer requests reassessment of the stock calculation. One local fixture request receives its complete changed hunk and resolves that thread.
+- **Target only:** the maintainer requests reassessment of the stock calculation. One local fixture request receives its complete changed hunk and resolves that thread. Remaining coverage keeps the check at `action_required` and prevents approval.
 - **Joint evidence:** the only change in the maintainer command is an explicit `Evidence paths:` line selecting the snapshot as required as well. The installed command must return `v6_reassessment_diff_does_not_fit` with no model request, prefix review, recorded clearance, or approval.
 
 An identical small-case event is replayed in a new process. The qualifier checks the actual review, issue-comment, inline-comment, thread and check-run state, as well as the transport: the only writes allowed on replay are the transient processing reaction and its removal. A GitHub check run is not a reaction.

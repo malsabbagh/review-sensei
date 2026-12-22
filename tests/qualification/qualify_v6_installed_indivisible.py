@@ -48,6 +48,7 @@ def durable(pr):
             "review_comments",
             "review_threads",
             "check_runs",
+            "reactions",
         )
     }
 
@@ -102,6 +103,13 @@ def seed(case, head):
     }
     run, envelope = case.run_head(
         "Real initial review", head, scenario, run_id=87310, expect_hold=True
+    )
+    # The hold concerns final verdict verification. Publication has already
+    # happened and must have a matching receipt and unresolved thread.
+    require(
+        run["outcome"]["status"] == "hold"
+        and run["outcome"]["diagnostic"] == "v6_published_verdict_unverified",
+        "seed did not stop at the published verdict hold",
     )
     (finding,) = envelope["findings"]
     (thread,) = run["pr"]["review_threads"]
@@ -180,6 +188,21 @@ def execute(case, base, head, comment, scenario, run_id):
     return result, infer
 
 
+def require_partial_check(run, head):
+    outcome = run["outcome"]
+    checks = [c for c in run["pr"]["check_runs"] if c["id"] == outcome["check_run_id"]]
+    require(
+        outcome["status"] == "completed"
+        and outcome["check_conclusion"] == "action_required"
+        and len(checks) == 1
+        and checks[0]["head_sha"] == head
+        and checks[0]["status"] == "completed"
+        and checks[0]["conclusion"] == "action_required"
+        and not any(r["state"] == "APPROVED" for r in run["pr"]["reviews"]),
+        "target resolution must leave incomplete review coverage unapproved",
+    )
+
+
 def assess(case, base, head, blobs, fp, thread, large):
     from review_sensei_github.v6_maintainer_commands import load_v6_maintainer_state
 
@@ -229,6 +252,7 @@ def assess(case, base, head, blobs, fp, thread, large):
             assessed == {fp},
             "the native ledger did not clear exactly the intended finding",
         )
+        require_partial_check(run, head)
         packet = calls[0]["packet"]
         require(
             (packet["base_sha"], packet["head_sha"]) == (base, head)
@@ -259,13 +283,15 @@ def assess(case, base, head, blobs, fp, thread, large):
             "replayed durable effect",
         )
         events = again["events"]
+        reaction_id = run["pr"]["_next_id"]
+        path = f"/repos/octo/repo/issues/comments/{comment['id']}/reactions"
         require(
-            [e["kind"] for e in events] == ["other", "other"]
-            and [e["method"] for e in events] == ["POST", "DELETE"]
-            and events[0]["path"].endswith(f"/comments/{comment['id']}/reactions")
-            and events[1]["path"].startswith(events[0]["path"] + "/")
-            and all(200 <= e["status"] < 300 for e in events)
-            and again["pr"]["reactions"] == run["pr"]["reactions"],
+            [(e["kind"], e["method"], e["path"], e["status"]) for e in events]
+            == [
+                ("other", "POST", path, 201),
+                ("other", "DELETE", f"{path}/{reaction_id}", 204),
+            ]
+            and again["pr"]["_next_id"] == reaction_id + 1,
             "unexpected replay reactions or publication",
         )
     return {
@@ -345,6 +371,7 @@ def qualify(source, pins):
             "thread": thread,
             "seed_checkpoint_sha256": hashlib.sha256(original).hexdigest(),
             "seed_calls": first["outcome"]["model_calls_started"],
+            "seed_diagnostic": first["outcome"]["diagnostic"],
             "review_id": case.evidence[-1]["effect_id"],
             "receipt": case.evidence[-1]["receipt"],
             "operation": case.evidence[-1]["operation"],
@@ -365,12 +392,22 @@ def main():
         "review-sensei-github": args.hosted_sha256,
     }
     try:
-        bind(args.source, pins)
-        # The wheels bind installed product code. The opt-in module and its checkout
-        # test transports also need to be the ones at the requested commit.
-        dirty = subprocess.check_output(
-            ["git", "status", "--porcelain=v1", "--untracked-files=all", "--", "tests"]
-        )
+        try:
+            bind(args.source, pins)
+            # The wheels bind the product. Also check the harness and test transports.
+            dirty = subprocess.check_output(
+                [
+                    "git",
+                    "status",
+                    "--porcelain=v1",
+                    "--untracked-files=all",
+                    "--",
+                    "tests",
+                ],
+                stderr=subprocess.PIPE,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise Blocked("cannot verify the qualification source checkout") from exc
         if dirty:
             raise Blocked(
                 "qualification requires tests from a clean exact source checkout"
