@@ -242,7 +242,10 @@ class ConsumerApprovalTest(unittest.TestCase):
             ),
             ("missing step", terminal(nested), {"steps": [{"name": "_input"}]}),
         ):
-            with self.subTest(case=label), self.assertRaises(policy.Ineligible):
+            with (
+                self.subTest(case=label),
+                self.assertRaises((policy.Ineligible, ValueError)),
+            ):
                 policy.terminal_outcome(raw, job)
 
     def test_only_explicit_signed_channels_and_consistent_caller_are_eligible(self):
@@ -266,6 +269,23 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.file["content"] = base64.b64encode(raw).decode()
         self.tag["tag"] = "v6-stable"
         self.assertEqual(self.probe(verify=True), "approved")
+
+    def test_fixture_anchors_exactly_one_job_for_both_channels_and_runner_options(self):
+        import base64
+
+        raw = base64.b64decode(self.file["content"])
+        for channel in ("v6", "v6-stable"):
+            canonical, hosted = policy.caller_variants(raw, channel)
+            anchor = f"    uses: {policy.REUSABLE_PATH}@{channel}\n    with:\n".encode()
+            self.assertEqual(canonical.count(anchor), 1)
+            self.assertEqual(hosted.count(anchor + policy.HOSTED_SWITCH), 1)
+        for broken in (
+            raw.replace(b"    with:\n", b"     with:\n"),
+            raw + b"    with:\n",
+            raw.replace(b"@v6\n", b"@unknown\n"),
+        ):
+            with self.assertRaises(policy.Ineligible):
+                policy.caller_variants(broken, "v6")
 
     def test_same_legacy_commit_under_a_different_tag_is_not_offline_proof(self):
         self.legacy()

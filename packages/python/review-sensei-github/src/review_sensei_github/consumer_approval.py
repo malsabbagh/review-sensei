@@ -251,6 +251,26 @@ def current_approval(target, job, *, ctx):
     return number(latest["id"])
 
 
+def caller_variants(source, channel):
+    """Build the two supported byte-for-byte variants from one verified job declaration."""
+    lines = source.splitlines(keepends=True)
+    use = f"    uses: {REUSABLE_PATH}@v6\n".encode()
+    inputs = b"    with:\n"
+    require(channel in ("v6", "v6-stable"), "Unexpected caller channel.")
+    require(
+        lines.count(use) == lines.count(inputs) == 1,
+        "Canonical caller anchors are missing or duplicated.",
+    )
+    i = lines.index(use)
+    require(
+        i + 1 < len(lines) and lines[i + 1] == inputs,
+        "Canonical caller anchors do not identify one job.",
+    )
+    lines[i] = f"    uses: {REUSABLE_PATH}@{channel}\n".encode()
+    standard = b"".join(lines)
+    return (standard, b"".join([*lines[: i + 2], HOSTED_SWITCH, *lines[i + 2 :]]))
+
+
 def confirm_workflow(run, head, base, *, ctx):
     # Reject PR edits to the caller (including extra jobs/dependents). Never
     # run its contents. The immutable signed reference, not today's moving tag,
@@ -268,10 +288,7 @@ def confirm_workflow(run, head, base, *, ctx):
         and re.fullmatch(r"[0-9a-f]{40}", refs[0]["sha"]),
         "Unexpected reusable workflow.",
     )
-    if channel == "v6-stable":
-        caller = caller.replace(
-            b"review-sensei-v6.yml@v6\n", b"review-sensei-v6.yml@v6-stable\n", 1
-        )
+    canonical = caller_variants(caller, channel)
     originals = []
     for revision in (head, base):
         file = api(f"contents/{CALLER}?ref={revision}", repository=ctx.repository)
@@ -289,13 +306,7 @@ def confirm_workflow(run, head, base, *, ctx):
         require(
             file["type"] == "file"
             and file["encoding"] == "base64"
-            and (
-                actual == caller
-                or (
-                    actual
-                    == caller.replace(b"    with:\n", b"    with:\n" + HOSTED_SWITCH, 1)
-                )
-            ),
+            and actual in canonical,
             "Caller is not the trusted review-only workflow.",
         )
     require(originals[0] == originals[1], "Caller changed in the pull request.")
@@ -379,13 +390,20 @@ def terminal_outcome(tail, job):
     require(
         end_index > 1 and selected[end_index - 1] == b"}", "Original outcome missing."
     )
-    opens = [i for i in range(end_index - 1) if selected[i] == b"{"]
-    require(len(opens) == 1, "No unique top-level terminal outcome.")
-    raw = b"\n".join(selected[opens[0] : end_index])
+    # Start at the first unindented serialized root, not the last brace and not a
+    # count of inner braces. The decoder must consume exactly one complete object
+    # through the final byte immediately before the runner's exit.
+    start_index = next(
+        (i for i, line in enumerate(selected[:end_index]) if line == b"{"), None
+    )
+    require(start_index is not None, "No terminal outcome.")
+    raw = b"\n".join(selected[start_index:end_index])
     require(len(raw) <= 16384, "Original outcome exceeds diagnostic bound.")
-    result = json.loads(raw)
+    text = raw.decode("utf-8")
+    result, consumed = json.JSONDecoder().raw_decode(text)
     require(
-        isinstance(result, dict)
+        consumed == len(text)
+        and isinstance(result, dict)
         and json.dumps(result, indent=2, sort_keys=True).encode() == raw
         and result.get("protocol") == "v6",
         "Malformed original review outcome.",
