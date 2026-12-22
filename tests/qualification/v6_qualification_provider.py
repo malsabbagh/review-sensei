@@ -7,9 +7,10 @@ import sys
 from functools import partial
 from unittest.mock import patch
 
+from review_sensei_github import v6_reply_reassessment
+
 from review_sensei.providers.decision import OllamaDecisionProvider
 from review_sensei.providers.ollama import OllamaProvider
-from review_sensei_github import v6_reply_reassessment
 
 _REASSESSMENT_FIELDS = frozenset(
     {
