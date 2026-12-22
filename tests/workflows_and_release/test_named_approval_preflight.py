@@ -154,12 +154,28 @@ class NamedApprovalTests(unittest.TestCase):
                 "number": 8,
                 "id": 88888,
                 "draft": True,
-                "base": {"ref": "other"},
+                "base": {**api.pr["base"], "ref": "other"},
+                "head": {"repo": {"full_name": "different-fork/repo"}, "sha": HEAD},
             }
         )
         self.held(api, "missing_or_shared_head")
         api.peers.pop()
         self.assertEqual(gate.assess(SUBJECT, api).app_review_id, 51)
+
+    def test_mixed_base_and_changed_open_pr_inventory_hold(self):
+        api = API()
+        unrelated = dict(api.pr, number=8, id=88, head={"sha": OLD})
+        api.peers = [api.pr, dict(unrelated, base={"repo": {"id": 12}})]
+        self.held(api, "peer_base_mismatch")
+        api.peers = [api.pr]
+        api.calls.clear()
+
+        def change_peers(path):
+            if "/pulls?" in path and api.calls.count(path) == 2:
+                api.peers.append(unrelated)
+
+        api.on_get = change_peers
+        self.held(api, "peer_listing_changed")
 
     def test_change_to_wrong_app_wrong_sha_or_nonpass_holds(self):
         for attr, value in (

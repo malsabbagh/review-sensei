@@ -185,7 +185,15 @@ def snapshot(get, subject):
         f"{prefix}/pulls",
         params={"state": "open", "sort": "created", "direction": "asc"},
     )
-    matches = [p["number"] for p in peers if p["head"]["sha"] == subject.head]
+    # GitHub attaches checks to (BASE repository, commit). Branches from
+    # different forks can carry exactly the same commit; that is a collision
+    # for this projection too. Never narrow this set by the head repository.
+    require(
+        all(p["base"]["repo"]["id"] == base["id"] for p in peers),
+        "peer_base_mismatch",
+    )
+    peer_heads = tuple(sorted((p["id"], p["number"], p["head"]["sha"]) for p in peers))
+    matches = [number for _, number, head in peer_heads if head == subject.head]
     require(matches == [subject.pr], "missing_or_shared_head")
     reviews = scan(get, f"{pr_path}/reviews")
     app_review = latest(reviews, REVIEWER, subject.head, "needs_reviewsensei_approval")
@@ -208,14 +216,17 @@ def snapshot(get, subject):
         and check["conclusion"] == "success",
         "app_check_not_successful",
     )
-    return Evidence(subject, author[0], check["id"], app_review, owner_review)
+    return Evidence(
+        subject, author[0], check["id"], app_review, owner_review
+    ), peer_heads
 
 
 def assess(subject, get=github_get):
     subject.validate()
     try:
-        before = snapshot(get, subject)
-        after = snapshot(get, subject)
+        before, first_peers = snapshot(get, subject)
+        after, last_peers = snapshot(get, subject)
+        require(first_peers == last_peers, "peer_listing_changed")
         require(before == after, "approval_evidence_changed")
         # Bookend the last scan: a synchronize/close while reading the final
         # review or check page must not return evidence for an obsolete head.
