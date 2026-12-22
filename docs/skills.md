@@ -30,36 +30,26 @@ required.
 
 ## Install from a reviewed revision
 
-Pick a reviewed ReviewSensei commit SHA, record it, and copy only the folder
-you need into `<target-repo>/.agents/skills/<skill-name>/`. Do not install
-globally or alter editor/agent settings.
+Pick a reviewed ReviewSensei commit SHA, record it, and extract only the folder
+you need from that immutable revision into `<target-repo>/.agents/skills/<skill-name>/`
+using plain `/bin/sh`. Do not install globally or alter editor/agent settings.
 
-```bash
-# Record the reviewed commit SHA from your trusted ReviewSensei clone:
-rev=$(git -C /path/to/review-sensei rev-parse HEAD)
-echo "Installing from $rev"
-
-skill="local-reviewsensei"  # or github-reviewsensei, or migrate-reviewsensei-v6
-dest="/path/to/target-repo/.agents/skills/$skill"
-
-if [ -e "$dest" ]; then
-  diff -ru "$dest" "/path/to/review-sensei/.agents/skills/$skill"
-  echo "Destination exists; compare and preserve custom copies before replacing."
-else
-  mkdir -p "$(dirname "$dest")"
-  cp -R "/path/to/review-sensei/.agents/skills/$skill" "$dest"
-fi
-```
+See each skill's `references/install.md` for the full immutable-archive
+install, baseline-diff update (with backup and readback verification), and
+safe remove scripts:
+- `.agents/skills/local-reviewsensei/references/install.md`
+- `.agents/skills/github-reviewsensei/references/install.md`
 
 ## Detect custom copies, update, and remove
 
-- **Detect custom copies:** compare your installed folder against the recorded
-  upstream commit SHA (`diff -ru "$dest" "/path/to/review-sensei/.agents/skills/$skill"`).
-  Any difference indicates a local customization that must be preserved.
-- **Update:** check out the new reviewed commit SHA, run `diff -ru` against
-  your installed folder, and merge custom edits manually instead of overwriting.
-- **Remove:** check for custom edits you want to keep, then remove only that
-  folder (`rm -rf "$dest"`).
+- **Detect custom copies:** compare your installed folder against the archived
+  baseline commit SHA with `diff -ru`. Any difference indicates a local
+  customization that must be preserved.
+- **Update:** archive the baseline and new reviewed commits into temporary
+  directories, refuse to overwrite custom edits, save a backup outside
+  `.agents/skills/`, swap, and verify with `diff -ru`.
+- **Remove:** verify no custom edits remain against the baseline commit before
+  removing only that folder.
 
 ## Boundaries
 

@@ -60,7 +60,8 @@ review-sensei doctor --json
 | `--version`, `config validate`, `config show --explain` | `.reviewsensei.yml`, env | None | None | No |
 | `doctor --json` (without `--network`) | `.reviewsensei.yml`, env, packaged assets | None | None | No |
 | `doctor --network` (optional `--allow-data-egress`) | `.reviewsensei.yml`, env | None | Read-only endpoint probe | Yes |
-| `prepare-diff` / `git diff` to temp file | Git refs, index, or worktree | Private temp patch file only | Local `git` (may fetch `origin` if ref missing locally) | No (confirm scope first) |
+| Local `git rev-parse` / `git diff` to temp file | Local Git refs, index, or worktree | Private temp patch file only | None (offline) | No (confirm scope first) |
+| `prepare-diff` to temp file | Git refs (unshallows/fetches `origin` if missing locally) | Private temp patch file only | Local `git`; network only if ref missing or repo shallow | Confirm scope and offline constraint first |
 | `plan --diff ... --json` / `--diff-inventory-only` | Patch file, `.reviewsensei.yml` | None | None | No |
 | `review-sensei --diff ... --format json --output ... --outcome ...` | Patch file, `.reviewsensei.yml`, optional trusted context | Private result and outcome files only | Provider inference (local loopback or configured remote) | Yes for live inference and data destination |
 | Source edits, tests, commits | Repository files | Worktree / index | None (local) | Yes, separate repair request required |
@@ -70,58 +71,87 @@ review-sensei doctor --json
 1. **Resolve setup and routes.** Run the offline checks above. Confirm the
    effective backend, model, endpoint, and Decision route. Do not substitute
    another provider, enable a remote Decision route, or raise limits.
-2. **Capture the exact requested diff.** Keep patch, result, and outcome files
-   in a private temporary directory outside the repository (`mktemp -d`).
-   - Committed endpoints (`origin/main` to `HEAD`):
-     ```bash
-     work=$(mktemp -d)
-     review-sensei prepare-diff --repository . --base-ref origin/main --head-ref HEAD --output "$work/pr.patch"
-     ```
-     `prepare-diff` excludes uncommitted changes.
-   - Staged changes only:
-     ```bash
-     git diff --cached --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ > "$work/staged.patch"
-     ```
-   - Unstaged tracked changes only:
-     ```bash
-     git diff --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ > "$work/unstaged.patch"
-     ```
-     Note that `git diff` omits untracked files; mention any untracked files
-     separately if relevant.
-   - Untrusted PR or supplied patch: inspect the diff as data from a trusted
-     base; never check out or execute untrusted head code or load its config.
-3. **Inspect offline before inference.** Run the exact text inventory and plan:
+2. **Create a private temporary directory and capture the exact requested diff.**
+   Always create `work` before choosing a scope and bind a single `patch`
+   variable so steps 3 and 4 operate on the exact requested input:
+
    ```bash
-   review-sensei plan --diff "$work/pr.patch" --json --diff-inventory-only
-   review-sensei plan --diff "$work/pr.patch" --json
+   work=$(mktemp -d)
    ```
+
+   Choose **one** scope below:
+   - **Committed endpoints** (`origin/main` to `HEAD`, excluding uncommitted
+     changes). Verify both refs exist locally first so an offline request stops
+     instead of letting `prepare-diff` fetch from `origin` (also note that
+     `prepare-diff` unshallows shallow clones):
+  ```bash
+  base_ref="origin/main"
+  head_ref="HEAD"
+  git rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null
+  git rev-parse --verify --quiet "${head_ref}^{commit}" >/dev/null
+  patch="$work/pr.patch"
+  review-sensei prepare-diff --repository . --base-ref "$base_ref" --head-ref "$head_ref" --output "$patch"
+  ```
+   - **Staged changes only:**
+  ```bash
+  patch="$work/staged.patch"
+  git diff --cached --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ > "$patch"
+  ```
+   - **Unstaged tracked changes only:**
+  ```bash
+  patch="$work/unstaged.patch"
+  git diff --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ > "$patch"
+  ```
+     `git diff` omits untracked files. Check `git ls-files --others --exclude-standard`
+     and report any untracked files separately as unreviewed unless the user
+     explicitly includes them.
+   - **Supplied patch or untrusted PR diff:**
+  ```bash
+  patch="$SUPPLIED_PATCH"
+  ```
+     Inspect the supplied patch as data from a trusted base; never check out or
+     execute untrusted head code or load its `.reviewsensei.yml`, stages, or
+     categories.
+
+   Confirm the captured file is non-empty (`test -s "$patch"`) before continuing.
+   Stop and report if a ref is missing locally or the requested scope is empty.
+3. **Inspect offline before inference.** Run the exact text inventory and plan
+   on `"$patch"`:
+  ```bash
+  review-sensei plan --diff "$patch" --json --diff-inventory-only
+  review-sensei plan --diff "$patch" --json
+  ```
    Check for secrets, unintended files, binary/rename/mode/symlink exclusions,
    and exact paths and hunks. An offline inventory or ready plan establishes no
    review verdict.
 4. **Run authorized assessment.** Only when the user authorized assessment on
    that scope and destination:
-   ```bash
-   review-sensei --diff "$work/pr.patch" --format json --output "$work/review.json" --outcome "$work/outcome.json"
-   ```
+  ```bash
+  review-sensei --diff "$patch" --format json --output "$work/review.json" --outcome "$work/outcome.json"
+  ```
 5. **Report from both result and outcome, then stop.**
    - Read both `$work/review.json` and `$work/outcome.json` and preserve the
      exact exit code.
-   - Report exact scope (refs or staged/unstaged), requested vs covered paths
-     and hunks, omitted/unsupported files, required fixes (`blocking: true`),
-     optional findings, unresolved human decisions, and evidence.
+   - Report exact scope (refs, staged, unstaged, or supplied patch), any
+     untracked files omitted from scope, requested vs covered paths and hunks,
+     omitted/unsupported files, required fixes (`blocking: true`), optional
+     findings, unresolved human decisions, and evidence.
    - **Stop here** unless the user explicitly requested repairs. Do not edit
      source files, stage changes, commit, or write to GitHub during a
      review-only request.
    - When repair is explicitly requested: keep repair separate from assessment,
      make focused edits, run focused tests, identify the new candidate diff or
-     commit, and obtain a fresh authorized assessment where required. Never
-     present a self-edit as independent approval.
+     commit, and obtain a fresh authorized assessment into a new output path
+     where required. Never present a self-edit as independent approval.
 
 ## Stop conditions
 
 Stop and report without mutating repository files or retrying silently when:
 - `review-sensei` or `git` is missing or the CLI version lacks required flags.
+- A requested committed ref is missing locally during an offline request.
 - The requested diff is empty, contains secrets, or fails validation.
+- Untracked files exist in an unstaged review request (report them separately
+  as excluded rather than staging or adding them silently).
 - `plan --diff-inventory-only` rejects an unsupported diff (binary, rename,
   copy, mode change, symlink, duplicate record, or missing regular mode).
 - Inference is not authorized for the configured destination or data.
@@ -130,18 +160,23 @@ Stop and report without mutating repository files or retrying silently when:
 
 ## Failure handling and recovery
 
-- **Exit codes (default `--exit-semantics review`):**
-  - `0`: complete review with no required fixes or required human decisions.
-  - `1`: complete review with required fixes remaining.
-  - `2`: incomplete review (`partial`, `provider_failed`, `budget_exhausted`),
-    invalid input, or human decision required (`action_required`).
-  - `doctor` uses `0` (pass), `2` (action required / invalid), `3` (unknown).
-    `plan` uses `0` (ready), `2` (invalid input), `3` (not ready).
+- **Exit codes (keep commands separate):**
+  - Default one-shot review (`--exit-semantics review`):
+    - `0`: complete review with no required fixes or required human decisions.
+    - `1`: complete review with required fixes remaining.
+    - `2`: incomplete review (`partial`, `provider_failed`, `budget_exhausted`),
+      invalid input, or human decision required (`action_required`).
+  - `doctor`: `0` (pass), `2` (action required / invalid), `3` (unknown).
+  - `plan`: `0` (ready), `2` (invalid input), `3` (not ready).
+  - `prepare-diff`: `0` (patch written), `1` (invalid ref, empty diff, or limit error).
 - **Retain partial evidence:** when a diff includes an unsupported file (such as
   a binary), `review-sensei` exits `2` with `status: "partial"` and writes both
   the partial `review.json` (containing valid findings for reviewed text files)
   and `outcome.json`. Report the partial coverage and valid findings; never
   treat partial coverage as clean.
+- **Held human decisions:** when `outcome.json` reports `action_required` or
+  pending decisions (exit `2`), list each unresolved decision and stop; do not
+  treat a held review as clean or invent a disposition.
 - **Avoid stale outputs on restart:** if a rerun fails with `provider_failed`,
   `review-sensei` updates `--outcome` but does not overwrite an existing
   `--output` file. Use a fresh temporary directory or remove prior output files
@@ -154,14 +189,18 @@ Stop and report without mutating repository files or retrying silently when:
 
 Self-contained offline examples using `--provider fixture` and bundled synthetic
 assets live in [Examples](references/examples.md), including:
-- two-file, three-hunk staged and unstaged diff inventory and coverage;
+- committed endpoints (`prepare-diff` with local ref guard), staged, unstaged,
+  and supplied-patch scopes using a single `patch` variable;
+- two-file, three-hunk diff inventory and coverage with distractor isolation;
 - unsupported binary diff refusal and partial-result retention;
-- review-only vs explicitly requested repair contrast with zero-mutation proof.
+- empty-diff and untracked-file handling, held decisions, and review-only vs
+  explicitly requested repair contrast with zero-mutation proof.
 
 ## Install, update, remove
 
-See [Install, update, remove](references/install.md) for copying this single
-folder from a reviewed commit SHA without overwriting custom copies.
+See [Install, update, remove](references/install.md) for safe POSIX `/bin/sh`
+installation, update, and removal of this single folder from an immutable
+reviewed commit SHA without overwriting custom copies.
 
 Optional upstream provenance (pinned reference only, not required offline):
 [installation](https://github.com/malsabbagh/review-sensei/blob/fbfb7e628b76a972d50f289207fb1f43bdce1010/docs/installation.md),

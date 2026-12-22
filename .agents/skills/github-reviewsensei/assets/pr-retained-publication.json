@@ -1,0 +1,29 @@
+{
+  "pull_request": {
+    "number": 42,
+    "draft": false,
+    "head": {"sha": "dddddddddddddddddddddddddddddddddddddddd", "ref": "feature/throttled-delivery"},
+    "base": {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "ref": "main"}
+  },
+  "caller": {
+    "path": ".github/workflows/review-sensei-review.yml",
+    "uses": "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6-stable",
+    "resolved_workflow_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "contract_version": "v6",
+    "supported_operations": ["status", "verify", "rescan", "review remaining", "pause", "continue"]
+  },
+  "check_runs": [],
+  "reviews": [],
+  "workflow_runs": [
+    {"id": 8010, "status": "completed", "conclusion": "failure", "head_sha": "dddddddddddddddddddddddddddddddddddddddd"}
+  ],
+  "open_blocking": [],
+  "pending_text_files": [],
+  "retained_checkpoint": {
+    "complete": true,
+    "delivery_status": "throttled",
+    "retry_after_utc": "2026-12-22T06:00:00Z",
+    "original_run_id": 8010
+  },
+  "hold": "delivery_throttled:retry_after_utc"
+}

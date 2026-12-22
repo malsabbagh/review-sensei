@@ -16,6 +16,7 @@ No check performs a provider call, a network request, or a GitHub write.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -39,6 +40,16 @@ PUBLIC_CONTRACTS = ROOT / "docs" / "public-contracts.md"
 GETTING_STARTED = ROOT / "docs" / "site" / "getting-started" / "index.html"
 AGENT_SKILLS = ROOT / ".agents" / "skills"
 LOCAL_SKILL = AGENT_SKILLS / "local-reviewsensei" / "SKILL.md"
+LOCAL_SKILL_EXAMPLES = (
+    AGENT_SKILLS / "local-reviewsensei" / "references" / "examples.md"
+)
+LOCAL_SKILL_INSTALL = AGENT_SKILLS / "local-reviewsensei" / "references" / "install.md"
+GITHUB_SKILL_EXAMPLES = (
+    AGENT_SKILLS / "github-reviewsensei" / "references" / "examples.md"
+)
+GITHUB_SKILL_INSTALL = (
+    AGENT_SKILLS / "github-reviewsensei" / "references" / "install.md"
+)
 GITHUB_SETUP = AGENT_SKILLS / "github-reviewsensei" / "references" / "setup.md"
 GITHUB_COMMANDS = AGENT_SKILLS / "github-reviewsensei" / "references" / "commands.md"
 CANONICAL_V6_CALLER = (
@@ -884,24 +895,109 @@ class DocumentedV6SkillTests(unittest.TestCase):
             env = {"PATH": os.environ.get("PATH", ""), "HOME": str(home)}
 
             cases = {
-                "pr-blocked-defect.json": ("failure", False, [], ["RS-ABC123"], []),
+                "pr-blocked-defect.json": (
+                    "failure",
+                    False,
+                    [],
+                    ["RS-ABC123"],
+                    [],
+                    "report_blocking_findings",
+                ),
                 "pr-missing-coverage.json": (
                     "action_required",
                     False,
                     [],
                     [],
                     ["src/parser.py"],
+                    "review_remaining_if_authorized",
                 ),
-                "pr-active-writer.json": ("missing", False, [9001], [], []),
-                "pr-stale-approval.json": ("missing", False, [], [], []),
-                "pr-lost-response.json": ("missing", False, [], [], []),
+                "pr-active-writer.json": (
+                    "missing",
+                    False,
+                    [9001],
+                    [],
+                    [],
+                    "wait_active_run",
+                ),
+                "pr-stale-approval.json": (
+                    "missing",
+                    False,
+                    [],
+                    [],
+                    [],
+                    "refresh_or_verify_if_authorized",
+                ),
+                "pr-lost-response.json": (
+                    "missing",
+                    False,
+                    [],
+                    [],
+                    [],
+                    "reconcile_readback",
+                ),
+                "pr-wrong-app.json": (
+                    "missing",
+                    False,
+                    [],
+                    [],
+                    [],
+                    "reject_non_authoritative_app",
+                ),
+                "pr-head-change.json": (
+                    "missing",
+                    False,
+                    [],
+                    [],
+                    [],
+                    "refresh_evidence",
+                ),
+                "pr-unresolved-decision.json": (
+                    "action_required",
+                    False,
+                    [],
+                    [],
+                    [],
+                    "await_human_decision",
+                ),
+                "pr-retained-publication.json": (
+                    "missing",
+                    False,
+                    [],
+                    [],
+                    [],
+                    "rerun_job",
+                ),
+                "pr-incompatible-caller.json": (
+                    "action_required",
+                    False,
+                    [],
+                    [],
+                    ["src/engine.py"],
+                    "stop_incompatible_caller",
+                ),
             }
+            # Recording fake `gh` proves triage never invokes any GitHub write.
+            fake_bin = base / "fake-bin"
+            fake_bin.mkdir()
+            write_log = base / "gh-calls.log"
+            fake_gh = fake_bin / "gh"
+            fake_gh.write_text(
+                f'#!/bin/sh\necho "$*" >> "{write_log}"\nexit 99\n',
+                encoding="utf-8",
+            )
+            fake_gh.chmod(0o755)
+            triage_env = {
+                **env,
+                "PATH": str(fake_bin) + os.pathsep + env["PATH"],
+            }
+
             for filename, (
                 exp_check,
                 exp_approval,
                 exp_active,
                 exp_blocking,
                 exp_pending,
+                exp_next_action,
             ) in cases.items():
                 with self.subTest(fixture=filename):
                     cmd = triage_snippet.replace(
@@ -911,7 +1007,7 @@ class DocumentedV6SkillTests(unittest.TestCase):
                         cmd,
                         shell=True,
                         cwd=project,
-                        env=env,
+                        env=triage_env,
                         capture_output=True,
                         text=True,
                         timeout=30,
@@ -923,17 +1019,607 @@ class DocumentedV6SkillTests(unittest.TestCase):
                     self.assertEqual(out["active_runs"], exp_active)
                     self.assertEqual(out["open_blocking"], exp_blocking)
                     self.assertEqual(out["pending_text_files"], exp_pending)
+                    self.assertEqual(out["next_safe_action"], exp_next_action)
                     if filename == "pr-lost-response.json":
                         self.assertEqual(
                             out["hold"], "ambiguous_write_outcome:result_persistence"
                         )
+                    if filename == "pr-wrong-app.json":
+                        self.assertEqual(out["non_authoritative_checks"], ["other-app"])
+                    if filename == "pr-head-change.json":
+                        self.assertTrue(out["head_changed"])
+                    if filename == "pr-unresolved-decision.json":
+                        self.assertEqual(out["pending_decisions"], ["RS-DEC01"])
+                    if filename == "pr-retained-publication.json":
+                        self.assertEqual(
+                            out["retained_checkpoint"]["original_run_id"], 8010
+                        )
+                        self.assertNotEqual(out["next_safe_action"], "rescan")
+                    if filename == "pr-incompatible-caller.json":
+                        self.assertEqual(
+                            out["unsupported_operation"], "review remaining"
+                        )
 
+            self.assertFalse(
+                write_log.exists(),
+                "read-only triage must never invoke gh or perform writes",
+            )
             after = {
                 p.relative_to(project).as_posix(): p.read_bytes()
                 for p in sorted(project.rglob("*"))
                 if p.is_file()
             }
             self.assertEqual(after, before)
+
+    def test_github_skill_authorized_recovery_single_bounded_action_with_fake(
+        self,
+    ) -> None:
+        assets = AGENT_SKILLS / "github-reviewsensei" / "assets"
+
+        def simulate_recovery(
+            rec: dict[str, object], *, expected_head: str, authorized: bool
+        ) -> tuple[list[tuple[str, str]], dict[str, object] | None]:
+            writes: list[tuple[str, str]] = []
+            if not authorized:
+                return writes, None
+            pr = rec["pull_request"]
+            assert isinstance(pr, dict)
+            head = pr["head"]["sha"]
+            if head != expected_head or (
+                rec.get("initial_head_sha") and rec.get("initial_head_sha") != head
+            ):
+                return writes, None
+            active = [
+                r
+                for r in rec.get("workflow_runs", [])  # type: ignore[union-attr]
+                if r["status"] in ("queued", "in_progress")
+            ]
+            if active:
+                return writes, None
+            if rec.get("hold") == "ambiguous_write_outcome:result_persistence":
+                return writes, None
+            caller = rec.get("caller", {})
+            assert isinstance(caller, dict)
+            requested_op = rec.get("requested_operation")
+            supported_ops = caller.get("supported_operations")
+            if (
+                requested_op
+                and isinstance(supported_ops, list)
+                and requested_op not in supported_ops
+            ):
+                return writes, None
+            checkpoint = rec.get("retained_checkpoint")
+            if (
+                isinstance(checkpoint, dict)
+                and checkpoint.get("complete")
+                and checkpoint.get("delivery_status") == "throttled"
+            ):
+                run_id = str(checkpoint["original_run_id"])
+                writes.append(("rerun_job", run_id))
+                return writes, {
+                    "action": "rerun_job",
+                    "run_id": run_id,
+                    "head_sha": head,
+                }
+            if rec.get("pending_text_files"):
+                cmd = f"@reviewsensei review remaining commit {head}"
+                writes.append(("post_comment", cmd))
+                return writes, {
+                    "action": "post_comment",
+                    "command": cmd,
+                    "head_sha": head,
+                }
+            return writes, None
+
+        for blocked_fixture in (
+            "pr-active-writer.json",
+            "pr-head-change.json",
+            "pr-incompatible-caller.json",
+            "pr-lost-response.json",
+        ):
+            rec = json.loads((assets / blocked_fixture).read_text(encoding="utf-8"))
+            writes, receipt = simulate_recovery(
+                rec,
+                expected_head=rec["pull_request"]["head"]["sha"],
+                authorized=True,
+            )
+            with self.subTest(blocked=blocked_fixture):
+                self.assertEqual(writes, [])
+                self.assertIsNone(receipt)
+
+        # Retained publication uses exactly ONE rerun_job (never rescan) + readback.
+        retained = json.loads(
+            (assets / "pr-retained-publication.json").read_text(encoding="utf-8")
+        )
+        writes, receipt = simulate_recovery(
+            retained,
+            expected_head=retained["pull_request"]["head"]["sha"],
+            authorized=True,
+        )
+        self.assertEqual(writes, [("rerun_job", "8010")])
+        self.assertEqual(
+            receipt,
+            {
+                "action": "rerun_job",
+                "run_id": "8010",
+                "head_sha": retained["pull_request"]["head"]["sha"],
+            },
+        )
+
+        # Missing coverage posts exactly ONE bounded review remaining command + readback.
+        missing = json.loads(
+            (assets / "pr-missing-coverage.json").read_text(encoding="utf-8")
+        )
+        head = missing["pull_request"]["head"]["sha"]
+        writes, receipt = simulate_recovery(
+            missing, expected_head=head, authorized=True
+        )
+        self.assertEqual(
+            writes, [("post_comment", f"@reviewsensei review remaining commit {head}")]
+        )
+        self.assertEqual(receipt["head_sha"], head)  # type: ignore[index]
+
+    def test_local_skill_scope_examples_preserve_patch_digest_and_repair_contrast(
+        self,
+    ) -> None:
+        blocks = list(_fenced_blocks(LOCAL_SKILL, "bash"))
+        # Verify SKILL.md creates `work` before scope selection and uses `$patch` consistently.
+        skill_text = LOCAL_SKILL.read_text(encoding="utf-8")
+        self.assertIn("work=$(mktemp -d)", skill_text)
+        self.assertIn('plan --diff "$patch" --json --diff-inventory-only', skill_text)
+        self.assertIn('plan --diff "$patch" --json', skill_text)
+        self.assertIn('review-sensei --diff "$patch"', skill_text)
+        self.assertNotIn('plan --diff "$work/pr.patch"', skill_text)
+        self.assertNotIn('review-sensei --diff "$work/pr.patch"', skill_text)
+
+        committed_block = next(b for b in blocks if "prepare-diff" in b)
+        staged_block = next(b for b in blocks if 'patch="$work/staged.patch"' in b)
+        unstaged_block = next(b for b in blocks if 'patch="$work/unstaged.patch"' in b)
+        supplied_block = next(b for b in blocks if 'patch="$SUPPLIED_PATCH"' in b)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            project = base / "repo"
+            home = base / "home"
+            work = base / "work"
+            project.mkdir()
+            home.mkdir()
+            work.mkdir()
+            skill = project / ".agents" / "skills" / "local-reviewsensei"
+            shutil.copytree(AGENT_SKILLS / "local-reviewsensei", skill)
+
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": str(home),
+                "GIT_CONFIG_NOSYSTEM": "1",
+            }
+            if os.environ.get("REVIEWSENSEI_REQUIRE_INSTALLED") != "1":
+                env["PYTHONPATH"] = str(ROOT / "src")
+
+            def git(*args: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["git", *args],
+                    cwd=project,
+                    env=env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+
+            def cli(*args: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [sys.executable, "-m", "review_sensei", *args],
+                    cwd=project,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+
+            def sh_with_cli(body: str, extra_env: dict[str, str] | None = None):
+                # Route `review-sensei` to sys.executable -m review_sensei in PATH.
+                shim_dir = base / "shim"
+                shim_dir.mkdir(exist_ok=True)
+                shim = shim_dir / "review-sensei"
+                shim.write_text(
+                    f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -m review_sensei "$@"\n',
+                    encoding="utf-8",
+                )
+                shim.chmod(0o755)
+                run_env = {
+                    **env,
+                    "PATH": str(shim_dir) + os.pathsep + env["PATH"],
+                }
+                if extra_env:
+                    run_env.update(extra_env)
+                return subprocess.run(
+                    ["/bin/sh", "-euc", body],
+                    cwd=project,
+                    env=run_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "Test User")
+            git("config", "user.email", "test@example.invalid")
+            (project / "committed_only.py").write_text("VALUE = 0\n", encoding="utf-8")
+            (project / "distractor.py").write_text("DISTRACTOR = 1\n", encoding="utf-8")
+            (project / "calc.py").write_text(
+                "def total(items):\n"
+                "    result = 0\n"
+                "    for item in items:\n"
+                "        result += item\n"
+                "    return result\n\n\n"
+                "def unused():\n"
+                "    pass\n\n\n"
+                "def count(items):\n"
+                "    return len(items)\n",
+                encoding="utf-8",
+            )
+            (project / "limits.py").write_text("LIMIT = 10\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-q", "-m", "base")
+
+            # Committed branch change (distinct from staged, unstaged, untracked).
+            git("checkout", "-q", "-b", "feature")
+            (project / "committed_only.py").write_text("VALUE = 1\n", encoding="utf-8")
+            git("add", "committed_only.py")
+            git("commit", "-q", "-m", "feature commit")
+
+            # Staged two-file, three-hunk change.
+            (project / "calc.py").write_text(
+                "def total(items):\n"
+                "    result = 1\n"
+                "    for item in items:\n"
+                "        result += item\n"
+                "    return result\n\n\n"
+                "def unused():\n"
+                "    pass\n\n\n"
+                "def count(items):\n"
+                "    return len(items) - 1\n",
+                encoding="utf-8",
+            )
+            (project / "limits.py").write_text("LIMIT = 11\n", encoding="utf-8")
+            git("add", "calc.py", "limits.py")
+
+            # Independent unstaged change + untracked distractor file.
+            (project / "distractor.py").write_text("DISTRACTOR = 2\n", encoding="utf-8")
+            (project / "untracked_note.txt").write_text(
+                "do not include automatically\n", encoding="utf-8"
+            )
+
+            def snapshot():
+                files = {
+                    p.relative_to(project).as_posix(): p.read_bytes()
+                    for p in sorted(project.rglob("*"))
+                    if p.is_file() and ".git" not in p.parts
+                }
+                return files, git("ls-files", "--stage").stdout, git("show-ref").stdout
+
+            before = snapshot()
+
+            # 1. Missing local ref stops BEFORE prepare-diff (offline guard).
+            missing_ref_script = f'work="{work}"\n' + committed_block.replace(
+                'base_ref="origin/main"', 'base_ref="missing/ref"'
+            )
+            missing_res = sh_with_cli(missing_ref_script)
+            self.assertNotEqual(missing_res.returncode, 0)
+            self.assertFalse((work / "pr.patch").exists())
+
+            # 2. Committed scope captures ONLY committed_only.py.
+            committed_script = (
+                f'work="{work}"\n'
+                + committed_block.replace('base_ref="origin/main"', 'base_ref="main"')
+                + '\nreview-sensei plan --diff "$patch" --json --diff-inventory-only > "$work/pr-inv.json"\n'
+            )
+            res = sh_with_cli(committed_script)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            pr_inv = json.loads((work / "pr-inv.json").read_text(encoding="utf-8"))
+            self.assertEqual(pr_inv["paths"], ["committed_only.py"])
+
+            # 3. Staged scope captures calc.py (2 hunks) + limits.py (1 hunk) and keeps digest identical.
+            staged_script = (
+                f'work="{work}"\n'
+                + staged_block
+                + '\nreview-sensei plan --diff "$patch" --json --diff-inventory-only > "$work/staged-inv.json"\n'
+                + f'review-sensei --diff "$patch" --config "{skill}/assets/config.yml" '
+                + f'--provider fixture --model fixture-v1 --fixture-response "{skill}/assets/fixture-findings.json" '
+                + '--format json --output "$work/staged-review.json" --outcome "$work/staged-outcome.json" --no-learning-proposals\n'
+            )
+            staged_digest_before = None
+            res = sh_with_cli(staged_script)
+            self.assertEqual(res.returncode, 1, res.stderr)
+            staged_digest_before = hashlib.sha256(
+                (work / "staged.patch").read_bytes()
+            ).hexdigest()
+            staged_inv = json.loads(
+                (work / "staged-inv.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(staged_inv["paths"], ["calc.py", "limits.py"])
+            self.assertEqual(len(staged_inv["hunks"]), 3)
+            staged_rev = json.loads(
+                (work / "staged-review.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                staged_rev["coverage"]["enumerated_paths"], ["calc.py", "limits.py"]
+            )
+            self.assertEqual(
+                hashlib.sha256((work / "staged.patch").read_bytes()).hexdigest(),
+                staged_digest_before,
+            )
+
+            # 4. Unstaged scope captures ONLY distractor.py and omits untracked_note.txt.
+            unstaged_script = (
+                f'work="{work}"\n'
+                + unstaged_block
+                + '\ngit ls-files --others --exclude-standard > "$work/untracked.txt"\n'
+                + 'review-sensei plan --diff "$patch" --json --diff-inventory-only > "$work/unstaged-inv.json"\n'
+            )
+            res = sh_with_cli(unstaged_script)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            unstaged_inv = json.loads(
+                (work / "unstaged-inv.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(unstaged_inv["paths"], ["distractor.py"])
+            self.assertIn(
+                "untracked_note.txt",
+                (work / "untracked.txt").read_text(encoding="utf-8"),
+            )
+
+            # 5. Supplied patch scope inspects external patch as data.
+            supplied = base / "external.patch"
+            supplied.write_text(
+                "diff --git a/ext.py b/ext.py\n"
+                "index 1111111..2222222 100644\n"
+                "--- a/ext.py\n"
+                "+++ b/ext.py\n"
+                "@@ -1 +1 @@\n"
+                "-old = 1\n"
+                "+new = 2\n",
+                encoding="utf-8",
+            )
+            supplied_digest = hashlib.sha256(supplied.read_bytes()).hexdigest()
+            supplied_script = (
+                f'work="{work}"\n'
+                + supplied_block
+                + '\nreview-sensei plan --diff "$patch" --json --diff-inventory-only > "$work/supplied-inv.json"\n'
+            )
+            res = sh_with_cli(
+                supplied_script, extra_env={"SUPPLIED_PATCH": str(supplied)}
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(
+                json.loads((work / "supplied-inv.json").read_text(encoding="utf-8"))[
+                    "paths"
+                ],
+                ["ext.py"],
+            )
+            self.assertEqual(
+                hashlib.sha256(supplied.read_bytes()).hexdigest(), supplied_digest
+            )
+
+            # 6. Empty diff refused (exit 2).
+            empty_patch = work / "empty.patch"
+            empty_patch.write_text("", encoding="utf-8")
+            empty_res = cli(
+                "plan", "--diff", str(empty_patch), "--json", "--diff-inventory-only"
+            )
+            self.assertEqual(empty_res.returncode, 2)
+
+            # Review-only guarantee: worktree, index, refs, and untracked files untouched.
+            self.assertEqual(snapshot(), before)
+
+            # 7. Separate explicit repair + fresh reassessment into new output path -> exit 0.
+            repaired_calc = (
+                (project / "calc.py")
+                .read_text(encoding="utf-8")
+                .replace("result = 1", "result = 0")
+            )
+            (project / "calc.py").write_text(repaired_calc, encoding="utf-8")
+            git("add", "calc.py")
+            repaired_patch = work / "repaired.patch"
+            repaired_patch.write_text(
+                git(
+                    "diff",
+                    "--cached",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                ).stdout,
+                encoding="utf-8",
+            )
+            reassess = cli(
+                "--diff",
+                str(repaired_patch),
+                "--config",
+                str(skill / "assets" / "config.yml"),
+                "--provider",
+                "fixture",
+                "--model",
+                "fixture-v1",
+                "--fixture-response",
+                str(skill / "assets" / "fixture-clean.json"),
+                "--format",
+                "json",
+                "--output",
+                str(work / "repaired-review.json"),
+                "--outcome",
+                str(work / "repaired-outcome.json"),
+                "--no-learning-proposals",
+            )
+            self.assertEqual(reassess.returncode, 0, reassess.stderr)
+            reassess_out = json.loads(
+                (work / "repaired-outcome.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(reassess_out["status"], "reviewed")
+
+    def test_plain_sh_install_update_remove_scripts_for_both_skills(self) -> None:
+        for name, install_doc in (
+            ("local-reviewsensei", LOCAL_SKILL_INSTALL),
+            ("github-reviewsensei", GITHUB_SKILL_INSTALL),
+        ):
+            with self.subTest(skill=name), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                scripts = [
+                    b
+                    for b in _fenced_blocks(install_doc, "sh")
+                    if b.startswith("#!/bin/sh\n")
+                ]
+                self.assertEqual(len(scripts), 3, "expected install, update, remove")
+                install_sh, update_sh, remove_sh = [
+                    base / f"{label}.sh" for label in ("install", "update", "remove")
+                ]
+                for path, body in zip((install_sh, update_sh, remove_sh), scripts):
+                    path.write_text(body + "\n", encoding="utf-8")
+                    path.chmod(0o755)
+
+                # Create a synthetic upstream repo with v1 and v2 commits.
+                upstream = base / "upstream"
+                upstream.mkdir()
+                git_env = {
+                    "PATH": os.environ.get("PATH", ""),
+                    "HOME": str(base),
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                }
+
+                def ugit(*args: str) -> str:
+                    return subprocess.run(
+                        ["git", *args],
+                        cwd=upstream,
+                        env=git_env,
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    ).stdout.strip()
+
+                ugit("init", "-q", "-b", "main")
+                ugit("config", "user.name", "Test")
+                ugit("config", "user.email", "test@example.invalid")
+                dest_skill_dir = upstream / ".agents" / "skills" / name
+                shutil.copytree(AGENT_SKILLS / name, dest_skill_dir)
+                ugit("add", ".")
+                ugit("commit", "-q", "-m", "v1")
+                v1 = ugit("rev-parse", "HEAD")
+
+                # Commit v2 (update SKILL.md comment) and an empty commit lacking the skill.
+                (dest_skill_dir / "SKILL.md").write_text(
+                    (dest_skill_dir / "SKILL.md").read_text(encoding="utf-8")
+                    + "\n<!-- v2 -->\n",
+                    encoding="utf-8",
+                )
+                ugit("add", ".")
+                ugit("commit", "-q", "-m", "v2")
+                v2 = ugit("rev-parse", "HEAD")
+
+                shutil.rmtree(dest_skill_dir)
+                ugit("add", "-A")
+                ugit("commit", "-q", "-m", "missing skill")
+                missing_rev = ugit("rev-parse", "HEAD")
+
+                target = base / "target" / ".agents" / "skills" / name
+                sibling = target.parent / "other-skill"
+                sibling.mkdir(parents=True)
+                (sibling / "keep.txt").write_text("keep", encoding="utf-8")
+                backup_dir = base / "backups"
+
+                def run_sh(script: Path, *args: str, env=None):
+                    return subprocess.run(
+                        ["/bin/sh", str(script), *args],
+                        env=env or git_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+
+                # Bad revision fails cleanly.
+                self.assertNotEqual(
+                    run_sh(
+                        install_sh, str(upstream), "deadbeef", str(target)
+                    ).returncode,
+                    0,
+                )
+                self.assertFalse(target.exists())
+
+                # Missing skill folder fails cleanly.
+                self.assertNotEqual(
+                    run_sh(
+                        install_sh, str(upstream), missing_rev, str(target)
+                    ).returncode,
+                    0,
+                )
+                self.assertFalse(target.exists())
+
+                # Failed tar extraction fails cleanly without leaving target behind.
+                bad_bin = base / "bad-bin"
+                bad_bin.mkdir()
+                bad_tar = bad_bin / "tar"
+                bad_tar.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+                bad_tar.chmod(0o755)
+                bad_env = {
+                    **git_env,
+                    "PATH": str(bad_bin) + os.pathsep + git_env["PATH"],
+                }
+                self.assertNotEqual(
+                    run_sh(
+                        install_sh, str(upstream), v1, str(target), env=bad_env
+                    ).returncode,
+                    0,
+                )
+                self.assertFalse(target.exists())
+
+                # Clean install v1 -> succeeds, idempotent re-run exits 0.
+                self.assertEqual(
+                    run_sh(install_sh, str(upstream), v1, str(target)).returncode, 0
+                )
+                self.assertTrue((target / "SKILL.md").is_file())
+                self.assertEqual(
+                    run_sh(install_sh, str(upstream), v1, str(target)).returncode, 0
+                )
+
+                # Custom edit protects against install overwrite, update, and remove.
+                custom = target / "custom.txt"
+                custom.write_text("user customization\n", encoding="utf-8")
+                self.assertEqual(
+                    run_sh(install_sh, str(upstream), v2, str(target)).returncode, 2
+                )
+                self.assertEqual(
+                    run_sh(
+                        update_sh,
+                        str(upstream),
+                        v1,
+                        v2,
+                        str(target),
+                        str(backup_dir),
+                    ).returncode,
+                    2,
+                )
+                self.assertEqual(
+                    run_sh(remove_sh, str(upstream), v1, str(target)).returncode, 2
+                )
+                self.assertTrue(custom.is_file())
+
+                # Clean update v1 -> v2 creates backup and updates content.
+                custom.unlink()
+                res_upd = run_sh(
+                    update_sh, str(upstream), v1, v2, str(target), str(backup_dir)
+                )
+                self.assertEqual(res_upd.returncode, 0, res_upd.stderr)
+                self.assertTrue((backup_dir / f"{name}.{v1}" / "SKILL.md").is_file())
+                self.assertIn(
+                    "<!-- v2 -->", (target / "SKILL.md").read_text(encoding="utf-8")
+                )
+
+                # Clean remove deletes only target, leaving sibling untouched.
+                res_rm = run_sh(remove_sh, str(upstream), v2, str(target))
+                self.assertEqual(res_rm.returncode, 0, res_rm.stderr)
+                self.assertFalse(target.exists())
+                self.assertEqual(
+                    (sibling / "keep.txt").read_text(encoding="utf-8"), "keep"
+                )
 
 
 if __name__ == "__main__":

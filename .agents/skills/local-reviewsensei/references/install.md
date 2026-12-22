@@ -5,7 +5,7 @@
 Install a pinned `review-sensei` release in an isolated Python virtual
 environment (Python 3.11–3.14):
 
-```bash
+```sh
 python3 -m venv /path/to/reviewsensei-venv
 /path/to/reviewsensei-venv/bin/python -m pip install "review-sensei==0.9.6"
 /path/to/reviewsensei-venv/bin/review-sensei --version
@@ -14,45 +14,127 @@ python3 -m venv /path/to/reviewsensei-venv
 `git` is required for `prepare-diff` and local diff capture. The
 `review-sensei-github` package is not required.
 
-## Install this skill folder
+## Install this skill folder (plain `/bin/sh`)
 
-Copy only `.agents/skills/local-reviewsensei/` from a reviewed ReviewSensei
-commit SHA into the target repository's `.agents/skills/` directory. Do not
-install globally or modify editor/agent settings.
+Extract only `.agents/skills/local-reviewsensei/` from an immutable reviewed
+ReviewSensei commit SHA into a temporary archive, stage and verify it, compare
+against any existing installation, and never overwrite custom edits.
 
-```bash
-# 1. Record the reviewed ReviewSensei commit SHA from your trusted clone:
-rev=$(git -C /path/to/review-sensei rev-parse HEAD)
-echo "Reviewing skill at $rev"
+```sh
+#!/bin/sh
+set -eu
 
-# 2. Check whether a copy already exists before copying:
-dest="/path/to/target-repo/.agents/skills/local-reviewsensei"
+repo="${1:?usage: repo rev dest [baseline_rev]}"
+ref="${2:?usage: repo rev dest [baseline_rev]}"
+dest="${3:?usage: repo rev dest [baseline_rev]}"
+skill_rel=".agents/skills/local-reviewsensei"
+
+rev=$(git -C "$repo" rev-parse --verify "${ref}^{commit}")
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+
+git -C "$repo" archive --format=tar --output="$tmp/skill.tar" "$rev" "$skill_rel"
+mkdir -p "$tmp/stage"
+tar -xf "$tmp/skill.tar" -C "$tmp/stage"
+staged="$tmp/stage/$skill_rel"
+test -f "$staged/SKILL.md"
+
 if [ -e "$dest" ]; then
-  diff -ru "$dest" "/path/to/review-sensei/.agents/skills/local-reviewsensei"
-  echo "Destination exists; compare and preserve any custom edits before replacing."
-else
-  mkdir -p "$(dirname "$dest")"
-  cp -R "/path/to/review-sensei/.agents/skills/local-reviewsensei" "$dest"
+  if ! diff -ru "$dest" "$staged" >/dev/null; then
+    diff -ru "$dest" "$staged" || true
+    echo "Destination exists with differences; preserving custom edits." >&2
+    exit 2
+  fi
+  echo "Already installed identically at $rev."
+  exit 0
 fi
+
+parent=$(dirname "$dest")
+mkdir -p "$parent"
+cp -R "$staged" "$tmp/copy"
+mv "$tmp/copy" "$dest"
+diff -ru "$staged" "$dest" >/dev/null
+echo "Installed $skill_rel from $rev to $dest"
 ```
 
-Record `$rev` in your commit message or notes so future updates can detect
-local customizations.
+Record `$rev` in your commit message or notes so future updates can verify
+whether local customizations were made.
 
-## Update
+## Update (plain `/bin/sh`, refuses to overwrite custom edits)
 
-Compare your installed folder against the new reviewed commit before replacing:
+Compare the installed folder against the previously recorded `$baseline_rev`
+before replacing with `$new_rev`. Keep a backup outside `.agents/skills/` and
+verify readback:
 
-```bash
-diff -ru "$dest" "/path/to/review-sensei/.agents/skills/local-reviewsensei"
+```sh
+#!/bin/sh
+set -eu
+
+repo="${1:?usage: repo baseline_rev new_rev dest backup_dir}"
+baseline_ref="${2:?usage: repo baseline_rev new_rev dest backup_dir}"
+new_ref="${3:?usage: repo baseline_rev new_rev dest backup_dir}"
+dest="${4:?usage: repo baseline_rev new_rev dest backup_dir}"
+backup_dir="${5:?usage: repo baseline_rev new_rev dest backup_dir}"
+skill_rel=".agents/skills/local-reviewsensei"
+
+baseline_rev=$(git -C "$repo" rev-parse --verify "${baseline_ref}^{commit}")
+new_rev=$(git -C "$repo" rev-parse --verify "${new_ref}^{commit}")
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+
+git -C "$repo" archive --format=tar --output="$tmp/base.tar" "$baseline_rev" "$skill_rel"
+git -C "$repo" archive --format=tar --output="$tmp/new.tar" "$new_rev" "$skill_rel"
+mkdir -p "$tmp/base" "$tmp/new"
+tar -xf "$tmp/base.tar" -C "$tmp/base"
+tar -xf "$tmp/new.tar" -C "$tmp/new"
+test -f "$tmp/base/$skill_rel/SKILL.md"
+test -f "$tmp/new/$skill_rel/SKILL.md"
+
+if ! diff -ru "$tmp/base/$skill_rel" "$dest" >/dev/null; then
+  diff -ru "$tmp/base/$skill_rel" "$dest" || true
+  echo "Custom edits detected against $baseline_rev; merge manually instead of overwriting." >&2
+  exit 2
+fi
+
+mkdir -p "$backup_dir"
+backup="$backup_dir/local-reviewsensei.$baseline_rev"
+rm -rf "$backup"
+mv "$dest" "$backup"
+cp -R "$tmp/new/$skill_rel" "$dest"
+diff -ru "$tmp/new/$skill_rel" "$dest" >/dev/null
+echo "Updated $dest from $baseline_rev to $new_rev (backup at $backup)"
 ```
 
-If you have local customizations, merge them manually rather than overwriting.
+## Remove (plain `/bin/sh`)
 
-## Remove
+Verify no custom edits remain against `$baseline_rev`, then remove only this
+folder:
 
-Check for custom edits, then remove only this folder:
+```sh
+#!/bin/sh
+set -eu
 
-```bash
-rm -rf "/path/to/target-repo/.agents/skills/local-reviewsensei"
+repo="${1:?usage: repo baseline_rev dest}"
+baseline_ref="${2:?usage: repo baseline_rev dest}"
+dest="${3:?usage: repo baseline_rev dest}"
+skill_rel=".agents/skills/local-reviewsensei"
+
+baseline_rev=$(git -C "$repo" rev-parse --verify "${baseline_ref}^{commit}")
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+
+git -C "$repo" archive --format=tar --output="$tmp/base.tar" "$baseline_rev" "$skill_rel"
+mkdir -p "$tmp/base"
+tar -xf "$tmp/base.tar" -C "$tmp/base"
+test -f "$tmp/base/$skill_rel/SKILL.md"
+
+if ! diff -ru "$tmp/base/$skill_rel" "$dest" >/dev/null; then
+  diff -ru "$tmp/base/$skill_rel" "$dest" || true
+  echo "Custom edits detected; refusing to remove $dest automatically." >&2
+  exit 2
+fi
+
+rm -rf "$dest"
+test ! -e "$dest"
+echo "Removed $dest"
 ```

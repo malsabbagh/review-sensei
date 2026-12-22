@@ -36,8 +36,10 @@ run's own `head_sha`, and where `@v6` points now are not proof of what
 executed. Read `docs/approval-recovery.md` and
 `docs/v6-joint-reassessment-evidence.md` in upstream ReviewSensei at the
 verified workflow commit. Also check the caller on the trusted default branch supports that
-operation; a callable can support more commands than the installed caller.
-If the recorded revision or the operation's support cannot be established,
+operation and distinguish `@v6-stable` (published-only) from `@v6`
+(source-built); a callable can support more commands than the installed caller,
+and older callers may not recognize newer short aliases such as plain review
+commands. If the recorded revision or the operation's support cannot be established,
 inspect only. Do not try a live command to learn its meaning.
 
 Use the installed caller's supported grammar. Post a new, unedited top-level
