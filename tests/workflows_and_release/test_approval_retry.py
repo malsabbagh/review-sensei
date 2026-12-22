@@ -101,8 +101,7 @@ class GitHub:
                 {"name": s["name"], "conclusion": outcome}
                 for s, outcome in zip(
                     workflow("v6")["jobs"]["v6"]["steps"],
-                    ["success"] * 6
-                    + ["failure", "skipped", "skipped", "success", "skipped"],
+                    ["success"] * 6 + ["failure", "skipped", "skipped"],
                     strict=True,
                 )
             ],
@@ -414,6 +413,7 @@ class ApprovalRetryTest(unittest.TestCase):
             verifier.write_text("raise SystemExit(1)")
             for patch_env in (
                 {"GITHUB_RUN_ATTEMPT": "1"},
+                {"GITHUB_REPOSITORY": "org/consumer"},
                 {"GITHUB_EVENT_NAME": "issue_comment"},
             ):
                 output.write_text("")

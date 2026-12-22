@@ -24,6 +24,7 @@ from review_sensei.configuration import ProductConfiguration, default_configurat
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
 from review_sensei.hosted import plan_hosted_execution
 
+from . import consumer_approval
 from .errors import (
     GitHubHTTPRateLimitError,
     GitHubHTTPTransientError,
@@ -4362,6 +4363,80 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
             raise ReviewInputError(
                 "installed workflow operation identity differs from the event"
             )
+    # The canonical consumer already invokes this installed entry point after
+    # reading its trusted policy. Do not ask the coordinator for a lease or
+    # contact a provider to verify a result the App has already published.
+    downstream = bool(
+        operation is not None
+        and options.require_published_verdict
+        and os.environ.get("GITHUB_ACTIONS") == "true"
+        and os.environ.get("GITHUB_REPOSITORY") != consumer_approval.REPO
+    )
+    if downstream:
+        if (
+            options.repository != os.environ.get("GITHUB_REPOSITORY")
+            or str(options.repository_id) != os.environ.get("GITHUB_REPOSITORY_ID")
+            or options.event != os.environ.get("GITHUB_EVENT_NAME")
+            or options.github_api_url.rstrip("/") != "https://api.github.com"
+            or str(run_id) != os.environ.get("GITHUB_RUN_ID")
+            or str(run_attempt) != os.environ.get("GITHUB_RUN_ATTEMPT")
+        ):
+            raise ReviewInputError(
+                "consumer workflow identity differs",
+                diagnostic="v6_retry_context_unverified",
+            )
+    if (
+        downstream
+        and operation is not None
+        and options.event == "pull_request"
+        and run_attempt > 1
+    ):
+        try:
+            verified = consumer_approval.probe(
+                options.repository,
+                options.repository_id,
+                options.pull_request,
+                operation.head_sha,
+                retry=(
+                    run_id,
+                    run_attempt,
+                    os.environ["GITHUB_TRIGGERING_ACTOR"],
+                    operation.base_sha,
+                ),
+            )
+            if verified["mode"] == "approved":
+                operation.verify()
+                receipt = {
+                    "protocol": "v6",
+                    "status": "skipped",
+                    "reason": "existing_native_approval_verified",
+                    "approval_review_id": verified["native_review"],
+                    "analyzed_head_sha": operation.head_sha,
+                    "model_calls_started": 0,
+                    "publication_writes": 0,
+                    "original_run": verified["original_run"],
+                }
+                rendered = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
+                if options.outcome is not None:
+                    options.outcome.write_text(rendered, encoding="utf-8")
+                summary = os.environ.get("GITHUB_STEP_SUMMARY")
+                if summary:
+                    with Path(summary).open("a", encoding="utf-8") as sink:
+                        print(consumer_approval.describe(verified), file=sink)
+                sys.stdout.write(rendered)
+                return 0
+            if verified["mode"] != "review":
+                raise consumer_approval.Ineligible("Unknown consumer retry mode.")
+        except consumer_approval.READ_ERRORS as error:
+            reason = (
+                str(error)
+                if isinstance(error, consumer_approval.Ineligible)
+                else "Original Actions attempt could not be verified."
+            )
+            raise ReviewInputError(
+                reason, diagnostic="v6_retry_approval_unverified"
+            ) from None
+
     coordinator = V6CoordinatorClient(base_url=options.coordinator_url)
     writes_enabled = True
     if options.policy_root is not None:
@@ -4493,7 +4568,50 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         workflow_token_transport=wf_transport,
         github_api_url=options.github_api_url,
     )
-    sys.stdout.write(json.dumps(outcome.to_dict(), indent=2, sort_keys=True) + "\n")
+    payload = outcome.to_dict()
+    if downstream and operation is not None:
+        if options.event == "pull_request" and run_attempt == 1 and operation.base_sha:
+            # Printed by the frozen runner itself, not a workflow step in customer YAML.
+            payload["consumer_retry_binding"] = consumer_approval.attestation(
+                options.repository_id,
+                options.pull_request,
+                operation.head_sha,
+                operation.base_sha,
+                run_id,
+            )
+        elif (
+            options.event
+            in ("issue_comment", "pull_request_review_comment", "workflow_dispatch")
+            and outcome.status == "completed"
+            and outcome.diagnostic is None
+            and outcome.lease_released
+            and outcome.approval_review_id
+        ):
+            # A command's verdict is already durable. Discovery is read-only and a
+            # failed discovery must not undo or misreport that command's own verdict.
+            try:
+                evidence = consumer_approval.probe(
+                    options.repository,
+                    options.repository_id,
+                    options.pull_request,
+                    operation.head_sha,
+                    approval_id=outcome.approval_review_id,
+                )
+                notice = consumer_approval.describe(evidence)
+            except consumer_approval.READ_ERRORS as error:
+                reason = (
+                    str(error)
+                    if isinstance(error, consumer_approval.Ineligible)
+                    else "GitHub evidence unavailable."
+                )
+                notice = f"Original Actions job unchanged. {reason}"
+            if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+                try:
+                    with Path(summary).open("a", encoding="utf-8") as sink:
+                        print(notice, file=sink)
+                except OSError:
+                    pass
+    sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
     if config.require_published_verdict:
         if outcome.status == "completed":
             return 0 if outcome.published_review_verdict in (0, 1) else 1
