@@ -178,9 +178,9 @@ def snapshot(get, subject):
         (author[0] != OWNER[0] and author[1] != OWNER[1]) or author == OWNER,
         "author_identity_changed",
     )
-    # A named status check is indexed by commit, not PR. Do not project an
-    # author-specific decision if another open PR, even on another base,
-    # shares this head. Include drafts; do not trust check_runs.pull_requests.
+    # Only PRs INTO this repository are peers. Include drafts and all of its
+    # target branches. PRs into OTHER repositories are outside this scope.
+    # Do not infer this inventory from check_runs.pull_requests.
     peers = scan(
         get,
         f"{prefix}/pulls",

@@ -146,7 +146,7 @@ class NamedApprovalTests(unittest.TestCase):
         api.reviews = [review(gate.REVIEWER, 2, sha=OLD), review(gate.OWNER, 3)]
         self.held(api, "needs_reviewsensei_approval")
 
-    def test_duplicate_shared_head_holds_even_if_draft_or_other_base(self):
+    def test_shared_head_holds_across_forks_and_target_branches_in_one_repository(self):
         api = API()
         api.peers.append(
             {
@@ -303,8 +303,18 @@ class NamedApprovalTests(unittest.TestCase):
             {"ref": "${{ github.sha }}", "persist-credentials": "false"},
         )
         self.assertNotIn("${{", run["run"])
-        self.assertTrue(
-            run["run"].startswith("python3 scripts/ci/named_approval_preflight.py ")
+        self.assertEqual(
+            run["env"],
+            {
+                "GH_TOKEN": "${{ github.token }}",
+                "TARGET_REPO": "${{ inputs.repository }}",
+                "PR": "${{ inputs.pr }}",
+                "HEAD_SHA": "${{ inputs.head }}",
+            },
+        )
+        self.assertEqual(
+            run["run"],
+            'python3 scripts/ci/named_approval_preflight.py -- "$TARGET_REPO" "$PR" "$HEAD_SHA"',
         )
 
 
