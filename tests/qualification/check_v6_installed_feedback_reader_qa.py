@@ -49,6 +49,16 @@ def check(args):
     if status in ("failed", "blocked"):
         print("Original oracle verdict:", status, file=sys.stderr)
         print(result.stderr, file=sys.stderr)
+        # A workflow that exits before the observer starts leaves no trace.
+        # Preserve its stderr above and keep scratch paths out of the verdict.
+        reason = observed.get("reason")
+        if (
+            status == "blocked"
+            and isinstance(reason, str)
+            and reason.startswith("[Errno 2]")
+            and "target-http-observed.jsonl" in reason
+        ):
+            return "blocked", {"reason": "workflow ended without observation evidence"}
         return status, observed
     if (
         status != "passed"

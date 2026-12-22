@@ -47,12 +47,26 @@ class FeedbackReaderQualification(unittest.TestCase):
         for status in ("blocked", "failed"):
             output = json.dumps({"status": status, "observed": observed})
             self.assertEqual(self.run_checker(output), (status, observed))
+        failed = json.dumps({"status": "failed", "observed": observed})
         self.assertEqual(
-            self.run_checker(
-                json.dumps({"status": "failed", "observed": observed}), reader.ERROR
-            ),
+            self.run_checker(failed, "unrelated log: " + reader.ERROR),
+            ("failed", observed),
+        )
+        self.assertEqual(
+            self.run_checker(failed, reader.ERROR),
             (
                 "failed",
                 {"reason": "budgeted feedback GET rejected the read-only body keyword"},
             ),
         )
+
+    def test_missing_observation_and_incidental_stderr(self):
+        missing = {
+            "reason": "[Errno 2] No such file or directory: 'target-http-observed.jsonl'"
+        }
+        self.assertEqual(
+            self.run_checker(json.dumps({"status": "blocked", "observed": missing})),
+            ("blocked", {"reason": "workflow ended without observation evidence"}),
+        )
+        passed = json.dumps({"status": "passed", "observed": reader.EXPECTED})
+        self.assertEqual(self.run_checker(passed, reader.ERROR)[0], "passed")
