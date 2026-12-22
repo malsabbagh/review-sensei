@@ -1,6 +1,7 @@
 """A child failure before event creation must remain the original failure."""
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -15,8 +16,9 @@ class EarlyPlannerFailure(unittest.TestCase):
     def run_with_no_event(self, root, exit_status, jobs):
         # Only the checked-in workflow lookup is stubbed. The planning child is
         # an actual process that exits before it creates the fixture event.
-        interpreter = root / "python"
-        interpreter.symlink_to(sys.executable)
+        # Keep the sibling identity check, but start the real executable so
+        # Windows finds the Python DLL beside it instead of in the temp dir.
+        (root / "python").symlink_to(sys.executable)
         launcher = root / "review-sensei"
         launcher.write_bytes(b"plan-only launcher binding")
         request = root / "request.json"
@@ -29,6 +31,8 @@ class EarlyPlannerFailure(unittest.TestCase):
             "HEAD_SHA": "",
             "GITHUB_EVENT_PATH": str(root / "missing-event.json"),
         }
+        if sys.platform == "win32":
+            env["SystemRoot"] = os.environ["SystemRoot"]
         workflow = (
             "      - name: Run ReviewSensei v6 review\n"
             "        run: |\n          unused --require-published-verdict\n"
@@ -38,7 +42,7 @@ class EarlyPlannerFailure(unittest.TestCase):
             observe_jobs(jobs, launcher, "0" * 40, "0" * 40),
         ):
             subprocess.run(
-                [str(interpreter), "-Ic", f"raise SystemExit({exit_status})"],
+                [sys.executable, "-Ic", f"raise SystemExit({exit_status})"],
                 env=env,
                 check=True,
             )

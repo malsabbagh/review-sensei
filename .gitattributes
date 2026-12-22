@@ -1,5 +1,7 @@
 # Preserve the byte-pinned regression snapshot across Windows checkouts.
 tests/fixtures/regressions/pr308-session-ledger.json text eol=lf
+# Keep the cold comment helper byte-identical to its pinned digest.
+tests/qualification/check_v6_cold_issue_comment_qa.py text eol=lf
 # Match the exact root configuration emitted by the previous setup generator.
 tests/fixtures/setup-legacy/previous-generated-v5-full-config.yml text eol=lf
 # Keep the exact released-caller snapshots stable when building wheels on Windows.
