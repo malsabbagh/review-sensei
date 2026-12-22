@@ -49,7 +49,20 @@ def check(source, core, hosted):
             "source, installed modules or pins do not match the requested checkout"
         )
     sys.path.insert(0, str(ROOT))
-    from tests.qualification.qualify_v6_installed_convergence import A, B, C, D, finding
+    from review_sensei_github.v6_recovery_ledger import (
+        OwnerMarkerRecord,
+        extract_v6_record_markers,
+        verify_app_authored_record,
+    )
+
+    from tests.qualification.qualify_v6_installed_convergence import (
+        APP_ID,
+        A,
+        B,
+        C,
+        D,
+        finding,
+    )
     from tests.qualification.qualify_v6_installed_finding_lifecycle import (
         InstalledHumanFinding,
     )
@@ -119,17 +132,19 @@ def check(source, core, hosted):
                 {**finding(D, 2), "path": original, "side": "RIGHT"},
             ]
         }
+        run_id = 84421
         run, envelope = c.run_head(
             "seed two real inline issues",
             c.first,
             scenario,
-            run_id=84421,
+            run_id=run_id,
             expect_hold=True,
         )
         recorded = [
             item
             for item in c.evidence
-            if item.get("run_id") == 84421
+            if item.get("run_id") == run_id
+            and item.get("pid") == run["pid"]
             and item.get("head") == c.first
             and item.get("base") == c.base
             and item.get("step") == "seed two real inline issues"
@@ -142,6 +157,24 @@ def check(source, core, hosted):
             "no unique native review receipt for the seed",
         )
         native_receipt = recorded[0]
+        # The helper records the requested run ID. Compare it to what the actual
+        # installed invocation wrote for this operation, not just its input.
+        owners = [
+            marker
+            for comment in run["pr"]["comments"]
+            if verify_app_authored_record(comment, expected_app_id=APP_ID)
+            for marker in extract_v6_record_markers(comment["body"])
+            if isinstance(marker, OwnerMarkerRecord)
+            and marker.operation_id == native_receipt["operation"]
+        ]
+        require(
+            len(owners) == 1
+            and owners[0].run_id == str(run_id)
+            and owners[0].run_attempt == 1
+            and owners[0].pr_head_sha == c.first
+            and owners[0].workflow_sha == source,
+            "installed review owner does not belong to this source, head and run",
+        )
         # run_head independently checked the original App intent/completion receipt
         # and actual native review ID for this frozen public-synthetic Git head.
         native = run["pr"]["review_threads"]
