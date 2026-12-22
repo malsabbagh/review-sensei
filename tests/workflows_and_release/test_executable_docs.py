@@ -511,6 +511,7 @@ class DocumentedV6SkillTests(unittest.TestCase):
 
     def test_comment_examples_route_to_current_v6_operations(self):
         from review_sensei_github.trigger import (
+            issue_comment_requests_full_review,
             issue_comment_requests_remaining,
             issue_comment_requests_rescan,
             resolve_issue_comment,
@@ -530,6 +531,8 @@ class DocumentedV6SkillTests(unittest.TestCase):
             r"`(@reviewsensei [^`\n]+)`", GITHUB_COMMANDS.read_text(encoding="utf-8")
         )
         expected_operations = {
+            "@reviewsensei review": ("review", "review"),
+            f"@reviewsensei review commit {head}": ("review", "review"),
             "@reviewsensei review status": ("command", "status"),
             "@reviewsensei verify": ("command", "verify"),
             f"@reviewsensei rescan commit {head}": ("review", "rescan"),
@@ -541,21 +544,35 @@ class DocumentedV6SkillTests(unittest.TestCase):
                 "accept-risk",
             ),
         }
+        analysis_predicates = {
+            "review": (True, False, False),
+            "rescan": (True, True, False),
+            "remaining": (False, False, True),
+        }
         self.assertEqual(set(examples), set(expected_operations))
         for comment, (operation, action) in expected_operations.items():
             with self.subTest(comment=comment):
                 route = resolve_issue_comment(comment, pull)
                 self.assertEqual((route.operation, route.head_sha), (operation, head))
                 self.assertEqual(
-                    issue_comment_requests_rescan(comment), action == "rescan"
-                )
-                self.assertEqual(
-                    issue_comment_requests_remaining(comment), action == "remaining"
+                    (
+                        issue_comment_requests_full_review(comment),
+                        issue_comment_requests_rescan(comment),
+                        issue_comment_requests_remaining(comment),
+                    ),
+                    analysis_predicates.get(action, (False, False, False)),
                 )
                 if operation == "review":
                     moved = {**pull, "head": {**pull["head"], "sha": "b" * 40}}
-                    with self.assertRaisesRegex(ValueError, "does not match"):
-                        resolve_issue_comment(comment, moved)
+                    if " commit " in comment:
+                        with self.assertRaisesRegex(ValueError, "does not match"):
+                            resolve_issue_comment(comment, moved)
+                    else:
+                        moved_route = resolve_issue_comment(comment, moved)
+                        self.assertEqual(
+                            (moved_route.operation, moved_route.head_sha),
+                            ("review", "b" * 40),
+                        )
                 else:
                     parsed = parse_maintainer_command(
                         comment, actor=actor, head_sha=head

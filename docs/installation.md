@@ -583,7 +583,8 @@ and inline fork heads before provider or broker access and can publish one
 exact-head App review with valid inline comments and a validated summary. In v6,
 maintainers with `admin`, `maintain`, or `write` permission may explicitly
 trigger a review on an open, non-draft fork PR via `issue_comment`
-(`@reviewsensei rescan commit <sha>`) or `workflow_dispatch` from the default
+(`@reviewsensei review`, `@reviewsensei review commit <sha>`,
+`@reviewsensei rescan commit <sha>`) or `workflow_dispatch` from the default
 branch (ADR 0154); PR-head code is never executed and the repository's
 configured `github.reviews` policy applies.
 
@@ -973,15 +974,16 @@ Choose the action that matches the work:
 | Discuss a finding or explain a fix | Reply in the finding thread with `@reviewsensei` and your question or exact fix commit; name the RS-id in a PR comment for a body-only finding | May generate an AI reply and verify the claim against the current head; does not request fresh review analysis or grant approval |
 | Inspect the saved review | A new standalone PR comment: `@reviewsensei review status` | Reports the saved review state without starting analysis. |
 | Recheck approval | A new standalone PR comment: `@reviewsensei verify` | Rechecks an authenticated, complete current review without new inference. If the saved review is partial or no complete current result exists, v6 can start a fresh review within the existing budgets. A failed authentication still withholds approval. For retained media confirmations, use the original media command's supported replay to evaluate mixed coverage. |
-| Request fresh analysis of an incomplete review | A new standalone PR comment: `@reviewsensei rescan` | Requests a new AI review within existing budgets and authority checks; does not replace required human decisions |
+| Request a full review or fresh analysis (default) | A new standalone PR comment: `@reviewsensei review` (or alias `@reviewsensei rescan`) | Requests a new AI review within existing budgets and authority checks; does not replace required human decisions |
 | Record a maintainer assessment | Use the exact media-approval or finding-override command printed on the review | Records the authorized person's assessment for the current commit; an engineering explanation alone is not that assessment |
 
 An explicit analysis command may optionally name the current head:
-`@reviewsensei rescan commit <sha>`, using its full SHA or a prefix of 7-40
-hexadecimal characters. The legacy lowercase `@sensei` alias and standalone
-`re-scan` / `re scan` spellings remain supported. The command mention must start
-at index 0, with no leading whitespace. Trailing whitespace, including CR/LF,
-is accepted. Prefixes such as “please,” trailing prose, quotes, code fences and
+`@reviewsensei review commit <sha>` (or `@reviewsensei rescan commit <sha>`),
+using its full SHA or a prefix of 7-40 hexadecimal characters. The legacy
+lowercase `@sensei` alias and standalone `rescan` / `re-scan` / `re scan`
+spellings remain supported. The command mention must start
+at index 0, with no leading whitespace. Trailing ASCII spaces, tabs, CR and LF
+are accepted. Prefixes such as “please,” trailing prose, quotes, code fences and
 malformed commit selectors do not request fresh analysis. Tokens within the
 command must be separated by ASCII spaces or tabs, without CR or LF.
 

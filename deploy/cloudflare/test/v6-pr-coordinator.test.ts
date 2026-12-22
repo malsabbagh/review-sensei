@@ -4,6 +4,7 @@ import {
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import contract from "../../../src/review_sensei/schemas/v6-coordinator-contract.json";
+import reviewCommandParity from "../../../tests/fixtures/issue-review-command-parity.json";
 import type { WorkerEnv } from "../src/env";
 import {
   GitHubApi,
@@ -1018,8 +1019,9 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
 
   it("validates a live unedited maintainer command instead of trusting its supplied ID", async () => {
     const claims = makeClaims({ event_name: "issue_comment" });
+    const { head_sha, cases, padded_cases } = reviewCommandParity;
     const source = { author_id: claims.actor_id, author: claims.actor,
-      body: `@reviewsensei rescan commit ${HEAD_SHA_1}` };
+      body: `@reviewsensei rescan commit ${head_sha}` };
     const feedbackComment = vi.fn(async () => source);
     const actorRepositoryPermission = vi.fn(async () => ({
       repository_permission: "write", repository_role: "write",
@@ -1027,14 +1029,23 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     const provider = new GitHubV6ProviderAdapter({
       feedbackComment, actorRepositoryPermission,
     } as unknown as GitHubApi);
-    const verify = () => provider.verifyReadOnlyRescan(claims, 42, HEAD_SHA_1, 312, "read-token");
+    const verify = () => provider.verifyReadOnlyRescan(claims, 42, head_sha, 312, "read-token");
     expect(await verify()).toBe(true);
     expect(feedbackComment).toHaveBeenCalledWith(claims.repository, 42, "issue", 312, "read-token", true);
+    const paddedCases = padded_cases.map(({ body, characters, fill, suffix = "", full_review }) => ({
+      body: body.padEnd(characters - suffix.length, fill) + suffix,
+      full_review,
+    }));
+    for (const { body, full_review } of [...cases, ...paddedCases]) {
+      feedbackComment.mockResolvedValueOnce({ ...source, body });
+      expect(await verify(), JSON.stringify(body.slice(0, 80))).toBe(full_review);
+    }
+
     for (const invalid of [
       { ...source, author_id: claims.actor_id + 1 },
       { ...source, author: "different-actor" },
       { ...source, body: `@reviewsensei rescan commit ${HEAD_SHA_2}` },
-      { ...source, body: "@reviewsensei review remaining" },
+      { ...source, body: `@reviewsensei review commit ${HEAD_SHA_2}` },
     ]) {
       feedbackComment.mockResolvedValueOnce(invalid);
       expect(await verify()).toBe(false);

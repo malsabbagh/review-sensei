@@ -20,6 +20,8 @@ from review_sensei_github.trigger import (
     choose_head_sha,
     comment_mentions_sensei,
     extract_requested_commit,
+    issue_comment_requests_full_review,
+    issue_comment_requests_remaining,
     issue_comment_requests_rescan,
     resolve_issue_comment,
     resolve_pull_request_event,
@@ -285,7 +287,7 @@ class GitHubTriggerTests(unittest.TestCase):
         at_limit = command + " " * (4096 - len(command.encode("utf-8")))
         self.assertTrue(issue_comment_requests_rescan(at_limit))
         self.assertEqual(resolve_issue_comment(at_limit, _pull()).operation, "review")
-        for body in (at_limit + " ", command + "\u3000" * 1400):
+        for body in (at_limit + " ", at_limit + "\r\n"):
             with self.subTest(size=len(body.encode("utf-8"))):
                 self.assertFalse(issue_comment_requests_rescan(body))
                 with self.assertRaisesRegex(ValueError, "exceeds 4096 UTF-8 bytes"):
@@ -428,6 +430,12 @@ class GitHubTriggerTests(unittest.TestCase):
         )
         self.assertIsNone(extract_requested_commit(f"@sensei re-scan {('c' * 40)}"))
         self.assertIsNone(extract_requested_commit(None))  # type: ignore[arg-type]
+        for command in ("review", "rescan", "review remaining"):
+            with self.subTest(command=command):
+                self.assertEqual(
+                    extract_requested_commit(f"@reviewsensei {command} commit ABCDEF0"),
+                    "abcdef0",
+                )
 
     def test_choose_head_sha_accepts_prefix_or_exact_match(self):
         pull = _pull()
@@ -461,6 +469,83 @@ class GitHubTriggerTests(unittest.TestCase):
         )
         self.assertEqual(resolution.operation, "review")
         self.assertEqual(resolution.head_sha, "016017b" + ("0" * 33))
+
+    def test_issue_review_command_parity_with_worker(self):
+        fixture = ROOT / "tests" / "fixtures" / "issue-review-command-parity.json"
+        fixture_data = json.loads(fixture.read_text(encoding="utf-8"))
+        head = fixture_data["head_sha"]
+        pull = _pull(head_sha=head)
+        for case in [*fixture_data["cases"], *fixture_data["padded_cases"]]:
+            body = case["body"]
+            if "characters" in case:
+                suffix = case.get("suffix", "")
+                body = (
+                    body.ljust(case["characters"] - len(suffix), case["fill"]) + suffix
+                )
+            action = case["trigger"]
+            with self.subTest(body=body[:80], action=action):
+                self.assertEqual(
+                    issue_comment_requests_full_review(body), case["full_review"]
+                )
+                self.assertEqual(
+                    issue_comment_requests_rescan(body), action == "rescan"
+                )
+                self.assertEqual(
+                    issue_comment_requests_remaining(body), action == "remaining"
+                )
+                if action == "size_error":
+                    with self.assertRaisesRegex(ValueError, "exceeds 4096 UTF-8 bytes"):
+                        resolve_issue_comment(body, pull)
+                    continue
+                operation = "review" if action in {"rescan", "remaining"} else action
+                resolution = resolve_issue_comment(body, pull)
+                self.assertEqual(
+                    (resolution.operation, resolution.head_sha), (operation, head)
+                )
+
+    def test_oversized_analysis_comment_classification(self):
+        for oversized in (
+            "@reviewsensei" + "\t" * 4096 + "review",
+            "@reviewsensei review remaining".ljust(4097),
+            "@reviewsensei review".ljust(65_536),
+        ):
+            with self.subTest(size=len(oversized)):
+                self.assertFalse(issue_comment_requests_full_review(oversized))
+                self.assertFalse(issue_comment_requests_remaining(oversized))
+                with self.assertRaisesRegex(ValueError, "exceeds 4096 UTF-8 bytes"):
+                    resolve_issue_comment(oversized, _pull())
+
+        for discussion in (
+            "@reviewsensei review".ljust(4096) + " status",
+            "Discussion ".ljust(4096, "x") + " @reviewsensei review",
+            "@reviewsensei re  scan".ljust(4097),
+            "@reviewsensei review".ljust(65_537),
+        ):
+            with self.subTest(size=len(discussion.encode("utf-8"))):
+                self.assertFalse(issue_comment_requests_full_review(discussion))
+                self.assertEqual(
+                    resolve_issue_comment(discussion, _pull()).operation, "reply"
+                )
+
+    def test_review_comment_rejects_moved_head(self):
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            resolve_issue_comment(
+                f"@reviewsensei review commit {'c' * 40}",
+                _pull(),
+            )
+
+    def test_full_review_excludes_maintainer_commands(self):
+        for body in (
+            "@reviewsensei review pause",
+            "@reviewsensei review continue",
+            "@reviewsensei review reenroll",
+            "@reviewsensei review accept-coverage-uncertainty --reason verified",
+        ):
+            with self.subTest(body=body):
+                self.assertFalse(issue_comment_requests_full_review(body))
+                self.assertEqual(
+                    resolve_issue_comment(body, _pull()).operation, "command"
+                )
 
     def test_resolve_issue_comment_mention_routes_to_reply(self):
         resolution = resolve_issue_comment(

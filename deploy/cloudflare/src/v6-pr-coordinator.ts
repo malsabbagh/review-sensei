@@ -1502,9 +1502,16 @@ export class GitHubV6ProviderAdapter implements V6ProviderAdapter {
         typeof source.author !== "string" ||
         source.author.toLowerCase() !== claims.actor.toLowerCase() ||
         typeof source.body !== "string") return false;
-    const rescan = /^@(?:reviewsensei|sensei)[ \t]+re[ \t-]?scan(?:[ \t]+commit[ \t]+([a-f0-9]{7,40}))?$/i
-      .exec(source.body.trim());
-    if (rescan === null || (rescan[1] && !headSha.startsWith(rescan[1].toLowerCase()))) return false;
+    // A standalone command uses ASCII, so each accepted character is one UTF-8 byte.
+    const body = source.body;
+    if (body.length > 4096 || /[^\x00-\x7F]/.test(body)) return false;
+    const fullReview = /^(@reviewsensei|@sensei)[ \t]+(?:review|rescan|re-scan|re[ \t]scan)(?:[ \t]+commit[ \t]+([a-fA-F0-9]{7,40}))?[ \t\r\n]*$/i
+      .exec(body);
+    if (fullReview === null) return false;
+    const [, handle, commit] = fullReview;
+    // The legacy handle is lowercase; the canonical handle is ASCII case-insensitive.
+    if (handle.toLowerCase() === "@sensei" && handle !== "@sensei") return false;
+    if (commit && !headSha.startsWith(commit.toLowerCase())) return false;
     const permission = await this.github.actorRepositoryPermission(
       claims.repository, token, claims.actor_id, source.author,
     );
