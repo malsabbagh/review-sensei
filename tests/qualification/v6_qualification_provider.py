@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import re
 import sys
 from functools import partial
@@ -81,6 +82,136 @@ def _parse_reassessment(prompt):
         if primary.endswith("\n\n"):
             return _reassessment_packet(primary[:-2].rstrip())
     return None
+
+
+_GIT_ESCAPES = {
+    "a": b"\a",
+    "b": b"\b",
+    "t": b"\t",
+    "n": b"\n",
+    "v": b"\v",
+    "f": b"\f",
+    "r": b"\r",
+    '"': b'"',
+    "\\": b"\\",
+}
+_HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _unquote_git_path(name):
+    """Decode a complete C-quoted Git path; leave ordinary names untouched."""
+    if not name.startswith('"'):
+        return name
+    if len(name) < 2 or not name.endswith('"'):
+        return None
+    raw = bytearray()
+    index = 1
+    while index < len(name) - 1:
+        char = name[index]
+        if char != "\\":
+            raw.extend(os.fsencode(char))
+            index += 1
+            continue
+        index += 1
+        if index >= len(name) - 1:
+            return None
+        escape = name[index]
+        if escape in _GIT_ESCAPES:
+            raw.extend(_GIT_ESCAPES[escape])
+            index += 1
+        elif escape in "01234567":
+            digits = name[index:index + 3]
+            if len(digits) != 3 or any(digit not in "01234567" for digit in digits):
+                return None
+            raw.append(int(digits, 8))
+            index += 3
+        else:
+            return None
+    return os.fsdecode(bytes(raw))
+
+
+def _target_path(left, right):
+    """Return the review target named by one ---/+++ header pair.
+
+    A deletion has no right-hand blob, so its left-hand name is the target.
+    An edited rename publishes only its destination, never its old name.
+    """
+    if right is None:
+        return None
+    if right == "/dev/null":
+        name = _unquote_git_path(left) if left is not None else None
+        prefix = "a/"
+    else:
+        name = _unquote_git_path(right)
+        prefix = "b/"
+    if name is None or not name.startswith(prefix) or len(name) == len(prefix):
+        return None
+    return name[len(prefix):]
+
+
+def _section_targets(lines):
+    """Collect targets from file sections opened by a ``diff --git`` line."""
+    targets = set()
+    left = None
+    in_header = False
+    for line in lines:
+        if line.startswith("diff --git "):
+            in_header = True
+            left = None
+        elif not in_header:
+            continue
+        elif line.startswith("--- "):
+            left = line[4:]
+        elif line.startswith("+++ "):
+            path = _target_path(left, line[4:])
+            if path is not None:
+                targets.add(path)
+            in_header = False
+    return targets
+
+
+def _hunk_targets(lines):
+    """Collect targets, consuming hunk bodies so content cannot spoof headers."""
+    targets = set()
+    left = None
+    old_count = new_count = 0
+    for line in lines:
+        if old_count > 0 or new_count > 0:
+            if line.startswith("\\"):
+                continue
+            if line.startswith("-"):
+                old_count -= 1
+                continue
+            if line.startswith("+"):
+                new_count -= 1
+                continue
+            if line.startswith(" "):
+                old_count -= 1
+                new_count -= 1
+                continue
+            # A truncated hunk falls back to header parsing for this line.
+            old_count = new_count = 0
+        if line.startswith("--- "):
+            left = line[4:]
+        elif line.startswith("+++ "):
+            path = _target_path(left, line[4:])
+            if path is not None:
+                targets.add(path)
+            left = None
+        else:
+            match = _HUNK_HEADER.match(line)
+            if match is not None:
+                old_count = int(match.group(2) or 1)
+                new_count = int(match.group(4) or 1)
+    return targets
+
+
+def _review_targets(prompt):
+    """Return the files this ordinary-review prompt genuinely presents."""
+    lines = prompt.split("\n")
+    if any(line.startswith("diff --git ") for line in lines):
+        return _section_targets(lines)
+    return _hunk_targets(lines)
 
 
 def install(stack, scenario, events):
@@ -176,11 +307,11 @@ def install(stack, scenario, events):
             }
             event["kind"] = "infer_candidate_evidence"
         else:
-            paths = set(re.findall(r"^\+\+\+ b/(.+)$", prompt, re.MULTILINE))
+            targets = _review_targets(prompt)
             result = {
                 "summary": "Reviewed the inventory changes.",
                 "comments": [
-                    f for f in scenario.get("findings", []) if f["path"] in paths
+                    f for f in scenario.get("findings", []) if f["path"] in targets
                 ],
             }
             event["kind"] = "infer_review"
