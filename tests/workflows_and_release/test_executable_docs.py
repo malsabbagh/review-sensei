@@ -649,7 +649,7 @@ class DocumentedV6SkillTests(unittest.TestCase):
 
             def run_git(*args: str) -> subprocess.CompletedProcess[str]:
                 return subprocess.run(
-                    ["git", *args],
+                    ["git", "-c", "core.autocrlf=false", "-c", "core.eol=lf", *args],
                     cwd=project,
                     env=env,
                     check=True,
@@ -681,8 +681,11 @@ class DocumentedV6SkillTests(unittest.TestCase):
                 "def count(items):\n"
                 "    return len(items)\n",
                 encoding="utf-8",
+                newline="\n",
             )
-            (project / "limits.py").write_text("LIMIT = 10\n", encoding="utf-8")
+            (project / "limits.py").write_text(
+                "LIMIT = 10\n", encoding="utf-8", newline="\n"
+            )
             run_git("add", "calc.py", "limits.py")
             run_git("commit", "-q", "-m", "base")
 
@@ -698,11 +701,16 @@ class DocumentedV6SkillTests(unittest.TestCase):
                 "def count(items):\n"
                 "    return len(items) - 1\n",
                 encoding="utf-8",
+                newline="\n",
             )
-            (project / "limits.py").write_text("LIMIT = 11\n", encoding="utf-8")
+            (project / "limits.py").write_text(
+                "LIMIT = 11\n", encoding="utf-8", newline="\n"
+            )
             run_git("add", "calc.py", "limits.py")
             # Add an independent unstaged edit to limits.py.
-            (project / "limits.py").write_text("LIMIT = 12\n", encoding="utf-8")
+            (project / "limits.py").write_text(
+                "LIMIT = 12\n", encoding="utf-8", newline="\n"
+            )
 
             def snapshot_repo() -> tuple[dict[str, bytes], str, str]:
                 files = {
@@ -728,6 +736,7 @@ class DocumentedV6SkillTests(unittest.TestCase):
                     "--dst-prefix=b/",
                 ).stdout,
                 encoding="utf-8",
+                newline="\n",
             )
             unstaged_patch = work / "unstaged.patch"
             unstaged_patch.write_text(
@@ -740,6 +749,7 @@ class DocumentedV6SkillTests(unittest.TestCase):
                     "--dst-prefix=b/",
                 ).stdout,
                 encoding="utf-8",
+                newline="\n",
             )
 
             # Positive: exact 2-file, 3-hunk staged inventory and independent unstaged inventory.
@@ -825,6 +835,7 @@ class DocumentedV6SkillTests(unittest.TestCase):
                 "index 0000000..2b379ce\n"
                 "Binary files /dev/null and b/logo.png differ\n",
                 encoding="utf-8",
+                newline="\n",
             )
             inv_bin = run_cli(
                 "plan", "--diff", str(bin_patch), "--json", "--diff-inventory-only"
@@ -991,6 +1002,10 @@ class DocumentedV6SkillTests(unittest.TestCase):
                 "PATH": str(fake_bin) + os.pathsep + env["PATH"],
             }
 
+            triage_argv = shlex.split(triage_snippet)
+            self.assertEqual(triage_argv[0], "python3")
+            triage_argv[0] = sys.executable
+
             for filename, (
                 exp_check,
                 exp_approval,
@@ -1000,12 +1015,12 @@ class DocumentedV6SkillTests(unittest.TestCase):
                 exp_next_action,
             ) in cases.items():
                 with self.subTest(fixture=filename):
-                    cmd = triage_snippet.replace(
-                        "pr-blocked-defect.json", filename
-                    ).replace("python3 ", f"{shlex.quote(sys.executable)} ", 1)
+                    argv = [
+                        part.replace("pr-blocked-defect.json", filename)
+                        for part in triage_argv
+                    ]
                     proc = subprocess.run(
-                        cmd,
-                        shell=True,
+                        argv,
                         cwd=project,
                         env=triage_env,
                         capture_output=True,
@@ -1159,6 +1174,10 @@ class DocumentedV6SkillTests(unittest.TestCase):
         )
         self.assertEqual(receipt["head_sha"], head)  # type: ignore[index]
 
+    @unittest.skipUnless(
+        os.name == "posix" and shutil.which("sh"),
+        "POSIX /bin/sh scripts are verified on Linux/macOS",
+    )
     def test_local_skill_scope_examples_preserve_patch_digest_and_repair_contrast(
         self,
     ) -> None:
@@ -1457,6 +1476,10 @@ class DocumentedV6SkillTests(unittest.TestCase):
             )
             self.assertEqual(reassess_out["status"], "reviewed")
 
+    @unittest.skipUnless(
+        os.name == "posix" and shutil.which("sh"),
+        "POSIX /bin/sh scripts are verified on Linux/macOS",
+    )
     def test_plain_sh_install_update_remove_scripts_for_both_skills(self) -> None:
         for name, install_doc in (
             ("local-reviewsensei", LOCAL_SKILL_INSTALL),
