@@ -328,6 +328,29 @@ def verify():
 
 if __name__ == "__main__":
     try:
+        if len(sys.argv) == 6 and sys.argv[1] == "inspect-consumer":
+            # Local read-only operator entry point. Source-only listener checkouts need not
+            # contain the package; they never enter this branch.
+            package = (
+                Path(__file__).resolve().parents[2]
+                / "packages/python/review-sensei-github/src/review_sensei_github"
+            )
+            if not (package / "consumer_approval.py").is_file():
+                raise SystemExit(
+                    "inspect-consumer requires a trusted full source checkout."
+                )
+            sys.path.insert(0, str(package))
+            import consumer_approval
+
+            try:
+                print(json.dumps(consumer_approval.probe(*sys.argv[2:])))
+            except consumer_approval.READ_ERRORS as exc:
+                raise SystemExit(
+                    str(exc)
+                    if isinstance(exc, consumer_approval.Ineligible)
+                    else "Original job eligibility could not be verified."
+                ) from None
+            raise SystemExit(0)
         require(
             os.environ["GITHUB_REPOSITORY"] == REPO
             and number(os.environ["GITHUB_REPOSITORY_ID"]) == REPO_ID,

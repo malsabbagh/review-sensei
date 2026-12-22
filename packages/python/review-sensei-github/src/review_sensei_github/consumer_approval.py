@@ -1,0 +1,629 @@
+"""Verify later native App approval without inference or any GitHub mutation.
+
+This module only supports GitHub-hosted/approved hosted runner records for
+canonical same-repository PRs. Raw historical logs never leave the process.
+"""
+
+import base64
+import json
+import os
+import re
+import subprocess
+from datetime import datetime
+from pathlib import Path
+from typing import NamedTuple
+
+REPO = "malsabbagh/review-sensei"
+REPO_ID = 1336322077
+CALLER = ".github/workflows/review-sensei-review.yml"
+REUSABLE_PATH = f"{REPO}/.github/workflows/review-sensei-v6.yml"
+MARKER = "Route ReviewSensei approval-only retry v1"
+REVIEW = "Run ReviewSensei v6 review"
+# This immutable runner emitted its serialized final outcome immediately before exit 1.
+# No other pre-marker format is admitted without independent qualification.
+LEGACY_DEFERRED_SOURCES = {
+    # Peeled source -> immutable, verified annotated v6 tag object that shipped it.
+    "64a44a7e185f66177e58b7f0e1f06b06a27c03c2": "99d9e45da7b8d0558bb60c5a79711f1c1b2d70b9",
+}
+# GitHub adds its own setup and teardown steps around the declared v1 steps.
+DECLARED_STEPS = (
+    "Validate trusted v6 inputs and reject fork head execution",
+    "Load the pinned approval-only retry verifier",
+    MARKER,
+    "Check out the same trusted policy as the planner",
+    "Set up Python",
+    "Install ReviewSensei v6 runner",
+    REVIEW,
+    "Retain canary package receipt",
+    "Upload diagnostics artifact",
+)
+HOSTED_SWITCH = b"      hosted_runner: ${{ toJSON(github.event.repository.private) == 'false' && 'ubuntu-latest' || 'ubicloud-standard-2' }}\n"
+APP = ("reviewsensei[bot]", 317764649, "Bot")
+ACTIONS = ("github-actions[bot]", 41898282, "Bot")
+
+
+class Ineligible(Exception):
+    """An ordinary no-op for the listener, a hard stop on an actual retry."""
+
+
+def require(condition, reason):
+    if not condition:
+        raise Ineligible(reason)
+
+
+def number(value):
+    require(re.fullmatch(r"[1-9][0-9]*", str(value)), "Invalid GitHub ID.")
+    return int(value)
+
+
+def timestamp(value):
+    result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    require(result.utcoffset() is not None, "Missing GitHub timestamp offset.")
+    return result
+
+
+def actor(user):
+    return user["login"], user["id"], user["type"]
+
+
+def gh_env():
+    # Do not pass any cloud provider, OIDC or other unrelated credential to gh.
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "SYSTEMROOT") if k in os.environ}
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        env["GH_TOKEN"] = token
+    env.update({"GH_HOST": "github.com", "GH_PROMPT_DISABLED": "1", "NO_COLOR": "1"})
+    return env
+
+
+def api(path, *, pages=False, repository=REPO):
+    flags = ["--paginate", "--slurp"] if pages else []
+    return json.loads(
+        subprocess.run(
+            ["gh", "api", *flags, f"repos/{repository}/{path}".rstrip("/")],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=gh_env(),
+        ).stdout
+    )
+
+
+class Context(NamedTuple):
+    repository: str
+    repository_id: int
+    default_branch: str
+    workflow_id: int
+
+
+def consumer_context(slug, rid):
+    # Ignore workflow inputs: only GitHub's built-ins and independent API metadata.
+    require(
+        re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", slug)
+        and not {".", ".."}.intersection(slug.split("/")),
+        "Invalid repository.",
+    )
+    meta = api("", repository=slug)
+    default = meta.get("default_branch")
+    require(
+        meta["full_name"].casefold() == slug.casefold()
+        and number(meta["id"]) == number(rid)
+        and isinstance(default, str)
+        and bool(default),
+        "Unbound repository.",
+    )
+    workflow = api("actions/workflows/review-sensei-review.yml", repository=slug)
+    require(workflow["path"] == CALLER, "Unbound consumer workflow.")
+    return Context(slug, number(meta["id"]), default, number(workflow["id"]))
+
+
+def binding(pr, ctx):
+    head, base = pr["head"], pr["base"]
+    require(
+        head["repo"]["id"] == base["repo"]["id"] == ctx.repository_id
+        and base["ref"] == ctx.default_branch
+        and all(re.fullmatch(r"[0-9a-f]{40}", item["sha"]) for item in (head, base)),
+        "Untrusted PR repositories, base or commits.",
+    )
+    return number(pr["number"]), head["sha"], base["sha"]
+
+
+def run_binding(run, *, ctx):
+    path, workflow_id, event = CALLER, ctx.workflow_id, "pull_request"
+    require(
+        run["path"] == path
+        and run["workflow_id"] == workflow_id
+        and run["event"] == event
+        and run["repository"]["id"] == run["head_repository"]["id"] == ctx.repository_id
+        and len(run["pull_requests"]) == 1,
+        "Unexpected workflow, repository or PR association.",
+    )
+    target = binding(run["pull_requests"][0], ctx)
+    require(run["head_sha"] == target[1], "Run SHA differs from PR.")
+    return target
+
+
+def failed_job(run_id, head, *, ctx, jobs_data=None):
+    data = (
+        jobs_data
+        if jobs_data is not None
+        else api(
+            f"actions/runs/{run_id}/attempts/1/jobs?per_page=100",
+            repository=ctx.repository,
+        )
+    )
+    jobs = data["jobs"]
+    require(
+        data["total_count"] == len(jobs) == 2
+        and all(
+            j["run_id"] == run_id
+            and j["head_sha"] == head
+            and j["run_attempt"] == 1
+            and j["status"] == "completed"
+            for j in jobs
+        )
+        and {(j["name"], j["conclusion"]) for j in jobs}
+        == {("review / plan", "success"), ("review / v6", "failure")},
+        "Not an isolated first-attempt review failure.",
+    )
+    job = next(j for j in jobs if j["name"] == "review / v6")
+    names = [step["name"] for step in job["steps"]]
+    require(
+        all(names.count(name) == 1 for name in DECLARED_STEPS),
+        "Missing or duplicate approval-only workflow step.",
+    )
+    first = names.index(DECLARED_STEPS[0])
+    require(
+        (
+            job["labels"] == ["ubuntu-latest"]
+            or (job["labels"] == ["ubicloud-standard-2"])
+        )
+        and tuple(names[first : first + len(DECLARED_STEPS)]) == DECLARED_STEPS
+        and [s["conclusion"] for s in job["steps"] if s["name"] == MARKER]
+        == ["success"]
+        and [
+            (s["name"], s["conclusion"])
+            for s in job["steps"]
+            if s["conclusion"] not in ("success", "skipped")
+        ]
+        == [(REVIEW, "failure")],
+        "Older workflow, unsupported runner or unrelated step failure.",
+    )
+    return job
+
+
+def current_approval(target, job, *, ctx):
+    pr, head, _ = target
+    checks = api(
+        f"commits/{head}/check-runs?app_id=4619866&check_name=ReviewSensei"
+        "&filter=all&per_page=100",
+        repository=ctx.repository,
+    )
+    require(
+        checks["total_count"] == len(checks["check_runs"]) == 1,
+        "Missing or ambiguous App check.",
+    )
+    check = checks["check_runs"][0]
+    require(
+        check["app"]["id"] == 4619866
+        and check["name"] == "ReviewSensei"
+        and check["external_id"] == "reviewsensei-review-v1"
+        and check["head_sha"] == head
+        and check["status"] == "completed"
+        and check["conclusion"] == "success"
+        and len(check["pull_requests"]) == 1
+        and binding(check["pull_requests"][0], ctx) == target,
+        "App check is not a unique success for this PR and commit.",
+    )
+    verdicts = [
+        r
+        for page in api(
+            f"pulls/{pr}/reviews?per_page=100", pages=True, repository=ctx.repository
+        )
+        for r in page
+        if r["user"]
+        and actor(r["user"]) == APP
+        and r["commit_id"] == head
+        and r["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")
+    ]
+    latest = max(
+        verdicts,
+        key=lambda r: (timestamp(r["submitted_at"]), number(r["id"])),
+        default=None,
+    )
+    if latest is None:
+        raise Ineligible("No current App approval after the failure.")
+    submitted = timestamp(latest["submitted_at"])
+    # GitHub may report several events in the same second. A review ID
+    # cannot establish the order of conflicting verdicts or job completion.
+    require(
+        latest["state"] == "APPROVED" and submitted > timestamp(job["completed_at"]),
+        "No current App approval after the failure.",
+    )
+    require(
+        all(
+            r["state"] == "APPROVED"
+            for r in verdicts
+            if timestamp(r["submitted_at"]) == submitted
+        ),
+        "Conflicting App verdicts at the latest submission time.",
+    )
+    live = api(f"pulls/{pr}", repository=ctx.repository)
+    require(
+        live["state"] == "open"
+        and live["draft"] is False
+        and binding(live, ctx) == target,
+        "PR closed, draft or no longer at the original head and base.",
+    )
+    return number(latest["id"])
+
+
+def caller_variants(source, channel):
+    """Build the two supported byte-for-byte variants from one verified job declaration."""
+    lines = source.splitlines(keepends=True)
+    use = f"    uses: {REUSABLE_PATH}@v6\n".encode()
+    inputs = b"    with:\n"
+    require(channel in ("v6", "v6-stable"), "Unexpected caller channel.")
+    require(
+        lines.count(use) == lines.count(inputs) == 1,
+        "Canonical caller anchors are missing or duplicated.",
+    )
+    i = lines.index(use)
+    require(
+        i + 1 < len(lines) and lines[i + 1] == inputs,
+        "Canonical caller anchors do not identify one job.",
+    )
+    lines[i] = f"    uses: {REUSABLE_PATH}@{channel}\n".encode()
+    standard = b"".join(lines)
+    return (standard, b"".join([*lines[: i + 2], HOSTED_SWITCH, *lines[i + 2 :]]))
+
+
+def confirm_workflow(run, head, base, *, ctx):
+    # Reject PR edits to the caller (including extra jobs/dependents). Never
+    # run its contents. The immutable signed reference, not today's moving tag,
+    # identifies the reusable workflow selected for this job.
+    caller = (Path(__file__).with_name("fixtures") / "v6-caller.yml").read_bytes()
+    refs = run["referenced_workflows"]
+    require(len(refs) == 1, "Unexpected reusable workflow.")
+    channel = {"refs/tags/v6": "v6", "refs/tags/v6-stable": "v6-stable"}.get(
+        refs[0].get("ref")
+    )
+    if channel is None:
+        raise Ineligible("Unexpected reusable workflow channel.")
+    require(
+        refs[0]["path"] == f"{REUSABLE_PATH}@{channel}"
+        and re.fullmatch(r"[0-9a-f]{40}", refs[0]["sha"]),
+        "Unexpected reusable workflow.",
+    )
+    canonical = caller_variants(caller, channel)
+    originals = []
+    for revision in (head, base):
+        file = api(f"contents/{CALLER}?ref={revision}", repository=ctx.repository)
+        actual = base64.b64decode(file["content"])
+        originals.append(actual)
+        # Setup may prepend this inert enrollment header, but only for this repository.
+        actual = re.sub(
+            rb"\A# ReviewSensei v6 installation ID: [1-9][0-9]*\n"
+            + f"# ReviewSensei v6 repository ID: {ctx.repository_id}\n".encode()
+            + rb"# ReviewSensei v6 enrollment receipt: [A-Za-z0-9_-]{43}\n",
+            b"",
+            actual,
+            count=1,
+        )
+        require(
+            file["type"] == "file"
+            and file["encoding"] == "base64"
+            and actual in canonical,
+            "Caller is not the trusted review-only workflow.",
+        )
+    require(originals[0] == originals[1], "Caller changed in the pull request.")
+    tag = api("git/tags/" + refs[0]["sha"])
+    require(
+        tag["sha"] == refs[0]["sha"]
+        and tag["tag"] == channel
+        and tag["object"]["type"] == "commit"
+        and tag["verification"]["verified"] is True,
+        "Not a verified v6 tag.",
+    )
+    return tag["object"].get("sha")
+
+
+# Memory admission for the one terminal JSON document; this is *not* a size
+# ceiling on a job, its log, or its PR. Never retain unrelated private logs.
+OUTCOME_MEMORY = 16 * 1024
+CHUNK_BYTES = 64 * 1024
+STAMP = re.compile(rb"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{1,9}Z) (.*)")
+EXIT = b"##[error]Process completed with exit code 1."
+
+
+def job_lines(stream):
+    """Split a pipe without ever buffering a huge unrelated physical log line."""
+    while chunk := stream.readline(CHUNK_BYTES):
+        if not chunk.endswith(b"\n") and len(chunk) == CHUNK_BYTES:
+            # This physical line cannot fit the terminal-record admission. Keep
+            # its timestamp and mark it as malformed *if* it falls in that record.
+            first = chunk.partition(b" ")[0][:32]
+            while chunk and not chunk.endswith(b"\n"):
+                chunk = stream.readline(CHUNK_BYTES)
+            yield first + b" <line outside diagnostic memory admission>"
+        else:
+            yield chunk.rstrip(b"\r\n")
+
+
+def read_job_outcome(repository, job):
+    """Read only this exact job. The host's job timeout bounds a stalled transport."""
+    command = [
+        "gh",
+        "api",
+        "--allow-escape-sequences",  # Raw log bytes: private pipe, never rendered.
+        f"repos/{repository}/actions/jobs/{number(job['id'])}/logs",
+    ]
+    with subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=gh_env()
+    ) as process:
+        try:
+            assert process.stdout is not None
+            result = terminal_outcome(job_lines(process.stdout), job)
+            require(
+                process.wait(timeout=30) == 0,
+                "Original job diagnostic could not be read.",
+            )
+            return result
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+def terminal_outcome(lines, job):
+    # Never search for a diagnostic substring. Authenticate the signed recorder
+    # first, then stream just its exact terminal outcome immediately before exit.
+    reviews = [s for s in job["steps"] if s["name"] == REVIEW]
+    require(len(reviews) == 1, "Original review step is missing or ambiguous.")
+    step = reviews[0]
+    start = timestamp(step["started_at"]).replace(microsecond=0)
+    end = timestamp(step["completed_at"]).replace(microsecond=0)
+    raw = None
+    ready = verified = None
+    records = exits = 0
+    for line in lines.splitlines() if isinstance(lines, bytes) else lines:
+        match = STAMP.fullmatch(line)
+        if (
+            not match
+            or not start
+            <= timestamp(match[1].decode("ascii")).replace(microsecond=0)
+            <= end
+        ):
+            continue
+        payload = match[2]
+        if payload == EXIT:
+            exits += 1
+            require(exits == 1, "Original review step has ambiguous exits.")
+            require(
+                ready is not None and records == 1,
+                "Original terminal outcome missing, malformed, oversized or ambiguous.",
+            )
+            verified = ready
+            continue
+        if exits:
+            continue
+        # A record only counts if its closing brace is immediately before the
+        # real exit. Ignore earlier nonterminal JSON and stray brace diagnostics.
+        ready = None
+        if payload == b"{":
+            raw = bytearray(b"{")
+            continue
+        if raw is None:
+            continue
+        if (payload != b"}" and not payload.startswith(b"  ")) or len(raw) + 1 + len(
+            payload
+        ) > OUTCOME_MEMORY:
+            raw = None
+            continue
+        raw.extend(b"\n")
+        raw.extend(payload)
+        if payload != b"}":
+            continue
+        try:
+            text = raw.decode("utf-8")
+            result, consumed = json.JSONDecoder().raw_decode(text)
+            if (
+                consumed == len(text)
+                and isinstance(result, dict)
+                and result.get("protocol") == "v6"
+                and json.dumps(result, indent=2, sort_keys=True).encode() == raw
+            ):
+                records += 1
+                ready = result
+        except (ValueError, RecursionError):
+            pass  # Ordinary log JSON is not an authenticated terminal outcome.
+        raw = None
+    require(
+        exits == 1 and verified is not None,
+        "No unique terminal outcome at the failed step exit.",
+    )
+    return verified
+
+
+def deferred(data):
+    return (
+        data.get("status") == "hold"
+        and data.get("coordinator_state") == "IDLE"
+        and data.get("diagnostic") == "v6_published_verdict_unverified"
+        and data.get("lease_released") is True
+        and data.get("published_review_verdict") is None
+        and type(data.get("github_effect_id")) is int
+        and data["github_effect_id"] > 0
+        and isinstance(data.get("receipt_record_id"), str)
+        and bool(data["receipt_record_id"])
+    )
+
+
+def attestation(repo_id, pr, head, base, run_id):
+    return {
+        "schema": 1,
+        "repository_id": number(repo_id),
+        "pr": number(pr),
+        "head": head,
+        "base": base,
+        "run_id": number(run_id),
+        "attempt": 1,
+    }
+
+
+def probe(slug, rid, pr, head, *, retry=None, approval_id=None):
+    """Return approved/eligible or an ordinary human retry; all network calls are reads."""
+    ctx = consumer_context(slug, rid)
+    pr = number(pr)
+    require(
+        isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head),
+        "Invalid PR head.",
+    )
+    human = False
+    if retry:
+        run_id, attempt, login, expected_base = retry
+        run_id, attempt = number(run_id), number(attempt)
+        current = api(f"actions/runs/{run_id}", repository=slug)
+        user = current["triggering_actor"]
+        require(
+            attempt > 1
+            and current["id"] == run_id
+            and current["run_attempt"] == attempt
+            and user["login"] == login,
+            "Could not verify current retry identity.",
+        )
+        human = (
+            user["type"] == "User"
+            and bool(user["login"])
+            and user["login"] not in {APP[0], ACTIONS[0]}
+            and number(user["id"]) not in {APP[1], ACTIONS[1]}
+        )
+        require(human or actor(user) in (APP, ACTIONS), "Unknown retry actor.")
+        target = run_binding(current, ctx=ctx)
+        require(target == (pr, head, expected_base), "Retry event changed.")
+    else:
+        runs = api(
+            f"actions/workflows/{ctx.workflow_id}/runs?event=pull_request&head_sha={head}&per_page=100",
+            repository=slug,
+        )
+        require(
+            runs["total_count"] == len(runs["workflow_runs"]) == 1,
+            "No unique original PR review run.",
+        )
+        found = runs["workflow_runs"][0]
+        require(
+            found["status"] == "completed"
+            and found["conclusion"] == "failure"
+            and found["run_attempt"] == 1,
+            "No failed first attempt to reconcile.",
+        )
+        target = run_binding(found, ctx=ctx)
+        require(target[:2] == (pr, head), "Wrong PR for approval.")
+        run_id = number(found["id"])
+    original = api(f"actions/runs/{run_id}/attempts/1", repository=slug)
+    require(
+        original["id"] == run_id
+        and original["run_attempt"] == 1
+        and original["status"] == "completed"
+        and run_binding(original, ctx=ctx) == target,
+        "Original workflow attempt not confirmed.",
+    )
+    if original["conclusion"] != "failure" and human:
+        return {
+            "mode": "review"
+        }  # A deliberate human retry, not a late-approval success.
+    require(original["conclusion"] == "failure", "Original run did not fail.")
+    data = api(f"actions/runs/{run_id}/attempts/1/jobs?per_page=100", repository=slug)
+    jobs = data["jobs"]
+    require(
+        data["total_count"] == len(jobs) == 2
+        and {j["name"] for j in jobs} == {"review / plan", "review / v6"}
+        and all(
+            j["run_id"] == run_id and j["run_attempt"] == 1 and j["head_sha"] == head
+            for j in jobs
+        ),
+        "Original review jobs not confirmed.",
+    )
+    actual = next(j for j in jobs if j["name"] == "review / v6")
+    failed = [
+        s["name"]
+        for s in actual["steps"]
+        if s["conclusion"] not in {"success", "skipped"}
+    ]
+    if human and REVIEW not in failed:
+        return {
+            "mode": "review"
+        }  # The first English-named review step was not the failed step.
+    job = failed_job(run_id, head, ctx=ctx, jobs_data=data)
+    source = confirm_workflow(original, head, target[2], ctx=ctx)
+    result = read_job_outcome(ctx.repository, job)
+    binding = result.get("consumer_retry_binding")
+    expected = attestation(rid, pr, head, target[2], run_id)
+    bound = (
+        type(binding) is dict
+        and binding == expected
+        and all(type(binding[k]) is type(v) for k, v in expected.items())
+    )
+    legacy = (
+        LEGACY_DEFERRED_SOURCES.get(source)
+        == original["referenced_workflows"][0]["sha"]
+        and "consumer_retry_binding" not in result
+    )
+    require(bound or legacy, "Unknown or unbound historical review format.")
+    if not deferred(result):
+        require(
+            result.get("diagnostic") != "v6_published_verdict_unverified",
+            "Original deferred-verdict evidence is incomplete.",
+        )
+        if human:
+            return {"mode": "review"}  # Positively identified as a different failure.
+        raise Ineligible("First failure was not a deferred verdict.")
+    if retry and attempt != 2:
+        raise Ineligible("An approval-only recovery is eligible only on attempt two.")
+    approved = current_approval(target, job, ctx=ctx)
+    require(
+        approval_id is None or number(approval_id) == approved,
+        "Another native approval is current.",
+    )
+    return {
+        "mode": "approved" if retry else "eligible",
+        "repository": slug,
+        "pr": pr,
+        "head": head,
+        "native_review": approved,
+        "original_run": run_id,
+        "original_job": number(job["id"]),
+        "method": "rerun-all-after-channel-update" if legacy else "rerun-failed-job",
+        "model_calls": 0,
+        "writes": 0,
+    }
+
+
+def describe(evidence):
+    if evidence["mode"] == "approved":
+        return (
+            f"Native App approval {evidence['native_review']} and passing check verified for "
+            f"PR #{evidence['pr']} at {evidence['head']}. No model, publication or status write."
+        )
+    action = (
+        "After the signed channel includes this verifier, use **Re-run all jobs**."
+        if evidence["method"] == "rerun-all-after-channel-update"
+        else "Use **Re-run failed jobs**."
+    )
+    url = f"https://github.com/{evidence['repository']}/actions/runs/{evidence['original_run']}/job/{evidence['original_job']}"
+    return (
+        f"Native App approval {evidence['native_review']} verified for {evidence['head']}; "
+        f"the [original job]({url}) has not been retried. {action}"
+    )
+
+
+READ_ERRORS = (
+    Ineligible,
+    subprocess.SubprocessError,
+    OSError,
+    ValueError,
+    KeyError,
+    TypeError,
+    IndexError,
+    AttributeError,
+)

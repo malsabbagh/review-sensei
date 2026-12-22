@@ -1,0 +1,755 @@
+"""Downstream approval recovery: substitute GitHub reads, never a provider or writer."""
+
+import io
+import json
+import os
+import shutil
+import subprocess
+import tomllib
+import unittest
+from contextlib import redirect_stdout
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import yaml
+from review_sensei_github import consumer_approval as policy
+from review_sensei_github import v6_pilot_runner as runner
+from review_sensei_github.v6_workflow_event import WorkflowOperation
+
+from review_sensei.errors import ReviewInputError
+
+from .test_approval_retry import (
+    APP,
+    BASE,
+    BOT,
+    CALLER,
+    HEAD,
+    REPO,
+    TAG,
+    GitHub,
+)
+
+SLUG, RID, WORKFLOW = "example/consumer", 109, 37
+USER = {"login": "maintainer", "type": "User", "id": 87}
+TIME = "2026-12-15T00:00:00Z"
+SUMMARY = "2026-12-15T00:00:00.1234567Z "
+
+
+def downstream(value):
+    if isinstance(value, dict):
+        return {k: downstream(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [downstream(v) for v in value]
+    return {1336322077: RID, 357112209: WORKFLOW, "main": "master"}.get(value, value)
+
+
+def terminal(data):
+    lines = [
+        *json.dumps(data, sort_keys=True, indent=2).splitlines(),
+        "##[error]Process completed with exit code 1.",
+    ]
+    return b"\n".join((SUMMARY + line).encode() for line in lines)
+
+
+class ConsumerWorkflowContractTest(unittest.TestCase):
+    def test_actual_reusable_step_propagates_cli_exit_without_a_second_verdict_gate(
+        self,
+    ):
+        root = Path(__file__).resolve().parents[2]
+        workflow = yaml.load(
+            (root / ".github/workflows/review-sensei-v6.yml").read_text(),
+            Loader=yaml.BaseLoader,
+        )
+        steps = workflow["jobs"]["v6"]["steps"]
+        i = next(i for i, s in enumerate(steps) if s.get("name") == policy.REVIEW)
+        with TemporaryDirectory() as tmp:
+            cli = Path(tmp) / "review-sensei-v6-venv/bin/review-sensei-github"
+            cli.parent.mkdir(parents=True)
+            cli.write_bytes(
+                b"#!/bin/sh\n"
+                b"""printf '%s\\n' '{"status":"skipped","reason":"existing_native_approval_verified"}'\n"""
+                b"""exit "$EXPECTED_RC"\n"""
+            )
+            cli.chmod(0o700)
+            env = {
+                name: "fixture"
+                for name in (
+                    "REPOSITORY",
+                    "REPOSITORY_ID",
+                    "PULL_REQUEST",
+                    "HEAD_SHA",
+                    "EVENT_KIND",
+                    "EFFECT_KIND",
+                    "REVIEW_SENSEI_WORKFLOW_SHA",
+                    "GITHUB_EVENT_PATH",
+                    "GITHUB_WORKSPACE",
+                )
+            }
+            # This is a Linux Actions Bash envelope; Git for Windows provides a
+            # compatible shell on Windows CI. Do not launch the unrelated WSL
+            # system shim or rely on native drive syntax in the guest shell.
+            if os.name == "nt":
+                git = shutil.which("git")
+                self.assertIsNotNone(
+                    git, "Git for Windows is required for this shell contract"
+                )
+                candidates = (
+                    parent / "bin/bash.exe"
+                    for parent in Path(git or "").resolve().parents
+                )
+                shell = next((str(path) for path in candidates if path.is_file()), None)
+            else:
+                shell = shutil.which("bash")
+            self.assertIsNotNone(shell, "The hosted-shell contract needs Bash")
+            env.update(
+                {
+                    k: os.environ[k]
+                    for k in (
+                        "PATH",
+                        "SYSTEMROOT",
+                        "WINDIR",
+                        "SYSTEMDRIVE",
+                        "TEMP",
+                        "TMP",
+                        "COMSPEC",
+                        "PATHEXT",
+                        "USERPROFILE",
+                        "HOME",
+                    )
+                    if k in os.environ
+                }
+            )
+            env.update(RUNNER_TEMP=".", OPERATION_ID="")
+            for rc in (0, 1):
+                run = subprocess.run(
+                    [str(shell), "--noprofile", "--norc", "-c", steps[i]["run"]],
+                    cwd=tmp,
+                    env=dict(env, EXPECTED_RC=str(rc)),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(run.returncode, rc, msg=run.stderr)
+                self.assertEqual(
+                    json.loads(run.stdout)["reason"],
+                    "existing_native_approval_verified",
+                )
+        self.assertTrue(
+            all(
+                s.get("uses", "").startswith("actions/upload-artifact@")
+                for s in steps[i + 1 :]
+            )
+        )
+
+    def test_wheel_declares_the_canonical_caller_used_by_the_installed_entrypoint(self):
+        root = Path(__file__).resolve().parents[2]
+        config = tomllib.loads(
+            (root / "packages/python/review-sensei-github/pyproject.toml").read_text()
+        )
+        self.assertIn(
+            "fixtures/*.yml",
+            config["tool"]["setuptools"]["package-data"]["review_sensei_github"],
+        )
+        self.assertTrue(
+            (Path(policy.__file__).with_name("fixtures") / "v6-caller.yml").is_file()
+        )
+
+
+class ConsumerApprovalTest(unittest.TestCase):
+    def setUp(self):
+        self.t = Path(self.enterContext(TemporaryDirectory()))
+        g = GitHub("verify")
+        self.original = downstream(g.run)
+        self.current = downstream(g.current)
+        self.current["triggering_actor"] = USER
+        self.jobs = downstream(g.jobs)
+        self.job = self.jobs["jobs"][1]
+        self.job["steps"][6].update(started_at=TIME, completed_at=TIME)
+        self.approval = g.approval
+        self.live, self.checks, self.tag = (
+            downstream(g.live),
+            downstream(g.checks),
+            g.tag,
+        )
+        self.file = g.file
+        self.base_file = self.file
+        self.review = "pulls/7/reviews?per_page=100"
+        self.later = None
+        self.env = {
+            "GITHUB_REPOSITORY": SLUG,
+            "GITHUB_REPOSITORY_ID": str(RID),
+            "PR_NUMBER": "7",
+            "PR_HEAD": HEAD,
+            "PR_BASE": BASE,
+            "GITHUB_RUN_ID": "21",
+            "GITHUB_RUN_ATTEMPT": "2",
+            "TRIGGERING_ACTOR": "maintainer",
+            "APPROVAL_OUTCOME": str(self.t / "outcome"),
+            "GITHUB_STEP_SUMMARY": str(self.t / "summary"),
+        }
+        self.enterContext(patch.dict(os.environ, self.env, clear=True))
+        self.outcome = {
+            "protocol": "v6",
+            "status": "completed",
+            "diagnostic": None,
+            "lease_released": True,
+            "approval_review_id": 83,
+        }
+        self.reads = []
+        self.enterContext(patch.object(policy, "api", side_effect=self.read))
+        self.log = self.enterContext(
+            patch.object(
+                policy,
+                "read_job_outcome",
+                side_effect=lambda repo, job: policy.terminal_outcome(
+                    self.log_bytes, job
+                ),
+            )
+        )
+        self.enterContext(
+            patch("subprocess.run", side_effect=AssertionError("unexpected execution"))
+        )
+        self.enterContext(
+            patch(
+                "socket.socket.connect",
+                side_effect=AssertionError("unexpected network"),
+            )
+        )
+        self.history = {
+            "protocol": "v6",
+            "status": "hold",
+            "coordinator_state": "IDLE",
+            "lease_released": True,
+            "diagnostic": "v6_published_verdict_unverified",
+            "github_effect_id": 42,
+            "receipt_record_id": "receipt:1",
+        }
+        self.tag["object"]["sha"] = "d" * 40
+        self.log_bytes = terminal(
+            dict(
+                self.history,
+                consumer_retry_binding=policy.attestation(RID, 7, HEAD, BASE, 21),
+            )
+        )
+
+    def probe(self, verify=False, inspect=False, *, attempt=2):
+        evidence = policy.probe(
+            SLUG,
+            RID,
+            7,
+            HEAD,
+            retry=(21, attempt, os.environ["TRIGGERING_ACTOR"], BASE)
+            if verify
+            else None,
+            approval_id=None
+            if verify or inspect
+            else self.outcome["approval_review_id"],
+        )
+        if inspect:
+            return json.dumps(evidence)
+        if evidence["mode"] != "review":
+            (self.t / "summary").write_text(policy.describe(evidence))
+        return evidence["mode"]
+
+    def store_outcome(self):
+        (self.t / "outcome").write_text(json.dumps(self.outcome))
+
+    def read(self, path, *, repository=REPO, pages=False):
+        self.reads.append((path, repository))
+        if path == "git/tags/" + self.tag["sha"]:
+            self.assertEqual(repository, REPO)
+            return self.tag
+        self.assertEqual(repository, SLUG)
+        return {
+            "": {"id": RID, "full_name": SLUG, "default_branch": "master"},
+            "actions/workflows/review-sensei-review.yml": {
+                "path": CALLER,
+                "id": WORKFLOW,
+            },
+            "actions/runs/21": self.current,
+            "actions/runs/21/attempts/1": self.original,
+            f"actions/workflows/{WORKFLOW}/runs?event=pull_request&head_sha={HEAD}&per_page=100": {
+                "total_count": 1,
+                "workflow_runs": [self.original],
+            },
+            "actions/runs/21/attempts/1/jobs?per_page=100": self.jobs,
+            f"contents/{CALLER}?ref={HEAD}": self.file,
+            f"contents/{CALLER}?ref={BASE}": self.base_file,
+            f"commits/{HEAD}/check-runs?app_id=4619866&check_name=ReviewSensei&filter=all&per_page=100": self.checks,
+            self.review: [[self.approval], [self.later] if self.later else []],
+            "pulls/7": self.live,
+        }[path]
+
+    def test_native_command_then_original_run_verifies_same_head_without_inference(
+        self,
+    ):
+        self.assertEqual(self.probe(), "eligible")
+        self.assertIn("has not been retried", (self.t / "summary").read_text())
+        self.assertEqual(self.probe(verify=True), "approved")
+        self.assertIn("No model", (self.t / "summary").read_text())
+        self.assertIn(("actions/runs/21/attempts/1", SLUG), self.reads)
+        self.assertEqual({repo for _, repo in self.reads}, {SLUG, REPO})
+        self.log.assert_called_with(SLUG, self.job)
+
+    def legacy(self):
+        source, annotated_tag = next(iter(policy.LEGACY_DEFERRED_SOURCES.items()))
+        self.tag["object"]["sha"] = source
+        self.tag["sha"] = annotated_tag
+        self.original["referenced_workflows"][0]["sha"] = annotated_tag
+        self.log_bytes = terminal(self.history)
+
+    def test_theres_no_event_or_permission_change_and_historical_rerun_all_is_distinct(
+        self,
+    ):
+        self.legacy()
+        import base64
+
+        raw = base64.b64decode(self.file["content"])
+        self.file["content"] = base64.b64encode(
+            raw.replace(b"    with:\n", b"    with:\n" + policy.HOSTED_SWITCH, 1)
+        ).decode()
+        self.job["labels"] = ["ubicloud-standard-2"]
+        self.assertEqual(self.probe(), "eligible")
+        self.assertIn("Re-run all jobs", (self.t / "summary").read_text())
+        report = json.loads(self.probe(inspect=True))
+        self.assertEqual(
+            (report["method"], report["model_calls"], report["writes"]),
+            ("rerun-all-after-channel-update", 0, 0),
+        )
+        self.assertEqual(self.probe(verify=True), "approved")
+        self.log.assert_called_with(SLUG, self.job)
+
+    def test_historical_step_text_is_not_proof(self):
+        self.legacy()
+        for evidence in (
+            b"v6_published_verdict_unverified",
+            terminal(dict(self.history, lease_released=False)),
+            terminal(self.history) + b"\n" + terminal(self.history),
+            terminal(self.history).replace(b"{\n", b"garbage\n"),
+            terminal(self.history).replace(b".1234567Z ", b".1234567Z bogus "),
+        ):
+            self.log_bytes = evidence
+            with (
+                self.subTest(case=evidence),
+                self.assertRaises((policy.Ineligible, ValueError)),
+            ):
+                self.probe(verify=True)
+
+    def test_terminal_recorder_boundaries_nested_json_and_ambiguous_roots(self):
+        nested = dict(self.history, details=[{"a": [1, {"b": 2}]}])
+        self.assertEqual(policy.terminal_outcome(terminal(nested), self.job), nested)
+        for label, raw, job in (
+            ("oversize", terminal(dict(self.history, details="x" * 17000)), self.job),
+            (
+                "trailing garbage",
+                terminal(nested).replace(
+                    b"##[error]", b"more\n" + SUMMARY.encode() + b"##[error]"
+                ),
+                self.job,
+            ),
+            ("missing step", terminal(nested), {"steps": [{"name": "_input"}]}),
+        ):
+            with (
+                self.subTest(case=label),
+                self.assertRaises((policy.Ineligible, ValueError)),
+            ):
+                policy.terminal_outcome(raw, job)
+
+    def test_only_explicit_signed_channels_and_consistent_caller_are_eligible(self):
+        import base64
+
+        canonical = (
+            Path(policy.__file__).with_name("fixtures") / "v6-caller.yml"
+        ).read_bytes()
+        self.assertEqual(canonical, base64.b64decode(self.file["content"]))
+        self.assertEqual(canonical.count(b"review-sensei-v6.yml@v6\n"), 1)
+        self.assertEqual(canonical.count(b"    with:\n"), 1)
+        original = deepcopy(self.original["referenced_workflows"][0])
+        for ref, path in (
+            ("refs/tags/experimental", "v6"),
+            ("refs/tags/v6", "v6-stable"),
+            ("refs/tags/v6-stable", "v6"),
+            ("refs/tags/v6-stable", "v6-stable"),
+        ):
+            self.original["referenced_workflows"][0] = dict(
+                original, ref=ref, path=f"{policy.REUSABLE_PATH}@{path}"
+            )
+            with self.subTest(ref=ref, path=path), self.assertRaises(policy.Ineligible):
+                self.probe(verify=True)
+        raw = base64.b64decode(self.file["content"]).replace(
+            b"review-sensei-v6.yml@v6\n", b"review-sensei-v6.yml@v6-stable\n"
+        )
+        self.file["content"] = base64.b64encode(raw).decode()
+        self.tag["tag"] = "v6-stable"
+        self.assertEqual(self.probe(verify=True), "approved")
+
+    def test_fixture_anchors_exactly_one_job_for_both_channels_and_runner_options(self):
+        import base64
+
+        raw = base64.b64decode(self.file["content"])
+        for channel in ("v6", "v6-stable"):
+            canonical, hosted = policy.caller_variants(raw, channel)
+            anchor = f"    uses: {policy.REUSABLE_PATH}@{channel}\n    with:\n".encode()
+            self.assertEqual(canonical.count(anchor), 1)
+            self.assertEqual(hosted.count(anchor + policy.HOSTED_SWITCH), 1)
+        for broken in (
+            raw.replace(b"    with:\n", b"     with:\n"),
+            raw + b"    with:\n",
+            raw.replace(b"@v6\n", b"@unknown\n"),
+        ):
+            with self.assertRaises(policy.Ineligible):
+                policy.caller_variants(broken, "v6")
+
+    def test_parser_requires_one_complete_v6_result_immediately_adjacent_to_exit(self):
+        exit_line = (SUMMARY + "##[error]Process completed with exit code 1.").encode()
+        unrelated = terminal(
+            {"fixture": "old or stray JSON, not the terminal result"}
+        ).removesuffix(exit_line)
+        valid = terminal(self.history)
+        for prefix in (unrelated, (SUMMARY + "{\n").encode()):
+            self.assertEqual(
+                policy.terminal_outcome(prefix + valid, self.job), self.history
+            )
+        with self.assertRaises(policy.Ineligible):
+            policy.terminal_outcome(valid.removesuffix(exit_line) + valid, self.job)
+
+    def test_recovery_cannot_mark_a_third_attempt_green_for_bots_or_humans(self):
+        for user in (USER, BOT):
+            self.current.update(triggering_actor=user, run_attempt=3)
+            with (
+                patch.dict(os.environ, TRIGGERING_ACTOR=user["login"]),
+                self.assertRaisesRegex(policy.Ineligible, "attempt two"),
+            ):
+                self.probe(verify=True, attempt=3)
+
+    def test_missing_pr_base_holds_before_a_lease_or_model(self):
+        operation = WorkflowOperation(HEAD, "review", lambda: None)
+        with (
+            patch.object(
+                runner,
+                "V6CoordinatorClient",
+                side_effect=AssertionError("acquired a lease"),
+            ),
+            self.assertRaisesRegex(ReviewInputError, "PR base"),
+        ):
+            self.cli("pull_request", operation, attempt=1)
+
+    def test_same_legacy_commit_under_a_different_tag_is_not_offline_proof(self):
+        self.legacy()
+        self.tag["sha"] = "f" * 40
+        self.original["referenced_workflows"][0]["sha"] = self.tag["sha"]
+        with self.assertRaises(policy.Ineligible):
+            self.probe(verify=True)
+
+    def test_unrelated_long_log_and_long_post_job_cleanup_do_not_hide_verdict(self):
+        import itertools
+
+        outside = b"2026-12-15T01:00:00.1234567Z "
+        large = outside + b"x" * (9 * 1024 * 1024) + b"\n"
+        lines = itertools.chain(
+            policy.job_lines(io.BytesIO(large)),
+            policy.job_lines(io.BytesIO(terminal(self.history) + b"\n")),
+            policy.job_lines(io.BytesIO(large)),
+        )
+        self.assertEqual(policy.terminal_outcome(lines, self.job), self.history)
+        raw = (
+            terminal(dict(self.history, details="x" * (2 * policy.CHUNK_BYTES))) + b"\n"
+        )
+        with self.assertRaises((policy.Ineligible, ValueError)):
+            policy.terminal_outcome(policy.job_lines(io.BytesIO(raw)), self.job)
+
+    def test_unqualified_historical_source_cannot_restart_inference(self):
+        self.legacy()
+        self.tag["object"]["sha"] = "e" * 40
+        with self.assertRaises(policy.Ineligible):
+            self.probe(verify=True)
+        self.log.assert_called_with(SLUG, self.job)
+
+    def test_current_native_and_app_evidence_must_still_match(self):
+        for update in (
+            "dismissed",
+            "human",
+            "stale",
+            "wrong_app",
+            "old",
+            "no_check",
+            "base",
+            "draft",
+            "wrong_run",
+            "arbitrary_runner",
+            "drift",
+            "unsigned",
+            "missing_method",
+        ):
+            with self.subTest(update=update):
+                with (
+                    patch.object(self, "checks", deepcopy(self.checks)),
+                    patch.object(self, "live", deepcopy(self.live)),
+                    patch.object(self, "tag", deepcopy(self.tag)),
+                    patch.object(self, "approval", deepcopy(self.approval)),
+                    patch.object(self, "current", deepcopy(self.current)),
+                    patch.dict(self.job),
+                    patch.object(self, "base_file", self.base_file),
+                ):
+                    if update == "dismissed":
+                        self.approval["state"] = "DISMISSED"
+                    elif update == "human":
+                        self.approval["user"] = USER
+                    elif update == "stale":
+                        self.approval["commit_id"] = "0" * 40
+                    elif update == "wrong_app":
+                        self.checks["check_runs"][0]["app"]["id"] = 2
+                    elif update == "old":
+                        self.approval["submitted_at"] = "2026-12-10T00:00:00Z"
+                    elif update == "no_check":
+                        self.checks["total_count"] = 0
+                    elif update == "base":
+                        self.live["base"]["sha"] = "e" * 40
+                    elif update == "draft":
+                        self.live["draft"] = True
+                    elif update == "wrong_run":
+                        self.current["workflow_id"] = 987
+                    elif update == "arbitrary_runner":
+                        self.job["labels"] = ["self-hosted"]
+                    elif update == "drift":
+                        self.base_file = dict(self.file, content="aGk=")
+                    elif update == "unsigned":
+                        self.tag["verification"]["verified"] = False
+                    elif update == "missing_method":
+                        self.job["steps"] = [
+                            s for s in self.job["steps"] if s["name"] != policy.MARKER
+                        ]
+                    with self.assertRaises(policy.Ineligible):
+                        self.probe(verify=True)
+
+    def test_unknown_automation_or_later_changes_cannot_clear(self):
+        self.current["triggering_actor"] = dict(APP, id=777)
+        with self.assertRaises(policy.Ineligible):
+            self.probe(verify=True)
+        self.current["triggering_actor"] = USER
+        self.later = dict(self.approval, id=84, state="CHANGES_REQUESTED")
+        with self.assertRaises(policy.Ineligible):
+            self.probe(verify=True)
+
+    def test_approval_must_be_strictly_later_than_the_failure(self):
+        self.approval["submitted_at"] = self.job["completed_at"]
+        for verify in (False, True):
+            with self.subTest(verify=verify), self.assertRaises(policy.Ineligible):
+                self.probe(verify=verify)
+
+    def test_duplicate_app_checks_are_ambiguous_even_if_both_pass(self):
+        self.checks["check_runs"].append(dict(self.checks["check_runs"][0], id=999))
+        self.checks["total_count"] = 2
+        for verify in (False, True):
+            with self.subTest(verify=verify), self.assertRaises(policy.Ineligible):
+                self.probe(verify=verify)
+
+    def test_conflicting_simultaneous_verdicts_do_not_use_review_id_as_time(self):
+        for state in ("CHANGES_REQUESTED", "DISMISSED"):
+            self.later = dict(self.approval, id=82, state=state)
+            for verify in (False, True):
+                with (
+                    self.subTest(state=state, verify=verify),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=verify)
+        self.later["submitted_at"] = "2026-12-15T00:03:59Z"
+        self.assertEqual(self.probe(verify=True), "approved")
+
+    def test_ordinary_authorized_retry_of_unrelated_failure_is_not_an_approval(self):
+        self.log_bytes = terminal(
+            dict(
+                self.history,
+                diagnostic="credential_unavailable",
+                consumer_retry_binding=policy.attestation(RID, 7, HEAD, BASE, 21),
+            )
+        )
+        self.assertEqual(self.probe(verify=True), "review")
+        self.current["triggering_actor"] = BOT
+        with (
+            patch.dict(os.environ, TRIGGERING_ACTOR=BOT["login"]),
+            self.assertRaises(policy.Ineligible),
+        ):
+            self.probe(verify=True)
+        self.assertFalse((self.t / "summary").exists())
+
+    def test_missing_command_approval_does_not_use_another_native_review(self):
+        self.outcome["approval_review_id"] = 82
+        self.store_outcome()
+        with self.assertRaises(policy.Ineligible):
+            self.probe()
+
+    def test_runner_and_enrollment_header_variants_are_narrow(self):
+        import base64
+
+        original = base64.b64decode(self.file["content"])
+        header = f"# ReviewSensei v6 installation ID: 55\n# ReviewSensei v6 repository ID: {RID}\n# ReviewSensei v6 enrollment receipt: {'a' * 43}\n".encode()
+        for content, expected in [
+            (header + original, True),
+            (header.replace(b"109\n", b"110\n") + original, False),
+            (
+                original.replace(
+                    b"    with:\n",
+                    b"    with:\n"
+                    + policy.HOSTED_SWITCH.replace(
+                        b"ubicloud-standard-2", b"self-hosted"
+                    ),
+                ),
+                False,
+            ),
+        ]:
+            self.file["content"] = base64.b64encode(content).decode()
+            with self.subTest(eligible=expected):
+                if expected:
+                    self.assertEqual(self.probe(verify=True), "approved")
+                else:
+                    with self.assertRaises(policy.Ineligible):
+                        self.probe(verify=True)
+
+    def cli(self, event, operation, *, attempt=2):
+        nonce = dict(
+            GITHUB_ACTIONS="true",
+            GITHUB_TRIGGERING_ACTOR="maintainer",
+            GITHUB_REPOSITORY=SLUG,
+            GITHUB_REPOSITORY_ID=str(RID),
+            GITHUB_EVENT_NAME=event,
+            GITHUB_RUN_ID="21",
+            GITHUB_RUN_ATTEMPT=str(attempt),
+            GITHUB_TOKEN="fixture-only",
+            GITHUB_WORKFLOW_SHA=TAG,
+        )
+        with (
+            patch.dict(os.environ, nonce),
+            patch.object(runner, "read_workflow_event", return_value=operation),
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            rc = runner.run_v6_pilot_cli(
+                [
+                    "--repository",
+                    SLUG,
+                    "--repository-id",
+                    str(RID),
+                    "--pull-request",
+                    "7",
+                    "--head-sha",
+                    HEAD,
+                    "--event",
+                    event,
+                    "--workflow-event-path",
+                    str(self.t / "event"),
+                    "--policy-root",
+                    str(self.t),
+                    "--workflow-sha",
+                    TAG,
+                    "--analyze-fresh-pr",
+                    "--require-published-verdict",
+                    "--outcome",
+                    str(self.t / "cli.json"),
+                ]
+            )
+        return rc, json.loads(output.getvalue())
+
+    def test_actual_hosted_cli_receipt_never_constructs_a_coordinator_or_starts_analysis(
+        self,
+    ):
+        self.legacy()
+        operation = WorkflowOperation(HEAD, "review", lambda: None, base_sha=BASE)
+        with (
+            patch.object(
+                runner,
+                "V6CoordinatorClient",
+                side_effect=AssertionError("lease not allowed"),
+            ),
+            patch.object(
+                runner,
+                "run_v6_pilot",
+                side_effect=AssertionError("provider not allowed"),
+            ),
+        ):
+            rc, receipt = self.cli("pull_request", operation)
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                (
+                    receipt["approval_review_id"],
+                    receipt["model_calls_started"],
+                    receipt["publication_writes"],
+                ),
+                (83, 0, 0),
+            )
+            self.assertEqual(receipt["reason"], "existing_native_approval_verified")
+            self.assertEqual(json.loads((self.t / "cli.json").read_text()), receipt)
+            self.approval["state"] = "DISMISSED"
+            with self.assertRaises(ReviewInputError):
+                self.cli("pull_request", operation)
+
+    def test_first_attempt_preserves_red_and_command_reports_eligibility_independently(
+        self,
+    ):
+        operation = WorkflowOperation(HEAD, "review", lambda: None, base_sha=BASE)
+        result = runner.V6PilotRunOutcome(
+            status="hold",
+            lease_released=True,
+            coordinator_state="IDLE",
+            diagnostic="v6_published_verdict_unverified",
+        )
+        with patch.object(runner, "run_v6_pilot", return_value=result):
+            rc, data = self.cli("pull_request", operation, attempt=1)
+            self.assertEqual(rc, 1)
+            self.assertEqual(
+                data["consumer_retry_binding"],
+                policy.attestation(RID, 7, HEAD, BASE, 21),
+            )
+        command = WorkflowOperation(
+            HEAD,
+            "command",
+            lambda: None,
+            base_sha=BASE,
+            source_id=99,
+            command_kind="issue",
+        )
+        result = runner.V6PilotRunOutcome(
+            status="completed", lease_released=True, approval_review_id=83
+        )
+        with patch.object(runner, "run_v6_pilot", return_value=result):
+            rc, data = self.cli("issue_comment", command, attempt=1)
+            self.assertEqual(rc, 0)
+            self.assertEqual(data["approval_review_id"], 83)
+            self.assertIn("has not been retried", (self.t / "summary").read_text())
+
+    def test_bound_record_cannot_be_reused_for_another_pr_run_or_base(self):
+        for field, wrong in (
+            ("schema", True),
+            ("attempt", True),
+            ("pr", 9),
+            ("base", TAG),
+            ("head", TAG),
+            ("run_id", 42),
+            ("repository_id", 22),
+        ):
+            with self.subTest(field=field):
+                binding = policy.attestation(RID, 7, HEAD, BASE, 21)
+                binding[field] = wrong
+                self.log_bytes = terminal(
+                    dict(self.history, consumer_retry_binding=binding)
+                )
+                with self.assertRaises(policy.Ineligible):
+                    self.probe(verify=True)
+
+    def test_gh_subprocess_does_not_receive_provider_or_oidc_credentials(self):
+        with patch.dict(
+            os.environ,
+            {
+                "GITHUB_TOKEN": "test-read",
+                "OPENAI_API_KEY": "not-forwarded",
+                "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "not-forwarded",
+                "GH_DEBUG": "api",
+            },
+        ):
+            env = policy.gh_env()
+            self.assertEqual(env["GH_TOKEN"], "test-read")
+            self.assertFalse(
+                set(env)
+                & {"OPENAI_API_KEY", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "GH_DEBUG"}
+            )
