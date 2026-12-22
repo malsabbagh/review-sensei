@@ -58,6 +58,7 @@ from .providers.openrouter import (
     OpenRouterRoutingPolicy,
     is_allowlisted_openrouter_endpoint,
 )
+from .role_routing import expand_role_routing, validate_core_role_credentials
 from .validation import (
     DEFAULT_TOTAL_WORK_MAX_PROVIDER_CALLS,
     MAX_PROVIDER_CALL_RESERVE,
@@ -103,6 +104,7 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _OPENAI_DEFAULT_HOSTNAME = "api.openai.com"
 
 ROOT_FIELDS = (
+    "routing",
     "decision",
     "schema",
     "api_request_limit",
@@ -618,7 +620,8 @@ def parse_configuration_text(
 ) -> ProductConfiguration:
     """Parse and validate one configuration document."""
 
-    values, lines = _parse_document(text, source=source)
+    raw_values, raw_lines = _parse_document(text, source=source)
+    values, lines = expand_role_routing(raw_values, raw_lines)
     return _build_configuration(
         values,
         lines,
@@ -2100,6 +2103,18 @@ def resolve_inference(
     environment = os.environ if environ is None else environ
     _reject_retired_provider_environment(environment)
 
+    def config_field_source(legacy: str, alternatives: tuple[str, ...]) -> str:
+        line = configuration.line_of(legacy)
+        if line is not None:
+            for path in alternatives:
+                if configuration.line_of(path) == line:
+                    return path
+        return legacy
+
+    backend_path = config_field_source(
+        "inference.backend", ("routing.review.profile", "routing.default_profile")
+    )
+    model_path = config_field_source("inference.model", ("routing.review.model",))
     provenance: dict[str, Provenance] = {}
     backend_choice = _first_non_empty(
         (
@@ -2113,7 +2128,7 @@ def resolve_inference(
                 if configuration.is_declared("inference.backend")
                 else None,
                 Provenance(
-                    "configuration file", f"{configuration.source} inference.backend"
+                    "configuration file", f"{configuration.source} {backend_path}"
                 ),
             ),
         )
@@ -2143,7 +2158,7 @@ def resolve_inference(
                 if configuration.is_declared("inference.model")
                 else None,
                 Provenance(
-                    "configuration file", f"{configuration.source} inference.model"
+                    "configuration file", f"{configuration.source} {model_path}"
                 ),
             ),
         )
@@ -2209,6 +2224,14 @@ def resolve_inference(
     else:
         provenance["credential_env"] = Provenance(
             "packaged default", f"packaged default for backend '{backend}'"
+        )
+    if configuration.is_declared("routing"):
+        decision = configuration.decision
+        validate_core_role_credentials(
+            base_url,
+            credential_env if defaults.credential_required else None,
+            decision.endpoint if decision.enabled else None,
+            decision.api_key_env if decision.enabled else None,
         )
     credential_present = bool(
         credential_env and environment.get(credential_env, "").strip()

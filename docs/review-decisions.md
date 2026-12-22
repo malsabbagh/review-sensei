@@ -388,3 +388,44 @@ See [ADR 0124](adr/archive/0124-review-engine-decision-providers.md) and the
 [Ollama generate](https://docs.ollama.com/api/generate), [Ollama Cloud decision API](https://docs.ollama.com/capabilities/decision),
 [OpenRouter System One](https://openrouter.ai/docs/api/api-reference/systemone/submit-a-system-one-request),
 and [OpenAI Decisions](https://developers.openai.com/api/docs/guides/decisions).
+
+## One provider default and per-role selection
+
+The optional `routing` block selects a common **provider**, not one model for
+all tasks. Review and Decision continue to consume their own typed profiles.
+Omitting the block leaves existing configurations unchanged. Decision remains
+off until explicitly enabled; selecting a cloud profile does not itself
+authorize Decision to send data remotely.
+
+```yaml
+schema: 1
+routing:
+  default_profile: cloud-ollama
+  # review.model or decision.model can independently override the role default.
+decision:
+  enabled: true
+  allow_remote: true
+```
+
+This example resolves the existing DeepSeek review model and Ollama Cloud
+Clef for decisions using the provider's existing credential. On local Ollama
+the built-in local model is used and the Decision adapter takes no API key.
+For providers without an established Decision-model default, set
+`routing.decision.model` explicitly; OpenRouter also needs its existing
+`decision.upstream_provider`. The CLI never picks a substitute model or a
+different provider on an unavailable route.
+
+For an **independent core CLI** Decision route, add
+`routing.decision.profile: openrouter` and select your supported model. The
+Decision adapter uses `OPENROUTER_API_KEY` by default and the review still
+uses `OLLAMA_API_KEY`. `routing.review.profile` changes Review alone.
+An explicit legacy role setting takes precedence over the shared default;
+contradictory explicit legacy and new settings are rejected. Existing explicit
+Review command-line / environment overrides still apply only to Review.
+Built-in profile names use the existing review backend spelling:
+`local-ollama`, `cloud-ollama`, `openrouter`, `openai-compatible`, `gemini`.
+
+**Hosted v6 still enforces its same-origin and single-credential boundary.**
+An incompatible hosted plan is held before inference, not silently rerouted.
+No new workflow secret, permission, external provider call or CodeSensei
+autofix invocation is introduced by this configuration option.

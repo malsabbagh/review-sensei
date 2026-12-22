@@ -8,7 +8,7 @@ import argparse
 import math
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +40,7 @@ from ..providers.openrouter import (
     is_allowlisted_openrouter_endpoint,
 )
 from ..providers.profiles import get_provider_profile
+from ..role_routing import validate_core_role_credentials
 
 DEFAULT_PROVIDER_MODE = "local"
 DEFAULT_LOCAL_MODEL = "qwen3.5:4b"
@@ -514,10 +515,23 @@ _REVIEW_ENVIRON_KEYS = (
 )
 
 
-def _review_environ() -> dict[str, str]:
-    return {
-        name: os.environ[name] for name in _REVIEW_ENVIRON_KEYS if name in os.environ
-    }
+class _ReviewEnvironment(Mapping[str, str]):
+    """Resolve only the credential name selected by the canonical review route."""
+
+    def __getitem__(self, name: str) -> str:
+        if name not in _REVIEW_ENVIRON_KEYS:
+            raise KeyError(name)
+        return os.environ[name]
+
+    def __iter__(self) -> Iterator[str]:
+        return (name for name in os.environ if name in _REVIEW_ENVIRON_KEYS)
+
+    def __len__(self) -> int:
+        return sum(1 for _ in self)
+
+
+def _review_environ() -> Mapping[str, str]:
+    return _ReviewEnvironment()
 
 
 def _warn_ignored_provider_environment() -> None:
@@ -595,6 +609,15 @@ def resolve_review_inference(
         args.provider = profile.provider
         if not _cli_option_set(argv, "--model", explicit=explicit):
             args.model = profile.model
+        config = load_configuration(getattr(args, "config", None))
+        if config.is_declared("routing"):
+            decision = config.decision
+            validate_core_role_credentials(
+                cli_base_url if isinstance(cli_base_url, str) else profile.base_url,
+                profile.api_key_env if profile.requires_api_key else None,
+                decision.endpoint if decision.enabled else None,
+                decision.api_key_env if decision.enabled else None,
+            )
         api_key = _resolve_api_key(args, argv=argv)
         return (
             _provider_settings_from_args(
@@ -625,6 +648,16 @@ def resolve_review_inference(
     args.api_key_env = (
         cli_api_key_env if isinstance(cli_api_key_env, str) else None
     ) or resolved.credential_env
+    if configuration.is_declared("routing"):
+        decision = configuration.decision
+        validate_core_role_credentials(
+            args.base_url,
+            args.api_key_env
+            if resolved.credential_required or cli_api_key_env
+            else None,
+            decision.endpoint if decision.enabled else None,
+            decision.api_key_env if decision.enabled else None,
+        )
     cli_timeout = _explicit_cli_value(args, argv, "timeout-seconds")
     args.timeout_seconds = (
         cli_timeout
