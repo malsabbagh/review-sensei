@@ -83,6 +83,157 @@ def _parse_reassessment(prompt):
     return None
 
 
+_GIT_ESCAPES = {
+    "a": b"\a",
+    "b": b"\b",
+    "t": b"\t",
+    "n": b"\n",
+    "v": b"\v",
+    "f": b"\f",
+    "r": b"\r",
+    '"': b'"',
+    "\\": b"\\",
+}
+_HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _unquote_git_path(name):
+    """Return the path named by one ``---`` or ``+++`` header field.
+
+    Git separates a header name from optional metadata with a tab and adds
+    that tab whenever the name contains a space.  A tab inside a name is
+    C-quoted, so an unquoted name ends at the first tab while a quoted name
+    ends at its closing quote.  Spaces, including trailing ones, remain
+    significant.  Paths are strict UTF-8, independent of the host locale;
+    an unrepresentable spelling is not reviewable and yields ``None``.
+    """
+    if not name.startswith('"'):
+        path = name.partition("\t")[0]
+        try:
+            path.encode("utf-8", "strict")
+        except UnicodeEncodeError:
+            return None
+        return path
+    raw = bytearray()
+    index = 1
+    while index < len(name):
+        char = name[index]
+        if char == '"':
+            try:
+                return bytes(raw).decode("utf-8", "strict")
+            except UnicodeDecodeError:
+                return None
+        if char != "\\":
+            try:
+                raw.extend(char.encode("utf-8", "strict"))
+            except UnicodeEncodeError:
+                return None
+            index += 1
+            continue
+        index += 1
+        if index >= len(name):
+            return None
+        escape = name[index]
+        if escape in _GIT_ESCAPES:
+            raw.extend(_GIT_ESCAPES[escape])
+            index += 1
+        elif escape in "01234567":
+            end = index + 3
+            digits = name[index:end]
+            if len(digits) != 3 or any(digit not in "01234567" for digit in digits):
+                return None
+            raw.append(int(digits, 8))
+            index = end
+        else:
+            return None
+    return None
+
+
+def _target_path(left, right):
+    """Return the review target named by one ---/+++ header pair.
+
+    A deletion has no right-hand blob, so its left-hand name is the target.
+    An edited rename publishes only its destination, never its old name.
+    """
+    if right is None:
+        return None
+    right_name = _unquote_git_path(right)
+    if right_name == "/dev/null":
+        name = _unquote_git_path(left) if left is not None else None
+        prefix = "a/"
+    else:
+        name = right_name
+        prefix = "b/"
+    if name is None or not name.startswith(prefix) or len(name) == len(prefix):
+        return None
+    return name[len(prefix) :]
+
+
+def _section_targets(lines):
+    """Collect targets from file sections opened by a ``diff --git`` line."""
+    targets = set()
+    left = None
+    in_header = False
+    for line in lines:
+        if line.startswith("diff --git "):
+            in_header = True
+            left = None
+        elif not in_header:
+            continue
+        elif line.startswith("--- "):
+            left = line[4:]
+        elif line.startswith("+++ "):
+            path = _target_path(left, line[4:])
+            if path is not None:
+                targets.add(path)
+            in_header = False
+    return targets
+
+
+def _hunk_targets(lines):
+    """Collect targets, consuming hunk bodies so content cannot spoof headers."""
+    targets = set()
+    left = None
+    old_count = new_count = 0
+    for line in lines:
+        if old_count > 0 or new_count > 0:
+            if line.startswith("\\"):
+                continue
+            if line.startswith("-"):
+                old_count -= 1
+                continue
+            if line.startswith("+"):
+                new_count -= 1
+                continue
+            if line.startswith(" "):
+                old_count -= 1
+                new_count -= 1
+                continue
+            # A truncated hunk falls back to header parsing for this line.
+            old_count = new_count = 0
+        if line.startswith("--- "):
+            left = line[4:]
+        elif line.startswith("+++ "):
+            path = _target_path(left, line[4:])
+            if path is not None:
+                targets.add(path)
+            left = None
+        else:
+            match = _HUNK_HEADER.match(line)
+            if match is not None:
+                old_count = int(match.group(2) or 1)
+                new_count = int(match.group(4) or 1)
+    return targets
+
+
+def _review_targets(prompt):
+    """Return the files this ordinary-review prompt genuinely presents."""
+    lines = prompt.split("\n")
+    if any(line.startswith("diff --git ") for line in lines):
+        return _section_targets(lines)
+    return _hunk_targets(lines)
+
+
 def install(stack, scenario, events):
     def respond(request, **kwargs):
         if request.full_url != "http://127.0.0.1:11434/api/generate":
@@ -176,11 +327,11 @@ def install(stack, scenario, events):
             }
             event["kind"] = "infer_candidate_evidence"
         else:
-            paths = set(re.findall(r"^\+\+\+ b/(.+)$", prompt, re.MULTILINE))
+            targets = _review_targets(prompt)
             result = {
                 "summary": "Reviewed the inventory changes.",
                 "comments": [
-                    f for f in scenario.get("findings", []) if f["path"] in paths
+                    f for f in scenario.get("findings", []) if f["path"] in targets
                 ],
             }
             event["kind"] = "infer_review"
