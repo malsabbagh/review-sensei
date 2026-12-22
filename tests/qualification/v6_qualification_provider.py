@@ -99,6 +99,8 @@ def _finding_fingerprints(findings):
         if not isinstance(fingerprint, str) or not fingerprint:
             raise _GroupShapeError("finding fingerprint")
         fingerprints.append(fingerprint)
+    if len(set(fingerprints)) != len(fingerprints):
+        raise _GroupShapeError("duplicate finding fingerprint")
     return tuple(fingerprints)
 
 
@@ -204,7 +206,8 @@ def _valid_group_response(value, group, findings):
         if fingerprint in seen:
             return False
         seen.add(fingerprint)
-        if assessment.get("disposition") not in _GROUP_DISPOSITIONS:
+        disposition = assessment.get("disposition")
+        if not isinstance(disposition, str) or disposition not in _GROUP_DISPOSITIONS:
             return False
     return True
 

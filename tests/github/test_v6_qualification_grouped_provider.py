@@ -4,18 +4,20 @@ import json
 import unittest
 from types import SimpleNamespace
 
+from review_sensei_github.v6_reassessment_evidence import assess_group
 from review_sensei_github.v6_reply_reassessment import (
     V6PendingFinding,
     V6ReassessmentContext,
     reassess_v6_human_reply,
 )
 
+from review_sensei.errors import ReviewInputError
 from review_sensei.models import ProviderResponse
 from tests.qualification.check_v6_reassessment_capture_qa import send
 
 
 class GroupedQualificationTests(unittest.TestCase):
-    def review(self, *, duplicate=False):
+    def review(self, *, duplicate=False, disposition="addressed"):
         rule, guide = "limits.py", "limits.md"
         witnesses = {
             rule: "+refund_window_days = 14",
@@ -40,7 +42,7 @@ class GroupedQualificationTests(unittest.TestCase):
         )
         assessment = {
             "fingerprint": finding.fingerprint,
-            "disposition": "addressed",
+            "disposition": disposition,
             "rationale": explanation,
             "reply_excerpt": explanation,
             "diff_excerpt": witnesses[rule],
@@ -81,3 +83,44 @@ class GroupedQualificationTests(unittest.TestCase):
         self.assertEqual(returned["assessments"], [])
         self.assertEqual(outcome.cleared_fingerprints, ())
         self.assertEqual(outcome.remaining_pending_fingerprints, (fingerprint,))
+
+    def test_unhashable_scripted_dispositions_leave_the_finding_pending(self):
+        for invalid in (["addressed"], {"value": "addressed"}):
+            with self.subTest(disposition=invalid):
+                fingerprint, returned, outcome = self.review(disposition=invalid)
+                self.assertEqual(returned["assessments"], [])
+                self.assertEqual(outcome.cleared_fingerprints, ())
+                self.assertEqual(outcome.remaining_pending_fingerprints, (fingerprint,))
+
+    def test_one_answer_cannot_clear_duplicate_pending_fingerprints(self):
+        item = V6PendingFinding("e" * 64, "a.py", "Check consistency.")
+        row = {**item.to_dict(), "required_paths": ["a.py", "b.py"]}
+
+        def inspect(prompt, key, _plan):
+            group = json.loads(prompt.split("\n", 1)[1])[key]
+            scripted = {
+                key: group,
+                "reply_body": "Synthetic answer.",
+                "assessments": [
+                    {"fingerprint": item.fingerprint, "disposition": "addressed"}
+                ],
+            }
+            event, actual, _ = send(prompt, {"reassessment_response": scripted})
+            self.assertEqual(event["kind"], "infer_reassessment")
+            self.assertEqual(event["packet"], {"unsupported": True})
+            self.assertEqual(actual["assessments"], [])
+            return actual
+
+        with self.assertRaises(ReviewInputError) as held:
+            assess_group(
+                head="1" * 40,
+                base="2" * 40,
+                findings=[row, row],
+                reply="Both files agree.",
+                patches={"a.py": "+window = 14", "b.py": "+limit = 14"},
+                limit=16_384,
+                available_calls=1,
+                available_bytes=16_384,
+                dispatch=inspect,
+            )
+        self.assertEqual(held.exception.diagnostic, "v6_reassessment_joint_unverified")

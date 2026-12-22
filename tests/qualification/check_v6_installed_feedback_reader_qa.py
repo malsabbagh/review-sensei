@@ -32,18 +32,30 @@ def check(args):
         capture_output=True,
         text=True,
     )
-    rows = [json.loads(line) for line in result.stdout.splitlines() if line]
-    if len(rows) != 1 or result.returncode:
+    lines = [line for line in result.stdout.splitlines() if line]
+    if len(lines) != 1 or result.returncode:
         return "blocked", {"reason": "qualified independent checker did not finish"}
-    output = rows[0]
-    if output["status"] == "failed" and ERROR in result.stderr.splitlines():
+    try:
+        output = json.loads(lines[0])
+    except (ValueError, RecursionError):
+        return "blocked", {"reason": "invalid independent checker output"}
+    if not isinstance(output, dict) or not isinstance(output.get("observed"), dict):
+        return "blocked", {"reason": "missing independent checker evidence"}
+    status, observed = output.get("status"), output["observed"]
+    if status == "failed" and ERROR in result.stderr.splitlines():
         return "failed", {
             "reason": "budgeted feedback GET rejected the read-only body keyword"
         }
-    if output["status"] != "passed" or output["observed"] != EXPECTED:
-        print("Original oracle verdict:", output["status"], file=sys.stderr)
+    if status in ("failed", "blocked"):
+        print("Original oracle verdict:", status, file=sys.stderr)
         print(result.stderr, file=sys.stderr)
-        return output["status"], output["observed"]
+        return status, observed
+    if (
+        status != "passed"
+        or observed.keys() != EXPECTED.keys()
+        or any(observed[key] is not value for key, value in EXPECTED.items())
+    ):
+        return "blocked", {"reason": "independent checker evidence differs"}
     return "passed", {"original_installed_targeted_transport_passed": True}
 
 
