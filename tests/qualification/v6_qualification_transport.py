@@ -101,9 +101,6 @@ def _changed_files(repo, base, head):
 
 
 def _git_reader(repo, original, git_reads=None):
-    if git_reads is None:
-        git_reads = []
-
     def read(call):
         path = urlsplit(call["path"]).path
         oid = path.rsplit("/", 1)[-1]
@@ -164,9 +161,10 @@ def _git_reader(repo, original, git_reads=None):
             )
         else:
             return original(call)
-        git_reads.append(
-            {"method": call["method"], "path": path, "status": response[0]}
-        )
+        if git_reads is not None:
+            git_reads.append(
+                {"method": call["method"], "path": path, "status": response[0]}
+            )
         return response
 
     read.git_reads = git_reads
@@ -431,11 +429,10 @@ def _worker(request_file, mode, argv):
         def write_event():
             if issue_comment is None:
                 event = h._event("pull_request")
-                event["action"] = request["event_action"]
-                text = json.dumps(event)
             else:
-                text = json.dumps(h._event("issue_comment"))
-            Path(os.environ["GITHUB_EVENT_PATH"]).write_text(text)
+                event = h._event("issue_comment")
+            event["action"] = request["event_action"]
+            Path(os.environ["GITHUB_EVENT_PATH"]).write_text(json.dumps(event))
 
         if mode == "plan":
             write_event()
@@ -447,7 +444,7 @@ def _worker(request_file, mode, argv):
         from tests.qualification.v6_qualification_provider import install
 
         events = []
-        git_reads = []
+        git_reads = [] if issue_comment is not None else None
         fault = request.get("fault") or {}
 
         def checkpoint(rc, *, interrupted=None):
@@ -465,22 +462,23 @@ def _worker(request_file, mode, argv):
             temp = ledger.with_suffix(".tmp")
             temp.write_text(json.dumps({"pr": pr, "coordinator": coordinator}))
             temp.replace(ledger)
-            Path(request["report"]).write_text(
-                json.dumps(
-                    {
-                        "rc": rc,
-                        "interrupted": interrupted,
-                        "events": events,
-                        "pid": os.getpid(),
-                        "imports": imports,
-                        "artifacts": artifacts,
-                        "coordinator_calls": [path for path, _ in h.store.calls],
-                        "git_reads": git_reads,
-                    }
-                )
-            )
+            report_data = {
+                "rc": rc,
+                "interrupted": interrupted,
+                "events": events,
+                "pid": os.getpid(),
+                "imports": imports,
+                "artifacts": artifacts,
+                "coordinator_calls": [path for path, _ in h.store.calls],
+            }
+            if git_reads is not None:
+                report_data["git_reads"] = git_reads
+            Path(request["report"]).write_text(json.dumps(report_data))
 
-        read = _git_reader(repo, h.pr.handle_wf, git_reads)
+        if git_reads is None:
+            read = _git_reader(repo, h.pr.handle_wf)
+        else:
+            read = _git_reader(repo, h.pr.handle_wf, git_reads)
         original_write = h.pr.handle_app
 
         def permitted_write(call):
@@ -615,6 +613,28 @@ def _validate_issue_comment(issue_comment):
         )
 
 
+def _resolve_event_action(event_action, issue_comment):
+    """Return the only valid action for the selected event shape.
+
+    A pull_request job defaults to ``synchronize`` and keeps an explicit action
+    such as ``opened``. An issue_comment job accepts only ``created``.
+    """
+    if issue_comment is not None:
+        if event_action not in (None, "created"):
+            raise ValueError(
+                "event_action for an issue_comment job must be omitted or "
+                f"'created'; got {event_action!r}"
+            )
+        return "created"
+    if event_action is None:
+        return "synchronize"
+    if not isinstance(event_action, str) or not event_action:
+        raise ValueError(
+            "event_action for a pull_request job must be a non-empty string"
+        )
+    return event_action
+
+
 def run_installed(
     *,
     launcher: Path,
@@ -626,13 +646,18 @@ def run_installed(
     scenario: dict,
     workflow_sha: str,
     candidate_archives: dict[str, str] | None = None,
-    event_action: str = "synchronize",
+    event_action: str | None = None,
     fault: dict[str, str] | None = None,
     issue_comment: dict[str, int | str] | None = None,
 ) -> dict:
-    """Execute a planner and a runner process; keep the synthetic PR and coordinator between jobs."""
+    """Execute a planner and a runner process; keep the synthetic PR and coordinator between jobs.
+
+    A pull_request job defaults to ``synchronize`` and keeps an explicit action
+    such as ``opened``. An issue_comment job accepts only the ``created`` action.
+    """
     if issue_comment is not None:
         _validate_issue_comment(issue_comment)
+    event_action = _resolve_event_action(event_action, issue_comment)
     if fault:
         if set(fault) == {"kill_after"} and fault["kill_after"] in {
             "COMMENT",
@@ -711,6 +736,7 @@ def run_installed(
         shim.chmod(0o700)
         comment_job = issue_comment is not None
         event_kind = "issue_comment" if comment_job else "pull_request"
+        head_ref = "refs/heads/main" if comment_job else "refs/pull/12/merge"
         env = {
             "PATH": os.defpath,
             "HOME": scratch,
@@ -721,9 +747,7 @@ def run_installed(
             "FIXTURE_REQUEST": str(request),
             "GITHUB_EVENT_NAME": event_kind,
             "GITHUB_EVENT_PATH": str(job / "event.json"),
-            "GITHUB_REF": (
-                "refs/heads/main" if comment_job else "refs/pull/12/merge"
-            ),
+            "GITHUB_REF": head_ref,
             "GITHUB_RUN_ID": str(run_id),
             "GITHUB_OUTPUT": str(job / "outputs"),
             "GITHUB_STEP_SUMMARY": str(job / "summary"),
