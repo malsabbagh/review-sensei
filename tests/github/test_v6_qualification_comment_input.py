@@ -1,0 +1,88 @@
+"""The installed QA harness must distinguish mixed events from unrelated failures."""
+
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from tests.qualification import check_v6_comment_event_shape_qa as shape
+from tests.qualification import v6_qualification_transport as transport
+
+
+class CommentQualificationInput(unittest.TestCase):
+    def test_pinned_cold_helpers_load_without_running_their_cli(self):
+        calls = []
+        seen = sys.getprofile()
+
+        def trace(frame, event, arg):
+            if event == "call" and frame.f_code.co_filename == str(shape.OLD):
+                calls.append((frame.f_code.co_name, frame.f_globals.get("__name__")))
+
+        try:
+            sys.setprofile(trace)
+            helpers = shape.load_cold_helpers()
+        finally:
+            sys.setprofile(seen)
+        self.assertEqual(calls.count(("<module>", "_pinned_cold_qa")), 1)
+        self.assertTrue(all(name == "_pinned_cold_qa" for _, name in calls))
+        self.assertFalse({"bind", "check", "native_effect"} & {fn for fn, _ in calls})
+        self.assertEqual(helpers["__name__"], "_pinned_cold_qa")
+        self.assertTrue(callable(helpers["bind"]))
+
+    def test_real_typed_rejection_is_bound_to_the_rejected_action_not_wording(self):
+        with self.assertRaises(ValueError) as raised:
+            transport._resolve_event_action("opened", shape.COMMENT)
+        error = raised.exception
+        forged = ValueError(*error.args)
+        self.assertFalse(shape.mixed_action_rejection(forged, "opened"))
+        self.assertFalse(shape.mixed_action_rejection(error, "closed"))
+        error.args = ("different human-readable explanation",)
+        self.assertTrue(shape.mixed_action_rejection(error, "opened"))
+        self.assertEqual(
+            transport._resolve_event_action("created", shape.COMMENT), "created"
+        )
+
+    def test_negative_oracle_blocks_a_real_unrelated_file_write_before_it_happens(self):
+        # Python audit hooks last for the life of the interpreter. Register a
+        # local hook for only this case, never modify auditing in the test runner.
+        import subprocess
+
+        script = """
+import os,sys
+from pathlib import Path
+from tests.qualification import check_v6_comment_event_shape_qa as q
+remote, outsider=map(Path,sys.argv[1:])
+sys.addaudithook(q.observe)
+def early_write(**kwargs):
+    outsider.write_text('must not appear')
+    raise ValueError('not a valid mixed-event rejection')
+try:
+    q.invalid(early_write,{},remote,'opened')
+except ValueError as exc:
+    if 'before rejection' not in str(exc) or outsider.exists(): sys.exit(2)
+else: sys.exit(3)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp)
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    script,
+                    str(parent / "remote"),
+                    str(parent / "outside.txt"),
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_reading_unrelated_files_or_import_directories_is_not_a_mutation(self):
+        with patch.object(shape, "ACTIVE", ("/synthetic/nonexistent", [])):
+            shape.observe("open", ("/elsewhere/readable", "r", os.O_RDONLY))
+            shape.observe("os.listdir", ("/elsewhere",))
+            shape.observe("os.scandir", ("/elsewhere",))
+            self.assertEqual(shape.ACTIVE[1], [])

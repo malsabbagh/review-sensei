@@ -613,6 +613,17 @@ def _validate_issue_comment(issue_comment):
         )
 
 
+class MixedIssueCommentAction(ValueError):
+    """The qualifier was asked to combine two incompatible GitHub event shapes."""
+
+    def __init__(self, action):
+        self.action = action
+        super().__init__(
+            "event_action for an issue_comment job must be omitted or "
+            f"'created'; got {action!r}"
+        )
+
+
 def _resolve_event_action(event_action, issue_comment):
     """Return the only valid action for the selected event shape.
 
@@ -621,10 +632,7 @@ def _resolve_event_action(event_action, issue_comment):
     """
     if issue_comment is not None:
         if event_action not in (None, "created"):
-            raise ValueError(
-                "event_action for an issue_comment job must be omitted or "
-                f"'created'; got {event_action!r}"
-            )
+            raise MixedIssueCommentAction(event_action)
         return "created"
     if event_action is None:
         return "synchronize"

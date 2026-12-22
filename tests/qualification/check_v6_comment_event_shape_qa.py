@@ -8,7 +8,6 @@ import subprocess
 import sys
 from contextlib import redirect_stdout
 from pathlib import Path
-from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[2]
 OLD = ROOT / "tests/qualification/check_v6_cold_issue_comment_qa.py"
@@ -34,20 +33,28 @@ def observe(event, args):
     if event in {"subprocess.Popen", "os.posix_spawn", "os.fork", "os.exec"}:
         kind = "child"
     elif event in {
-        "open",
         "os.mkdir",
-        "os.listdir",
-        "os.scandir",
         "os.rename",
         "os.remove",
         "os.rmdir",
+        "os.truncate",
+        "os.link",
+        "os.symlink",
+        "os.chmod",
+        "os.utime",
     }:
-        paths = [
-            os.path.abspath(os.fsdecode(x))
-            for x in args[:2]
-            if isinstance(x, (str, bytes))
-        ]
-        if not any(p == root or p.startswith(root + os.sep) for p in paths):
+        kind = "filesystem mutation"
+    elif event == "open" and (
+        any(x in (args[1] or "") for x in "wax+")
+        or args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND)
+    ):
+        kind = "filesystem mutation"
+    elif event in {"open", "os.listdir", "os.scandir"}:
+        path = args[0]
+        if not isinstance(path, (str, bytes)):
+            return
+        path = os.path.abspath(os.fsdecode(path))
+        if path != root and not path.startswith(root + os.sep):
             return
         kind = "synthetic remote"
     else:
@@ -57,13 +64,9 @@ def observe(event, args):
 
 
 def mixed_action_rejection(exc, action):
-    # This localized test fixture has one stable diagnostic for a conflicting
-    # event. A wrong action, unrelated ValueError, or argument TypeError is not proof.
-    expected = (
-        "event_action for an issue_comment job must be omitted or "
-        f"'created'; got {action!r}"
-    )
-    return type(exc) is ValueError and exc.args == (expected,)
+    from tests.qualification.v6_qualification_transport import MixedIssueCommentAction
+
+    return type(exc) is MixedIssueCommentAction and exc.action == action
 
 
 def invalid(entry, common, remote, action):
@@ -94,15 +97,19 @@ def invalid(entry, common, remote, action):
         )
 
 
-def run(source, core, hosted, explicit_created=False):
+def load_cold_helpers():
     raw = OLD.read_bytes()
     if hashlib.sha256(raw).hexdigest() != OLD_SHA:
         raise Blocked("existing oracle bytes do not match")
     # Use the same locally qualified bytes for execution; no second path
     # resolution, already-imported module, or bytecode cache is authoritative.
-    old = ModuleType("_pinned_cold_qa")
-    old.__file__ = str(OLD)
-    exec(compile(raw, str(OLD), "exec"), old.__dict__)
+    namespace = {"__name__": "_pinned_cold_qa", "__file__": str(OLD)}
+    exec(compile(raw, str(OLD), "exec"), namespace)
+    return namespace
+
+
+def run(source, core, hosted, explicit_created=False):
+    helpers = load_cold_helpers()
     sys.path.insert(0, str(ROOT))
     from tests.qualification.qualify_v6_installed_convergence import (
         BASE,
@@ -112,8 +119,8 @@ def run(source, core, hosted, explicit_created=False):
 
     pins = {"review-sensei": core, "review-sensei-github": hosted}
     try:
-        old.bind(source, pins)
-    except old.Blocked as exc:
+        helpers["bind"](source, pins)
+    except helpers["Blocked"] as exc:
         raise Blocked(str(exc)) from exc
     c = InstalledPRCase()
     c.setUp()
@@ -163,7 +170,7 @@ def run(source, core, hosted, explicit_created=False):
             try:
                 c.assert_verdict(out, head, eligible=True)
                 if "issue_comment" in kwargs:
-                    old.native_effect(out, head)
+                    helpers["native_effect"](out, head)
             except (AssertionError, ValueError):
                 raise ValueError(
                     f"valid {label} lacks the matching native review"
