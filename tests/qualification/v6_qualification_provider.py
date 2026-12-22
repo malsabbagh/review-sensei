@@ -155,7 +155,7 @@ def _target_path(left, right):
         prefix = "b/"
     if name is None or not name.startswith(prefix) or len(name) == len(prefix):
         return None
-    return name[len(prefix):]
+    return name[len(prefix) :]
 
 
 def _section_targets(lines):
