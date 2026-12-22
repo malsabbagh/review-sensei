@@ -1032,12 +1032,13 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     const verify = () => provider.verifyReadOnlyRescan(claims, 42, head_sha, 312, "read-token");
     expect(await verify()).toBe(true);
     expect(feedbackComment).toHaveBeenCalledWith(claims.repository, 42, "issue", 312, "read-token", true);
-    const paddedCases = padded_cases.map(({ body, length, fill, suffix = "", action }) =>
-      [body.padEnd(length, fill) + suffix, action],
-    );
-    for (const [body, action] of [...cases, ...paddedCases]) {
+    const paddedCases = padded_cases.map(({ body, characters, fill, suffix = "", full_review }) => ({
+      body: body.padEnd(characters - suffix.length, fill) + suffix,
+      full_review,
+    }));
+    for (const { body, full_review } of [...cases, ...paddedCases]) {
       feedbackComment.mockResolvedValueOnce({ ...source, body });
-      expect(await verify(), JSON.stringify(body.slice(0, 80))).toBe(action === "review" || action === "rescan");
+      expect(await verify(), JSON.stringify(body.slice(0, 80))).toBe(full_review);
     }
 
     for (const invalid of [

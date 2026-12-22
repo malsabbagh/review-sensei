@@ -1357,12 +1357,15 @@ the standalone `re-scan` and `re scan` spellings. The mention must start at
 index 0, and tokens use ASCII spaces or tabs. Trailing ASCII spaces, tabs, CR
 and LF count toward the 4,096 UTF-8 byte limit. Narratives, quoted or fenced
 examples, trailing prose and malformed selectors remain discussion. A valid
-selector must match the current head. The v6 trigger and the Worker’s read-only
-authorizer apply the standalone syntax and 4,096-byte limit. The trigger
-reports a size error for standalone analysis commands within GitHub’s comment
-size ceiling. The Worker declines read-only authorization for over-limit
-comments. Hosted authorization retains independent freshness, actor,
-permission, replay and budget checks.
+selector must match the current head. The Worker’s read-only authorizer accepts
+the full-review spellings above and enforces the 4,096-byte command limit.
+The v6 trigger separately routes `review remaining` to the bounded continuation
+workflow. It reports a size error for oversized comments that satisfy the
+standalone analysis grammar within GitHub’s comment size ceiling. Comments with
+Unicode padding or trailing prose remain discussion, as do oversized `review
+pause` and `review status` commands. The Worker returns a denied read-only
+authorization for over-limit comments. Hosted authorization retains independent
+freshness, actor, permission, replay and budget checks.
 See [the user actions](installation.md#discuss-verify-or-request-fresh-analysis).
 
 Conversation replies require a standalone case-insensitive `@reviewsensei` mention

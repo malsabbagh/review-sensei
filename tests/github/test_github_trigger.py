@@ -472,22 +472,20 @@ class GitHubTriggerTests(unittest.TestCase):
 
     def test_issue_review_command_parity_with_worker(self):
         fixture = ROOT / "tests" / "fixtures" / "issue-review-command-parity.json"
-        cases = json.loads(fixture.read_text(encoding="utf-8"))
-        head = cases["head_sha"]
+        fixture_data = json.loads(fixture.read_text(encoding="utf-8"))
+        head = fixture_data["head_sha"]
         pull = _pull(head_sha=head)
-        padded_cases = [
-            (
-                case["body"].ljust(case["length"], case["fill"])
-                + case.get("suffix", ""),
-                case["action"],
-            )
-            for case in cases["padded_cases"]
-        ]
-        for body, action in [*cases["cases"], *padded_cases]:
+        for case in [*fixture_data["cases"], *fixture_data["padded_cases"]]:
+            body = case["body"]
+            if "characters" in case:
+                suffix = case.get("suffix", "")
+                body = (
+                    body.ljust(case["characters"] - len(suffix), case["fill"]) + suffix
+                )
+            action = case["trigger"]
             with self.subTest(body=body[:80], action=action):
                 self.assertEqual(
-                    issue_comment_requests_full_review(body),
-                    action in {"review", "rescan"},
+                    issue_comment_requests_full_review(body), case["full_review"]
                 )
                 self.assertEqual(
                     issue_comment_requests_rescan(body), action == "rescan"
