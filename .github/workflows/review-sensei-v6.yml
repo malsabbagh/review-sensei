@@ -235,11 +235,10 @@ jobs:
             exit 1
           fi
 
-      # Only the source repository's PR retry uses the verifier. Load it from
+      # A retry loads the verifier and canonical caller for this exact workflow from
       # the same immutable reusable workflow as attempt 1, never from the PR.
       - name: Load the pinned approval-only retry verifier
         if: >-
-          github.repository == 'malsabbagh/review-sensei' && github.repository_id == '1336322077' &&
           github.event_name == 'pull_request' && github.run_attempt != '1'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -248,7 +247,9 @@ jobs:
           path: retry-source
           persist-credentials: false
           sparse-checkout-cone-mode: false
-          sparse-checkout: /scripts/ci/retry_approved_review.py
+          sparse-checkout: |
+            /scripts/ci/retry_approved_review.py
+            /.github/workflows/review-sensei-review.yml
 
       # The request workflow requires this exact versioned step to have
       # succeeded on attempt 1. A job re-run uses its original workflow SHA.
@@ -263,9 +264,12 @@ jobs:
         run: |
           set -euo pipefail
           mode=review
-          if [[ "$GITHUB_REPOSITORY" == 'malsabbagh/review-sensei' && "$GITHUB_REPOSITORY_ID" == '1336322077' &&
-                "$GITHUB_EVENT_NAME" == 'pull_request' && "$GITHUB_RUN_ATTEMPT" != '1' ]]; then
-            mode="$(python3 -I retry-source/scripts/ci/retry_approved_review.py verify)"
+          if [[ "$GITHUB_EVENT_NAME" == 'pull_request' && "$GITHUB_RUN_ATTEMPT" != '1' ]]; then
+            route=verify-consumer
+            if [[ "$GITHUB_REPOSITORY" == 'malsabbagh/review-sensei' && "$GITHUB_REPOSITORY_ID" == '1336322077' ]]; then
+              route=verify
+            fi
+            mode="$(python3 -I retry-source/scripts/ci/retry_approved_review.py "$route")"
           fi
           case "$mode" in
             review|approved) echo "mode=$mode" >> "$GITHUB_OUTPUT" ;;
@@ -385,6 +389,7 @@ jobs:
           "$RUNNER_TEMP/review-sensei-v6-venv/bin/review-sensei-github" v6-run --help >/dev/null
 
       - name: Run ReviewSensei v6 review
+        id: execute-review
         if: steps.retry.outputs.mode == 'review'
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -422,7 +427,20 @@ jobs:
           if [[ -n "$OPERATION_ID" ]]; then
             args+=(--operation-id "$OPERATION_ID")
           fi
-          "$RUNNER_TEMP/review-sensei-v6-venv/bin/review-sensei-github" "${args[@]}"
+          if "$RUNNER_TEMP/review-sensei-v6-venv/bin/review-sensei-github" "${args[@]}"; then
+            exit 0
+          else
+            rc=$?
+          fi
+          # Only an otherwise clean, released and still-unverified published verdict is
+          # eligible. A later approval must never mask provider/checkout/install failures.
+          if [[ "$rc" == 1 && "$EVENT_KIND" == pull_request && "$GITHUB_RUN_ATTEMPT" == 1 ]] &&
+             jq -e '.protocol == "v6" and .status == "hold" and .lease_released == true and
+                    .coordinator_state == "IDLE" and .diagnostic == "v6_published_verdict_unverified" and
+                    .published_review_verdict == null' "$RUNNER_TEMP/v6-outcome.json" >/dev/null; then
+            echo "deferred_verdict=true" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$rc"
 
       - name: Retain canary package receipt
         if: >-
@@ -443,3 +461,27 @@ jobs:
           path: ${{ runner.temp }}/v6-outcome.json
           if-no-files-found: warn
           retention-days: 7
+
+      - name: Confirmed deferred published verdict v2
+        if: >-
+          failure() && !cancelled() && steps.retry.outputs.mode == 'review' &&
+          steps.execute-review.outcome == 'failure' && steps.execute-review.outputs.deferred_verdict == 'true'
+        run: echo 'The original verdict was unverified. This attempt remains failed.'
+
+      - name: Report recovery for a later native App approval
+        if: >-
+          success() && steps.retry.outputs.mode == 'review' &&
+          github.repository != 'malsabbagh/review-sensei' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pull_request_number }}
+          PR_HEAD: ${{ needs.plan.outputs.head }}
+        run: |
+          set -euo pipefail
+          export APPROVAL_OUTCOME="$RUNNER_TEMP/v6-outcome.json"
+          if jq -e '.approval_review_id | type == "number"' "$APPROVAL_OUTCOME" >/dev/null; then
+            # Read-only: no rerequest, no credentials for a provider, no PR code.
+            if ! python3 -I "$RUNNER_TEMP/review-sensei-v6-src/scripts/ci/retry_approved_review.py" plan-consumer; then
+              echo 'Original job unchanged: could not verify its eligibility from GitHub.' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi

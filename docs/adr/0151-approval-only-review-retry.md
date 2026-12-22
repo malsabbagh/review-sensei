@@ -57,3 +57,41 @@ Canary one eligible failure followed by an App approval. Confirm the Actions
 token can request a retry, GitHub reports the expected triggering actor,
 attempt two succeeds under the original run ID with provider steps skipped,
 and no third attempt starts. Keep the App check and normal CI authoritative.
+
+
+## Downstream extension: approval-only execution, unchanged callers
+
+A later maintainer command can publish an approval in the existing shared
+workflow even though the installed consumer has no native-review event
+subscription. Hook its successful approval receipt, not a second listener in
+every repository. Before any action, validate the real repository ID,
+default branch and canonical workflow ID; immutable caller bytes in the base
+and head; signed central channel; one first attempt with precisely the two
+expected jobs; ReviewSensei's unique successful native App check; and the
+latest non-dismissed native App approval on that exact open PR, head and
+base. The approval must postdate the original isolated failure. The new retry
+marker distinguishes a missing published verdict from an infrastructure or
+provider error; no passing check is manufactured.
+
+For a pre-marker job, a single explicitly supported immutable runner version
+can be recognized from its original signed tag, exact steps and final
+structured diagnostic. Read only the named failed job's bounded log; do not
+retain or emit log bytes. Job-specific reruns stick to the old code. An
+explicit *rerun-all* on a moving qualified tag can use the new verifier
+instead, preserving the run ID. Source repo retry behavior is unchanged.
+Even a successful dry run does not prove that GitHub has run a new attempt.
+
+### Separate authorization for an unattended restart
+
+The GitHub App's Checks permission lets it update its **own** check, not an
+Actions job. The original consumer token is also read-only for Actions. For
+an unattended retry without updating consumer YAML, a separately reviewed
+broker operation would need an operator-approved Actions:write App grant and
+acceptance by existing installations. That GitHub permission is broader than
+rerunning one job. Keep it opt-in per installation; never mint an Actions-write
+token to a workflow caller. The broker should accept only an authentic, already
+published approval receipt, independently revalidate the binding and a uniquely
+eligible first-attempt job, reserve the exact action once, dispatch that job
+only, and verify the completed new attempt. An ambiguous dispatch must be
+read back, not repeated. No registration, subscription, rollout or permission
+is changed here.

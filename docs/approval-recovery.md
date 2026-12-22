@@ -562,6 +562,43 @@ providers. Use the App-owned **ReviewSensei** check and normal CI for ongoing
 merge enforcement: neither Actions result tracks later dismissals or commits.
 See [ADR 0151](adr/0151-approval-only-review-retry.md) for rollout and rollback.
 
+#### Downstream callers: an approval is not a rerun
+
+For a consumer using the shared v6 workflow containing the downstream
+verifier, an approval-producing command such as a maintainer's disposition
+checks the original PR run **read-only**. Its job summary shows the exact job
+and which retry is eligible. This does not add a workflow file or event to
+the consumer repository. It does not change the historical Actions result.
+
+- For an enrolled first attempt, use **Re-run failed jobs** on that original
+  workflow. Only a first attempt that explicitly marked the released,
+  unverified published verdict as its isolated failure is eligible. The new
+  attempt verifies the still-current native approval and successful App check;
+  it does not start inference or publish another review.
+- An old, failed job uses its **old** reusable workflow on a job-specific
+  retry. For the supported, signed historical runner only, the read-only
+  preflight can instead qualify **Re-run all jobs**, *after* the moving
+  channel points to this verifier. This starts a new attempt of the same
+  workflow run; it does not erase attempt one. GitHub documents the
+  [difference between retrying a job and rerunning the workflow](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations#behavior-of-reusable-workflows-when-re-running-jobs).
+  If the exact historical diagnostic is expired, unsupported or ambiguous,
+  don't rerun to clear the job. A failed proof never falls through to a model.
+- Check an open PR from a trusted checkout, using a logged-in, read-capable
+  GitHub CLI, with `python3 -I scripts/ci/retry_approved_review.py inspect-consumer OWNER/REPO REPOSITORY_ID PR_NUMBER FULL_HEAD_SHA`.
+  This reads no files from the PR and performs no write. For the historical
+  bridge it streams at most 8 MiB of the exact failed job's Actions log, keeps
+  only the last 64 KiB in memory and compares the original runner's terminal
+  JSON. No log content is saved, printed or sent to a provider.
+- Fork PRs, changed caller bytes, a stale head or base, unrelated failures,
+  and ambiguous runs, reviews or checks are ineligible. Keep normal CI and
+  the native App check required. A successful historical attempt is not an
+  approval for a subsequently changed or dismissed review.
+
+The canonical caller and the registered App currently grant **Actions: read**,
+not the **Actions: write** required by GitHub's job-rerun API. No automatic
+downstream job restart is enabled by this feature. Do not add tokens to the
+consumer PR workflow. See the [authority boundary](adr/0151-approval-only-review-retry.md).
+
 ### Replaying a v6 native check (unreleased source change)
 
 A completed review and its GitHub check are separate effects. The first check
