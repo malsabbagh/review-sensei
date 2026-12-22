@@ -4,6 +4,7 @@ import base64
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from tests.qualification.v6_qualification_transport import (
     _changed_files,
@@ -101,9 +102,7 @@ class V6QualificationRealGitPaths(unittest.TestCase):
         return _git_reader(self.repo, original)(call)
 
     def _tree(self, sha):
-        status, headers, body = self._read(
-            {"path": f"/git/trees/{sha}", "headers": {}}
-        )
+        status, headers, body = self._read({"path": f"/git/trees/{sha}", "headers": {}})
         self.assertEqual((status, headers), (200, {}))
         return {entry["path"]: entry for entry in body["tree"]}
 
@@ -122,9 +121,7 @@ class V6QualificationRealGitPaths(unittest.TestCase):
         self.assertEqual([item["filename"] for item in removed], [DELETED])
 
     def test_compare_patch_for_edited_rename_keeps_both_sides(self):
-        renamed = next(
-            item for item in self._files() if item["status"] == "renamed"
-        )
+        renamed = next(item for item in self._files() if item["status"] == "renamed")
         self.assertIn("title = 'rename-old'", renamed["patch"])
         self.assertIn("title = 'rename-new'", renamed["patch"])
 
@@ -149,9 +146,11 @@ class V6QualificationRealGitPaths(unittest.TestCase):
 
     def test_compare_patch_keeps_separated_hunks(self):
         plain = {item["filename"]: item for item in self._files()}[PLAIN]
-        self.assertEqual(plain["patch"].count("@@ "), 2)
-        self.assertIn("plain = 'after-first'", plain["patch"])
-        self.assertIn("plain_tail = 'after-last'", plain["patch"])
+        patch = plain["patch"]
+        hunks = [line for line in patch.splitlines() if line.startswith("@@ ")]
+        self.assertEqual(len(hunks), 2)
+        self.assertIn("plain = 'after-first'", patch)
+        self.assertIn("plain_tail = 'after-last'", patch)
 
     def test_committed_tree_blob_and_diff_ignore_uncommitted_files(self):
         blob = _git(self.repo, "rev-parse", f"{self.head}:{PLAIN}").decode().strip()
@@ -167,6 +166,31 @@ class V6QualificationRealGitPaths(unittest.TestCase):
         files = {item["filename"]: item for item in self._files()}
         self.assertNotIn("untracked/only.py", files)
         self.assertIn("plain = 'after-first'", files[PLAIN]["patch"])
+
+
+class V6QualificationChangedFilesValidation(unittest.TestCase):
+    def _reject(self, output, message):
+        with (
+            patch(
+                "tests.qualification.v6_qualification_transport._git",
+                return_value=output,
+            ),
+            self.assertRaisesRegex(ValueError, message),
+        ):
+            _changed_files(Path("repo"), "a" * 40, "b" * 40)
+
+    def test_truncated_name_status_record_is_rejected(self):
+        for output in (b"M", b"M\0", b"R100\0old.py", b"R100\0old.py\0"):
+            with self.subTest(output=output):
+                self._reject(output, "truncated name-status record")
+
+    def test_unsupported_name_status_is_rejected(self):
+        for output in (b"T\0file.py\0", b"C75\0old.py\0new.py\0"):
+            with self.subTest(output=output):
+                self._reject(output, "unsupported status")
+
+    def test_non_utf8_name_status_path_is_rejected(self):
+        self._reject(b"M\0\xff.py\0", "non-UTF8 path")
 
 
 if __name__ == "__main__":

@@ -34,7 +34,7 @@ def _git(repo, *args):
 
 def _changed_files(repo, base, head):
     files = []
-    entries = _git(
+    output = _git(
         repo,
         "--literal-pathspecs",
         "diff",
@@ -43,17 +43,32 @@ def _changed_files(repo, base, head):
         "-M",
         base,
         head,
-    ).split(b"\0")
+    )
+    if output and not output.endswith(b"\0"):
+        raise ValueError("truncated name-status record")
+    entries = output.split(b"\0")
     index = 0
     while index < len(entries):
         status = entries[index]
         index += 1
         if not status:
-            continue
-        code = status.decode("ascii")
+            if index != len(entries):
+                raise ValueError("malformed name-status record")
+            break
+        try:
+            code = status.decode("ascii")
+        except UnicodeDecodeError:
+            raise ValueError("malformed name-status record") from None
+        if re.fullmatch(r"[AMDR][0-9]*", code) is None:
+            raise ValueError(f"unsupported status in name-status record: {code!r}")
         names = []
-        for _ in range(2 if code[0] in ("R", "C") else 1):
-            names.append(entries[index].decode("utf-8"))
+        for _ in range(2 if code[0] == "R" else 1):
+            if index >= len(entries) or not entries[index]:
+                raise ValueError("truncated name-status record")
+            try:
+                names.append(entries[index].decode("utf-8"))
+            except UnicodeDecodeError:
+                raise ValueError("non-UTF8 path in name-status record") from None
             index += 1
         path = names[-1]
         diff = _git(
