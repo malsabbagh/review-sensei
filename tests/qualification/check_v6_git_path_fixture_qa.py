@@ -104,13 +104,14 @@ def run(source, core, hosted):
     return {"exact_git_path_membership": True}
 
 
+def offline(event, _args):
+    """Allow local hostname lookup, not sockets or network I/O, in this offline check."""
+    if event.startswith("socket.") and event != "socket.gethostname":
+        raise ValueError("socket operations are not an allowed qualification effect")
+
+
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
-
-    def offline(event, _args):
-        if event.startswith("socket."):
-            raise ValueError("network is outside this offline Git path qualification")
-
     sys.addaudithook(offline)
     try:
         if len(sys.argv) != 4:
