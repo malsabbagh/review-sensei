@@ -15,8 +15,9 @@ _GIT_SHA_FULL = re.compile(r"^[a-f0-9]{40}$")
 _GIT_SHA_PREFIX = re.compile(r"^[a-f0-9]{7,39}$")
 _GIT_REF = re.compile(r"^[A-Za-z0-9._/-]+$")
 _COMMAND_BODY_LIMIT = 4096
+# Setup recognizes the explicit start anchor when inspecting local overrides.
 _ANALYSIS_COMMAND = re.compile(
-    r"(?:@sensei|(?ai:@reviewsensei))[ \t]+"
+    r"\A(?:@sensei|(?ai:@reviewsensei))[ \t]+"
     r"(?ai:review(?:[ \t]+(?P<remaining>remaining))?|(?P<rescan>re[ \t-]?scan))"
     r"(?:[ \t]+(?ai:commit)[ \t]+(?P<commit>[a-fA-F0-9]{7,40}))?[ \t\r\n]*"
 )

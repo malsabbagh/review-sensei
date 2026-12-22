@@ -469,8 +469,12 @@ class GitHubTriggerTests(unittest.TestCase):
         cases = json.loads(fixture.read_text(encoding="utf-8"))
         head = cases["head_sha"]
         pull = _pull(head_sha=head)
-        for body, action in cases["cases"]:
-            with self.subTest(body=body):
+        padded_cases = [
+            (case["body"].ljust(case["length"], case["fill"]), case["action"])
+            for case in cases["padded_cases"]
+        ]
+        for body, action in [*cases["cases"], *padded_cases]:
+            with self.subTest(body=body[:80], action=action):
                 self.assertEqual(
                     issue_comment_requests_review(body), action in {"review", "rescan"}
                 )
@@ -480,20 +484,18 @@ class GitHubTriggerTests(unittest.TestCase):
                 self.assertEqual(
                     issue_comment_requests_remaining(body), action == "remaining"
                 )
+                if action == "size_error":
+                    with self.assertRaisesRegex(ValueError, "exceeds 4096 UTF-8 bytes"):
+                        resolve_issue_comment(body, pull)
+                    continue
                 operation = "review" if action in {"rescan", "remaining"} else action
                 resolution = resolve_issue_comment(body, pull)
                 self.assertEqual(
                     (resolution.operation, resolution.head_sha), (operation, head)
                 )
 
-    def test_review_comment_utf8_byte_boundary(self):
-        command = "@reviewsensei review"
-        at_limit = command.ljust(4096)
-        self.assertTrue(issue_comment_requests_review(at_limit))
-        self.assertEqual(resolve_issue_comment(at_limit, _pull()).operation, "review")
+    def test_oversized_analysis_comment_classification(self):
         for oversized in (
-            at_limit + " ",
-            at_limit + "\r\n",
             "@reviewsensei" + "\t" * 4096 + "review",
             "@reviewsensei review remaining".ljust(4097),
         ):
@@ -504,8 +506,8 @@ class GitHubTriggerTests(unittest.TestCase):
                     resolve_issue_comment(oversized, _pull())
 
         for discussion in (
-            command + "\u3000" * 1400,
-            at_limit + " status",
+            "@reviewsensei review".ljust(4096) + " status",
+            "Discussion ".ljust(4096, "x") + " @reviewsensei review",
             "@reviewsensei re  scan".ljust(4097),
         ):
             with self.subTest(size=len(discussion.encode("utf-8"))):

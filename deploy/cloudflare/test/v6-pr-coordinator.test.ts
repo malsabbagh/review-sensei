@@ -1019,7 +1019,7 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
 
   it("validates a live unedited maintainer command instead of trusting its supplied ID", async () => {
     const claims = makeClaims({ event_name: "issue_comment" });
-    const { head_sha, cases } = reviewCommandParity;
+    const { head_sha, cases, padded_cases } = reviewCommandParity;
     const source = { author_id: claims.actor_id, author: claims.actor,
       body: `@reviewsensei rescan commit ${head_sha}` };
     const feedbackComment = vi.fn(async () => source);
@@ -1032,20 +1032,19 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     const verify = () => provider.verifyReadOnlyRescan(claims, 42, head_sha, 312, "read-token");
     expect(await verify()).toBe(true);
     expect(feedbackComment).toHaveBeenCalledWith(claims.repository, 42, "issue", 312, "read-token", true);
-    for (const [body, action] of cases) {
+    const paddedCases = padded_cases.map(({ body, length, fill, action }) =>
+      [body.padEnd(length, fill), action],
+    );
+    for (const [body, action] of [...cases, ...paddedCases]) {
       feedbackComment.mockResolvedValueOnce({ ...source, body });
-      expect(await verify(), JSON.stringify(body)).toBe(action === "review" || action === "rescan");
+      expect(await verify(), JSON.stringify(body.slice(0, 80))).toBe(action === "review" || action === "rescan");
     }
-    const atLimit = "@reviewsensei review".padEnd(4096);
-    feedbackComment.mockResolvedValueOnce({ ...source, body: atLimit });
-    expect(await verify()).toBe(true);
 
     for (const invalid of [
       { ...source, author_id: claims.actor_id + 1 },
       { ...source, author: "different-actor" },
       { ...source, body: `@reviewsensei rescan commit ${HEAD_SHA_2}` },
       { ...source, body: `@reviewsensei review commit ${HEAD_SHA_2}` },
-      { ...source, body: atLimit + " " },
     ]) {
       feedbackComment.mockResolvedValueOnce(invalid);
       expect(await verify()).toBe(false);

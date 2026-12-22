@@ -29,6 +29,17 @@
     ["@reviewsensei review this PR", "reply"],
     ["@reviewsensei review commit abcdef", "reply"],
     ["@reviewsensei review commit abcdef0123456789abcdef0123456789abcdef01f", "reply"],
-    ["@reviewsensei review commit not-a-sha", "reply"]
+    ["@reviewsensei review commit not-a-sha", "reply"],
+    ["@reviewsensei re scan", "rescan"],
+    ["@sensei Re\tScAn COMMIT ABCDEF0", "rescan"],
+    ["@sensei re-scan", "rescan"],
+    ["@sensei re scan", "rescan"],
+    ["@SENSEI rescan", "reply"]
+  ],
+  "padded_cases": [
+    {"body": "@reviewsensei review", "length": 4096, "fill": " ", "action": "review"},
+    {"body": "@reviewsensei review", "length": 4097, "fill": " ", "action": "size_error"},
+    {"body": "@reviewsensei rescan", "length": 4097, "fill": " ", "action": "size_error"},
+    {"body": "@reviewsensei review", "length": 1400, "fill": "\u3000", "action": "reply"}
   ]
 }
