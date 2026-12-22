@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -291,6 +291,15 @@ class V6FreshAnalysisContext:
     targeted_diff_evidence: TargetedDiffEvidence | None = field(
         default=None, repr=False
     )
+
+    # Pure local measurement of this exact partition; never executes a provider.
+    measure_retained_priors: (
+        Callable[
+            [tuple[PriorFinding, ...], tuple[V6PlannedBatch, ...]],
+            tuple[V6PlannedBatch, ...],
+        ]
+        | None
+    ) = field(default=None, compare=False, repr=False)
 
     # Legacy dispatch has a byte ceiling without a unified recovery ledger.
     legacy_prompt_ceiling_bytes: int | None = None

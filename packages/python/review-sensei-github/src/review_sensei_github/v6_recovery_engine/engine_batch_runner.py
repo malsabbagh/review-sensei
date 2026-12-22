@@ -109,6 +109,7 @@ from .batch_planning import (
     _request_input_digest,
     _split_batch_plan_into_parts,
 )
+from .decision_plan_replay import DecisionPlanReplay, decision_plan_replay
 from .effects_and_fencing import (
     _exact_ledger_marker_at,
 )
@@ -985,6 +986,7 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                 ),
             )
 
+        historical_replay: DecisionPlanReplay | None = None
         retained_coverage: V6RetainedCoverageSummary | None = None
         if scoped_request.review_remaining:
             if not context.planned_batches:
@@ -1103,35 +1105,58 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                     unresolved_results=tuple(retained_unresolved),
                 )
             except ReviewInputError as exc:
-                return (
-                    scoped_request,
-                    None,
-                    calls_started_this_run,
-                    owners,
-                    owner_cid,
-                    unresolved_results,
-                    result_parts,
-                    result_manifests,
-                    comment_ids_by_record_id,
-                    self._finalize_hold(
-                        request=(
-                            replace(scoped_request, emit_durable_hold_on_pr=False)
-                            if exc.diagnostic
-                            == "v6_remaining_requires_retained_coverage"
-                            else scoped_request
+                if (
+                    exc.diagnostic == "v6_remaining_requires_retained_coverage"
+                    and scoped_request.remaining_disposed_instances
+                ):
+                    historical_replay = decision_plan_replay(
+                        context=context,
+                        ledger=collected,
+                        unresolved_results=retained_unresolved,
+                        disposed_instances=scoped_request.remaining_disposed_instances,
+                        allowed_operations=prior_window.remaining_operations,
+                        current_operation=scoped_request.operation_id,
+                        request=scoped_request,
+                    )
+                if historical_replay is None:
+                    return (
+                        scoped_request,
+                        None,
+                        calls_started_this_run,
+                        owners,
+                        owner_cid,
+                        unresolved_results,
+                        result_parts,
+                        result_manifests,
+                        comment_ids_by_record_id,
+                        self._finalize_hold(
+                            request=(
+                                replace(scoped_request, emit_durable_hold_on_pr=False)
+                                if exc.diagnostic
+                                == "v6_remaining_requires_retained_coverage"
+                                else scoped_request
+                            ),
+                            guard=guard,
+                            prior_hint=prior_hint,
+                            blocker=(
+                                exc.diagnostic
+                                or "v6_remaining_requires_retained_coverage"
+                            ),
+                            missing_evidence=("retained_batch_coverage",),
+                            model_calls_started=0,
+                            operation_model_calls_total=(
+                                None if op_calls_unknown else known_op_calls
+                            ),
+                            operation_model_calls_unknown=op_calls_unknown,
                         ),
-                        guard=guard,
-                        prior_hint=prior_hint,
-                        blocker=(
-                            exc.diagnostic or "v6_remaining_requires_retained_coverage"
-                        ),
-                        missing_evidence=("retained_batch_coverage",),
-                        model_calls_started=0,
-                        operation_model_calls_total=(
-                            None if op_calls_unknown else known_op_calls
-                        ),
-                        operation_model_calls_unknown=op_calls_unknown,
-                    ),
+                    )
+                context = historical_replay.context
+                retained_coverage = historical_replay.coverage
+                expected_plan_content_sha = historical_replay.plan_content_sha
+                # The separate verified event gets at most the original base;
+                # the completed source's allowance and reserve are not reopened.
+                prior_window.base_calls = min(
+                    prior_window.base_calls, historical_replay.original_call_limit
                 )
 
         if owner_cid is None:
@@ -1353,6 +1378,31 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                         == set(planned_by_id[adopted_rec.batch_id].primary_hunk_ids)
                     ):
                         outputs_by_id[batch_id] = adopted_rec
+
+            if historical_replay is not None and set(outputs_by_id) != set(
+                planned_by_id
+            ):
+                return (
+                    scoped_request,
+                    None,
+                    calls_started_this_run,
+                    owners,
+                    owner_cid,
+                    unresolved_results,
+                    result_parts,
+                    result_manifests,
+                    comment_ids_by_record_id,
+                    self._finalize_hold(
+                        request=scoped_request,
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        blocker="v6_remaining_requires_retained_coverage",
+                        missing_evidence=("retained_batch_coverage",),
+                        model_calls_started=0,
+                        operation_model_calls_total=known_op_calls,
+                        operation_model_calls_unknown=op_calls_unknown,
+                    ),
+                )
 
             known_op_calls, op_calls_unknown, used_provider_calls = (
                 _facade()._summarize_operation_provider_calls(
@@ -3281,8 +3331,11 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
             and bool(merged_result.comments)
             and getattr(context.service, "decision_provider", None) is not None
         )
+        # Deferred Decision above checks its own allowance. The recovered scope
+        # authorizes no additional carried-thread verification here.
         if (
-            not accounting_unverified
+            historical_replay is None
+            and not accounting_unverified
             and not op_calls_unknown
             and known_op_calls is not None
         ):

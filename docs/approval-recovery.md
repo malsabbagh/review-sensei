@@ -970,3 +970,34 @@ Keep the referenced App-authored PR comments, including their original GitHub
 IDs. A pasted copy, an Actions artifact, or a previous clean review is not a
 replacement. The new-head reader can start in a clean process without any
 local cache. This check does not delete, restore, migrate, or schedule anything.
+
+### Exact Decision-only recovery after a carried thread is disposed
+
+A new, authorized exact-head `review remaining` issue comment can continue an
+already published partial Decision pass without repeating completed primary
+work. Resolving a carried thread can change the byte size of the prompt. In
+this case, the runner remeasures the **original** carried inputs and
+requires the **entire** recorded plan to match, including both request sizes.
+Actual Decision work uses today's surviving priors; disposed threads are not
+reopened.
+
+The number of batches is not an eligibility rule. Every batch in the original
+packed plan, including finding-free batches, must have a fully reviewed,
+ordered output paired with its dispatch and original charges. If an output was
+split, its authenticated parts must be intact. The runner replays the normal
+merge and admission rules, including candidate renumbering, and compares the
+resulting findings, classifications, Decision receipt, and coverage with the
+App-receipted partial review. It requires a per-instance disposition for every
+earlier thread that disappeared and no post-batch provider spend. A changed
+or truncated candidate inventory, a missing original receipt, or scope outside
+this primary-proof route is not evidence that Decision finished.
+
+Missing or changed source evidence, an ambiguous plan, or losing all live
+prior lineage leaves
+`v6_remaining_requires_retained_coverage`. Only the first Actions attempt of
+the authorized issue comment is eligible. The operation is bound to that
+comment's ID (`v6:<repo-id>:<pr>:rescan:<comment-id>`); a pull-request event
+or an Actions rerun is not a new command and grants no new allowance. Only a
+separately authorized remaining-work event gets its existing base allowance,
+never the old reserve. Adoption alone does not clear a Decision hold or
+authorize approval.
