@@ -20,6 +20,8 @@ from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
 from zipfile import ZipFile
 
+_SOURCE_ROOT = Path(__file__).resolve().parents[2]
+
 
 def _git(repo, *args):
     return subprocess.check_output(
@@ -29,6 +31,9 @@ def _git(repo, *args):
             "PATH": os.defpath,
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": os.devnull,
+            # Ancestry, package trees and workflow bytes must name the same objects.
+            "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_NO_LAZY_FETCH": "1",
         },
     )
 
@@ -388,9 +393,7 @@ def _qualification_artifacts(candidate_archives=None, source_sha=None):
                     raise ValueError(
                         f"{name} differs from the specified candidate archive"
                     )
-                _verify_candidate_source(
-                    archive, name, source_sha, Path(__file__).resolve().parents[2]
-                )
+                _verify_candidate_source(archive, name, source_sha, _SOURCE_ROOT)
             for member in archive.namelist():
                 # Pip rewrites RECORD to include the installed console scripts.
                 if member.endswith(".dist-info/RECORD"):
@@ -792,9 +795,8 @@ def run_installed(
     launcher = launcher.absolute()
     # An actual workflow invocation selects its own Bash argv. The local shim installs
     # only the fixture transports before passing those exact arguments to the installed script.
-    source = Path(__file__).resolve().parents[2]
     workflow = _git(
-        source, "show", f"{workflow_sha}:.github/workflows/review-sensei-v6.yml"
+        _SOURCE_ROOT, "show", f"{workflow_sha}:.github/workflows/review-sensei-v6.yml"
     ).decode()
     _, step = workflow.split("      - name: Run ReviewSensei v6 review\n", 1)
     block = step.split("        run: |\n", 1)[1].split("\n      - name:", 1)[0]

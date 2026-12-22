@@ -23,14 +23,14 @@ from review_sensei_github.v6_recovery_ledger import (
     verify_app_authored_record,
 )
 
-from tests.github.test_v6_one_writer_runner import (
+from tests.qualification.v6_qualification_transport import run_installed
+from tests.support.v6_fixture_identity import (
     APP_ID,
     OWNER,
     PR_NUMBER,
     REPO,
     REPO_ID,
 )
-from tests.qualification.v6_qualification_transport import run_installed
 
 WORKFLOW_SHA = "e959963efeeb1893235e4169455d24a5e1c86af6"
 # Distinct local model names exercise the released association pass on mixed
@@ -105,6 +105,7 @@ class InstalledPRCase(unittest.TestCase):
     workflow_sha = WORKFLOW_SHA
     candidate_archives = None
     expect_check_ledger = False
+    expect_packed_changed_head = False
 
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -347,9 +348,30 @@ class InstalledPRCase(unittest.TestCase):
             )
 
 
+def _fixture_fp(body, line):
+    from review_sensei.context import finding_lifecycle_for_comment
+    from review_sensei.models import ReviewComment
+
+    return finding_lifecycle_for_comment(
+        ReviewComment(**finding(body, line))
+    ).fingerprint
+
+
 class InstalledConvergence(InstalledPRCase):
     def assert_fresh_effects(
-        self, *, decisions, verifications, inlines, resolves, approves=0
+        self,
+        result,
+        previous,
+        *,
+        head,
+        prior_head,
+        run_id,
+        dispositions,
+        decisions,
+        verifications,
+        inlines,
+        resolves,
+        approves=0,
     ):
         step = self.evidence[-1]
         expected = Counter(
@@ -362,7 +384,30 @@ class InstalledConvergence(InstalledPRCase):
             review=1 + approves,
             check=1,
         )
-        self.assertEqual(Counter(step["counts"]), expected, step["step"])
+        counts = Counter(step["counts"])
+        if self.expect_packed_changed_head:
+            from tests.qualification.v6_changed_head_oracle import assert_packed_head
+
+            marker = assert_packed_head(
+                self,
+                result,
+                initial_comments=previous["pr"]["comments"] if previous else [],
+                head=head,
+                previous_head=prior_head,
+                run_id=run_id,
+                dispositions=[
+                    (_fixture_fp(body, line), thread, source, status)
+                    for body, line, thread, source, status in dispositions
+                ],
+                approval=bool(approves),
+            )
+            if marker is not None:
+                counts = Counter(
+                    e["kind"]
+                    for e in result["events"]
+                    if (e["kind"], e.get("id")) != ("issue_comment", marker)
+                )
+        self.assertEqual(counts, expected, step["step"])
         self.assertEqual(step["reported_calls"], 1 + decisions + verifications)
         self.assertEqual(step["coordinator"]["/github/v6/lease/acquire"], 1)
         for record in (
@@ -383,7 +428,18 @@ class InstalledConvergence(InstalledPRCase):
         initial, env = self.run_head("A/B", self.first, first_scenario, run_id=5002)
         self.assertEqual({f["body"] for f in env["findings"]}, {A, B})
         self.assert_verdict(initial, self.first, eligible=False)
-        self.assert_fresh_effects(decisions=1, verifications=0, inlines=2, resolves=0)
+        self.assert_fresh_effects(
+            initial,
+            None,
+            head=self.first,
+            prior_head=None,
+            run_id=5002,
+            dispositions=[],
+            decisions=1,
+            verifications=0,
+            inlines=2,
+            resolves=0,
+        )
         first_threads = {
             t["originalLine"]: t["id"] for t in initial["pr"]["review_threads"]
         }
@@ -438,7 +494,21 @@ class InstalledConvergence(InstalledPRCase):
             {first_threads[4]: True, first_threads[8]: False},
         )
         self.assert_verdict(corrected, second, eligible=False)
-        self.assert_fresh_effects(decisions=0, verifications=1, inlines=0, resolves=1)
+        self.assert_fresh_effects(
+            corrected,
+            dupe,
+            head=second,
+            prior_head=self.first,
+            run_id=5004,
+            dispositions=[
+                (A, 4, first_threads[4], self.first, "fixed"),
+                (B, 8, first_threads[8], self.first, "uncertain"),
+            ],
+            decisions=0,
+            verifications=1,
+            inlines=0,
+            resolves=1,
+        )
         repeated, _ = self.run_head(
             "A fix replay", second, {"assessments": [verify_a]}, run_id=5005
         )
@@ -474,7 +544,18 @@ def limited_order(limit, quantity):
         )
         self.assertEqual(env.get("carried_forward_findings", []), [])
         self.assert_verdict(regression, third, eligible=False)
-        self.assert_fresh_effects(decisions=2, verifications=1, inlines=1, resolves=1)
+        self.assert_fresh_effects(
+            regression,
+            repeated,
+            head=third,
+            prior_head=second,
+            run_id=5006,
+            dispositions=[(B, 8, first_threads[8], self.first, "fixed")],
+            decisions=2,
+            verifications=1,
+            inlines=1,
+            resolves=1,
+        )
         (d_thread,) = (
             e["thread_id"]
             for e in regression["events"]
@@ -513,7 +594,17 @@ def limited_order(limit, quantity):
         self.assertEqual(env.get("carried_forward_findings", []), [])
         self.assert_verdict(clean, last, eligible=True)
         self.assert_fresh_effects(
-            decisions=2, verifications=1, inlines=1, resolves=1, approves=1
+            clean,
+            regression,
+            head=last,
+            prior_head=third,
+            run_id=5007,
+            dispositions=[(D, 12, d_thread, third, "fixed")],
+            decisions=2,
+            verifications=1,
+            inlines=1,
+            resolves=1,
+            approves=1,
         )
         replay, _ = self.run_head("approval replay", last, last_scenario, run_id=5008)
         self.assert_replay(clean, replay)

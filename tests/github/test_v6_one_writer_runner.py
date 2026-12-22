@@ -89,14 +89,17 @@ from review_sensei_github.v6_recovery_ledger import (
 from review_sensei_github.v6_transport import DualCredentialGitHubClient
 from review_sensei_github.v6_workflow_event import WorkflowOperation
 
-OWNER = "octo"
-REPO = "repo"
-REPO_ID = 101
-PR_NUMBER = 12
-APP_ID = 424242
-INSTALLATION_ID = 7777
-BOT_LOGIN = "reviewsensei[bot]"
-BOT_USER_ID = 9001
+from tests.support.v6_fixture_identity import (
+    APP_ID,
+    BOT_LOGIN,
+    BOT_USER_ID,
+    INSTALLATION_ID,
+    OWNER,
+    PR_NUMBER,
+    REPO,
+    REPO_ID,
+)
+
 HEAD_A = "a" * 40
 HEAD_B = "b" * 40
 WORKFLOW_SHA = "c" * 40

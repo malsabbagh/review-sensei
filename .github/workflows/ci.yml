@@ -346,7 +346,7 @@ jobs:
             "$GITHUB_WORKSPACE/tests/published_cli/v6_workflow_smoke.py" "$SOURCE_SHA" \
             "$GITHUB_WORKSPACE"/dist/*.whl "$GITHUB_WORKSPACE"/dist/github/*.whl
 
-      - name: Qualify finding lifecycle and cold publication recovery with installed v6 wheels
+      - name: Qualify changed heads, finding lifecycle and cold recovery with installed v6 wheels
         shell: bash
         env:
           SOURCE_SHA: ${{ github.sha }}
@@ -360,7 +360,7 @@ jobs:
           fi
           core_sha=$(sha256sum "${core[0]}")
           hosted_sha=$(sha256sum "${hosted[0]}")
-          for scope in --finding-lifecycle-only --cold-write-recovery-only; do
+          for scope in --finding-lifecycle-only --cold-write-recovery-only --changed-head-only; do
             "$RUNNER_TEMP/review-sensei-wheel-venv/bin/python" -m tests.qualification.qualify_v6_installed_candidate \
               --source "$SOURCE_SHA" --check-contract ledger "$scope" \
               --core-sha256 "${core_sha%% *}" --hosted-sha256 "${hosted_sha%% *}"
