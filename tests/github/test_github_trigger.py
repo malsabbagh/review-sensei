@@ -20,7 +20,9 @@ from review_sensei_github.trigger import (
     choose_head_sha,
     comment_mentions_sensei,
     extract_requested_commit,
+    issue_comment_requests_remaining,
     issue_comment_requests_rescan,
+    issue_comment_requests_review,
     resolve_issue_comment,
     resolve_pull_request_event,
     resolve_review_comment_event,
@@ -461,6 +463,95 @@ class GitHubTriggerTests(unittest.TestCase):
         )
         self.assertEqual(resolution.operation, "review")
         self.assertEqual(resolution.head_sha, "016017b" + ("0" * 33))
+
+    def test_issue_comment_requests_review_and_boundary_rules(self):
+        full_sha = "b" * 40
+        for body in (
+            "@reviewsensei review",
+            "@ReviewSensei REVIEW",
+            "@sensei review",
+            "@reviewsensei review commit bbbbbbb",
+            f"@reviewsensei review commit {full_sha}",
+            "@reviewsensei\treview\t \r\n",
+        ):
+            with self.subTest(accepted=body):
+                self.assertTrue(issue_comment_requests_review(body))
+                self.assertFalse(issue_comment_requests_rescan(body))
+                self.assertFalse(issue_comment_requests_remaining(body))
+                resolution = resolve_issue_comment(body, _pull(head_sha=full_sha))
+                self.assertEqual(resolution.operation, "review")
+                self.assertEqual(resolution.head_sha, full_sha)
+
+        self.assertTrue(issue_comment_requests_rescan("@reviewsensei rescan"))
+        self.assertFalse(issue_comment_requests_review("@reviewsensei rescan"))
+
+        command = "@reviewsensei review"
+        at_limit = command + " " * (4096 - len(command.encode("utf-8")))
+        self.assertTrue(issue_comment_requests_review(at_limit))
+        self.assertEqual(resolve_issue_comment(at_limit, _pull()).operation, "review")
+        for oversized in (at_limit + " ", at_limit + "\r\n"):
+            with self.subTest(size=len(oversized.encode("utf-8"))):
+                self.assertFalse(issue_comment_requests_review(oversized))
+                with self.assertRaisesRegex(ValueError, "exceeds 4096 UTF-8 bytes"):
+                    resolve_issue_comment(oversized, _pull())
+        unicode_padded = command + "\u3000" * 1400
+        self.assertFalse(issue_comment_requests_review(unicode_padded))
+        self.assertEqual(
+            resolve_issue_comment(unicode_padded, _pull()).operation, "reply"
+        )
+
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            resolve_issue_comment(
+                f"@reviewsensei review commit {'c' * 40}",
+                _pull(head_sha=full_sha),
+            )
+
+        for body in (
+            "@SENSEI review",
+            " @reviewsensei review",
+            "\u00a0@reviewsensei review",
+            "@reviewsensei\u00a0review",
+            "@reviewsensei\u2003review",
+            "@reviewsensei\u3000review",
+            "@reviewsensei review\f",
+            "@reviewsensei review\v",
+            "@reviewsensei review\u00a0",
+            "> @reviewsensei review",
+            "`@reviewsensei review`",
+            "```\n@reviewsensei review\n```",
+            "@reviewsensei review this PR",
+            "@reviewsensei review commit bbbbbb",
+            "@reviewsensei review commit " + "b" * 41,
+            "@reviewsensei review commit not-a-sha",
+        ):
+            with self.subTest(rejected=body):
+                self.assertFalse(issue_comment_requests_review(body))
+                self.assertEqual(
+                    resolve_issue_comment(body, _pull(head_sha=full_sha)).operation,
+                    "reply",
+                )
+
+        for body in (
+            "@reviewsensei review status",
+            "@reviewsensei review pause",
+            "@reviewsensei review continue",
+            "@reviewsensei review reenroll",
+            "@reviewsensei review accept-coverage-uncertainty --reason verified",
+        ):
+            with self.subTest(command=body):
+                self.assertFalse(issue_comment_requests_review(body))
+                self.assertEqual(
+                    resolve_issue_comment(body, _pull(head_sha=full_sha)).operation,
+                    "command",
+                )
+
+        remaining_body = "@reviewsensei review remaining"
+        self.assertTrue(issue_comment_requests_remaining(remaining_body))
+        self.assertFalse(issue_comment_requests_review(remaining_body))
+        self.assertEqual(
+            resolve_issue_comment(remaining_body, _pull(head_sha=full_sha)).operation,
+            "review",
+        )
 
     def test_resolve_issue_comment_mention_routes_to_reply(self):
         resolution = resolve_issue_comment(

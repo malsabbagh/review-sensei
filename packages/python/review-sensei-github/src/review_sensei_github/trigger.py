@@ -14,6 +14,9 @@ from typing import Any, Mapping, TextIO
 _GIT_SHA_FULL = re.compile(r"^[a-f0-9]{40}$")
 _GIT_SHA_PREFIX = re.compile(r"^[a-f0-9]{7,39}$")
 _GIT_REF = re.compile(r"^[A-Za-z0-9._/-]+$")
+_REVIEW_COMMAND = re.compile(
+    r"\A(?:@sensei|(?ai:@reviewsensei))[ \t]+(?ai:review)(?:[ \t]+(?ai:commit)[ \t]+(?P<commit>[a-fA-F0-9]{7,40}))?[ \t\r\n]*\Z"
+)
 _RESCAN_COMMAND = re.compile(
     r"\A(?:@sensei|(?ai:@reviewsensei))[ \t]+(?i:re(?:[ \t]|-)?scan)(?:[ \t]+(?ai:commit)[ \t]+(?P<commit>[a-fA-F0-9]{7,40}))?\s*\Z"
 )
@@ -75,6 +78,16 @@ def comment_mentions_sensei(body: str) -> bool:
 
     return isinstance(body, str) and (
         "@sensei" in body or _REVIEWSENSEI_MENTION.search(body) is not None
+    )
+
+
+def issue_comment_requests_review(body: str) -> bool:
+    """Accept only a bounded, standalone review command, never quoted prose."""
+
+    return (
+        isinstance(body, str)
+        and len(body.encode("utf-8")) <= 4096
+        and _REVIEW_COMMAND.fullmatch(body) is not None
     )
 
 
@@ -227,6 +240,16 @@ def resolve_issue_comment(
 ) -> TriggerResolution:
     """Resolve a PR issue comment into review or mention-reply operation inputs."""
 
+    review_match = _REVIEW_COMMAND.fullmatch(body)
+    if review_match is not None:
+        if len(body.encode("utf-8")) > 4096:
+            raise ValueError("explicit review comment exceeds 4096 UTF-8 bytes")
+        requested = review_match.group("commit")
+        return _resolution_from_pull(
+            pull,
+            operation="review",
+            head_sha=choose_head_sha(pull, requested),
+        )
     rescan = _RESCAN_COMMAND.fullmatch(body) or _REMAINING_COMMAND.fullmatch(body)
     if rescan is not None:
         if len(body.encode("utf-8")) > 4096:

@@ -59,7 +59,8 @@ verification. Missing evidence withholds approval. Fresh verification can start
 model calls. For an open, non-draft fork PR targeting a non-fork base
 repository, automatic `pull_request` reviews are skipped, so a maintainer
 (`admin`, `maintain`, or `write`) triggers review from the default branch using
-`@reviewsensei rescan commit <40-hex-sha>` or `workflow_dispatch` (ADR 0154).
+`@reviewsensei review` (or `@reviewsensei review commit <40-hex-sha>`,
+`@reviewsensei rescan`, or `workflow_dispatch`) (ADR 0154).
 The workflow outcome
 reports the review check in `check_conclusion`, a confirmed native approval in
 `approval_review_id`, and withheld or uncertain finalization in
@@ -94,7 +95,7 @@ not acquire this proof retroactively.
 - `review continue` unpauses a review or admits the separately authorized bounded
   failed-attempt window. It does not currently mean “review every remaining file
   of a published partial result.”
-- `rescan` requests fresh bounded analysis. It deliberately starts from the full
+- `review` (or alias `rescan`) requests fresh bounded analysis. It deliberately starts from the full
   current snapshot rather than silently trusting a previous partial analysis.
 - A retained media receipt follows the original media command's supported replay
   path. Preserve the original human source event and inventory. Do not fabricate
@@ -116,6 +117,7 @@ not acquire this proof retroactively.
   authorized fresh review. Status says which step applies.
 
 ```text
+@reviewsensei review
 @reviewsensei review status
 @reviewsensei verify
 @reviewsensei review continue

@@ -1030,11 +1030,24 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     const verify = () => provider.verifyReadOnlyRescan(claims, 42, HEAD_SHA_1, 312, "read-token");
     expect(await verify()).toBe(true);
     expect(feedbackComment).toHaveBeenCalledWith(claims.repository, 42, "issue", 312, "read-token", true);
+    for (const valid of [
+      { ...source, body: "@reviewsensei review" },
+      { ...source, body: `@reviewsensei review commit ${HEAD_SHA_1}` },
+      { ...source, body: "@sensei review" },
+    ]) {
+      feedbackComment.mockResolvedValueOnce(valid);
+      expect(await verify()).toBe(true);
+    }
     for (const invalid of [
       { ...source, author_id: claims.actor_id + 1 },
       { ...source, author: "different-actor" },
       { ...source, body: `@reviewsensei rescan commit ${HEAD_SHA_2}` },
+      { ...source, body: `@reviewsensei review commit ${HEAD_SHA_2}` },
+      { ...source, body: "@reviewsensei review status" },
       { ...source, body: "@reviewsensei review remaining" },
+      { ...source, body: "@SENSEI review" },
+      { ...source, body: " @reviewsensei review" },
+      { ...source, body: "@reviewsensei review" + " ".repeat(4096) },
     ]) {
       feedbackComment.mockResolvedValueOnce(invalid);
       expect(await verify()).toBe(false);

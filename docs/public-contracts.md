@@ -1349,10 +1349,11 @@ text, but the full command parser and broker reject it before any command write.
 The canonical handle's `(?ai:...)` scope changes only letter matching, not these
 boundaries: ASCII case variants qualify, Unicode lookalikes do not.
 
-Explicit issue-comment reanalysis is a separate whole-body grammar:
-`@reviewsensei rescan`, optionally followed by `commit <7-40 hex SHA>`.
+Explicit issue-comment review/reanalysis is a separate whole-body grammar:
+`@reviewsensei review` (or alias `@reviewsensei rescan`), optionally followed
+by `commit <7-40 hex SHA>`.
 The canonical case variants and lowercase `@sensei` alias are accepted, as are
-standalone `re-scan` and `re scan` spellings. The command mention must start at
+standalone `rescan`, `re-scan` and `re scan` spellings. The command mention must start at
 index 0; leading whitespace is rejected. Tokens use ASCII spaces or tabs.
 Trailing whitespace, including CR/LF, is accepted and counts toward the 4096
 UTF-8 byte limit. Narratives, quoted/fenced examples, trailing text,

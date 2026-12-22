@@ -513,6 +513,7 @@ class DocumentedV6SkillTests(unittest.TestCase):
         from review_sensei_github.trigger import (
             issue_comment_requests_remaining,
             issue_comment_requests_rescan,
+            issue_comment_requests_review,
             resolve_issue_comment,
         )
         from review_sensei_github.v6_reassessment_target import V6ReassessmentTarget
@@ -530,6 +531,8 @@ class DocumentedV6SkillTests(unittest.TestCase):
             r"`(@reviewsensei [^`\n]+)`", GITHUB_COMMANDS.read_text(encoding="utf-8")
         )
         expected_operations = {
+            "@reviewsensei review": ("review", "review"),
+            f"@reviewsensei review commit {head}": ("review", "review"),
             "@reviewsensei review status": ("command", "status"),
             "@reviewsensei verify": ("command", "verify"),
             f"@reviewsensei rescan commit {head}": ("review", "rescan"),
@@ -547,6 +550,9 @@ class DocumentedV6SkillTests(unittest.TestCase):
                 route = resolve_issue_comment(comment, pull)
                 self.assertEqual((route.operation, route.head_sha), (operation, head))
                 self.assertEqual(
+                    issue_comment_requests_review(comment), action == "review"
+                )
+                self.assertEqual(
                     issue_comment_requests_rescan(comment), action == "rescan"
                 )
                 self.assertEqual(
@@ -554,8 +560,15 @@ class DocumentedV6SkillTests(unittest.TestCase):
                 )
                 if operation == "review":
                     moved = {**pull, "head": {**pull["head"], "sha": "b" * 40}}
-                    with self.assertRaisesRegex(ValueError, "does not match"):
-                        resolve_issue_comment(comment, moved)
+                    if " commit " in comment:
+                        with self.assertRaisesRegex(ValueError, "does not match"):
+                            resolve_issue_comment(comment, moved)
+                    else:
+                        moved_route = resolve_issue_comment(comment, moved)
+                        self.assertEqual(
+                            (moved_route.operation, moved_route.head_sha),
+                            ("review", "b" * 40),
+                        )
                 else:
                     parsed = parse_maintainer_command(
                         comment, actor=actor, head_sha=head
