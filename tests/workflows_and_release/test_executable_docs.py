@@ -550,7 +550,7 @@ class DocumentedV6SkillTests(unittest.TestCase):
                 route = resolve_issue_comment(comment, pull)
                 self.assertEqual((route.operation, route.head_sha), (operation, head))
                 self.assertEqual(
-                    issue_comment_requests_review(comment), action == "review"
+                    issue_comment_requests_review(comment), action in {"review", "rescan"}
                 )
                 self.assertEqual(
                     issue_comment_requests_rescan(comment), action == "rescan"

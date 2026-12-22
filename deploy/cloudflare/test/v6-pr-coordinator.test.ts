@@ -1033,7 +1033,12 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     for (const valid of [
       { ...source, body: "@reviewsensei review" },
       { ...source, body: `@reviewsensei review commit ${HEAD_SHA_1}` },
+      { ...source, body: "@reviewsensei rescan" },
+      { ...source, body: "@reviewsensei re-scan" },
+      { ...source, body: "@reviewsensei re scan" },
+      { ...source, body: `@reviewsensei re-scan commit ${HEAD_SHA_1}` },
       { ...source, body: "@sensei review" },
+      { ...source, body: "@sensei re-scan" },
     ]) {
       feedbackComment.mockResolvedValueOnce(valid);
       expect(await verify()).toBe(true);

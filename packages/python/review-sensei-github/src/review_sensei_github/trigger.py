@@ -82,12 +82,15 @@ def comment_mentions_sensei(body: str) -> bool:
 
 
 def issue_comment_requests_review(body: str) -> bool:
-    """Accept only a bounded, standalone review command, never quoted prose."""
+    """Accept only a bounded, standalone full-review command (`review` or `rescan` alias)."""
 
     return (
         isinstance(body, str)
         and len(body.encode("utf-8")) <= 4096
-        and _REVIEW_COMMAND.fullmatch(body) is not None
+        and (
+            _REVIEW_COMMAND.fullmatch(body) is not None
+            or _RESCAN_COMMAND.fullmatch(body) is not None
+        )
     )
 
 
@@ -240,21 +243,24 @@ def resolve_issue_comment(
 ) -> TriggerResolution:
     """Resolve a PR issue comment into review or mention-reply operation inputs."""
 
-    review_match = _REVIEW_COMMAND.fullmatch(body)
+    if isinstance(body, str) and len(body.encode("utf-8")) > 4096:
+        stripped = body.rstrip()
+        if len(stripped.encode("utf-8")) <= 4096:
+            if _REVIEW_COMMAND.fullmatch(stripped) is not None:
+                raise ValueError("explicit review comment exceeds 4096 UTF-8 bytes")
+            if (
+                _RESCAN_COMMAND.fullmatch(stripped) is not None
+                or _REMAINING_COMMAND.fullmatch(stripped) is not None
+            ):
+                raise ValueError("explicit rescan comment exceeds 4096 UTF-8 bytes")
+        return _resolution_from_pull(pull, operation="reply")
+    review_match = (
+        _REVIEW_COMMAND.fullmatch(body)
+        or _RESCAN_COMMAND.fullmatch(body)
+        or _REMAINING_COMMAND.fullmatch(body)
+    )
     if review_match is not None:
-        if len(body.encode("utf-8")) > 4096:
-            raise ValueError("explicit review comment exceeds 4096 UTF-8 bytes")
         requested = review_match.group("commit")
-        return _resolution_from_pull(
-            pull,
-            operation="review",
-            head_sha=choose_head_sha(pull, requested),
-        )
-    rescan = _RESCAN_COMMAND.fullmatch(body) or _REMAINING_COMMAND.fullmatch(body)
-    if rescan is not None:
-        if len(body.encode("utf-8")) > 4096:
-            raise ValueError("explicit rescan comment exceeds 4096 UTF-8 bytes")
-        requested = rescan.group("commit")
         return _resolution_from_pull(
             pull,
             operation="review",

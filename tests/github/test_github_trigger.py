@@ -482,23 +482,29 @@ class GitHubTriggerTests(unittest.TestCase):
                 self.assertEqual(resolution.operation, "review")
                 self.assertEqual(resolution.head_sha, full_sha)
 
-        self.assertTrue(issue_comment_requests_rescan("@reviewsensei rescan"))
-        self.assertFalse(issue_comment_requests_review("@reviewsensei rescan"))
+        for body in (
+            "@reviewsensei rescan",
+            "@reviewsensei re-scan",
+            "@reviewsensei re scan",
+            "@sensei re-scan commit bbbbbbb",
+        ):
+            with self.subTest(rescan_alias=body):
+                self.assertTrue(issue_comment_requests_rescan(body))
+                self.assertTrue(issue_comment_requests_review(body))
+                self.assertEqual(
+                    resolve_issue_comment(body, _pull(head_sha=full_sha)).operation,
+                    "review",
+                )
 
         command = "@reviewsensei review"
         at_limit = command + " " * (4096 - len(command.encode("utf-8")))
         self.assertTrue(issue_comment_requests_review(at_limit))
         self.assertEqual(resolve_issue_comment(at_limit, _pull()).operation, "review")
-        for oversized in (at_limit + " ", at_limit + "\r\n"):
+        for oversized in (at_limit + " ", at_limit + "\r\n", command + "\u3000" * 1400):
             with self.subTest(size=len(oversized.encode("utf-8"))):
                 self.assertFalse(issue_comment_requests_review(oversized))
                 with self.assertRaisesRegex(ValueError, "exceeds 4096 UTF-8 bytes"):
                     resolve_issue_comment(oversized, _pull())
-        unicode_padded = command + "\u3000" * 1400
-        self.assertFalse(issue_comment_requests_review(unicode_padded))
-        self.assertEqual(
-            resolve_issue_comment(unicode_padded, _pull()).operation, "reply"
-        )
 
         with self.assertRaisesRegex(ValueError, "does not match"):
             resolve_issue_comment(
