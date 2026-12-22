@@ -1,0 +1,21 @@
+{
+  "pull_request": {
+    "number": 42,
+    "draft": false,
+    "head": {"sha": "3333333333333333333333333333333333333333", "ref": "feature/active"},
+    "base": {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "ref": "main"}
+  },
+  "caller": {
+    "path": ".github/workflows/review-sensei-review.yml",
+    "uses": "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6-stable",
+    "resolved_workflow_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "check_runs": [],
+  "reviews": [],
+  "workflow_runs": [
+    {"id": 9001, "status": "in_progress", "conclusion": null, "head_sha": "3333333333333333333333333333333333333333"}
+  ],
+  "open_blocking": [],
+  "pending_text_files": [],
+  "hold": "writer_active"
+}

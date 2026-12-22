@@ -1,0 +1,36 @@
+{
+  "pull_request": {
+    "number": 42,
+    "draft": false,
+    "head": {"sha": "cccccccccccccccccccccccccccccccccccccccc", "ref": "feature/decision-hold"},
+    "base": {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "ref": "main"}
+  },
+  "caller": {
+    "path": ".github/workflows/review-sensei-review.yml",
+    "uses": "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6-stable",
+    "resolved_workflow_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "contract_version": "v6",
+    "supported_operations": ["status", "verify", "rescan", "review remaining", "pause", "continue"]
+  },
+  "check_runs": [
+    {
+      "id": 5009,
+      "name": "ReviewSensei",
+      "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+      "status": "completed",
+      "conclusion": "action_required",
+      "title": "Human decision required",
+      "app_slug": "reviewsensei"
+    }
+  ],
+  "reviews": [],
+  "workflow_runs": [
+    {"id": 8009, "status": "completed", "conclusion": "failure", "head_sha": "cccccccccccccccccccccccccccccccccccccccc"}
+  ],
+  "open_blocking": [],
+  "pending_text_files": [],
+  "pending_decisions": [
+    {"id": "RS-DEC01", "kind": "acceptable_risk", "status": "pending"}
+  ],
+  "hold": "human_decision_required"
+}

@@ -36,8 +36,10 @@ run's own `head_sha`, and where `@v6` points now are not proof of what
 executed. Read `docs/approval-recovery.md` and
 `docs/v6-joint-reassessment-evidence.md` in upstream ReviewSensei at the
 verified workflow commit. Also check the caller on the trusted default branch supports that
-operation; a callable can support more commands than the installed caller.
-If the recorded revision or the operation's support cannot be established,
+operation and distinguish `@v6-stable` (published-only) from `@v6`
+(source-built); a callable can support more commands than the installed caller,
+and older callers may not recognize newer short aliases such as plain review
+commands. If the recorded revision or the operation's support cannot be established,
 inspect only. Do not try a live command to learn its meaning.
 
 Use the installed caller's supported grammar. Post a new, unedited top-level
@@ -81,8 +83,9 @@ where supported rather than asking for unrestricted context.
 
 ## Clear real blockers without hiding incomplete work
 
-- For a real defect, fix and test the code, then inspect the new head's
-  review. Keep optional notes distinct from required fixes and decisions.
+- For a real defect, report the finding and evidence. Only edit and test code
+  if the user explicitly requested repairs; then inspect the new head's review.
+  Keep optional notes distinct from required fixes and decisions.
 - For an independently disproved finding, document the exact code/test
   contradiction. Do not infer a maintainer's risk decision. Use the documented
   `@reviewsensei override RS-ABC123 acceptable risk` form only through an eligible
