@@ -81,6 +81,49 @@ class V6QualificationSourceBinding(unittest.TestCase):
             run.assert_called_once()
             return list(run.call_args.args[0])
 
+    def test_scopes_with_a_fixed_contract_do_not_probe_history_during_selection(self):
+        # The installed jobs still verify the exact source/workflow and wheel
+        # bytes. Suite selection does not itself need Git for these profiles.
+        for contract, scope, expected in (
+            ("release-0.9.1", None, False),
+            ("ledger", "--changed-head-only", True),
+            ("ledger", "--workflow-verdict-only", False),
+            ("ledger", "--finding-lifecycle-only", False),
+            ("ledger", "--cold-write-recovery-only", False),
+        ):
+            with (
+                self.subTest(contract=contract, scope=scope),
+                patch.object(candidate_runner, "_git") as lookup,
+                patch.object(unittest.TextTestRunner, "run") as run,
+            ):
+                run.return_value.wasSuccessful.return_value = True
+                args = [
+                    "--source",
+                    self.sha,
+                    "--core-sha256",
+                    "b" * 64,
+                    "--hosted-sha256",
+                    "c" * 64,
+                    "--check-contract",
+                    contract,
+                ]
+                if scope:
+                    args.append(scope)
+                self.assertFalse(qualify_installed(args))
+                lookup.assert_not_called()
+                cases = list(run.call_args.args[0])
+                self.assertTrue(cases)
+                self.assertEqual(
+                    {case.expect_packed_changed_head for case in cases}, {expected}
+                )
+                self.assertTrue(all(case.workflow_sha == self.sha for case in cases))
+                self.assertTrue(
+                    all(
+                        case.candidate_archives["review-sensei"] == "b" * 64
+                        for case in cases
+                    )
+                )
+
     def test_runner_rejects_unavailable_checkout_or_source_before_suite(self):
         def refused(repo, source, diagnostic):
             message = io.StringIO()

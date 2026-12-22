@@ -135,18 +135,21 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.scope and args.check_contract != "ledger":
         parser.error(f"--{args.scope} requires --check-contract ledger")
-    try:
-        _require_checkout(_SOURCE_ROOT, args.source)
-        packed = _expects_packed_head(
-            args.source,
-            check_contract=args.check_contract,
-            scope=args.scope,
-            repo=_SOURCE_ROOT,
-        )
-    except (OSError, subprocess.CalledProcessError):
-        parser.error("qualification requires Git and a readable source checkout")
-    except ValueError as exc:
-        parser.error(str(exc))
+    # Only the unfocused ledger suite needs to discover which publication
+    # contract its source implements. Explicit/new and historical profiles
+    # carry their own fixed expectation. Every installed run independently
+    # verifies its workflow source and installed wheel bytes.
+    packed = args.scope == "changed-head-only"
+    if args.check_contract == "ledger" and args.scope is None:
+        try:
+            _require_checkout(_SOURCE_ROOT, args.source)
+            packed = _expects_packed_head(
+                args.source, check_contract="ledger", scope=None, repo=_SOURCE_ROOT
+            )
+        except (OSError, subprocess.CalledProcessError):
+            parser.error("qualification requires Git and a readable source checkout")
+        except ValueError as exc:
+            parser.error(str(exc))
     tests = unittest.TestSuite()
     if args.scope == "changed-head-only":
         checks = [InstalledPriorFindingNegatives]
