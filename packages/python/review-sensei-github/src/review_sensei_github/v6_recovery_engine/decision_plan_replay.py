@@ -140,7 +140,12 @@ def _verified_projection(
     Never manufacture a new aggregate by concatenating findings or Decision rows.
     """
     merged = merge_and_admit_v6_batch_results(context, separately_bound_outputs)
-    if merged.coverage is None or not merged.coverage.fully_reviewed:
+    if (
+        merged.coverage is None
+        or not merged.coverage.fully_reviewed
+        or merged.coverage_only_partial
+        or envelope.get("coverage_only_partial", False) is not False
+    ):
         return False
     projection = {
         "file_inventory": list(context.inventory),
@@ -156,6 +161,36 @@ def _verified_projection(
         if merged.review_verdict
         else None,
     }
+    # Only the primary merge is replayed. A new envelope field must be
+    # classified here before a historical result can qualify for reuse.
+    non_projection = {
+        # Validated separately against the source and the carried threads.
+        "_v6_review_envelope",
+        "inventory_sha256",
+        "prior_head_sha",
+        "finding_classification",
+        "carried_forward_findings",
+        "prior_finding_dispositions",
+        "coverage_only_partial",
+        # The App receipt binds the original publication. Finalization
+        # regenerates presentation and lifecycle data with today's priors.
+        "github_overview_v1",
+        "github_overview_v2",
+        "review_body",
+        "event",
+        "comments",
+        "content_digest",
+        "resolved_finding_fingerprints",
+        "exception_binding",
+        "legacy_settlement_binding",
+        "verified_prior_thread_fixes",
+        "evidence_policy",
+        "coverage_mode",
+        "finding_lifecycles",
+        "learning_proposals",
+    }
+    if set(envelope).difference(projection, non_projection):
+        return False
     return all(
         canonical_sha256(envelope.get(k)) == canonical_sha256(v)
         for k, v in projection.items()

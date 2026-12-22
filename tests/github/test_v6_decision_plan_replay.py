@@ -624,6 +624,27 @@ class TestDecisionPlanReplay(unittest.TestCase):
                 original.required_evidence_digests,
             ),
             (
+                "unrecognized envelope field",
+                env | {"future_admission": True},
+                original.required_evidence_digests,
+            ),
+            (
+                "coverage-only partial contradicts completed primary work",
+                env | {"coverage_only_partial": True},
+                original.required_evidence_digests,
+            ),
+            (
+                "missing binding",
+                env,
+                original.required_evidence_digests[1:],
+            ),
+            (
+                "duplicate binding",
+                env,
+                original.required_evidence_digests
+                + original.required_evidence_digests[:1],
+            ),
+            (
                 "unverified post-batch Decision spend",
                 env,
                 tuple(
