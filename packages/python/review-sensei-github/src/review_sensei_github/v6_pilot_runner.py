@@ -4387,6 +4387,19 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
             )
     if (
         downstream
+        and options.event == "pull_request"
+        and (
+            operation is None
+            or not isinstance(operation.base_sha, str)
+            or not re.fullmatch(r"[0-9a-f]{40}", operation.base_sha)
+        )
+    ):
+        raise ReviewInputError(
+            "Consumer PR base is required for a bound review.",
+            diagnostic="v6_retry_context_unverified",
+        )
+    if (
+        downstream
         and operation is not None
         and options.event == "pull_request"
         and run_attempt > 1
@@ -4570,7 +4583,7 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
     )
     payload = outcome.to_dict()
     if downstream and operation is not None:
-        if options.event == "pull_request" and run_attempt == 1 and operation.base_sha:
+        if options.event == "pull_request" and run_attempt == 1:
             # Printed by the frozen runner itself, not a workflow step in customer YAML.
             payload["consumer_retry_binding"] = consumer_approval.attestation(
                 options.repository_id,

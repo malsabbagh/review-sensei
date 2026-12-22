@@ -3,6 +3,8 @@
 import io
 import json
 import os
+import subprocess
+import tomllib
 import unittest
 from contextlib import redirect_stdout
 from copy import deepcopy
@@ -10,6 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+import yaml
 from review_sensei_github import consumer_approval as policy
 from review_sensei_github import v6_pilot_runner as runner
 from review_sensei_github.v6_workflow_event import WorkflowOperation
@@ -47,6 +50,73 @@ def terminal(data):
         "##[error]Process completed with exit code 1.",
     ]
     return b"\n".join((SUMMARY + line).encode() for line in lines)
+
+
+class ConsumerWorkflowContractTest(unittest.TestCase):
+    def test_actual_reusable_step_propagates_cli_exit_without_a_second_verdict_gate(
+        self,
+    ):
+        root = Path(__file__).resolve().parents[2]
+        workflow = yaml.load(
+            (root / ".github/workflows/review-sensei-v6.yml").read_text(),
+            Loader=yaml.BaseLoader,
+        )
+        steps = workflow["jobs"]["v6"]["steps"]
+        i = next(i for i, s in enumerate(steps) if s.get("name") == policy.REVIEW)
+        with TemporaryDirectory() as tmp:
+            cli = Path(tmp) / "review-sensei-v6-venv/bin/review-sensei-github"
+            cli.parent.mkdir(parents=True)
+            cli.write_text(
+                '#!/bin/sh\nprintf \'%s\\n\' \'{"status":"skipped","reason":"existing_native_approval_verified"}\'\nexit "$EXPECTED_RC"\n'
+            )
+            cli.chmod(0o700)
+            env = {
+                name: "fixture"
+                for name in (
+                    "REPOSITORY",
+                    "REPOSITORY_ID",
+                    "PULL_REQUEST",
+                    "HEAD_SHA",
+                    "EVENT_KIND",
+                    "EFFECT_KIND",
+                    "REVIEW_SENSEI_WORKFLOW_SHA",
+                    "GITHUB_EVENT_PATH",
+                    "GITHUB_WORKSPACE",
+                )
+            }
+            env.update(RUNNER_TEMP=tmp, OPERATION_ID="", PATH=os.defpath)
+            for rc in (0, 1):
+                run = subprocess.run(
+                    ["bash", "-c", steps[i]["run"]],
+                    env=dict(env, EXPECTED_RC=str(rc)),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(run.returncode, rc)
+                self.assertEqual(
+                    json.loads(run.stdout)["reason"],
+                    "existing_native_approval_verified",
+                )
+        self.assertTrue(
+            all(
+                s.get("uses", "").startswith("actions/upload-artifact@")
+                for s in steps[i + 1 :]
+            )
+        )
+
+    def test_wheel_declares_the_canonical_caller_used_by_the_installed_entrypoint(self):
+        root = Path(__file__).resolve().parents[2]
+        config = tomllib.loads(
+            (root / "packages/python/review-sensei-github/pyproject.toml").read_text()
+        )
+        self.assertIn(
+            "fixtures/*.yml",
+            config["tool"]["setuptools"]["package-data"]["review_sensei_github"],
+        )
+        self.assertTrue(
+            (Path(policy.__file__).with_name("fixtures") / "v6-caller.yml").is_file()
+        )
 
 
 class ConsumerApprovalTest(unittest.TestCase):
@@ -94,8 +164,10 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.log = self.enterContext(
             patch.object(
                 policy,
-                "read_log_tail",
-                side_effect=AssertionError("unexpected historical log"),
+                "read_job_outcome",
+                side_effect=lambda repo, job: policy.terminal_outcome(
+                    self.log_bytes, job
+                ),
             )
         )
         self.enterContext(
@@ -117,21 +189,22 @@ class ConsumerApprovalTest(unittest.TestCase):
             "receipt_record_id": "receipt:1",
         }
         self.tag["object"]["sha"] = "d" * 40
-        self.log.side_effect = None
-        self.log.return_value = terminal(
+        self.log_bytes = terminal(
             dict(
                 self.history,
                 consumer_retry_binding=policy.attestation(RID, 7, HEAD, BASE, 21),
             )
         )
 
-    def probe(self, verify=False, inspect=False):
+    def probe(self, verify=False, inspect=False, *, attempt=2):
         evidence = policy.probe(
             SLUG,
             RID,
             7,
             HEAD,
-            retry=(21, 2, os.environ["TRIGGERING_ACTOR"], BASE) if verify else None,
+            retry=(21, attempt, os.environ["TRIGGERING_ACTOR"], BASE)
+            if verify
+            else None,
             approval_id=None
             if verify or inspect
             else self.outcome["approval_review_id"],
@@ -180,15 +253,14 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.assertIn("No model", (self.t / "summary").read_text())
         self.assertIn(("actions/runs/21/attempts/1", SLUG), self.reads)
         self.assertEqual({repo for _, repo in self.reads}, {SLUG, REPO})
-        self.log.assert_called_with(SLUG, 32)
+        self.log.assert_called_with(SLUG, self.job)
 
     def legacy(self):
         source, annotated_tag = next(iter(policy.LEGACY_DEFERRED_SOURCES.items()))
         self.tag["object"]["sha"] = source
         self.tag["sha"] = annotated_tag
         self.original["referenced_workflows"][0]["sha"] = annotated_tag
-        self.log.side_effect = None
-        self.log.return_value = terminal(self.history)
+        self.log_bytes = terminal(self.history)
 
     def test_theres_no_event_or_permission_change_and_historical_rerun_all_is_distinct(
         self,
@@ -209,7 +281,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             ("rerun-all-after-channel-update", 0, 0),
         )
         self.assertEqual(self.probe(verify=True), "approved")
-        self.log.assert_called_with(SLUG, 32)
+        self.log.assert_called_with(SLUG, self.job)
 
     def test_historical_step_text_is_not_proof(self):
         self.legacy()
@@ -220,7 +292,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             terminal(self.history).replace(b"{\n", b"garbage\n"),
             terminal(self.history).replace(b".1234567Z ", b".1234567Z bogus "),
         ):
-            self.log.return_value = evidence
+            self.log_bytes = evidence
             with (
                 self.subTest(case=evidence),
                 self.assertRaises((policy.Ineligible, ValueError)),
@@ -231,7 +303,6 @@ class ConsumerApprovalTest(unittest.TestCase):
         nested = dict(self.history, details=[{"a": [1, {"b": 2}]}])
         self.assertEqual(policy.terminal_outcome(terminal(nested), self.job), nested)
         for label, raw, job in (
-            ("two roots", (SUMMARY + "{\n").encode() + terminal(nested), self.job),
             ("oversize", terminal(dict(self.history, details="x" * 17000)), self.job),
             (
                 "trailing garbage",
@@ -293,6 +364,40 @@ class ConsumerApprovalTest(unittest.TestCase):
             with self.assertRaises(policy.Ineligible):
                 policy.caller_variants(broken, "v6")
 
+    def test_parser_requires_one_complete_v6_result_immediately_adjacent_to_exit(self):
+        exit_line = (SUMMARY + "##[error]Process completed with exit code 1.").encode()
+        unrelated = terminal(
+            {"fixture": "old or stray JSON, not the terminal result"}
+        ).removesuffix(exit_line)
+        valid = terminal(self.history)
+        for prefix in (unrelated, (SUMMARY + "{\n").encode()):
+            self.assertEqual(
+                policy.terminal_outcome(prefix + valid, self.job), self.history
+            )
+        with self.assertRaises(policy.Ineligible):
+            policy.terminal_outcome(valid.removesuffix(exit_line) + valid, self.job)
+
+    def test_recovery_cannot_mark_a_third_attempt_green_for_bots_or_humans(self):
+        for user in (USER, BOT):
+            self.current.update(triggering_actor=user, run_attempt=3)
+            with (
+                patch.dict(os.environ, TRIGGERING_ACTOR=user["login"]),
+                self.assertRaisesRegex(policy.Ineligible, "attempt two"),
+            ):
+                self.probe(verify=True, attempt=3)
+
+    def test_missing_pr_base_holds_before_a_lease_or_model(self):
+        operation = WorkflowOperation(HEAD, "review", lambda: None)
+        with (
+            patch.object(
+                runner,
+                "V6CoordinatorClient",
+                side_effect=AssertionError("acquired a lease"),
+            ),
+            self.assertRaisesRegex(ReviewInputError, "PR base"),
+        ):
+            self.cli("pull_request", operation, attempt=1)
+
     def test_same_legacy_commit_under_a_different_tag_is_not_offline_proof(self):
         self.legacy()
         self.tag["sha"] = "f" * 40
@@ -300,12 +405,29 @@ class ConsumerApprovalTest(unittest.TestCase):
         with self.assertRaises(policy.Ineligible):
             self.probe(verify=True)
 
+    def test_unrelated_long_log_and_long_post_job_cleanup_do_not_hide_verdict(self):
+        import itertools
+
+        outside = b"2026-12-15T01:00:00.1234567Z "
+        large = outside + b"x" * (9 * 1024 * 1024) + b"\n"
+        lines = itertools.chain(
+            policy.job_lines(io.BytesIO(large)),
+            policy.job_lines(io.BytesIO(terminal(self.history) + b"\n")),
+            policy.job_lines(io.BytesIO(large)),
+        )
+        self.assertEqual(policy.terminal_outcome(lines, self.job), self.history)
+        raw = (
+            terminal(dict(self.history, details="x" * (2 * policy.CHUNK_BYTES))) + b"\n"
+        )
+        with self.assertRaises((policy.Ineligible, ValueError)):
+            policy.terminal_outcome(policy.job_lines(io.BytesIO(raw)), self.job)
+
     def test_unqualified_historical_source_cannot_restart_inference(self):
         self.legacy()
         self.tag["object"]["sha"] = "e" * 40
         with self.assertRaises(policy.Ineligible):
             self.probe(verify=True)
-        self.log.assert_called_with(SLUG, 32)
+        self.log.assert_called_with(SLUG, self.job)
 
     def test_current_native_and_app_evidence_must_still_match(self):
         for update in (
@@ -399,7 +521,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.assertEqual(self.probe(verify=True), "approved")
 
     def test_ordinary_authorized_retry_of_unrelated_failure_is_not_an_approval(self):
-        self.log.return_value = terminal(
+        self.log_bytes = terminal(
             dict(
                 self.history,
                 diagnostic="credential_unavailable",
@@ -571,7 +693,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             with self.subTest(field=field):
                 binding = policy.attestation(RID, 7, HEAD, BASE, 21)
                 binding[field] = wrong
-                self.log.return_value = terminal(
+                self.log_bytes = terminal(
                     dict(self.history, consumer_retry_binding=binding)
                 )
                 with self.assertRaises(policy.Ineligible):

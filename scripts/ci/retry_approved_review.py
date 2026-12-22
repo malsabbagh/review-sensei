@@ -331,13 +331,15 @@ if __name__ == "__main__":
         if len(sys.argv) == 6 and sys.argv[1] == "inspect-consumer":
             # Local read-only operator entry point. Source-only listener checkouts need not
             # contain the package; they never enter this branch.
-            sys.path.insert(
-                0,
-                str(
-                    Path(__file__).resolve().parents[2]
-                    / "packages/python/review-sensei-github/src/review_sensei_github"
-                ),
+            package = (
+                Path(__file__).resolve().parents[2]
+                / "packages/python/review-sensei-github/src/review_sensei_github"
             )
+            if not (package / "consumer_approval.py").is_file():
+                raise SystemExit(
+                    "inspect-consumer requires a trusted full source checkout."
+                )
+            sys.path.insert(0, str(package))
             import consumer_approval
 
             try:

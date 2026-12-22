@@ -8,9 +8,7 @@ import base64
 import json
 import os
 import re
-import selectors
 import subprocess
-import time
 from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
@@ -331,94 +329,120 @@ def confirm_workflow(run, head, base, *, ctx):
     return tag["object"].get("sha")
 
 
-def read_log_tail(repository, job_id):
-    """Read only this authenticated job; don't cache or display potentially private logs."""
+# Memory admission for the one terminal JSON document; this is *not* a size
+# ceiling on a job, its log, or its PR. Never retain unrelated private logs.
+OUTCOME_MEMORY = 16 * 1024
+CHUNK_BYTES = 64 * 1024
+STAMP = re.compile(rb"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{1,9}Z) (.*)")
+EXIT = b"##[error]Process completed with exit code 1."
+
+
+def job_lines(stream):
+    """Split a pipe without ever buffering a huge unrelated physical log line."""
+    while chunk := stream.readline(CHUNK_BYTES):
+        if not chunk.endswith(b"\n") and len(chunk) == CHUNK_BYTES:
+            # This physical line cannot fit the terminal-record admission. Keep
+            # its timestamp and mark it as malformed *if* it falls in that record.
+            first = chunk.partition(b" ")[0][:32]
+            while chunk and not chunk.endswith(b"\n"):
+                chunk = stream.readline(CHUNK_BYTES)
+            yield first + b" <line outside diagnostic memory admission>"
+        else:
+            yield chunk.rstrip(b"\r\n")
+
+
+def read_job_outcome(repository, job):
+    """Read only this exact job. The host's job timeout bounds a stalled transport."""
     command = [
         "gh",
         "api",
         "--allow-escape-sequences",  # Raw log bytes: private pipe, never rendered.
-        f"repos/{repository}/actions/jobs/{number(job_id)}/logs",
+        f"repos/{repository}/actions/jobs/{number(job['id'])}/logs",
     ]
     with subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=gh_env()
     ) as process:
-        assert process.stdout is not None  # stdout=PIPE above
-        total, tail = 0, bytearray()
-        deadline = time.monotonic() + 30
         try:
-            with selectors.DefaultSelector() as ready:
-                ready.register(process.stdout, selectors.EVENT_READ)
-                while True:
-                    remaining = deadline - time.monotonic()
-                    require(
-                        remaining > 0 and ready.select(remaining),
-                        "Job log could not be bounded.",
-                    )
-                    block = os.read(process.stdout.fileno(), 65536)
-                    if not block:
-                        break
-                    total += len(block)
-                    require(
-                        total <= 8 * 1024 * 1024, "Job log exceeds the recovery bound."
-                    )
-                    tail.extend(block)
-                    del tail[:-65536]
+            assert process.stdout is not None
+            result = terminal_outcome(job_lines(process.stdout), job)
             require(
-                process.wait(timeout=max(0, deadline - time.monotonic())) == 0,
+                process.wait(timeout=30) == 0,
                 "Original job diagnostic could not be read.",
             )
-            return bytes(tail)
+            return result
         finally:
             if process.poll() is None:
                 process.kill()
 
 
-def terminal_outcome(tail, job):
-    # Don't search for a diagnostic substring: a provider or a PR could mention it.
-    # Authenticate the signed recorder first, then require its one complete terminal
-    # JSON record immediately before the real step's exit. Never evaluate any log.
+def terminal_outcome(lines, job):
+    # Never search for a diagnostic substring. Authenticate the signed recorder
+    # first, then stream just its exact terminal outcome immediately before exit.
     reviews = [s for s in job["steps"] if s["name"] == REVIEW]
     require(len(reviews) == 1, "Original review step is missing or ambiguous.")
     step = reviews[0]
-    start, end = timestamp(step["started_at"]), timestamp(step["completed_at"])
-    selected = []
-    for line in tail.splitlines():
-        match = re.fullmatch(
-            rb"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{1,9}Z) (.*)", line
-        )
-        if match:
-            ts = timestamp(match[1].decode("ascii")).replace(microsecond=0)
-            if start.replace(microsecond=0) <= ts <= end.replace(microsecond=0):
-                selected.append(match[2])
-    errors = [
-        i
-        for i, line in enumerate(selected)
-        if line == b"##[error]Process completed with exit code 1."
-    ]
-    require(len(errors) == 1, "No unique final exit from the original review step.")
-    end_index = errors[0]
+    start = timestamp(step["started_at"]).replace(microsecond=0)
+    end = timestamp(step["completed_at"]).replace(microsecond=0)
+    raw = None
+    ready = verified = None
+    records = exits = 0
+    for line in lines.splitlines() if isinstance(lines, bytes) else lines:
+        match = STAMP.fullmatch(line)
+        if (
+            not match
+            or not start
+            <= timestamp(match[1].decode("ascii")).replace(microsecond=0)
+            <= end
+        ):
+            continue
+        payload = match[2]
+        if payload == EXIT:
+            exits += 1
+            require(exits == 1, "Original review step has ambiguous exits.")
+            require(
+                ready is not None and records == 1,
+                "Original terminal outcome missing, malformed, oversized or ambiguous.",
+            )
+            verified = ready
+            continue
+        if exits:
+            continue
+        # A record only counts if its closing brace is immediately before the
+        # real exit. Ignore earlier nonterminal JSON and stray brace diagnostics.
+        ready = None
+        if payload == b"{":
+            raw = bytearray(b"{")
+            continue
+        if raw is None:
+            continue
+        if (payload != b"}" and not payload.startswith(b"  ")) or len(raw) + 1 + len(
+            payload
+        ) > OUTCOME_MEMORY:
+            raw = None
+            continue
+        raw.extend(b"\n")
+        raw.extend(payload)
+        if payload != b"}":
+            continue
+        try:
+            text = raw.decode("utf-8")
+            result, consumed = json.JSONDecoder().raw_decode(text)
+            if (
+                consumed == len(text)
+                and isinstance(result, dict)
+                and result.get("protocol") == "v6"
+                and json.dumps(result, indent=2, sort_keys=True).encode() == raw
+            ):
+                records += 1
+                ready = result
+        except (ValueError, RecursionError):
+            pass  # Ordinary log JSON is not an authenticated terminal outcome.
+        raw = None
     require(
-        end_index > 1 and selected[end_index - 1] == b"}", "Original outcome missing."
+        exits == 1 and verified is not None,
+        "No unique terminal outcome at the failed step exit.",
     )
-    # Start at the first unindented serialized root, not the last brace and not a
-    # count of inner braces. The decoder must consume exactly one complete object
-    # through the final byte immediately before the runner's exit.
-    start_index = next(
-        (i for i, line in enumerate(selected[:end_index]) if line == b"{"), None
-    )
-    require(start_index is not None, "No terminal outcome.")
-    raw = b"\n".join(selected[start_index:end_index])
-    require(len(raw) <= 16384, "Original outcome exceeds diagnostic bound.")
-    text = raw.decode("utf-8")
-    result, consumed = json.JSONDecoder().raw_decode(text)
-    require(
-        consumed == len(text)
-        and isinstance(result, dict)
-        and json.dumps(result, indent=2, sort_keys=True).encode() == raw
-        and result.get("protocol") == "v6",
-        "Malformed original review outcome.",
-    )
-    return result
+    return verified
 
 
 def deferred(data):
@@ -532,7 +556,7 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None):
         }  # The first English-named review step was not the failed step.
     job = failed_job(run_id, head, ctx=ctx, jobs_data=data)
     source = confirm_workflow(original, head, target[2], ctx=ctx)
-    result = terminal_outcome(read_log_tail(ctx.repository, job["id"]), job)
+    result = read_job_outcome(ctx.repository, job)
     binding = result.get("consumer_retry_binding")
     expected = attestation(rid, pr, head, target[2], run_id)
     bound = (
@@ -554,6 +578,8 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None):
         if human:
             return {"mode": "review"}  # Positively identified as a different failure.
         raise Ineligible("First failure was not a deferred verdict.")
+    if retry and attempt != 2:
+        raise Ineligible("An approval-only recovery is eligible only on attempt two.")
     approved = current_approval(target, job, ctx=ctx)
     require(
         approval_id is None or number(approval_id) == approved,
