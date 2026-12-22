@@ -1,10 +1,11 @@
 """Replay a separately built and pinned installed candidate, never the checkout product."""
 
 import argparse
+import os
 import re
 import subprocess
+import sys
 import unittest
-from pathlib import Path
 
 from tests.qualification.qualify_v6_cold_recovery import InstalledColdRecovery
 from tests.qualification.qualify_v6_installed_convergence import InstalledConvergence
@@ -18,11 +19,11 @@ from tests.qualification.qualify_v6_installed_finding_lifecycle import (
 from tests.qualification.qualify_v6_installed_verdicts import (
     InstalledWorkflowVerdicts,
 )
-from tests.qualification.v6_qualification_transport import _git
+from tests.qualification.v6_qualification_transport import _SOURCE_ROOT, _git
 
 # These immutable pre-#722 check-ledger candidates are documented and can be
 # selected even in a shallow checkout. Otherwise require positive Git ancestry;
-# missing history, unknown source or a failed lookup must never waive the marker.
+# missing history must never waive the marker.
 PRE_PACKED_LEDGER_CANDIDATES = frozenset(
     {
         "f63ae2d5910fa54fa1a7fce8e48d1adea5ac6dd1",
@@ -32,6 +33,30 @@ PRE_PACKED_LEDGER_CANDIDATES = frozenset(
 LAST_PRE_PACKED_MAIN = "45aa92fbdfd12d5ac632028496c82b4055f5bffc"
 
 
+def _require_checkout(repo, source):
+    # Do not accidentally accept a parent checkout around a copied harness.
+    top = _git(repo, "rev-parse", "--show-toplevel").rstrip(b"\r\n")
+    if not repo.samefile(os.fsdecode(top)):
+        raise ValueError("the qualification harness must be in the Git checkout root")
+    try:
+        is_commit = _git(repo, "cat-file", "-t", source).strip() == b"commit"
+    except subprocess.CalledProcessError:
+        is_commit = False
+    if not is_commit:
+        raise ValueError("--source must name a commit in the qualification checkout")
+
+
+def _git_test(repo, *args):
+    """Only exit 1 is a negative answer for these Git predicates."""
+    try:
+        _git(repo, *args)
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode != 1:
+            raise
+        return False
+    return True
+
+
 def _expects_packed_head(source, *, check_contract, scope, repo):
     if check_contract != "ledger" or scope not in (None, "changed-head-only"):
         return False
@@ -39,18 +64,22 @@ def _expects_packed_head(source, *, check_contract, scope, repo):
         return True
     if source in PRE_PACKED_LEDGER_CANDIDATES:
         return False
-    try:
-        _git(
-            repo,
-            "--no-replace-objects",
-            "merge-base",
-            "--is-ancestor",
-            source,
-            LAST_PRE_PACKED_MAIN,
-        )
-    except subprocess.CalledProcessError:
+    if not _git_test(
+        repo, "rev-parse", "--verify", "--quiet", f"{LAST_PRE_PACKED_MAIN}^{{commit}}"
+    ):
+        reason = "the historical boundary commit is unavailable"
+    elif _git_test(repo, "merge-base", "--is-ancestor", source, LAST_PRE_PACKED_MAIN):
+        return False
+    elif _git(repo, "rev-parse", "--is-shallow-repository").strip() == b"true":
+        reason = "the shallow checkout does not establish historical ancestry"
+    else:
         return True
-    return False
+    print(
+        f"Requiring packed changed-head evidence because {reason}. "
+        "Use a complete checkout to qualify historical ancestry.",
+        file=sys.stderr,
+    )
+    return True
 
 
 def _digest(length):
@@ -106,12 +135,18 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.scope and args.check_contract != "ledger":
         parser.error(f"--{args.scope} requires --check-contract ledger")
-    packed = _expects_packed_head(
-        args.source,
-        check_contract=args.check_contract,
-        scope=args.scope,
-        repo=Path(__file__).resolve().parents[2],
-    )
+    try:
+        _require_checkout(_SOURCE_ROOT, args.source)
+        packed = _expects_packed_head(
+            args.source,
+            check_contract=args.check_contract,
+            scope=args.scope,
+            repo=_SOURCE_ROOT,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        parser.error("qualification requires Git and a readable source checkout")
+    except ValueError as exc:
+        parser.error(str(exc))
     tests = unittest.TestSuite()
     if args.scope == "changed-head-only":
         checks = [InstalledPriorFindingNegatives]

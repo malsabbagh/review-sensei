@@ -1,5 +1,6 @@
 """Physical publication oracle for current installed, single-batch finding fixtures."""
 
+from review_sensei_github.v6_finding_markers import finding_instance_from_body
 from review_sensei_github.v6_recovery_ledger import (
     BatchDispatchRecord,
     BatchOutputRecord,
@@ -10,13 +11,14 @@ from review_sensei_github.v6_recovery_ledger import (
     UnresolvedResultRecord,
     WriteIntentRecord,
     canonical_sha256,
+    effect_tag,
     extract_v6_record_markers,
     record_to_dict,
     verify_app_authored_record,
 )
 
 from review_sensei.budgets import MAX_TOTAL_OUTPUT_BYTES
-from tests.github.test_v6_one_writer_runner import (
+from tests.support.v6_fixture_identity import (
     APP_ID,
     BOT_LOGIN,
     BOT_USER_ID,
@@ -144,6 +146,12 @@ def assert_packed_head(
         (owner.generation, owner.lease_epoch),
         (result["outcome"]["generation"], result["outcome"]["lease_epoch"]),
     )
+    case.assertEqual(dispatch.generation, owner.generation)
+    for record in records[saved_at + 1 :]:
+        case.assertEqual(record.writer_epoch, owner.lease_epoch)
+        if isinstance(record, WriteIntentRecord):
+            case.assertEqual(record.generation, owner.generation)
+            case.assertEqual(record.pr_head_sha, head)
     case.assertEqual(
         (
             plan.base_sha,
@@ -189,12 +197,27 @@ def assert_packed_head(
         (result["outcome"]["github_effect_id"], result["outcome"]["check_run_id"]),
     )
 
-    case.assertEqual((intent.pr_head_sha, check.pr_head_sha), (head, head))
+    case.assertEqual(canonical_sha256(saved.findings_payload), saved.payload_sha256)
     case.assertEqual(intent.payload_sha256, saved.payload_sha256)
+    case.assertEqual(
+        intent.target_location, f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
+    )
+    review_events = [
+        e
+        for e in events
+        if e["kind"] == "review" and e["id"] == receipt.github_effect_id
+    ]
+    case.assertEqual(len(review_events), 1)
+    review_at = events.index(review_events[0])
+    case.assertLess(events.index(posted[saved_at + 1]), review_at)
+    case.assertLess(review_at, events.index(posted[saved_at + 2]))
     (native,) = [
         review for review in pr["reviews"] if review["id"] == receipt.github_effect_id
     ]
     case.assertEqual(native["commit_id"], head)
+    case.assertEqual(
+        native["body"].splitlines()[-1], effect_tag(operation, saved.payload_sha256)
+    )
     case.assertTrue(
         verify_app_authored_record(
             native,
@@ -219,6 +242,13 @@ def assert_packed_head(
         case.assertEqual(verified, [])
         return None
     case.assertTrue(all(r["head_sha"] == head for r in rows))
+    roots = {t["id"]: t["comments"]["nodes"][0] for t in pr["review_threads"]}
+    for row in rows:
+        root = roots[row["thread_id"]]
+        case.assertEqual(root["originalCommit"]["oid"], row["prior_head_sha"])
+        instance = finding_instance_from_body(root["body"])
+        case.assertIsNotNone(instance)
+        case.assertEqual(row["instance"], instance)
     carried = records[4]
     case.assertEqual(carried.pr_head_sha, head)
     claim = {

@@ -4,6 +4,9 @@ Run this from the qualification checkout with both candidate wheels installed by
 their absolute filenames in a separate environment. Keep the wheels and the
 selected source commit available. The runner verifies the archive hashes,
 installed files, Git package trees and workflow source before running the fixture.
+Use the checkout that contains the qualification scripts. They require a
+readable Git checkout and a local source commit. Git replacement objects are
+disabled for ancestry, package and workflow reads.
 
 ```sh
 "$py" -m tests.qualification.qualify_v6_installed_candidate \
@@ -25,15 +28,20 @@ A second installed process gets the identical event and inputs: no inference,
 no writes, unchanged comments, reviews, threads and check. Controls modify
 copies of the first readback, not the Git fixture or the application: missing,
 duplicate, untyped, wrong-owner, wrong-head or misbound records must fail.
-The transports are deterministic fixtures, not deployed GitHub, native App
-approval or live provider evidence.
+The controls also change the remaining calls, output bytes and deadline
+individually, recomputing the intent binding each time. The separate dispatch,
+output and plan records must expose each mismatch. The runner checks the saved
+payload digest and the prior thread's original finding instance as well.
+GitHub and model traffic use deterministic fixtures. Hosted review and native
+approval are verified separately.
 
 The ordinary unscoped `--check-contract ledger` also uses the current proof on
 the convergence journey: no intent without a prior, one intent on each changed
 head, including the eligible head that also publishes an approval. Only the two
 documented pre-packed candidate pins or **positive** Git ancestry at or before the
 last pre-#722 main commit select the older ledger expectation. A shallow checkout
-or a missing ancestor is not evidence for relaxing a modern fixture. The
+or a missing boundary commit keeps the modern checks and emits a diagnostic
+when the historical ancestry cannot be established. The
 explicit `--changed-head-only` scope always requires the modern proof. The
 existing installed-wheel CI job includes that focused check.
 

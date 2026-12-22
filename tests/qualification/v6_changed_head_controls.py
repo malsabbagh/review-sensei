@@ -5,12 +5,52 @@ from dataclasses import replace
 
 from review_sensei_github.v6_recovery_ledger import (
     canonical_sha256,
+    effect_tag,
     extract_v6_record_markers,
     format_v6_record_marker,
     record_to_dict,
 )
 
 from tests.qualification.v6_changed_head_oracle import assert_packed_publication
+
+
+def _change_saved_result(changed, posts, variant):
+    """Keep the publication chain coherent for semantic disposition controls."""
+    result, reservation, confirmation = posts
+    (saved,) = extract_v6_record_markers(result["body"])
+    (intent,) = extract_v6_record_markers(reservation["body"])
+    (receipt,) = extract_v6_record_markers(confirmation["body"])
+    payload = record_to_dict(saved)["findings_payload"]
+    if variant == "stale payload digest":
+        payload[0]["review_summary"] += " changed"
+        result["body"] = format_v6_record_marker(
+            replace(saved, findings_payload=payload)
+        )
+        return
+    row = payload[0]["prior_finding_dispositions"][0]
+    if variant == "wrong instance":
+        row["instance"] = "0" * 64
+    else:
+        row["prior_head_sha"] = saved.pr_head_sha
+    digest = canonical_sha256(payload)
+    result["body"] = format_v6_record_marker(
+        replace(saved, findings_payload=payload, payload_sha256=digest)
+    )
+    reservation["body"] = format_v6_record_marker(
+        replace(intent, payload_sha256=digest)
+    )
+    confirmation["body"] = format_v6_record_marker(
+        replace(receipt, payload_sha256=digest)
+    )
+    (native,) = [
+        review
+        for review in changed["pr"]["reviews"]
+        if review["id"] == receipt.github_effect_id
+    ]
+    native["body"] = native["body"].replace(
+        effect_tag(saved.operation_id, saved.payload_sha256),
+        effect_tag(saved.operation_id, digest),
+    )
 
 
 def assert_controls(case, original, *, marker_id, head, run_id, status):
@@ -26,6 +66,7 @@ def assert_controls(case, original, *, marker_id, head, run_id, status):
 
     # Re-serialize internally valid records for link controls. A refusal due
     # only to a broken outer marker checksum would not test these bindings.
+    budget_fields = ("remaining_calls", "remaining_output_bytes", "deadline_ms")
     variants = (
         "wrong head",
         "wrong operation",
@@ -38,8 +79,11 @@ def assert_controls(case, original, *, marker_id, head, run_id, status):
         "wrong input",
         "wrong physical plan",
         "wrong binding",
+        *budget_fields,
         "wrong verifier candidate",
+        "stale payload digest",
         "wrong disposition",
+        "wrong instance",
     )
     for variant in variants:
         with case.subTest(changed_head_control=variant):
@@ -67,14 +111,13 @@ def assert_controls(case, original, *, marker_id, head, run_id, status):
                 comment["performed_via_github_app"]["id"] += 1
             elif variant == "wrong bot":
                 comment["user"]["id"] += 1
-            elif variant == "wrong disposition":
-                saved_comment = comments[comments.index(comment) + 1]
-                (saved,) = extract_v6_record_markers(saved_comment["body"])
-                rows = record_to_dict(saved)["findings_payload"]
-                rows[0]["prior_finding_dispositions"][0]["prior_head_sha"] = head
-                saved_comment["body"] = format_v6_record_marker(
-                    replace(saved, findings_payload=rows)
-                )
+            elif variant in (
+                "wrong disposition",
+                "wrong instance",
+                "stale payload digest",
+            ):
+                start = comments.index(comment) + 1
+                _change_saved_result(changed, comments[start : start + 3], variant)
             elif variant == "wrong verifier candidate":
                 # A valid verification event for a different prior cannot
                 # account for this published disposition.
@@ -96,6 +139,8 @@ def assert_controls(case, original, *, marker_id, head, run_id, status):
                     part = rebound(part, input_digest="0" * 12)
                 elif variant == "wrong physical plan":
                     part = rebound(part, plan_sha256="0" * 64)
+                elif variant in budget_fields:
+                    part = rebound(part, **{variant: part.part_payload[variant] + 1})
                 comment["body"] = format_v6_record_marker(part)
             with case.assertRaises(AssertionError):
                 assert_packed_publication(

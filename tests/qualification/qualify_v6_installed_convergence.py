@@ -23,14 +23,14 @@ from review_sensei_github.v6_recovery_ledger import (
     verify_app_authored_record,
 )
 
-from tests.github.test_v6_one_writer_runner import (
+from tests.qualification.v6_qualification_transport import run_installed
+from tests.support.v6_fixture_identity import (
     APP_ID,
     OWNER,
     PR_NUMBER,
     REPO,
     REPO_ID,
 )
-from tests.qualification.v6_qualification_transport import run_installed
 
 WORKFLOW_SHA = "e959963efeeb1893235e4169455d24a5e1c86af6"
 # Distinct local model names exercise the released association pass on mixed
