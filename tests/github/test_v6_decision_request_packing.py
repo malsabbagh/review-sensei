@@ -480,7 +480,7 @@ class V6DecisionRequestPackingTests(_Wave2BHarness):
             wire = json.loads(req.data)
             self.assertEqual(wire["model"], "clef")
             state = wire["state"]
-            self.assertLessEqual(len(canonical(state).encode()), MAX_PACKET_BYTES)
+            self.assertLessEqual(len(canonical(state).encode()), 65_536)
             self.assertEqual(state["head_sha"], HEAD_A)
             for packet in state["candidates"]:
                 (evidence,) = packet["evidence"]
@@ -541,12 +541,12 @@ class V6DecisionRequestPackingTests(_Wave2BHarness):
             if isinstance(record, BatchPlanRecord)
         ]
         self.assertEqual(len(plan.batches), 1)
-        self.assertEqual(len(dispatched), 2)
+        self.assertEqual(len(dispatched), 1)
         paths_by_packet = [
             [c["original"]["path"] for c in state["candidates"]]
             for state, _ in dispatched
         ]
-        self.assertEqual(paths_by_packet, [paths[:2], paths[2:]])
+        self.assertEqual(paths_by_packet, [paths])
         [result] = [
             rec
             for comment in self.pr.comments
@@ -556,7 +556,7 @@ class V6DecisionRequestPackingTests(_Wave2BHarness):
         envelope = result.findings_payload[0]
         decision = envelope["decision_pass"]
         self.assertEqual(decision["status"], "complete")
-        self.assertEqual(decision["calls"], 2)
+        self.assertEqual(decision["calls"], 1)
         self.assertEqual(decision["input_bytes"], sum(size for _, size in dispatched))
         self.assertEqual(decision["unprocessed_reasons"], {})
         self.assertTrue(
@@ -564,3 +564,178 @@ class V6DecisionRequestPackingTests(_Wave2BHarness):
         )
         self.assertEqual(outcome["check_conclusion"], "failure")
         self.assertNotIn("approval_review_id", outcome)
+
+    def test_multi_file_candidates_batch_up_to_question_and_route_limits(self):
+        from review_sensei.decision_configuration import DecisionConfiguration
+        from review_sensei.models import ReviewComment, ReviewRequest, ReviewResult
+        from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+        from review_sensei.review_decision import (
+            build_decision_context,
+            measure_decision_request,
+            run_decisions,
+        )
+        from review_sensei.review_decision_contract import (
+            MAX_PACKET_BYTES,
+            MAX_QUESTIONS,
+            ReviewDecisionAnswer,
+            ReviewDecisionResponse,
+        )
+
+        # 7 distinct files (~6 KB each -> ~42 KB total, above 16 KB MAX_PACKET_BYTES)
+        paths = [f"src/part_{i}.py" for i in range(7)]
+        diff_parts = []
+        comments = []
+        for i, path in enumerate(paths):
+            old = f"value_{i} = 0\n"
+            new = f"value_{i} = '{'y' * 5_500}'\n"
+            diff_parts.append(
+                f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+                f"@@ -1 +1 @@\n-{old}+{new}"
+            )
+            comments.append(
+                ReviewComment(
+                    path=path,
+                    line=1,
+                    side="RIGHT",
+                    body=f"Check value_{i}.",
+                    blocking=True,
+                )
+            )
+        diff = "".join(diff_parts)
+        self.assertGreater(len(diff.encode("utf-8")), 2 * MAX_PACKET_BYTES)
+
+        class _RecordingBatchProvider:
+            name = "cloud-ollama"
+            model = "clef"
+
+            def __init__(self) -> None:
+                self.batches: list[list[str]] = []
+
+            def evaluate(self, request, execution):
+                state = json.loads(request.state)
+                self.batches.append(
+                    [c["original"]["path"] for c in state["candidates"]]
+                )
+                execution.execute(request.state, lambda _t, _m: '{"ok": true}')
+                picks = {
+                    "kind": "behavioral_defect",
+                    "evidence": "supported",
+                    "next": "continue",
+                    "duplicate": "different_concern",
+                }
+                answers = tuple(
+                    ReviewDecisionAnswer(q.name, picks[q.name.rsplit("_", 1)[1]])
+                    for q in request.questions
+                )
+                return ReviewDecisionResponse(
+                    request_sha256=request.digest(),
+                    answers=answers,
+                    provider=self.name,
+                    requested_model=self.model,
+                    actual_model=self.model,
+                )
+
+        req = ReviewRequest(
+            diff=diff,
+            repository="o/r",
+            pull_request_number=1,
+            base_sha="a" * 40,
+            head_sha=HEAD_A,
+            model="fixture-review",
+        )
+        res = ReviewResult(
+            "Summary", tuple(comments), "cloud-ollama", review_status="complete"
+        )
+        provider_big = _RecordingBatchProvider()
+        out_big = run_decisions(
+            req,
+            res,
+            provider=provider_big,
+            review_provider=SimpleNamespace(
+                name="cloud-ollama", model="fixture-review"
+            ),
+            settings=DecisionConfiguration(
+                enabled=True,
+                provider="cloud-ollama",
+                model="clef",
+                allow_remote=True,
+                api_key_env="OLLAMA_API_KEY",
+                max_calls=8,
+                max_input_bytes=262_144,
+            ),
+            tracker=ResourceBudgetTracker(
+                ResourceBudget.create(max_provider_calls=16, max_prompt_bytes=262_144)
+            ),
+        )
+        # MAX_QUESTIONS = 16 -> 4 questions per candidate -> max 4 candidates per request -> [4, 3].
+        self.assertEqual(MAX_QUESTIONS, 16)
+        self.assertEqual(provider_big.batches, [paths[:4], paths[4:]])
+        self.assertEqual(out_big.decision_pass["calls"], 2)
+        self.assertEqual(out_big.decision_pass["status"], "complete")
+        self.assertEqual(out_big.decision_pass["unprocessed_reasons"], {})
+
+        # A 16_384-byte per-request window still splits all 7 candidates without drops.
+        provider_small = _RecordingBatchProvider()
+        window_tracker = ResourceBudgetTracker(
+            ResourceBudget.create(max_provider_calls=16, max_prompt_bytes=262_144)
+        )
+        window_tracker.request_window_bytes = MAX_PACKET_BYTES
+        out_small = run_decisions(
+            req,
+            res,
+            provider=provider_small,
+            review_provider=SimpleNamespace(
+                name="cloud-ollama", model="fixture-review"
+            ),
+            settings=DecisionConfiguration(
+                enabled=True,
+                provider="cloud-ollama",
+                model="clef",
+                allow_remote=True,
+                api_key_env="OLLAMA_API_KEY",
+                max_calls=8,
+                max_input_bytes=262_144,
+            ),
+            tracker=window_tracker,
+        )
+        self.assertEqual(
+            provider_small.batches,
+            [[p, q] for p, q in zip(paths[::2], paths[1::2])] + [[paths[-1]]],
+        )
+        self.assertEqual(out_small.decision_pass["calls"], 4)
+        self.assertEqual(out_small.decision_pass["status"], "complete")
+        self.assertEqual(out_small.decision_pass["unprocessed_reasons"], {})
+        ctx = build_decision_context(
+            repository="o/r",
+            base_sha="a" * 40,
+            head_sha=HEAD_A,
+            diff_sha256=digest(diff),
+            comments=comments,
+        )
+        self.assertGreater(
+            measure_decision_request(
+                [
+                    {
+                        "candidate_id": f"c{i:04d}",
+                        "fingerprint": "a" * 64,
+                        "original": c.to_dict(),
+                        "evidence": [
+                            {
+                                "kind": "reviewed_diff_hunk",
+                                "sha256": digest(f"+{i}"),
+                                "text": f"+{i}",
+                            }
+                        ],
+                        "missing": [],
+                        "matches": [],
+                        "prior_matches": [],
+                        "prior_matches_total": 0,
+                        "prior_state": "not_supplied",
+                    }
+                    for i, c in enumerate(comments[:4])
+                ],
+                ctx,
+                provider_big,
+            ).state_bytes,
+            0,
+        )

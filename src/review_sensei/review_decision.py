@@ -276,24 +276,6 @@ def _packets(
     )
 
 
-def _shares_authenticated_evidence(batch: Sequence[Mapping[str, Any]]) -> bool:
-    """Return True when every candidate in a multi-candidate batch shares >=1 hunk."""
-    if len(batch) < 2:
-        return False
-    hashes = Counter(
-        (packet["original"]["path"], e["sha256"])
-        for packet in batch
-        for e in packet["evidence"]
-    )
-    return all(
-        any(
-            hashes[packet["original"]["path"], e["sha256"]] > 1
-            for e in packet["evidence"]
-        )
-        for packet in batch
-    )
-
-
 def _unique_evidence_bytes(batch: Sequence[Mapping[str, Any]]) -> int:
     seen: dict[tuple[str, str], str] = {}
     for packet in batch:
@@ -417,12 +399,6 @@ def _plan_request(
         return None, DecisionReason.PACKET
     state = _decision_state(batch, context)
     state_bytes = len(state.encode("utf-8"))
-    if (
-        len(batch) > 1
-        and state_bytes > MAX_PACKET_BYTES
-        and not _shares_authenticated_evidence(batch)
-    ):
-        return None, DecisionReason.PACKET
     if state_bytes > route_limit:
         return None, DecisionReason.PACKET
     questions = tuple(
@@ -1233,6 +1209,7 @@ def run_decisions(
         )
     verification_start = work.calls
     verification_did_not_fit = 0
+    verification_deadline_held = 0
     verification_budget_held = 0
     prompt_context = build_verification_prompt_context(context)
     prompt_cap = min(request.limits.max_prompt_bytes, tracker.budget.max_prompt_bytes)
@@ -1249,6 +1226,8 @@ def run_decisions(
             apply_verification_hold(item, records)
             if item.reason is DecisionReason.PACKET:
                 verification_did_not_fit += 1
+            elif item.reason is DecisionReason.DEADLINE:
+                verification_deadline_held += 1
             else:
                 verification_budget_held += 1
         else:
@@ -1379,6 +1358,11 @@ def run_decisions(
         summary += (
             f" Complete verification evidence did not fit for "
             f"{verification_did_not_fit} candidate(s)."
+        )
+    if verification_deadline_held:
+        summary += (
+            f" Remaining verification deadline expired before checking "
+            f"{verification_deadline_held} candidate(s)."
         )
     if verification_budget_held:
         summary += (
