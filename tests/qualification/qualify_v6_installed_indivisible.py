@@ -152,6 +152,43 @@ def response(fp):
     }
 
 
+def verify_installation(result, pins):
+    try:
+        matches = (
+            result["pid"] != os.getpid()
+            and len(result["imports"]) == 2
+            and all(
+                Path(m).resolve().is_relative_to(Path(sys.prefix).resolve())
+                for m in result["imports"]
+            )
+            and {k: v["sha256"] for k, v in result["artifacts"].items()} == pins
+        )
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise Blocked("invalid installed candidate evidence") from exc
+    if not matches:
+        raise Blocked("expected the pinned installation in a separate process")
+
+
+def replay_reaction(before, after, comment_id):
+    # Read the actual creation from the host log, independently of ID allocation.
+    previous = before["reaction_log"]
+    current = after["reaction_log"]
+    require(
+        len(current) == len(previous) + 2 and current[: len(previous)] == previous,
+        "unexpected replay reaction history",
+    )
+    created, removed = current[-2:]
+    require(
+        len(created) == 4
+        and created[:3] == ["POST", "issues", comment_id]
+        and type(created[3]) is int
+        and created[3] > 0
+        and removed == ["DELETE", "issues", comment_id, created[3]],
+        "replay did not remove its own reaction",
+    )
+    return created[3]
+
+
 def execute(case, base, head, comment, scenario, run_id):
     from tests.qualification.v6_qualification_transport import run_installed
 
@@ -169,17 +206,7 @@ def execute(case, base, head, comment, scenario, run_id):
         issue_comment=comment,
         scenario=scenario,
     )
-    require(
-        result["pid"] != os.getpid()
-        and len(result["imports"]) == 2
-        and all(
-            Path(m).resolve().is_relative_to(Path(sys.prefix).resolve())
-            for m in result["imports"]
-        )
-        and {k: v["sha256"] for k, v in result["artifacts"].items()}
-        == case.candidate_archives,
-        "not a separate installed candidate job",
-    )
+    verify_installation(result, case.candidate_archives)
     infer = [e for e in result["events"] if e["kind"].startswith("infer")]
     require(
         len(infer) == result["outcome"]["model_calls_started"],
@@ -283,15 +310,14 @@ def assess(case, base, head, blobs, fp, thread, large):
             "replayed durable effect",
         )
         events = again["events"]
-        reaction_id = run["pr"]["_next_id"]
+        reaction_id = replay_reaction(run["pr"], again["pr"], comment["id"])
         path = f"/repos/octo/repo/issues/comments/{comment['id']}/reactions"
         require(
             [(e["kind"], e["method"], e["path"], e["status"]) for e in events]
             == [
                 ("other", "POST", path, 201),
                 ("other", "DELETE", f"{path}/{reaction_id}", 204),
-            ]
-            and again["pr"]["_next_id"] == reaction_id + 1,
+            ],
             "unexpected replay reactions or publication",
         )
     return {
@@ -329,6 +355,14 @@ def assess(case, base, head, blobs, fp, thread, large):
     }
 
 
+def check_subject(case, base, head):
+    require(
+        case.git("rev-parse", "HEAD", "HEAD^").splitlines() == [head, base]
+        and not case.git("status", "--porcelain=v1", "--untracked-files=all"),
+        "the synthetic Git subject changed",
+    )
+
+
 def qualify(source, pins):
     from tests.qualification.qualify_v6_installed_finding_lifecycle import (
         InstalledHumanFinding,
@@ -356,12 +390,13 @@ def qualify(source, pins):
         reports = []
         for large, dest in enumerate(dirs):
             require(
-                (dest / "host.json").read_bytes() == original
-                and case.git("rev-parse", "HEAD") == head,
-                "test arms did not start from the same seeded head and persisted state",
+                (dest / "host.json").read_bytes() == original,
+                "test arm did not start from the same persisted state",
             )
             case.state = dest
+            check_subject(case, base, head)
             reports.append(assess(case, base, head, blobs, fp, thread, bool(large)))
+            check_subject(case, base, head)
         require((seed_dir / "host.json").read_bytes() == original, "seed state changed")
         subject = {
             "base": base,
@@ -403,6 +438,8 @@ def main():
                     "--untracked-files=all",
                     "--",
                     "tests",
+                    "src",
+                    "packages/python/review-sensei-github/src",
                 ],
                 stderr=subprocess.PIPE,
             )
@@ -410,7 +447,7 @@ def main():
             raise Blocked("cannot verify the qualification source checkout") from exc
         if dirty:
             raise Blocked(
-                "qualification requires tests from a clean exact source checkout"
+                "qualification requires clean test helpers and package source roots"
             )
         subject, small, joint = qualify(args.source, pins)
     except (Blocked, ImportError, FileNotFoundError) as exc:

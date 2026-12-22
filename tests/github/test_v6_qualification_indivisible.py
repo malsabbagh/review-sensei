@@ -4,8 +4,10 @@ import copy
 import io
 import json
 import subprocess
+import sys
 import unittest
 from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 from tests.qualification import qualify_v6_installed_indivisible as proof
@@ -67,6 +69,36 @@ class IndivisibleControls(unittest.TestCase):
         before = proof.durable(pr)
         pr["reactions"][0]["id"] = 2
         self.assertNotEqual(before, proof.durable(pr))
+
+    def test_unverified_job_installation_is_blocked(self):
+        job = {
+            "pid": 123456789,
+            "imports": [sys.prefix, sys.prefix],
+            "artifacts": {"core": {"sha256": "a"}, "hosted": {"sha256": "b"}},
+        }
+        pins = {"core": "a", "hosted": "b"}
+        proof.verify_installation(job, pins)
+        for changed in (
+            dict(job, artifacts={}),
+            dict(job, imports=[sys.prefix]),
+            dict(
+                job,
+                imports=[sys.prefix, Path(sys.prefix).resolve().parent / "outside.py"],
+            ),
+            dict(job, artifacts={"core": {}}),
+        ):
+            with self.subTest(changed=changed), self.assertRaises(proof.Blocked):
+                proof.verify_installation(changed, pins)
+
+    def test_replay_uses_the_recorded_reaction_id(self):
+        before = {"reaction_log": []}
+        after = {
+            "reaction_log": [["POST", "issues", 12, 43], ["DELETE", "issues", 12, 43]]
+        }
+        self.assertEqual(proof.replay_reaction(before, after, 12), 43)
+        after["reaction_log"][-1][-1] = 42
+        with self.assertRaisesRegex(ValueError, "its own reaction"):
+            proof.replay_reaction(before, after, 12)
 
     def test_source_read_failure_blocks_before_execution(self):
         argv = [
