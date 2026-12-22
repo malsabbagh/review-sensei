@@ -177,6 +177,13 @@ class NamedApprovalTests(unittest.TestCase):
         api.on_get = change_peers
         self.held(api, "peer_listing_changed")
 
+    def test_malformed_peer_metadata_cannot_authorize(self):
+        api = API()
+        api.peers = [dict(api.pr, base={"repo": {"id": float(gate.REPOS[REPO])}})]
+        self.held(api, "peer_base_mismatch")
+        api.peers = [api.pr, dict(api.pr, number=8, id=88, head={"sha": "broken"})]
+        self.held(api, "invalid_peer_subject")
+
     def test_change_to_wrong_app_wrong_sha_or_nonpass_holds(self):
         for attr, value in (
             ("app", {"id": 7}),

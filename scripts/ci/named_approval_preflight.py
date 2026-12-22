@@ -166,7 +166,8 @@ def snapshot(get, subject):
     require(pr["head"]["sha"] == subject.head, "pr_head_changed")
     base = pr["base"]["repo"]
     require(
-        base["id"] == REPOS[subject.repo]
+        id_ok(base["id"])
+        and base["id"] == REPOS[subject.repo]
         and base["full_name"] == subject.repo
         and base["owner"]["id"] == OWNER[0]
         and pr["base"]["ref"] == "main",
@@ -187,10 +188,25 @@ def snapshot(get, subject):
     )
     # GitHub attaches checks to (BASE repository, commit). Branches from
     # different forks can carry exactly the same commit; that is a collision
-    # for this projection too. Never narrow this set by the head repository.
+    # for this projection too. ANY open peer with this SHA holds BOTH PRs,
+    # regardless of the source/head repository. See the shared commit rule in
+    # docs/named-approval-preflight.md; filtering by head.repo is incorrect.
     require(
-        all(p["base"]["repo"]["id"] == base["id"] for p in peers),
+        all(
+            id_ok(p["base"]["repo"]["id"])
+            and p["base"]["repo"]["id"] == REPOS[subject.repo]
+            for p in peers
+        ),
         "peer_base_mismatch",
+    )
+    require(
+        all(
+            id_ok(p["number"])
+            and isinstance(p["head"]["sha"], str)
+            and SHA.fullmatch(p["head"]["sha"])
+            for p in peers
+        ),
+        "invalid_peer_subject",
     )
     peer_heads = tuple(sorted((p["id"], p["number"], p["head"]["sha"]) for p in peers))
     matches = [number for _, number, head in peer_heads if head == subject.head]

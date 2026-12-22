@@ -9,6 +9,17 @@
 
 The decision binds numeric repository, owner, App and bot IDs, not simply display names. It requires an open non-draft PR targeting `main`, an independently successful original `ReviewSensei` check from App 4619866, current actionable verdicts from the named accounts, and no other open PR sharing the head. The preflight reads the metadata twice, compares the full open-PR ID/head inventory, and checks the target head once more. Peers must target the same **base repository**, but their source branches can be in different forks: a commit check on the base repo does not distinguish those forks. Per reviewer, we take the most recently submitted decisive native review across commits and require it to approve this head; conflicting verdicts with the same submission time hold. A permission error, incomplete pagination, dismissal, stale review, ambiguous check or moving input holds. Output contains IDs, not PR content. Regular CI and GitHub's code-owner/fresh-review rules remain separate requirements.
 
+### Shared commit rule (intentional hold)
+
+Within one **base repository**, if **any** other open PR has the same head commit as the target, the decision must be `hold: missing_or_shared_head`, **regardless of the source/head repository, author, branch, or draft status**. Hold both PRs even when each has the right named approvals. This is not a finding that either change is incorrect. It means a commit-only status would be ambiguous. Do not filter peers by `head.repo` to turn that hold green.
+
+| Target PR | Another PR | Shared-head gate |
+|---|---|---|
+| Only open PR with this SHA | None | Continue to its named reviews |
+| Base repo A, SHA X | Open in base repo A, SHA X, **another fork** | Hold |
+| Base repo A, SHA X | Open in base repo A, SHA Y | Continue |
+| Base repo A, SHA X | Open in **another base repository**, SHA X | Outside A's commit-check scope |
+
 ## Run a read-only observation
 
 Pick an open PR, copy its exact head, and run from a trusted checkout:
