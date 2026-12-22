@@ -1503,11 +1503,13 @@ export class GitHubV6ProviderAdapter implements V6ProviderAdapter {
         source.author.toLowerCase() !== claims.actor.toLowerCase() ||
         typeof source.body !== "string") return false;
     if (new TextEncoder().encode(source.body).length > 4096) return false;
-    const handle = /^@(?:[rR][eE][vV][iI][eE][wW][sS][eE][nN][sS][eE][iI]|sensei)[ \t]+/.exec(source.body);
-    if (handle === null) return false;
-    const fullReview = /^(?:review|re[ \t-]?scan)(?:[ \t]+commit[ \t]+([a-fA-F0-9]{7,40}))?[ \t\r\n]*$/i
-      .exec(source.body.slice(handle[0].length));
-    if (fullReview === null || (fullReview[1] && !headSha.startsWith(fullReview[1].toLowerCase()))) return false;
+    const fullReview = /^(@reviewsensei|@sensei)[ \t]+(?:review|rescan|re-scan|re[ \t]scan)(?:[ \t]+commit[ \t]+([a-fA-F0-9]{7,40}))?[ \t\r\n]*$/i
+      .exec(source.body);
+    if (fullReview === null) return false;
+    const [, handle, commit] = fullReview;
+    // The legacy handle is lowercase; the canonical handle is ASCII case-insensitive.
+    if (handle.toLowerCase() === "@sensei" && handle !== "@sensei") return false;
+    if (commit && !headSha.startsWith(commit.toLowerCase())) return false;
     const permission = await this.github.actorRepositoryPermission(
       claims.repository, token, claims.actor_id, source.author,
     );

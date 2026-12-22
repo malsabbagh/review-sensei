@@ -20,9 +20,9 @@ from review_sensei_github.trigger import (
     choose_head_sha,
     comment_mentions_sensei,
     extract_requested_commit,
+    issue_comment_requests_full_review,
     issue_comment_requests_remaining,
     issue_comment_requests_rescan,
-    issue_comment_requests_review,
     resolve_issue_comment,
     resolve_pull_request_event,
     resolve_review_comment_event,
@@ -476,7 +476,8 @@ class GitHubTriggerTests(unittest.TestCase):
         for body, action in [*cases["cases"], *padded_cases]:
             with self.subTest(body=body[:80], action=action):
                 self.assertEqual(
-                    issue_comment_requests_review(body), action in {"review", "rescan"}
+                    issue_comment_requests_full_review(body),
+                    action in {"review", "rescan"},
                 )
                 self.assertEqual(
                     issue_comment_requests_rescan(body), action == "rescan"
@@ -498,9 +499,10 @@ class GitHubTriggerTests(unittest.TestCase):
         for oversized in (
             "@reviewsensei" + "\t" * 4096 + "review",
             "@reviewsensei review remaining".ljust(4097),
+            "@reviewsensei review".ljust(65_536),
         ):
             with self.subTest(size=len(oversized)):
-                self.assertFalse(issue_comment_requests_review(oversized))
+                self.assertFalse(issue_comment_requests_full_review(oversized))
                 self.assertFalse(issue_comment_requests_remaining(oversized))
                 with self.assertRaisesRegex(ValueError, "exceeds 4096 UTF-8 bytes"):
                     resolve_issue_comment(oversized, _pull())
@@ -509,9 +511,10 @@ class GitHubTriggerTests(unittest.TestCase):
             "@reviewsensei review".ljust(4096) + " status",
             "Discussion ".ljust(4096, "x") + " @reviewsensei review",
             "@reviewsensei re  scan".ljust(4097),
+            "@reviewsensei review".ljust(65_537),
         ):
             with self.subTest(size=len(discussion.encode("utf-8"))):
-                self.assertFalse(issue_comment_requests_review(discussion))
+                self.assertFalse(issue_comment_requests_full_review(discussion))
                 self.assertEqual(
                     resolve_issue_comment(discussion, _pull()).operation, "reply"
                 )
@@ -531,7 +534,7 @@ class GitHubTriggerTests(unittest.TestCase):
             "@reviewsensei review accept-coverage-uncertainty --reason verified",
         ):
             with self.subTest(body=body):
-                self.assertFalse(issue_comment_requests_review(body))
+                self.assertFalse(issue_comment_requests_full_review(body))
                 self.assertEqual(
                     resolve_issue_comment(body, _pull()).operation, "command"
                 )

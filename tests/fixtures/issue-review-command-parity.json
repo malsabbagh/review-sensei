@@ -13,6 +13,7 @@
     ["@ReviewSensei Re\tScAn COMMIT ABCDEF0", "rescan"],
     ["@sensei re-scan commit ABCDEF0", "rescan"],
     ["@reviewsensei review remaining", "remaining"],
+    ["@reviewsensei review remaining\nExtra prose", "reply"],
     ["@reviewsensei review status", "command"],
     ["@SENSEI review", "reply"],
     [" @reviewsensei review", "reply"],

@@ -15,11 +15,12 @@ _GIT_SHA_FULL = re.compile(r"^[a-f0-9]{40}$")
 _GIT_SHA_PREFIX = re.compile(r"^[a-f0-9]{7,39}$")
 _GIT_REF = re.compile(r"^[A-Za-z0-9._/-]+$")
 _COMMAND_BODY_LIMIT = 4096
+_GITHUB_COMMENT_BODY_LIMIT = 65_536
 # Setup recognizes the explicit start anchor when inspecting local overrides.
 _ANALYSIS_COMMAND = re.compile(
     r"\A(?:@sensei|(?ai:@reviewsensei))[ \t]+"
-    r"(?ai:review(?:[ \t]+(?P<remaining>remaining))?|(?P<rescan>re[ \t-]?scan))"
-    r"(?:[ \t]+(?ai:commit)[ \t]+(?P<commit>[a-fA-F0-9]{7,40}))?[ \t\r\n]*"
+    r"(?ai:review(?:[ \t]+(?P<remaining>remaining))?|(?P<rescan>rescan|re-scan|re[ \t]scan))"
+    r"(?:[ \t]+(?ai:commit)[ \t]+(?P<commit>[a-fA-F0-9]{7,40}))?[ \t\r\n]*\Z"
 )
 _COMMIT_SHA = re.compile(r"\bcommit\s+([a-f0-9]{7,40})\b", re.IGNORECASE)
 _REVIEWSENSEI_MENTION = re.compile(r"(?:^|\s)(?ai:@reviewsensei)(?:$|\s|[.,!?])")
@@ -92,7 +93,7 @@ def _match_analysis_comment(body: str) -> re.Match[str] | None:
     return None
 
 
-def issue_comment_requests_review(body: str) -> bool:
+def issue_comment_requests_full_review(body: str) -> bool:
     """Recognize a standalone request for full review, including rescan aliases."""
 
     match = _match_analysis_comment(body)
@@ -240,7 +241,8 @@ def _resolution_from_pull(
 def _reject_oversized_analysis_comment(body: str) -> None:
     """Keep the size error for standalone commands without matching a large body."""
 
-    if not body.isascii():
+    # This diagnostic only classifies ASCII within the GitHub source-body ceiling.
+    if len(body) > _GITHUB_COMMENT_BODY_LIMIT or not body.isascii():
         return
 
     # Discard only permitted trailing padding. Keep up to two separators

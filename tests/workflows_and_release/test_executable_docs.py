@@ -511,9 +511,9 @@ class DocumentedV6SkillTests(unittest.TestCase):
 
     def test_comment_examples_route_to_current_v6_operations(self):
         from review_sensei_github.trigger import (
+            issue_comment_requests_full_review,
             issue_comment_requests_remaining,
             issue_comment_requests_rescan,
-            issue_comment_requests_review,
             resolve_issue_comment,
         )
         from review_sensei_github.v6_reassessment_target import V6ReassessmentTarget
@@ -556,7 +556,7 @@ class DocumentedV6SkillTests(unittest.TestCase):
                 self.assertEqual((route.operation, route.head_sha), (operation, head))
                 self.assertEqual(
                     (
-                        issue_comment_requests_review(comment),
+                        issue_comment_requests_full_review(comment),
                         issue_comment_requests_rescan(comment),
                         issue_comment_requests_remaining(comment),
                     ),
