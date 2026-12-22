@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 from contextlib import redirect_stdout
@@ -55,6 +56,38 @@ def observe(event, args):
     raise Early(kind)
 
 
+def mixed_action_rejection(exc, action):
+    """Distinguish an input refusal from an unrelated failure mentioning an action."""
+    words = re.findall(r"[a-z0-9]+", str(exc).casefold())
+    message = " ".join(words)
+    scope = re.search(r"\bissue comments?\b", message)
+    refusal = re.search(
+        r"\b(?:invalid|unsupported|unexpected|incompatible|must|requires?|only|expected|"
+        r"cannot|reject(?:s|ed)?|disallow(?:s|ed)?|not (?:valid|allowed|supported|permitted))\b",
+        message,
+    )
+    return bool(
+        scope
+        and refusal
+        and action.casefold() in words
+        and ("action" in words or "created" in words)
+    )
+
+
+def check_diagnostic_controls():
+    for message, expected in (
+        ("issue_comment: unsupported event_action='closed'", True),
+        ("For an issue-comment only 'created' is permitted; got 'closed'.", True),
+        ("an action already created an unrelated object", False),
+        ("issue_comment: invalid action 'opened'", False),
+        ("invalid action: closed", False),
+        ("issue_comment: socket closed during lookup", False),
+        ("issue comment: unsupported action 'unclosed'", False),
+    ):
+        if mixed_action_rejection(ValueError(message), "closed") is not expected:
+            raise Blocked("mixed-action diagnostic control did not qualify")
+
+
 def invalid(entry, common, remote, action):
     global ACTIVE
     seen, rejected = [], False
@@ -70,10 +103,7 @@ def invalid(entry, common, remote, action):
         except Early:
             pass
         except (TypeError, ValueError) as exc:
-            message = str(exc).lower().replace("_", " ")
-            rejected = "action" in message and any(
-                k in message for k in ("comment", action, "created", "event action")
-            )
+            rejected = mixed_action_rejection(exc, action)
     finally:
         ACTIVE = None
     if seen:
@@ -87,6 +117,7 @@ def invalid(entry, common, remote, action):
 
 
 def run(source, core, hosted, explicit_created=False):
+    check_diagnostic_controls()
     if hashlib.sha256(OLD.read_bytes()).hexdigest() != OLD_SHA:
         raise Blocked("existing oracle bytes do not match")
     sys.path.insert(0, str(ROOT))
@@ -155,6 +186,21 @@ def run(source, core, hosted, explicit_created=False):
                 raise ValueError(
                     f"valid {label} lacks the matching native review"
                 ) from None
+        # The original frozen observer verifies the real permission denial. Also
+        # prove the simulated remote retained no files at unexpected locations.
+        denied = c.state / "read-only-no-writes"
+        try:
+            run_installed(
+                **common,
+                state_dir=denied,
+                issue_comment={**COMMENT, "permission": "read"},
+            )
+        except subprocess.CalledProcessError:
+            pass
+        else:
+            raise ValueError("read-only comment unexpectedly completed")
+        if denied.exists() and any(denied.iterdir()):
+            raise ValueError("read-only planner left files in the synthetic remote")
     finally:
         with redirect_stdout(io.StringIO()):
             c.doCleanups()
