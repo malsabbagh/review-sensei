@@ -10,6 +10,13 @@ the keyed operation and independent candidate materialization. Neither
 a proposal nor a verification result can authorize a branch update or
 native review. Ordinary review needs no coding runtime.
 
+### PR repair admission
+
+The [read-only admission adapter](autofix-admission.md) reconstructs the
+native v6 review and exact active finding. The core receives frozen scope,
+live evidence identities and role configuration. It derives the request
+key without an SDK, a GitHub token or a dependency on CodeSensei.
+
 ## v6 GitHub review inputs
 
 The batch plan partitions reviewable hunks and fragments into provider batches.
