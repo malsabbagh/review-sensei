@@ -3,11 +3,84 @@
 import io
 import json
 import re
+import sys
 from functools import partial
 from unittest.mock import patch
 
+from review_sensei_github import v6_reply_reassessment
+
 from review_sensei.providers.decision import OllamaDecisionProvider
 from review_sensei.providers.ollama import OllamaProvider
+
+_REASSESSMENT_FIELDS = frozenset(
+    {
+        "head_sha",
+        "base_sha",
+        "pending_findings",
+        "human_reply",
+        "current_file_diffs",
+    }
+)
+
+
+class _SerializedFinding:
+    """Adapt one packet finding to the producer's renderer interface."""
+
+    __slots__ = ("_payload",)
+
+    def __init__(self, payload):
+        self._payload = payload
+
+    def to_dict(self):
+        return dict(self._payload)
+
+
+def _reassessment_packet(text):
+    """Return the packet only when ``text`` is exactly one producer prompt."""
+    payload = text.rsplit("\n", 1)[-1]
+    try:
+        packet = json.loads(payload)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(packet, dict) or not _REASSESSMENT_FIELDS <= set(packet):
+        return None
+    if (
+        not isinstance(packet["head_sha"], str)
+        or not (packet["base_sha"] is None or isinstance(packet["base_sha"], str))
+        or not isinstance(packet["pending_findings"], list)
+        or any(not isinstance(item, dict) for item in packet["pending_findings"])
+        or not isinstance(packet["human_reply"], str)
+        or not isinstance(packet["current_file_diffs"], dict)
+        or any(
+            not isinstance(path, str) or not isinstance(patch, str)
+            for path, patch in packet["current_file_diffs"].items()
+        )
+    ):
+        return None
+    rendered = v6_reply_reassessment._render_reassessment_prompt(
+        head_sha=packet["head_sha"],
+        base_sha=packet["base_sha"],
+        pending=[_SerializedFinding(item) for item in packet["pending_findings"]],
+        human_reply=packet["human_reply"],
+        file_diffs=packet["current_file_diffs"],
+        # Framing validation only; the producer enforces the tracker budget.
+        max_prompt_bytes=sys.maxsize,
+    )
+    return packet if text == rendered else None
+
+
+def _parse_reassessment(prompt):
+    """Return the packet when ``prompt`` carries the producer's real framing."""
+    text = prompt.rstrip()
+    packet = _reassessment_packet(text)
+    if packet is not None:
+        return packet
+    correction = v6_reply_reassessment._JSON_CORRECTION
+    if text.endswith(correction):
+        primary = text[: -len(correction)]
+        if primary.endswith("\n\n"):
+            return _reassessment_packet(primary[:-2].rstrip())
+    return None
 
 
 def install(stack, scenario, events):
@@ -20,7 +93,25 @@ def install(stack, scenario, events):
         prompt = query["prompt"]
         event = {"model": query["model"]}
         marker = "<untrusted-candidate-findings>\n"
-        if marker in prompt:
+        reassessment = _parse_reassessment(prompt)
+        if reassessment is not None:
+            event.update(
+                kind="infer_reassessment",
+                packet={
+                    "head_sha": reassessment["head_sha"],
+                    "base_sha": reassessment["base_sha"],
+                    "current_file_diffs": reassessment["current_file_diffs"],
+                },
+            )
+            result = scenario.get("reassessment_response")
+            if result is None:
+                # The real producer replies with {reply_body, assessments}; an
+                # empty assessment list leaves every pending finding open.
+                result = {
+                    "reply_body": "No synthetic reassessment reply configured.",
+                    "assessments": [],
+                }
+        elif marker in prompt:
             packet = json.loads(prompt.split(marker)[1].split("\n</untrusted-")[0])
             answers = []
             candidates = packet["candidates"]
