@@ -936,7 +936,7 @@ class DocumentedV6SkillTests(unittest.TestCase):
                     [],
                     [],
                     [],
-                    "refresh_or_verify_if_authorized",
+                    "invalidate_stale_approval",
                 ),
                 "pr-lost-response.json": (
                     "missing",
@@ -1035,6 +1035,8 @@ class DocumentedV6SkillTests(unittest.TestCase):
                     self.assertEqual(out["open_blocking"], exp_blocking)
                     self.assertEqual(out["pending_text_files"], exp_pending)
                     self.assertEqual(out["next_safe_action"], exp_next_action)
+                    if filename == "pr-stale-approval.json":
+                        self.assertTrue(out["stale_approval"])
                     if filename == "pr-lost-response.json":
                         self.assertEqual(
                             out["hold"], "ambiguous_write_outcome:result_persistence"
@@ -1054,6 +1056,47 @@ class DocumentedV6SkillTests(unittest.TestCase):
                         self.assertEqual(
                             out["unsupported_operation"], "review remaining"
                         )
+
+            # Mixed authoritative + non-authoritative checks on the same head must be surfaced.
+            mixed = json.loads(
+                (skill / "assets" / "pr-wrong-app.json").read_text(encoding="utf-8")
+            )
+            mixed_head = mixed["pull_request"]["head"]["sha"]
+            mixed["check_runs"].append(
+                {
+                    "id": 5999,
+                    "name": "ReviewSensei",
+                    "head_sha": mixed_head,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "title": "No required fixes",
+                    "app_slug": "reviewsensei",
+                }
+            )
+            mixed_path = base / "pr-mixed-app.json"
+            mixed_path.write_text(json.dumps(mixed), encoding="utf-8")
+            mixed_argv = [
+                part.replace(
+                    ".agents/skills/github-reviewsensei/assets/pr-blocked-defect.json",
+                    str(mixed_path),
+                )
+                for part in triage_argv
+            ]
+            mixed_proc = subprocess.run(
+                mixed_argv,
+                cwd=project,
+                env=triage_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(mixed_proc.returncode, 0, mixed_proc.stderr)
+            mixed_out = json.loads(mixed_proc.stdout)
+            self.assertEqual(mixed_out["exact_head_check"], "success")
+            self.assertEqual(mixed_out["non_authoritative_checks"], ["other-app"])
+            self.assertEqual(
+                mixed_out["next_safe_action"], "reconcile_non_authoritative_app"
+            )
 
             self.assertFalse(
                 write_log.exists(),

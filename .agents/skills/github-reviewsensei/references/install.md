@@ -97,8 +97,28 @@ if ! diff -ru "$tmp/base/$skill_rel" "$dest" >/dev/null; then
   exit 2
 fi
 
+dest="${dest%/}"
+backup_dir="${backup_dir%/}"
+case "$dest" in
+  */skills/github-reviewsensei) ;;
+  *) echo "Refusing unexpected destination: $dest" >&2; exit 2 ;;
+esac
+case "$dest" in
+  */../*|*/..) echo "Refusing unsafe destination: $dest" >&2; exit 2 ;;
+esac
+case "$backup_dir" in
+  ""|/|*/../*|*/..) echo "Refusing unsafe backup directory: $backup_dir" >&2; exit 2 ;;
+esac
+test -n "$baseline_rev"
 mkdir -p "$backup_dir"
 backup="$backup_dir/github-reviewsensei.$baseline_rev"
+case "$backup" in
+  "$backup_dir"/*) ;;
+  *) echo "Refusing unexpected backup path: $backup" >&2; exit 2 ;;
+esac
+case "$backup" in
+  "$dest"|"$dest"/*) echo "Refusing backup path inside destination: $backup" >&2; exit 2 ;;
+esac
 rm -rf "$backup"
 mv "$dest" "$backup"
 cp -R "$tmp/new/$skill_rel" "$dest"
@@ -135,6 +155,14 @@ if ! diff -ru "$tmp/base/$skill_rel" "$dest" >/dev/null; then
   exit 2
 fi
 
+dest="${dest%/}"
+case "$dest" in
+  */skills/github-reviewsensei) ;;
+  *) echo "Refusing to remove unexpected destination: $dest" >&2; exit 2 ;;
+esac
+case "$dest" in
+  */../*|*/..) echo "Refusing to remove unsafe destination: $dest" >&2; exit 2 ;;
+esac
 rm -rf "$dest"
 test ! -e "$dest"
 echo "Removed $dest"

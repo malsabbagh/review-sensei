@@ -58,6 +58,14 @@ approvals = [
     r for r in rec["reviews"]
     if r["state"] == "APPROVED" and r["commit_id"] == head and r.get("author_app") == "reviewsensei"
 ]
+stale_checks = [
+    c for c in rec["check_runs"]
+    if c["name"] == "ReviewSensei" and c["head_sha"] != head and c.get("app_slug") == "reviewsensei"
+]
+stale_approvals = [
+    r for r in rec["reviews"]
+    if r["state"] == "APPROVED" and r["commit_id"] != head and r.get("author_app") == "reviewsensei"
+]
 active = [r for r in rec["workflow_runs"] if r["status"] in ("queued", "in_progress")]
 caller = rec.get("caller", {})
 requested_op = rec.get("requested_operation")
@@ -73,6 +81,8 @@ elif active:
     next_action = "wait_active_run"
 elif non_auth_checks and not checks:
     next_action = "reject_non_authoritative_app"
+elif non_auth_checks:
+    next_action = "reconcile_non_authoritative_app"
 elif unsupported_op:
     next_action = "stop_incompatible_caller"
 elif checkpoint and checkpoint.get("complete") and checkpoint.get("delivery_status") == "throttled":
@@ -85,6 +95,8 @@ elif rec.get("open_blocking"):
     next_action = "report_blocking_findings"
 elif rec.get("pending_text_files"):
     next_action = "review_remaining_if_authorized"
+elif (stale_checks or stale_approvals) and not checks and not approvals:
+    next_action = "invalidate_stale_approval"
 else:
     next_action = "refresh_or_verify_if_authorized"
 print(json.dumps({
@@ -93,6 +105,7 @@ print(json.dumps({
     "exact_head_check": checks[0]["conclusion"] if checks else "missing",
     "non_authoritative_checks": non_auth_checks,
     "exact_head_approval": bool(approvals),
+    "stale_approval": bool(stale_checks or stale_approvals),
     "active_runs": [r["id"] for r in active],
     "hold": rec.get("hold"),
     "pending_text_files": rec.get("pending_text_files", []),
@@ -109,7 +122,7 @@ Expected results across all 10 triage cases:
 - `pr-blocked-defect.json`: `exact_head_check: "failure"`, `exact_head_approval: false`, `open_blocking: ["RS-ABC123"]`, `next_safe_action: "report_blocking_findings"`.
 - `pr-missing-coverage.json`: `exact_head_check: "action_required"`, `pending_text_files: ["src/parser.py"]`, `next_safe_action: "review_remaining_if_authorized"`.
 - `pr-active-writer.json`: `active_runs: [9001]`, `next_safe_action: "wait_active_run"`.
-- `pr-stale-approval.json`: `exact_head_check: "missing"`, `exact_head_approval: false`, `next_safe_action: "refresh_or_verify_if_authorized"`.
+- `pr-stale-approval.json`: `exact_head_check: "missing"`, `exact_head_approval: false`, `stale_approval: true`, `next_safe_action: "invalidate_stale_approval"`.
 - `pr-lost-response.json`: `hold: "ambiguous_write_outcome:result_persistence"`, `next_safe_action: "reconcile_readback"`.
 - `pr-wrong-app.json`: `exact_head_check: "missing"`, `non_authoritative_checks: ["other-app"]`, `exact_head_approval: false`, `next_safe_action: "reject_non_authoritative_app"`.
 - `pr-head-change.json`: `head_changed: true`, `exact_head_check: "missing"`, `exact_head_approval: false`, `next_safe_action: "refresh_evidence"`.
