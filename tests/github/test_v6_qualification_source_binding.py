@@ -5,8 +5,10 @@ import io
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from zipfile import ZipFile
 
+from tests.qualification import qualify_v6_installed_candidate as candidate_runner
 from tests.qualification.qualify_v6_installed_candidate import main as qualify_installed
 from tests.qualification.v6_qualification_transport import (
     _git,
@@ -63,7 +65,11 @@ class V6QualificationSourceBinding(unittest.TestCase):
             )
 
     def test_ledger_qualifications_cannot_claim_a_historical_contract(self):
-        for scope in ("--finding-lifecycle-only", "--cold-write-recovery-only"):
+        for scope in (
+            "--finding-lifecycle-only",
+            "--cold-write-recovery-only",
+            "--changed-head-only",
+        ):
             with self.subTest(scope=scope):
                 message = io.StringIO()
                 with (
@@ -85,6 +91,56 @@ class V6QualificationSourceBinding(unittest.TestCase):
                     )
                 self.assertEqual(caught.exception.code, 2)
                 self.assertIn("requires --check-contract ledger", message.getvalue())
+
+    def test_changed_head_contract_comes_from_source_not_missing_output_or_history(
+        self,
+    ):
+        def packed(sha, scope=None, profile="ledger", repo=None):
+            return candidate_runner._expects_packed_head(
+                sha, check_contract=profile, scope=scope, repo=repo or self.repo
+            )
+
+        self.assertTrue(
+            packed(self.sha), "a repository without pre-#722 history is not legacy"
+        )
+        for documented in candidate_runner.PRE_PACKED_LEDGER_CANDIDATES:
+            with self.subTest(documented=documented):
+                self.assertFalse(packed(documented))
+        with patch.object(candidate_runner, "LAST_PRE_PACKED_MAIN", self.sha):
+            self.assertFalse(
+                packed(self.sha), "positively identified historical ledger"
+            )
+            self.assertTrue(
+                packed(self.sha, "changed-head-only"),
+                "the expressly selected modern check cannot downgrade",
+            )
+            _git(
+                self.repo,
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=f@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "After checkpoint",
+            )
+            after = _git(self.repo, "rev-parse", "HEAD").decode().strip()
+            self.assertTrue(packed(after))
+            self.assertFalse(packed(after, profile="release-0.9.1"))
+            shallow = (
+                Path(self.enterContext(tempfile.TemporaryDirectory())) / "readback"
+            )
+            _git(self.repo, "clone", "--depth=1", self.repo.as_uri(), str(shallow))
+            self.assertEqual(
+                _git(shallow, "rev-parse", "--is-shallow-repository").strip(), b"true"
+            )
+            self.assertTrue(
+                packed(after, repo=shallow),
+                "missing ancestor cannot waive modern evidence",
+            )
 
     def test_all_runtime_members_must_match_the_immutable_commit(self):
         base = {self.leaf: self.body, self.meta: b"test metadata"}

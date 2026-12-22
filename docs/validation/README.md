@@ -11,6 +11,8 @@ or reinterpret local candidate bytes as published wheels with the same version.
   offline installed matrix and comparison with core 0.8.8 and 0.9.0.
 - [Installed v6 source and channel comparison](v6-installed-acceptance-2026-12-02.md): immutable wheel identities,
   original thread and approval IDs, repeated-check results, and the live canary still needed.
+- [Installed changed-head carried intent](v6-installed-changed-head.md): current
+  source-bound qualification and same-event replay with fixture transports.
 - [Signed v6 0.9.1 PR replay](v6-0.9.1-pr-replay.md) records exact-head
   finding verification, native verdicts and duplicate checks on replay in
   the published and signed-source Python wheels.

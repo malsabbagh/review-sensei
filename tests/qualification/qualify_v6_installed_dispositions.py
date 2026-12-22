@@ -41,17 +41,44 @@ class InstalledPriorFindingNegatives(InstalledPRCase):
         self.thread = original_thread["id"]
         self.fingerprint = finding_lifecycle_for_comment(ORIGINAL).fingerprint
         self.initial_pid = initial["pid"]
+        self.initial_comments = initial["pr"]["comments"]
 
     def commit_changes(self, subject):
         self.git("add", "--all")
         self.git("commit", "-qm", subject)
         return self.git("rev-parse", "HEAD")
 
-    def assert_changed_head(self, result, head, counts):
+    def assert_changed_head(self, result, head, counts, *, scenario, status, run_id):
         self.assertNotEqual(self.initial_pid, result["pid"])
         self.assert_verdict(result, head, eligible=False)
-        counts["issue_comment"] += 2 * self.expect_check_ledger
-        self.assertEqual(Counter(e["kind"] for e in result["events"]), counts)
+        expected = Counter(counts)
+        expected["issue_comment"] += 2 * self.expect_check_ledger
+        actual = Counter(e["kind"] for e in result["events"])
+        if self.expect_packed_changed_head:
+            # Keep the old event contract intact. Remove only the one physical
+            # carried intent that satisfied the independent packed fixture oracle.
+            from tests.qualification.v6_changed_head_controls import assert_controls
+            from tests.qualification.v6_changed_head_oracle import (
+                assert_packed_publication,
+            )
+
+            marker_id = assert_packed_publication(
+                self, result, head=head, run_id=run_id, status=status
+            )
+            assert_controls(
+                self,
+                result,
+                marker_id=marker_id,
+                head=head,
+                run_id=run_id,
+                status=status,
+            )
+            actual = Counter(
+                e["kind"]
+                for e in result["events"]
+                if (e["kind"], e.get("id")) != ("issue_comment", marker_id)
+            )
+        self.assertEqual(actual, expected)
         self.assertEqual(
             [e["event"] for e in result["events"] if e["kind"] == "review"],
             ["REQUEST_CHANGES"],
@@ -59,6 +86,19 @@ class InstalledPriorFindingNegatives(InstalledPRCase):
         self.assertTrue(
             all(not t["isResolved"] for t in result["pr"]["review_threads"])
         )
+
+        if self.expect_packed_changed_head:
+            calls = sum(v for kind, v in expected.items() if kind.startswith("infer_"))
+            self.assertEqual(result["outcome"]["model_calls_started"], calls)
+            self.assertEqual(result["outcome"]["operation_model_calls_total"], calls)
+            replay, _ = self.run_head(
+                "same changed-head event", head, scenario, run_id=run_id
+            )
+            self.assert_replay(result, replay)
+            self.assertEqual(
+                result["outcome"]["operation_model_calls_total"],
+                replay["outcome"]["operation_model_calls_total"],
+            )
 
     def test_moved_match_and_distinct_operation(self):
         (self.repo / ORIGINAL.path).rename(self.repo / MOVED.path)
@@ -99,6 +139,9 @@ class InstalledPriorFindingNegatives(InstalledPRCase):
                 "inline_comment": 1,
                 "check": 1,
             },
+            scenario=scenario,
+            status="still_present",
+            run_id=5003,
         )
 
     def test_stale_fix_keeps_original_open(self):
@@ -141,6 +184,9 @@ class InstalledPriorFindingNegatives(InstalledPRCase):
                 "review": 1,
                 "check": 1,
             },
+            scenario=scenario,
+            status="uncertain",
+            run_id=5003,
         )
 
 
