@@ -696,8 +696,11 @@ def _effective_coverage_flags(
     if result.review_status != "partial":
         return False, False
     decision = result.decision_pass
+    decision_incomplete = False
     if isinstance(decision, Mapping) and decision.get("status") != "complete":
-        return False, False
+        decision_incomplete = True
+        if decision.get("primary_complete") is not True:
+            return False, False
     if result.coverage is not None and not result.coverage.enumeration_complete:
         return False, False
 
@@ -708,7 +711,8 @@ def _effective_coverage_flags(
         head_sha, inventory_sha256=inventory_sha256
     )
     mixed_satisfied = bool(
-        media_accepted
+        not decision_incomplete
+        and media_accepted
         and result.coverage is not None
         and coverage_only_binary(result.coverage)
     )
@@ -1359,13 +1363,33 @@ def _publish_check_run(
             and not cov_accepted
             and check_outcome.conclusion in {"failure", "action_required"}
         ):
-            check_outcome = _append_summary_hint(
-                check_outcome,
-                f" Decision triage for `{head_sha[:12]}` is incomplete (`partial`; primary code review finished). "
-                f"Comment `@reviewsensei review remaining commit {head_sha}` to resume remaining decision checks, "
-                'or resolve/override open findings (`@reviewsensei override <id> --reason "..."`) '
-                'and `@reviewsensei accept-coverage-uncertainty --reason "..."`.',
+            raw_dp_cands = dp.get("candidates")
+            has_non_resumable_only = (
+                isinstance(raw_dp_cands, Sequence)
+                and not isinstance(raw_dp_cands, (str, bytes))
+                and bool(raw_dp_cands)
+                and all(
+                    isinstance(c, Mapping)
+                    and c.get("status") == "assessed"
+                    and c.get("verification") != "unavailable"
+                    for c in raw_dp_cands
+                )
             )
+            if has_non_resumable_only:
+                check_outcome = _append_summary_hint(
+                    check_outcome,
+                    f" Decision triage for `{head_sha[:12]}` is incomplete (`partial`; primary code review finished). "
+                    'Resolve/override open findings (`@reviewsensei override <id> --reason "..."`) '
+                    'and `@reviewsensei accept-coverage-uncertainty --reason "..."`.',
+                )
+            else:
+                check_outcome = _append_summary_hint(
+                    check_outcome,
+                    f" Decision triage for `{head_sha[:12]}` is incomplete (`partial`; primary code review finished). "
+                    f"Comment `@reviewsensei review remaining commit {head_sha}` to resume remaining decision checks, "
+                    'or resolve/override open findings (`@reviewsensei override <id> --reason "..."`) '
+                    'and `@reviewsensei accept-coverage-uncertainty --reason "..."`.',
+                )
     elif outcome_status == "paused" and isinstance(recovery_outcome, RecoveryPaused):
         check_outcome = _paused_check_outcome(
             recovery_outcome, policy=policy, repository=native.repository

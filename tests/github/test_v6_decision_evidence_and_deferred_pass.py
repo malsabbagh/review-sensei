@@ -3952,6 +3952,208 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
         )
         self.assertEqual(out_invalid.new_calls, 0)
 
+    def test_replay_only_preserves_unattempted_eligible_origin_reasons_before_reset(
+        self,
+    ) -> None:
+        from review_sensei.decision_diagnostics import DecisionReason
+        from review_sensei.review_decision_receipt import (
+            canonical_decision_receipt,
+            with_legacy_completeness,
+        )
+
+        settings = _decision_settings()
+        clef = _RecordingClefAdapter(settings)
+        rev = OllamaProvider(
+            model="primary-verify",
+            max_output_tokens=1024,
+            allow_model_override=False,
+            opener=ollama_recording_opener(lambda req: ProviderResponse(text="{}")),
+        )
+        service = ReviewService(
+            rev,
+            stages=(Stage("review", "Review {diff}", ("summary", "comments")),),
+            budget=ResourceBudget.create(max_provider_calls=64, max_prompt_bytes=4000),
+            decision_provider=clef,
+            decision_configuration=settings,
+        )
+        ctx, plan_sha = _build_two_batch_split_context(service=service)
+        b0, b1 = ctx.planned_batches
+        b0_res = ReviewResult("B0", (), "cloud-ollama", review_status="complete")
+        comments = tuple(
+            ReviewComment(
+                path=b1.paths[0],
+                line=42,
+                side="RIGHT",
+                body=f"Check item {i}.",
+                blocking=True,
+            )
+            for i in range(4)
+        )
+        dp_mixed = with_legacy_completeness(
+            {
+                **_make_sample_dp(
+                    comments,
+                    calls=2,
+                    input_bytes=8_000,
+                    unprocessed_indices=(0, 1, 2, 3),
+                ),
+                "schema_version": "1.1",
+                "status": "incomplete",
+                "unprocessed_reasons": {
+                    DecisionReason.TRANSPORT_TIMEOUT.value: 2,
+                    DecisionReason.DEADLINE.value: 2,
+                },
+            },
+            head_sha=HEAD_A,
+            primary_complete=True,
+        )
+        origin_prov = {
+            "schema_version": "1.0",
+            "absolute_deadline_ms": 1_800_000,
+            "candidates": {
+                "c0000": {"dispatched": True, "reason": "transport_timeout"},
+                "c0001": {"dispatched": True, "reason": "transport_timeout"},
+                "c0002": {"dispatched": False, "reason": "deadline_exceeded"},
+                "c0003": {"dispatched": False, "reason": "deadline_exceeded"},
+            },
+        }
+        b1_res = ReviewResult(
+            "B1",
+            comments,
+            "cloud-ollama",
+            review_status="partial",
+            decision_pass=dp_mixed,
+            decision_origin_provenance=origin_prov,
+        )
+        out_map = {
+            b0.batch_id: BatchOutputRecord(
+                record_id="out:b0",
+                operation_id="op-790",
+                batch_id=b0.batch_id,
+                plan_sha256=plan_sha,
+                hunk_ids_reviewed=b0.primary_hunk_ids,
+                findings=(),
+                summary="B0",
+                provider="cloud-ollama",
+                model="dummy",
+                review_status="complete",
+                decision_pass=b0_res.decision_pass,
+            ),
+            b1.batch_id: BatchOutputRecord(
+                record_id="out:b1",
+                operation_id="op-790",
+                batch_id=b1.batch_id,
+                plan_sha256=plan_sha,
+                hunk_ids_reviewed=b1.primary_hunk_ids,
+                findings=tuple(serialize_v6_finding(c) for c in comments),
+                summary="B1",
+                provider="cloud-ollama",
+                model="dummy",
+                review_status="partial",
+                decision_pass=dp_mixed,
+            ),
+        }
+        origin_rec = build_deferred_origin_record(
+            plan_sha256=plan_sha,
+            context=ctx,
+            settings=settings,
+            operation_id="op-790",
+            batch_id=b1.batch_id,
+            batch_result=b1_res,
+            output_record=out_map[b1.batch_id],
+        )
+        assert origin_rec is not None
+        prior_parts: list[ReassessmentPartRecord] = [origin_rec]
+        # Open the window without any intents/outcomes (exact #790 failure shape).
+        from review_sensei_github.v6_deferred_decision import (
+            _originating_output_proof,
+            _window_binding,
+            deferred_decision_prefix,
+            replay_prior_deferred_checkpoints,
+        )
+
+        orig_out_id, orig_out_sha = _originating_output_proof(
+            b1.batch_id, b1_res, out_map
+        )
+        win_rec = ReassessmentPartRecord(
+            record_id=f"{deferred_decision_prefix('op-790')}window:{b1.batch_id}",
+            operation_id="op-790",
+            pr_head_sha=HEAD_A,
+            binding=_window_binding(
+                plan_sha256=plan_sha,
+                context=ctx,
+                settings=settings,
+                batch_id=b1.batch_id,
+                orig_output_record_id=orig_out_id,
+                orig_output_sha256=orig_out_sha,
+            ),
+            part_payload={
+                "kind": "window",
+                "originating_batch_id": b1.batch_id,
+                "originating_output_record_id": orig_out_id,
+                "originating_output_sha256": orig_out_sha,
+                "entitlement": {
+                    "orig_calls": 2,
+                    "orig_elapsed_ms": 60_000,
+                    "orig_input_bytes": 8_000,
+                    "orig_output_bytes": 1_000,
+                    "orig_output_reserved": 8_000,
+                    "remaining_calls": 6,
+                    "remaining_input_bytes": 57_536,
+                    "remaining_output_bytes": 24_768,
+                    "review_remaining_calls_at_open": 62,
+                },
+                "absolute_deadline_ms": 1_800_000,
+            },
+        )
+        prior_parts.append(win_rec)
+
+        replayed = replay_prior_deferred_checkpoints(
+            context=ctx,
+            plan_sha256=plan_sha,
+            operation_id="op-790",
+            batch_results=(b0_res, b1_res),
+            outputs_by_id=out_map,
+            existing_parts=prior_parts,
+            now_fn=lambda: 1_005.0,
+            allow_resumed_budget_or_deadline=True,
+            verified_output_plans={"op-790": plan_sha},
+        )
+        self.assertIsNone(replayed.hold_blocker)
+        replayed_dp = canonical_decision_receipt(
+            replayed.batch_results[1].decision_pass
+        )
+        self.assertEqual(
+            replayed_dp["unprocessed_reasons"],
+            {"transport_timeout": 2, "deadline_exceeded": 2},
+        )
+        self.assertEqual(replayed_dp["calls"], 2)
+
+        # Continuing with a fresh grant assesses only the eligible deadline_exceeded rows.
+        resumed_parts: list[ReassessmentPartRecord] = []
+        resumed = run_deferred_decision_pass(
+            context=ctx,
+            plan_sha256=plan_sha,
+            operation_id="op-790-resume",
+            batch_results=replayed.batch_results,
+            outputs_by_id=out_map,
+            verified_output_plans={"op-790": plan_sha},
+            remaining_review_calls=20,
+            verify_deadline_ms=1_900_000,
+            now_fn=lambda: 1_006.0,
+            existing_parts=resumed_parts,
+            persist_part=lambda r: resumed_parts.append(r) or len(resumed_parts),
+            reset_window_allowance=True,
+        )
+        self.assertIsNone(resumed.hold_blocker)
+        self.assertEqual(resumed.new_calls, 2)
+        resumed_dp = resumed.batch_results[1].decision_pass
+        self.assertEqual(
+            [c["status"] for c in resumed_dp["candidates"]],
+            ["unprocessed", "unprocessed", "assessed", "assessed"],
+        )
+        self.assertEqual(resumed_dp["unprocessed_reasons"], {"transport_timeout": 2})
+
 
 if __name__ == "__main__":
     unittest.main()

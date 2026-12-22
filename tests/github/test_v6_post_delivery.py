@@ -4655,6 +4655,242 @@ class V6PostDeliveryTests(unittest.TestCase):
             ):
                 graphql_app_author(bad_author, "reviewsensei[bot]")
 
+    def test_partial_decision_coverage_acceptance_and_non_resumable_hint(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_finding_targets import FindingTargets
+        from review_sensei_github.v6_post_delivery import (
+            _effective_coverage_flags,
+            _PreparedReview,
+            _publish_check_run,
+        )
+
+        from review_sensei.decision_provider import digest as decision_digest
+
+        captured_checks: list[dict[str, Any]] = []
+
+        class _NativeCheckStub:
+            def reconcile(
+                self, payload: dict[str, Any]
+            ) -> tuple[int, str, tuple[str, ...]]:
+                captured_checks.append(payload)
+                return 9201, str(payload["conclusion"]), ()
+
+        inv_sha = decision_digest([])
+
+        def _dp(*, primary_complete: bool | None) -> dict[str, Any]:
+            base: dict[str, Any] = {
+                "schema_version": "1.2" if primary_complete is not None else "1.0",
+                "status": "incomplete",
+                "candidates": [
+                    {
+                        "candidate_id": "c0000",
+                        "fingerprint": "a" * 64,
+                        "status": "assessed",
+                        "action": "human_review",
+                        "verification": "not_requested",
+                        "suspected_duplicate": False,
+                        "assessments": {
+                            "duplicate": "different_concern",
+                            "evidence": "supported",
+                            "kind": "behavioral_defect",
+                            "next": "human_review",
+                        },
+                    }
+                ],
+                "calls": 1,
+                "input_bytes": 100,
+                "output_bytes": 50,
+                "output_reserved": 0,
+                "elapsed_ms": 10,
+                "verification_called": False,
+                "models": [],
+                "provider": "cloud-ollama",
+                "model": "clef",
+                "policy_digest": "a" * 64,
+                "input_sha256": decision_digest(
+                    {"summary": "Reviewed code.", "comments": []}
+                ),
+                "inventory_sha256": inv_sha,
+            }
+            if primary_complete is not None:
+                base.update(
+                    head_sha=HEAD_A,
+                    primary_complete=primary_complete,
+                    candidate_inventory_changed=False,
+                    partial_reasons=(
+                        ["human_review_required"]
+                        if primary_complete
+                        else ["human_review_required", "primary_analysis_not_proven"]
+                    ),
+                    unprocessed_reasons={},
+                )
+            return base
+
+        # 1. Non-resumable incomplete Decision (all candidates assessed, none unavailable):
+        #    summary omits `review remaining` and recommends override + accept-coverage-uncertainty.
+        partial_complete_primary = ReviewResult(
+            summary="Reviewed code.",
+            comments=(),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="partial",
+            decision_pass=_dp(primary_complete=True),
+        )
+        prepared_non_resumable = _PreparedReview(
+            result=partial_complete_primary,
+            targets=FindingTargets(()),
+            has_envelope=True,
+            inventory_sha256=inv_sha,
+        )
+        _, conclusion, _ = _publish_check_run(
+            native=_NativeCheckStub(),  # type: ignore[arg-type]
+            head_sha=HEAD_A,
+            outcome_status="completed",
+            recovery_outcome=None,
+            configuration=_config_with_reviews("auto-approve"),
+            review=prepared_non_resumable,
+            maintainer_state=None,
+        )
+        self.assertEqual(conclusion, "action_required")
+        summary = captured_checks[-1]["output"]["summary"]
+        self.assertNotIn("@reviewsensei review remaining", summary)
+        self.assertIn("@reviewsensei override <id> --reason", summary)
+        self.assertIn("@reviewsensei accept-coverage-uncertainty --reason", summary)
+
+        # 2. accept-coverage-uncertainty unlocks primary_complete=True incomplete Decision
+        #    when zero blocking findings remain, while accept-media-uncertainty alone does not.
+        cov_state = V6MaintainerState(
+            head_sha=HEAD_A,
+            accepted_coverage=(f"{HEAD_A}:{inv_sha}",),
+        )
+        media_state = V6MaintainerState(
+            head_sha=HEAD_A,
+            accepted_media=(f"{HEAD_A}:{inv_sha}",),
+        )
+        self.assertEqual(
+            _effective_coverage_flags(
+                partial_complete_primary,
+                head_sha=HEAD_A,
+                maintainer_state=cov_state,
+                inventory_sha256=inv_sha,
+            ),
+            (True, False),
+        )
+        self.assertEqual(
+            _effective_coverage_flags(
+                partial_complete_primary,
+                head_sha=HEAD_A,
+                maintainer_state=media_state,
+                inventory_sha256=inv_sha,
+            ),
+            (False, False),
+        )
+        gh_ok = _FakeGitHub()
+        c_ok, _, _ = gh_ok.client()
+        out_ok = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=c_ok,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-partial-dp-accepted",
+                pr_head_sha=HEAD_A,
+                receipt=_receipt("op-partial-dp-accepted"),
+                github_effect_id=7200,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=(
+                    {
+                        **_review_envelope(review_status="partial"),
+                        "decision_pass": _dp(primary_complete=True),
+                    },
+                ),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            maintainer_state=cov_state,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertIsNotNone(out_ok.approval_review_id)
+
+        # 3. Blocking finding still blocks approval even with accept-coverage-uncertainty.
+        blocking_comment = ReviewComment(
+            path="src/app.py", line=1, side="RIGHT", body="Real bug.", blocking=True
+        )
+        gh_blk = _FakeGitHub()
+        c_blk, _, _ = gh_blk.client()
+        blk_inv = decision_digest([blocking_comment.to_dict()])
+        out_blk = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=c_blk,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-partial-dp-blocking",
+                pr_head_sha=HEAD_A,
+                receipt=_receipt("op-partial-dp-blocking"),
+                github_effect_id=7201,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=(
+                    {
+                        **_review_envelope(
+                            review_status="partial",
+                            findings=[blocking_comment.to_dict()],
+                        ),
+                        "decision_pass": _dp(primary_complete=True),
+                    },
+                ),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            maintainer_state=V6MaintainerState(
+                head_sha=HEAD_A, accepted_coverage=(f"{HEAD_A}:{blk_inv}",)
+            ),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertIsNone(out_blk.approval_review_id)
+
+        # 4. primary_complete=False and legacy receipt without primary_complete remain blocked.
+        for pc in (False, None):
+            with self.subTest(primary_complete=pc):
+                unproven = ReviewResult(
+                    summary="Reviewed code.",
+                    comments=(),
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    review_status="partial",
+                    decision_pass=_dp(primary_complete=pc),
+                )
+                self.assertEqual(
+                    _effective_coverage_flags(
+                        unproven,
+                        head_sha=HEAD_A,
+                        maintainer_state=cov_state,
+                        inventory_sha256=inv_sha,
+                    ),
+                    (False, False),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

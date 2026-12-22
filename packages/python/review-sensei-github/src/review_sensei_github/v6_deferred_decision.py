@@ -2377,6 +2377,15 @@ def _run_deferred_decision_pass_impl(
         combined_reasons = Counter(locked_reasons.values())
         combined_reasons.update(replay_reasons)
         combined_reasons.update(new_reasons)
+        if replay_only:
+            for cid in eligible_cids:
+                if (
+                    cid not in attempted_decision_cids
+                    and records_by_id.get(cid, {}).get("status") == "unprocessed"
+                ):
+                    origin_reason = origin_cand_map[cid][1]
+                    if origin_reason is not None:
+                        combined_reasons[str(origin_reason)] += 1
         decisions_complete = all(
             c.get("status") == "assessed"
             and c.get("action") in {"continue", "optional_suggestion"}

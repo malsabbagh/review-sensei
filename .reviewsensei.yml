@@ -16,6 +16,7 @@ decision:
   allow_remote: true
   api_key_env: OLLAMA_API_KEY
   max_input_bytes: 262144
+  timeout_ms: 120000
 
 # GitHub publication and conversation policy.
 github:
