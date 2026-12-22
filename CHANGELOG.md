@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Paginate `migrate-reviewsensei-v6` owner discovery across all visible pages, fail closed on incomplete discovery, bind `--apply` to approved `--preview-output` targets via `--from-preview`, and make the skill folder self-contained (#787).
+- Paginate `migrate-reviewsensei-v6` owner discovery across all visible pages, fail closed on incomplete or conflicting discovery, require a strictly validated `--from-preview` for every `--apply` path (binding `repo_id`, default branch, caller hash, and replacement hash), reconcile human and JSON summaries, and make the skill folder self-contained with safe POSIX `/bin/sh` install/update/remove snippets (Refs #787).
 
 ## 0.9.6 - 2026-12-21
 

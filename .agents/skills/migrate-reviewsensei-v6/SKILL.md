@@ -54,6 +54,7 @@ gh auth status
 | --- | --- | --- | --- | --- |
 | `--dry-run` (default) | GitHub API (paginated repos, workflow/config/uninstall files, open PRs) | Optional `--preview-output` JSON file only | GitHub read API | Existing read access |
 | `--apply --from-preview <file>` | GitHub API + signed `v6-stable` tag + clone | Temp clone, remote branch `chore/migrate-reviewsensei-v6`, GitHub PR | Git clone/push + GitHub PR create | Yes, explicit authorization for the previewed subset |
+| `--apply` (without `--from-preview`) | Rejected before any GitHub/Git call | None (nonzero exit) | None | Not allowed |
 | Merging PRs / changing secrets or `.reviewsensei.yml` | N/A | Forbidden by this skill | N/A | Never performed by this skill |
 
 ## Workflow
@@ -100,12 +101,27 @@ gh auth status
    - Existing open PRs (`open_pr_exists`) or unmerged branches
      (`branch_exists_without_pr`) are skipped without clobbering work.
 3. **Apply only within the approved preview.**
-   - `--apply --from-preview` revalidates repository identity, default branch,
-     caller hash, and the signed `v6-stable` tag + callable workflow bytes
-     before cloning or pushing.
-   - Any repository added after preview reports `unapproved_target` (zero
-     writes). Any repository whose default branch or caller changed reports
-     `stale_preview` (zero writes; reinspect first).
+   - Every `--apply` invocation requires `--from-preview <file>` (for both
+     `--scan-owner` and `--repo`); omitting it fails immediately with a nonzero
+     exit before any GitHub or Git call.
+   - Preview loading strictly rejects missing, unreadable, or invalid JSON,
+     wrong `schema_version`, missing/empty/mismatched `branch`,
+     missing/invalid/mismatched `target_caller_sha256`, non-list or malformed
+     `targets`, conflicting duplicate repository entries, and incomplete
+     `ready_to_migrate` entries (missing `default_branch` or `caller_sha256`).
+   - Explicit `--repo` previews query `databaseId` (with `gh api repos/<slug>`
+     fallback) so `repo_id` is recorded when available.
+   - `--apply --from-preview` revalidates repository identity (failing closed
+     if the preview recorded `repo_id` and live is missing or differs), default
+     branch, caller hash, replacement caller hash, and the signed `v6-stable`
+     tag + callable workflow bytes before cloning or pushing.
+   - Mixed selectors (`--scan-owner` + `--repo` + `--apply --from-preview`)
+     never expand the approved preview subset: any target absent from the
+     preview reports `unapproved_target` (zero writes), and any target whose
+     identity, default branch, or caller changed reports `stale_preview` (zero
+     writes; reinspect first).
+   - Human output prints a `# summary total=...` breakdown matching `--json`
+     and explicitly reports the omitted `no_workflow` count for `--scan-owner`.
    - Only `.github/workflows/review-sensei-review.yml` is edited on branch
      `chore/migrate-reviewsensei-v6`; `.reviewsensei.yml`, uninstall workflow,
      secrets, and variables are preserved untouched. Never push to default
@@ -114,9 +130,12 @@ gh auth status
 ## Stop conditions
 
 Stop and report without applying writes when:
-- Any discovery page fails or returns invalid JSON (`incomplete discovery`,
-  exit `1`).
-- The preview file is missing, invalid, or targets a different `--branch`.
+- `--apply` is invoked without `--from-preview <file>` (exit `2`).
+- Any discovery page fails, returns invalid JSON, or contains conflicting
+  duplicates (`incomplete discovery`, exit `1`).
+- The preview file is missing, unreadable, invalid, has conflicting
+  duplicates, has a mismatched `--branch`, or has a mismatched
+  `target_caller_sha256` (exit `1`).
 - Signed `v6-stable` tag or callable workflow verification fails (`apply_error`).
 - A target reports `unapproved_target`, `stale_preview`, `unmanaged_workflow`,
   `manual_runner_migration`, `open_pr_exists`, or `branch_exists_without_pr`.

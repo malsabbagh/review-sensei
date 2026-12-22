@@ -29,16 +29,30 @@ python3 .agents/skills/migrate-reviewsensei-v6/scripts/migrate_repo_to_v6.py \
 
 Expected results:
 - Opens PRs only for repositories approved as `ready_to_migrate` in
-  `/tmp/v6-preview.json` whose repository ID, default branch, and caller hash
-  still match.
-- Any newly appeared repository reports `status: "unapproved_target"` with zero
+  `/tmp/v6-preview.json` whose repository ID (when recorded), default branch,
+  caller hash, and replacement caller hash still match.
+- Any newly appeared or out-of-preview repository (including via mixed
+  `--scan-owner` + `--repo`) reports `status: "unapproved_target"` with zero
   writes.
-- Any repository whose default branch or caller changed reports
+- Any repository whose identity, default branch, or caller changed reports
   `status: "stale_preview"` with zero writes.
 - Any repository with an existing open PR reports `status: "open_pr_exists"`
   with zero writes.
 
-## 3. Incomplete discovery refusal
+## 3. Apply without preview refusal
+
+```bash
+python3 .agents/skills/migrate-reviewsensei-v6/scripts/migrate_repo_to_v6.py \
+  --repo acme/app --apply
+python3 .agents/skills/migrate-reviewsensei-v6/scripts/migrate_repo_to_v6.py \
+  --scan-owner acme --apply
+```
+
+Expected results:
+- Both exit `2` immediately with `--apply requires --from-preview <preview.json>`.
+- Zero GitHub API, `git clone`, `git push`, or `gh pr create` calls occur.
+
+## 4. Incomplete discovery refusal
 
 When page 2 of `orgs/<owner>/repos` fails (e.g., HTTP 500):
 - Exits `1` with `discovery failed: incomplete discovery for 'acme' on page 2: ...`

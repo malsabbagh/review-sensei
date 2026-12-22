@@ -51,6 +51,7 @@ _HOSTED_RUNNER_RE = re.compile(r"^\s*hosted_runner\s*:")
 _INLINE_COMMENT_RE = re.compile(r"\s+#.*$")
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _OWNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _digest(content: str) -> str:
@@ -261,14 +262,17 @@ def _open_pr_url(slug: str, branch: str) -> str | None:
     return url or None
 
 
+def _positive_int_id(raw_id: Any) -> int | None:
+    if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0:
+        return raw_id
+    return None
+
+
 def _parse_repo_row(row: Any) -> tuple[str, int | None, str, bool, bool]:
     if not isinstance(row, dict):
         raise DiscoveryIncompleteError("repository listing entry is not a JSON object")
     slug = str(row.get("full_name") or row.get("nameWithOwner") or "").strip()
-    raw_id = row.get("id")
-    repo_id = (
-        raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else None
-    )
+    repo_id = _positive_int_id(row.get("id"))
     if "default_branch" in row:
         branch = str(row.get("default_branch") or "").strip()
     else:
@@ -319,7 +323,10 @@ def _discover_owner_repos_paginated(
             break
         page += 1
 
-    seen_keys: set[tuple[str, int | None] | str] = set()
+    seen_by_key: dict[
+        tuple[str, int] | str, tuple[str, int | None, str, bool, bool]
+    ] = {}
+    seen_slugs: dict[str, tuple[str, int | None, str, bool, bool]] = {}
     duplicates_removed = 0
     excluded_archived = 0
     excluded_forks = 0
@@ -328,14 +335,48 @@ def _discover_owner_repos_paginated(
     targets: list[RepoTarget] = []
 
     for row in raw_rows:
-        slug, repo_id, branch, archived, fork = _parse_repo_row(row)
-        dedup_key: tuple[str, int | None] | str = (
-            ("id", repo_id) if repo_id is not None else slug.lower()
+        parsed = _parse_repo_row(row)
+        slug, repo_id, branch, archived, fork = parsed
+        norm_slug = slug.lower()
+        dedup_key: tuple[str, int] | str = (
+            ("id", repo_id) if repo_id is not None else norm_slug
         )
-        if dedup_key in seen_keys:
+        if dedup_key in seen_by_key:
+            prev_slug, prev_id, prev_branch, prev_archived, prev_fork = seen_by_key[
+                dedup_key
+            ]
+            if (
+                prev_slug.lower() != norm_slug
+                or prev_id != repo_id
+                or prev_branch != branch
+                or prev_archived != archived
+                or prev_fork != fork
+            ):
+                raise DiscoveryIncompleteError(
+                    f"conflicting duplicate discovery entry for {slug!r} "
+                    f"(repo_id={repo_id})"
+                )
             duplicates_removed += 1
             continue
-        seen_keys.add(dedup_key)
+        if norm_slug and norm_slug in seen_slugs:
+            prev_slug, prev_id, prev_branch, prev_archived, prev_fork = seen_slugs[
+                norm_slug
+            ]
+            if (
+                prev_id != repo_id
+                or prev_branch != branch
+                or prev_archived != archived
+                or prev_fork != fork
+            ):
+                raise DiscoveryIncompleteError(
+                    f"conflicting duplicate discovery entry for {slug!r} "
+                    f"(repo_id={repo_id} vs {prev_id})"
+                )
+            duplicates_removed += 1
+            continue
+        seen_by_key[dedup_key] = parsed
+        if norm_slug:
+            seen_slugs[norm_slug] = parsed
 
         if archived:
             excluded_archived += 1
@@ -343,7 +384,7 @@ def _discover_owner_repos_paginated(
         if fork:
             excluded_forks += 1
             continue
-        if not include_self and slug == SELF_REPOSITORY:
+        if not include_self and norm_slug == SELF_REPOSITORY.lower():
             excluded_self += 1
             continue
         if not slug or not branch:
@@ -355,7 +396,7 @@ def _discover_owner_repos_paginated(
         owner=owner,
         targets=targets,
         pages_fetched=pages_fetched,
-        total_visible=len(seen_keys),
+        total_visible=len(seen_by_key),
         duplicates_removed=duplicates_removed,
         excluded_archived=excluded_archived,
         excluded_forks=excluded_forks,
@@ -380,20 +421,31 @@ def _resolve_explicit_repo(slug: str) -> RepoTarget:
             "view",
             slug,
             "--json",
-            "nameWithOwner,defaultBranchRef",
+            "nameWithOwner,defaultBranchRef,databaseId",
         ]
     )
     data = json.loads(proc.stdout)
+    if not isinstance(data, dict):
+        raise RuntimeError(f"unexpected repository metadata for {slug}")
+    resolved_slug = str(data.get("nameWithOwner") or "").strip()
+    if not resolved_slug:
+        raise RuntimeError(f"could not resolve repository name for {slug}")
     branch = ((data.get("defaultBranchRef") or {}).get("name") or "").strip()
     if not branch:
         raise RuntimeError(f"could not resolve default branch for {slug}")
-    raw_id = data.get("id")
-    repo_id = (
-        raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else None
+    repo_id = _positive_int_id(
+        data.get("databaseId") if "databaseId" in data else data.get("id")
     )
-    return RepoTarget(
-        slug=data["nameWithOwner"], default_branch=branch, repo_id=repo_id
-    )
+    if repo_id is None:
+        api_proc = _run(["gh", "api", f"repos/{resolved_slug}"], check=False)
+        if api_proc.returncode == 0:
+            try:
+                api_data = json.loads(api_proc.stdout)
+            except json.JSONDecodeError:
+                api_data = None
+            if isinstance(api_data, dict):
+                repo_id = _positive_int_id(api_data.get("id"))
+    return RepoTarget(slug=resolved_slug, default_branch=branch, repo_id=repo_id)
 
 
 def _active_yaml_lines(workflow_text: str) -> list[str]:
@@ -711,15 +763,92 @@ def _write_preview_file(
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
+def _is_valid_sha256(value: Any) -> bool:
+    return isinstance(value, str) and _SHA256_RE.fullmatch(value) is not None
+
+
 def _load_preview_file(path: Path) -> dict[str, Any]:
     data = json.loads(path.read_text(encoding="utf-8"))
-    if (
-        not isinstance(data, dict)
-        or data.get("schema_version") != PREVIEW_SCHEMA_VERSION
-        or not isinstance(data.get("targets"), list)
-    ):
-        raise ValueError(f"invalid preview file: {path}")
-    return data
+    if not isinstance(data, dict):
+        raise ValueError(f"invalid preview file (expected JSON object): {path}")
+    if data.get("schema_version") != PREVIEW_SCHEMA_VERSION:
+        raise ValueError(
+            f"invalid preview schema_version: {data.get('schema_version')!r}"
+        )
+    branch = data.get("branch")
+    if not isinstance(branch, str) or not branch.strip():
+        raise ValueError("preview file is missing a non-empty 'branch'")
+    top_target_sha = data.get("target_caller_sha256")
+    if not _is_valid_sha256(top_target_sha):
+        raise ValueError("preview file has missing or invalid 'target_caller_sha256'")
+    targets = data.get("targets")
+    if not isinstance(targets, list):
+        raise ValueError("preview file 'targets' must be a JSON array")
+
+    seen_by_slug: dict[str, tuple[Any, ...]] = {}
+    seen_by_id: dict[int, str] = {}
+    deduped_targets: list[dict[str, Any]] = []
+    for index, entry in enumerate(targets):
+        if not isinstance(entry, dict):
+            raise ValueError(f"preview target at index {index} is not a JSON object")
+        repo = entry.get("repo")
+        if not isinstance(repo, str) or not _REPO_SLUG_RE.fullmatch(repo):
+            raise ValueError(f"preview target at index {index} has invalid 'repo'")
+        status = entry.get("status")
+        if not isinstance(status, str) or not status.strip():
+            raise ValueError(f"preview target {repo!r} is missing a non-empty 'status'")
+        repo_id = entry.get("repo_id")
+        if repo_id is not None and _positive_int_id(repo_id) is None:
+            raise ValueError(f"preview target {repo!r} has invalid 'repo_id'")
+        default_branch = entry.get("default_branch")
+        if default_branch is not None and (
+            not isinstance(default_branch, str) or not default_branch.strip()
+        ):
+            raise ValueError(f"preview target {repo!r} has invalid 'default_branch'")
+        caller_sha = entry.get("caller_sha256")
+        if caller_sha is not None and not _is_valid_sha256(caller_sha):
+            raise ValueError(f"preview target {repo!r} has invalid 'caller_sha256'")
+        entry_target_sha = entry.get("target_caller_sha256")
+        if entry_target_sha is not None and not _is_valid_sha256(entry_target_sha):
+            raise ValueError(
+                f"preview target {repo!r} has invalid 'target_caller_sha256'"
+            )
+        if status == "ready_to_migrate":
+            if not isinstance(default_branch, str) or not default_branch.strip():
+                raise ValueError(
+                    f"ready_to_migrate preview target {repo!r} is missing 'default_branch'"
+                )
+            if not _is_valid_sha256(caller_sha):
+                raise ValueError(
+                    f"ready_to_migrate preview target {repo!r} is missing valid 'caller_sha256'"
+                )
+            if entry_target_sha is not None and entry_target_sha != top_target_sha:
+                raise ValueError(
+                    f"ready_to_migrate preview target {repo!r} 'target_caller_sha256' "
+                    "does not match top-level preview 'target_caller_sha256'"
+                )
+
+        norm_slug = repo.lower()
+        identity = (repo_id, default_branch, caller_sha, status, entry_target_sha)
+        if norm_slug in seen_by_slug:
+            if seen_by_slug[norm_slug] != identity:
+                raise ValueError(
+                    f"preview file contains conflicting duplicate entries for {repo!r}"
+                )
+            continue
+        if repo_id is not None:
+            if repo_id in seen_by_id and seen_by_id[repo_id] != norm_slug:
+                raise ValueError(
+                    f"preview file contains conflicting entries sharing repo_id={repo_id}: "
+                    f"{seen_by_id[repo_id]!r} vs {repo!r}"
+                )
+            seen_by_id[repo_id] = norm_slug
+        seen_by_slug[norm_slug] = identity
+        deduped_targets.append(entry)
+
+    normalized = dict(data)
+    normalized["targets"] = deduped_targets
+    return normalized
 
 
 def _preview_entry_matches(
@@ -727,25 +856,45 @@ def _preview_entry_matches(
     live: RepoInspection,
     *,
     target_caller_sha256: str,
+    preview_target_caller_sha256: str | None = None,
 ) -> str | None:
     if approved.get("status") != "ready_to_migrate":
         return "not approved as ready_to_migrate in preview"
-    if approved.get("repo_id") is not None and live.repo_id is not None:
-        if approved["repo_id"] != live.repo_id:
-            return "repository identity changed since preview"
-    if approved.get("default_branch") != live.default_branch:
+    approved_id = approved.get("repo_id")
+    if approved_id is not None and (
+        live.repo_id is None or approved_id != live.repo_id
+    ):
         return (
-            f"default branch changed from {approved.get('default_branch')!r} "
+            "repository identity changed or unavailable since preview; "
+            "reinspect before apply"
+        )
+    approved_branch = approved.get("default_branch")
+    if not isinstance(approved_branch, str) or not approved_branch.strip():
+        return "preview is missing default_branch; reinspect before apply"
+    if approved_branch != live.default_branch:
+        return (
+            f"default branch changed from {approved_branch!r} "
             f"to {live.default_branch!r}; reinspect before apply"
         )
-    if approved.get("caller_sha256") is not None and live.caller_sha256 != approved.get(
-        "caller_sha256"
-    ):
+    approved_caller_sha = approved.get("caller_sha256")
+    if not _is_valid_sha256(approved_caller_sha):
+        return "preview is missing caller_sha256; reinspect before apply"
+    if live.caller_sha256 != approved_caller_sha:
         return "caller revision changed since preview; reinspect before apply"
     if (
-        approved.get("target_caller_sha256") is not None
-        and approved.get("target_caller_sha256") != target_caller_sha256
+        preview_target_caller_sha256 is not None
+        and preview_target_caller_sha256 != target_caller_sha256
     ):
+        return (
+            "intended replacement caller changed since preview; reinspect before apply"
+        )
+    approved_target_sha = approved.get("target_caller_sha256")
+    effective_target_sha = (
+        approved_target_sha
+        if approved_target_sha is not None
+        else preview_target_caller_sha256
+    )
+    if effective_target_sha is None or effective_target_sha != target_caller_sha256:
         return (
             "intended replacement caller changed since preview; reinspect before apply"
         )
@@ -808,6 +957,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Emit results as JSON.",
     )
     args = parser.parse_args(argv)
+    if args.apply and args.from_preview is None:
+        parser.error("--apply requires --from-preview <preview.json>")
     if args.from_preview is not None and not args.apply:
         parser.error("--from-preview requires --apply")
     if args.preview_output is not None and args.apply:
@@ -826,22 +977,29 @@ def main(argv: list[str] | None = None) -> int:
     target_caller_sha256 = _digest(caller_text)
 
     approved_by_slug: dict[str, dict[str, Any]] | None = None
+    preview_target_caller_sha256: str | None = None
     if args.from_preview is not None:
         try:
             preview_doc = _load_preview_file(args.from_preview)
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             print(f"invalid preview file: {exc}", file=sys.stderr)
             return 1
-        if preview_doc.get("branch") and preview_doc["branch"] != args.branch:
+        if preview_doc["branch"] != args.branch:
             print(
                 f"preview branch {preview_doc['branch']!r} does not match --branch {args.branch!r}",
                 file=sys.stderr,
             )
             return 1
+        preview_target_caller_sha256 = preview_doc["target_caller_sha256"]
+        if preview_target_caller_sha256 != target_caller_sha256:
+            print(
+                "preview target_caller_sha256 does not match current v6 caller template; "
+                "reinspect before apply",
+                file=sys.stderr,
+            )
+            return 1
         approved_by_slug = {
-            entry["repo"]: entry
-            for entry in preview_doc["targets"]
-            if isinstance(entry, dict) and isinstance(entry.get("repo"), str)
+            entry["repo"].lower(): entry for entry in preview_doc["targets"]
         }
 
     discovery: DiscoverySummary | None = None
@@ -852,21 +1010,22 @@ def main(argv: list[str] | None = None) -> int:
                 args.scan_owner, include_self=args.include_self
             )
             for target in discovery.targets:
-                targets_by_slug[target.slug] = target
+                targets_by_slug[target.slug.lower()] = target
         for slug in args.repo:
             target = _resolve_explicit_repo(slug)
-            targets_by_slug[target.slug] = target
+            targets_by_slug[target.slug.lower()] = target
         if approved_by_slug is not None and not args.scan_owner and not args.repo:
-            for slug, entry in approved_by_slug.items():
+            for entry in approved_by_slug.values():
                 if entry.get("status") == "ready_to_migrate":
-                    targets_by_slug[slug] = _resolve_explicit_repo(slug)
+                    resolved = _resolve_explicit_repo(entry["repo"])
+                    targets_by_slug[resolved.slug.lower()] = resolved
     except (DiscoveryIncompleteError, ValueError, RuntimeError) as exc:
         print(f"discovery failed: {exc}", file=sys.stderr)
         return 1
 
     results: list[RepoInspection] = []
-    for target in targets_by_slug.values():
-        if approved_by_slug is not None and target.slug not in approved_by_slug:
+    for norm_slug, target in targets_by_slug.items():
+        if approved_by_slug is not None and norm_slug not in approved_by_slug:
             results.append(
                 RepoInspection(
                     repo=target.slug,
@@ -888,9 +1047,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.apply and info.status == "ready_to_migrate":
             if approved_by_slug is not None:
                 mismatch = _preview_entry_matches(
-                    approved_by_slug[target.slug],
+                    approved_by_slug[norm_slug],
                     info,
                     target_caller_sha256=target_caller_sha256,
+                    preview_target_caller_sha256=preview_target_caller_sha256,
                 )
                 if mismatch is not None:
                     results.append(replace(info, status="stale_preview", note=mismatch))
@@ -931,18 +1091,34 @@ def main(argv: list[str] | None = None) -> int:
             f"excluded_missing_branch={discovery.excluded_missing_branch}"
         )
         print(f"# {discovery.visibility_note}")
+    status_counts: dict[str, int] = {}
     for item in results:
-        if not args.scan_owner or item.status != "no_workflow":
-            extras: list[str] = [f"branch={item.default_branch}"]
-            if item.current_uses:
-                extras.append(f"uses={','.join(item.current_uses)}")
-            if item.custom_overrides:
-                extras.append(f"overrides={';'.join(item.custom_overrides)}")
-            if item.pr_url:
-                extras.append(f"pr={item.pr_url}")
-            if item.note:
-                extras.append(f"note={item.note}")
-            print(f"[{item.status}] {item.repo} ({', '.join(extras)})")
+        status_counts[item.status] = status_counts.get(item.status, 0) + 1
+    summary_parts = [f"total={len(results)}"] + [
+        f"{status}={status_counts[status]}" for status in sorted(status_counts)
+    ]
+    print(f"# summary {' '.join(summary_parts)}")
+    omitted_no_workflow = 0
+    for item in results:
+        if args.scan_owner and item.status == "no_workflow":
+            omitted_no_workflow += 1
+            continue
+        extras: list[str] = [f"branch={item.default_branch}"]
+        if item.current_uses:
+            extras.append(f"uses={','.join(item.current_uses)}")
+        if item.custom_overrides:
+            extras.append(f"overrides={';'.join(item.custom_overrides)}")
+        if item.pr_url:
+            extras.append(f"pr={item.pr_url}")
+        if item.note:
+            extras.append(f"note={item.note}")
+        print(f"[{item.status}] {item.repo} ({', '.join(extras)})")
+    if omitted_no_workflow:
+        noun = "repository" if omitted_no_workflow == 1 else "repositories"
+        print(
+            f"# omitted {omitted_no_workflow} no_workflow {noun} "
+            "(use --json for full per-repository list)"
+        )
     return int(failed)
 
 
