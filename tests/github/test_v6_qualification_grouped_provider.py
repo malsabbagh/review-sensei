@@ -1,0 +1,83 @@
+"""Exercise the qualification double through the real grouped-reassessment caller."""
+
+import json
+import unittest
+from types import SimpleNamespace
+
+from review_sensei_github.v6_reply_reassessment import (
+    V6PendingFinding,
+    V6ReassessmentContext,
+    reassess_v6_human_reply,
+)
+
+from review_sensei.models import ProviderResponse
+from tests.qualification.check_v6_reassessment_capture_qa import send
+
+
+class GroupedQualificationTests(unittest.TestCase):
+    def review(self, *, duplicate=False):
+        rule, guide = "limits.py", "limits.md"
+        witnesses = {
+            rule: "+refund_window_days = 14",
+            guide: "+Refunds close after 14 days.",
+        }
+        explanation = (
+            "The refund rule and merchant guide now use the same fourteen-day window."
+        )
+        finding = V6PendingFinding(
+            "e" * 64,
+            rule,
+            "Does the guide agree with the enforced refund window?",
+            required_paths=(guide,),
+        )
+        context = V6ReassessmentContext(
+            "1" * 40,
+            "2" * 40,
+            (finding,),
+            {path: f"@@ -0,0 +1 @@\n{quote}\n" for path, quote in witnesses.items()},
+            explanation,
+            immutable_evidence=True,
+        )
+        assessment = {
+            "fingerprint": finding.fingerprint,
+            "disposition": "addressed",
+            "rationale": explanation,
+            "reply_excerpt": explanation,
+            "diff_excerpt": witnesses[rule],
+            "path_witnesses": witnesses,
+        }
+        captured = []
+
+        def complete(request):
+            wire_group = json.loads(request.prompt.split("\n", 1)[1])["group_sha256"]
+            scripted = {
+                "group_sha256": wire_group,
+                "reply_body": "Compared both refund-window changes.",
+                "assessments": [assessment, assessment] if duplicate else [assessment],
+            }
+            event, actual, _ = send(request.prompt, {"reassessment_response": scripted})
+            captured.append((event, actual, wire_group))
+            return ProviderResponse(provider="fixture", text=json.dumps(actual))
+
+        outcome = reassess_v6_human_reply(
+            provider=SimpleNamespace(
+                name="fixture", model="fixture", complete=complete
+            ),
+            context=context,
+        )
+        self.assertEqual(outcome.provider_calls, 1)
+        ((event, returned, group),) = captured
+        self.assertEqual(event["kind"], "infer_reassessment")
+        self.assertEqual(event["packet"]["group_sha256"], group)
+        self.assertEqual(event["packet"]["required_paths"], sorted(witnesses))
+        return finding.fingerprint, returned, outcome
+
+    def test_scripted_two_file_reply_clears_only_its_anchored_finding(self):
+        fingerprint, _, outcome = self.review()
+        self.assertEqual(outcome.cleared_fingerprints, (fingerprint,))
+
+    def test_duplicate_scripted_assessment_is_not_forwarded_or_cleared(self):
+        fingerprint, returned, outcome = self.review(duplicate=True)
+        self.assertEqual(returned["assessments"], [])
+        self.assertEqual(outcome.cleared_fingerprints, ())
+        self.assertEqual(outcome.remaining_pending_fingerprints, (fingerprint,))
