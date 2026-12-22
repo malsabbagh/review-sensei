@@ -61,7 +61,7 @@ review-sensei doctor --json
 | `doctor --json` (without `--network`) | `.reviewsensei.yml`, env, packaged assets | None | None | No |
 | `doctor --network` (optional `--allow-data-egress`) | `.reviewsensei.yml`, env | None | Read-only endpoint probe | Yes |
 | Local `git rev-parse` / `git diff` to temp file | Local Git refs, index, or worktree | Private temp patch file only | None (offline) | No (confirm scope first) |
-| `prepare-diff` to temp file | Git refs (unshallows/fetches `origin` if missing locally) | Private temp patch file only | Local `git`; network only if ref missing or repo shallow | Confirm scope and offline constraint first |
+| Guarded `prepare-diff` below | Local history and pinned commits | Private temp patch file | Local Git only | No. Unguarded calls may fetch and change Git refs. |
 | `plan --diff ... --json` / `--diff-inventory-only` | Patch file, `.reviewsensei.yml` | None | None | No |
 | `review-sensei --diff ... --format json --output ... --outcome ...` | Patch file, `.reviewsensei.yml`, optional trusted context | Private result and outcome files only | Provider inference (local loopback or configured remote) | Yes for live inference and data destination |
 | Source edits, tests, commits | Repository files | Worktree / index | None (local) | Yes, separate repair request required |
@@ -76,31 +76,49 @@ review-sensei doctor --json
    variable so steps 3 and 4 operate on the exact requested input:
 
    ```bash
-   work=$(mktemp -d)
+   work=$(mktemp -d) || exit 2
    ```
 
    Choose **one** scope below:
    - **Committed endpoints** (`origin/main` to `HEAD`, excluding uncommitted
-     changes). Verify both refs exist locally first so an offline request stops
-     instead of letting `prepare-diff` fetch from `origin` (also note that
-     `prepare-diff` unshallows shallow clones):
+     changes). Pin both local commits before calling
+     `prepare-diff`. Run the whole block in a script. Stop on missing refs,
+     shallow or partial history, or any failed Git command. Request a supplied
+     patch or a complete local clone. Fetching needs separate permission.
   ```bash
   base_ref="origin/main"
   head_ref="HEAD"
-  git rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null
-  git rev-parse --verify --quiet "${head_ref}^{commit}" >/dev/null
   patch="$work/pr.patch"
-  review-sensei prepare-diff --repository . --base-ref "$base_ref" --head-ref "$head_ref" --output "$patch"
+  (
+    export GIT_ALLOW_PROTOCOL='' GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1 GIT_OPTIONAL_LOCKS=0
+    if [ "$(git rev-parse --is-shallow-repository)" != false ]; then
+      echo "Offline review requires a complete local history or a supplied patch" >&2
+      exit 2
+    fi
+    if git config --name-only --get-regexp '^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$' >/dev/null; then
+      echo "Use a complete local clone or supply the patch for this partial clone" >&2
+      exit 2
+    else
+      [ "$?" -eq 1 ] || exit 2
+    fi
+    resolve_local() {
+      git rev-parse --verify --quiet --end-of-options "$1^{commit}" ||
+        { echo "Missing local commit for $1" >&2; return 2; }
+    }
+    base_oid=$(resolve_local "$base_ref") || exit 2
+    head_oid=$(resolve_local "$head_ref") || exit 2
+    review-sensei prepare-diff --repository . --base-ref "$base_oid" --head-ref "$head_oid" --output "$patch"
+  ) || exit "$?"
   ```
    - **Staged changes only:**
   ```bash
   patch="$work/staged.patch"
-  git diff --cached --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ > "$patch"
+  GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL='' git diff --cached --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ > "$patch" || exit 2
   ```
    - **Unstaged tracked changes only:**
   ```bash
   patch="$work/unstaged.patch"
-  git diff --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ > "$patch"
+  GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL='' git diff --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ > "$patch" || exit 2
   ```
      `git diff` omits untracked files. Check `git ls-files --others --exclude-standard`
      and report any untracked files separately as unreviewed unless the user
@@ -148,7 +166,7 @@ review-sensei doctor --json
 
 Stop and report without mutating repository files or retrying silently when:
 - `review-sensei` or `git` is missing or the CLI version lacks required flags.
-- A requested committed ref is missing locally during an offline request.
+- A local commit is missing, the clone is shallow or partial, or the offline guard failed. Do not continue with a partial patch.
 - The requested diff is empty, contains secrets, or fails validation.
 - Untracked files exist in an unstaged review request (report them separately
   as excluded rather than staging or adding them silently).

@@ -14,23 +14,41 @@ no network access, and no GitHub adapter.
 
 ## 1. Committed endpoints (offline-guarded `prepare-diff`)
 
-Verify both refs exist locally before calling `prepare-diff` so an offline run
-never fetches from `origin`:
+Use a complete checkout and run the whole block in one script. The offline
+guard pins both commits and disables Git transport for `prepare-diff`.
 
 ```bash
-work=$(mktemp -d)
+work=$(mktemp -d) || exit 2
 base_ref="main"
 head_ref="feature"
-git rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null
-git rev-parse --verify --quiet "${head_ref}^{commit}" >/dev/null
 patch="$work/pr.patch"
-review-sensei prepare-diff --repository . --base-ref "$base_ref" --head-ref "$head_ref" --output "$patch"
+(
+  export GIT_ALLOW_PROTOCOL='' GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1 GIT_OPTIONAL_LOCKS=0
+  if [ "$(git rev-parse --is-shallow-repository)" != false ]; then
+    echo "Offline review requires a complete local history or a supplied patch" >&2
+    exit 2
+  fi
+  if git config --name-only --get-regexp '^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$' >/dev/null; then
+    echo "Use a complete local clone or supply the patch for this partial clone" >&2
+    exit 2
+  else
+    [ "$?" -eq 1 ] || exit 2
+  fi
+  resolve_local() {
+    git rev-parse --verify --quiet --end-of-options "$1^{commit}" ||
+      { echo "Missing local commit for $1" >&2; return 2; }
+  }
+  base_oid=$(resolve_local "$base_ref") || exit 2
+  head_oid=$(resolve_local "$head_ref") || exit 2
+  review-sensei prepare-diff --repository . --base-ref "$base_oid" --head-ref "$head_oid" --output "$patch"
+) || exit "$?"
 review-sensei plan --diff "$patch" --json --diff-inventory-only > "$work/pr-inventory.json"
 ```
 
 Expected results:
-- If either ref is missing locally, `git rev-parse` exits non-zero before
-  `prepare-diff` runs and before any network call can happen.
+- Missing refs and shallow or partial history stop the block before
+  `prepare-diff`, including in a shell without `set -e`. Use a complete
+  clone or a supplied patch. Fetching is a separate, authorized operation.
 - `prepare-diff` exits `0` and writes only committed differences (uncommitted
   worktree and index edits are excluded).
 - `plan --diff-inventory-only` exits `0` with the exact committed paths and hunks.
@@ -42,10 +60,10 @@ In a target repository with staged changes across `calc.py` (two hunks) and
 check its exact inventory, and run a review-only fixture assessment:
 
 ```bash
-work=$(mktemp -d)
+work=$(mktemp -d) || exit 2
 skill=".agents/skills/local-reviewsensei"
 patch="$work/staged.patch"
-git diff --cached --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ > "$patch"
+GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL='' git diff --cached --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ > "$patch" || exit 2
 review-sensei plan --diff "$patch" --json --diff-inventory-only > "$work/inventory.json"
 review-sensei --diff "$patch" --config "$skill/assets/config.yml" --provider fixture --model fixture-v1 --fixture-response "$skill/assets/fixture-findings.json" --format json --output "$work/review.json" --outcome "$work/outcome.json" --no-learning-proposals
 ```
@@ -66,9 +84,9 @@ Expected results:
 To review only unstaged tracked edits without touching staged changes:
 
 ```bash
-work=$(mktemp -d)
+work=$(mktemp -d) || exit 2
 patch="$work/unstaged.patch"
-git diff --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ > "$patch"
+GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL='' git diff --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ > "$patch" || exit 2
 git ls-files --others --exclude-standard > "$work/untracked.txt"
 review-sensei plan --diff "$patch" --json --diff-inventory-only > "$work/unstaged-inventory.json"
 ```
@@ -86,7 +104,7 @@ For a patch file supplied outside the current checkout (for example from an
 untrusted proposal):
 
 ```bash
-work=$(mktemp -d)
+work=$(mktemp -d) || exit 2
 patch="$SUPPLIED_PATCH"
 review-sensei plan --diff "$patch" --json --diff-inventory-only > "$work/supplied-inventory.json"
 ```

@@ -1221,6 +1221,128 @@ class DocumentedV6SkillTests(unittest.TestCase):
         os.name == "posix" and shutil.which("sh"),
         "POSIX /bin/sh scripts are verified on Linux/macOS",
     )
+    def test_committed_skill_examples_do_not_fetch_offline(self) -> None:
+        """Test both published blocks, including a shell without errexit."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            shim = root / "review-sensei"
+            shim.write_text(
+                f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -m review_sensei "$@"\n',
+                encoding="utf-8",
+            )
+            shim.chmod(0o700)
+            env = {
+                "PATH": str(root) + os.pathsep + os.environ["PATH"],
+                "HOME": str(root),
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_ALLOW_PROTOCOL": "file",
+                "GIT_TERMINAL_PROMPT": "0",
+            }
+            if os.environ.get("REVIEWSENSEI_REQUIRE_INSTALLED") != "1":
+                env["PYTHONPATH"] = str(ROOT / "src")
+
+            def git(path: Path, *args: str) -> str:
+                return subprocess.run(
+                    ["git", *args],
+                    cwd=path,
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                    timeout=30,
+                ).stdout
+
+            source = root / "source"
+            source.mkdir()
+            git(source, "init", "-q", "-b", "main")
+            git(source, "config", "user.name", "Test User")
+            git(source, "config", "user.email", "test@example.invalid")
+            for branch in ("main", "feature"):
+                if branch == "feature":
+                    git(source, "checkout", "-qb", branch)
+                (source / "one.py").write_text(
+                    f'VALUE = "{branch}"\n', encoding="utf-8"
+                )
+                git(source, "add", "one.py")
+                git(source, "commit", "-qm", branch)
+            git(source, "checkout", "-q", "main")
+
+            for doc in (LOCAL_SKILL, LOCAL_SKILL_EXAMPLES):
+                snippet = next(
+                    b for b in _fenced_blocks(doc, "bash") if "prepare-diff" in b
+                )
+                snippet = snippet.replace('base_ref="origin/main"', 'base_ref="main"')
+                snippet = snippet.replace('head_ref="HEAD"', 'head_ref="feature"')
+                for shell in ("-c", "-euc"):
+                    for case in ("full", "missing", "shallow", "partial"):
+                        with self.subTest(doc=doc.name, shell=shell, case=case):
+                            work = Path(tempfile.mkdtemp(dir=root))
+                            project = work / "project"
+                            options = (
+                                ["--depth=1", "--no-single-branch"]
+                                if case == "shallow"
+                                else []
+                            )
+                            git(
+                                work,
+                                "clone",
+                                "-q",
+                                *options,
+                                source.as_uri(),
+                                str(project),
+                            )
+                            if case != "missing":
+                                git(project, "branch", "feature", "origin/feature")
+                            if case == "partial":
+                                git(project, "config", "remote.origin.promisor", "true")
+                            trace = work / "trace"
+
+                            def snapshot():
+                                return (
+                                    git(project, "show-ref"),
+                                    git(
+                                        project, "rev-parse", "--is-shallow-repository"
+                                    ),
+                                    git(project, "ls-files", "--stage"),
+                                    (project / "one.py").read_bytes(),
+                                )
+
+                            before = snapshot()
+                            run = subprocess.run(
+                                ["/bin/sh", shell, snippet],
+                                cwd=project,
+                                env={
+                                    **env,
+                                    "work": str(work),
+                                    "TMPDIR": str(work),
+                                    "GIT_TRACE": str(trace),
+                                },
+                                text=True,
+                                capture_output=True,
+                                timeout=30,
+                            )
+                            self.assertNotIn(
+                                "built-in: git fetch", trace.read_text(encoding="utf-8")
+                            )
+                            self.assertEqual(before, snapshot())
+                            self.assertEqual(
+                                run.returncode == 0, case == "full", run.stderr
+                            )
+                            patches = list(work.rglob("pr.patch"))
+                            if case == "full":
+                                self.assertEqual(len(patches), 1)
+                                self.assertIn(
+                                    '+VALUE = "feature"',
+                                    patches[0].read_text(encoding="utf-8"),
+                                )
+                            else:
+                                self.assertFalse(patches)
+
+    @unittest.skipUnless(
+        os.name == "posix" and shutil.which("sh"),
+        "POSIX /bin/sh scripts are verified on Linux/macOS",
+    )
     def test_local_skill_scope_examples_preserve_patch_digest_and_repair_contrast(
         self,
     ) -> None:
