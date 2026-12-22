@@ -12,8 +12,9 @@ native review. Ordinary review needs no coding runtime.
 
 ### PR repair admission
 
-The [read-only admission adapter](autofix-admission.md) reconstructs the
-native v6 review and exact active finding. The core receives frozen scope,
+The [admission adapter](autofix-admission.md) reads GitHub without writing.
+It reconstructs the native v6 review and exact active finding.
+The core receives frozen scope,
 live evidence identities and role configuration. It derives the request
 key without an SDK, a GitHub token or a dependency on CodeSensei.
 
