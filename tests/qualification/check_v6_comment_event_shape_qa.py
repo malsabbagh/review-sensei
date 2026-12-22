@@ -4,15 +4,15 @@ import hashlib
 import io
 import json
 import os
-import re
 import subprocess
 import sys
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[2]
 OLD = ROOT / "tests/qualification/check_v6_cold_issue_comment_qa.py"
-OLD_SHA = "e5a21b041e01a3f55e6f907727ac86ad2427cfcf1467847115b61a6e652ada48"
+OLD_SHA = "884dcd1fe0a516120ed32976acd45bf54c96ae0b14faf273d2a30f026792a953"
 COMMENT = {"id": 80311, "body": "@reviewsensei rescan", "permission": "write"}
 ACTIVE = None
 
@@ -57,35 +57,13 @@ def observe(event, args):
 
 
 def mixed_action_rejection(exc, action):
-    """Distinguish an input refusal from an unrelated failure mentioning an action."""
-    words = re.findall(r"[a-z0-9]+", str(exc).casefold())
-    message = " ".join(words)
-    scope = re.search(r"\bissue comments?\b", message)
-    refusal = re.search(
-        r"\b(?:invalid|unsupported|unexpected|incompatible|must|requires?|only|expected|"
-        r"cannot|reject(?:s|ed)?|disallow(?:s|ed)?|not (?:valid|allowed|supported|permitted))\b",
-        message,
+    # This localized test fixture has one stable diagnostic for a conflicting
+    # event. A wrong action, unrelated ValueError, or argument TypeError is not proof.
+    expected = (
+        "event_action for an issue_comment job must be omitted or "
+        f"'created'; got {action!r}"
     )
-    return bool(
-        scope
-        and refusal
-        and action.casefold() in words
-        and ("action" in words or "created" in words)
-    )
-
-
-def check_diagnostic_controls():
-    for message, expected in (
-        ("issue_comment: unsupported event_action='closed'", True),
-        ("For an issue-comment only 'created' is permitted; got 'closed'.", True),
-        ("an action already created an unrelated object", False),
-        ("issue_comment: invalid action 'opened'", False),
-        ("invalid action: closed", False),
-        ("issue_comment: socket closed during lookup", False),
-        ("issue comment: unsupported action 'unclosed'", False),
-    ):
-        if mixed_action_rejection(ValueError(message), "closed") is not expected:
-            raise Blocked("mixed-action diagnostic control did not qualify")
+    return type(exc) is ValueError and exc.args == (expected,)
 
 
 def invalid(entry, common, remote, action):
@@ -117,11 +95,15 @@ def invalid(entry, common, remote, action):
 
 
 def run(source, core, hosted, explicit_created=False):
-    check_diagnostic_controls()
-    if hashlib.sha256(OLD.read_bytes()).hexdigest() != OLD_SHA:
+    raw = OLD.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != OLD_SHA:
         raise Blocked("existing oracle bytes do not match")
+    # Use the same locally qualified bytes for execution; no second path
+    # resolution, already-imported module, or bytecode cache is authoritative.
+    old = ModuleType("_pinned_cold_qa")
+    old.__file__ = str(OLD)
+    exec(compile(raw, str(OLD), "exec"), old.__dict__)
     sys.path.insert(0, str(ROOT))
-    from tests.qualification import check_v6_cold_issue_comment_qa as old
     from tests.qualification.qualify_v6_installed_convergence import (
         BASE,
         InstalledPRCase,

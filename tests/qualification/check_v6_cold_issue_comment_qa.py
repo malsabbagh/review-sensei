@@ -10,14 +10,12 @@ import io
 import json
 import os
 import re
-import runpy
 import subprocess
 import sys
 import tempfile
 import textwrap
 from pathlib import Path
 from unittest.mock import patch
-from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE_ID, BODY = 80311, "@reviewsensei rescan"
@@ -36,68 +34,6 @@ def require(condition, reason):
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
-
-
-def traced_driver():
-    """Trace the original child: observe real Git replies and the installed console's entry."""
-    driver = Path(os.environ["COLD_QA_DRIVER"]).resolve()
-    require(
-        driver.is_relative_to(ROOT / "tests" / "qualification"),
-        "unexpected fixture driver",
-    )
-    launcher = str(Path(sys.executable).parent / "review-sensei-github")
-    reader = str(ROOT / "tests/qualification/v6_qualification_transport.py")
-    with Path(os.environ["COLD_QA_TRACE"]).open("a", encoding="utf-8") as dest:
-
-        def observe(frame, event, value):
-            code = frame.f_code
-            if (
-                event == "call"
-                and code.co_filename == launcher
-                and code.co_name == "<module>"
-            ):
-                argv = sys.argv
-                fields = {
-                    flag: argv[argv.index(flag) + 1]
-                    for flag in ("--event", "--head-sha")
-                }
-                require(
-                    "--require-published-verdict" in argv and argv[1] == "v6-run",
-                    "not the pinned v6 entry",
-                )
-                print(
-                    json.dumps(
-                        {
-                            "entry": fields,
-                            "pid": os.getpid(),
-                            "sha": sha(Path(launcher).read_bytes()),
-                        }
-                    ),
-                    file=dest,
-                )
-            elif (
-                event == "return"
-                and code.co_filename == reader
-                and code.co_qualname == "_git_reader.<locals>.read"
-                and isinstance(value, tuple)
-            ):
-                call = frame.f_locals["call"]
-                path = urlsplit(call["path"]).path
-                if "/compare/" in path or "/git/" in path:
-                    # Never copy request headers, body, user text, query parameters or credentials.
-                    print(
-                        json.dumps(
-                            {"method": call["method"], "path": path, "status": value[0]}
-                        ),
-                        file=dest,
-                    )
-
-        sys.argv[0] = str(driver)
-        sys.setprofile(observe)
-        try:
-            runpy.run_path(str(driver), run_name="__main__")
-        finally:
-            sys.setprofile(None)
 
 
 def bind(source, pins):
@@ -192,28 +128,36 @@ def observe_jobs(jobs, launcher, head, source):
 
         if phase == "run":
             event()
-            with tempfile.TemporaryDirectory() as scratch:
-                path = Path(scratch) / "trace.jsonl"
-                observed_env = dict(
-                    env,
-                    FIXTURE_DRIVER=str(Path(__file__).resolve()),
-                    COLD_QA_DRIVER=env["FIXTURE_DRIVER"],
-                    COLD_QA_TRACE=str(path),
-                )
-                result = real(argv, *args, **{**kw, "env": observed_env})
-                require(path.is_file(), "no observations from the cold runner")
-                rows = [json.loads(s) for s in path.read_text().splitlines()]
-                entries = [r for r in rows if "entry" in r]
-                require(
-                    len(entries) == 1
-                    and entries[0]["entry"]
-                    == {"--event": "issue_comment", "--head-sha": head}
-                    and entries[0]["sha"] == job["launcher_sha256"],
-                    "physical console entry or argv did not match",
-                )
-                job["entry_pid"] = entries[0]["pid"]
-                job["wire_reads"] = [r for r in rows if "entry" not in r]
-                return result
+            driver = ROOT / "tests/qualification/v6_qualification_transport.py"
+            require(
+                Path(env["FIXTURE_DRIVER"]).resolve() == driver,
+                "unrecognized installed qualification driver",
+            )
+            request = Path(env["FIXTURE_REQUEST"]).resolve()
+            require(
+                request.parent == Path(env["RUNNER_TEMP"]).resolve()
+                and request.name == "request.json",
+                "unexpected cold job request",
+            )
+            path = request.with_name("cold-qa-observations.jsonl")
+            observed_env = dict(
+                env,
+                FIXTURE_DRIVER=str(Path(__file__).with_name("v6_cold_qa_observer.py")),
+            )
+            result = real(argv, *args, **{**kw, "env": observed_env})
+            require(path.is_file(), "no observations from the cold runner")
+            rows = [json.loads(s) for s in path.read_text().splitlines()]
+            entries = [r for r in rows if "entry" in r]
+            require(
+                len(entries) == 1
+                and entries[0]["entry"]
+                == {"--event": "issue_comment", "--head-sha": head}
+                and entries[0]["sha"] == job["launcher_sha256"],
+                "physical console entry or argv did not match",
+            )
+            job["entry_pid"] = entries[0]["pid"]
+            job["wire_reads"] = [r for r in rows if "entry" not in r]
+            return result
         # The stock planner writes its public reason to stderr on a refusal.
         with tempfile.TemporaryFile() as stderr:
             try:
@@ -458,9 +402,6 @@ if __name__ == "__main__":
             raise ValueError("no network is permitted for this qualification")
 
     sys.addaudithook(offline)
-    if sys.argv[2:3] == ["run"] and "COLD_QA_DRIVER" in os.environ:
-        traced_driver()
-        raise SystemExit(0)
     try:
         source, core, hosted = sys.argv[1:]
         pins = {"review-sensei": core, "review-sensei-github": hosted}
