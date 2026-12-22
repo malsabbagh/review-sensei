@@ -12,14 +12,16 @@ native review. Ordinary review needs no coding runtime.
 
 ### PR repair admission
 
-The [read-only admission adapter](autofix-admission.md) reconstructs the
-native v6 review and exact active finding. The core receives frozen scope,
+The [admission adapter](autofix-admission.md) reads GitHub without writing.
+It reconstructs the native v6 review and exact active finding.
+The core receives frozen scope,
 live evidence identities and role configuration. It derives the request
 key without an SDK, a GitHub token or a dependency on CodeSensei.
 
 [ADR 0156](adr/0156-code-role-routing.md) keeps the optional Code route
-independent of Review and Decision. Only an opted-in operation consults the
-installed capabilities and the operator grant for the selected profile.
+independent of Review and Decision. Opting in activates checks of installed
+capabilities and the operator grant for the selected profile. Ordinary
+review skips these checks.
 
 ## v6 GitHub review inputs
 
