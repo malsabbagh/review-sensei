@@ -29,6 +29,7 @@
     {"body": "> @reviewsensei review", "trigger": "reply", "full_review": false},
     {"body": "```\n@reviewsensei review\n```", "trigger": "reply", "full_review": false},
     {"body": "@reviewsensei review this PR", "trigger": "reply", "full_review": false},
+    {"body": "@reviewsensei review \u00e9", "trigger": "reply", "full_review": false},
     {"body": "@reviewsensei review commit abcdef", "trigger": "reply", "full_review": false},
     {"body": "@reviewsensei review commit abcdef0123456789abcdef0123456789abcdef01f", "trigger": "reply", "full_review": false},
     {"body": "@reviewsensei review commit not-a-sha", "trigger": "reply", "full_review": false},
@@ -48,6 +49,7 @@
     {"body": "@reviewsensei rescan", "fill": " ", "characters": 4097, "trigger": "size_error", "full_review": false},
     {"body": "@reviewsensei review", "fill": "\u3000", "characters": 1400, "trigger": "reply", "full_review": false},
     {"body": "@reviewsensei review", "fill": " ", "suffix": " There is some follow-up context in this discussion.", "characters": 4148, "trigger": "reply", "full_review": false},
-    {"body": "@reviewsensei review commit ", "fill": " ", "suffix": "abcdef0123456789abcdef0123456789abcdef01", "characters": 65536, "trigger": "size_error", "full_review": false}
+    {"body": "@reviewsensei review commit ", "fill": " ", "suffix": "abcdef0123456789abcdef0123456789abcdef01", "characters": 65536, "trigger": "size_error", "full_review": false},
+    {"body": "@reviewsensei review remaining", "fill": " ", "suffix": " This is follow-up context.", "characters": 4123, "trigger": "reply", "full_review": false}
   ]
 }

@@ -87,8 +87,11 @@ def _fits_command_body_limit(body: str) -> bool:
     )
 
 
-def _match_analysis_comment(body: str) -> re.Match[str] | None:
-    if isinstance(body, str) and _fits_command_body_limit(body):
+def _match_analysis_comment(
+    body: str, *, max_bytes: int = _COMMAND_BODY_LIMIT
+) -> re.Match[str] | None:
+    # Analysis syntax is ASCII, where character and UTF-8 byte counts agree.
+    if isinstance(body, str) and len(body) <= max_bytes and body.isascii():
         return _ANALYSIS_COMMAND.fullmatch(body)
     return None
 
@@ -241,11 +244,8 @@ def _resolution_from_pull(
 def _reject_oversized_analysis_comment(body: str) -> None:
     """Keep the size error for standalone commands without matching a large body."""
 
-    # Only inspect a GitHub-sized ASCII body to report the size error.
-    if len(body) > _GITHUB_COMMENT_BODY_LIMIT or not body.isascii():
-        return
-
-    match = _ANALYSIS_COMMAND.fullmatch(body)
+    # Inspect GitHub-sized bodies solely to report the standalone size error.
+    match = _match_analysis_comment(body, max_bytes=_GITHUB_COMMENT_BODY_LIMIT)
     if match is not None:
         action = "rescan" if match["rescan"] or match["remaining"] else "review"
         raise ValueError(
@@ -263,7 +263,7 @@ def resolve_issue_comment(
         _reject_oversized_analysis_comment(body)
         return _resolution_from_pull(pull, operation="reply")
 
-    match = _ANALYSIS_COMMAND.fullmatch(body)
+    match = _match_analysis_comment(body)
     if match is not None:
         requested = match["commit"]
         return _resolution_from_pull(
