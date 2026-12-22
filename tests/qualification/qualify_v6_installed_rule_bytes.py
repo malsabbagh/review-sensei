@@ -11,6 +11,7 @@ from tests.qualification.qualify_v6_installed_finding_lifecycle import (
     InstalledHumanFinding,
 )
 from tests.qualification.qualify_v6_installed_reassessment_edges import (
+    _export_fixture,
     _hunks,
     _packets,
     _read,
@@ -238,17 +239,7 @@ def qualify_rule_bytes(source, pins, destination):
             receipt["arms"][path] = {"old_blob": old, "new_blob": new, "result": result}
         # A clean, local-only auxiliary checkout makes rule bytes inspectable
         # with standard Git, without disclosing any original working directory.
-        repo = destination / "rule-repo"
-        case.git(
-            "clone",
-            "--quiet",
-            "--no-local",
-            "--no-hardlinks",
-            "--no-recurse-submodules",
-            str(case.repo),
-            str(repo),
-        )
-        _git(repo, "remote", "remove", "origin")
+        _export_fixture(case, destination / "rule-repo")
         with (destination / "rule-evidence.json").open("x", encoding="utf-8") as out:
             json.dump(receipt, out, indent=2, ensure_ascii=False)
             out.write("\n")

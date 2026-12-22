@@ -4,7 +4,7 @@ import copy
 import io
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import chdir, redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -139,6 +139,28 @@ class NativeEdgeObservationControls(unittest.TestCase):
                 bad["pid"] = 7
             with self.subTest(role=role), self.assertRaises(ValueError):
                 edges._verify_replay(base, bad, 12)
+
+    def test_exports_resolve_relative_paths_from_the_caller(self):
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+            case = edges.InstalledHumanFinding()
+            case.repo = Path.cwd() / "consumer"
+            case.repo.mkdir()
+            case.git("init", "-q", "-b", "main")
+            case.git("commit", "--allow-empty", "-qm", "Exported fixture")
+            case.first = case.git("rev-parse", "HEAD")
+            destination = Path("proof files")
+            destination.mkdir()
+            for name in ("repo", "rule-repo"):
+                with self.subTest(name=name):
+                    export = destination / name
+                    edges._export_fixture(case, export)
+                    self.assertEqual(edges._git(export, "remote"), b"")
+                    self.assertEqual(
+                        edges._git(export, "rev-parse", "HEAD").decode().strip(),
+                        case.first,
+                    )
+                    self.assertFalse((case.repo / export).exists())
+                    self.assertFalse((export / ".git/logs/HEAD").exists())
 
     def test_selector_is_opt_in_and_new_directory_is_exclusive(self):
         args = [

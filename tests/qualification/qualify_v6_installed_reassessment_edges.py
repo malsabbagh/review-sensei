@@ -365,6 +365,29 @@ def _control(case, paths, blobs, expected, roots, native_review, index, *, group
     return good, replay, lost
 
 
+def _export_fixture(case, destination: Path):
+    # case.git runs in the disposable consumer. Resolve relative destinations
+    # against the caller before invoking Git and keep local paths out of reflogs.
+    export = destination.absolute()
+    case.git(
+        "clone",
+        "--quiet",
+        "--no-local",
+        "--no-hardlinks",
+        "--no-recurse-submodules",
+        "--config",
+        "core.logAllRefUpdates=false",
+        "--",
+        str(case.repo),
+        str(export),
+    )
+    _git(export, "remote", "remove", "origin")
+    require(
+        _git(export, "rev-parse", "HEAD").decode().strip() == case.first,
+        "exported checkout points to the wrong head",
+    )
+
+
 def qualify(source, pins, destination: Path):
     # bind() verifies HEAD and both installed module origins. Its transport also
     # checks every wheel's enabled runtime member against its immutable source.
@@ -457,20 +480,7 @@ def qualify(source, pins, destination: Path):
         # rendering override. Plain Git readback must expose every committed
         # hunk; retain the before/after REST values explicitly in the receipt.
         export = destination / "repo"
-        case.git(
-            "clone",
-            "--quiet",
-            "--no-local",
-            "--no-hardlinks",
-            "--no-recurse-submodules",
-            str(case.repo),
-            str(export),
-        )
-        _git(export, "remote", "remove", "origin")
-        require(
-            _git(export, "rev-parse", "HEAD").decode().strip() == case.first,
-            "exported checkout points to the wrong head",
-        )
+        _export_fixture(case, export)
         require(
             _hunks(
                 _git(
