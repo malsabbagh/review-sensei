@@ -23,6 +23,7 @@
     {"body": "@reviewsensei re-scan\u000b", "trigger": "reply", "full_review": false},
     {"body": "@reviewsensei rescan\u00a0", "trigger": "reply", "full_review": false},
     {"body": "@reviewsensei review\u2028", "trigger": "reply", "full_review": false},
+    {"body": "@review\u017fensei review", "trigger": "reply", "full_review": false},
     {"body": "@reviewsensei re\u017fcan", "trigger": "reply", "full_review": false},
     {"body": "@reviewsensei re  scan", "trigger": "reply", "full_review": false},
     {"body": "> @reviewsensei review", "trigger": "reply", "full_review": false},
