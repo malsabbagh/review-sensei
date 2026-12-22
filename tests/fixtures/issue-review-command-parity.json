@@ -35,12 +35,18 @@
     ["@sensei Re\tScAn COMMIT ABCDEF0", "rescan"],
     ["@sensei re-scan", "rescan"],
     ["@sensei re scan", "rescan"],
-    ["@SENSEI rescan", "reply"]
+    ["@SENSEI rescan", "reply"],
+    ["@ReviewSensei review remaining", "remaining"],
+    ["@ReviewSensei review remaining commit ABCDEF0", "remaining"],
+    ["@SeNsEi review", "reply"],
+    ["@Sensei rescan", "reply"]
   ],
   "padded_cases": [
     {"body": "@reviewsensei review", "length": 4096, "fill": " ", "action": "review"},
     {"body": "@reviewsensei review", "length": 4097, "fill": " ", "action": "size_error"},
     {"body": "@reviewsensei rescan", "length": 4097, "fill": " ", "action": "size_error"},
-    {"body": "@reviewsensei review", "length": 1400, "fill": "\u3000", "action": "reply"}
+    {"body": "@reviewsensei review", "length": 1400, "fill": "\u3000", "action": "reply"},
+    {"body": "@reviewsensei review", "length": 4096, "fill": " ", "suffix": " There is some follow-up context in this discussion.", "action": "reply"},
+    {"body": "@reviewsensei review commit ", "length": 65496, "fill": " ", "suffix": "abcdef0123456789abcdef0123456789abcdef01", "action": "size_error"}
   ]
 }

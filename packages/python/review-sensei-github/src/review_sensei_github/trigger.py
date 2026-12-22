@@ -241,26 +241,11 @@ def _resolution_from_pull(
 def _reject_oversized_analysis_comment(body: str) -> None:
     """Keep the size error for standalone commands without matching a large body."""
 
-    # This diagnostic only classifies ASCII within the GitHub source-body ceiling.
+    # Only inspect a GitHub-sized ASCII body to report the size error.
     if len(body) > _GITHUB_COMMENT_BODY_LIMIT or not body.isascii():
         return
 
-    # Discard only permitted trailing padding. Keep up to two separators
-    # per run so the single-separator rule in "re scan" still applies.
-    compact: list[str] = []
-    horizontal_space = 0
-    for character in body.rstrip(" \t\r\n"):
-        if character in " \t":
-            if horizontal_space == 2:
-                continue
-            horizontal_space += 1
-        else:
-            horizontal_space = 0
-        compact.append(character)
-        if len(compact) > _COMMAND_BODY_LIMIT:
-            return
-
-    match = _ANALYSIS_COMMAND.fullmatch("".join(compact))
+    match = _ANALYSIS_COMMAND.fullmatch(body)
     if match is not None:
         action = "rescan" if match["rescan"] or match["remaining"] else "review"
         raise ValueError(

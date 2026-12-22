@@ -430,6 +430,12 @@ class GitHubTriggerTests(unittest.TestCase):
         )
         self.assertIsNone(extract_requested_commit(f"@sensei re-scan {('c' * 40)}"))
         self.assertIsNone(extract_requested_commit(None))  # type: ignore[arg-type]
+        for command in ("review", "rescan", "review remaining"):
+            with self.subTest(command=command):
+                self.assertEqual(
+                    extract_requested_commit(f"@reviewsensei {command} commit ABCDEF0"),
+                    "abcdef0",
+                )
 
     def test_choose_head_sha_accepts_prefix_or_exact_match(self):
         pull = _pull()
@@ -470,7 +476,11 @@ class GitHubTriggerTests(unittest.TestCase):
         head = cases["head_sha"]
         pull = _pull(head_sha=head)
         padded_cases = [
-            (case["body"].ljust(case["length"], case["fill"]), case["action"])
+            (
+                case["body"].ljust(case["length"], case["fill"])
+                + case.get("suffix", ""),
+                case["action"],
+            )
             for case in cases["padded_cases"]
         ]
         for body, action in [*cases["cases"], *padded_cases]:
