@@ -12,7 +12,7 @@ from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[2]
 OLD = ROOT / "tests/qualification/check_v6_cold_issue_comment_qa.py"
-OLD_SHA = "884dcd1fe0a516120ed32976acd45bf54c96ae0b14faf273d2a30f026792a953"
+OLD_SHA = "300aba8ae29532339ac3ea063d55484689c5d1eb1165b5ca89137e5c48c58623"
 COMMENT = {"id": 80311, "body": "@reviewsensei rescan", "permission": "write"}
 ACTIVE = None
 

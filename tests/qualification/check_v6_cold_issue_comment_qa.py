@@ -160,17 +160,36 @@ def observe_jobs(jobs, launcher, head, source):
             return result
         # The stock planner writes its public reason to stderr on a refusal.
         with tempfile.TemporaryFile() as stderr:
+            returncode = None
             try:
-                return real(argv, *args, **{**kw, "stderr": stderr})
+                result = real(argv, *args, **{**kw, "stderr": stderr})
+            except subprocess.CalledProcessError as exc:
+                returncode = exc.returncode
+                raise
+            else:
+                returncode = result.returncode
+                return result
             finally:
                 event()
                 stderr.seek(0)
-                job["permission_refused"] = (
-                    b"v6_rescan_permission_unverified" in stderr.read()
+                job["permission_refused"] = confirmed_permission_refusal(
+                    returncode, stderr.read()
                 )
 
     with patch.object(subprocess, "run", observe):
         yield
+
+
+def confirmed_permission_refusal(returncode, stderr):
+    """The installed planner's refusal has no JSON outcome: it exits 1 with this error."""
+    if returncode != 1:
+        return False
+    lines = stderr.splitlines()
+    while lines and not lines[-1]:
+        lines.pop()
+    return bool(lines) and lines[-1] == (
+        b"review_sensei.errors.ReviewInputError: v6_rescan_permission_unverified"
+    )
 
 
 def attested_reads(rows, base, head, base_blob, head_blob):
