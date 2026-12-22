@@ -159,6 +159,7 @@ def observe_jobs(jobs, launcher, head, source):
             job["wire_reads"] = [r for r in rows if "entry" not in r]
             return result
         # The stock planner writes its public reason to stderr on a refusal.
+        job["permission_refused"] = False
         with tempfile.TemporaryFile() as stderr:
             returncode = None
             try:
@@ -170,11 +171,16 @@ def observe_jobs(jobs, launcher, head, source):
                 returncode = result.returncode
                 return result
             finally:
-                event()
-                stderr.seek(0)
-                job["permission_refused"] = confirmed_permission_refusal(
-                    returncode, stderr.read()
-                )
+                # A child can fail before creating its event. Preserve that
+                # original exception instead of replacing it with FileNotFoundError.
+                if returncode is not None and (
+                    returncode == 0 or Path(env["GITHUB_EVENT_PATH"]).is_file()
+                ):
+                    event()
+                    stderr.seek(0)
+                    job["permission_refused"] = confirmed_permission_refusal(
+                        returncode, stderr.read()
+                    )
 
     with patch.object(subprocess, "run", observe):
         yield

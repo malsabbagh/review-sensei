@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 OLD = ROOT / "tests/qualification/check_v6_cold_issue_comment_qa.py"
-OLD_SHA = "300aba8ae29532339ac3ea063d55484689c5d1eb1165b5ca89137e5c48c58623"
+OLD_SHA = "9ae97730d432c4587cbb1727338090b2a337f817a9f9f88b7aae4e56e8aa8918"
 COMMENT = {"id": 80311, "body": "@reviewsensei rescan", "permission": "write"}
 ACTIVE = None
 
@@ -45,7 +45,7 @@ def observe(event, args):
     }:
         kind = "filesystem mutation"
     elif event == "open" and (
-        any(x in (args[1] or "") for x in "wax+")
+        (isinstance(args[1], str) and any(x in args[1] for x in "wax+"))
         or args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND)
     ):
         kind = "filesystem mutation"
@@ -63,13 +63,13 @@ def observe(event, args):
     raise Early(kind)
 
 
-def mixed_action_rejection(exc, action):
-    from tests.qualification.v6_qualification_transport import MixedIssueCommentAction
-
-    return type(exc) is MixedIssueCommentAction and exc.action == action
+def mixed_action_rejection(exc, action, expected_type):
+    return type(exc) is expected_type and exc.action == action
 
 
 def invalid(entry, common, remote, action):
+    from tests.qualification.v6_qualification_transport import MixedIssueCommentAction
+
     global ACTIVE
     seen, rejected = [], False
     ACTIVE = (str(remote), seen)
@@ -84,7 +84,7 @@ def invalid(entry, common, remote, action):
         except Early:
             pass
         except (TypeError, ValueError) as exc:
-            rejected = mixed_action_rejection(exc, action)
+            rejected = mixed_action_rejection(exc, action, MixedIssueCommentAction)
     finally:
         ACTIVE = None
     if seen:

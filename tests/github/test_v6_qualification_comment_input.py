@@ -36,10 +36,22 @@ class CommentQualificationInput(unittest.TestCase):
             transport._resolve_event_action("opened", shape.COMMENT)
         error = raised.exception
         forged = ValueError(*error.args)
-        self.assertFalse(shape.mixed_action_rejection(forged, "opened"))
-        self.assertFalse(shape.mixed_action_rejection(error, "closed"))
+        self.assertFalse(
+            shape.mixed_action_rejection(
+                forged, "opened", transport.MixedIssueCommentAction
+            )
+        )
+        self.assertFalse(
+            shape.mixed_action_rejection(
+                error, "closed", transport.MixedIssueCommentAction
+            )
+        )
         error.args = ("different human-readable explanation",)
-        self.assertTrue(shape.mixed_action_rejection(error, "opened"))
+        self.assertTrue(
+            shape.mixed_action_rejection(
+                error, "opened", transport.MixedIssueCommentAction
+            )
+        )
         self.assertEqual(
             transport._resolve_event_action("created", shape.COMMENT), "created"
         )
@@ -61,7 +73,7 @@ def early_write(**kwargs):
 try:
     q.invalid(early_write,{},remote,'opened')
 except ValueError as exc:
-    if 'before rejection' not in str(exc) or outsider.exists(): sys.exit(2)
+    if str(exc) != 'mixed issue_comment/opened reached filesystem mutation before rejection' or outsider.exists(): sys.exit(2)
 else: sys.exit(3)
 """
         with tempfile.TemporaryDirectory() as tmp:
@@ -83,6 +95,7 @@ else: sys.exit(3)
     def test_reading_unrelated_files_or_import_directories_is_not_a_mutation(self):
         with patch.object(shape, "ACTIVE", ("/synthetic/nonexistent", [])):
             shape.observe("open", ("/elsewhere/readable", "r", os.O_RDONLY))
+            shape.observe("open", ("/elsewhere/readable", None, os.O_RDONLY))
             shape.observe("os.listdir", ("/elsewhere",))
             shape.observe("os.scandir", ("/elsewhere",))
             self.assertEqual(shape.ACTIVE[1], [])
