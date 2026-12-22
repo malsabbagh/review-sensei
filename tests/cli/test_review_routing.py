@@ -1,0 +1,142 @@
+"""Exercise credential selection through the actual Review CLI without inference."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from collections.abc import Mapping
+from pathlib import Path
+from unittest.mock import patch
+
+from review_sensei.cli import _parser, resolve_review_inference
+from review_sensei.configuration import (
+    BACKEND_DEFAULTS,
+    ConfigurationError,
+    parse_configuration_text,
+    resolve_inference,
+)
+from review_sensei.errors import ReviewInputError
+
+OPENAI = "schema: 1\nrouting:\n  default_profile: openai-compatible\n"
+LOCAL = """schema: 1
+routing:
+  default_profile: cloud-ollama
+  review:
+    profile: local-ollama
+decision:
+  enabled: true
+  allow_remote: true
+"""
+CUSTOM = """advanced:
+  endpoint:
+    base_url: https://gateway.example.test/v1
+    allow_custom_endpoint: true
+"""
+
+
+class _SyntheticEnvironment(Mapping):
+    def __init__(self):
+        self.keys_by_name = {
+            name: f"synthetic-{name}"
+            for name in (
+                "OPENAI_API_KEY",
+                "GEMINI_API_KEY",
+                "OPENROUTER_API_KEY",
+                "OLLAMA_API_KEY",
+                "GATEWAY_KEY",
+            )
+        }
+        self.reads = []
+
+    def __getitem__(self, name):
+        if name.endswith("_KEY"):
+            self.reads.append(name)
+        return self.keys_by_name[name]
+
+    def __iter__(self):
+        return iter(self.keys_by_name)
+
+    def __len__(self):
+        return len(self.keys_by_name)
+
+
+class ReviewRoutingTests(unittest.TestCase):
+    def setUp(self):
+        self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "route.yml"
+        self.env = _SyntheticEnvironment()
+        self.enterContext(patch("os.environ", self.env))
+
+    def review(self, config, *options):
+        self.path.write_text(config, encoding="utf-8")
+        argv = ["--config", str(self.path), "--diff", "example.patch", *options]
+        return resolve_review_inference(_parser().parse_args(argv), argv)
+
+    def test_every_remote_review_profile_reads_just_the_selected_key(self):
+        for backend, defaults in BACKEND_DEFAULTS.items():
+            if not defaults.credential_required:
+                continue
+            with self.subTest(backend=backend):
+                self.env.reads.clear()
+                settings, key = self.review(
+                    OPENAI.replace("openai-compatible", backend)
+                )
+                self.assertEqual(self.env.reads, [defaults.credential_env])
+                self.assertEqual(key, self.env.keys_by_name[defaults.credential_env])
+                self.assertEqual(settings.model, defaults.model)
+
+    def test_local_review_never_probes_the_cloud_decision_key(self):
+        self.assertFalse(
+            resolve_inference(
+                parse_configuration_text(LOCAL), environ=self.env
+            ).credential_present
+        )
+        self.assertIsNone(self.review(LOCAL)[1])
+        self.assertEqual(self.env.reads, [])
+
+    def test_only_the_final_gateway_key_is_read(self):
+        for config, options in (
+            (OPENAI + CUSTOM, ["--api-key-env", "GATEWAY_KEY"]),
+            (OPENAI + CUSTOM + "    credential_env: GATEWAY_KEY\n", []),
+            (LOCAL, ["--api-key-env", "GATEWAY_KEY"]),
+        ):
+            with self.subTest(config=config, options=options):
+                self.env.reads.clear()
+                _, key = self.review(config, *options)
+                self.assertEqual(key, "synthetic-GATEWAY_KEY")
+                self.assertEqual(self.env.reads, ["GATEWAY_KEY"])
+
+    def test_cli_and_preset_reject_cross_origin_overrides_before_key_lookup(self):
+        for extra in ([], ["--profile", "fast-triage"]):
+            with self.subTest(extra=extra):
+                with self.assertRaisesRegex(ReviewInputError, "origin"):
+                    self.review(
+                        OPENAI, *extra, "--base-url", "https://gateway.example.test/v1"
+                    )
+                self.assertEqual(self.env.reads, [])
+
+    def test_legacy_review_endpoint_survives_decision_only_selection(self):
+        config = (
+            """schema: 1
+inference:
+  backend: openai-compatible
+routing:
+  default_profile: cloud-ollama
+decision:
+  enabled: true
+  allow_remote: true
+"""
+            + CUSTOM
+        )
+        settings, key = self.review(config)
+        self.assertEqual(settings.base_url, "https://gateway.example.test/v1")
+        self.assertEqual(key, "synthetic-OPENAI_API_KEY")
+        self.assertEqual(self.env.reads, ["OPENAI_API_KEY"])
+
+    def test_error_names_the_routed_model_and_source_line(self):
+        config = "schema: 1\nrouting:\n  review:\n    profile: local-ollama\n    model: nope:cloud\n"
+        with self.assertRaises(ConfigurationError) as error:
+            self.review(config)
+        self.assertEqual(error.exception.line, 5)
+        self.assertEqual(error.exception.field, "routing.review.model")
+        self.assertIn("Update routing.review.model", str(error.exception))
+        self.assertEqual(self.env.reads, [])

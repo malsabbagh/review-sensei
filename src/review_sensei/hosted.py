@@ -20,6 +20,7 @@ explicitly by the workflow, which owns ``$GITHUB_OUTPUT``.
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -140,6 +141,7 @@ def plan_hosted_execution(
         cli_provider=cli_provider,
         cli_model=cli_model,
         environ=environ,
+        defer_credentials=True,
     )
     if resolved.backend == "gemini" or (
         configuration.decision.enabled and configuration.decision.provider == "gemini"
@@ -169,8 +171,13 @@ def plan_hosted_execution(
             base_url=resolved.base_url,
             credential_env=resolved.credential_env,
         )
+    key = resolved.credential_env if resolved.credential_required else None
+    configuration.validate_role_credentials(resolved.base_url, key)
+    environment = os.environ if environ is None else environ
     return replace(
-        _plan_from(resolved, policy, source=configuration.source), decision=decision
+        _plan_from(resolved, policy, source=configuration.source),
+        decision=decision,
+        credential_present=bool(key and environment.get(key, "").strip()),
     )
 
 

@@ -8,13 +8,14 @@ import argparse
 import math
 import os
 import sys
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from ..configuration import (
     BACKEND_DEFAULTS,
     IGNORED_PROVIDER_ENVIRONMENT_SETTINGS,
+    ProviderEnvironment,
     load_configuration,
     resolve_inference,
 )
@@ -40,7 +41,6 @@ from ..providers.openrouter import (
     is_allowlisted_openrouter_endpoint,
 )
 from ..providers.profiles import get_provider_profile
-from ..role_routing import validate_core_role_credentials
 
 DEFAULT_PROVIDER_MODE = "local"
 DEFAULT_LOCAL_MODEL = "qwen3.5:4b"
@@ -505,33 +505,18 @@ _CANONICAL_BACKEND_ADAPTERS: Mapping[str, str] = _canonical_backend_adapters()
 # selection.  Only the two documented overrides and the credential variables
 # participate, so a retired provider-mode or provider-specific model chain has
 # no runtime effect on a local review.
-_REVIEW_ENVIRON_KEYS = (
-    "GEMINI_API_KEY",
-    "REVIEWSENSEI_PROVIDER",
-    "REVIEWSENSEI_MODEL",
-    "OLLAMA_API_KEY",
-    "OPENROUTER_API_KEY",
-    "OPENAI_API_KEY",
+_REVIEW_ENVIRON_KEYS = frozenset(
+    {"REVIEWSENSEI_PROVIDER", "REVIEWSENSEI_MODEL"}
+    | {
+        backend.credential_env
+        for backend in BACKEND_DEFAULTS.values()
+        if backend.credential_env
+    }
 )
 
 
-class _ReviewEnvironment(Mapping[str, str]):
-    """Resolve only the credential name selected by the canonical review route."""
-
-    def __getitem__(self, name: str) -> str:
-        if name not in _REVIEW_ENVIRON_KEYS:
-            raise KeyError(name)
-        return os.environ[name]
-
-    def __iter__(self) -> Iterator[str]:
-        return (name for name in os.environ if name in _REVIEW_ENVIRON_KEYS)
-
-    def __len__(self) -> int:
-        return sum(1 for _ in self)
-
-
 def _review_environ() -> Mapping[str, str]:
-    return _ReviewEnvironment()
+    return ProviderEnvironment(os.environ, _REVIEW_ENVIRON_KEYS)
 
 
 def _warn_ignored_provider_environment() -> None:
@@ -598,6 +583,7 @@ def resolve_review_inference(
     ):
         if isinstance(value, str) and not value.strip():
             raise ReviewInputError(f"{option} requires a non-empty value")
+    configuration = load_configuration(getattr(args, "config", None))
     if getattr(args, "profile", None):
         profile = get_provider_profile(str(args.profile))
         adapter = _adapter_for_provider(getattr(args, "provider", None))
@@ -609,15 +595,10 @@ def resolve_review_inference(
         args.provider = profile.provider
         if not _cli_option_set(argv, "--model", explicit=explicit):
             args.model = profile.model
-        config = load_configuration(getattr(args, "config", None))
-        if config.is_declared("routing"):
-            decision = config.decision
-            validate_core_role_credentials(
-                cli_base_url if isinstance(cli_base_url, str) else profile.base_url,
-                profile.api_key_env if profile.requires_api_key else None,
-                decision.endpoint if decision.enabled else None,
-                decision.api_key_env if decision.enabled else None,
-            )
+        configuration.validate_role_credentials(
+            cli_base_url if isinstance(cli_base_url, str) else profile.base_url,
+            profile.api_key_env if profile.requires_api_key else None,
+        )
         api_key = _resolve_api_key(args, argv=argv)
         return (
             _provider_settings_from_args(
@@ -628,12 +609,12 @@ def resolve_review_inference(
             ),
             api_key,
         )
-    configuration = load_configuration(getattr(args, "config", None))
     resolved = resolve_inference(
         configuration,
         cli_provider=cli_provider if isinstance(cli_provider, str) else None,
         cli_model=cli_model if isinstance(cli_model, str) else None,
         environ=_review_environ(),
+        defer_credentials=True,
     )
     args.provider = _CANONICAL_BACKEND_ADAPTERS[resolved.backend]
     args.model = cli_model if isinstance(cli_model, str) else resolved.model
@@ -648,16 +629,10 @@ def resolve_review_inference(
     args.api_key_env = (
         cli_api_key_env if isinstance(cli_api_key_env, str) else None
     ) or resolved.credential_env
-    if configuration.is_declared("routing"):
-        decision = configuration.decision
-        validate_core_role_credentials(
-            args.base_url,
-            args.api_key_env
-            if resolved.credential_required or cli_api_key_env
-            else None,
-            decision.endpoint if decision.enabled else None,
-            decision.api_key_env if decision.enabled else None,
-        )
+    use_key = resolved.credential_required or cli_api_key_env is not None
+    configuration.validate_role_credentials(
+        args.base_url, args.api_key_env if use_key else None
+    )
     cli_timeout = _explicit_cli_value(args, argv, "timeout-seconds")
     args.timeout_seconds = (
         cli_timeout
@@ -673,15 +648,12 @@ def resolve_review_inference(
             raise ReviewInputError(
                 "--fixture-response is only valid with --provider fixture"
             )
-        api_key = _resolve_api_key(args, argv=argv)
-        if not resolved.credential_required:
-            # A backend that requires no credential never receives one
-            # implicitly: a cloud key exported for another backend must not
-            # travel to a local endpoint.  An explicit --api-key-env still
-            # passes the named variable through.
-            if not _cli_option_set(argv, "--api-key-env", explicit=explicit):
-                api_key = None
-        elif not api_key:
+        # Validate the final endpoint before reading the selected key. A local
+        # backend only uses a key when the caller explicitly names one.
+        _require_allowlisted_openai_endpoint(args)
+        _require_allowlisted_openrouter_configuration(args)
+        api_key = _resolve_api_key(args, argv=argv) if use_key else None
+        if resolved.credential_required and not api_key:
             raise ReviewInputError(
                 f"environment variable {args.api_key_env} is unavailable"
             )

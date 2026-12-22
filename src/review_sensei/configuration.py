@@ -22,7 +22,7 @@ import os
 import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 from urllib.parse import urlsplit
 
 from .api_work import DEFAULT_API_REQUEST_LIMIT, MAX_API_REQUEST_LIMIT
@@ -571,6 +571,39 @@ class ProductConfiguration:
     review: ReviewSection = field(default_factory=ReviewSection)
     decision: DecisionConfiguration = field(default_factory=DecisionConfiguration)
 
+    @property
+    def review_backend_path(self) -> str:
+        line = self.line_of("inference.backend")
+        if line is not None:
+            for path in ("routing.review.profile", "routing.default_profile"):
+                if self.line_of(path) == line:
+                    return path
+        return "inference.backend"
+
+    @property
+    def review_model_path(self) -> str:
+        if self.is_declared("routing.review.model"):
+            return "routing.review.model"
+        return "inference.model"
+
+    @property
+    def review_routing_selected(self) -> bool:
+        """A Decision-only route leaves explicit legacy Review settings intact."""
+        return self.review_backend_path != "inference.backend" or self.is_declared(
+            "routing.review.model"
+        )
+
+    def validate_role_credentials(self, endpoint: str, key: str | None) -> None:
+        """Check the effective Review selection against the configured roles."""
+        if self.is_declared("routing"):
+            validate_core_role_credentials(
+                endpoint,
+                key,
+                self.decision.endpoint if self.decision.enabled else None,
+                self.decision.api_key_env if self.decision.enabled else None,
+                routed_review=self.review_routing_selected,
+            )
+
     def is_declared(self, field_path: str) -> bool:
         return field_path in self.declared
 
@@ -621,7 +654,7 @@ def parse_configuration_text(
     """Parse and validate one configuration document."""
 
     raw_values, raw_lines = _parse_document(text, source=source)
-    values, lines = expand_role_routing(raw_values, raw_lines)
+    values, lines = expand_role_routing(raw_values, raw_lines, source=source)
     return _build_configuration(
         values,
         lines,
@@ -2088,14 +2121,38 @@ class ResolvedInference:
         )
 
 
+class ProviderEnvironment(Mapping[str, str]):
+    """Restrict environment names without copying or probing unrelated keys."""
+
+    def __init__(self, source: Mapping[str, str], allowed: frozenset[str]):
+        self._source = source
+        self._allowed = allowed
+
+    def __getitem__(self, name: str) -> str:
+        if name not in self._allowed:
+            raise KeyError(name)
+        return self._source[name]
+
+    def __iter__(self) -> Iterator[str]:
+        return (name for name in self._source if name in self._allowed)
+
+    def __len__(self) -> int:
+        return sum(1 for _ in self)
+
+
 def resolve_inference(
     configuration: ProductConfiguration | None = None,
     *,
     cli_provider: str | None = None,
     cli_model: str | None = None,
     environ: Mapping[str, str] | None = None,
+    defer_credentials: bool = False,
 ) -> ResolvedInference:
-    """Resolve the effective backend and model from the documented precedence."""
+    """Resolve the effective backend and model from the documented precedence.
+
+    Callers applying further endpoint or key overrides must defer credential
+    resolution and validate the final route before looking up the selected key.
+    """
 
     configuration = (
         configuration if configuration is not None else default_configuration()
@@ -2103,18 +2160,8 @@ def resolve_inference(
     environment = os.environ if environ is None else environ
     _reject_retired_provider_environment(environment)
 
-    def config_field_source(legacy: str, alternatives: tuple[str, ...]) -> str:
-        line = configuration.line_of(legacy)
-        if line is not None:
-            for path in alternatives:
-                if configuration.line_of(path) == line:
-                    return path
-        return legacy
-
-    backend_path = config_field_source(
-        "inference.backend", ("routing.review.profile", "routing.default_profile")
-    )
-    model_path = config_field_source("inference.model", ("routing.review.model",))
+    backend_path = configuration.review_backend_path
+    model_path = configuration.review_model_path
     provenance: dict[str, Provenance] = {}
     backend_choice = _first_non_empty(
         (
@@ -2225,17 +2272,10 @@ def resolve_inference(
         provenance["credential_env"] = Provenance(
             "packaged default", f"packaged default for backend '{backend}'"
         )
-    if configuration.is_declared("routing"):
-        decision = configuration.decision
-        validate_core_role_credentials(
-            base_url,
-            credential_env if defaults.credential_required else None,
-            decision.endpoint if decision.enabled else None,
-            decision.api_key_env if decision.enabled else None,
+    if not defer_credentials:
+        configuration.validate_role_credentials(
+            base_url, credential_env if defaults.credential_required else None
         )
-    credential_present = bool(
-        credential_env and environment.get(credential_env, "").strip()
-    )
     provenance["runner_kind"] = Provenance(
         "packaged default", f"packaged default for backend '{backend}'"
     )
@@ -2249,6 +2289,12 @@ def resolve_inference(
     timeout_seconds = _resolve_timeout(configuration, defaults=defaults)
     inference_location = (
         "local" if backend == "fixture" or _is_loopback_url(base_url) else "remote"
+    )
+    credential_present = bool(
+        not defer_credentials
+        and defaults.credential_required
+        and credential_env
+        and environment.get(credential_env, "").strip()
     )
     return ResolvedInference(
         backend=backend,
@@ -2459,14 +2505,15 @@ def _model_error(
     problem: str,
 ) -> ConfigurationError:
     from_file = provenance.source == "configuration file"
+    field_path = configuration.review_model_path
     remedy = (
-        f"Update inference.model in {configuration.source} or set REVIEWSENSEI_MODEL "
+        f"Update {field_path} in {configuration.source} or set REVIEWSENSEI_MODEL "
         f"to a model valid for '{backend}'."
         if from_file
         else f"Pass --model or set REVIEWSENSEI_MODEL to a model valid for '{backend}'."
     )
     origin = (
-        "inference.model from the configuration file"
+        f"{field_path} from the configuration file"
         if from_file
         else f"model from {provenance.detail}"
     )
@@ -2476,7 +2523,7 @@ def _model_error(
         f"{remedy}"
     )
     if from_file:
-        return _located(configuration, "inference.model", message)
+        return _located(configuration, field_path, message)
     return ConfigurationError(message)
 
 

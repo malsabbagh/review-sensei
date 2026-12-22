@@ -18,6 +18,7 @@ from typing import Any
 import review_sensei
 from review_sensei.configuration import (
     ProductConfiguration,
+    ProviderEnvironment,
     customization_directories,
 )
 from review_sensei.convergence import (
@@ -110,11 +111,11 @@ from .models import (
 
 def filtered_hosted_environ(
     environ: Mapping[str, str] | None = None,
-) -> dict[str, str]:
-    """Return allowlisted hosted execution environment variables."""
+) -> Mapping[str, str]:
+    """Expose only allowlisted hosted variables without reading unused keys."""
 
     source = os.environ if environ is None else environ
-    return {k: source[k] for k in _ALLOWED_ENV_KEYS if k in source}
+    return ProviderEnvironment(source, frozenset(_ALLOWED_ENV_KEYS))
 
 
 def _resolve_trusted_v6_subdir(

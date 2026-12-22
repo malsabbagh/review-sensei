@@ -391,41 +391,50 @@ and [OpenAI Decisions](https://developers.openai.com/api/docs/guides/decisions).
 
 ## One provider default and per-role selection
 
-The optional `routing` block selects a common **provider**, not one model for
-all tasks. Review and Decision continue to consume their own typed profiles.
-Omitting the block leaves existing configurations unchanged. Decision remains
-off until explicitly enabled; selecting a cloud profile does not itself
-authorize Decision to send data remotely.
+Use `routing.default_profile` to select a common provider. Review and Decision
+choose their models independently. Existing configurations can omit `routing`.
+Decision requires `decision.enabled: true`, and a remote Decision route also
+requires `decision.allow_remote: true`.
 
 ```yaml
 schema: 1
 routing:
   default_profile: cloud-ollama
-  # review.model or decision.model can independently override the role default.
 decision:
   enabled: true
   allow_remote: true
 ```
 
-This example resolves the existing DeepSeek review model and Ollama Cloud
-Clef for decisions using the provider's existing credential. On local Ollama
-the built-in local model is used and the Decision adapter takes no API key.
-For providers without an established Decision-model default, set
-`routing.decision.model` explicitly; OpenRouter also needs its existing
-`decision.upstream_provider`. The CLI never picks a substitute model or a
-different provider on an unavailable route.
+The example uses the packaged DeepSeek Review model and the Clef Decision
+model. Both use `OLLAMA_API_KEY`. These are the defaults for each profile
+when the corresponding role is enabled.
 
-For an **independent core CLI** Decision route, add
-`routing.decision.profile: openrouter` and select your supported model. The
-Decision adapter uses `OPENROUTER_API_KEY` by default and the review still
-uses `OLLAMA_API_KEY`. `routing.review.profile` changes Review alone.
-An explicit legacy role setting takes precedence over the shared default;
-contradictory explicit legacy and new settings are rejected. Existing explicit
-Review command-line / environment overrides still apply only to Review.
-Built-in profile names use the existing review backend spelling:
-`local-ollama`, `cloud-ollama`, `openrouter`, `openai-compatible`, `gemini`.
+| Profile | Review model | Decision model | Default credential |
+| --- | --- | --- | --- |
+| `local-ollama` | `qwen3.5:4b` | `qwen3.5:4b` | None |
+| `cloud-ollama` | `deepseek-v4.1-flash:cloud` | `clef` | `OLLAMA_API_KEY` |
+| `openrouter` | `deepseek/deepseek-v4.1-flash` | Set explicitly | `OPENROUTER_API_KEY` |
+| `openai-compatible` | `gpt-4o-mini` | Set explicitly | `OPENAI_API_KEY` |
+| `gemini` | `gemini-3.8-flash` | Set explicitly | `GEMINI_API_KEY` |
 
-**Hosted v6 still enforces its same-origin and single-credential boundary.**
-An incompatible hosted plan is held before inference, not silently rerouted.
-No new workflow secret, permission, external provider call or CodeSensei
-autofix invocation is introduced by this configuration option.
+To change a single role, set `routing.review.profile` or
+`routing.decision.profile`. Each accepts its own model through
+`routing.review.model` or `routing.decision.model`. A Review model override
+leaves the Decision model unchanged, even on local Ollama. Remove
+`routing.decision` when you disable Decision. A shared default can remain.
+
+Legacy `inference.backend` and `decision.provider` selections override the
+shared default. Explicit settings for the same role must agree, including
+`inference.model` and `decision.model` with their corresponding routing fields.
+An empty legacy selector counts as omitted. Review command-line and
+environment overrides apply only to Review.
+
+For an independent Decision route in the core CLI, use
+`routing.decision.profile: openrouter`, select a supported Decision model
+and set `decision.upstream_provider`. In the example above, this would use
+`OPENROUTER_API_KEY` for Decision while Review keeps `OLLAMA_API_KEY`.
+Use a dedicated credential variable for a routed custom Review gateway.
+Two origins cannot share a credential name. **Hosted v6 requires remote
+Decision requests to use the Review provider's approved HTTPS origin and
+credential.** Local Decision needs the local runner. Gemini is available in
+the core CLI. Hosted v6 stops incompatible plans before inference.
