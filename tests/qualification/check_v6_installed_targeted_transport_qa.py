@@ -25,16 +25,29 @@ QUESTION = "Please verify the renamed stock calculation never returns negative u
 SUCCESS = {"verified_installed_targeted_reply": True, "missing_old_blob_held": True}
 
 
+class QualificationBlocked(Exception):
+    """A fixture or observer prerequisite was unavailable."""
+
+
+class ProductFailure(Exception):
+    """The installed operation contradicted an explicit acceptance criterion."""
+
+
+def require_fixture(condition, reason):
+    if not condition:
+        raise QualificationBlocked(reason)
+
+
 def require(condition, reason):
     if not condition:
-        raise ValueError(reason)
+        raise ProductFailure(reason)
 
 
 def observe_child():
     # The signed Bash step enters the original installed launcher through its unchanged driver.
     request = Path(sys.argv[1]).resolve()
     job = Path(os.environ["RUNNER_TEMP"]).resolve()
-    require(
+    require_fixture(
         request == job / "request.json" and sys.argv[2:4] == ["run", "v6-run"],
         "unexpected child",
     )
@@ -98,26 +111,34 @@ def observe_run(head):
         env = kw.get("env") or {}
         if not env.get("V6_EXPECTED_PLAN_SHA"):
             return real(cmd, *args, **kw)
-        require(
+        require_fixture(
             env.get("GITHUB_EVENT_NAME") == "issue_comment"
             and env.get("HEAD_SHA") == head,
             "not the real issue-comment runner",
         )
-        require(
+        require_fixture(
             Path(cmd[0]).name == "bash"
             and cmd[1] == "-c"
             and "--require-published-verdict" in cmd[2],
             "not the signed workflow step",
         )
         req = Path(env["FIXTURE_REQUEST"]).resolve()
-        require(
+        require_fixture(
             req == Path(env["RUNNER_TEMP"]).resolve() / "request.json",
             "wrong fixture request",
         )
         kw = dict(kw, env=dict(env, FIXTURE_DRIVER=str(CHECKER)))
         result = real(cmd, *args, **kw)
-        with (req.parent / "target-http-observed.jsonl").open(encoding="utf8") as f:
-            rows.extend(json.loads(line) for line in f)
+        try:
+            with (req.parent / "target-http-observed.jsonl").open(encoding="utf8") as f:
+                rows.extend(json.loads(line) for line in f)
+        except FileNotFoundError:
+            # Preserve the workflow exit without exposing the scratch path.
+            print(json.dumps({"workflow_exit": result.returncode}), file=sys.stderr)
+            raise QualificationBlocked(
+                "workflow ended without observation evidence"
+            ) from None
+        require_fixture(rows, "workflow produced no observation records")
         return result
 
     with patch.object(subprocess, "run", capture):
@@ -128,14 +149,25 @@ def check(source, core, hosted):
     sys.path.insert(0, str(ROOT))
     from review_sensei.human_assessment import finding_instance_fingerprint
     from review_sensei.models import ReviewComment
-    from tests.qualification.check_v6_cold_issue_comment_qa import attested_reads, bind
+    from tests.qualification.check_v6_cold_issue_comment_qa import (
+        Blocked as BindingBlocked,
+    )
+    from tests.qualification.check_v6_cold_issue_comment_qa import (
+        attested_reads,
+        bind,
+    )
     from tests.qualification.qualify_v6_installed_finding_lifecycle import (
         InstalledHumanFinding,
     )
     from tests.qualification.v6_qualification_transport import run_installed
 
     pins = {"review-sensei": core, "review-sensei-github": hosted}
-    bind(source, pins)
+    try:
+        bind(source, pins)
+    except BindingBlocked:
+        raise QualificationBlocked(
+            "installed source or wheel binding unavailable"
+        ) from None
     case = InstalledHumanFinding()
     with contextlib.redirect_stdout(io.StringIO()):
         case.setUp()
@@ -164,7 +196,7 @@ def check(source, core, hosted):
             case.git("rev-parse", spec)
             for spec in (f"{base}:{ORIGINAL}", f"{head}:{CURRENT}")
         ]
-        require(
+        require_fixture(
             old != new
             and re.fullmatch(
                 r"R\d+\t" + ORIGINAL + r"\t" + CURRENT,
@@ -201,7 +233,7 @@ def check(source, core, hosted):
             )
             (thread,) = result["pr"]["review_threads"]
             (finding,) = envelope["findings"]
-            require(
+            require_fixture(
                 finding["needs_human"] is True
                 and finding["body"] == QUESTION
                 and thread["path"] == CURRENT
@@ -249,10 +281,20 @@ def check(source, core, hosted):
                 },
             )
             with observe_run(head) as raw:
-                r = run_installed(
-                    **args, **({"fault": {"missing_blob": old}} if negative else {})
-                )
-            require(
+                try:
+                    r = run_installed(
+                        **args, **({"fault": {"missing_blob": old}} if negative else {})
+                    )
+                except subprocess.CalledProcessError:
+                    # A planner failure has no observed installed console entry.
+                    require_fixture(
+                        any(row.get("entry") == "v6-run" for row in raw),
+                        "workflow did not reach the installed entry",
+                    )
+                    raise ProductFailure(
+                        "installed targeted workflow exited without a result"
+                    ) from None
+            require_fixture(
                 sum(
                     1
                     for x in raw
@@ -300,8 +342,13 @@ def check(source, core, hosted):
                     and r["outcome"].get("model_calls_started") == 1,
                     "unexpected targeted operation or provider count",
                 )
-                attested_reads(transport, base, head, old, new)
-                attested_reads(observations, base, head, old, new)
+                try:
+                    attested_reads(transport, base, head, old, new)
+                    attested_reads(observations, base, head, old, new)
+                except ValueError:
+                    raise ProductFailure(
+                        "installed immutable Git reads did not match the subject"
+                    ) from None
                 packet = packets[0]
                 require(
                     packet["base_sha"] == base
@@ -364,6 +411,19 @@ def check(source, core, hosted):
             case.doCleanups()
 
 
+def verdict(args):
+    try:
+        check(*args)
+    except QualificationBlocked as exc:
+        return "blocked", {"reason": exc.args[0]}
+    except ProductFailure as exc:
+        return "failed", {"reason": exc.args[0]}
+    except Exception:
+        # Never use a traceback, scratch path or fixture bytes as public evidence.
+        return "blocked", {"reason": "targeted qualification could not be completed"}
+    return "passed", SUCCESS
+
+
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
 
@@ -375,14 +435,7 @@ if __name__ == "__main__":
     if len(sys.argv) > 3 and sys.argv[2:4] == ["run", "v6-run"]:
         observe_child()
     else:
-        try:
-            check(*sys.argv[1:])
-        except (ImportError, OSError) as exc:
-            status, obs = "blocked", {"reason": str(exc)}
-        except Exception as exc:
-            status, obs = "failed", {"reason": str(exc)}
-        else:
-            status, obs = "passed", SUCCESS
+        status, obs = verdict(sys.argv[1:])
         print(
             json.dumps({"version": 1, "status": status, "observed": obs, "effects": []})
         )

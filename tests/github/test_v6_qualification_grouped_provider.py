@@ -17,7 +17,7 @@ from tests.qualification.check_v6_reassessment_capture_qa import send
 
 
 class GroupedQualificationTests(unittest.TestCase):
-    def review(self, *, duplicate=False, disposition="addressed"):
+    def review(self, *, duplicate=False, disposition="addressed", omit=None):
         rule, guide = "limits.py", "limits.md"
         witnesses = {
             rule: "+refund_window_days = 14",
@@ -48,6 +48,8 @@ class GroupedQualificationTests(unittest.TestCase):
             "diff_excerpt": witnesses[rule],
             "path_witnesses": witnesses,
         }
+        if omit is not None:
+            assessment.pop(omit)
         captured = []
 
         def complete(request):
@@ -92,7 +94,14 @@ class GroupedQualificationTests(unittest.TestCase):
                 self.assertEqual(outcome.cleared_fingerprints, ())
                 self.assertEqual(outcome.remaining_pending_fingerprints, (fingerprint,))
 
-    def test_one_answer_cannot_clear_duplicate_pending_fingerprints(self):
+    def test_scripted_clearance_requires_complete_joint_evidence(self):
+        for field in ("rationale", "reply_excerpt", "diff_excerpt", "path_witnesses"):
+            with self.subTest(omit=field):
+                fingerprint, returned, outcome = self.review(omit=field)
+                self.assertEqual(returned["assessments"], [])
+                self.assertEqual(outcome.remaining_pending_fingerprints, (fingerprint,))
+
+    def test_reject_ambiguous_or_changed_pending_finding_shape(self):
         item = V6PendingFinding("e" * 64, "a.py", "Check consistency.")
         row = {**item.to_dict(), "required_paths": ["a.py", "b.py"]}
 
@@ -111,16 +120,24 @@ class GroupedQualificationTests(unittest.TestCase):
             self.assertEqual(actual["assessments"], [])
             return actual
 
-        with self.assertRaises(ReviewInputError) as held:
-            assess_group(
-                head="1" * 40,
-                base="2" * 40,
-                findings=[row, row],
-                reply="Both files agree.",
-                patches={"a.py": "+window = 14", "b.py": "+limit = 14"},
-                limit=16_384,
-                available_calls=1,
-                available_bytes=16_384,
-                dispatch=inspect,
-            )
-        self.assertEqual(held.exception.diagnostic, "v6_reassessment_joint_unverified")
+        for findings in (
+            [row, row],
+            [row | {"extra": "unexpected"}],
+            [{key: value for key, value in row.items() if key != "body"}],
+        ):
+            with self.subTest(findings=findings):
+                with self.assertRaises(ReviewInputError) as held:
+                    assess_group(
+                        head="1" * 40,
+                        base="2" * 40,
+                        findings=findings,
+                        reply="Both files agree.",
+                        patches={"a.py": "+window = 14", "b.py": "+limit = 14"},
+                        limit=16_384,
+                        available_calls=1,
+                        available_bytes=16_384,
+                        dispatch=inspect,
+                    )
+                self.assertEqual(
+                    held.exception.diagnostic, "v6_reassessment_joint_unverified"
+                )

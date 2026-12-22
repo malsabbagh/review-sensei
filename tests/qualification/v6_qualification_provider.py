@@ -74,34 +74,38 @@ def _group_digest(head, base, findings, reply, patches):
     ).hexdigest()
 
 
-def _finding_paths(findings):
-    """Return the canonical anchor and required paths of the pending findings."""
-    paths = []
-    for finding in findings:
-        anchor = finding.get("path")
-        required = finding.get("required_paths")
-        if not isinstance(anchor, str) or not anchor:
-            raise _GroupShapeError("finding path")
-        if not isinstance(required, list):
-            raise _GroupShapeError("finding paths")
-        for path in (anchor, *required):
-            if not isinstance(path, str) or not path:
-                raise _GroupShapeError("finding paths")
-            paths.append(path)
-    return tuple(sorted(set(paths)))
-
-
-def _finding_fingerprints(findings):
-    """Return every pending finding's exact identity, never a partial list."""
-    fingerprints = []
-    for finding in findings:
-        fingerprint = finding.get("fingerprint")
-        if not isinstance(fingerprint, str) or not fingerprint:
-            raise _GroupShapeError("finding fingerprint")
-        fingerprints.append(fingerprint)
-    if len(set(fingerprints)) != len(fingerprints):
-        raise _GroupShapeError("duplicate finding fingerprint")
-    return tuple(fingerprints)
+def _group_pending(findings):
+    """Round-trip each row through the installed producer's finding schema."""
+    pending = {}
+    for row in findings:
+        paths = row.get("required_paths")
+        if (
+            not isinstance(paths, list)
+            or not all(isinstance(p, str) and p for p in paths)
+            or not all(
+                isinstance(row.get(k), str) and row[k]
+                for k in ("path", "fingerprint", "body")
+            )
+            or not isinstance(row.get("inline"), bool)
+            or row.get("side") not in ("LEFT", "RIGHT")
+            or ("line" in row and (type(row["line"]) is not int or row["line"] < 1))
+        ):
+            raise _GroupShapeError("finding fields")
+        finding = v6_reply_reassessment.V6PendingFinding(
+            fingerprint=row["fingerprint"],
+            path=row["path"],
+            body=row["body"],
+            line=row.get("line"),
+            side=row["side"],
+            inline=row["inline"],
+            required_paths=tuple(paths),
+        )
+        if row != {**finding.to_dict(), "required_paths": list(finding.evidence_paths)}:
+            raise _GroupShapeError("finding schema")
+        if finding.fingerprint in pending:
+            raise _GroupShapeError("duplicate finding fingerprint")
+        pending[finding.fingerprint] = finding
+    return pending
 
 
 def _validated_group_reassessment(packet, text):
@@ -136,9 +140,10 @@ def _validated_group_reassessment(packet, text):
         raise _GroupShapeError("patches")
     if list(patches) != sorted(patches):
         raise _GroupShapeError("patch order")
-    finding_paths = _finding_paths(findings)
-    # Every pending item carries the exact identity a response may name.
-    _finding_fingerprints(findings)
+    pending = _group_pending(findings)
+    finding_paths = tuple(
+        sorted({p for f in pending.values() for p in f.evidence_paths})
+    )
     try:
         reply_paths = v6_reassessment_evidence.extra_target_paths(reply)
     except ReviewInputError as exc:
@@ -163,7 +168,7 @@ def _validated_group_reassessment(packet, text):
         "head_sha": head,
         "base_sha": base,
         "group_sha256": group,
-        "pending_findings": findings,
+        "pending": pending,
         "human_reply": reply,
         "literal_patches": patches,
         "finding_paths": finding_paths,
@@ -185,15 +190,18 @@ def _group_reassessment_packet(text):
         return _INVALID_GROUP
 
 
-def _valid_group_response(value, group, findings):
-    if not isinstance(value, dict) or value.get("group_sha256") != group:
+def _valid_group_response(value, group):
+    if (
+        not isinstance(value, dict)
+        or value.get("group_sha256") != group["group_sha256"]
+    ):
         return False
     if not isinstance(value.get("reply_body"), str):
         return False
     assessments = value.get("assessments")
     if not isinstance(assessments, list):
         return False
-    known = set(_finding_fingerprints(findings))
+    pending = group["pending"]
     seen = set()
     for assessment in assessments:
         if not isinstance(assessment, dict):
@@ -201,7 +209,7 @@ def _valid_group_response(value, group, findings):
         fingerprint = assessment.get("fingerprint")
         if not isinstance(fingerprint, str) or not fingerprint:
             return False
-        if fingerprint not in known:
+        if fingerprint not in pending:
             return False
         if fingerprint in seen:
             return False
@@ -209,14 +217,23 @@ def _valid_group_response(value, group, findings):
         disposition = assessment.get("disposition")
         if not isinstance(disposition, str) or disposition not in _GROUP_DISPOSITIONS:
             return False
+        finding = pending[fingerprint]
+        # A scripted clearance must survive the installed evidence checks.
+        _, downgraded = v6_reply_reassessment._validate_single_assessment(
+            assessment,
+            finding=finding,
+            human_reply=group["human_reply"],
+            file_diffs=group["literal_patches"],
+            joint_paths=finding.evidence_paths,
+        )
+        if downgraded:
+            return False
     return True
 
 
 def _group_reassessment_response(scenario, group):
     configured = scenario.get("reassessment_response")
-    if _valid_group_response(
-        configured, group["group_sha256"], group["pending_findings"]
-    ):
+    if _valid_group_response(configured, group):
         return configured
     return {
         "group_sha256": group["group_sha256"],
