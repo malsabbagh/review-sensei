@@ -99,35 +99,43 @@ _HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 def _unquote_git_path(name):
-    """Decode a complete C-quoted Git path; leave ordinary names untouched."""
+    """Return the path named by one ``---`` or ``+++`` header field.
+
+    Git separates a header name from optional metadata with a tab and adds
+    that tab whenever the name contains a space.  A tab inside a name is
+    C-quoted, so an unquoted name ends at the first tab while a quoted name
+    ends at its closing quote.  Spaces, including trailing ones, remain
+    significant.
+    """
     if not name.startswith('"'):
-        return name
-    if len(name) < 2 or not name.endswith('"'):
-        return None
+        return name.partition("\t")[0]
     raw = bytearray()
     index = 1
-    while index < len(name) - 1:
+    while index < len(name):
         char = name[index]
+        if char == '"':
+            return os.fsdecode(bytes(raw))
         if char != "\\":
             raw.extend(os.fsencode(char))
             index += 1
             continue
         index += 1
-        if index >= len(name) - 1:
+        if index >= len(name):
             return None
         escape = name[index]
         if escape in _GIT_ESCAPES:
             raw.extend(_GIT_ESCAPES[escape])
             index += 1
         elif escape in "01234567":
-            digits = name[index:index + 3]
+            end = index + 3
+            digits = name[index:end]
             if len(digits) != 3 or any(digit not in "01234567" for digit in digits):
                 return None
             raw.append(int(digits, 8))
-            index += 3
+            index = end
         else:
             return None
-    return os.fsdecode(bytes(raw))
+    return None
 
 
 def _target_path(left, right):
@@ -138,11 +146,12 @@ def _target_path(left, right):
     """
     if right is None:
         return None
-    if right == "/dev/null":
+    right_name = _unquote_git_path(right)
+    if right_name == "/dev/null":
         name = _unquote_git_path(left) if left is not None else None
         prefix = "a/"
     else:
-        name = _unquote_git_path(right)
+        name = right_name
         prefix = "b/"
     if name is None or not name.startswith(prefix) or len(name) == len(prefix):
         return None
