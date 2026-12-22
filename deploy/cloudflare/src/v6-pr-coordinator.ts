@@ -1505,9 +1505,9 @@ export class GitHubV6ProviderAdapter implements V6ProviderAdapter {
     if (new TextEncoder().encode(source.body).length > 4096) return false;
     const handle = /^@(?:[rR][eE][vV][iI][eE][wW][sS][eE][nN][sS][eE][iI]|sensei)[ \t]+/.exec(source.body);
     if (handle === null) return false;
-    const rescan = /^(?:review|re[ \t-]?scan)(?:[ \t]+commit[ \t]+([a-f0-9]{7,40}))?[ \t\r\n]*$/i
+    const fullReview = /^(?:review|re[ \t-]?scan)(?:[ \t]+commit[ \t]+([a-fA-F0-9]{7,40}))?[ \t\r\n]*$/i
       .exec(source.body.slice(handle[0].length));
-    if (rescan === null || (rescan[1] && !headSha.startsWith(rescan[1].toLowerCase()))) return false;
+    if (fullReview === null || (fullReview[1] && !headSha.startsWith(fullReview[1].toLowerCase()))) return false;
     const permission = await this.github.actorRepositoryPermission(
       claims.repository, token, claims.actor_id, source.author,
     );

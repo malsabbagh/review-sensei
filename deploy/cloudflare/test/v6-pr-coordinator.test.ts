@@ -4,6 +4,7 @@ import {
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import contract from "../../../src/review_sensei/schemas/v6-coordinator-contract.json";
+import reviewCommandParity from "../../../tests/fixtures/issue-review-command-parity.json";
 import type { WorkerEnv } from "../src/env";
 import {
   GitHubApi,
@@ -1018,8 +1019,9 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
 
   it("validates a live unedited maintainer command instead of trusting its supplied ID", async () => {
     const claims = makeClaims({ event_name: "issue_comment" });
+    const { head_sha, cases } = reviewCommandParity;
     const source = { author_id: claims.actor_id, author: claims.actor,
-      body: `@reviewsensei rescan commit ${HEAD_SHA_1}` };
+      body: `@reviewsensei rescan commit ${head_sha}` };
     const feedbackComment = vi.fn(async () => source);
     const actorRepositoryPermission = vi.fn(async () => ({
       repository_permission: "write", repository_role: "write",
@@ -1027,32 +1029,23 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     const provider = new GitHubV6ProviderAdapter({
       feedbackComment, actorRepositoryPermission,
     } as unknown as GitHubApi);
-    const verify = () => provider.verifyReadOnlyRescan(claims, 42, HEAD_SHA_1, 312, "read-token");
+    const verify = () => provider.verifyReadOnlyRescan(claims, 42, head_sha, 312, "read-token");
     expect(await verify()).toBe(true);
     expect(feedbackComment).toHaveBeenCalledWith(claims.repository, 42, "issue", 312, "read-token", true);
-    for (const valid of [
-      { ...source, body: "@reviewsensei review" },
-      { ...source, body: `@reviewsensei review commit ${HEAD_SHA_1}` },
-      { ...source, body: "@reviewsensei rescan" },
-      { ...source, body: "@reviewsensei re-scan" },
-      { ...source, body: "@reviewsensei re scan" },
-      { ...source, body: `@reviewsensei re-scan commit ${HEAD_SHA_1}` },
-      { ...source, body: "@sensei review" },
-      { ...source, body: "@sensei re-scan" },
-    ]) {
-      feedbackComment.mockResolvedValueOnce(valid);
-      expect(await verify()).toBe(true);
+    for (const [body, action] of cases) {
+      feedbackComment.mockResolvedValueOnce({ ...source, body });
+      expect(await verify(), JSON.stringify(body)).toBe(action === "review" || action === "rescan");
     }
+    const atLimit = "@reviewsensei review".padEnd(4096);
+    feedbackComment.mockResolvedValueOnce({ ...source, body: atLimit });
+    expect(await verify()).toBe(true);
+
     for (const invalid of [
       { ...source, author_id: claims.actor_id + 1 },
       { ...source, author: "different-actor" },
       { ...source, body: `@reviewsensei rescan commit ${HEAD_SHA_2}` },
       { ...source, body: `@reviewsensei review commit ${HEAD_SHA_2}` },
-      { ...source, body: "@reviewsensei review status" },
-      { ...source, body: "@reviewsensei review remaining" },
-      { ...source, body: "@SENSEI review" },
-      { ...source, body: " @reviewsensei review" },
-      { ...source, body: "@reviewsensei review" + " ".repeat(4096) },
+      { ...source, body: atLimit + " " },
     ]) {
       feedbackComment.mockResolvedValueOnce(invalid);
       expect(await verify()).toBe(false);

@@ -982,8 +982,8 @@ An explicit analysis command may optionally name the current head:
 using its full SHA or a prefix of 7-40 hexadecimal characters. The legacy
 lowercase `@sensei` alias and standalone `rescan` / `re-scan` / `re scan`
 spellings remain supported. The command mention must start
-at index 0, with no leading whitespace. Trailing whitespace, including CR/LF,
-is accepted. Prefixes such as “please,” trailing prose, quotes, code fences and
+at index 0, with no leading whitespace. Trailing ASCII spaces, tabs, CR and LF
+are accepted. Prefixes such as “please,” trailing prose, quotes, code fences and
 malformed commit selectors do not request fresh analysis. Tokens within the
 command must be separated by ASCII spaces or tabs, without CR or LF.
 

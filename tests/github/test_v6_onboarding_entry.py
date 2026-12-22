@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import io
+import itertools
 import json
 import os
 import tempfile
@@ -1386,40 +1387,24 @@ class InstalledWorkflowTests(unittest.TestCase):
         ):
             self.invoke("issue_comment", rescan_event, plan=True)
 
-    def test_default_review_comment_routes_to_full_review_on_same_repo_and_fork(self):
+    def test_review_and_aliases_route_to_full_review_on_same_repo_and_fork(self):
         from review_sensei_github.v6_credential_matrix import GitHubEventKind
         from review_sensei_github.v6_workflow_event import resolve_workflow_event
 
         orig_get = self.get
-        for label, head_repo, body in (
-            ("same_repo_bare", self.repo, "@reviewsensei review"),
-            (
-                "same_repo_pinned",
-                self.repo,
-                f"@reviewsensei review commit {HEAD_A}",
-            ),
-            (
-                "fork_bare",
-                {
-                    **self.repo,
-                    "id": 99,
-                    "full_name": "external/widgets",
-                    "fork": True,
-                },
-                "@reviewsensei review",
-            ),
-            (
-                "fork_pinned",
-                {
-                    **self.repo,
-                    "id": 99,
-                    "full_name": "external/widgets",
-                    "fork": True,
-                },
-                f"@reviewsensei review commit {HEAD_A}",
-            ),
+        fork = {
+            **self.repo,
+            "id": 99,
+            "full_name": "external/widgets",
+            "fork": True,
+        }
+        for head_repo, command, selector in itertools.product(
+            (self.repo, fork),
+            ("review", "rescan", "re-scan", "re scan"),
+            ("", f" commit {HEAD_A}"),
         ):
-            with self.subTest(case=label):
+            body = f"@reviewsensei {command}{selector}"
+            with self.subTest(repository=head_repo["full_name"], body=body):
                 self.pull["head"]["repo"] = head_repo
                 comment = {
                     **self.source,
@@ -1458,12 +1443,7 @@ class InstalledWorkflowTests(unittest.TestCase):
                 self.assertEqual(op.head_sha, HEAD_A)
 
         # Reject edited comment, non-maintainer, and mismatched commit SHA on fork PR.
-        self.pull["head"]["repo"] = {
-            **self.repo,
-            "id": 99,
-            "full_name": "external/widgets",
-            "fork": True,
-        }
+        self.pull["head"]["repo"] = fork
         review_comment = {
             **self.source,
             "id": 23,

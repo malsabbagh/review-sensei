@@ -544,19 +544,23 @@ class DocumentedV6SkillTests(unittest.TestCase):
                 "accept-risk",
             ),
         }
+        analysis_predicates = {
+            "review": (True, False, False),
+            "rescan": (True, True, False),
+            "remaining": (False, False, True),
+        }
         self.assertEqual(set(examples), set(expected_operations))
         for comment, (operation, action) in expected_operations.items():
             with self.subTest(comment=comment):
                 route = resolve_issue_comment(comment, pull)
                 self.assertEqual((route.operation, route.head_sha), (operation, head))
                 self.assertEqual(
-                    issue_comment_requests_review(comment), action in {"review", "rescan"}
-                )
-                self.assertEqual(
-                    issue_comment_requests_rescan(comment), action == "rescan"
-                )
-                self.assertEqual(
-                    issue_comment_requests_remaining(comment), action == "remaining"
+                    (
+                        issue_comment_requests_review(comment),
+                        issue_comment_requests_rescan(comment),
+                        issue_comment_requests_remaining(comment),
+                    ),
+                    analysis_predicates.get(action, (False, False, False)),
                 )
                 if operation == "review":
                     moved = {**pull, "head": {**pull["head"], "sha": "b" * 40}}

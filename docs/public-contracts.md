@@ -1349,20 +1349,19 @@ text, but the full command parser and broker reject it before any command write.
 The canonical handle's `(?ai:...)` scope changes only letter matching, not these
 boundaries: ASCII case variants qualify, Unicode lookalikes do not.
 
-Explicit issue-comment review/reanalysis is a separate whole-body grammar:
-`@reviewsensei review` (or alias `@reviewsensei rescan`), optionally followed
-by `commit <7-40 hex SHA>`.
-The canonical case variants and lowercase `@sensei` alias are accepted, as are
-standalone `rescan`, `re-scan` and `re scan` spellings. The command mention must start at
-index 0; leading whitespace is rejected. Tokens use ASCII spaces or tabs.
-Trailing whitespace, including CR/LF, is accepted and counts toward the 4096
-UTF-8 byte limit. Narratives, quoted/fenced examples, trailing text,
-and malformed selectors remain discussion. A valid selector must match the
-current head; it never silently falls back to another snapshot. The stdlib
-resolver and embedded current-caller fallbacks apply the same grammar and reject
-oversized command-shaped bodies before hosted analysis. Hosted authorization
-retains independent freshness, actor, permission, replay and budget checks and
-reports size/syntax refusal separately from unauthorized or edited identity.
+A standalone issue comment can request a full review with
+`@reviewsensei review` or its alias `@reviewsensei rescan`, optionally followed
+by `commit <7-40 hex SHA>`. The canonical handle is ASCII case-insensitive,
+and the lowercase `@sensei` alias is accepted. Full-review commands also accept
+the standalone `re-scan` and `re scan` spellings. The mention must start at
+index 0, and tokens use ASCII spaces or tabs. Trailing ASCII spaces, tabs, CR
+and LF count toward the 4,096 UTF-8 byte limit. Narratives, quoted or fenced
+examples, trailing prose and malformed selectors remain discussion. A valid
+selector must match the current head. The v6 trigger resolver and the Worker
+use the same full-review grammar and reject oversized commands before hosted
+analysis. Hosted authorization retains independent freshness, actor,
+permission, replay and budget checks. It reports size and syntax refusals
+separately from unauthorized or edited identity.
 See [the user actions](installation.md#discuss-verify-or-request-fresh-analysis).
 
 Conversation replies require a standalone case-insensitive `@reviewsensei` mention
