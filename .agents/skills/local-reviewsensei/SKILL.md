@@ -82,7 +82,11 @@ review-sensei doctor --json
    Choose **one** scope below:
    - **Committed endpoints** (`origin/main` to `HEAD`, excluding uncommitted
      changes). Pin both local commits before calling
-     `prepare-diff`. Run the whole block in a script. Stop on missing refs,
+     `prepare-diff`. Use Git 2.45 or later
+     for the lazy-fetch guard. The guard disables Git transport. Configured
+     diff and textconv helpers can still run, so use a supplied patch if you
+     cannot trust the local Git configuration and helpers to stay offline.
+     Run the whole block in a script. Stop on missing refs,
      shallow or partial history, or any failed Git command. Request a supplied
      patch or a complete local clone. Fetching needs separate permission.
   ```bash

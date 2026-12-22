@@ -1267,6 +1267,9 @@ class DocumentedV6SkillTests(unittest.TestCase):
                 git(source, "add", "one.py")
                 git(source, "commit", "-qm", branch)
             git(source, "checkout", "-q", "main")
+            # The local file transport must really omit the feature blob.
+            git(source, "config", "uploadpack.allowFilter", "true")
+            feature_blob = git(source, "rev-parse", "feature:one.py").strip()
 
             for doc in (LOCAL_SKILL, LOCAL_SKILL_EXAMPLES):
                 snippet = next(
@@ -1275,15 +1278,14 @@ class DocumentedV6SkillTests(unittest.TestCase):
                 snippet = snippet.replace('base_ref="origin/main"', 'base_ref="main"')
                 snippet = snippet.replace('head_ref="HEAD"', 'head_ref="feature"')
                 for shell in ("-c", "-euc"):
-                    for case in ("full", "missing", "shallow", "partial"):
+                    for case in ("full", "missing-head", "shallow", "partial"):
                         with self.subTest(doc=doc.name, shell=shell, case=case):
                             work = Path(tempfile.mkdtemp(dir=root))
                             project = work / "project"
-                            options = (
-                                ["--depth=1", "--no-single-branch"]
-                                if case == "shallow"
-                                else []
-                            )
+                            options = {
+                                "shallow": ["--depth=1", "--no-single-branch"],
+                                "partial": ["--filter=blob:none"],
+                            }.get(case, [])
                             git(
                                 work,
                                 "clone",
@@ -1292,13 +1294,29 @@ class DocumentedV6SkillTests(unittest.TestCase):
                                 source.as_uri(),
                                 str(project),
                             )
-                            if case != "missing":
+                            if case != "missing-head":
                                 git(project, "branch", "feature", "origin/feature")
-                            if case == "partial":
-                                git(project, "config", "remote.origin.promisor", "true")
+                            else:
+                                self.assertEqual(
+                                    git(
+                                        project, "branch", "--list", "main", "feature"
+                                    ).strip(),
+                                    "* main",
+                                )
                             trace = work / "trace"
 
                             def snapshot():
+                                if case == "partial":
+                                    missing = git(
+                                        project,
+                                        "rev-list",
+                                        "--objects",
+                                        "--missing=print",
+                                        "main..feature",
+                                    )
+                                    self.assertIn(
+                                        f"?{feature_blob}", missing.splitlines()
+                                    )
                                 return (
                                     git(project, "show-ref"),
                                     git(

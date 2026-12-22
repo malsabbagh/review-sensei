@@ -14,11 +14,13 @@ no network access, and no GitHub adapter.
 
 ## 1. Committed endpoints (offline-guarded `prepare-diff`)
 
-Use a complete checkout and run the whole block in one script. The offline
-guard pins both commits and disables Git transport for `prepare-diff`.
+Use a complete checkout with Git 2.45 or later
+and run the whole block in one script. The guard pins both commits, disables
+Git transport and prevents lazy fetching. Use a supplied patch if local Git
+configuration or diff and textconv helpers cannot be trusted to stay offline.
 
 ```bash
-work=$(mktemp -d) || exit 2
+work=$(mktemp -d "${TMPDIR:-/tmp}/review-sensei.XXXXXXXX") || exit 2
 base_ref="main"
 head_ref="feature"
 patch="$work/pr.patch"
