@@ -2,7 +2,6 @@
 
 import io
 import json
-import os
 import re
 import sys
 from functools import partial
@@ -105,18 +104,30 @@ def _unquote_git_path(name):
     that tab whenever the name contains a space.  A tab inside a name is
     C-quoted, so an unquoted name ends at the first tab while a quoted name
     ends at its closing quote.  Spaces, including trailing ones, remain
-    significant.
+    significant.  Paths are strict UTF-8, independent of the host locale;
+    an unrepresentable spelling is not reviewable and yields ``None``.
     """
     if not name.startswith('"'):
-        return name.partition("\t")[0]
+        path = name.partition("\t")[0]
+        try:
+            path.encode("utf-8", "strict")
+        except UnicodeEncodeError:
+            return None
+        return path
     raw = bytearray()
     index = 1
     while index < len(name):
         char = name[index]
         if char == '"':
-            return os.fsdecode(bytes(raw))
+            try:
+                return bytes(raw).decode("utf-8", "strict")
+            except UnicodeDecodeError:
+                return None
         if char != "\\":
-            raw.extend(os.fsencode(char))
+            try:
+                raw.extend(char.encode("utf-8", "strict"))
+            except UnicodeEncodeError:
+                return None
             index += 1
             continue
         index += 1
