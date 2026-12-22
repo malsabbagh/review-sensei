@@ -1,11 +1,14 @@
 """Replay a separately built and pinned installed candidate, never the checkout product."""
 
 import argparse
+import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 from tests.qualification.qualify_v6_cold_recovery import InstalledColdRecovery
 from tests.qualification.qualify_v6_installed_convergence import InstalledConvergence
@@ -132,9 +135,60 @@ def main(argv=None):
         const="changed-head-only",
         help="Qualify the contemporary packed carried-intent contract on both changed heads (#801)",
     )
+    selection.add_argument(
+        "--reassessment-edges-only",
+        dest="scope",
+        action="store_const",
+        const="reassessment-edges-only",
+        help="Qualify installed renamed, deleted, missing and non-text evidence (#801)",
+    )
+    parser.add_argument(
+        "--edge-proof-dir",
+        type=Path,
+        help="New destination for local synthetic Git and native observations; valid only with --reassessment-edges-only",
+    )
     args = parser.parse_args(argv)
     if args.scope and args.check_contract != "ledger":
         parser.error(f"--{args.scope} requires --check-contract ledger")
+    if args.edge_proof_dir is not None and args.scope != "reassessment-edges-only":
+        parser.error("--edge-proof-dir requires --reassessment-edges-only")
+    if args.scope == "reassessment-edges-only":
+        from tests.qualification.check_v6_cold_issue_comment_qa import Blocked
+        from tests.qualification.qualify_v6_installed_reassessment_edges import qualify
+        from tests.qualification.qualify_v6_installed_rule_bytes import (
+            qualify_rule_bytes,
+        )
+
+        pins = {
+            "review-sensei": args.core_sha256,
+            "review-sensei-github": args.hosted_sha256,
+        }
+
+        def run_all(destination):
+            result = qualify(args.source, pins, destination)
+            # Both workflows use independently seeded PRs. Keep the two sets of native
+            # observations separate; never infer a pass from the other fixture.
+            result["rule_provider_calls"] = qualify_rule_bytes(
+                args.source, pins, destination
+            )
+            return result
+
+        try:
+            if args.edge_proof_dir is not None:
+                result = run_all(args.edge_proof_dir)
+            else:
+                with tempfile.TemporaryDirectory() as scratch:
+                    result = run_all(Path(scratch) / "proof")
+        except Blocked as exc:
+            print(
+                json.dumps({"status": "blocked", "reason": str(exc)}), file=sys.stderr
+            )
+            return True
+        except (AssertionError, ValueError) as exc:
+            print(json.dumps({"status": "failed", "reason": str(exc)}), file=sys.stderr)
+            return True
+        print(json.dumps(result))
+        return False
     # Only the unfocused ledger suite needs to discover which publication
     # contract its source implements. Explicit/new and historical profiles
     # carry their own fixed expectation. Every installed run independently
