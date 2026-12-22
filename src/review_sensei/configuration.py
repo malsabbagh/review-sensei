@@ -608,7 +608,16 @@ class ProductConfiguration:
         return field_path in self.declared
 
     def line_of(self, field_path: str) -> int | None:
-        return self.declared.get(field_path)
+        """Locate a value without treating a profile default as an explicit field."""
+        if field_path in self.declared:
+            return self.declared[field_path]
+        if self.decision.enabled and self.is_declared("routing"):
+            if (field_path == "decision.model" and self.decision.model is not None) or (
+                field_path == "decision.api_key_env"
+                and self.decision.api_key_env is not None
+            ):
+                return self.declared.get("decision.provider")
+        return None
 
 
 def default_configuration(*, root: Path | None = None) -> ProductConfiguration:

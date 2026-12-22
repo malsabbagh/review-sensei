@@ -60,7 +60,11 @@ def validate_core_role_credentials(
     *,
     routed_review: bool = True,
 ) -> None:
-    """Reject accidental cross-origin reuse before reading any secret values."""
+    """Validate origins before key lookup.
+
+    Decision-only routing preserves a legacy Review gateway. Even then, the
+    two roles may share a credential name only when their origins match.
+    """
     for role, url, key in (
         ("Review", review_url, review_key if routed_review else None),
         ("Decision", decision_url, decision_key),
@@ -186,23 +190,26 @@ def expand_role_routing(
             raise fields.error("routing.decision", "requires decision.enabled: true")
         return vals, positions
     picked: str | None = None
+    selector = "decision.provider"
     if "profile" in decision:
+        selector = "routing.decision.profile"
         picked = decision["profile"]
         bind(
             dc,
             "provider",
             _DECISION_PROFILES[picked][0],
             "decision.provider",
-            "routing.decision.profile",
+            selector,
         )
     elif dc.get("provider") is None and default is not None:
+        selector = "routing.default_profile"
         picked = default
         bind(
             dc,
             "provider",
             _DECISION_PROFILES[picked][0],
             "decision.provider",
-            "routing.default_profile",
+            selector,
         )
     elif isinstance(dc.get("provider"), str):
         picked = next(
@@ -217,8 +224,8 @@ def expand_role_routing(
             model = _DECISION_MODEL_DEFAULTS.get(picked)
             if model is None:
                 raise fields.error(
-                    "routing.decision.model",
-                    f"set a qualified Decision model for {picked}",
+                    selector,
+                    f"set routing.decision.model or decision.model for {picked}",
                 )
             dc["model"] = model
         if key is not None:

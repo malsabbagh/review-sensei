@@ -49,6 +49,73 @@ class RoleRoutingTests(unittest.TestCase):
                         parse_configuration_text(text).decision.model, decision_model
                     )
 
+    def test_derived_decision_values_point_to_the_selector_without_becoming_explicit(
+        self,
+    ):
+        for route, line in (
+            ("  default_profile: cloud-ollama", 3),
+            ("  decision:\n    profile: cloud-ollama", 4),
+        ):
+            with self.subTest(route=route):
+                cfg = parse_configuration_text(
+                    f"schema: 1\nrouting:\n{route}\ndecision:\n  enabled: true\n  allow_remote: true\n"
+                )
+                for path in ("decision.model", "decision.api_key_env"):
+                    self.assertFalse(cfg.is_declared(path))
+                    self.assertEqual(cfg.line_of(path), line)
+        local = parse_configuration_text(SHARED.replace("cloud-ollama", "local-ollama"))
+        self.assertIsNone(local.line_of("decision.api_key_env"))
+        explicit = parse_configuration_text(
+            SHARED + "  model: chosen\n  api_key_env: KEY\n"
+        )
+        self.assertEqual(explicit.line_of("decision.model"), 7)
+        self.assertEqual(explicit.line_of("decision.api_key_env"), 8)
+
+    def test_explicit_decision_model_can_come_from_either_spelling(self):
+        for profile, model, extra in (
+            ("openrouter", "typesafe/jev", "  upstream_provider: typesafe\n"),
+            ("gemini", "gemini-3.8-flash", ""),
+            ("openai-compatible", "gpt-4o-mini", ""),
+        ):
+            for shared in (True, False):
+                with self.subTest(profile=profile, shared=shared):
+                    selector = (
+                        f"  default_profile: {profile}\n"
+                        if shared
+                        else f"  decision:\n    profile: {profile}\n"
+                    )
+                    routing = "schema: 1\nrouting:\n" + selector
+                    legacy = (
+                        "decision:\n  enabled: true\n  allow_remote: true\n" + extra
+                    )
+                    with self.assertRaises(ReviewInputError) as error:
+                        parse_configuration_text(routing + legacy, source="routes.yml")
+                    self.assertIn(
+                        "routes.yml:3:" if shared else "routes.yml:4:",
+                        str(error.exception),
+                    )
+                    self.assertIn(
+                        "routing.decision.model or decision.model", str(error.exception)
+                    )
+                    for text in (
+                        routing + legacy + f"  model: {model}\n",
+                        routing
+                        + ("  decision:\n" if shared else "")
+                        + f"    model: {model}\n"
+                        + legacy,
+                    ):
+                        self.assertEqual(
+                            parse_configuration_text(text).decision.model, model
+                        )
+
+    def test_decision_route_without_enablement_is_rejected(self):
+        with self.assertRaisesRegex(
+            ReviewInputError, "requires decision.enabled: true"
+        ):
+            parse_configuration_text(
+                "schema: 1\nrouting:\n  decision:\n    profile: cloud-ollama\n"
+            )
+
     def test_review_model_override_cannot_supply_the_local_decision_model(self):
         cfg = parse_configuration_text("""schema: 1
 routing:
