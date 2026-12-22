@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import shutil
 import subprocess
 import tomllib
 import unittest
@@ -66,8 +67,10 @@ class ConsumerWorkflowContractTest(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             cli = Path(tmp) / "review-sensei-v6-venv/bin/review-sensei-github"
             cli.parent.mkdir(parents=True)
-            cli.write_text(
-                '#!/bin/sh\nprintf \'%s\\n\' \'{"status":"skipped","reason":"existing_native_approval_verified"}\'\nexit "$EXPECTED_RC"\n'
+            cli.write_bytes(
+                b"#!/bin/sh\n"
+                b"""printf '%s\\n' '{"status":"skipped","reason":"existing_native_approval_verified"}'\n"""
+                b"""exit "$EXPECTED_RC"\n"""
             )
             cli.chmod(0o700)
             env = {
@@ -84,16 +87,51 @@ class ConsumerWorkflowContractTest(unittest.TestCase):
                     "GITHUB_WORKSPACE",
                 )
             }
-            env.update(RUNNER_TEMP=tmp, OPERATION_ID="", PATH=os.defpath)
+            # This is a Linux Actions Bash envelope; Git for Windows provides a
+            # compatible shell on Windows CI. Do not launch the unrelated WSL
+            # system shim or rely on native drive syntax in the guest shell.
+            if os.name == "nt":
+                git = shutil.which("git")
+                self.assertIsNotNone(
+                    git, "Git for Windows is required for this shell contract"
+                )
+                candidates = (
+                    parent / "bin/bash.exe"
+                    for parent in Path(git or "").resolve().parents
+                )
+                shell = next((str(path) for path in candidates if path.is_file()), None)
+            else:
+                shell = shutil.which("bash")
+            self.assertIsNotNone(shell, "The hosted-shell contract needs Bash")
+            env.update(
+                {
+                    k: os.environ[k]
+                    for k in (
+                        "PATH",
+                        "SYSTEMROOT",
+                        "WINDIR",
+                        "SYSTEMDRIVE",
+                        "TEMP",
+                        "TMP",
+                        "COMSPEC",
+                        "PATHEXT",
+                        "USERPROFILE",
+                        "HOME",
+                    )
+                    if k in os.environ
+                }
+            )
+            env.update(RUNNER_TEMP=".", OPERATION_ID="")
             for rc in (0, 1):
                 run = subprocess.run(
-                    ["bash", "-c", steps[i]["run"]],
+                    [str(shell), "--noprofile", "--norc", "-c", steps[i]["run"]],
+                    cwd=tmp,
                     env=dict(env, EXPECTED_RC=str(rc)),
                     capture_output=True,
                     text=True,
                     check=False,
                 )
-                self.assertEqual(run.returncode, rc)
+                self.assertEqual(run.returncode, rc, msg=run.stderr)
                 self.assertEqual(
                     json.loads(run.stdout)["reason"],
                     "existing_native_approval_verified",
