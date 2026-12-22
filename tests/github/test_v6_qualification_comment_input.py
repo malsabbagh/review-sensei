@@ -94,6 +94,25 @@ class CommentQualificationInput(unittest.TestCase):
             transport._resolve_event_action("created", shape.COMMENT), "created"
         )
 
+    def test_pull_requests_accept_only_the_workflow_actions(self):
+        self.assertEqual(transport._resolve_event_action(None, None), "synchronize")
+        for action in ("opened", "reopened", "synchronize", "ready_for_review"):
+            self.assertEqual(transport._resolve_event_action(action, None), action)
+        for action in ("created", "closed", "unknown", "", []):
+            with self.subTest(action=action), self.assertRaises(ValueError):
+                transport._resolve_event_action(action, None)
+
+    def test_offline_guard_covers_imports_and_incomplete_open_events(self):
+        with patch.object(shape, "ACTIVE", None), self.assertRaises(shape.Blocked):
+            shape.observe("socket.__new__", ())
+        for args in ((), ("file", "r"), ("file", None, None)):
+            with (
+                self.subTest(args=args),
+                patch.object(shape, "ACTIVE", ("/synthetic", [])),
+                self.assertRaises(shape.Blocked),
+            ):
+                shape.observe("open", args)
+
     def test_negative_oracle_blocks_a_real_unrelated_file_write_before_it_happens(self):
         # Python audit hooks last for the life of the interpreter. Register a
         # local hook for only this case, never modify auditing in the test runner.

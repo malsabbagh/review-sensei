@@ -636,10 +636,14 @@ def _resolve_event_action(event_action, issue_comment):
         return "created"
     if event_action is None:
         return "synchronize"
-    if not isinstance(event_action, str) or not event_action:
-        raise ValueError(
-            "event_action for a pull_request job must be a non-empty string"
-        )
+    # Match the pull_request triggers in the v6 caller and its event validator.
+    if not isinstance(event_action, str) or event_action not in {
+        "opened",
+        "reopened",
+        "synchronize",
+        "ready_for_review",
+    }:
+        raise ValueError("unsupported event_action for a pull_request job")
     return event_action
 
 

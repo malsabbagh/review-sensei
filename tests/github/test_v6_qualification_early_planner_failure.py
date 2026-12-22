@@ -72,5 +72,12 @@ class EarlyPlannerFailure(unittest.TestCase):
         self.assertFalse(jobs[0]["permission_refused"])
 
     def test_success_still_requires_the_actual_event(self):
-        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(FileNotFoundError):
-            self.run_with_no_event(Path(tmp), 0, [])
+        jobs = []
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing-event.json"
+            with self.assertRaises(FileNotFoundError) as err:
+                self.run_with_no_event(Path(tmp), 0, jobs)
+            self.assertEqual(Path(err.exception.filename), missing)
+            self.assertFalse(missing.exists())
+            self.assertEqual([job["phase"] for job in jobs], ["plan"])
+            self.assertFalse(jobs[0]["permission_refused"])

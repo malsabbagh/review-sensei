@@ -25,11 +25,14 @@ class Early(Exception):
 
 
 def observe(event, args):
-    if event in {"socket.connect", "socket.getaddrinfo", "socket.sendto"}:
+    # Match the standalone cold oracle even while loading its helper namespace.
+    if event.startswith("socket."):
         raise Blocked("network is not part of this fixture")
     if ACTIVE is None:
         return
     root, seen = ACTIVE
+    if event == "open" and (len(args) != 3 or type(args[2]) is not int):
+        raise Blocked("cannot classify an incomplete open audit event")
     if event in {"subprocess.Popen", "os.posix_spawn", "os.fork", "os.exec"}:
         kind = "child"
     elif event in {
