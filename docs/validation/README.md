@@ -32,3 +32,5 @@ suites. Each report lists selected/excluded suites; a subset does not establish
 full qualification. Large raw reports stay in local or Actions artifacts, not in
 this directory. PR309's current description links the latest candidate CI and
 actual hosted review separately from these published-wheel snapshots.
+
+- [Installed reassessment evidence](v6-installed-reassessment-edges.md): opt-in, source- and wheel-bound rename/deletion checks, missing and non-text inputs, and exact-input replay.
