@@ -696,11 +696,11 @@ def _effective_coverage_flags(
     if result.review_status != "partial":
         return False, False
     decision = result.decision_pass
-    decision_incomplete = (
-        isinstance(decision, Mapping) and decision.get("status") != "complete"
-    )
-    if decision_incomplete and decision.get("primary_complete") is not True:
-        return False, False
+    decision_incomplete = False
+    if isinstance(decision, Mapping) and decision.get("status") != "complete":
+        decision_incomplete = True
+        if decision.get("primary_complete") is not True:
+            return False, False
     if result.coverage is not None and not result.coverage.enumeration_complete:
         return False, False
 
