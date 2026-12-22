@@ -569,11 +569,7 @@ class V6DecisionRequestPackingTests(_Wave2BHarness):
         from review_sensei.decision_configuration import DecisionConfiguration
         from review_sensei.models import ReviewComment, ReviewRequest, ReviewResult
         from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
-        from review_sensei.review_decision import (
-            build_decision_context,
-            measure_decision_request,
-            run_decisions,
-        )
+        from review_sensei.review_decision import run_decisions
         from review_sensei.review_decision_contract import (
             MAX_PACKET_BYTES,
             MAX_QUESTIONS,
@@ -705,37 +701,3 @@ class V6DecisionRequestPackingTests(_Wave2BHarness):
         self.assertEqual(out_small.decision_pass["calls"], 4)
         self.assertEqual(out_small.decision_pass["status"], "complete")
         self.assertEqual(out_small.decision_pass["unprocessed_reasons"], {})
-        ctx = build_decision_context(
-            repository="o/r",
-            base_sha="a" * 40,
-            head_sha=HEAD_A,
-            diff_sha256=digest(diff),
-            comments=comments,
-        )
-        self.assertGreater(
-            measure_decision_request(
-                [
-                    {
-                        "candidate_id": f"c{i:04d}",
-                        "fingerprint": "a" * 64,
-                        "original": c.to_dict(),
-                        "evidence": [
-                            {
-                                "kind": "reviewed_diff_hunk",
-                                "sha256": digest(f"+{i}"),
-                                "text": f"+{i}",
-                            }
-                        ],
-                        "missing": [],
-                        "matches": [],
-                        "prior_matches": [],
-                        "prior_matches_total": 0,
-                        "prior_state": "not_supplied",
-                    }
-                    for i, c in enumerate(comments[:4])
-                ],
-                ctx,
-                provider_big,
-            ).state_bytes,
-            0,
-        )

@@ -2381,7 +2381,7 @@ def _run_deferred_decision_pass_impl(
             for cid in eligible_cids:
                 if (
                     cid not in attempted_decision_cids
-                    and records_by_id[cid].get("status") == "unprocessed"
+                    and records_by_id.get(cid, {}).get("status") == "unprocessed"
                 ):
                     origin_reason = origin_cand_map[cid][1]
                     if origin_reason is not None:

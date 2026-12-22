@@ -4660,8 +4660,8 @@ class V6PostDeliveryTests(unittest.TestCase):
     ) -> None:
         from review_sensei_github.v6_finding_targets import FindingTargets
         from review_sensei_github.v6_post_delivery import (
-            _PreparedReview,
             _effective_coverage_flags,
+            _PreparedReview,
             _publish_check_run,
         )
 
