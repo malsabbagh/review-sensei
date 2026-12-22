@@ -1,0 +1,48 @@
+name: Observe native review approvals
+# This manually dispatched job is NOT a ruleset check. It runs only code from
+# this repository's main, never the target PR or artifacts from its workflows.
+on:
+  workflow_dispatch:
+    inputs:
+      repository:
+        required: true
+        description: Target repository
+        type: choice
+        options:
+          - malsabbagh/review-sensei-stable-canary
+          - malsabbagh/review-sensei
+          - malsabbagh/qa-sensei
+          - malsabbagh/manager-sensei
+          - malsabbagh/code-sensei
+      pr:
+        description: Open pull request number
+        type: string
+        required: true
+      head:
+        description: Complete expected head SHA
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+
+jobs:
+  observe:
+    name: Native reviewer observation (not a merge check)
+    if: github.repository == 'malsabbagh/review-sensei' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Read the target PR by number and compare its exact head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ inputs.repository }}
+          PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ inputs.head }}
+        run: python3 scripts/ci/named_approval_preflight.py -- "$TARGET_REPO" "$PR" "$HEAD_SHA"
