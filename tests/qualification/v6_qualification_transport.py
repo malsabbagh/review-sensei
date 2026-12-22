@@ -34,14 +34,40 @@ def _git(repo, *args):
 
 def _changed_files(repo, base, head):
     files = []
-    for entry in (
-        _git(repo, "diff", "--name-status", "-M", base, head).decode().splitlines()
-    ):
-        code, *names = entry.split("\t")
+    entries = _git(
+        repo,
+        "--literal-pathspecs",
+        "diff",
+        "--name-status",
+        "-z",
+        "-M",
+        base,
+        head,
+    ).split(b"\0")
+    index = 0
+    while index < len(entries):
+        status = entries[index]
+        index += 1
+        if not status:
+            continue
+        code = status.decode("ascii")
+        names = []
+        for _ in range(2 if code[0] in ("R", "C") else 1):
+            names.append(entries[index].decode("utf-8"))
+            index += 1
         path = names[-1]
         diff = _git(
-            repo, "diff", "--no-ext-diff", "--no-color", "-M", base, head, "--", *names
-        ).decode()
+            repo,
+            "--literal-pathspecs",
+            "diff",
+            "--no-ext-diff",
+            "--no-color",
+            "-M",
+            base,
+            head,
+            "--",
+            *names,
+        ).decode("utf-8")
         lines = diff.splitlines()
         start = next(
             (i for i, line in enumerate(lines) if line.startswith("@@ ")), len(lines)
@@ -91,11 +117,18 @@ def _git_reader(repo, original):
             )
         if "/git/trees/" in path:
             tree = []
-            for entry in _git(repo, "ls-tree", "-r", oid).decode().splitlines():
-                mode_type_sha, filename = entry.split("\t", 1)
-                mode, object_type, sha = mode_type_sha.split()
+            for entry in _git(repo, "ls-tree", "-r", "-z", oid).split(b"\0"):
+                if not entry:
+                    continue
+                mode_type_sha, filename = entry.split(b"\t", 1)
+                mode, object_type, sha = mode_type_sha.decode("ascii").split()
                 tree.append(
-                    {"mode": mode, "type": object_type, "sha": sha, "path": filename}
+                    {
+                        "mode": mode,
+                        "type": object_type,
+                        "sha": sha,
+                        "path": filename.decode("utf-8"),
+                    }
                 )
             return 200, {}, {"sha": oid, "tree": tree, "truncated": False}
         if "/git/blobs/" in path:
