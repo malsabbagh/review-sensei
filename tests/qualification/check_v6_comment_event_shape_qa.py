@@ -98,6 +98,7 @@ def invalid(entry, common, remote, action):
 
 
 def load_cold_helpers():
+    """Only pin import-safe helpers. Keep argument parsing and effects in __main__."""
     raw = OLD.read_bytes()
     if hashlib.sha256(raw).hexdigest() != OLD_SHA:
         raise Blocked("existing oracle bytes do not match")

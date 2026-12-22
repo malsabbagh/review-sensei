@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tests.qualification import check_v6_comment_event_shape_qa as shape
+from tests.qualification import v6_cold_qa_observer as observer
 from tests.qualification import v6_qualification_transport as transport
 
 
@@ -22,7 +23,8 @@ class CommentQualificationInput(unittest.TestCase):
 
         try:
             sys.setprofile(trace)
-            helpers = shape.load_cold_helpers()
+            with patch.object(sys, "argv", []):
+                helpers = shape.load_cold_helpers()
         finally:
             sys.setprofile(seen)
         self.assertEqual(calls.count(("<module>", "_pinned_cold_qa")), 1)
@@ -30,6 +32,42 @@ class CommentQualificationInput(unittest.TestCase):
         self.assertFalse({"bind", "check", "native_effect"} & {fn for fn, _ in calls})
         self.assertEqual(helpers["__name__"], "_pinned_cold_qa")
         self.assertTrue(callable(helpers["bind"]))
+
+    def test_observed_entry_requires_unique_pinned_arguments(self):
+        entry = ["review-sensei-github", "v6-run"]
+        verdict = "--require-published-verdict"
+        event = ["--event", "issue_comment"]
+        head = ["--head-sha", "a" * 40]
+        args = [*head, *event, "--analyze-fresh-pr", verdict, "--outcome", "out.json"]
+        self.assertEqual(
+            observer._entry_fields(entry + args),
+            {"--event": "issue_comment", "--head-sha": "a" * 40},
+        )
+        invalid = [
+            [],
+            entry[:1],
+            [entry[0], "plan", *args],
+            entry + head + event,
+            entry + args + [verdict],
+        ]
+        for (flag, value), other in ((head, event), (event, head)):
+            prefix = entry + [verdict] + other
+            invalid.extend(
+                [
+                    prefix,
+                    prefix + [flag],
+                    prefix + [flag, ""],
+                    prefix + [flag, "--outcome"],
+                    prefix + [flag, value, flag, value],
+                    prefix + [flag, value, f"{flag}=other"],
+                ]
+            )
+        for argv in invalid:
+            with (
+                self.subTest(argv=argv),
+                self.assertRaisesRegex(ValueError, "^not the pinned v6 entry$"),
+            ):
+                observer._entry_fields(argv)
 
     def test_real_typed_rejection_is_bound_to_the_rejected_action_not_wording(self):
         with self.assertRaises(ValueError) as raised:
