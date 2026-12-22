@@ -199,7 +199,7 @@ def current_approval(target, job, *, ctx):
     pr, head, _ = target
     checks = api(
         f"commits/{head}/check-runs?app_id=4619866&check_name=ReviewSensei"
-        "&filter=latest&per_page=100",
+        "&filter=all&per_page=100",
         repository=ctx.repository,
     )
     require(
@@ -236,10 +236,20 @@ def current_approval(target, job, *, ctx):
     )
     if latest is None:
         raise Ineligible("No current App approval after the failure.")
+    submitted = timestamp(latest["submitted_at"])
+    # GitHub may report several events in the same second. A review ID
+    # cannot establish the order of conflicting verdicts or job completion.
     require(
-        latest["state"] == "APPROVED"
-        and timestamp(latest["submitted_at"]) >= timestamp(job["completed_at"]),
+        latest["state"] == "APPROVED" and submitted > timestamp(job["completed_at"]),
         "No current App approval after the failure.",
+    )
+    require(
+        all(
+            r["state"] == "APPROVED"
+            for r in verdicts
+            if timestamp(r["submitted_at"]) == submitted
+        ),
+        "Conflicting App verdicts at the latest submission time.",
     )
     live = api(f"pulls/{pr}", repository=ctx.repository)
     require(

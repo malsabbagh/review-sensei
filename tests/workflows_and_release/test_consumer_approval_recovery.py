@@ -166,7 +166,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             "actions/runs/21/attempts/1/jobs?per_page=100": self.jobs,
             f"contents/{CALLER}?ref={HEAD}": self.file,
             f"contents/{CALLER}?ref={BASE}": self.base_file,
-            f"commits/{HEAD}/check-runs?app_id=4619866&check_name=ReviewSensei&filter=latest&per_page=100": self.checks,
+            f"commits/{HEAD}/check-runs?app_id=4619866&check_name=ReviewSensei&filter=all&per_page=100": self.checks,
             self.review: [[self.approval], [self.later] if self.later else []],
             "pulls/7": self.live,
         }[path]
@@ -251,6 +251,12 @@ class ConsumerApprovalTest(unittest.TestCase):
     def test_only_explicit_signed_channels_and_consistent_caller_are_eligible(self):
         import base64
 
+        canonical = (
+            Path(policy.__file__).with_name("fixtures") / "v6-caller.yml"
+        ).read_bytes()
+        self.assertEqual(canonical, base64.b64decode(self.file["content"]))
+        self.assertEqual(canonical.count(b"review-sensei-v6.yml@v6\n"), 1)
+        self.assertEqual(canonical.count(b"    with:\n"), 1)
         original = deepcopy(self.original["referenced_workflows"][0])
         for ref, path in (
             ("refs/tags/experimental", "v6"),
@@ -366,6 +372,31 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.later = dict(self.approval, id=84, state="CHANGES_REQUESTED")
         with self.assertRaises(policy.Ineligible):
             self.probe(verify=True)
+
+    def test_approval_must_be_strictly_later_than_the_failure(self):
+        self.approval["submitted_at"] = self.job["completed_at"]
+        for verify in (False, True):
+            with self.subTest(verify=verify), self.assertRaises(policy.Ineligible):
+                self.probe(verify=verify)
+
+    def test_duplicate_app_checks_are_ambiguous_even_if_both_pass(self):
+        self.checks["check_runs"].append(dict(self.checks["check_runs"][0], id=999))
+        self.checks["total_count"] = 2
+        for verify in (False, True):
+            with self.subTest(verify=verify), self.assertRaises(policy.Ineligible):
+                self.probe(verify=verify)
+
+    def test_conflicting_simultaneous_verdicts_do_not_use_review_id_as_time(self):
+        for state in ("CHANGES_REQUESTED", "DISMISSED"):
+            self.later = dict(self.approval, id=82, state=state)
+            for verify in (False, True):
+                with (
+                    self.subTest(state=state, verify=verify),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=verify)
+        self.later["submitted_at"] = "2026-12-15T00:03:59Z"
+        self.assertEqual(self.probe(verify=True), "approved")
 
     def test_ordinary_authorized_retry_of_unrelated_failure_is_not_an_approval(self):
         self.log.return_value = terminal(
