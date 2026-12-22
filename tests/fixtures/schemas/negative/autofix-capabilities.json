@@ -1,0 +1,19 @@
+{
+  "schema": "sensei.autofix-capabilities/1",
+  "version": "0.1.0a1",
+  "platform": "linux",
+  "default_provider": "muse",
+  "profiles": [
+    {
+      "provider": "codex",
+      "backend": null,
+      "model": "synthetic-model",
+      "effort": "high",
+      "context": "native-only",
+      "configuration_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "available": true,
+      "reason": null,
+      "keyed": true
+    }
+  ]
+}

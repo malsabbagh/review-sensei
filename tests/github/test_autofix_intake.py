@@ -302,3 +302,17 @@ def test_pr_level_comment_collection_preserves_native_line_and_side():
     gh.inline[-1].pop("side")
     with pytest.raises(ReviewInputError, match="native_review_changed"):
         gh.admit()
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        b"schema: 1\n",
+        b"schema: 1\nintegrations:\n  autofix:\n    enabled: false\n",
+        b"schema: 1\nintegrations:\n  autofix:\n    enabled: true\n    mode: apply\n",
+        b"schema: 1\nintegrations:\n  autofix:\n    enabled: true\n    token: invalid\n",
+    ],
+)
+def test_policy_bytes_must_independently_enable_enrolled_mode(policy):
+    with pytest.raises(ReviewInputError):
+        History(policy=policy).admit()

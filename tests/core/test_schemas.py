@@ -31,6 +31,7 @@ from review_sensei.session import (
 
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA_NAMES = (
+    "autofix-capabilities",
     "autofix-request",
     "autofix-result",
     "autofix-verification",

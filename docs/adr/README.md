@@ -11,6 +11,7 @@ Process: `docs/process/adr-process.md`
 
 | ADR | Status | Decision | Related issue | Notes |
 | --- | --- | --- | --- | --- |
+| [0156](0156-code-role-routing.md) | Proposed | Authorize the selected coding profile independently | [#818](https://github.com/malsabbagh/review-sensei/issues/818) | Named roles, operator qualification and no fallback |
 | [0155](0155-pr-autofix-exchange.md) | Proposed | Bind a private repair preview to one independently verified finding | [#815](https://github.com/malsabbagh/review-sensei/issues/815) | Direct CodeSensei CLI exchange, disabled by default, separate publication authority |
 | [0154](0154-maintainer-triggered-fork-pr-reviews.md) | Proposed | Permit maintainer-triggered v6 fork PR reviews on the default branch | Hosted v6 fork PRs | No `pull_request_target`, no head execution, live maintainer auth, fork base/deleted forks rejected |
 | [0153](0153-recover-verified-publication.md) | Proposed | Recover a demonstrably identical staged review under a newly fenced continuation | Hosted v6 publication | No funding, duplicate native write, or transfer of approval |
