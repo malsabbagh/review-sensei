@@ -23,6 +23,8 @@ from urllib.request import Request, urlopen
 from .baseline import VerificationScope, preview_verification_scope
 from .configuration import (
     IGNORED_PROVIDER_ENVIRONMENT_SETTINGS,
+    RETIRED_ENVIRONMENT_SETTINGS,
+    ProviderEnvironment,
     load_configuration,
     resolve_inference,
 )
@@ -94,6 +96,14 @@ def _diagnostic_provider_configuration(
         if value is not None and (not isinstance(value, str) or not value.strip()):
             raise ReviewInputError(f"--{name} requires a non-empty value")
     configuration_file = load_configuration(config)
+    routed = configuration_file.is_declared("routing")
+
+    def credential_present(endpoint: str, key: str | None, required: bool) -> bool:
+        if not required and api_key_env is None:
+            key = None
+        configuration_file.validate_role_credentials(endpoint, key)
+        return bool(key and os.environ.get(key, "").strip())
+
     # Explicit legacy mode is a display-only compatibility seam. The normal
     # CLI path shares review's canonical file/environment/default resolution.
     if profile is not None or provider_mode is not None:
@@ -111,6 +121,7 @@ def _diagnostic_provider_configuration(
             model=model,
             api_key_env=api_key_env,
             provider_mode=mode,
+            defer_credentials=routed,
         )
         if (
             profile is not None
@@ -121,18 +132,32 @@ def _diagnostic_provider_configuration(
             raise ReviewInputError(
                 "a local-only review profile cannot enable remote decisions"
             )
+        if routed:
+            configuration["credential_present"] = credential_present(
+                configuration["base_url"],
+                configuration["credential_env"],
+                configuration["credential_required"],
+            )
         configuration["decision"] = configuration_file.decision.to_dict()
         return mode, configuration
-    environment = {
-        key: value
-        for key, value in os.environ.items()
-        if key not in IGNORED_PROVIDER_ENVIRONMENT_SETTINGS
-    }
+    # Only provider and model overrides participate in selecting the route.
+    # Read the selected key after validating the final CLI endpoint and name.
+    environment = ProviderEnvironment(
+        os.environ,
+        frozenset(
+            {"REVIEWSENSEI_PROVIDER", "REVIEWSENSEI_MODEL"}
+            | (
+                RETIRED_ENVIRONMENT_SETTINGS.keys()
+                - IGNORED_PROVIDER_ENVIRONMENT_SETTINGS.keys()
+            )
+        ),
+    )
     resolved = resolve_inference(
         configuration_file,
         cli_provider=provider,
         cli_model=model,
         environ=environment,
+        defer_credentials=True,
     )
     endpoint = base_url.strip() if base_url is not None else resolved.base_url
     if resolved.backend == "openrouter" and not is_allowlisted_openrouter_endpoint(
@@ -181,8 +206,8 @@ def _diagnostic_provider_configuration(
         ),
         "credential_env": credential_env,
         "credential_required": resolved.credential_required,
-        "credential_present": bool(
-            credential_env and environment.get(credential_env, "").strip()
+        "credential_present": credential_present(
+            endpoint, credential_env, resolved.credential_required
         ),
         "openrouter_policy": (
             {"upstream_provider": resolved.upstream_provider}

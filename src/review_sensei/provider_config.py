@@ -368,6 +368,7 @@ def resolve_effective_provider_configuration(
     model: str | None = None,
     api_key_env: str | None = None,
     provider_mode: str | None = None,
+    defer_credentials: bool = False,
 ) -> dict[str, Any]:
     """Return the effective provider configuration without reading secret values."""
 
@@ -447,7 +448,9 @@ def resolve_effective_provider_configuration(
         credential_required = True
     else:
         credential_required = False
-    credential_present = bool(credential_env and os.getenv(credential_env))
+    credential_present = bool(
+        not defer_credentials and credential_env and os.getenv(credential_env)
+    )
     if provider_name == "openrouter" and not is_allowlisted_openrouter_endpoint(
         resolved_base_url
     ):

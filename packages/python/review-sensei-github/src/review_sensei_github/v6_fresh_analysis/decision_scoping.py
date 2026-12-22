@@ -118,7 +118,6 @@ from .git_inventory import (
     precompute_cross_batch_structural_items,
 )
 from .models import (
-    _ALLOWED_ENV_KEYS,
     _BACKEND_ADAPTERS,
     _LOGGER,
     _MAX_BATCH_INVENTORY_BYTES_LARGE,
@@ -1564,7 +1563,13 @@ def v6_provider_settings(
     allow_custom_endpoint: bool = False,
 ) -> tuple[HostedPlan, ProviderSettings]:
     """Resolve the trusted hosted backend for reviews and conversations."""
-    filtered_env = {k: os.environ[k] for k in _ALLOWED_ENV_KEYS if k in os.environ}
+    # Resolve the plan without copying credentials for other providers. The
+    # effective runtime endpoint must be authorized before reading any key.
+    filtered_env = {
+        key: os.environ[key]
+        for key in ("REVIEWSENSEI_PROVIDER", "REVIEWSENSEI_MODEL")
+        if key in os.environ
+    }
     plan = plan_hosted_execution(
         configuration,
         cli_provider=provider,
@@ -1610,14 +1615,20 @@ def v6_provider_settings(
             "hosted credential is not declared by the workflow",
             diagnostic="v6_undeclared_provider_credential",
         )
-    api_key = os.environ.get(cred_env, "").strip() or None if cred_env else None
+    configuration.validate_role_credentials(
+        effective_base_url, cred_env if plan.credential_required else None
+    )
+    api_key = (
+        os.environ.get(cred_env, "").strip()
+        if plan.credential_required and cred_env
+        else None
+    )
     if plan.credential_required and not api_key:
         raise ReviewInputError(
             f"environment variable {cred_env} is unavailable",
             diagnostic="v6_missing_provider_credential",
         )
-    if not plan.credential_required:
-        api_key = None
+    plan = replace(plan, credential_present=bool(api_key))
 
     settings = ProviderSettings(
         name=adapter_name,
