@@ -60,6 +60,7 @@ def check(source, core, hosted):
     c.setUp()
     try:
         c.workflow_sha, c.candidate_archives = source, pins
+        c.expect_check_ledger = True
         original, current, removed, unchanged = (
             "original_rates.py",
             "current_rates.py",
