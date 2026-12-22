@@ -21,6 +21,12 @@ def require(test, reason):
         raise ValueError(reason)
 
 
+def require_fixture(test, reason):
+    """Stop before reviewing an invalid synthetic Git subject."""
+    if not test:
+        raise Blocked(reason)
+
+
 def check(source, core, hosted):
     import review_sensei_github
 
@@ -57,8 +63,8 @@ def check(source, core, hosted):
             "installed archives are unavailable or do not match the pinned source"
         ) from exc
     c = InstalledHumanFinding()
-    c.setUp()
     try:
+        c.setUp()
         c.workflow_sha, c.candidate_archives = source, pins
         c.expect_check_ledger = True
         original, current, removed, unchanged = (
@@ -87,7 +93,7 @@ def check(source, core, hosted):
         c.git("commit", "-qm", "Edit two renamed rates hunks and retire units")
         c.first = c.git("rev-parse", "HEAD")
         rows = c.git("diff", "--name-status", "-M", c.base, c.first).splitlines()
-        require(
+        require_fixture(
             len(rows) == 2
             and any(
                 re.fullmatch(r"R\d+\t" + original + r"\t" + current, r) for r in rows
@@ -120,6 +126,22 @@ def check(source, core, hosted):
             run_id=84421,
             expect_hold=True,
         )
+        recorded = [
+            item
+            for item in c.evidence
+            if item.get("run_id") == 84421
+            and item.get("head") == c.first
+            and item.get("base") == c.base
+            and item.get("step") == "seed two real inline issues"
+        ]
+        # Missing proof after the product ran is a failure, not a setup blocker.
+        require(
+            len(recorded) == 1
+            and recorded[0].get("effect_id")
+            and recorded[0].get("receipt"),
+            "no unique native review receipt for the seed",
+        )
+        native_receipt = recorded[0]
         # run_head independently checked the original App intent/completion receipt
         # and actual native review ID for this frozen public-synthetic Git head.
         native = run["pr"]["review_threads"]
@@ -142,7 +164,7 @@ def check(source, core, hosted):
                 t["isResolved"] is False
                 and t["comments"]["nodes"][0]["originalCommit"]["oid"] == c.first
                 and t["comments"]["nodes"][0]["pullRequestReview"]["databaseId"]
-                == c.evidence[-1]["effect_id"]
+                == native_receipt["effect_id"]
                 for t in native
             ),
             "seeded threads were not tied to the actual review receipt and head",
@@ -161,8 +183,8 @@ def check(source, core, hosted):
                     "head": c.first,
                     "name_status": rows,
                     "check_id": run["outcome"]["check_run_id"],
-                    "review_id": c.evidence[-1]["effect_id"],
-                    "completion_receipt": c.evidence[-1]["receipt"],
+                    "review_id": native_receipt["effect_id"],
+                    "completion_receipt": native_receipt["receipt"],
                     "native_threads": sorted(
                         [t["id"], t["path"], t["diffSide"], t["originalLine"]]
                         for t in native

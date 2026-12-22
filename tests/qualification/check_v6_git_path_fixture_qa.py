@@ -13,6 +13,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
+class Blocked(Exception):
+    """Required inputs or the independent Git fixture are unavailable."""
+
+
 def changed_paths(directory):
     """Render the real ordinary patch, including Git's own quoting/delimiters."""
 
@@ -67,11 +71,21 @@ def changed_paths(directory):
 
 def run(source, core, hosted):
     sys.path.insert(0, str(ROOT))
+    from tests.qualification.check_v6_reassessment_capture_qa import (
+        Blocked as BindingUnavailable,
+    )
     from tests.qualification.check_v6_reassessment_capture_qa import bind, send
 
-    bind(source, core, hosted)
-    with tempfile.TemporaryDirectory(prefix="review-qualification-names-") as directory:
-        patch, expected, decoys = changed_paths(directory)
+    try:
+        bind(source, core, hosted)
+        with tempfile.TemporaryDirectory(
+            prefix="review-qualification-names-"
+        ) as directory:
+            patch, expected, decoys = changed_paths(directory)
+    except BindingUnavailable as exc:
+        raise Blocked(str(exc)) from exc
+    except subprocess.CalledProcessError as exc:
+        raise Blocked("unable to prepare the independent Git object fixture") from exc
     findings = [
         {"path": p, "body": "Synthetic path membership."}
         for p in sorted(expected | decoys)
@@ -99,15 +113,15 @@ if __name__ == "__main__":
 
     sys.addaudithook(offline)
     try:
+        if len(sys.argv) != 4:
+            raise Blocked("expected SOURCE_SHA CORE_WHEEL_SHA HOSTED_WHEEL_SHA")
         result = run(*sys.argv[1:])
+    except (Blocked, ImportError, FileNotFoundError) as exc:
+        status, observed = "blocked", {"reason": str(exc)}
+    except (AssertionError, ValueError) as exc:
+        status, observed = "failed", {"reason": str(exc)}
     except Exception as exc:
-        status = (
-            "blocked"
-            if isinstance(exc, (ImportError, FileNotFoundError))
-            or type(exc).__name__ == "Blocked"
-            else "failed"
-        )
-        observed = {"reason": str(exc)}
+        status, observed = "failed", {"reason": f"unexpected {type(exc).__name__}"}
     else:
         status, observed = "passed", result
     print(
