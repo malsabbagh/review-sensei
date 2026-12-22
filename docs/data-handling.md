@@ -202,12 +202,16 @@ sensitive data, so enable diagnostic uploads only when that content is suitable
 for GitHub artifact retention and access. With
 `artifacts: none`, no recovery bundle is uploaded and the ledger alone cannot
 reconstruct those bytes. Artifact retention is controlled by the workflow, not
-by ReviewSensei. Fork pull request heads are rejected by the selected metered
-review lifecycle's live PR validation before any provider call. The reusable
+by ReviewSensei. Automatic `pull_request` and inline `pull_request_review_comment`
+fork pull request heads are rejected before any provider call. The reusable
 workflow's earlier `authoritative-preflight` job checks routing input syntax only;
-it does not authenticate live PR state. Enabling fork-triggered automation would
-require a separate security review of secrets, untrusted head behavior, and
-provider data egress.
+it does not authenticate live PR state. Per ADR 0154, a repository maintainer
+(`admin`, `maintain`, or `write`) may explicitly trigger a v6 review, command,
+or top-level mention reply on an open, non-draft fork PR via `issue_comment` or
+`workflow_dispatch` from the trusted default branch; PR-head code is never checked
+out or executed, and repository secrets are never exposed to fork workflows.
+Enabling automatic fork-triggered review would require a separate security review
+of secrets, untrusted head behavior, and provider data egress.
 
 ## Optional review decisions
 

@@ -1053,6 +1053,78 @@ class ConversationPublisherTests(unittest.TestCase):
             ),
         )
 
+    def test_prepare_context_allow_fork_head_is_issue_only(self):
+        updated = "2026-08-19T00:00:00Z"
+        head = "b" * 40
+        issue_source = {
+            "id": 10,
+            "issue_url": ISSUE_URL,
+            "body": "@ReviewSensei please explain",
+            "user": {"login": "alice", "type": "User"},
+            "author_association": "OWNER",
+            "updated_at": updated,
+            "created_at": updated,
+        }
+        fork_pr = pr_payload(head, fork=True)
+        fork_pr["head"]["repo"] = {
+            "id": 99,
+            "full_name": "external/repo",
+            "fork": True,
+        }
+
+        http, _ = make_http([json_response(issue_source), json_response(fork_pr)])
+        skipped = ConversationPublisher(http=http).prepare_context(
+            token="token",
+            repository="owner/repo",
+            pull_request=1,
+            source_comment_id=10,
+            source_updated_at=updated,
+            source_kind="issue",
+            app_slug="review-sensei[bot]",
+            expected_head_sha=head,
+            defer_evidence=True,
+        )
+        self.assertEqual(skipped.status, "skipped_fork")
+
+        http, _ = make_http([json_response(issue_source), json_response(fork_pr)])
+        allowed = ConversationPublisher(http=http).prepare_context(
+            token="token",
+            repository="owner/repo",
+            pull_request=1,
+            source_comment_id=10,
+            source_updated_at=updated,
+            source_kind="issue",
+            app_slug="review-sensei[bot]",
+            expected_head_sha=head,
+            defer_evidence=True,
+            allow_fork_head=True,
+        )
+        self.assertIsInstance(allowed, PreparedConversation)
+
+        inline_source = {
+            "id": 10,
+            "pull_request_url": INLINE_URL,
+            "body": "@ReviewSensei please explain",
+            "user": {"login": "alice", "type": "User"},
+            "author_association": "OWNER",
+            "updated_at": updated,
+            "created_at": updated,
+        }
+        http, _ = make_http([json_response(inline_source), json_response(fork_pr)])
+        inline_skipped = ConversationPublisher(http=http).prepare_context(
+            token="token",
+            repository="owner/repo",
+            pull_request=1,
+            source_comment_id=10,
+            source_updated_at=updated,
+            source_kind="inline",
+            app_slug="review-sensei[bot]",
+            expected_head_sha=head,
+            defer_evidence=True,
+            allow_fork_head=True,
+        )
+        self.assertEqual(inline_skipped.status, "skipped_fork")
+
 
 if __name__ == "__main__":
     unittest.main()

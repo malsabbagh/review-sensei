@@ -78,6 +78,11 @@ COMMENT_EVENTS = {
 }
 _SHA = re.compile("[0-9a-f]{40}")
 _SHA256 = re.compile("[0-9a-f]{64}")
+_REPO_SLUG = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
+_MAINTAINER_FORK_EVENTS = {
+    GitHubEventKind.ISSUE_COMMENT,
+    GitHubEventKind.WORKFLOW_DISPATCH,
+}
 
 
 def refuse(reason: str) -> ReviewInputError:
@@ -217,6 +222,36 @@ def resolve_workflow_event(
     elif ref != f"refs/pull/{pull_request}/merge":
         raise refuse("v6_untrusted_caller_ref")
 
+    def _is_fork_head(data: Mapping[str, Any]) -> bool:
+        base_obj = data.get("base")
+        base_repo = base_obj.get("repo") if isinstance(base_obj, dict) else None
+        if (
+            not isinstance(base_repo, dict)
+            or base_repo.get("fork") is not False
+            or type(base_repo.get("id")) is not int
+            or base_repo["id"] != repository_id
+            or base_repo.get("full_name") != repository
+        ):
+            raise refuse("v6_untrusted_head_repository")
+        head_obj = data.get("head")
+        head_repo = head_obj.get("repo") if isinstance(head_obj, dict) else None
+        head_full_name = (
+            head_repo.get("full_name") if isinstance(head_repo, dict) else None
+        )
+        if (
+            not isinstance(head_repo, dict)
+            or not isinstance(head_repo.get("fork"), bool)
+            or not _positive(head_repo.get("id"))
+            or not isinstance(head_full_name, str)
+            or _REPO_SLUG.fullmatch(head_full_name) is None
+        ):
+            raise refuse("v6_untrusted_head_repository")
+        return (
+            head_repo["fork"] is not False
+            or head_repo["id"] != repository_id
+            or head_full_name != repository
+        )
+
     def live_pr() -> dict[str, Any]:
         status, data = _request_with_transient_retry(
             http,
@@ -233,15 +268,10 @@ def resolve_workflow_event(
             raise refuse("v6_pr_metadata_invalid")
         if data.get("state") != "open" or data.get("draft") is not False:
             raise refuse("v6_pr_not_reviewable")
-        for side in ("head", "base"):
-            identity = _object(_object(data.get(side)).get("repo"))
-            if (
-                identity.get("fork") is not False
-                or type(identity.get("id")) is not int
-                or identity["id"] != repository_id
-                or identity.get("full_name") != repository
-            ):
+        if _is_fork_head(data):
+            if event not in _MAINTAINER_FORK_EVENTS:
                 raise refuse("v6_untrusted_head_repository")
+            verify_maintainer()
         return data
 
     def verify_maintainer() -> None:
@@ -271,13 +301,21 @@ def resolve_workflow_event(
         ):
             raise refuse("v6_rescan_permission_unverified")
 
+    raw_head_repo: Any = None
     if event is GitHubEventKind.WORKFLOW_DISPATCH:
         verify_maintainer()
         inputs = _object(payload.get("inputs"))
+        raw_head_repo = inputs.get("head_repository")
         if (
             str(inputs.get("pull_request_number")) != str(pull_request)
             or inputs.get("operation", "review") != "review"
-            or inputs.get("head_repository") not in (None, "", repository)
+            or (
+                raw_head_repo not in (None, "")
+                and (
+                    not isinstance(raw_head_repo, str)
+                    or _REPO_SLUG.fullmatch(raw_head_repo) is None
+                )
+            )
         ):
             raise refuse("v6_dispatch_binding_invalid")
     elif event is GitHubEventKind.ISSUE_COMMENT:
@@ -303,6 +341,15 @@ def resolve_workflow_event(
         }:
             raise refuse("v6_event_binding_invalid")
     pull = live_pr()
+    is_fork_head = _is_fork_head(pull)
+    if (
+        event is GitHubEventKind.WORKFLOW_DISPATCH
+        and raw_head_repo not in (None, "")
+        and raw_head_repo
+        != _object(_object(pull.get("head")).get("repo")).get("full_name")
+    ):
+        raise refuse("v6_dispatch_binding_invalid")
+    allow_fork_head = event is GitHubEventKind.ISSUE_COMMENT and is_fork_head
     review_author = pull.get("user")
     if not isinstance(review_author, Mapping):
         review_author = None
@@ -412,6 +459,7 @@ def resolve_workflow_event(
                 app_slug="reviewsensei[bot]",
                 expected_head_sha=head,
                 defer_evidence=defer,
+                allow_fork_head=allow_fork_head,
             )
         except GitHubHTTPRateLimitError:
             raise
@@ -566,6 +614,7 @@ def resolve_workflow_event(
             repository_id=repository_id,
             operation=operation,
             selector=selector,
+            allow_fork_head=allow_fork_head,
         )
 
         def revalidate() -> None:
@@ -575,6 +624,7 @@ def resolve_workflow_event(
                 operation=operation,
                 selector=selector,
                 feedback=feedback,
+                allow_fork_head=allow_fork_head,
             )
 
         return feedback, revalidate

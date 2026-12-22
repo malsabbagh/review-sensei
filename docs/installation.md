@@ -578,9 +578,14 @@ and requires the customer-owned `OLLAMA_API_KEY` under Repository Settings →
 Secrets and variables → Actions. `inference.backend: local-ollama` runs the
 same review path on the labelled self-hosted runner.
 `inference.backend: openrouter` runs on `ubuntu-latest` with
-`OPENROUTER_API_KEY` and the resolved model. All backends reject fork heads
-before provider or broker access and can publish one exact-head App review with
-valid inline comments and a validated summary.
+`OPENROUTER_API_KEY` and the resolved model. All backends reject automatic
+and inline fork heads before provider or broker access and can publish one
+exact-head App review with valid inline comments and a validated summary. In v6,
+maintainers with `admin`, `maintain`, or `write` permission may explicitly
+trigger a review on an open, non-draft fork PR via `issue_comment`
+(`@reviewsensei rescan commit <sha>`) or `workflow_dispatch` from the default
+branch (ADR 0154); PR-head code is never executed and the repository's
+configured `github.reviews` policy applies.
 
 With automatic review and GitHub writes enabled, `github.reviews: auto-approve`
 submits Changes requested when required fixes remain and approves a clean
@@ -605,8 +610,8 @@ idempotent finalizer may then emit `APPROVE` once no unresolved ReviewSensei
 root is classified blocking.
 Non-blocking ReviewSensei follow-ups and human threads may remain open. An
 unclassified ReviewSensei root, partial/incomplete/summary-only result,
-incomplete/error thread response, or stale/fork/closed/App-authored target
-withholds approval or fails closed before writing, with a bounded diagnostic.
+incomplete/error thread response, or stale/closed/App-authored/unverified-fork
+target withholds approval or fails closed before writing, with a bounded diagnostic.
 Missing check permission leaves the merge gate unpublished and reports
 `check_capability_unavailable`, while otherwise eligible reviews can still be approved.
 Publication reserves space for a concise gate warning within the complete-body

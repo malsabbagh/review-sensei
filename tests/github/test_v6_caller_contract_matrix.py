@@ -542,17 +542,68 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
             "HEAD_REPOSITORY": "forker/widgets",
             "EVENT_KIND": "workflow_dispatch",
         }
+
+        def fork_dispatch_get(method, path, *, token, _pull=_p):
+            if path.endswith("/collaborators/maintainer/permission"):
+                return 200, {"permission": "write", "user": actor}
+            if path.endswith(f"/pulls/{pr_number}"):
+                return 200, _pull
+            raise AssertionError(f"unexpected path: {method} {path}")
+
         with (
             patch.dict(os.environ, fork_env, clear=True),
             patch.object(
                 GitHubHttp,
                 "request",
-                return_value=(200, {"permission": "write", "user": actor}),
+                side_effect=fork_dispatch_get,
             ),
             self.assertRaises(ReviewInputError) as exc,
         ):
             run_planner()
         self.assertEqual(exc.exception.diagnostic, "v6_dispatch_binding_invalid")
+
+        real_fork_pull = {
+            **_p,
+            "head": {
+                **_p["head"],
+                "repo": {"id": 99, "full_name": "forker/widgets", "fork": True},
+            },
+        }
+
+        def real_fork_get(method, path, *, token, _pull=real_fork_pull):
+            if path.endswith("/collaborators/maintainer/permission"):
+                return 200, {"permission": "write", "user": actor}
+            if path.endswith(f"/pulls/{pr_number}"):
+                return 200, _pull
+            raise AssertionError(f"unexpected path: {method} {path}")
+
+        with (
+            patch.dict(os.environ, fork_env, clear=True),
+            patch.object(GitHubHttp, "request", side_effect=real_fork_get),
+        ):
+            run_planner()
+        fork_outputs = dict(
+            line.split("=", 1)
+            for line in (self.repo / "fork.out")
+            .read_text(encoding="utf-8")
+            .splitlines()
+        )
+        self.assertEqual(fork_outputs["enabled"], "true")
+        self.assertEqual(fork_outputs["head_sha"], head_sha)
+
+        fork_payload["inputs"]["head_repository"] = "other/widgets"
+        fork_file.write_text(json.dumps(fork_payload), encoding="utf-8", newline="\n")
+        with (
+            patch.dict(
+                os.environ, {**fork_env, "HEAD_REPOSITORY": "other/widgets"}, clear=True
+            ),
+            patch.object(GitHubHttp, "request", side_effect=real_fork_get),
+            self.assertRaises(ReviewInputError) as bad_fork_exc,
+        ):
+            run_planner()
+        self.assertEqual(
+            bad_fork_exc.exception.diagnostic, "v6_dispatch_binding_invalid"
+        )
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Bash")
     def test_v6_workflow_bash_identity_and_fork_gates_reject_malformed_inputs(self):
@@ -592,6 +643,22 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
                 "refuses fork/untrusted head repository",
             ),
             (
+                "fork-head-repo-inline",
+                {
+                    "EVENT_KIND": "pull_request_review_comment",
+                    "HEAD_REPOSITORY": "forker/widgets",
+                },
+                "refuses fork/untrusted head repository",
+            ),
+            (
+                "malformed-fork-head-repo-dispatch",
+                {
+                    "EVENT_KIND": "workflow_dispatch",
+                    "HEAD_REPOSITORY": "bad repo slug!",
+                },
+                "head_repository input is invalid",
+            ),
+            (
                 "zero-repo-id",
                 {"REPOSITORY_ID": "0"},
                 "repository_id must be a positive decimal integer",
@@ -625,6 +692,21 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
                 )
                 self.assertNotEqual(res.returncode, 0)
                 self.assertIn(expected_err, res.stderr)
+
+        for event_kind in ("workflow_dispatch", "issue_comment"):
+            with self.subTest(maintainer_fork_event=event_kind):
+                ok_fork = subprocess.run(
+                    [bash, "-c", validate_step["run"]],
+                    env={
+                        **valid_env,
+                        "EVENT_KIND": event_kind,
+                        "HEAD_REPOSITORY": "forker/widgets",
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(ok_fork.returncode, 0, ok_fork.stderr)
 
     def test_runner_read_scopes_and_app_write_auth_contract_reject_widening(self):
         caller = surface.workflow_data((ROOT / CALLER_PATH).read_text(encoding="utf-8"))
