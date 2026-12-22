@@ -376,3 +376,15 @@ metadata: it is added only after mention authorization and removed after the
 reply or another terminal outcome. Review results and replies are reconstructed
 and validated,
 including exact diff locations and reply bounds, before any App-authored write.
+
+## Optional autofix evidence
+
+The [proposed exchange](autofix-exchange.md) includes source-derived
+behavior, file identities, actor and PR identifiers, candidate bytes and
+independent observations. Keep them in a private host store outside the
+checkout. Restrict access to authorized operators and the selected,
+approved runtime's minimum inputs. Never send the seal key, a publisher
+credential, private logs or unrelated context to that runtime. Never log
+raw source, private file locations, tokens or provider transcripts. An
+expired or revoked preview cannot authorize a write. Preserve minimal
+reconciliation evidence for pending effects when purging private data.

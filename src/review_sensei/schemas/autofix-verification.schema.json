@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://reviewsensei.dev/schemas/v1/autofix-verification.schema.json",
+  "title": "Independent comparison with a frozen original behavior",
+  "$defs": {
+    "sha": {"type": "string", "pattern": "^[0-9a-f]{40}$", "maxLength": 40},
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64},
+    "observation": {
+      "type": "object", "additionalProperties": false,
+      "required": ["expected", "verdict", "reason", "observation_sha256"],
+      "properties": {
+        "expected": {"enum": ["failure", "pass"]},
+        "verdict": {"enum": ["failure", "pass", "inconclusive"]},
+        "reason": {"enum": ["expected_failure", "expected_behavior", "regression", "unrelated_failure", "invalid_input", "unqualified_subject"]},
+        "observation_sha256": {"$ref": "#/$defs/digest"}
+      }
+    },
+    "file": {
+      "type": "object", "additionalProperties": false,
+      "required": ["path", "mode", "blob_sha"],
+      "properties": {
+        "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "mode": {"enum": ["100644", "100755"]},
+        "blob_sha": {"$ref": "#/$defs/sha"}
+      }
+    }
+  },
+  "type": "object", "additionalProperties": false,
+  "required": [
+    "schema", "operation_key", "request_sha256", "oracle_sha256", "environment_sha256",
+    "head_sha", "tree_sha", "run_id", "patch_sha256", "diff_sha256", "baseline",
+    "candidate", "candidate_files", "status", "evidence", "publication", "independently_accepted", "digest"
+  ],
+  "properties": {
+    "schema": {"const": "sensei.autofix-verification/1"},
+    "operation_key": {"$ref": "#/$defs/digest"},
+    "request_sha256": {"$ref": "#/$defs/digest"},
+    "oracle_sha256": {"$ref": "#/$defs/digest"},
+    "environment_sha256": {"$ref": "#/$defs/digest"},
+    "head_sha": {"$ref": "#/$defs/sha"},
+    "tree_sha": {"$ref": "#/$defs/sha"},
+    "run_id": {"oneOf": [{"type": "null"}, {"$ref": "https://reviewsensei.dev/schemas/v1/autofix-result.schema.json#/$defs/run"}]},
+    "patch_sha256": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/digest"}]},
+    "diff_sha256": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/digest"}]},
+    "baseline": {"$ref": "#/$defs/observation", "properties": {"expected": {"const": "failure"}}},
+    "candidate": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/observation", "properties": {"expected": {"const": "pass"}}}]},
+    "candidate_files": {"type": ["array", "null"], "minItems": 1, "maxItems": 20, "items": {"$ref": "#/$defs/file"}},
+    "status": {"enum": ["reproduced", "disputed", "inconclusive", "verified", "failed"]},
+    "evidence": {"enum": ["matched", "incomplete"]},
+    "publication": {"type": "null"},
+    "independently_accepted": {"const": false},
+    "digest": {"$ref": "#/$defs/digest"}
+  },
+  "if": {"properties": {"run_id": {"type": "null"}}},
+  "then": {
+    "properties": {
+      "status": {"enum": ["reproduced", "disputed", "inconclusive"]},
+      "patch_sha256": {"type": "null"}, "diff_sha256": {"type": "null"},
+      "candidate": {"type": "null"}, "candidate_files": {"type": "null"}
+    }
+  },
+  "else": {
+    "properties": {
+      "status": {"enum": ["verified", "failed", "inconclusive"]},
+      "patch_sha256": {"type": "string"}, "diff_sha256": {"type": "string"},
+      "candidate": {"type": "object"}, "candidate_files": {"type": "array"}
+    }
+  }
+}

@@ -10,6 +10,10 @@
   "sdist_entries": {
     "verifier": "scripts/check_sdist_contract.py",
     "required": [
+      "src/review_sensei/schemas/autofix-request.schema.json",
+      "src/review_sensei/schemas/autofix-result.schema.json",
+      "src/review_sensei/schemas/autofix-verification.schema.json",
+      "src/review_sensei/schemas/autofix-proposal.schema.json",
       "src/review_sensei/schemas/review-category.schema.json",
       "src/review_sensei/schemas/review-stage.schema.json",
       "src/review_sensei/schemas/learning-entry.schema.json",
