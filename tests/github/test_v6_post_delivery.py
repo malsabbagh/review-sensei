@@ -31,7 +31,9 @@ from review_sensei_github.v6_maintainer_commands import (
 )
 from review_sensei_github.v6_post_delivery import (
     V6ApprovalWriter,
+    V6PostDeliveryOutcome,
     _receipted_review_proof,
+    _scan_existing_reviews,
     run_v6_post_delivery,
 )
 from review_sensei_github.v6_recovery_engine import (
@@ -768,6 +770,207 @@ class V6PostDeliveryTests(unittest.TestCase):
                     gh.comments, [check_intent, check_receipt, prior_intent]
                 )
                 self.assertEqual(gh.reviews, [])
+
+    def test_review_pagination_requires_the_next_page_of_the_same_pull_request(
+        self,
+    ) -> None:
+        named = f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
+        numeric = f"/repositories/{REPO_ID}/pulls/{PR_NUMBER}/reviews"
+
+        def scan(
+            links: list[str], transport: type[_RecordingTransport] = _RecordingTransport
+        ) -> tuple[list[int] | None, list[str]]:
+            def page(call: dict[str, Any]) -> tuple[int, Mapping[str, str], Any]:
+                self.assertEqual(call["method"], "GET")
+                n = len(workflow.calls)
+                headers = (
+                    {"Link": f'<{links[n - 1]}>; rel="next"'} if n <= len(links) else {}
+                )
+                return 200, headers, [{"id": n}]
+
+            workflow = transport(page)
+            client = DualCredentialGitHubClient(
+                workflow_token_transport=workflow,
+                broker_app_transport=_RecordingTransport(
+                    lambda _: self.fail("unexpected App call")
+                ),
+            )
+            rows = _scan_existing_reviews(
+                client,
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                event=GitHubEventKind.ISSUE_COMMENT,
+                visibility=RepositoryVisibility.PRIVATE,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                now_epoch=None,
+            )
+            return (
+                None if rows is None else [row["id"] for row in rows],
+                [call["path"] for call in workflow.calls],
+            )
+
+        first = f"{named}?per_page=100"
+        for path in (named, numeric):
+            for origin in ("", "https://api.github.com"):
+                with self.subTest(origin=origin, path=path):
+                    links = [f"{origin}{path}?page={n}&per_page=100" for n in (2, 3)]
+                    self.assertEqual(
+                        scan(links),
+                        ([1, 2, 3], [first, first + "&page=2", first + "&page=3"]),
+                    )
+
+        # Missing per_page retains the original page size, even with a query-only link.
+        for target in (named, f"https://api.github.com{numeric}", ""):
+            with self.subTest(target=target):
+                self.assertEqual(
+                    scan([f"{target}?page=2"]), ([1, 2], [first, first + "&page=2"])
+                )
+
+        with mock.patch("review_sensei_github.v6_post_delivery._REVIEW_PAGE_SIZE", 50):
+            smaller = f"{named}?per_page=50"
+            self.assertEqual(
+                scan(["?page=2", f"{numeric}?per_page=50&page=3"]),
+                ([1, 2, 3], [smaller, smaller + "&page=2", smaller + "&page=3"]),
+            )
+            self.assertEqual(scan(["?page=2&per_page=100"]), (None, [smaller]))
+
+        class EnterpriseTransport(_RecordingTransport):
+            api_url = "https://ghe.example.invalid/api/v3/"
+
+        enterprise = "https://ghe.example.invalid/api/v3"
+        self.assertEqual(
+            scan(
+                [f"{enterprise}{numeric}?page=2", f"{enterprise}{named}?page=3"],
+                EnterpriseTransport,
+            ),
+            ([1, 2, 3], [first, first + "&page=2", first + "&page=3"]),
+        )
+        self.assertEqual(
+            scan([f"https://api.github.com{numeric}?page=2"], EnterpriseTransport),
+            (None, [first]),
+        )
+
+        for link in (
+            f"/repositories/{REPO_ID + 1}/pulls/{PR_NUMBER}/reviews?page=2",
+            f"/repos/{OWNER}/other/pulls/{PR_NUMBER}/reviews?page=2",
+            f"/repositories/{REPO_ID}/pulls/{PR_NUMBER + 1}/reviews?page=2",
+            f"{named}/comments?page=2",
+            f"https://other.invalid{named}?page=2",
+            f"{named}?per_page=100",
+            f"{named}?page=1",
+            f"{named}?page=3",
+            f"{named}?page=2&page=3",
+            f"{named}?page=2&per_page=50",
+            "?page=2&per_page=",
+            "?page=2&per_page=100&per_page=100",
+            "?page=2&unexpected=1",
+            "?page=3",
+        ):
+            with self.subTest(link=link):
+                self.assertEqual(scan([link]), (None, [first]))
+        repeated = f"{numeric}?page=2"
+        self.assertEqual(scan([repeated, repeated]), (None, [first, first + "&page=2"]))
+        # The last allowed page must terminate the scan.
+        ten_pages = [f"{numeric}?page={n}" for n in range(2, 11)]
+        self.assertEqual(scan(ten_pages)[0], list(range(1, 11)))
+        pages, paths = scan([*ten_pages, f"{numeric}?page=11"])
+        self.assertIsNone(pages)
+        self.assertEqual(len(paths), 10)
+
+    def test_lost_approval_response_reconciles_on_repository_id_page_two(self) -> None:
+        review_path = f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
+        first_page = f"{review_path}?per_page=100"
+        second_page = f"{first_page}&page=2"
+        next_link = (
+            f"<https://api.github.com/repositories/{REPO_ID}/pulls/{PR_NUMBER}"
+            '/reviews?per_page=100&page=2>; rel="next"'
+        )
+        earlier_reviews = [
+            {"id": i, "state": "COMMENTED", "user": _human_user()}
+            for i in range(1, 101)
+        ]
+
+        class PaginatedGitHub(_FakeGitHub):
+            def handle_wf(
+                self, call: dict[str, Any]
+            ) -> tuple[int, Mapping[str, str], Any]:
+                if call["method"] == "GET" and call["path"] == first_page:
+                    headers = {"Link": next_link} if self.reviews else {}
+                    return 200, headers, earlier_reviews
+                return super().handle_wf(call)
+
+            def handle_app(
+                self, call: dict[str, Any]
+            ) -> tuple[int, Mapping[str, str], Any]:
+                if (
+                    call["method"] == "GET"
+                    and self.reviews
+                    and call["path"] == f"{review_path}/{self.reviews[0]['id']}"
+                ):
+                    return 200, {}, dict(self.reviews[0])
+                response = super().handle_app(call)
+                if call["method"] == "POST" and call["path"] == review_path:
+                    raise TimeoutError("Lost response after GitHub saved the approval")
+                return response
+
+        gh = PaginatedGitHub()
+        client, workflow, app = gh.client()
+
+        def deliver() -> V6PostDeliveryOutcome:
+            return run_v6_post_delivery(
+                approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+                dual_client=client,
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                capabilities=("review_publish", "check_publish"),
+                outcome_status="completed",
+                recovery_outcome=RecoveryCompleted(
+                    operation_id="op-approve",
+                    pr_head_sha=HEAD_A,
+                    receipt=_receipt("op-approve"),
+                    github_effect_id=7001,
+                    reconciled_from_existing_effect=False,
+                    used_pr_resident_result=False,
+                    published_payloads=(_review_envelope(),),
+                ),
+                configuration=_config_with_reviews("auto-approve"),
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+            )
+
+        recovered = deliver()
+        (approval,) = gh.reviews
+        self.assertEqual(
+            recovered.approval_review_id, approval["id"], recovered.diagnostics
+        )
+        self.assertEqual(approval["state"], "APPROVED")
+        self.assertEqual(approval["commit_id"], HEAD_A)
+        self.assertIn(second_page, [call["path"] for call in workflow.calls])
+        self.assertIn(
+            ("GET", f"{review_path}/{approval['id']}"),
+            [(call["method"], call["path"]) for call in app.calls],
+        )
+
+        before_retry = len(workflow.calls)
+        replay = deliver()
+        self.assertEqual(replay.approval_review_id, approval["id"], replay.diagnostics)
+        self.assertIn("approval_already_submitted", replay.diagnostics)
+        self.assertIn(
+            second_page, [call["path"] for call in workflow.calls[before_retry:]]
+        )
+        self.assertEqual(
+            [call["method"] for call in app.calls if call["path"] == review_path],
+            ["POST"],
+        )
 
     def test_auto_approve_eligible_vs_withheld_and_idempotency(self) -> None:
         clean_completed = RecoveryCompleted(

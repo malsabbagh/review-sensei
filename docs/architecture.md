@@ -28,6 +28,19 @@ review skips these checks.
 one durable record per repository, PR, head and finding. Lost responses
 lead to reads against that operation.
 
+## Interrupted inventory reads
+
+[ADR 0163](adr/0163-interrupted-inventory-recovery.md) proposes a narrow way to
+verify the previous writer when a blob read stopped before planning.
+The runner accounts for earlier results, confirms the original
+action-required check and verifies zero calls for the interrupted
+operation. The new head needs the coordinator's attestation of the
+previous owner and a fresh check of the evidence under a new lease.
+For a later review stored in parts, the runner checks the saved manifest
+against that review's own plan and confirms the review and check receipts.
+The original records remain the source for call accounting.
+Ambiguous replies and read-only summaries never authorize publication.
+
 ## v6 GitHub review inputs
 
 The batch plan partitions reviewable hunks and fragments into provider batches.

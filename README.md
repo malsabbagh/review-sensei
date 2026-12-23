@@ -41,15 +41,15 @@ Prerequisite: Local [Ollama](https://ollama.com) running with
 
 <!-- release-installation:package-npm-1:start -->
 ```bash
-npx --yes @reviewsensei/cli@0.9.6 --version
-npx --yes @reviewsensei/cli@0.9.6 --help
-npx --yes @reviewsensei/cli@0.9.6 prepare-diff \
+npx --yes @reviewsensei/cli@0.9.7 --version
+npx --yes @reviewsensei/cli@0.9.7 --help
+npx --yes @reviewsensei/cli@0.9.7 prepare-diff \
   --repository . \
   --base-ref main \
   --head-ref HEAD \
   --output pr.patch
-npx --yes @reviewsensei/cli@0.9.6 plan --diff pr.patch --json
-npx --yes @reviewsensei/cli@0.9.6 --diff pr.patch --format json --output review.json
+npx --yes @reviewsensei/cli@0.9.7 plan --diff pr.patch --json
+npx --yes @reviewsensei/cli@0.9.7 --diff pr.patch --format json --output review.json
 ```
 <!-- release-installation:package-npm-1:end -->
 
