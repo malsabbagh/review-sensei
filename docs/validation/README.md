@@ -5,6 +5,8 @@ wheel digests, not a rolling claim about the latest package. A newer release
 does not invalidate an older failure receipt. Do not replace historical hashes
 or reinterpret local candidate bytes as published wheels with the same version.
 
+- [PR autofix offline controls](autofix-pilot.md) replay the historical
+  defect, no-fix control and scope hold before a separate live trial.
 - [Review 0.9.5 for Code and Manager](review-0.9.5.md) includes the published
   typed CLI, the matching hosted wheel and the offline comparison.
 - [Review 0.9.4 for Code and Manager](review-0.9.4.md): signed PyPI wheel lock,
