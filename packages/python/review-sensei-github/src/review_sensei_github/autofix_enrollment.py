@@ -1,0 +1,260 @@
+"""Trusted local controls for one authorized finding. No settings come from a PR."""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, cast
+
+import review_sensei
+from review_sensei.autofix import private
+from review_sensei.autofix.admission import Admission, RepairScope, refuse
+from review_sensei.autofix.contract import Document, digest, parse_document
+from review_sensei.autofix.installed import Installation, sha, verify_build
+from review_sensei.autofix.preview import CodeRuntime, Session
+from review_sensei.autofix.routing import CodeGrant, CodeSelection, resolve_code
+from review_sensei.configuration import parse_configuration_text
+from review_sensei.role_routing import AutofixConfiguration
+
+from .autofix_evidence import ReviewApp
+from .autofix_intake import CommentSource, GitHubReader
+from .http import GitHubHttp
+
+_FIELDS = {
+    "schema",
+    "scope",
+    "app",
+    "code",
+    "grant",
+    "review_wheel",
+    "review_build_sha256",
+    "github_wheel",
+    "github_build_sha256",
+    "qualification",
+    "fixture_sha256",
+}
+_READ_TOKEN = "REVIEWSENSEI_AUTOFIX_READ_TOKEN"
+
+
+def clock() -> int:
+    return int(time.time())
+
+
+class _Fixture:
+    """Inert same-shape input only for the separately enrolled synthetic profile."""
+
+    def __init__(self, routes: Document):
+        self.routes = routes
+
+    def request(
+        self, method: str, path: str, *, body: Document | None = None, **_: Any
+    ) -> tuple[int, Any]:
+        if (
+            method == "GET"
+            and body is None
+            or (
+                method == "POST"
+                and path == "/graphql"
+                and body is not None
+                and body["query"].startswith("query ")
+                and "mutation" not in body["query"]
+            )
+        ):
+            return 200, self.routes[path]
+        refuse("invalid_read")
+
+    def paginate(self, *, path: str, **_: Any) -> Any:
+        return self.routes[path]
+
+
+def _path(raw: object) -> Path:
+    if not isinstance(raw, str) or not raw.startswith("/") or ".." in Path(raw).parts:
+        refuse("invalid_enrollment_path")
+    return Path(raw)
+
+
+def _builds(doc: Document, code: Installation) -> None:
+    for package, site, prefix in (
+        (
+            "review_sensei",
+            Path(review_sensei.__file__).resolve().parent.parent,
+            "review",
+        ),
+        ("review_sensei_github", Path(__file__).resolve().parent.parent, "github"),
+    ):
+        wheel = _path(doc[prefix + "_wheel"])
+        if wheel.is_relative_to(code.repository) or site.is_relative_to(
+            code.repository
+        ):
+            refuse("untrusted_wheel")
+        verify_build(site, package, wheel, doc[prefix + "_build_sha256"])
+
+
+@dataclass(frozen=True)
+class Enrollment:
+    root: Path
+    scope: RepairScope
+    app: ReviewApp
+    code: Installation
+    config: AutofixConfiguration
+    grant: CodeGrant
+    control_sha256: str
+    review_build_sha256: str
+    fixture_sha256: str | None
+    key: bytes = field(repr=False)
+
+    @property
+    def synthetic(self) -> bool:
+        return self.fixture_sha256 is not None
+
+    def reader(self) -> GitHubReader:
+        if self.fixture_sha256 is not None:
+            raw = private.read(self.root / "github-fixture.json")
+            if sha(raw) != self.fixture_sha256:
+                refuse("fixture_changed")
+            return GitHubReader(cast(GitHubHttp, _Fixture(parse_document(raw))), "")
+        credential = os.environ.get(_READ_TOKEN, "")
+        if not credential.strip():
+            refuse("operator_read_token_required")
+        return GitHubReader.authenticated(credential)
+
+    def route(
+        self, *, now: int, runtime: CodeRuntime | None = None, execution: str = "local"
+    ) -> CodeSelection:
+        return resolve_code(
+            self.config,
+            capabilities=lambda: (runtime or self.code).invoke(
+                "capabilities", root=self.root
+            ),
+            authorize=lambda _: self.grant,
+            version=self.code.version,
+            platform=sys.platform,
+            execution=execution,
+            now=now,
+            synthetic=self.synthetic,
+        )
+
+    def session(
+        self,
+        *,
+        pr: str,
+        head: str,
+        label: str,
+        source: CommentSource | None = None,
+        runtime: CodeRuntime | None = None,
+        now: Callable[[], int] = clock,
+    ) -> Session:
+        if (
+            pr != f"{self.scope.repository}#{self.scope.pull_request}"
+            or head != self.scope.head_sha
+        ):
+            refuse("wrong_subject")
+        if (runtime is None) != (source is None):
+            refuse("wrong_execution_environment")
+        hosted = source is not None
+
+        def admit() -> Admission:
+            return self.reader().admit(
+                scope=self.scope,
+                app=self.app,
+                expected_head=head,
+                label=label,
+                now=now(),
+                source=source,
+            )
+
+        first = admit()
+        selection = self.route(
+            now=now(), runtime=runtime, execution="hosted" if hosted else "local"
+        )
+
+        def current() -> Admission:
+            # Reopen the trusted policy and installed pair before a new effect.
+            if load_enrollment(self.root, now=now()) != self:
+                refuse("control_changed")
+            return admit()
+
+        return Session(
+            self.root,
+            first,
+            selection,
+            runtime or self.code,
+            self.key,
+            self.control_sha256,
+            self.review_build_sha256,
+            self.code.build_sha256,
+            now,
+            current,
+        )
+
+
+def load_enrollment(root: Path, *, now: int) -> Enrollment:
+    private.directory(root)
+    doc = parse_document(private.read(root / "enrollment.json"))
+    if set(doc) != _FIELDS or doc["schema"] != "sensei.autofix-enrollment/1":
+        refuse("invalid_enrollment")
+    raw = doc["scope"]
+    if type(raw) is not dict or type(raw.get("reads")) is not list:
+        refuse("invalid_enrollment")
+    scope_fields: Document = raw | {"reads": tuple(raw["reads"])}
+    scope = RepairScope(**scope_fields)
+    scope.validate(now=now)
+    app = ReviewApp(**doc["app"])
+    app.validate()
+    policy = private.read(root / "policy.yml")
+    if sha(policy) != scope.policy_file_sha256:
+        refuse("policy_changed")
+    cfg = parse_configuration_text(policy.decode("utf-8"), root=root).autofix
+    if not cfg.enabled or cfg.mode != scope.mode:
+        refuse("disabled")
+    if sha(private.read(root / "oracle.json")) != scope.oracle_sha256:
+        refuse("oracle_changed")
+    if type(doc["code"]) is not dict:
+        refuse("invalid_enrollment")
+    config = dict(doc["code"])
+    for name in ("state", "repository", "executable", "wheel", "home"):
+        if name != "home" or config[name] is not None:
+            config[name] = _path(config[name])
+    code = Installation(**config)
+    grant = CodeGrant(**doc["grant"])
+    synthetic = doc["qualification"] == "synthetic"
+    if (
+        doc["qualification"] not in ("synthetic", "operator")
+        or synthetic != (doc["fixture_sha256"] is not None)
+        or synthetic
+        and (
+            type(doc["fixture_sha256"]) is not str
+            or not re.fullmatch(r"[0-9a-f]{64}", doc["fixture_sha256"])
+        )
+        or synthetic != (grant.authentication == "synthetic")
+        or synthetic != (code.home is None)
+    ):
+        refuse("qualification_changed")
+    if (
+        synthetic
+        and sha(private.read(root / "github-fixture.json")) != doc["fixture_sha256"]
+    ):
+        refuse("fixture_changed")
+    code.check(root)
+    _builds(doc, code)
+    key = private.read(root / "seal.key", maximum=32)
+    if len(key) != 32:
+        refuse("seal_key_invalid")
+    private.directory(root / "records")
+    return Enrollment(
+        root,
+        scope,
+        app,
+        code,
+        cfg,
+        grant,
+        digest(doc),
+        doc["review_build_sha256"],
+        doc["fixture_sha256"],
+        key,
+    )

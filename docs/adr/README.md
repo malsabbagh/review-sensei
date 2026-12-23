@@ -1,7 +1,7 @@
 # Architecture Decision Records
 
 Project: ReviewSensei
-Last updated: 2026-12-21
+Last updated: 2026-12-22
 
 ADRs capture durable architecture decisions for this repository. Active and foundational ADRs live directly under `docs/adr/NNNN-short-title.md`; superseded and historical single-PR ADRs are archived under `docs/adr/archive/`.
 
@@ -11,6 +11,7 @@ Process: `docs/process/adr-process.md`
 
 | ADR | Status | Decision | Related issue | Notes |
 | --- | --- | --- | --- | --- |
+| [0158](0158-installed-autofix-preview.md) | Proposed | Recover one private preview through installed CLIs | [#819](https://github.com/malsabbagh/review-sensei/issues/819) | Record intent before each effect and revalidate before inspection |
 | [0156](0156-code-role-routing.md) | Proposed | Authorize the selected coding profile independently | [#818](https://github.com/malsabbagh/review-sensei/issues/818) | Named roles, operator qualification and no fallback |
 | [0155](0155-pr-autofix-exchange.md) | Proposed | Bind a private repair preview to one independently verified finding | [#815](https://github.com/malsabbagh/review-sensei/issues/815) | Direct CodeSensei CLI exchange, disabled by default, separate publication authority |
 | [0154](0154-maintainer-triggered-fork-pr-reviews.md) | Proposed | Permit maintainer-triggered v6 fork PR reviews on the default branch | Hosted v6 fork PRs | No `pull_request_target`, no head execution, live maintainer auth, fork base/deleted forks rejected |

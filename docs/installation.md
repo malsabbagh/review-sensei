@@ -185,6 +185,14 @@ review-sensei plan --diff pr.patch --json
 The plan always reports `provider_calls=0` and `github_writes=0`. See
 [`docs/diagnostics.md`](diagnostics.md) for exit codes.
 
+## Optional PR autofix preview
+
+The [private preview commands](autofix-preview.md) require separate,
+pinned ReviewSensei, GitHub adapter and CodeSensei installations.
+Run `review-sensei autofix doctor --enrollment "$CONTROL" --json` to
+check one enrolled coding route without submitting an implementation.
+An ordinary review installation needs no CodeSensei or ManagerSensei.
+
 ## From source
 
 ```bash

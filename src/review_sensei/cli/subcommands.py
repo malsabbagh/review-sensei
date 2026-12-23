@@ -886,7 +886,7 @@ def _run_review_provider(
 
 
 _MOVED_TO_GITHUB_CLI = frozenset(
-    {"github", "host-plan", "resolve-hosted-openrouter", "setup"}
+    {"github", "host-plan", "resolve-hosted-openrouter", "setup", "autofix"}
 )
 
 
@@ -928,6 +928,22 @@ def _delegate_moved_command(args_list: list[str]) -> int:
         forwarded = forwarded[1:]
     if not forwarded:
         forwarded = ["--help"]
+    if forwarded[0] == "autofix":
+        # Never import a GitHub adapter from the invoking checkout. Only
+        # this optional feature requires the matching installed wheels.
+        reader = "REVIEWSENSEI_AUTOFIX_READ_TOKEN"
+        env = {"PATH": os.defpath}
+        if reader in os.environ:
+            env[reader] = os.environ[reader]
+        return int(
+            _facade()
+            .subprocess.run(
+                [sys.executable, "-I", "-B", "-m", "review_sensei_github", *forwarded],
+                check=False,
+                env=env,
+            )
+            .returncode
+        )
     # Always a subprocess. An in-process call would depend on whether some
     # earlier import had already loaded the hosted CLI, and patches in the
     # parent would not apply to a child the same way.

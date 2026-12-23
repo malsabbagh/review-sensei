@@ -1,0 +1,208 @@
+"""Explicit local entry for an enrolled, exact-head PR repair."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import zipfile
+from pathlib import Path
+from typing import NoReturn
+
+from review_sensei.autofix import private
+from review_sensei.autofix.admission import RepairScope, refuse
+from review_sensei.autofix.contract import Document
+from review_sensei.autofix.preview import preview
+from review_sensei.errors import ReviewInputError, ReviewSenseiError
+from review_sensei.patches import MAX_PATCH_BYTES
+
+from .autofix_enrollment import clock, load_enrollment
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        # Do not echo rejected command arguments.
+        refuse("invalid_command")
+
+
+def _arguments(argv: list[str]) -> argparse.Namespace:
+    parser = _Parser(
+        prog="review-sensei autofix",
+        allow_abbrev=False,
+        description="Operate on a trusted enrollment outside the PR checkout.",
+    )
+    subs = parser.add_subparsers(dest="action", required=True)
+    for command in ("doctor", "propose", "inspect"):
+        selected = subs.add_parser(command, allow_abbrev=False)
+        selected.add_argument(
+            "--enrollment", type=Path, required=True, metavar="DIRECTORY"
+        )
+        selected.add_argument("--json", action="store_true")
+        if command == "propose":
+            selected.add_argument("--pr", required=True, metavar="OWNER/REPO#NUMBER")
+            selected.add_argument("--head", required=True, metavar="FULL_SHA")
+            selected.add_argument("--finding", required=True, metavar="RS-ID")
+        if command == "inspect":
+            selected.add_argument("--proposal", required=True, metavar="SHA256")
+            selected.add_argument("--expect-head", required=True, metavar="FULL_SHA")
+            selected.add_argument(
+                "--output", type=Path, required=True, metavar="NEW_PRIVATE_PATCH"
+            )
+    flags = [arg.split("=", 1)[0] for arg in argv if arg.startswith("--")]
+    if len(set(flags)) != len(flags):
+        refuse("invalid_command")
+    return parser.parse_args(argv)
+
+
+def _workload(scope: RepairScope) -> Document:
+    size = len(scope.behavior.encode("utf-8"))
+    if size > 4096:
+        refuse("invalid_scope")
+    warnings = []
+    if len(scope.reads) >= 24 or size >= 3072:
+        warnings.append(
+            "Near the request limit. Check scope and provider limits before submission."
+        )
+    return {
+        "read_paths": len(scope.reads),
+        "behavior_bytes": size,
+        "warnings": warnings,
+    }
+
+
+def _execute(args: argparse.Namespace) -> Document:
+    root = args.enrollment
+    with private.exclusive(root):
+        en = load_enrollment(root, now=clock())
+        if args.action == "doctor":
+            route = en.route(now=clock())
+            return {
+                "schema": "sensei.autofix-preflight/1",
+                "state": "ready",
+                "role": route.diagnostic(en.config),
+                "workload": _workload(en.scope),
+                "github_writes": 0,
+            }
+        if args.action == "propose":
+            session = en.session(pr=args.pr, head=args.head, label=args.finding)
+            workload = _workload(en.scope)
+            return preview(session).report | {"workload": workload}
+        if not re.fullmatch(r"[a-f0-9]{64}", args.proposal):
+            refuse("wrong_proposal")
+        output = args.output
+        if not output.is_absolute() or private.exists(output):
+            refuse("unsafe_output")
+        protected = [
+            en.root,
+            en.code.repository,
+            en.code.state,
+            en.code.executable.parent.parent,
+        ]
+        if en.code.home is not None:
+            protected.append(en.code.home)
+        if any(output.is_relative_to(path) for path in protected):
+            refuse("unsafe_output")
+        private.directory(output.parent)
+        private.separate(output, *protected)
+        s = en.scope
+        session = en.session(
+            pr=f"{s.repository}#{s.pull_request}",
+            head=args.expect_head,
+            label=s.finding_id,
+        )
+        result = preview(session, expected=args.proposal)
+        if result.proposal is None:
+            refuse("unverified_proposal")
+        patch = private.read(result.record / "proposal.patch", maximum=MAX_PATCH_BYTES)
+        from review_sensei.autofix.installed import sha
+
+        if sha(patch) != result.report["patch_sha256"]:
+            refuse("patch_changed")
+        private.create(output, patch)
+        return result.report | {"private_copy": True}
+
+
+def _render(report: Document, *, as_json: bool) -> str:
+    if as_json:
+        return json.dumps(report, sort_keys=True, ensure_ascii=True)
+    lines = ["Autofix " + report["state"]]
+    if "role" in report:
+        lines.append(json.dumps(report["role"], sort_keys=True))
+    if "workload" in report:
+        lines.extend(report["workload"]["warnings"])
+    if report.get("head_sha"):
+        lines.extend(
+            [
+                f"{report['repository']}#{report['pull_request']} at {report['head_sha']}",
+                f"Review {report['review_id']} · finding {report['finding_id']}",
+                "Checked paths " + ", ".join(report["paths"]),
+                f"Before {report['before']['verdict']} · after {(report['after'] or {}).get('verdict', 'unverified')}",
+            ]
+        )
+    if report.get("proposal_digest"):
+        lines.append("Proposal " + report["proposal_digest"])
+        lines.append(
+            "Private copy verified."
+            if report.get("private_copy")
+            else "Use autofix inspect with this digest, the same enrollment, expected head and a new private output file."
+        )
+    if report.get("reason"):
+        lines.append(report["reason"])
+    if report.get("next_action"):
+        lines.append(report["next_action"])
+    if "limits" in report:
+        lines.append(
+            "Data-only JSON checks. No candidate execution, GitHub writes or approval."
+        )
+    return "\n".join(lines)
+
+
+def run_autofix(argv: list[str]) -> int:
+    try:
+        args = _arguments(argv)
+        report = _execute(args)
+    except (
+        ReviewSenseiError,
+        ValueError,
+        KeyError,
+        IndexError,
+        TypeError,
+        OSError,
+        AttributeError,
+        zipfile.BadZipFile,
+    ) as exc:
+        reason = exc.diagnostic if isinstance(exc, ReviewInputError) else None
+        if not reason or not re.fullmatch(r"autofix_[a-z0-9_]{1,100}", reason):
+            reason = "autofix_evidence_unavailable"
+        report = {
+            "schema": "sensei.autofix-observation/1",
+            "state": "refused"
+            if reason
+            in {
+                "autofix_invalid_command",
+                "autofix_wrong_subject",
+                "autofix_invalid_finding",
+                "autofix_unsafe_output",
+                "autofix_disabled",
+                "autofix_wrong_proposal",
+                "autofix_invalid_scope",
+            }
+            else "held",
+            "reason": reason,
+            "next_action": "Check the original enrollment, current head and retained evidence. Preserve any existing operation.",
+        }
+    if report["state"] not in ("ready", "preview_ready"):
+        report.setdefault(
+            "next_action",
+            {
+                "disputed": "The original check already passed. Reassess the finding before proposing any change.",
+                "needs_planning": "Review scope and expected behavior with the maintainer.",
+                "unverified": "Inspect the frozen check and regression evidence before proceeding.",
+                "refused": "Inspect the refusal reason and keep the original operation key.",
+            }.get(
+                report["state"],
+                "Reconcile the retained operation. Do not dispatch a replacement.",
+            ),
+        )
+    print(_render(report, as_json="--json" in argv))
+    return 0 if report["state"] in ("ready", "preview_ready") else 2

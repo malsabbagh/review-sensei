@@ -24,6 +24,7 @@ from review_sensei_github.doctor import with_github_checks
 from review_sensei_github.openrouter_workflow import emit_hosted_openrouter_resolution
 
 _PUBLIC = (
+    "autofix",
     "v6-run",
     "v6-pilot-run",
     "host-plan",
@@ -32,6 +33,7 @@ _PUBLIC = (
     "setup",
 )
 _HELP = {
+    "autofix": "inspect an enrolled PR finding or create a private repair preview",
     "v6-run": "one v6 per-PR coordinator review lifecycle",
     "v6-pilot-run": "one opt-in v6 per-PR coordinator recovery lifecycle",
     "host-plan": "resolve the hosted runner plan",
@@ -237,6 +239,10 @@ def _main(argv: list[str] | None = None) -> int:
         print(_usage(), file=sys.stderr)
         return 0 if args and args[0] in {"-h", "--help"} else 2
     command, rest = args[0], args[1:]
+    if command == "autofix":
+        from .autofix_cli import run_autofix
+
+        return run_autofix(rest)
     if command in {"v6-run", "v6-pilot-run"}:
         from .v6_pilot_runner import run_v6_pilot_cli
 

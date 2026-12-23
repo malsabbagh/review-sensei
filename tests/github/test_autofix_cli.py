@@ -1,0 +1,394 @@
+"""Drive both CLI entry points with an enrolled synthetic GitHub transport."""
+
+import json
+import os
+import stat
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from review_sensei_github import autofix_cli, cli
+from test_autofix_enrollment import Controls
+from test_autofix_preview import PATCH, stop_at
+
+from review_sensei import cli as engine
+from review_sensei.autofix import private
+from review_sensei.cli import subcommands
+from review_sensei.errors import ReviewInputError
+
+pytestmark = pytest.mark.skipif(
+    sys.platform not in ("linux", "darwin"), reason="POSIX operator store"
+)
+
+
+@pytest.fixture
+def controls(tmp_path, monkeypatch):
+    return Controls(tmp_path.resolve(), monkeypatch)
+
+
+def propose(controls):
+    return [
+        "propose",
+        "--enrollment",
+        str(controls.root),
+        "--pr",
+        "example/rules#42",
+        "--head",
+        controls.history.head,
+        "--finding",
+        controls.history.label,
+    ]
+
+
+def inspect(controls, output, proposal="a" * 64):
+    return [
+        "inspect",
+        "--enrollment",
+        str(controls.root),
+        "--expect-head",
+        controls.history.head,
+        "--output",
+        str(output),
+        "--proposal",
+        proposal,
+    ]
+
+
+def invoke(capsys, argv, *, status=0, human=False):
+    args = ["autofix", *argv]
+    if not human:
+        args.append("--json")
+    rc = cli.main(args)
+    out, err = capsys.readouterr()
+    assert rc == status and not err
+    assert "SENSITIVE_SENTINEL" not in out and "attempts" not in out
+    return out.strip() if human else json.loads(out)
+
+
+@pytest.mark.parametrize("prefix", [[], ["github"]])
+@pytest.mark.parametrize("reader", [True, False])
+def test_core_delegates_only_to_isolated_adapter_with_narrow_environment(
+    monkeypatch, prefix, reader
+):
+    key = "REVIEWSENSEI_AUTOFIX_READ_TOKEN"
+    env = {
+        "PATH": "untrusted",
+        "PYTHONPATH": "checkout",
+        "GITHUB_TOKEN": "synthetic-ignored",
+        "SYNTHETIC_PROVIDER_KEY": "synthetic-ignored",
+    }
+    expected = {"PATH": os.defpath}
+    if reader:
+        expected[key] = env[key] = "synthetic-read-only"
+    monkeypatch.setattr(
+        subcommands, "os", SimpleNamespace(defpath=os.defpath, environ=env)
+    )
+    argv = ["autofix", "doctor", "--enrollment", "/synthetic", "--json"]
+
+    def launch(args, **options):
+        assert args == [sys.executable, "-I", "-B", "-m", "review_sensei_github", *argv]
+        assert options == dict(check=False, env=expected)
+        return SimpleNamespace(returncode=17)
+
+    monkeypatch.setattr(engine, "subprocess", SimpleNamespace(run=launch))
+    assert engine.main([*prefix, *argv]) == 17
+
+
+def test_doctor_advertises_one_unverified_role_without_authenticating_github(
+    controls, capsys
+):
+    argv = ["doctor", "--enrollment", str(controls.root)]
+    report = invoke(capsys, argv)
+    assert (
+        report["schema"] == "sensei.autofix-preflight/1" and report["state"] == "ready"
+    )
+    role = report["role"]
+    assert role["role"] == "code" and role["qualification"] == "synthetic"
+    assert role["independently_verified_model"] is role["cost"] is None
+    assert role["controller_submissions"] == report["github_writes"] == 0
+    assert report["workload"] == {
+        "read_paths": 0,
+        "behavior_bytes": len(controls.history.scope.behavior),
+        "warnings": [],
+    }
+    text = invoke(capsys, argv, human=True)
+    assert "Autofix ready" in text and "synthetic-model" in text
+    assert controls.commands == ["capabilities"] * 2
+    assert not list((controls.root / "records").iterdir())
+
+
+@pytest.mark.parametrize(
+    "length,paths,warn", [(1535, 23, False), (1536, 0, True), (1, 24, True)]
+)
+def test_workload_counts_utf8_bytes_without_printing_behavior(
+    controls, capsys, length, paths, warn
+):
+    controls.doc["scope"].update(
+        behavior="é" * length, reads=[f"read{i}.json" for i in range(paths)]
+    )
+    controls.save()
+    argv = ["doctor", "--enrollment", str(controls.root)]
+    report = invoke(capsys, argv)["workload"]
+    assert report["read_paths"] == paths and report["behavior_bytes"] == 2 * length
+    assert bool(report["warnings"]) is warn
+    text = invoke(capsys, argv, human=True)
+    assert ("Near the request limit" in text) is warn and "é" not in text
+
+
+def test_propose_resume_and_inspect_exact_proposal_no_remote_mutation(controls, capsys):
+    initial = invoke(capsys, propose(controls))
+    assert initial["state"] == "preview_ready"
+    assert initial["workload"]["warnings"] == []
+    assert (
+        initial["head_sha"] == controls.history.head
+        and initial["finding_id"] == controls.history.finding
+    )
+    assert (
+        initial["before"]["verdict"] == "failure"
+        and initial["after"]["verdict"] == "pass"
+    )
+    assert (
+        initial["github_writes"] == 0
+        and not initial["published"]
+        and not initial["approved"]
+    )
+    selected = initial["proposal_digest"]
+    assert invoke(capsys, propose(controls)) == initial
+    text = invoke(capsys, propose(controls), human=True)
+    for token in (
+        "Autofix preview_ready",
+        "example/rules#42",
+        controls.history.head,
+        controls.history.finding,
+        "Checked paths rules.json",
+        "Before failure",
+        "after pass",
+        selected,
+        "autofix inspect",
+        "No candidate execution",
+    ):
+        assert token in text
+    assert str(controls.root) not in text
+    output = controls.root.parent / "SENSITIVE_SENTINEL.patch"
+    result = invoke(capsys, inspect(controls, output, selected))
+    assert result["private_copy"] and result["proposal_digest"] == selected
+    assert output.read_bytes() == PATCH and stat.S_IMODE(output.stat().st_mode) == 0o400
+    second = output.with_suffix(".second")
+    text = invoke(capsys, inspect(controls, second, selected), human=True)
+    assert "Private copy verified." in text and second.read_bytes() == PATCH
+    assert controls.ledger.effects == ["baseline", "propose", "verify"]
+    assert controls.ledger.calls.count("export") == 1
+    assert not list(controls.code.repository.iterdir())
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--token", "SENSITIVE_SENTINEL"],
+        ["--json"],
+        ["--pr=other/repo#1"],
+        ["--hea", "SENSITIVE_SENTINEL"],
+        ["--model", "SENSITIVE_SENTINEL"],
+        ["--publish"],
+        ["--enrollment=/SENSITIVE_SENTINEL"],
+    ],
+)
+def test_closed_command_shape_never_echoes_private_arguments(controls, capsys, extra):
+    report = invoke(capsys, propose(controls) + extra, status=2)
+    assert (
+        report["reason"] == "autofix_invalid_command" and report["state"] == "refused"
+    )
+    assert not controls.commands
+
+
+@pytest.mark.parametrize(
+    "fault,reason",
+    [
+        ("pr", "wrong_subject"),
+        ("head", "wrong_subject"),
+        ("finding", "invalid_finding"),
+        ("disabled", "disabled"),
+        ("scope", "invalid_scope"),
+        ("proposal", "wrong_proposal"),
+    ],
+)
+def test_preflight_refusal_has_no_proposal_effect(controls, capsys, fault, reason):
+    argv = propose(controls)
+    if fault in ("pr", "head", "finding"):
+        argv[argv.index("--" + fault) + 1] = "SENSITIVE_SENTINEL"
+    elif fault == "proposal":
+        argv = inspect(
+            controls, controls.root.parent / "never.patch", "SENSITIVE_SENTINEL"
+        )
+    else:
+        controls.doc["scope"].update(
+            {"enabled": False} if fault == "disabled" else {"behavior": "é" * 2049}
+        )
+        controls.save()
+    report = invoke(capsys, argv, status=2)
+    assert report["state"] == "refused" and report["reason"] == "autofix_" + reason
+    assert report["next_action"] and not controls.ledger.calls
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "relative",
+        "existing",
+        "symlink",
+        "enrollment",
+        "repository",
+        "state",
+        "venv",
+        "operator-home",
+    ],
+)
+def test_inspect_refuses_protected_outputs_before_any_dispatch(controls, capsys, path):
+    base = controls.root.parent
+    target = base / "private.patch"
+    if path == "relative":
+        target = Path("SENSITIVE_SENTINEL.patch")
+    elif path == "existing":
+        private.create(target, b"preserve")
+    elif path == "symlink":
+        target.symlink_to(base / "absent")
+    elif path == "operator-home":
+        home = base / "home"
+        home.mkdir(mode=0o700)
+        controls.doc.update(qualification="operator", fixture_sha256=None)
+        controls.doc["grant"]["authentication"] = "existing-native-account"
+        controls.doc["code"]["home"] = str(home)
+        controls.save()
+        target = home / "proposal.patch"
+    else:
+        parent = {
+            "repository": controls.code.repository,
+            "state": controls.code.state,
+            "venv": controls.code.executable.parent,
+            "enrollment": controls.root,
+        }[path]
+        target = parent / "proposal.patch"
+    result = invoke(capsys, inspect(controls, target), status=2)
+    assert result["reason"] == "autofix_unsafe_output" and result["state"] == "refused"
+    assert not controls.commands
+    if path == "existing":
+        assert target.read_bytes() == b"preserve"
+    if path == "symlink":
+        assert target.is_symlink() and not target.exists()
+
+
+@pytest.mark.parametrize(
+    "fault", ["wrong-head", "wrong-digest", "patch-swap", "missing-proposal"]
+)
+def test_inspect_never_exposes_a_stale_or_substituted_patch(
+    controls, capsys, monkeypatch, fault
+):
+    selected = invoke(capsys, propose(controls))["proposal_digest"]
+    output = controls.root.parent / "never.patch"
+    args = inspect(controls, output, selected)
+    if fault == "wrong-head":
+        args[args.index("--expect-head") + 1] = "1" * 40
+    elif fault == "wrong-digest":
+        args[-1] = "0" * 64
+    else:
+        original = autofix_cli.preview
+
+        def changed(*a, **kw):
+            answer = original(*a, **kw)
+            if fault == "missing-proposal":
+                return SimpleNamespace(proposal=None)
+            target = answer.record / "proposal.patch"
+            target.unlink()
+            private.create(target, b"SENSITIVE_SENTINEL")
+            return answer
+
+        monkeypatch.setattr(autofix_cli, "preview", changed)
+    report = invoke(capsys, args, status=2)
+    assert (
+        report["reason"]
+        == "autofix_"
+        + {
+            "wrong-head": "wrong_subject",
+            "wrong-digest": "wrong_proposal",
+            "patch-swap": "patch_changed",
+            "missing-proposal": "unverified_proposal",
+        }[fault]
+    )
+    assert not output.exists() and controls.ledger.calls.count("propose") == 1
+
+
+@pytest.mark.parametrize(
+    "phase,state,shown,next_step",
+    [
+        ("baseline", "disputed", "disputed", "Reassess"),
+        ("propose", "needs_planning", "needs_planning", "scope"),
+        ("propose", "held", "held", "Reconcile"),
+        ("propose", "refused", "refused", "refusal"),
+        ("verify", "failed", "unverified", "regression"),
+    ],
+)
+def test_nonready_result_is_actionable_without_a_patch(
+    controls, capsys, phase, state, shown, next_step
+):
+    stop_at(controls.ledger, phase, state)
+    report = invoke(capsys, propose(controls), status=2)
+    assert report["state"] == shown and next_step in report["next_action"]
+    assert report["proposal_digest"] is report["patch_sha256"] is None
+    text = invoke(capsys, propose(controls), status=2, human=True)
+    assert (
+        report["reason"] in text and next_step in text and "autofix inspect" not in text
+    )
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        OSError("/private/SENSITIVE_SENTINEL"),
+        ValueError("SENSITIVE_SENTINEL"),
+        ReviewInputError(
+            "SENSITIVE_SENTINEL", diagnostic="autofix_not-safe SENSITIVE_SENTINEL"
+        ),
+    ],
+)
+def test_untrusted_failure_details_are_withheld(controls, capsys, monkeypatch, failure):
+    def broken(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(autofix_cli, "load_enrollment", broken)
+    result = invoke(capsys, propose(controls), status=2)
+    assert (
+        result["state"] == "held" and result["reason"] == "autofix_evidence_unavailable"
+    )
+    assert str(controls.root) not in json.dumps(result) and not controls.commands
+
+
+def test_missing_code_and_busy_owner_do_not_start_a_new_operation(controls, capsys):
+    with private.exclusive(controls.root):
+        result = invoke(capsys, propose(controls), status=2)
+    assert (
+        result["state"] == "held"
+        and result["reason"] == "autofix_operation_in_progress"
+    )
+    controls.code.executable.unlink()
+    result = invoke(capsys, propose(controls), status=2)
+    assert (
+        result["state"] == "held" and result["reason"] == "autofix_evidence_unavailable"
+    )
+    assert not controls.commands and not list((controls.root / "records").iterdir())
+
+
+def test_missing_acknowledgement_reconciles_the_same_call_through_cli(controls, capsys):
+    controls.ledger.interrupt = "propose"
+    lost = invoke(capsys, propose(controls), status=2)
+    assert lost["state"] == "held" and "Preserve" in lost["next_action"]
+    resumed = invoke(capsys, propose(controls))
+    assert resumed["state"] == "preview_ready"
+    assert controls.ledger.calls == [
+        "baseline",
+        "propose",
+        "baseline-only",
+        "read",
+        "verify",
+        "export",
+    ]
