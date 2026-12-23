@@ -109,24 +109,26 @@ def _start(s: Session, request: Document, *, inspect: bool) -> None:
     private.directory(root)
     if not private.exists(owner) or private.reopen(owner, s.key) != intent:
         refuse("subject_already_bound")
-    if private.exists(sealed) and any(
-        not private.exists(root / name)
-        for name in (
-            "intent.json",
-            "request.json",
-            "baseline.intent",
-            "propose.intent",
-            "verify.intent",
-            "proposal.patch",
-            "proposal.json",
-            "ready.json",
-        )
-    ):
-        refuse("preview_unconfirmed")
-    if private.reopen(root / "intent.json", s.key) != intent or private.read(
-        root / "request.json"
-    ) != canonical(request):
+    if private.exists(sealed):
+        if not private.exists(root / "proposal.patch"):
+            refuse("patch_missing")
+        if any(
+            not private.exists(root / name)
+            for name in (
+                "intent.json",
+                "request.json",
+                "baseline.intent",
+                "propose.intent",
+                "verify.intent",
+                "proposal.json",
+                "ready.json",
+            )
+        ):
+            refuse("preview_unconfirmed")
+    if private.reopen(root / "intent.json", s.key) != intent:
         refuse("subject_already_bound")
+    if private.read(root / "request.json") != canonical(request):
+        refuse("request_changed")
 
 
 def _observe(s: Session, request: Document, action: str, *, inspect: bool) -> Document:
@@ -243,6 +245,17 @@ def _report(
     }
 
 
+def read_patch(record: Path, expected_sha256: str) -> bytes:
+    """Recheck the private bytes at each use, including the final inspection copy."""
+    try:
+        patch = private.read(record / "proposal.patch", maximum=MAX_PATCH_BYTES)
+    except FileNotFoundError:
+        refuse("patch_missing")
+    if sha(patch) != expected_sha256:
+        refuse("patch_changed")
+    return patch
+
+
 def _ready(
     s: Session,
     request: Document,
@@ -251,13 +264,16 @@ def _ready(
     verification: Document,
     expected: str | None,
 ) -> PreviewResult:
-    s.recheck()
     target = s.record / "proposal.patch"
     manifest = s.record / "proposal.json"
     ready = s.record / "ready.json"
-    if not private.exists(target):
-        if expected is not None or private.exists(manifest) or private.exists(ready):
-            refuse("patch_missing")
+    export = not private.exists(target)
+    if export and (
+        expected is not None or private.exists(manifest) or private.exists(ready)
+    ):
+        refuse("patch_missing")
+    s.recheck()
+    if export:
         exported = s.runtime.invoke(
             "read",
             root=s.root,
@@ -267,9 +283,7 @@ def _ready(
         )
         if canonical(exported) != canonical(result):
             refuse("export_changed")
-    patch = private.read(target, maximum=MAX_PATCH_BYTES)
-    if sha(patch) != result["patch_sha256"]:
-        refuse("patch_changed")
+    patch = read_patch(s.record, result["patch_sha256"])
     material: Document = dict(
         key=s.key,
         request=request,

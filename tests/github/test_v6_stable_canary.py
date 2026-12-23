@@ -302,3 +302,74 @@ class StableCanaryTests(unittest.TestCase):
             lane["sha"] = sha
             with self.assertRaisesRegex(ValueError, "immutable release"):
                 canary.validate_caller(workflow, SOURCE, "v6-stable", STABLE_OBJECT)
+
+    def test_native_review_rejects_non_integer_pr_number_before_api_lookup(self):
+        with patch.object(canary, "api") as api:
+            with self.assertRaisesRegex(ValueError, "positive canary PR number"):
+                canary.validate_native_review([review()], HEAD, "APPROVED", "", "")
+            api.assert_not_called()
+
+    def test_native_review_requires_complete_pagination(self):
+        candidate = review()
+        # Even a matching first-page approval cannot decide an incomplete listing.
+        with (
+            patch.object(canary, "api", side_effect=[[candidate] * 100, {}]) as api,
+            self.assertRaisesRegex(ValueError, "evidence is incomplete"),
+        ):
+            canary.validate_native_review(10, HEAD, "APPROVED", "", "")
+        self.assertEqual(api.call_count, 2)
+
+    def test_list_pr_reviews_paginates_and_verify_case_reads_page_two(self):
+        data = documents()
+        filler = [
+            {
+                "id": i,
+                "user": {"login": "other", "type": "User"},
+                "commit_id": SOURCE,
+                "submitted_at": "2026-12-01T00:00:00Z",
+                "state": "COMMENTED",
+            }
+            for i in range(1, 101)
+        ]
+        data["pulls/10/reviews?per_page=100"] = filler
+        data["pulls/10/reviews?per_page=100&page=2"] = [review()]
+        seen_review_paths: list[str] = []
+
+        def spy_api(path):
+            if path.startswith("pulls/10/reviews"):
+                seen_review_paths.append(path)
+            return data[path]
+
+        with (
+            patch.object(canary, "api", side_effect=spy_api),
+            patch.object(canary, "read_run_receipt", return_value=RECEIPT),
+        ):
+            result = canary.verify_case(
+                10, 41, "APPROVED", RECEIPT, TAG, TAG_OBJECT, 3600
+            )
+        self.assertEqual(result["review_id"], 57)
+        expected_pages = [
+            "pulls/10/reviews?per_page=100",
+            "pulls/10/reviews?per_page=100&page=2",
+        ]
+        # verify_case reads reviews twice (initial + post-run recheck), stopping at page 2 each time.
+        self.assertEqual(seen_review_paths, expected_pages * 2)
+
+    def test_list_pr_reviews_rejects_exhausted_non_list_or_oversized_pages(self):
+        full_page = [{"id": i} for i in range(100)]
+        with (
+            patch.object(canary, "api", return_value=full_page),
+            self.assertRaisesRegex(ValueError, "evidence is incomplete"),
+        ):
+            canary.list_pr_reviews(10, max_pages=2)
+        for bad_page in (
+            {"items": []},
+            [{"id": i} for i in range(101)],
+            ["not-a-dict"],
+        ):
+            with (
+                self.subTest(bad_page=type(bad_page).__name__, size=len(bad_page)),
+                patch.object(canary, "api", return_value=bad_page),
+                self.assertRaisesRegex(ValueError, "evidence is incomplete"),
+            ):
+                canary.list_pr_reviews(10)

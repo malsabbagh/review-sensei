@@ -76,6 +76,35 @@ def test_private_reads_require_one_owner_and_one_regular_file(store, kind):
             private.read(source, private=False)
 
 
+@pytest.mark.parametrize(
+    "kind,flag",
+    [
+        ("directory", stat.S_ISUID),
+        ("directory", stat.S_ISGID),
+        ("file", stat.S_ISUID),
+        ("file", stat.S_ISGID),
+        ("file", stat.S_ISVTX),
+    ],
+)
+def test_private_store_rejects_special_mode_bits(store, monkeypatch, kind, flag):
+    target = store / "journal"
+    private.create(target, b"record")
+    changed = store if kind == "directory" else target
+    ordinary = Path.lstat
+
+    def mode(path):
+        info = ordinary(path)
+        if path == changed:
+            return os.stat_result((info.st_mode | flag, *info[1:]))
+        return info
+
+    # Simulate the reported mode without creating a privileged file or directory.
+    monkeypatch.setattr(Path, "lstat", mode)
+    with pytest.raises(ReviewInputError, match="unsafe_" + kind):
+        private.read(target)
+    assert private.read(target, private=False) == b"record"
+
+
 def test_no_overlapping_controls_or_noncanonical_parent(store, monkeypatch):
     target = store / "record"
     private.create(target, b"record")

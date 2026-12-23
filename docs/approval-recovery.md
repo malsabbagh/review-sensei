@@ -428,8 +428,37 @@ and verifies the actor's permission. This analysis uses the full current diff,
 not saved finding classifications or the earlier incremental baseline. Look
 for its findings in the Actions summary, not a new PR review. Existing findings
 and publication receipts remain intact. The reservation never issues a writer
-token, clears a hold, resolves a thread, or approves a PR. Repeated attempts
-cannot reserve the same head again while publication is blocked.
+token, clears a hold, resolves a thread, or approves a PR. The coordinator
+deduplicates a rescan by head and source comment. Posting another comment
+can consume more calls. Reconcile the original run before any further action.
+
+### Interrupted blob fetch before review planning (proposed)
+
+A `v6_diff_inventory_incomplete` hold can coexist with a finished
+`action_required` check and no review. Preserve the original workflow,
+owner, hold, intent, receipt and check. A summary-only analysis does not
+satisfy the native approval requirement.
+
+[ADR 0163](adr/0163-interrupted-inventory-recovery.md) describes an unreleased path
+for a proved `RemoteDisconnected` failure before planning. It requires
+a cleared writer, the complete App history and a matching readback of
+the original check. Only an independently authorized review of a different
+head can use this path. A same-head rerun, a rescan and a remaining-work
+request cannot recover this hold. Do not manufacture a new revision to
+trigger it.
+
+After a successful handoff, a later review can store its final result in
+parts. The runner verifies the manifest against that review's own plan and
+requires receipts for both the review and its check. Partial findings and
+charges stay in force. If the job reports `inventory_hold_witness`, retain
+the original records and inspect the plan, part comments, manifest, write
+receipts and coordinator status. A missing witness grants no retry.
+
+If the coordinator cannot confirm the original operation, the evidence
+changes, a successor already has an analysis claim or a response is lost,
+stop and preserve the evidence. An idle slot does not prove the handoff.
+Treat the old hold and any read-only work as separate historical records.
+A subsequent review must establish its own coverage, approval and CI.
 
 ### Legacy Decision receipts and partial reviews
 

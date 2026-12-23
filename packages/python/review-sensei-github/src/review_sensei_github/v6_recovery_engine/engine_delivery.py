@@ -956,11 +956,16 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                         mac_verifier=request.mac_verifier,
                     )
                 except V6LedgerIntegrityError as exc:
+                    verifying_inventory = request.recovered_inventory_hold is not None
                     return self._finalize_hold(
-                        request=request,
+                        request=replace(request, emit_durable_hold_on_pr=False)
+                        if verifying_inventory
+                        else request,
                         guard=guard,
                         prior_hint=prior_hint,
-                        blocker=exc.diagnostic or "v6_lease_slot_continuity_unproved",
+                        blocker="unresolved_durable_hold"
+                        if verifying_inventory
+                        else exc.diagnostic or "v6_lease_slot_continuity_unproved",
                         missing_evidence=(str(exc),),
                     )
 
@@ -970,6 +975,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 )
             )
             summary = reconcile_immutable_records(intents, receipts)
+            from .inventory_hold_recovery import INVENTORY_FAILURE, prove_inventory_hold
             from .result_persistence_flow import (
                 PublicationReplay,
                 recover_publication_candidate,
@@ -978,6 +984,39 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 settled_publication_recovery,
                 superseded_unrecoverable_result_persistence_hold,
             )
+
+            inventory_holds = [h for h in holds if h.reason_code == INVENTORY_FAILURE]
+            if inventory_holds or request.recovered_inventory_hold is not None:
+                inventory_hold = (
+                    inventory_holds[0] if len(inventory_holds) == 1 else None
+                )
+                witness = (
+                    prove_inventory_hold(
+                        collected,
+                        inventory_hold,
+                        request=request,
+                        owners=validated_owners,
+                        comments=comment_records,
+                        reviews=review_records,
+                        client=self.client,
+                        now=self.now_fn(),
+                    )
+                    if inventory_hold is not None
+                    else None
+                )
+                if witness is None or (
+                    request.recovered_inventory_hold is not None
+                    and witness != request.recovered_inventory_hold
+                ):
+                    return self._finalize_hold(
+                        request=replace(request, emit_durable_hold_on_pr=False),
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        blocker="unresolved_durable_hold",
+                        missing_evidence=("inventory_hold_witness",),
+                        operation_model_calls_total=op_calls_total,
+                        operation_model_calls_unknown=op_calls_unknown,
+                    )
 
             replay: PublicationReplay | None = None
             if request.recovered_publication_hold is not None:
@@ -1048,7 +1087,8 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                     and request.generation is not None
                     and h.generation < request.generation
                     and (
-                        (replay is not None and replay.hold == h)
+                        h in inventory_holds
+                        or (replay is not None and replay.hold == h)
                         or (
                             h.reason_code == "ambiguous_write_outcome"
                             and settled_publication_recovery(

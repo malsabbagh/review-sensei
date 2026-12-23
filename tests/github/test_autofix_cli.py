@@ -1,5 +1,6 @@
 """Drive both CLI entry points with an enrolled synthetic GitHub transport."""
 
+import hashlib
 import json
 import os
 import stat
@@ -74,6 +75,7 @@ def test_core_delegates_only_to_isolated_adapter_with_narrow_environment(
     key = "REVIEWSENSEI_AUTOFIX_READ_TOKEN"
     env = {
         "PATH": "untrusted",
+        "HOME": "untrusted",
         "PYTHONPATH": "checkout",
         "GITHUB_TOKEN": "synthetic-ignored",
         "SYNTHETIC_PROVIDER_KEY": "synthetic-ignored",
@@ -116,6 +118,70 @@ def test_doctor_advertises_one_unverified_role_without_authenticating_github(
     assert "Autofix ready" in text and "synthetic-model" in text
     assert controls.commands == ["capabilities"] * 2
     assert not list((controls.root / "records").iterdir())
+
+
+def test_doctor_holds_at_grant_expiry_without_starting_work(
+    controls, capsys, monkeypatch
+):
+    monkeypatch.setattr(
+        autofix_cli, "clock", lambda: controls.doc["grant"]["expires_at"]
+    )
+    report = invoke(capsys, ["doctor", "--enrollment", str(controls.root)], status=2)
+    assert report["state"] == "held"
+    assert report["reason"] == "autofix_check_code_qualification"
+    assert controls.commands == ["capabilities"]
+    assert not list((controls.root / "records").iterdir())
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"\xffSENSITIVE_SENTINEL",
+        b"schema: 1\nschema: 1\n",
+        b"schema: 1\nrouting:\n  default_profile: SENSITIVE_SENTINEL\n",
+    ],
+)
+def test_enrolled_policy_drift_precedes_sanitized_parse_error(controls, capsys, raw):
+    controls.write("policy.yml", raw)
+    argv = ["doctor", "--enrollment", str(controls.root)]
+    changed = invoke(capsys, argv, status=2)
+    assert changed["state"] == "held" and changed["reason"] == "autofix_policy_changed"
+    controls.doc["scope"]["policy_file_sha256"] = hashlib.sha256(raw).hexdigest()
+    controls.save()
+    invalid = invoke(capsys, argv, status=2)
+    assert invalid["state"] == "held"
+    assert invalid["reason"] == "autofix_policy_parse_failed"
+    assert not controls.commands and not list((controls.root / "records").iterdir())
+
+
+@pytest.mark.parametrize("change", ["missing-home", "unexpected-key"])
+def test_malformed_code_enrollment_is_held_before_lookup(controls, capsys, change):
+    code = controls.doc["code"]
+    if change == "missing-home":
+        del code["home"]
+    else:
+        code["SENSITIVE_SENTINEL"] = "not an installation field"
+    controls.save()
+    report = invoke(capsys, propose(controls), status=2)
+    assert report["state"] == "held"
+    assert report["reason"] == "autofix_invalid_enrollment"
+    assert not controls.commands and not list((controls.root / "records").iterdir())
+
+
+@pytest.mark.parametrize("duplicate", [b'"home":false', b'"ho\\u006de":null'])
+@pytest.mark.parametrize("first", [False, True])
+def test_duplicate_installation_field_is_never_a_last_value_wins_override(
+    controls, capsys, duplicate, first
+):
+    doc = (controls.root / "enrollment.json").read_bytes()
+    home = b'"home":null'
+    assert doc.count(home) == 1
+    pair = (duplicate, home) if first else (home, duplicate)
+    controls.write("enrollment.json", doc.replace(home, b",".join(pair)))
+    result = invoke(capsys, propose(controls), status=2)
+    assert result["state"] == "held"
+    assert result["reason"] == "autofix_invalid_enrollment"
+    assert not controls.commands and not list((controls.root / "records").iterdir())
 
 
 @pytest.mark.parametrize(
@@ -192,6 +258,10 @@ def test_propose_resume_and_inspect_exact_proposal_no_remote_mutation(controls, 
         ["--model", "SENSITIVE_SENTINEL"],
         ["--publish"],
         ["--enrollment=/SENSITIVE_SENTINEL"],
+        ["--enrollment", "SENSITIVE_SENTINEL"],
+        ["--head", "SENSITIVE_SENTINEL"],
+        ["--", "SENSITIVE_SENTINEL"],
+        ["propose"],
     ],
 )
 def test_closed_command_shape_never_echoes_private_arguments(controls, capsys, extra):
@@ -279,7 +349,8 @@ def test_inspect_refuses_protected_outputs_before_any_dispatch(controls, capsys,
 
 
 @pytest.mark.parametrize(
-    "fault", ["wrong-head", "wrong-digest", "patch-swap", "missing-proposal"]
+    "fault",
+    ["wrong-head", "wrong-digest", "patch-swap", "missing-patch", "missing-proposal"],
 )
 def test_inspect_never_exposes_a_stale_or_substituted_patch(
     controls, capsys, monkeypatch, fault
@@ -300,7 +371,8 @@ def test_inspect_never_exposes_a_stale_or_substituted_patch(
                 return SimpleNamespace(proposal=None)
             target = answer.record / "proposal.patch"
             target.unlink()
-            private.create(target, b"SENSITIVE_SENTINEL")
+            if fault != "missing-patch":
+                private.create(target, b"SENSITIVE_SENTINEL")
             return answer
 
         monkeypatch.setattr(autofix_cli, "preview", changed)
@@ -312,10 +384,14 @@ def test_inspect_never_exposes_a_stale_or_substituted_patch(
             "wrong-head": "wrong_subject",
             "wrong-digest": "wrong_proposal",
             "patch-swap": "patch_changed",
+            "missing-patch": "patch_missing",
             "missing-proposal": "unverified_proposal",
         }[fault]
     )
     assert not output.exists() and controls.ledger.calls.count("propose") == 1
+    if fault == "missing-patch":
+        assert report["state"] == "held"
+        assert controls.ledger.calls.count("export") == 1
 
 
 @pytest.mark.parametrize(
