@@ -116,12 +116,14 @@ def _parse_http_response(raw: str) -> tuple[int, dict[str, str], object]:
 
 
 def _verify_canary_pat(token: str) -> None:
-    """Verify fine-grained PAT format, canary write access, and zero private-repo access.
+    """Verify fine-grained PAT format, canary write access, and zero private-repo visibility.
 
     On GitHub, public owner repositories appear in `GET /user/repos` and expose owner
     permissions even for a fine-grained PAT restricted to the canary repo. Checking the
     `github_pat_` prefix, absent `X-OAuth-Scopes`, canary push permission, and empty
-    `visibility=private` listing catches classic PATs, placeholders, and broad access.
+    `visibility=private` listing catches classic PATs, placeholders, and private-repo
+    access. Explicit grants to a second *public* repository cannot be detected through
+    the GitHub API and remain an operator responsibility.
     """
     if not token.startswith("github_pat_"):
         raise CanaryDriveError("classic PATs are not permitted; use a fine-grained PAT")
@@ -273,6 +275,91 @@ def validate_canary_pr(pr_number: int, multiplier: int) -> tuple[str, str]:
     return head_ref, head_sha
 
 
+def _active_app_approvals(pr_number: int) -> dict[int, str]:
+    """Validate the complete inventory before allowing any dismissal."""
+    active: dict[int, str] = {}
+    for review in canary.list_pr_reviews(pr_number):
+        if not isinstance(review, dict):
+            raise CanaryDriveError("unexpected canary review payload")
+        if review.get("state") != "APPROVED":
+            continue
+        user = review.get("user")
+        if not isinstance(user, dict) or user.get("login") != canary.APP:
+            continue
+        if user.get("type") != "Bot":
+            raise CanaryDriveError("unexpected canary App identity")
+        review_id = review.get("id")
+        if type(review_id) is not int or review_id < 1 or review_id in active:
+            raise CanaryDriveError("invalid canary review ID")
+        commit = review.get("commit_id")
+        if not isinstance(commit, str) or not canary.SHA.fullmatch(commit):
+            raise CanaryDriveError("invalid canary approval commit")
+        active[review_id] = commit
+    return active
+
+
+def _dismiss_prior_app_approvals(
+    pr_number: int, token: str, *, reason: str, prior: dict[int, str], new_head: str
+) -> list[int]:
+    """Dismiss only pre-push App approvals that survived the leased push."""
+    clean_reason = "".join(ch for ch in reason if ch >= " " and ch != "\x7f").strip()
+    if not clean_reason or len(clean_reason.encode("utf-8")) > 1024:
+        raise CanaryDriveError("invalid canary review dismissal reason")
+    active = _active_app_approvals(pr_number)
+    # A review racing the push is safe to preserve only on the new commit.
+    # Check the entire snapshot before the first write, even if prior is empty.
+    for review_id, commit in active.items():
+        if review_id in prior:
+            if commit != prior[review_id] or commit == new_head:
+                raise CanaryDriveError("canary approval identity changed")
+        elif commit != new_head:
+            raise CanaryDriveError("unexpected prior canary approval after push")
+    dismissed: list[int] = []
+    for review_id in active:
+        if review_id not in prior:
+            continue
+        resp = subprocess.run(
+            [
+                "gh",
+                "api",
+                "--include",
+                "--method",
+                "PUT",
+                f"repos/{canary.REPOSITORY}/pulls/{pr_number}/reviews/{review_id}/dismissals",
+                "--hostname",
+                "github.com",
+                "-f",
+                f"message={clean_reason}",
+            ],
+            env=_git_env(token),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        if len(resp.stdout) > 128 * 1024:
+            raise CanaryDriveError("canary review dismissal response too large")
+        if resp.returncode != 0:
+            raise CanaryDriveError("failed to dismiss prior canary approval")
+        status, _, body = _parse_http_response(resp.stdout)
+        if (
+            status != 200
+            or not isinstance(body, dict)
+            or type(body.get("id")) is not int
+            or body.get("id") != review_id
+            or body.get("state") != "DISMISSED"
+        ):
+            raise CanaryDriveError("failed to dismiss prior canary approval")
+        dismissed.append(review_id)
+    if dismissed:
+        # A successful PUT covers only its own ID. Check once for stale
+        # approvals that raced the writes, without widening the dismissal set.
+        for review_id, commit in _active_app_approvals(pr_number).items():
+            if review_id in prior or commit != new_head:
+                raise CanaryDriveError("unexpected canary approval after dismissal")
+    return dismissed
+
+
 def _push_branch_with_lease(
     repo: Path, branch: str, old_sha: str, env: dict[str, str]
 ) -> None:
@@ -302,6 +389,13 @@ def refresh_canary_repo(
     """Update canary main caller ref and refresh both synthetic fixture PR branches."""
     _validate_target_ref(target_ref, mode=mode)
     source = sha(source_sha)
+    if (
+        type(clean_pr) is not int
+        or clean_pr < 1
+        or type(required_pr) is not int
+        or required_pr < 1
+    ):
+        raise CanaryDriveError("positive canary PR number required")
     if clean_pr == required_pr:
         raise CanaryDriveError("clean and required-fix PRs must be distinct")
 
@@ -376,11 +470,37 @@ def refresh_canary_repo(
                 f"chore(canary): refresh {label} fixture for {target_ref} ({source[:12]})",
                 env=env,
             )
+            new_head = sha(_git_run(repo, "rev-parse", "HEAD", env=env))
+            if new_head == old_head:
+                raise CanaryDriveError("canary refresh did not change the head")
+            prior = _active_app_approvals(pr_number) if label == "clean" else {}
             latest_pr = canary.api(f"pulls/{pr_number}")
-            if latest_pr.get("head", {}).get("sha") != old_head:
+            if (
+                canary.ready_pr_head(latest_pr) != old_head
+                or latest_pr["head"]["ref"] != head_ref
+            ):
                 raise CanaryDriveError("canary PR branch was concurrently modified")
             _push_branch_with_lease(repo, head_ref, old_head, env)
-            new_heads[label] = sha(_git_run(repo, "rev-parse", "HEAD", env=env))
+            if label == "clean":
+                # A rejected lease leaves the old approval intact. A fast new
+                # review cannot be selected by the pre-push ID snapshot.
+                current_pr = canary.api(f"pulls/{pr_number}")
+                if (
+                    canary.ready_pr_head(current_pr) != new_head
+                    or current_pr["head"]["ref"] != head_ref
+                ):
+                    raise CanaryDriveError("canary PR head changed after push")
+                _dismiss_prior_app_approvals(
+                    pr_number,
+                    token,
+                    prior=prior,
+                    new_head=new_head,
+                    reason=(
+                        f"Retire prior canary approval after {mode} refresh "
+                        f"for {target_ref} ({source[:12]})"
+                    ),
+                )
+            new_heads[label] = new_head
 
     return {
         "main_sha": main_sha,

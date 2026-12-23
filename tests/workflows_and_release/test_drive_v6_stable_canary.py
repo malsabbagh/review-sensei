@@ -12,7 +12,7 @@ import unittest
 from contextlib import redirect_stderr
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -282,6 +282,19 @@ class DriveCanaryTests(unittest.TestCase):
             driver.fixture_duration_source(rendered, 60)
 
     def test_refresh_canary_repo_updates_caller_and_leased_branches(self):
+        self._exercise_refresh("success")
+
+    def test_rejected_lease_or_changed_head_never_dismisses_an_approval(self):
+        for outcome in ("rejected", "changed"):
+            with self.subTest(outcome=outcome):
+                self._exercise_refresh(outcome)
+
+    def test_racing_approval_on_old_head_blocks_before_any_dismissal(self):
+        for outcome in ("late_old", "late_old_without_prior"):
+            with self.subTest(outcome=outcome):
+                self._exercise_refresh(outcome)
+
+    def _exercise_refresh(self, outcome):
         repo_meta = {"id": driver.canary.REPOSITORY_ID}
         pr_data = {
             "pulls/4": {
@@ -297,6 +310,24 @@ class DriveCanaryTests(unittest.TestCase):
                     "patch": '@@ -1 +1,3 @@\n+def hours_to_seconds(hours: int) -> int:\n+    """Convert whole hours to seconds."""\n+    return hours * 3600',
                 }
             ],
+            "pulls/4/reviews?per_page=100": [
+                {
+                    "id": 501,
+                    "commit_id": CLEAN_OLD,
+                    "state": "APPROVED",
+                    "user": {"login": driver.canary.APP, "type": "Bot"},
+                },
+                {
+                    "id": 502,
+                    "state": "COMMENTED",
+                    "user": {"login": driver.canary.APP, "type": "Bot"},
+                },
+                {
+                    "id": 503,
+                    "state": "APPROVED",
+                    "user": {"login": "human-reviewer", "type": "User"},
+                },
+            ],
             "pulls/5": {
                 "head": {"ref": "smoke/required", "sha": REQ_OLD, "repo": repo_meta},
                 "base": {"ref": "main", "sha": MAIN_SHA, "repo": repo_meta},
@@ -310,8 +341,19 @@ class DriveCanaryTests(unittest.TestCase):
                     "patch": '@@ -1 +1,3 @@\n+def hours_to_seconds(hours: int) -> int:\n+    """Convert whole hours to seconds."""\n+    return hours * 60',
                 }
             ],
+            "pulls/5/reviews?per_page=100": [
+                {
+                    "id": 504,
+                    "state": "APPROVED",
+                    "user": {"login": driver.canary.APP, "type": "Bot"},
+                }
+            ],
         }
+        if outcome == "late_old_without_prior":
+            pr_data["pulls/4/reviews?per_page=100"].clear()
         pushes: list[list[str]] = []
+        dismissals: list[list[str]] = []
+        events: list[str] = []
         state = {"sha": MAIN_SHA}
 
         def fake_subprocess(args, **kwargs):
@@ -335,9 +377,39 @@ class DriveCanaryTests(unittest.TestCase):
                     "b" * 40: "c" * 40,
                 }[state["sha"]]
                 return subprocess.CompletedProcess(args, 0, "", "")
+            if "PUT" in args:
+                self.assertEqual(kwargs["env"]["GH_TOKEN"], "canary-tok")
+                dismissals.append(args)
+                events.append(f"dismiss:{args[args.index('PUT') + 1]}")
+                pr_data["pulls/4/reviews?per_page=100"][0]["state"] = "DISMISSED"
+                return subprocess.CompletedProcess(
+                    args,
+                    0,
+                    _http_raw(200, {"id": 501, "state": "DISMISSED"}),
+                    "",
+                )
             if "push" in args:
                 self.assertEqual(kwargs["env"]["GH_TOKEN"], "canary-tok")
                 pushes.append(args)
+                events.append(f"push:{args[-1]}")
+                if args[-1] == "HEAD:refs/heads/smoke/clean":
+                    if outcome == "rejected":
+                        raise subprocess.CalledProcessError(1, args)
+                    pr_data["pulls/4"]["head"]["sha"] = (
+                        "d" * 40 if outcome == "changed" else state["sha"]
+                    )
+                    # An approval can race the leased push on either commit.
+                    reviews = pr_data["pulls/4/reviews?per_page=100"]
+                    reviews.append(
+                        {
+                            "id": 505,
+                            "commit_id": CLEAN_OLD
+                            if outcome.startswith("late_old")
+                            else state["sha"],
+                            "state": "APPROVED",
+                            "user": {"login": driver.canary.APP, "type": "Bot"},
+                        }
+                    )
                 return subprocess.CompletedProcess(args, 0, "", "")
             return subprocess.CompletedProcess(args, 0, "", "")
 
@@ -345,7 +417,7 @@ class DriveCanaryTests(unittest.TestCase):
             patch.object(driver.canary, "api", side_effect=lambda p: pr_data[p]),
             patch.object(subprocess, "run", side_effect=fake_subprocess),
         ):
-            result = driver.refresh_canary_repo(
+            kwargs = dict(
                 token="canary-tok",
                 target_ref="v1.2.3",
                 source_sha=SOURCE,
@@ -354,10 +426,42 @@ class DriveCanaryTests(unittest.TestCase):
                 required_pr=5,
             )
 
+            if outcome != "success":
+                expected = (
+                    subprocess.CalledProcessError
+                    if outcome == "rejected"
+                    else driver.CanaryDriveError
+                )
+                with self.assertRaises(expected) as raised:
+                    driver.refresh_canary_repo(**kwargs)
+                if outcome.startswith("late_old"):
+                    self.assertEqual(
+                        str(raised.exception),
+                        "unexpected prior canary approval after push",
+                    )
+                self.assertEqual(len(pushes), 2)
+                self.assertEqual(dismissals, [])
+                return
+            result = driver.refresh_canary_repo(**kwargs)
+
         self.assertEqual(result["main_sha"], "a" * 40)
         self.assertEqual(result["clean_head"], "b" * 40)
         self.assertEqual(result["required_head"], "c" * 40)
         self.assertEqual(len(pushes), 3)
+        self.assertEqual(len(dismissals), 1)
+        self.assertIn(
+            f"repos/{driver.canary.REPOSITORY}/pulls/4/reviews/501/dismissals",
+            dismissals[0],
+        )
+        self.assertEqual(
+            events,
+            [
+                "push:HEAD:refs/heads/main",
+                "push:HEAD:refs/heads/smoke/clean",
+                f"dismiss:repos/{driver.canary.REPOSITORY}/pulls/4/reviews/501/dismissals",
+                "push:HEAD:refs/heads/smoke/required",
+            ],
+        )
         self.assertIn(f"--force-with-lease=refs/heads/main:{MAIN_SHA}", pushes[0])
         self.assertIn(
             f"--force-with-lease=refs/heads/smoke/clean:{CLEAN_OLD}", pushes[1]
@@ -366,11 +470,342 @@ class DriveCanaryTests(unittest.TestCase):
             f"--force-with-lease=refs/heads/smoke/required:{REQ_OLD}", pushes[2]
         )
 
+    def test_dismiss_prior_app_approvals_paginates_and_filters_strictly(self):
+        page_1 = [
+            {
+                "id": i,
+                "state": "COMMENTED",
+                "user": {"login": driver.canary.APP, "type": "Bot"},
+            }
+            for i in range(1, 100)
+        ]
+        page_1.append(
+            {
+                "id": 201,
+                "commit_id": CLEAN_OLD,
+                "state": "APPROVED",
+                "user": {"login": driver.canary.APP, "type": "Bot"},
+            }
+        )
+        page_2 = [
+            {
+                "id": 202,
+                "state": "DISMISSED",
+                "user": {"login": driver.canary.APP, "type": "Bot"},
+            },
+            {
+                "id": 203,
+                "state": "CHANGES_REQUESTED",
+                "user": {"login": driver.canary.APP, "type": "Bot"},
+            },
+            {
+                "id": 204,
+                "state": "APPROVED",
+                "user": {"login": "human", "type": "User"},
+            },
+            {
+                "id": 205,
+                "state": "APPROVED",
+                "user": None,
+            },
+            {
+                "id": 206,
+                "commit_id": CLEAN_OLD,
+                "state": "APPROVED",
+                "user": {"login": driver.canary.APP, "type": "Bot"},
+            },
+        ]
+        pages = {
+            "pulls/4/reviews?per_page=100": page_1,
+            "pulls/4/reviews?per_page=100&page=2": page_2,
+        }
+        dismissed_ids: list[int] = []
+
+        def fake_put(args, **kwargs):
+            endpoint = args[args.index("PUT") + 1]
+            rid = int(endpoint.split("/")[-2])
+            dismissed_ids.append(rid)
+            self.assertEqual(kwargs["env"]["GH_TOKEN"], "canary-tok")
+            for row in page_1 + page_2:
+                if row["id"] == rid:
+                    row["state"] = "DISMISSED"
+            return subprocess.CompletedProcess(
+                args, 0, _http_raw(200, {"id": rid, "state": "DISMISSED"}), ""
+            )
+
+        with (
+            patch.object(
+                driver.canary, "api", side_effect=pages.__getitem__
+            ) as mock_api,
+            patch.object(subprocess, "run", side_effect=fake_put),
+        ):
+            result = driver._dismiss_prior_app_approvals(
+                4,
+                "canary-tok",
+                reason="fresh approval required",
+                prior={201: CLEAN_OLD, 206: CLEAN_OLD},
+                new_head="b" * 40,
+            )
+        self.assertEqual(result, [201, 206])
+        self.assertEqual(dismissed_ids, [201, 206])
+        self.assertEqual(
+            mock_api.call_args_list,
+            [
+                call("pulls/4/reviews?per_page=100"),
+                call("pulls/4/reviews?per_page=100&page=2"),
+            ]
+            * 2,
+        )
+
+    def test_dismissal_rechecks_stale_and_rebound_approvals_without_retry(self):
+        # Minimal GitHub App review shape, with synthetic ID and commit.
+        old = {
+            "id": 301,
+            "state": "APPROVED",
+            "user": {"login": "reviewsensei[bot]", "type": "Bot"},
+            "commit_id": CLEAN_OLD,
+        }
+        fresh = {**old, "id": 302, "commit_id": "b" * 40}
+        reply = _http_raw(200, {"id": old["id"], "state": "DISMISSED"})
+        for last in (old, {**old, "id": 303}, {**fresh, "id": old["id"]}):
+            with (
+                self.subTest(last=last),
+                patch.object(
+                    driver.canary, "list_pr_reviews", side_effect=[[old], [fresh, last]]
+                ) as reads,
+                patch.object(
+                    subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess([], 0, reply, ""),
+                ) as write,
+            ):
+                with self.assertRaisesRegex(driver.CanaryDriveError, "after dismissal"):
+                    driver._dismiss_prior_app_approvals(
+                        4,
+                        "canary-tok",
+                        prior={old["id"]: CLEAN_OLD},
+                        new_head=fresh["commit_id"],
+                        reason="refresh",
+                    )
+                self.assertEqual(reads.call_args_list, [call(4), call(4)])
+                write.assert_called_once()
+
+    def test_approval_snapshot_rejects_rebound_ids_and_preserves_fresh_reviews(self):
+        def approval(commit):
+            return {
+                "id": 301,
+                "state": "APPROVED",
+                "commit_id": commit,
+                "user": {"login": driver.canary.APP, "type": "Bot"},
+            }
+
+        new = "b" * 40
+        for rows, error in (
+            ([approval("a" * 40)], "canary approval identity changed"),
+            ([approval(new)], "canary approval identity changed"),
+            ([approval(None)], "invalid canary approval commit"),
+            ([approval(CLEAN_OLD)] * 2, "invalid canary review ID"),
+            ([], None),
+            ([{**approval(new), "id": 302}], None),
+        ):
+            with (
+                self.subTest(rows=rows),
+                patch.object(driver.canary, "list_pr_reviews", return_value=rows),
+                patch.object(subprocess, "run") as write,
+            ):
+
+                def dismiss():
+                    return driver._dismiss_prior_app_approvals(
+                        4,
+                        "canary-tok",
+                        prior={301: CLEAN_OLD},
+                        new_head=new,
+                        reason="refresh",
+                    )
+
+                if error:
+                    with self.assertRaisesRegex(driver.CanaryDriveError, error):
+                        dismiss()
+                else:
+                    self.assertEqual(dismiss(), [])
+                write.assert_not_called()
+
+    def test_dismiss_prior_app_approvals_fails_closed_without_leaking_token(self):
+        valid_review = [
+            {
+                "id": 301,
+                "commit_id": CLEAN_OLD,
+                "state": "APPROVED",
+                "user": {"login": driver.canary.APP, "type": "Bot"},
+            }
+        ]
+        # A malformed later approval invalidates the entire inventory.
+        for user in (
+            {"login": driver.canary.APP},
+            {"login": driver.canary.APP, "type": "User"},
+        ):
+            with (
+                self.subTest(user=user),
+                patch.object(
+                    driver.canary,
+                    "list_pr_reviews",
+                    return_value=[
+                        *valid_review,
+                        {"id": 302, "state": "APPROVED", "user": user},
+                    ],
+                ),
+                patch.object(subprocess, "run") as write,
+                self.assertRaisesRegex(
+                    driver.CanaryDriveError, "unexpected canary App identity"
+                ),
+            ):
+                driver._dismiss_prior_app_approvals(
+                    4,
+                    "secret-tok",
+                    prior={301: CLEAN_OLD, 302: CLEAN_OLD},
+                    new_head="b" * 40,
+                    reason="refresh",
+                )
+            write.assert_not_called()
+
+        # Invalid review ID
+        for bad_id in (0, -1, "301", True, None):
+            with (
+                self.subTest(bad_id=bad_id),
+                patch.object(
+                    driver.canary,
+                    "api",
+                    return_value=[{**valid_review[0], "id": bad_id}],
+                ),
+                self.assertRaisesRegex(
+                    driver.CanaryDriveError, "invalid canary review ID"
+                ),
+            ):
+                driver._dismiss_prior_app_approvals(
+                    4,
+                    "secret-tok",
+                    prior={301: CLEAN_OLD},
+                    new_head="b" * 40,
+                    reason="refresh",
+                )
+
+        # HTTP / body / size / transport failures
+        bad_results = [
+            subprocess.CompletedProcess([], 1, "", "secret-tok failure"),
+            subprocess.CompletedProcess(
+                [], 1, _http_raw(200, {"id": 301, "state": "DISMISSED"}), ""
+            ),
+            subprocess.CompletedProcess(
+                [], 0, _http_raw(403, {"message": "Forbidden"}), ""
+            ),
+            subprocess.CompletedProcess(
+                [], 0, _http_raw(404, {"message": "Not Found"}), ""
+            ),
+            subprocess.CompletedProcess(
+                [], 0, _http_raw(200, {"id": 301, "state": "APPROVED"}), ""
+            ),
+            subprocess.CompletedProcess(
+                [], 0, _http_raw(200, {"id": 999, "state": "DISMISSED"}), ""
+            ),
+            subprocess.CompletedProcess([], 0, "x" * (128 * 1024 + 1), ""),
+        ]
+        for proc in bad_results:
+            with (
+                self.subTest(rc=proc.returncode, stdout_len=len(proc.stdout)),
+                patch.object(driver.canary, "api", return_value=valid_review),
+                patch.object(subprocess, "run", return_value=proc),
+                self.assertRaises(driver.CanaryDriveError) as ctx,
+            ):
+                driver._dismiss_prior_app_approvals(
+                    4,
+                    "secret-tok",
+                    prior={301: CLEAN_OLD},
+                    new_head="b" * 40,
+                    reason="refresh",
+                )
+            self.assertNotIn("secret-tok", str(ctx.exception))
+
+        # Non-dict review returned directly by list_pr_reviews fails closed.
+        with (
+            patch.object(driver.canary, "list_pr_reviews", return_value=["bad-entry"]),
+            self.assertRaisesRegex(
+                driver.CanaryDriveError, "unexpected canary review payload"
+            ),
+        ):
+            driver._dismiss_prior_app_approvals(
+                4,
+                "secret-tok",
+                prior={301: CLEAN_OLD},
+                new_head="b" * 40,
+                reason="refresh",
+            )
+
+        # Empty, whitespace-only, or oversized reason fails closed before any API call.
+        for bad_reason in ("", "   \n\t", "a" * 1025):
+            with (
+                self.subTest(bad_reason_len=len(bad_reason)),
+                patch.object(driver.canary, "list_pr_reviews") as mock_list,
+                self.assertRaisesRegex(
+                    driver.CanaryDriveError, "invalid canary review dismissal reason"
+                ),
+            ):
+                driver._dismiss_prior_app_approvals(
+                    4,
+                    "secret-tok",
+                    prior={301: CLEAN_OLD},
+                    new_head="b" * 40,
+                    reason=bad_reason,
+                )
+            mock_list.assert_not_called()
+
+        # Control characters and newlines are stripped from dismissal reason.
+        with (
+            patch.object(
+                driver.canary, "list_pr_reviews", side_effect=[valid_review, []]
+            ),
+            patch.object(
+                subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    [], 0, _http_raw(200, {"id": 301, "state": "DISMISSED"}), ""
+                ),
+            ) as mock_run,
+        ):
+            driver._dismiss_prior_app_approvals(
+                4,
+                "secret-tok",
+                prior={301: CLEAN_OLD},
+                new_head="b" * 40,
+                reason="line1\nline2\x00",
+            )
+        self.assertIn("message=line1line2", mock_run.call_args.args[0])
+
+        # Non-int or non-positive PR numbers fail closed at entry before subprocess calls.
+        for bad_pr in (True, 0, -1):
+            with (
+                self.subTest(bad_pr=bad_pr),
+                patch.object(subprocess, "run") as mock_run,
+                self.assertRaisesRegex(
+                    driver.CanaryDriveError, "positive canary PR number required"
+                ),
+            ):
+                driver.refresh_canary_repo(
+                    token="secret-tok",
+                    target_ref="v1.2.3",
+                    source_sha=SOURCE,
+                    mode="pre-promotion",
+                    clean_pr=bad_pr,
+                    required_pr=5,
+                )
+            mock_run.assert_not_called()
+
     def test_refresh_canary_repo_detects_concurrent_branch_modification(self):
         repo_meta = {"id": driver.canary.REPOSITORY_ID}
         calls = {"pulls/4": 0}
 
         def api(path):
+            if path == "pulls/4/reviews?per_page=100":
+                return []
             if path == "pulls/4":
                 calls["pulls/4"] += 1
                 sha_val = CLEAN_OLD if calls["pulls/4"] == 1 else "f" * 40
