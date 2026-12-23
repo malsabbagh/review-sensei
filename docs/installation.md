@@ -905,6 +905,12 @@ generated output. Add the customer-owned secret for the backend you select
 whose credential is required fails closed before any provider call when its
 secret is not available to the workflow.
 
+The v6 planning step resolves the selected credential name without reading
+the provider key. Remote Decision uses that same name and provider origin.
+The [offline inspection for independent Decision routing](validation/hosted-decision-roles.md)
+requires no secrets and grants no access. Adding another repository secret
+cannot enable mixed-origin execution.
+
 Setup reconciliation is PR-only and changes only the three generated paths.
 `installation.created` (including reinstall),
 `installation.new_permissions_accepted`, and

@@ -234,6 +234,11 @@ different credential variable is refused rather than silently rerouted. Local
 hosted decisions still require the local runner. No new workflow secrets,
 permissions, or repository defaults are introduced.
 
+The [hosted role inspection](validation/hosted-decision-roles.md) exercises
+one proposed split using synthetic transports. The command reports a hold for
+Ollama Cloud Review with OpenRouter Decision. Live use needs a separately
+authorized canary and a reviewed change to the workflow.
+
 `plan`, `doctor`, and `host-plan` display the decision settings without inference
 or secret values. Installed older runners reject the new configuration; a source
 merge does not update a deployed runner.
