@@ -7,7 +7,7 @@ import re
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, cast
 
@@ -39,6 +39,23 @@ _FIELDS = {
     "fixture_sha256",
 }
 _READ_TOKEN = "REVIEWSENSEI_AUTOFIX_READ_TOKEN"
+# All four records are complete in v1, including nullable home and the
+# operator's explicit mode. Never let constructor defaults fill in a control.
+_SECTIONS = {
+    "code": {
+        "executable",
+        "executable_sha256",
+        "version",
+        "wheel",
+        "build_sha256",
+        "state",
+        "repository",
+        "home",
+    },
+    "scope": {f.name for f in fields(RepairScope)},
+    "app": {f.name for f in fields(ReviewApp)},
+    "grant": {f.name for f in fields(CodeGrant)},
+}
 
 
 def clock() -> int:
@@ -198,8 +215,19 @@ def load_enrollment(root: Path, *, now: int) -> Enrollment:
     doc = parse_document(private.read(root / "enrollment.json"))
     if set(doc) != _FIELDS or doc["schema"] != "sensei.autofix-enrollment/1":
         refuse("invalid_enrollment")
+    if any(
+        type(doc[name]) is not dict or set(doc[name]) != expected
+        for name, expected in _SECTIONS.items()
+    ):
+        refuse("invalid_enrollment")
+    config = dict(doc["code"])
+    if any(
+        type(value) is not str and not (name == "home" and value is None)
+        for name, value in config.items()
+    ):
+        refuse("invalid_enrollment")
     raw = doc["scope"]
-    if type(raw) is not dict or type(raw.get("reads")) is not list:
+    if type(raw["reads"]) is not list or any(type(p) is not str for p in raw["reads"]):
         refuse("invalid_enrollment")
     scope_fields: Document = raw | {"reads": tuple(raw["reads"])}
     scope = RepairScope(**scope_fields)
@@ -214,9 +242,6 @@ def load_enrollment(root: Path, *, now: int) -> Enrollment:
         refuse("disabled")
     if sha(private.read(root / "oracle.json")) != scope.oracle_sha256:
         refuse("oracle_changed")
-    if type(doc["code"]) is not dict:
-        refuse("invalid_enrollment")
-    config = dict(doc["code"])
     for name in ("state", "repository", "executable", "wheel", "home"):
         if name != "home" or config[name] is not None:
             config[name] = _path(config[name])

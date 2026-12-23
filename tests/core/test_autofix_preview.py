@@ -368,6 +368,50 @@ def test_changed_request_cannot_claim_same_subject(session, field):
     assert snapshot(session) == retained
 
 
+def test_mismatched_stored_request_is_held_before_any_observation(session):
+    first = run(session)
+    path = first.record / "request.json"
+    request = parse_document(private.read(path))
+    path.unlink()
+    private.create(path, canonical(request | {"schema": "sensei.autofix-request/2"}))
+    retained = snapshot(session)
+    for expected in (None, first.report["proposal_digest"]):
+        with pytest.raises(ReviewInputError, match="^autofix_request_changed$"):
+            run(session, expected)
+        assert session.runtime.calls == ["baseline", "propose", "verify", "export"]
+        assert snapshot(session) == retained
+
+
+@pytest.mark.parametrize("phase", ["baseline", "propose", "verify"])
+@pytest.mark.parametrize("field", ["phase", "request_sha256"])
+def test_authenticated_marker_still_requires_the_original_phase_and_request(
+    session, phase, field
+):
+    first = run(session)
+    marker = first.record / (phase + ".intent")
+    intent = private.reopen(marker, session.key)
+    intent[field] = (
+        digest("other request")
+        if field == "request_sha256"
+        else ("verify" if phase == "baseline" else "baseline")
+    )
+    marker.unlink()
+    private.record(marker, session.key, intent)
+    retained = snapshot(session)
+    prior = {
+        "baseline": [],
+        "propose": ["baseline-only"],
+        "verify": ["baseline-only", "read"],
+    }
+    for expected in (None, first.report["proposal_digest"]):
+        start = len(session.runtime.calls)
+        with pytest.raises(ReviewInputError, match="^autofix_intent_changed$"):
+            run(session, expected)
+        assert session.runtime.calls[start:] == prior[phase]
+        assert session.runtime.effects == ["baseline", "propose", "verify"]
+        assert snapshot(session) == retained
+
+
 def stop_at(code, phase, state):
     receipt = code.documents[phase]
     if phase == "propose":
