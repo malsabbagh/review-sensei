@@ -31,6 +31,7 @@ from .errors import (
     GitHubResponseTooLargeError,
 )
 from .http import _header_value
+from .v6_autofix_ingress import refuse_reserved
 from .v6_coordinator_client import (
     COORDINATOR_STATES,
     DEFAULT_COORDINATOR_BASE_URL,
@@ -122,6 +123,7 @@ from .v6_transport import (
 from .v6_workflow_event import (
     WorkflowOperation,
     analyze_mention,
+    read_event_payload,
     read_workflow_event,
     workflow_plan_digest,
 )
@@ -4272,6 +4274,20 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         "--affirmative-non-submission", action="store_true", default=False
     )
     options = parser.parse_args(list(argv))
+
+    if (
+        os.environ.get("GITHUB_ACTIONS") == "true"
+        and os.environ.get("GITHUB_EVENT_NAME")
+        in {"issue_comment", "pull_request_review_comment"}
+        and (actions_event := os.environ.get("GITHUB_EVENT_PATH"))
+        and Path(actions_event) != options.workflow_event_path
+    ):
+        raise ReviewInputError("v6_actions_context_mismatch")
+    if (
+        options.workflow_event_path is not None
+        and options.workflow_event_path.is_file()
+    ):
+        refuse_reserved(read_event_payload(options.workflow_event_path))
 
     if _REPO_SLUG_RE.fullmatch(options.repository) is None:
         raise ReviewInputError("repository slug is invalid")

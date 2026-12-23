@@ -44,6 +44,7 @@ from .errors import (
 from .http import GitHubHttp
 from .human_assessment import FeedbackBudgetHttp
 from .trigger import issue_comment_requests_remaining, resolve_issue_comment
+from .v6_autofix_ingress import AutofixHandler, refuse_reserved, route_autofix
 from .v6_credential_matrix import (
     WORKFLOW_READ_ONLY_SCOPES,
     CredentialKind,
@@ -207,6 +208,7 @@ def resolve_workflow_event(
     workflow_token_transport: DualCredentialTransport | None = None,
     visibility: RepositoryVisibility = RepositoryVisibility.PUBLIC,
 ) -> WorkflowOperation:
+    refuse_reserved(payload)
     repository_info = _object(payload.get("repository"))
     if (
         repository_info.get("full_name") != repository
@@ -1164,6 +1166,29 @@ def analyze_mention(
     ), (operation.source_digest,)
 
 
+def read_event_payload(path: Path) -> dict[str, Any]:
+    """Bound the entire event and forbid duplicate keys hiding an earlier intent."""
+
+    def unique_object(entries: list[tuple[str, Any]]) -> dict[str, Any]:
+        result = dict(entries)
+        if len(entries) != len(result):
+            raise ValueError
+        return result
+
+    try:
+        if not path.is_file():
+            raise OSError
+        with path.open("rb") as source:
+            data = source.read(1024 * 1024 + 1)
+        if len(data) > 1024 * 1024:
+            raise OSError
+        return _object(json.loads(data, object_pairs_hook=unique_object))
+    except OSError:
+        raise refuse("v6_event_unavailable_or_oversized") from None
+    except (ValueError, RecursionError):
+        raise refuse("v6_event_binding_invalid") from None
+
+
 def read_workflow_event(
     path: Path,
     *,
@@ -1183,11 +1208,9 @@ def read_workflow_event(
         or os.environ.get("GITHUB_REPOSITORY_ID") != str(repository_id)
     ):
         raise refuse("v6_actions_context_mismatch")
-    if not path.is_file() or path.stat().st_size > 1024 * 1024:
-        raise refuse("v6_event_unavailable_or_oversized")
     return resolve_workflow_event(
         event=event,
-        payload=_object(json.loads(path.read_bytes())),
+        payload=read_event_payload(path),
         repository=repository,
         repository_id=repository_id,
         pull_request=pull_request,
@@ -1214,9 +1237,22 @@ def workflow_plan_digest(plan: HostedPlan) -> str:
     )
 
 
-def plan_workflow() -> None:
+def plan_workflow(
+    *,
+    autofix_handler: AutofixHandler | None = None,
+    autofix_apply_handler: AutofixHandler | None = None,
+    autofix_direct_handler: AutofixHandler | None = None,
+) -> None:
     """Bind the configured provider and runner kind to a verified PR head."""
     env = os.environ
+    if route_autofix(
+        read_event_payload(Path(env["GITHUB_EVENT_PATH"])),
+        env,
+        propose=autofix_handler,
+        apply=autofix_apply_handler,
+        direct=autofix_direct_handler,
+    ):
+        return
     event = GitHubEventKind(env["EVENT_KIND"])
     operation = read_workflow_event(
         Path(env["GITHUB_EVENT_PATH"]),
