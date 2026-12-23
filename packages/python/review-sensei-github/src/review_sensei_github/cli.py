@@ -75,6 +75,7 @@ def _doctor(arguments: list[str]) -> int:
                 allow_data_egress=parsed.allow_data_egress,
                 session_ledger=parsed.session_ledger,
                 pull_request=parsed.pull_request,
+                include_session=parsed.include_session,
             ),
             context_root=parsed.context_root,
         )

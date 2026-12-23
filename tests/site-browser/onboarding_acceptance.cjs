@@ -46,7 +46,7 @@ for (const width of [390, 1280]) {
   test('Small-text contrast in the diff preview and every setup path at ' + width + 'px', async t => {
     const page = await pageFor(t, width);
     for (const [route, selectors] of [['/', ['.line .ln', '.cpath', '.feature .tag', '.pipe p']],
-      ...['app', 'actions', 'cli'].map(key => ['/getting-started/#panel-' + key, ['#panel-' + key + ' .meta-item dt']])]) {
+      ...['app', 'cli'].map(key => ['/getting-started/#panel-' + key, ['#panel-' + key + ' .meta-item dt']])]) {
       await page.goto(origin + route);
       await page.addScriptTag({path: axe});
       for (const selector of selectors)

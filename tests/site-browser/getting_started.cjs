@@ -7,7 +7,7 @@ const {chromium} = require('playwright');
 
 const source = process.env.GETTING_STARTED_HTML || path.join(__dirname, '../../docs/site/getting-started/index.html');
 const url = 'https://site.example.invalid/getting-started/';
-const routes = ['app', 'actions', 'cli'];
+const routes = ['app', 'cli'];
 let browser, html;
 before(async () => {html = await fs.readFile(source); browser = await chromium.launch();});
 after(async () => {if (browser) await browser.close();});
@@ -50,7 +50,7 @@ for (const [name, options] of [['no JavaScript', {javascript: false}], ['script 
     const page = await fixture(t, {...options, width: 390, touch: true});
     await page.goto(url);
     const menu = page.getByRole('navigation', {name: 'Installation paths'});
-    assert.equal(await menu.getByRole('link').count(), 3);
+    assert.equal(await menu.getByRole('link').count(), 2);
     assert.equal(await page.getByRole('tab').count(), 0);
     assert.equal(await page.getByRole('button', {name: /Copy/}).count(), 0);
     for (const route of routes) {
@@ -59,11 +59,9 @@ for (const [name, options] of [['no JavaScript', {javascript: false}], ['script 
       const panel = page.locator('#panel-' + route);
       for (const text of ['First-success output', 'Cleanup / disable / uninstall', 'Troubleshoot a first review'])
         await visible(panel.getByText(text, {exact: true}), route + ': ' + text);
-      for (const cmd of {app: ['cmd-app'], actions: ['cmd-actions','cmd-v5-policy'], cli: ['cmd-cli-npm','cmd-cli-plan','cmd-cli-review']}[route])
+      for (const cmd of {app: ['cmd-app', 'cmd-app-writes'], cli: ['cmd-cli-npm','cmd-cli-plan','cmd-cli-review']}[route])
         await visible(page.locator('#' + cmd), cmd);
     }
-    await page.locator('#panel-actions summary').tap();
-    await visible(page.locator('#cmd-actions-install'), 'optional diagnostic inside native details');
     await page.locator('#panel-cli a[href="#first-review-help"]').tap();
     assert.equal(new URL(page.url()).hash, '#first-review-help');
     await page.getByRole('link', {name: 'pinned Python instructions'}).tap();
@@ -77,10 +75,10 @@ test('desktop without JavaScript: keyboard activation follows a real route link'
   await page.goto(url);
   await page.locator('#tab-app').focus();
   await page.keyboard.press('Tab');
-  assert.equal(await focused(page), 'tab-actions');
+  assert.equal(await focused(page), 'tab-cli');
   await page.keyboard.press('Enter');
-  assert.equal(new URL(page.url()).hash, '#panel-actions');
-  await visible(page.locator('#cmd-actions'));
+  assert.equal(new URL(page.url()).hash, '#panel-cli');
+  await visible(page.locator('#cmd-cli-npm'));
 });
 
 test('desktop keyboard: skip, visible focus, roving tabs, tabpanel entry and exit', async t => {
@@ -93,7 +91,7 @@ test('desktop keyboard: skip, visible focus, roving tabs, tabpanel entry and exi
   for (let step = 0; step < 20 && await focused(page) !== 'tab-app'; step++)
     await page.keyboard.press('Tab');
   assert.equal(await focused(page), 'tab-app', 'setup controls reachable from the skip link');
-  const sequence = [['ArrowRight','actions'],['End','cli'],['ArrowRight','app'],['ArrowLeft','cli'],['Home','app']];
+  const sequence = [['ArrowRight','cli'],['End','cli'],['ArrowRight','app'],['ArrowLeft','cli'],['Home','app']];
   for (const [key, route] of sequence) {
     await page.keyboard.press(key);
     assert.equal(await focused(page), 'tab-' + route);
@@ -108,20 +106,18 @@ test('desktop keyboard: skip, visible focus, roving tabs, tabpanel entry and exi
   await page.keyboard.press('Tab');
   assert.equal(await focused(page), 'panel-cli');
   await page.keyboard.press('Tab');
-  assert.equal(await page.locator(':focus').getAttribute('data-copy'), 'cmd-cli-pip');
+  assert.equal(await page.locator(':focus').getAttribute('data-copy'), 'cmd-cli-npm');
   await page.keyboard.press('Shift+Tab');
   await page.keyboard.press('Shift+Tab');
   assert.equal(await focused(page), 'tab-cli');
 });
 
-test('nested fragments open the owning route and native disclosures', async t => {
+test('nested fragments open the owning route', async t => {
   const page = await fixture(t);
-  await page.goto(url + '#cmd-actions-install');
-  await visible(page.locator('#cmd-actions-install'));
-  assert.equal(await page.getByRole('tab', {selected: true}).getAttribute('id'), 'tab-actions');
-  assert.equal(await page.locator('#panel-actions details').getAttribute('open'), '');
-  // A normal same-document help link switches FROM another currently visible panel.
-  await page.locator('#panel-actions a[href="#first-review-help"]').click();
+  await page.goto(url + '#cmd-app-writes');
+  await visible(page.locator('#cmd-app-writes'));
+  assert.equal(await page.getByRole('tab', {selected: true}).getAttribute('id'), 'tab-app');
+  await page.locator('#panel-app a[href="#first-review-help"]').click();
   await page.getByRole('link', {name: 'pinned Python instructions'}).click();
   await page.locator('#cmd-cli-pip').waitFor({state: 'visible'});
   assert.equal(await page.getByRole('tab', {selected: true}).getAttribute('id'), 'tab-cli');
@@ -134,7 +130,7 @@ for (const mode of ['ok','denied','absent']) {
     await page.goto(url + '#panel-cli');
     const cmd = page.locator('#cmd-cli-npm');
     const expected = (await cmd.textContent()).trim();
-    assert.match(expected, /^npx --yes @reviewsensei\/cli@[\d.]+ --version\n/);
+    assert.match(expected, /^npx --yes @reviewsensei\/cli@[\d.]+ prepare-diff /);
     await visible(cmd);
     const button = page.getByRole('button', {name: 'Copy npm launcher commands'});
     if (mode === 'absent') {assert.equal(await button.count(), 0); return;}
@@ -165,15 +161,15 @@ for (const width of [320, 390]) {
     await visible(page.locator('#cmd-cli-review'));
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
       'whole document overflows horizontally');
-    const matrix = page.getByRole('region', {name: 'Scrollable setup-v5 control matrix'});
+    const matrix = page.getByRole('region', {name: 'Scrollable .reviewsensei.yml control matrix'});
     await matrix.focus();
     await page.keyboard.press('End');
     await page.keyboard.press('ArrowRight');
     await page.waitForFunction(() => document.activeElement.scrollLeft > 0);
     assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).scrollBehavior), 'auto');
     if (width === 390) {
-      await page.locator('#tab-actions').tap();
-      await evidence(page, '390-touch-manual-actions');
+      await page.locator('#tab-app').tap();
+      await evidence(page, '390-touch-app');
     }
   });
 }
@@ -187,15 +183,12 @@ for (const javascript of [true, false]) {
       const help = page.locator('#first-review-help');
       const menu = help.getByRole('navigation', {name: 'First-review symptoms'});
       for (const [id, clues] of [
-        ['review-event', [/draft/i, /current head/i, /automatic_reviews/]],
-        ['review-runner', [/runner label/i, /same job/i]],
-        ['review-provider', [/secret name/i, /repository variable/i, /offline/i]],
-        ['review-support', [/callable/i, /published/i, /strict/i]],
-        ['review-read-only', [/writes: false/, /read-only review/i, /artifact/i]],
-        ['review-evidence', [/original run/i, /PR (records|ledger)/i, /approval/i]],
-        ['review-throttle', [/retry.time/i, /Re-run job/i, /unfinished/i]],
-        ['review-denied', [/403/, /FORBIDDEN/, /do not retry/i]],
-        ['review-mention', [/authorized/i, /no reply/i]],
+        ['review-read-only', [/writes/, /read-only review/i, /artifact/i]],
+        ['review-runner', [/self-hosted/i, /original label/i]],
+        ['review-provider', [/secret name/i, /offline/i]],
+        ['review-evidence', [/fully_reviewed/i, /approval/i]],
+        ['review-throttle', [/retry/i, /downstream/i]],
+        ['review-denied', [/403/, /FORBIDDEN/]],
         ['review-cli', [/--version/, /platform/i]],
       ]) {
         await menu.locator('a[href="#' + id + '"]').click();

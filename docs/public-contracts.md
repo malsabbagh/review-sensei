@@ -779,6 +779,7 @@ The command is `review-sensei`. Supported flags are:
 | `--no-learning-proposals` | none | Do not request durable learning proposals |
 | `--orchestrate-large-changes` | none | Opt in to bounded chunk orchestration under the total-work budget |
 | `--review-mode` | `REVIEWSENSEI_REVIEW_MODE` | Review-convergence mode for doctor/plan/github: `merge-focused` (default), `advisory`, or `strict`. Explicit historical `legacy` configuration must migrate to `merge-focused` before inference or writes; resolution raises `ReviewModeRetiredError` (a `ReviewInputError` subclass) at flag/env resolution time, before `run_doctor`, `build_plan`, or inference work begins. |
+| `--session` / `--ci` | none | For `doctor`, check session-backed PR automation admission (`automation-admission`). Enabled automatically when `--session-ledger` or `REVIEWSENSEI_SESSION_LEDGER` is set. Without these flags, `doctor` checks local workstation readiness only and exits `0` when configured checks pass |
 | `--session-ledger` | `REVIEWSENSEI_SESSION_LEDGER` | Local directory for the C3 durable session ledger (doctor/plan display; `github review` write-through). The GitHub review flag does not affect `reply` or other GitHub subcommands. Requires repository and pull-request identity |
  | none | `REVIEWSENSEI_REVIEW_SHADOW` | Observation-only operator mode (`advisory`, `merge-focused`, or `strict`). Never changes GitHub publication; `legacy` is rejected |
 | `--categories-dir` | `REVIEWSENSEI_CATEGORIES_DIR` | Review category directory |
@@ -970,10 +971,14 @@ unchanged.
 
 Doctor and plan also report the resolved review-convergence policy
 (`merge-focused` by default via `REVIEWSENSEI_REVIEW_MODE` / `--review-mode`).
-When `--session-ledger` or `REVIEWSENSEI_SESSION_LEDGER` is set with a
-repository and pull-request identity, they also report the C3 session
-counters or an explicit missing/expired/tampered status. Doctor and plan
-never write the ledger.
+By default, `review-sensei doctor` checks local workstation readiness and exits
+`0` when package, packaged-asset, provider, and directory checks pass. Pass
+`--session` or `--ci` (or set `--session-ledger` / `REVIEWSENSEI_SESSION_LEDGER`)
+to evaluate the `automation-admission` session-ledger check, which exits `2`
+when no ready session ledger exists. When `--session-ledger` or
+`REVIEWSENSEI_SESSION_LEDGER` is set with a repository and pull-request
+identity, doctor and plan also report the C3 session counters or an explicit
+missing/expired/tampered status. Doctor and plan never write the ledger.
 `legacy` remains compatible with ADR 0032/0035 publication; when a session
 ledger is configured, publication may initialize a display-only record but
 never reserves or counts a round.
@@ -1074,9 +1079,9 @@ The operator subcommands keep their own codes:
 
 | Code | Meaning |
 | --- | --- |
-| `0` | `doctor` configured checks passed; `plan` ready; `learnings` diagnostics/feedback rendered; `evaluate-convergence` replayed |
+| `0` | `doctor` configured checks passed (local workstation checks by default, plus session admission with `--session` / `--ci` / `--session-ledger`); `plan` ready; `learnings` diagnostics/feedback rendered; `evaluate-convergence` replayed |
 | `1` | Input, validation, provider, formatting, or filesystem failure |
-| `2` | `doctor` action required or diagnostic validation error; `plan` validation error |
+| `2` | `doctor` action required (including missing/unready session ledger under `--session` / `--ci`) or diagnostic validation error; `plan` validation error |
 | `3` | `doctor` requested probe unverifiable with current permissions; `plan` incomplete (no diff) |
 
 ## Error Categories

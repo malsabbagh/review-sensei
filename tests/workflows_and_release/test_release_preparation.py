@@ -200,7 +200,10 @@ class PreparationRenderingTests(unittest.TestCase):
             )
         )
         installation = self.root / "docs/installation.md"
-        historical = installation.read_text(encoding="utf-8").split("```text", 1)[1]
+        installation_marker_end = "<!-- release-installation:package-npm-1:end -->"
+        historical = installation.read_text(encoding="utf-8").split(
+            installation_marker_end, 1
+        )[1]
         changelog = (self.root / "CHANGELOG.md").read_text(encoding="utf-8")
         _, _, history = PREP.changelog_parts(changelog)
         before = {
@@ -220,7 +223,10 @@ class PreparationRenderingTests(unittest.TestCase):
         self.assertEqual(new_site["last_updated"], DATE)
         self.assertIn(history, (self.root / "CHANGELOG.md").read_text(encoding="utf-8"))
         self.assertEqual(
-            installation.read_text(encoding="utf-8").split("```text", 1)[1], historical
+            installation.read_text(encoding="utf-8").split(installation_marker_end, 1)[
+                1
+            ],
+            historical,
         )
         self.assertIn(
             "@reviewsensei/cli@" + VERSION, installation.read_text(encoding="utf-8")
