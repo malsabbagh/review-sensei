@@ -269,7 +269,8 @@ def test_publisher_cannot_overlap_provider_credential_or_source_controls(
         dict(state_dir=str(tmp_path / "repository")),
         dict(qualification="live"),
         dict(publisher_id=True),
-        dict(coauthor_id=41),
+        dict(coauthor_id=initial["publisher_id"]),
+        dict(proposal_key_sha256=initial["receipt_key_sha256"]),
         dict(enabled=1),
         dict(receipt_key_sha256="a" * 64),
         dict(executable_sha256=digest("other")),
@@ -291,6 +292,53 @@ def test_publisher_cannot_overlap_provider_credential_or_source_controls(
     assert not publication_ready(owner, **options)
     with pytest.raises(ReviewInputError):
         load_publisher(root, read_only=True)
+
+
+@pytest.mark.parametrize("role", ["launcher", "receipt", "proposal"])
+def test_changed_bytes_under_the_original_control_cannot_dispatch_or_read(
+    tmp_path, monkeypatch, role
+):
+    root, _, _ = setup_control(tmp_path, monkeypatch)
+    owner = load_publisher(root)
+    if role == "launcher":
+        owner.executable.write_bytes(b"#!/bin/sh\nexit 0\n")
+    else:
+        key = root / ("publisher/receipt.key" if role == "receipt" else "seal.key")
+        change(key, b"z" * 32)
+    for read_only in (True, False):
+        with pytest.raises(ReviewInputError, match="publisher_control_unavailable"):
+            load_publisher(root, read_only=read_only)
+
+
+def test_second_enrollment_read_blocks_inventory_drift(tmp_path, monkeypatch):
+    root, _, _ = setup_control(tmp_path, monkeypatch)
+    path = root / "enrollment.json"
+    inventory = parse_document(private.read(path))
+    original = control.load_enrollment
+
+    def refresh(*args, **kwargs):
+        inventory["app"]["app_id"] += 10
+        change(path, inventory)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(control, "load_enrollment", refresh)
+    with pytest.raises(ReviewInputError, match="publisher_control_unavailable"):
+        load_publisher(root)
+
+
+@pytest.mark.parametrize("offset", [-1, 1])
+def test_expiry_cannot_extend_the_other_authority(tmp_path, monkeypatch, offset):
+    root, _, initial = setup_control(tmp_path, monkeypatch)
+    scope_end = initial.scope.expires_at
+    path = root / "publisher/control.json"
+    change(
+        path, parse_document(private.read(path)) | {"expires_at": scope_end + offset}
+    )
+    assert load_publisher(root).enabled
+    monkeypatch.setattr(control, "clock", lambda: min(scope_end, scope_end + offset))
+    with pytest.raises(ReviewInputError, match="publisher_control_unavailable"):
+        load_publisher(root)
+    assert not load_publisher(root, read_only=True).enabled
 
 
 def test_changed_package_and_unsafe_marker_stop_at_readiness(tmp_path, monkeypatch):

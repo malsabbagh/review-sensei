@@ -204,8 +204,8 @@ def _load(root: Path, *, read_only: bool, now: int) -> _Registration:
     owner.validate(now=now, read_only=read_only)
     _installed(owner, inventory["code"])
     if not read_only:
-        # Fresh effects require the full, enabled preview installation too.
-        # Loading this inventory performs no inference or external observation.
+        # Reopen the enabled enrollment after installation checks. A concurrent
+        # inventory change must hold even when the scope itself stayed the same.
         active = load_enrollment(root, now=now)
         if (
             active.scope.mode not in ("explicit", "apply")

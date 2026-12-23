@@ -77,15 +77,17 @@ def _execute(args: argparse.Namespace) -> Document:
     root = args.enrollment
     with private.exclusive(root):
         if args.action in ("apply", "reconcile"):
-            from .autofix_apply import apply_locked
+            from .autofix_apply import apply_locked, publication_summary
 
-            return apply_locked(
+            report = apply_locked(
                 root,
                 expected=args.proposal,
                 head=args.expect_head,
                 push=getattr(args, "push", False),
                 reconcile=args.action == "reconcile",
             )
+            publication_summary(report, expected=args.proposal, head=args.expect_head)
+            return report
         en = load_enrollment(root, now=clock())
         if args.action == "doctor":
             if en.grant.execution == "hosted":
@@ -176,6 +178,10 @@ def _render(report: Document, *, as_json: bool) -> str:
                     "Fresh review and CI are pending. Native approval is unobserved.",
                 ]
             )
+        if first := report.get("first_observation"):
+            lines.append(
+                f"First publisher observation {first['state']} ({first['reason']})"
+            )
         if report.get("reason"):
             lines.append(report["reason"])
         lines.append(report["next_action"])
@@ -213,6 +219,7 @@ def _render(report: Document, *, as_json: bool) -> str:
 
 
 def run_autofix(argv: list[str]) -> int:
+    args = None
     try:
         args = _arguments(argv)
         report = _execute(args)
@@ -259,5 +266,6 @@ def run_autofix(argv: list[str]) -> int:
                 "Reconcile the retained operation. Do not dispatch a replacement.",
             ),
         )
-    print(_render(report, as_json="--json" in argv))
+    # Only malformed commands lack a parsed output mode.
+    print(_render(report, as_json=args.json if args is not None else "--json" in argv))
     return 0 if report["state"] in ("ready", "preview_ready", "confirmed") else 2

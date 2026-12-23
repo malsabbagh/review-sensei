@@ -70,6 +70,8 @@ claim and the original sealed proposal and authorization under
 `publication/`. A missing independent acknowledgement returns
 `autofix_publisher_not_ready`. The operator must register the exact
 grant and verified postimages. Resume with the original command or delivery.
+The comment ID and original creation time are part of a hosted confirmation.
+A changed timestamp is a different confirmation, even on the same comment.
 No other confirmation may take over this proposal. Before sending, the
 controller rechecks the live source, permission, policy, enrollment and
 publisher readiness. It writes two durable dispatch markers. Either one
@@ -86,6 +88,10 @@ review-sensei autofix reconcile --enrollment "$CONTROL" \
 A confirmed result records the commit and authenticated receipt in the
 private store. Review, CI, owner approval and merge remain independent.
 The command reports an advancing branch separately from the recorded commit.
+If the publisher first refused, held or reported a discrepancy, the private
+store retains that status and bounded reason separately. The CLI reports
+this history as `first_observation` alongside the current result. Only an
+authenticated confirmation can establish a commit.
 
 ## Installed synthetic check
 
@@ -99,6 +105,10 @@ commands after disablement must return the same receipt.
 
 ## Recovery and rollback
 
+- **Interrupted confirmation.** An incomplete claim, proposal or authorization
+  holds with `autofix_publisher_history_changed`. Preserve all surviving files.
+  Recover the original evidence before proceeding. Never delete the claim or
+  reconstruct an authorization from a new confirmation.
 - **Unavailable, stale or revoked before dispatch.** Retain the preview and
   existing evidence. Recheck the operator enrollment and current PR. Never
   generate another implementation from a rejected apply.

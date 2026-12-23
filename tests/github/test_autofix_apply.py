@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 from autofix_github import CONFIG, History
 from review_sensei_github import autofix_apply as apply
+from review_sensei_github import autofix_enrollment
 from review_sensei_github import autofix_hosted as hosted
 from review_sensei_github import autofix_publication as publication
 from review_sensei_github.autofix_publisher_control import load_publisher
@@ -317,3 +318,200 @@ def test_fresh_comment_must_be_after_preview_and_before_dispatch(
     with pytest.raises(ReviewInputError):
         apply.handle_apply(box.root, confirm(box, **kwargs))
     assert not box.calls and not (box.root / "publication").exists()
+
+
+def test_invalid_publisher_summary_is_held_before_cli_or_hosted_output(
+    box, capsys, monkeypatch
+):
+    invoke(capsys, box.apply, status=2)
+    ready(box)
+    good = invoke(capsys, box.apply)
+    for changed in (
+        dict(proposal_digest="x" * 64),
+        dict(commit_sha=good["expected_head_sha"]),
+        dict(commit_sha="SENSITIVE_SENTINEL"),
+        dict(receipt_digest=None),
+        dict(observed_head_sha="SENSITIVE_SENTINEL"),
+        dict(state="held"),
+        dict(current=False),
+    ):
+        report = good | changed
+        monkeypatch.setattr(apply, "apply_locked", lambda *_a, **_kw: report)
+        with pytest.raises(ReviewInputError, match="publisher_unresolved"):
+            apply.publication_summary(report)
+        for args in (box.apply, box.observe):
+            held = invoke(capsys, args, status=2)
+            assert held["state"] == "held"
+            assert held["reason"] == "autofix_publisher_unresolved"
+            assert "receipt_digest" not in held
+            human = invoke(capsys, args, status=2, human=True)
+            assert "Recorded commit" not in human
+    assert box.calls == ["apply"]
+
+
+@pytest.mark.parametrize("break_at", ["folder", "proposal.json", "authorization.json"])
+def test_partial_confirmation_is_preserved_and_blocks_all_reentry(
+    box, capsys, monkeypatch, break_at
+):
+    folder = box.root / "publication"
+    create = private.create
+    mkdir = type(folder).mkdir
+
+    def interrupted_create(path, data):
+        if path == folder / break_at:
+            if break_at == "authorization.json":
+                create(path, data[:5])
+            raise OSError("SENSITIVE_SENTINEL")
+        create(path, data)
+
+    def interrupted_mkdir(path, *args, **kwargs):
+        if path == folder and break_at == "folder":
+            raise OSError("SENSITIVE_SENTINEL")
+        return mkdir(path, *args, **kwargs)
+
+    with monkeypatch.context() as changes:
+        changes.setattr(private, "create", interrupted_create)
+        changes.setattr(type(folder), "mkdir", interrupted_mkdir)
+        held = invoke(capsys, box.apply, status=2)
+        assert held["state"] == "held"
+        assert held["reason"] == "autofix_publisher_history_changed"
+    claim = private.read(box.root / ".confirmation")
+    files = {p: p.read_bytes() for p in folder.glob("*")}
+    before = list(box.ledger.calls)
+    for command in (box.observe, box.apply):
+        report = invoke(capsys, command, status=2)
+        assert report["reason"] == "autofix_publisher_history_changed"
+        assert report["state"] == "held"
+    assert private.read(box.root / ".confirmation") == claim
+    assert {p: p.read_bytes() for p in folder.glob("*")} == files
+    assert not (box.root / ".publication-attempt").exists()
+    assert not box.calls and box.ledger.calls == before
+
+
+@pytest.mark.parametrize(
+    "state,reason",
+    [
+        ("refused", "autofix_grant_revoked"),
+        ("held", "autofix_write_unresolved"),
+        ("discrepant", "autofix_commit_mismatch"),
+    ],
+)
+def test_nonconfirmation_is_retained_separately_from_current_receipt(
+    box, capsys, monkeypatch, state, reason
+):
+    invoke(capsys, box.apply, status=2)
+    ready(box)
+    original = peer.response
+    observations = [(state, reason), ("held", "autofix_publication_unobserved")]
+
+    def respond(*args):
+        frame = original(*args)
+        if observations:
+            status, why = observations.pop(0)
+            frame["data"].update(
+                status=status,
+                reason=why,
+                current=False,
+                receipt=None,
+                observed_head_sha=None,
+            )
+        return frame
+
+    monkeypatch.setattr(peer, "response", respond)
+    first = invoke(capsys, box.apply, status=2)
+    assert (first["state"], first["reason"]) == (state, reason)
+    folder = box.root / "publication"
+    assert not (folder / "result.json").exists()
+    saved = private.read(folder / "first-observation.json")
+    observed = invoke(capsys, box.observe, status=2)
+    assert observed["reason"] == "autofix_publication_unobserved"
+    assert observed["first_observation"] == {"state": state, "reason": reason}
+    recovered = invoke(capsys, box.apply)
+    assert recovered["commit_sha"] == peer.COMMIT and recovered["recovered"]
+    assert recovered["first_observation"] == observed["first_observation"]
+    assert reason in invoke(capsys, box.observe, human=True)
+    assert private.read(folder / "first-observation.json") == saved
+    assert (
+        private.reopen(folder / "result.json", box.owner.proposal_key)["status"]
+        == "confirmed"
+    )
+    assert box.calls == ["apply", "read", "read", "read"]
+
+
+def test_refreshed_comment_timestamp_is_not_the_same_confirmation(
+    tmp_path, monkeypatch, capsys
+):
+    box = setup_case(tmp_path.resolve(), monkeypatch, capsys, remote=True)
+    command = confirm(box)
+    first = apply.handle_apply(box.root, command)
+    assert first.reason == "publisher_not_ready"
+    replacement = datetime.fromtimestamp(NOW + 1, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with pytest.raises(ReviewInputError, match="publisher_confirmation_mismatch"):
+        apply.handle_apply(box.root, replace(command, created_at=replacement))
+    assert not box.calls
+
+
+def test_reconcile_never_accepts_push_or_becomes_a_flag(box, capsys):
+    for args in ([*box.observe, "--push"], [*box.apply, "--reconcile"]):
+        assert invoke(capsys, args, status=2)["reason"] == "autofix_invalid_command"
+    assert not box.calls and not (box.root / ".confirmation").exists()
+
+
+def test_json_in_an_option_value_does_not_change_output_mode(box, capsys):
+    output = invoke(
+        capsys,
+        ["doctor", "--enrollment=" + str(box.root / "--json")],
+        status=2,
+        human=True,
+    )
+    assert output.startswith("Autofix held")
+
+
+def test_operator_reader_never_loads_a_fixture_comment(box, monkeypatch):
+    # A hosted synthetic exercise is intentional. Its fixture route cannot be
+    # consulted by an operator enrollment, even when the file is present.
+    command = confirm(box)
+    enrollment = box.load()
+    assert enrollment.synthetic
+    operator = replace(enrollment, fixture_sha256=None)
+    monkeypatch.setattr(autofix_enrollment, "os", SimpleNamespace(environ={}))
+    monkeypatch.setattr(private, "reopen", lambda *_: pytest.fail("fixture loaded"))
+    with pytest.raises(ReviewInputError, match="operator_read_token_required"):
+        operator.reader(confirmation_id=command.comment_id)
+
+
+@pytest.mark.parametrize("lost", ["markers", "claim"])
+def test_saved_first_observation_cannot_authorize_a_second_write(
+    box, capsys, monkeypatch, lost
+):
+    invoke(capsys, box.apply, status=2)
+    ready(box)
+    original = peer.response
+
+    def decline(*args):
+        frame = original(*args)
+        frame["data"].update(
+            status="refused",
+            reason="autofix_grant_revoked",
+            receipt=None,
+            current=False,
+            observed_head_sha=None,
+        )
+        return frame
+
+    monkeypatch.setattr(peer, "response", decline)
+    assert invoke(capsys, box.apply, status=2)["state"] == "refused"
+    folder = box.root / "publication"
+    if lost == "markers":
+        (box.root / ".publication-attempt").unlink()
+        (folder / "dispatch.json").unlink()
+    else:
+        path = folder / "first-observation.json"
+        saved = private.reopen(path, box.owner.proposal_key)
+        saved["claim"]["trigger"] = "f" * 64
+        path.unlink()
+        private.record(path, box.owner.proposal_key, saved)
+    for command in (box.apply, box.observe):
+        held = invoke(capsys, command, status=2)
+        assert held["reason"] == "autofix_publisher_history_changed"
+    assert box.calls == ["apply"]

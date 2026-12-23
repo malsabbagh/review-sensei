@@ -364,7 +364,9 @@ def _run(argv: list[str], directory: Path) -> bytes:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not selector.select(timeout=remaining):
                     break
-                part = os.read(child.stdout.fileno(), 65536)
+                part = os.read(
+                    child.stdout.fileno(), min(65536, MAX_DOCUMENT + 1 - len(raw))
+                )
                 if not part:
                     if child.wait(timeout=max(0.0, deadline - time.monotonic())) == 0:
                         return bytes(raw)
@@ -510,6 +512,18 @@ _REFUSED = {
 }
 
 
+def valid_nonconfirmation(status: object, reason: object) -> bool:
+    """The only non-confirmed observations safe to retain and render."""
+    return type(reason) is str and (
+        status == "held"
+        and reason in _HELD
+        or status == "refused"
+        and reason in _REFUSED
+        or status == "discrepant"
+        and reason == "autofix_commit_mismatch"
+    )
+
+
 def _result(
     envelope: Document,
     enrollment: PublisherEnrollment,
@@ -537,16 +551,8 @@ def _result(
     else:
         if (
             receipt is not None
-            or type(reason) is not str
-            or not (
-                status == "held"
-                and reason in _HELD
-                or status == "refused"
-                and reason in _REFUSED
-                and head is None
-                or status == "discrepant"
-                and reason == "autofix_commit_mismatch"
-            )
+            or not valid_nonconfirmation(status, reason)
+            or (status == "refused" and head is not None)
         ):
             refuse("publisher_unresolved")
         current = False

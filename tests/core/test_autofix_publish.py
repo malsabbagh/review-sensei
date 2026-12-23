@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
@@ -285,3 +286,41 @@ def test_untrusted_diagnostics_never_escape_or_retry(tmp_path, script):
     with pytest.raises(ReviewInputError, match="^autofix_publisher_unresolved$") as exc:
         invoke_publisher(**args)
     assert exc.value.__context__ is None
+
+
+@requires_posix_publisher
+def test_publisher_output_limit_requires_eof_and_discards_stderr(tmp_path, monkeypatch):
+    monkeypatch.setattr(publish, "MAX_DOCUMENT", 128)
+    argv = [
+        sys.executable,
+        "-IB",
+        "-c",
+        "import sys; sys.stderr.write('x'*200000); sys.stdout.write('y'*int(sys.argv[1]))",
+    ]
+    assert publish._run([*argv, "128"], tmp_path) == b"y" * 128
+    with pytest.raises(ReviewInputError, match="^autofix_publisher_unresolved$"):
+        publish._run([*argv, "129"], tmp_path)
+
+
+def test_fixture_proposal_frame_matches_production_domain_and_encoding():
+    key = bytes(range(32))
+    body = {"model": "fixture", "paths": ["a", "b"]}
+    expected = signed(body, key, b"reviewsensei:autofix-proposal:v1\0")
+    assert publish._seal(body, key, publish._PROPOSAL_DOMAIN) == expected
+
+
+def test_cli_requires_a_distinct_confirmation_source_and_the_earlier_expiry(tmp_path):
+    options, initial, _ = scenario(tmp_path)
+    current = options["admission"]
+    assert initial.source_id is current.source_id is None
+    with pytest.raises(ReviewInputError, match="publisher_fresh_confirmation_required"):
+        authorize_apply(
+            **(
+                options
+                | {"admission": replace(current, source_sha256=initial.source_sha256)}
+            )
+        )
+    for end in (initial.scope.expires_at - 1, initial.scope.expires_at + 1):
+        owner = replace(options["enrollment"], expires_at=end)
+        auth = authorize_apply(**(options | {"enrollment": owner}))
+        assert auth["body"]["expires_at"] == min(end, initial.scope.expires_at)

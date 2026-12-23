@@ -9,7 +9,11 @@ from pathlib import Path
 from review_sensei.autofix import private
 from review_sensei.autofix.admission import refuse
 from review_sensei.autofix.contract import Document, canonical, digest, parse_document
-from review_sensei.autofix.publish import PublisherEnrollment, invoke_publisher
+from review_sensei.autofix.publish import (
+    PublisherEnrollment,
+    invoke_publisher,
+    valid_nonconfirmation,
+)
 
 from .autofix_enrollment import clock
 from .autofix_publisher_control import load_publisher, publication_ready
@@ -56,13 +60,32 @@ class Attempt:
     def persist(self, owner: PublisherEnrollment) -> None:
         # Keep the subject claim outside the handoff directory. Losing
         # a partial handoff cannot turn it into a new confirmation.
-        private.record(self.root / ".confirmation", owner.proposal_key, self.claim())
-        self.folder.mkdir(mode=0o700)
-        private.sync_directory(self.root)
-        private.create(self.folder / "proposal.json", canonical(self.proposal))
-        private.create(
-            self.folder / "authorization.json", canonical(self.authorization)
-        )
+        try:
+            private.record(
+                self.root / ".confirmation", owner.proposal_key, self.claim()
+            )
+            self.folder.mkdir(mode=0o700)
+            private.sync_directory(self.root)
+            private.create(self.folder / "proposal.json", canonical(self.proposal))
+            private.create(
+                self.folder / "authorization.json", canonical(self.authorization)
+            )
+        except OSError:
+            refuse("publisher_history_changed")
+
+    def first_observation(self, owner: PublisherEnrollment) -> Document | None:
+        """A prior refusal or hold explains history. It never confirms an effect."""
+        path = self.folder / "first-observation.json"
+        if not private.exists(path):
+            return None
+        saved = private.reopen(path, owner.proposal_key)
+        if (
+            set(saved) != {"claim", "state", "reason"}
+            or saved["claim"] != self.claim()
+            or not valid_nonconfirmation(saved["state"], saved["reason"])
+        ):
+            refuse("publisher_history_changed")
+        return {"state": saved["state"], "reason": saved["reason"]}
 
     def report(self, *, data: Document | None, recovered: bool) -> Document:
         auth = self.authorization["body"]
@@ -118,15 +141,20 @@ def retained(
         private.exists(p) for p in (folder, witness, root / ".publication-attempt")
     ):
         return None
-    private.directory(folder)
     owner = load_publisher(root, read_only=True)
-    claim = private.reopen(witness, owner.proposal_key)
-    attempt = Attempt(
-        root,
-        parse_document(private.read(folder / "proposal.json")),
-        parse_document(private.read(folder / "authorization.json")),
-        claim["trigger"],
-    )
+    # The claim is written first. A crash may leave no folder, a missing
+    # document or a partial write. None of those permits a new confirmation.
+    try:
+        private.directory(folder)
+        claim = private.reopen(witness, owner.proposal_key)
+        attempt = Attempt(
+            root,
+            parse_document(private.read(folder / "proposal.json")),
+            parse_document(private.read(folder / "authorization.json")),
+            claim["trigger"],
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        refuse("publisher_history_changed")
     if canonical(claim) != canonical(attempt.claim()):
         refuse("publisher_history_changed")
     auth = attempt.authorization["body"]
@@ -140,7 +168,10 @@ def retained(
     ):
         refuse("publisher_confirmation_mismatch")
     attempt.check_dispatch(owner)
-    if not attempt.dispatched() and private.exists(folder / "result.json"):
+    if not attempt.dispatched() and any(
+        private.exists(folder / name)
+        for name in ("result.json", "first-observation.json")
+    ):
         refuse("publisher_history_changed")
     return attempt
 
@@ -183,6 +214,7 @@ def publish(
             refuse("publisher_control_changed")
         for marker in attempt.witnesses:
             private.record(marker, owner.proposal_key, attempt.claim())
+    first = attempt.first_observation(owner)
     data = invoke(
         enrollment=owner,
         proposal=attempt.proposal,
@@ -198,4 +230,16 @@ def publish(
             refuse("publisher_receipt_mismatch")
     elif data["status"] == "confirmed":
         private.record(saved, owner.proposal_key, data)
-    return attempt.report(data=data, recovered=observe)
+    elif first is None:
+        if not valid_nonconfirmation(data["status"], data["reason"]):
+            refuse("publisher_unresolved")
+        first = {"state": data["status"], "reason": data["reason"]}
+        private.record(
+            attempt.folder / "first-observation.json",
+            owner.proposal_key,
+            {"claim": attempt.claim(), **first},
+        )
+    report = attempt.report(data=data, recovered=observe)
+    if first is not None:
+        report["first_observation"] = first
+    return report

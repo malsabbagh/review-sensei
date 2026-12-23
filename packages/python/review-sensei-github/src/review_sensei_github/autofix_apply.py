@@ -127,9 +127,14 @@ def apply_locked(
     return publish(attempt, owner, observe=False, current=current)
 
 
-def publication_summary(report: Document) -> HostedAutofixResult:
+def publication_summary(
+    report: Document, *, expected: str | None = None, head: str | None = None
+) -> HostedAutofixResult:
+    """Validate the same bounded publication fields for the CLI and ingress."""
+    from .v6_autofix_ingress import _safe_result
+
     status = report["state"]
-    return HostedAutofixResult(
+    result = HostedAutofixResult(
         state=status,
         head_sha=report["expected_head_sha"],
         proposal_digest=report["proposal_digest"],
@@ -148,6 +153,18 @@ def publication_summary(report: Document) -> HostedAutofixResult:
             else "ownership_uncertain"
         ),
     )
+    if (
+        _safe_result(result) is not result
+        or status not in ("confirmed", "refused", "held", "discrepant")
+        or not result.head_sha
+        or not result.proposal_digest
+        or (expected is not None and result.proposal_digest != expected)
+        or (head is not None and result.head_sha != head)
+        or report["current"]
+        is not (status == "confirmed" and result.commit_sha == result.observed_head_sha)
+    ):
+        refuse("publisher_unresolved")
+    return result
 
 
 def handle_apply(root: Path, command: HostedAutofixCommand) -> HostedAutofixResult:
@@ -155,5 +172,6 @@ def handle_apply(root: Path, command: HostedAutofixCommand) -> HostedAutofixResu
         return publication_summary(
             apply_locked(
                 root, expected=command.identifier, head=None, event=command, push=True
-            )
+            ),
+            expected=command.identifier,
         )
