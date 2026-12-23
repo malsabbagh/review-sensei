@@ -31,6 +31,11 @@ comment, user permission, PR head, policy, finding and relevant evidence
 again. For `issue_comment`, `GITHUB_SHA` identifies the default branch.
 It cannot authorize a repair or identify the PR source.
 
+For a hosted enrollment, only the trusted comment handler can start a
+proposal. The local `autofix propose` command returns `invalid_command`
+for that enrollment. Use `autofix doctor` to check the route and
+`autofix inspect` to read an existing private proposal.
+
 ## Check the caller before enrollment
 
 1. Verify the qualified reusable workflow source and installed runner pair.
@@ -60,7 +65,9 @@ The event, CLI arguments, PR contents and environment cannot supply a
 handler. The ordinary planning step already receives a workflow read token.
 The disabled and malformed routes do not read it. They return `enabled=false`,
 empty provider credential and runner selections, and `artifacts=none`. Direct
-`v6-run` and `v6-pilot-run` invocation refuses reserved input.
+`v6-run` and `v6-pilot-run` invocation refuses reserved input. On Actions
+comment events the explicit event path must match `GITHUB_EVENT_PATH`.
+Missing or unreadable comments stop the pilot before token access.
 
 ## Results and recovery
 
@@ -72,9 +79,11 @@ does not upload patches or write a PR comment, reaction, review, check,
 disposition, approval or branch update. A preview never proves CI or native
 approval.
 
-An uncertain handler outcome is held. Reconcile the original controller's
-receipt and operation before taking another action. Preserve retained state
-and any unrelated review. To disable an enrollment, remove the corresponding
+An uncertain handler outcome is held. Keep the signed intent even when a
+reply is lost. Recovery reads the original proposal or runs verification
+in read-only mode. An intent alone cannot authorize a private export.
+Reconcile the original controller's receipt and operation. Preserve retained
+state and any unrelated review. To disable an enrollment, remove the corresponding
 handler and turn off the trusted policy while keeping the namespace guard.
 Do not roll back to a chat-capable older runner with autofix commands still
 advertised.
@@ -95,14 +104,25 @@ provider execution, publication or a hosted replay.
 
 ### Installed controller and shared workflow
 
-Run the [installed preview check](autofix-preview.md#reproduce-the-synthetic-check)
-with `tests/qualification/qualify_autofix_hosted.py` in place of the local
-helper and with a Code build containing `autofix-host`. It creates a
-synthetic registration and a signed `host.json` in the private enrollment.
-The first verified command binds `source.json`. Two fresh processes run
-the installed `review_sensei_github.autofix_hosted --fixture` module with
-the enrollment and synthetic Actions context. The default workflow does
-not enable this module. A different event cannot claim the original result.
+Use the [installed preview prerequisites](autofix-preview.md#reproduce-the-synthetic-check)
+and a Code build containing `autofix-host`. From outside the trusted checkout,
+run the helper with the pinned wheels and matching fixtures.
+
+```sh
+"$REVIEW_ENV/bin/python" -IB "$CHECKOUT/tests/qualification/qualify_autofix_hosted.py" \
+  --review-wheel "$REVIEW_WHEEL" --github-wheel "$GITHUB_WHEEL" \
+  --code-cli "$CODE_ENV/bin/code-sensei" --code-wheel "$CODE_WHEEL" \
+  --code-fixtures "$CODE_SOURCE/tests/fixtures/autofix"
+```
+
+The helper creates a synthetic registration and a signed `host.json` in
+the private enrollment. It invokes `review_sensei_github.autofix_hosted`
+with both `--fixture` and `--enrollment` in fresh processes. Each receives a
+synthetic Actions context including `GITHUB_EVENT_PATH`, `GITHUB_OUTPUT`,
+the actor and the trusted caller. The fixture reads one event and cannot
+start ordinary review. The default workflow leaves this module disabled.
+The first verified command binds `source.json`. A different event cannot
+claim the original result.
 Use the same private `autofix inspect` command with the digest and original
 head. The controller revalidates the source and current authority before
 export. A revoked registration holds the operation.

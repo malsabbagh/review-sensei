@@ -14,12 +14,14 @@ from unittest.mock import Mock, patch
 
 import review_sensei_github
 from review_sensei_github import (
+    autofix_hosted,
     cli,
     consumer_approval,
     v6_pilot_runner,
     v6_workflow_event,
 )
 from review_sensei_github.v6_autofix_ingress import (
+    HostedAutofixCommand,
     HostedAutofixResult,
     caller_compatible,
     reserved,
@@ -207,6 +209,7 @@ class HostedAutofixIngressTest(unittest.TestCase):
     def test_exact_commands_have_independent_disabled_handlers(self):
         for body, action, identifier, handler_name in (
             (PROPOSE, "propose", "RS-12ABCD", "autofix_handler"),
+            (PROPOSE[:-6] + "aBcDeF", "propose", "RS-aBcDeF", "autofix_handler"),
             (DIRECT, "direct", "RS-12ABCD", "autofix_direct_handler"),
             (APPLY, "apply", "e" * 64, "autofix_apply_handler"),
             (PROPOSE[:-6] + "af" * 32, "propose", "RS-" + "af" * 32, "autofix_handler"),
@@ -244,6 +247,13 @@ class HostedAutofixIngressTest(unittest.TestCase):
                 self.assertIn(READY.proposal_digest, summary)
                 self.assertIn("fail", summary)
                 self.assertIn("pass", summary)
+
+    def test_command_rendering_drift_cannot_change_the_authenticated_source(self):
+        handler = Mock(return_value=READY)
+        with patch.object(HostedAutofixCommand, "body", PROPOSE.lower()):
+            fields, _ = self.plan(autofix_handler=handler)
+        self.assertEqual(fields["autofix_reason"], "invalid_command")
+        handler.assert_not_called()
 
     def test_malformed_namespace_cannot_become_a_discussion_or_review(self):
         handler = Mock(return_value=READY)
@@ -451,6 +461,79 @@ class HostedAutofixIngressTest(unittest.TestCase):
             ):
                 v6_pilot_runner.run_v6_pilot_cli(pilot_args(self.env)[:-2])
 
+    def test_pilot_requires_the_bound_readable_actions_comment_before_tokens(self):
+        for name in ("issue_comment", "pull_request_review_comment"):
+            with self.subTest(name=name), self.blocked():
+                self.env["GITHUB_EVENT_NAME"] = name
+                args = pilot_args(self.env)
+                for file in (self.root / "missing", self.root):
+                    self.env["GITHUB_EVENT_PATH"] = str(file)
+                    with self.assertRaisesRegex(
+                        ReviewInputError, "v6_autofix_reserved"
+                    ):
+                        v6_pilot_runner.run_v6_pilot_cli([*args[:-1], str(file)])
+                del self.env["GITHUB_EVENT_PATH"]
+                with self.assertRaisesRegex(
+                    ReviewInputError, "v6_actions_context_mismatch"
+                ):
+                    v6_pilot_runner.run_v6_pilot_cli(args)
+                self.env["GITHUB_EVENT_PATH"] = str(self.path)
+                with self.assertRaisesRegex(
+                    ReviewInputError, "v6_actions_context_mismatch"
+                ):
+                    v6_pilot_runner.run_v6_pilot_cli(
+                        [*args[:-1], str(self.root / "other")]
+                    )
+
+    def test_fixture_must_be_explicit_and_cannot_dispatch_ordinary_review(self):
+        enrollment = ["--enrollment", str(self.root)]
+        with self.blocked(), patch.object(autofix_hosted, "handle") as handler:
+            with self.assertRaisesRegex(ReviewInputError, "autofix_host_unqualified"):
+                autofix_hosted.plan_hosted(self.root)
+            for flags in (enrollment, ["--fixture"]):
+                with (
+                    patch.object(sys, "argv", ["hosted", *flags]),
+                    redirect_stderr(io.StringIO()),
+                ):
+                    with self.assertRaises(SystemExit) as exc:
+                        autofix_hosted.main()
+                    self.assertEqual(exc.exception.code, 2)
+            for key in ("GITHUB_EVENT_PATH", "GITHUB_OUTPUT"):
+                with patch.dict(self.env):
+                    del self.env[key]
+                    with self.assertRaisesRegex(
+                        ReviewInputError, "autofix_invalid_command"
+                    ):
+                        autofix_hosted.plan_hosted(self.root, fixture=True)
+            self.event["comment"]["body"] = "@reviewsensei review"
+            self.path.write_text(json.dumps(self.event), encoding="utf-8")
+            with self.assertRaisesRegex(ReviewInputError, "autofix_invalid_command"):
+                autofix_hosted.plan_hosted(self.root, fixture=True)
+            handler.assert_not_called()
+
+    def test_fixture_only_routes_the_one_observed_comment(self):
+        def observe(path):
+            payload = v6_workflow_event.read_event_payload(path)
+            self.event["comment"]["body"] = "@reviewsensei review"
+            path.write_text(json.dumps(self.event), encoding="utf-8")
+            return payload
+
+        with (
+            self.blocked(),
+            patch.object(
+                sys, "argv", ["hosted", "--fixture", "--enrollment", str(self.root)]
+            ),
+            patch.object(
+                autofix_hosted, "read_event_payload", side_effect=observe
+            ) as reader,
+            patch.object(autofix_hosted, "handle", return_value=READY) as handler,
+        ):
+            self.assertEqual(autofix_hosted.main(), 0)
+            reader.assert_called_once_with(self.path)
+            handler.assert_called_once()
+            self.assertEqual(handler.call_args.args[1].body, PROPOSE)
+            self.assertIn("autofix_state=preview_ready", self.output.read_text())
+
     def test_ambiguous_or_unreadable_event_never_falls_back(self):
         for raw in (
             b"not-json",
@@ -462,6 +545,20 @@ class HostedAutofixIngressTest(unittest.TestCase):
             self.path.write_bytes(raw)
             with self.blocked(), self.assertRaises(ReviewInputError):
                 v6_workflow_event.plan_workflow()
+            with (
+                self.blocked(),
+                self.assertRaisesRegex(ReviewInputError, "v6_autofix_reserved"),
+            ):
+                v6_pilot_runner.run_v6_pilot_cli(pilot_args(self.env))
+
+    def test_pilot_requires_a_comment_body_to_exclude_autofix(self):
+        for raw in (b"{}", b'{"comment":{"body":false}}'):
+            self.path.write_bytes(raw)
+            with (
+                self.blocked(),
+                self.assertRaisesRegex(ReviewInputError, "v6_autofix_reserved"),
+            ):
+                v6_pilot_runner.run_v6_pilot_cli(pilot_args(self.env))
 
     def test_installed_entrypoint_refuses_by_default(self):
         env = dict(self.env)

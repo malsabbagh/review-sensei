@@ -4275,19 +4275,26 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
     )
     options = parser.parse_args(list(argv))
 
-    if (
-        os.environ.get("GITHUB_ACTIONS") == "true"
-        and os.environ.get("GITHUB_EVENT_NAME")
-        in {"issue_comment", "pull_request_review_comment"}
-        and (actions_event := os.environ.get("GITHUB_EVENT_PATH"))
-        and Path(actions_event) != options.workflow_event_path
-    ):
-        raise ReviewInputError("v6_actions_context_mismatch")
-    if (
-        options.workflow_event_path is not None
-        and options.workflow_event_path.is_file()
-    ):
-        refuse_reserved(read_event_payload(options.workflow_event_path))
+    event_path = options.workflow_event_path
+    if os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get(
+        "GITHUB_EVENT_NAME"
+    ) in {"issue_comment", "pull_request_review_comment"}:
+        actions_event = os.environ.get("GITHUB_EVENT_PATH")
+        if not actions_event or event_path is None or Path(actions_event) != event_path:
+            raise ReviewInputError("v6_actions_context_mismatch")
+        # A missing or ambiguous comment cannot establish a non-autofix route.
+        try:
+            payload = read_event_payload(event_path)
+        except ReviewInputError:
+            payload = {}
+        comment = payload.get("comment")
+        if not isinstance(comment, dict) or not isinstance(comment.get("body"), str):
+            raise ReviewInputError(
+                "v6_autofix_reserved", diagnostic="v6_autofix_reserved"
+            )
+        refuse_reserved(payload)
+    elif event_path is not None and event_path.is_file():
+        refuse_reserved(read_event_payload(event_path))
 
     if _REPO_SLUG_RE.fullmatch(options.repository) is None:
         raise ReviewInputError("repository slug is invalid")

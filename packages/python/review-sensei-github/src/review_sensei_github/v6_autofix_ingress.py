@@ -276,6 +276,9 @@ def _dispatch(
     command = _command(payload, env, match)
     if command is None:
         return HostedAutofixResult("refused", reason="invalid_event")
+    # The source digest must bind the observed text, even if the grammar changes.
+    if command.body != body:
+        return HostedAutofixResult("refused", reason="invalid_command")
     handler = handlers[command.action]
     if handler is None:
         return HostedAutofixResult("refused", reason="disabled")

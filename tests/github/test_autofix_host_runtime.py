@@ -384,6 +384,28 @@ def test_lost_acknowledgement_permits_only_observation(peer, phase, again):
     assert peer.calls[-2:] == [(phase, False), again]
 
 
+def test_export_after_lost_verification_reopens_signed_result_without_retry(peer):
+    peer.invoke("baseline")
+    proposal = peer.invoke("propose")
+
+    def lose_reply(phase, envelope):
+        if phase == "verify":
+            raise OSError("lost reply")
+        return envelope
+
+    peer.mutate = lose_reply
+    with pytest.raises(ReviewInputError, match="host_unavailable"):
+        peer.invoke("verify")
+    peer.runtime = replace(peer.runtime)
+    peer.mutate = lambda phase, envelope: envelope
+    target = peer.record / "proposal.patch"
+    assert peer.invoke("read", output=target) == proposal
+    assert peer.calls[-3:] == [("verify", False), ("verify", True), ("read", False)]
+    assert private.read(target) == PATCH
+    with pytest.raises(ReviewInputError, match="host_export_invalid"):
+        peer.invoke("read", output=target)
+
+
 def test_changed_binding_and_missing_or_replaced_admission_are_not_repaired(peer):
     peer.invoke("baseline")
     original_key = peer.args["key"]
