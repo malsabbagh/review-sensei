@@ -155,6 +155,19 @@ class HostedRoleTests(unittest.TestCase):
                         (2, "", "v6_role_overrides_forbidden\n"),
                     )
 
+    def test_matching_overrides_are_still_external_to_the_inspected_policy(self):
+        root = FIXTURES / "isolated"
+        for name, value in (
+            ("REVIEWSENSEI_PROVIDER", "cloud-ollama"),
+            ("REVIEWSENSEI_MODEL", REVIEW.model),
+        ):
+            with self.subTest(name=name), patch.dict(self.env, {name: value}):
+                for workflow in (False, True):
+                    self.assertEqual(
+                        self.command(root, MIXED, workflow=workflow),
+                        (2, "", "v6_role_overrides_forbidden\n"),
+                    )
+
     def test_unavailable_and_invalid_policy_fail_with_fixed_diagnostics(self):
         path = self.root / ".reviewsensei.yml"
         unavailable = (2, "", "v6_role_policy_unavailable\n")

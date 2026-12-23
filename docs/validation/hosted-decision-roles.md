@@ -29,10 +29,15 @@ have independent qualification criteria.
 Run from a trusted source checkout with both candidate packages installed in
 the active Python environment. Pass a physical policy directory path without
 symlinks, junctions or `..` components. The inspector requires a regular file
-and rejects both provider and model overrides. Ordinary workflow planning
-continues to accept its trusted overrides. The fixture digest covers the exact bytes of
+and rejects any nonempty `REVIEWSENSEI_PROVIDER` or `REVIEWSENSEI_MODEL`,
+even when it matches the trusted policy. Unset both for inspection. Ordinary
+workflow planning continues to accept its trusted overrides.
+
+Both inspection entrypoints require `--policy-root DIR` followed by
+`--policy-sha256 HEX` in that order. They emit JSON by default. Reordered
+flags, `--json` or extra arguments print usage to stderr and exit 2 before
+policy inspection. The fixture digest covers the exact bytes of
 [the synthetic policy](../../tests/fixtures/hosted-roles/isolated/.reviewsensei.yml).
-The CLI and the workflow module accept the same arguments.
 
 ```sh
 root=tests/fixtures/hosted-roles/isolated

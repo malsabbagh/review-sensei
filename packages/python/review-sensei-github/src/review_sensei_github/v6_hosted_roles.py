@@ -175,10 +175,12 @@ def _portable_policy_stat(path: Path) -> os.stat_result:
     """Check from the anchor down, including Windows directory junctions."""
     for component in (*reversed(path.parents), path):
         info = component.lstat()
+        is_reparse = bool(
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        )
         if (
             stat.S_ISLNK(info.st_mode)
-            or getattr(info, "st_file_attributes", 0)
-            & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or is_reparse
             or (component != path and not stat.S_ISDIR(info.st_mode))
         ):
             raise OSError
