@@ -27,8 +27,10 @@ have independent qualification criteria.
 ## Repeat the inspection
 
 Run from a trusted source checkout with both candidate packages installed in
-the active Python environment. Leave provider and model overrides unset. The
-fixture digest below covers the exact bytes of
+the active Python environment. Pass a physical policy directory path without
+symlinks, junctions or `..` components. The inspector requires a regular file
+and rejects both provider and model overrides. Ordinary workflow planning
+continues to accept its trusted overrides. The fixture digest covers the exact bytes of
 [the synthetic policy](../../tests/fixtures/hosted-roles/isolated/.reviewsensei.yml).
 The CLI and the workflow module accept the same arguments.
 

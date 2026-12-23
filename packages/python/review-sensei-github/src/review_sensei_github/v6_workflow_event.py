@@ -1250,11 +1250,15 @@ def workflow_plan_digest(plan: HostedPlan) -> str:
 
 
 def _planning_environment() -> Mapping[str, str]:
-    # The workflow needs the selected key's name only. Its presence is checked
-    # by the selected runtime after the credential-free plan has been admitted.
+    """Expose only provider/model overrides, never provider credentials.
+
+    Ordinary workflow planning honors these two trusted overlays. Independent
+    route inspection rejects either nonempty override before reading policy.
+    The selected runtime alone checks the named credential's presence.
+    """
     return ProviderEnvironment(
         filtered_hosted_environ(),
-        frozenset({"REVIEWSENSEI_PROVIDER", "REVIEWSENSEI_MODEL"}),
+        allowed=frozenset({"REVIEWSENSEI_PROVIDER", "REVIEWSENSEI_MODEL"}),
     )
 
 

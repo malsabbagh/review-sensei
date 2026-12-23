@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from review_sensei_github import cli, v6_workflow_event
+from review_sensei_github import cli, v6_hosted_roles, v6_workflow_event
 from review_sensei_github.v6_hosted_roles import (
     ISOLATED,
     REVIEW,
@@ -22,7 +22,7 @@ from review_sensei_github.v6_hosted_roles import (
     inspect_hosted_roles,
 )
 
-from review_sensei.configuration import ConfigurationError
+from review_sensei.configuration import MAX_CONFIG_BYTES, ConfigurationError
 from review_sensei.decision_diagnostics import DecisionReason, DecisionUnavailable
 from review_sensei.decision_execution import DecisionExecution
 from review_sensei.models import ProviderRequest
@@ -68,7 +68,7 @@ class HostedRoleTests(unittest.TestCase):
                 side_effect=AssertionError("unexpected network"),
             )
         )
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.env = NoProviderSecrets(
             SENTINELS, GITHUB_OUTPUT=str(self.root / "outputs")
         )
@@ -131,8 +131,6 @@ class HostedRoleTests(unittest.TestCase):
             text + "  api_key_env: OLLAMA_API_KEY\n",
             text + "  base_url: https://PRIVATE_INPUT.example/api/v1\n",
             text + "  base_url: https://openrouter.ai/api/v1\n",
-            text.replace("typesafe/jev-1.13", "PRIVATE_INPUT"),
-            text.replace("typesafe\n", "other\n"),
             text.replace("cloud-ollama", "gemini"),
             text.replace("allow_remote: true", "allow_remote: false"),
             text.replace("enabled: true", "enabled: false"),
@@ -145,10 +143,102 @@ class HostedRoleTests(unittest.TestCase):
             self.assertEqual(
                 self.command(root, MIXED, name, "PRIVATE_INPUT")[:2], (2, "")
             )
-        self.env["REVIEWSENSEI_MODEL"] = "PRIVATE_INPUT"
-        self.assertEqual(
-            self.command(root, MIXED), (2, "", "v6_role_overrides_forbidden\n")
-        )
+        for key in ("REVIEWSENSEI_PROVIDER", "REVIEWSENSEI_MODEL"):
+            with self.subTest(key=key), patch.dict(self.env, {key: "PRIVATE_INPUT"}):
+                self.assertEqual(
+                    dict(v6_workflow_event._planning_environment()),
+                    {key: "PRIVATE_INPUT"},
+                )
+                for workflow in (False, True):
+                    self.assertEqual(
+                        self.command(root, MIXED, workflow=workflow),
+                        (2, "", "v6_role_overrides_forbidden\n"),
+                    )
+
+    def test_unavailable_and_invalid_policy_fail_with_fixed_diagnostics(self):
+        path = self.root / ".reviewsensei.yml"
+        unavailable = (2, "", "v6_role_policy_unavailable\n")
+        self.assertEqual(self.command(self.root, MIXED), unavailable)
+        path.mkdir()
+        self.assertEqual(self.command(self.root, MIXED), unavailable)
+        self.assertEqual(self.command(path / "missing", MIXED), unavailable)
+        path.rmdir()
+        for data in (b"PRIVATE_INPUT\xff", b"x" * (MAX_CONFIG_BYTES + 1)):
+            path.write_bytes(data)
+            self.assertEqual(
+                self.command(self.root, digest(self.root)),
+                (2, "", "v6_role_policy_invalid\n"),
+            )
+
+    def test_linked_policy_components_are_refused_even_with_matching_bytes(self):
+        parent = self.root / "real"
+        root = parent / "policy"
+        root.mkdir(parents=True)
+        source = FIXTURES / "isolated/.reviewsensei.yml"
+        (root / source.name).write_bytes(source.read_bytes())
+        linked_parent = self.root / "linked-parent"
+        linked_root = self.root / "linked-root"
+        try:
+            linked_parent.symlink_to(parent, target_is_directory=True)
+            linked_root.symlink_to(root, target_is_directory=True)
+            (self.root / source.name).symlink_to(source)
+        except (OSError, NotImplementedError):
+            self.skipTest("creating symlinks is unavailable")
+        for target in (linked_parent / "policy", linked_root, self.root):
+            for openat in {False, v6_hosted_roles._POLICY_OPENAT}:
+                with (
+                    self.subTest(target=target.name, openat=openat),
+                    patch.object(v6_hosted_roles, "_POLICY_OPENAT", openat),
+                ):
+                    self.assertEqual(
+                        self.command(target, MIXED, workflow=True),
+                        (2, "", "v6_role_policy_unavailable\n"),
+                    )
+
+    def test_policy_file_replaced_before_open_is_never_parsed(self):
+        policy = self.root / ".reviewsensei.yml"
+        replacement = self.root / "replacement"
+        data = (FIXTURES / "isolated/.reviewsensei.yml").read_bytes()
+        original_open = os.open
+
+        def swap_before_open(target, *args, **kwargs):
+            if Path(target).name == policy.name:
+                replacement.replace(policy)
+            return original_open(target, *args, **kwargs)
+
+        for openat in {False, v6_hosted_roles._POLICY_OPENAT}:
+            with (
+                self.subTest(openat=openat),
+                patch.object(v6_hosted_roles, "_POLICY_OPENAT", openat),
+            ):
+                policy.write_bytes(data)
+                replacement.write_bytes(data)
+                self.assertEqual(
+                    inspect_hosted_roles(self.root, MIXED).roles, (REVIEW, ISOLATED)
+                )
+                with (
+                    patch.object(os, "open", side_effect=swap_before_open),
+                    patch.object(v6_hosted_roles, "parse_configuration_text") as parse,
+                ):
+                    self.assertEqual(
+                        self.command(self.root, MIXED),
+                        (2, "", "v6_role_policy_unavailable\n"),
+                    )
+                    parse.assert_not_called()
+                self.assertFalse(replacement.exists())
+
+    def test_decision_mismatches_share_the_closed_matrix_diagnostic(self):
+        original = (FIXTURES / "isolated/.reviewsensei.yml").read_text()
+        for old, new in (
+            ("typesafe/jev-1.13", "other/model"),
+            ("typesafe\n", "other\n"),
+        ):
+            (self.root / ".reviewsensei.yml").write_text(original.replace(old, new))
+            with self.subTest(old=old):
+                self.assertEqual(
+                    self.command(self.root, digest(self.root)),
+                    (2, "", "v6_decision_route_unqualified\n"),
+                )
 
     def test_real_workflow_entry_still_refuses_split_and_rolls_back_cleanly(self):
         event_path = self.root / "pull-request.json"
@@ -229,6 +319,38 @@ class HostedRoleTests(unittest.TestCase):
         with self.assertRaisesRegex(RoleSetupError, "not_planned"):
             plan.reference(SHARED)
 
+    def test_foreign_assignment_precedes_missing_wrong_or_unavailable_role(self):
+        for name in ("disabled", "shared", "isolated"):
+            root = FIXTURES / name
+            plan = inspect_hosted_roles(root, digest(root))
+            valid = {role.role: plan.reference(role) for role in plan.roles}
+            review = valid["review"]
+            wrong = replace(review, configuration_sha256="a" * 64)
+            replaced = valid.copy()
+            replaced["code"] = replaced.pop("review")
+            for entries in (
+                valid | {"code": review},
+                valid | {"review": wrong, "code": review},
+                replaced,
+            ):
+                with self.subTest(name=name, keys=tuple(entries)):
+                    with self.assertRaisesRegex(
+                        RoleSetupError, "^v6_unexpected_role_binding$"
+                    ):
+                        plan.check_assignments(
+                            entries,
+                            current_policy_sha256=plan.policy_sha256,
+                            available_names=frozenset(),
+                        )
+            with self.assertRaisesRegex(
+                RoleSetupError, "^v6_review_credential_binding_required$"
+            ):
+                plan.check_assignments(
+                    {},
+                    current_policy_sha256=plan.policy_sha256,
+                    available_names=frozenset(),
+                )
+
     def test_standalone_adapter_cannot_expand_the_hosted_matrix(self):
         text = (FIXTURES / "isolated/.reviewsensei.yml").read_text()
         for profile, model in (
@@ -253,32 +375,41 @@ class HostedRoleTests(unittest.TestCase):
                 self.exercise_wires(FIXTURES / name)
 
     def test_decision_timeout_keeps_its_reservation_without_review_fallback(self):
-        policy = (FIXTURES / "isolated/.reviewsensei.yml").read_text()
+        for name, role, adapter in (
+            ("isolated", ISOLATED, OpenRouterDecisionProvider),
+            ("shared", SHARED, OllamaCloudDecisionProvider),
+        ):
+            with self.subTest(name=name):
+                self.exercise_timeout(FIXTURES / name, role, adapter)
+
+    def exercise_timeout(self, root, role, adapter):
+        policy = (root / ".reviewsensei.yml").read_text()
         (self.root / ".reviewsensei.yml").write_text(policy + "  max_calls: 1\n")
         plan = inspect_hosted_roles(self.root, digest(self.root))
-        original = inspect_hosted_roles(FIXTURES / "isolated", MIXED)
-        self.assertNotEqual(plan.reference(ISOLATED), original.reference(ISOLATED))
+        original = inspect_hosted_roles(root, digest(root))
+        self.assertNotEqual(plan.reference(role), original.reference(role))
         tracker = ResourceBudgetTracker(ResourceBudget())
         tracker.count_decision_api_against_call_limit = False
         execution = DecisionExecution(tracker, plan.decision, total_call_limit=1)
         wire = Wire(error=TimeoutError("PRIVATE_INPUT"))
-        provider = OpenRouterDecisionProvider(
-            plan.decision, key=SENTINELS[ISOLATED.credential], opener=wire
-        )
+        provider = adapter(plan.decision, key=SENTINELS[role.credential], opener=wire)
+        reserved = execution.remaining_response_bytes()
+        self.assertGreater(reserved, 0)
         for reason in (DecisionReason.TRANSPORT_TIMEOUT, DecisionReason.BUDGET):
             with self.assertRaises(DecisionUnavailable) as exc:
                 provider.evaluate(request_for(plan.decision), execution)
             self.assertEqual(exc.exception.reason, reason)
             self.assertNotIn("PRIVATE_INPUT", str(exc.exception))
-        self.assertEqual(
-            (
-                len(wire.requests),
-                tracker.decision_api_calls,
-                tracker.metered_provider_calls,
-            ),
-            (1, 1, 0),
-        )
-        self.assertGreater(tracker.response_bytes_reserved, 0)
+            self.assertEqual(
+                (
+                    execution.calls,
+                    tracker.decision_api_calls,
+                    tracker.metered_provider_calls,
+                ),
+                (1, 1, 0),
+            )
+            self.assertEqual(tracker.response_bytes_reserved, reserved)
+        self.assert_wire(wire, role)
 
     def exercise_wires(self, root):
         plan = inspect_hosted_roles(root, digest(root))
