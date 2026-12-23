@@ -356,9 +356,9 @@ def resolve_run(env, *, publication_attempts=1, publication_delay=15):
     )
     for attempt in range(max(1, publication_attempts)):
         try:
-            publication_identity(plan)
+            publication_identity(plan, trigger_tag=trigger[0] if trigger else None)
             break
-        except (Hold, ValueError, LookupError, subprocess.SubprocessError):
+        except publication.PublicationPending:
             if trigger is None:
                 raise
             if attempt + 1 < publication_attempts:
@@ -422,7 +422,7 @@ def resolve(plan):
     return prepared
 
 
-def publication_identity(plan):
+def publication_identity(plan, *, trigger_tag=None):
     """Observe only public metadata. This never substitutes for verified wheels."""
     prepared = resolve(plan)
     projects = {}
@@ -445,11 +445,19 @@ def publication_identity(plan):
         ),
     ):
         obj, source = publication.signed_release(tag)
-        run = publication.publication_run(source, tag, workflow, jobs, publisher)
+        if source != plan.source:
+            raise Hold("publisher source differs from signed preparation")
+        run = publication.publication_run(
+            source,
+            tag,
+            workflow,
+            jobs,
+            publisher,
+            awaiting_pair=trigger_tag is not None and tag != trigger_tag,
+        )
         latest = docs.api(f"actions/runs/{run['run_id']}")
         if (
-            source != plan.source
-            or latest["run_attempt"] != run["run_attempt"]
+            latest["run_attempt"] != run["run_attempt"]
             or latest["status"] != "completed"
             or latest["conclusion"] != "success"
         ):
@@ -504,7 +512,7 @@ def current_case(pr, run_id, expected, source, tag, obj):
         raise Hold("stale, superseded or unrelated canary run")
     workflow = canary.validate_caller(run, source, tag, obj)
     review_id, submitted = canary.validate_native_review(
-        canary.list_pr_reviews(pr),
+        pr,
         head,
         expected,
         run["run_started_at"],

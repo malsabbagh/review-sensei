@@ -303,6 +303,20 @@ class StableCanaryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "immutable release"):
                 canary.validate_caller(workflow, SOURCE, "v6-stable", STABLE_OBJECT)
 
+    def test_native_review_requires_a_pr_number_and_complete_pagination(self):
+        candidate = review()
+        with patch.object(canary, "api") as api:
+            with self.assertRaisesRegex(ValueError, "positive canary PR number"):
+                canary.validate_native_review([candidate], HEAD, "APPROVED", "", "")
+            api.assert_not_called()
+        # Even a matching first-page approval cannot decide an incomplete listing.
+        with (
+            patch.object(canary, "api", side_effect=[[candidate] * 100, {}]) as api,
+            self.assertRaisesRegex(ValueError, "evidence is incomplete"),
+        ):
+            canary.validate_native_review(10, HEAD, "APPROVED", "", "")
+        self.assertEqual(api.call_count, 2)
+
     def test_list_pr_reviews_paginates_and_verify_case_reads_page_two(self):
         data = documents()
         filler = [

@@ -48,7 +48,12 @@ Credential isolation is enforced across six jobs:
    PyPI (exiting cleanly if only the first publisher finished), resolves the
    current `v6-stable` object lease (or `absent`), and discovers the unique
    open clean (`3600`) and required-fix (`60`) synthetic PRs in
-   `malsabbagh/review-sensei-stable-canary`.
+   `malsabbagh/review-sensei-stable-canary`. An automatic run makes up to
+   three observations 15 seconds apart if the other publisher is absent
+   or still running, or PyPI returns 404 for the exact release metadata.
+   If that condition persists, the run reports `awaiting-paired-publication`
+   and leaves promotion disabled. A failed publisher, changed identity or
+   invalid release evidence stops the run with an error.
 2. `canary-pre` (`environment: stable-canary-driver`): uses a fine-grained
    PAT (`STABLE_CANARY_PAT` secret) — or optionally a separate canary-only
    GitHub App (`STABLE_CANARY_APP_*`) — scoped strictly to
@@ -56,10 +61,13 @@ Credential isolation is enforced across six jobs:
    `review-sensei`), switches the canary caller to the signed core release tag,
    records active ReviewSensei approval IDs on the clean PR and refreshes
    each fixture branch with `--force-with-lease`. After a successful clean
-   push it verifies the new PR head and dismisses only recorded approvals
-   that remain active. A rejected push leaves prior approvals intact. It
-   waits for both fresh `pull_request` runs to complete. Release Marshal
-   credentials and signing keys are not present in this job.
+   push it verifies the new PR head and reads all review pages again,
+   even if there were no prior approvals. An unexpected approval on an
+   older commit stops the refresh before any dismissal. The driver keeps
+   approvals on the new commit and dismisses only previously recorded
+   approvals with unchanged IDs and commits. A rejected push leaves prior
+   approvals intact. The driver waits for both fresh `pull_request` runs
+   to complete. Release Marshal credentials and signing keys are not present in this job.
 3. `preflight` (read-only, no secrets): runs `promote_v6_stable.py preflight`
    to verify PyPI provenance, installed wheel behavior, exact fixture diffs,
    package receipts, and native `APPROVED` / `CHANGES_REQUESTED` verdicts.

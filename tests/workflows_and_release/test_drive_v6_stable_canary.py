@@ -289,6 +289,11 @@ class DriveCanaryTests(unittest.TestCase):
             with self.subTest(outcome=outcome):
                 self._exercise_refresh(outcome)
 
+    def test_racing_approval_on_old_head_blocks_before_any_dismissal(self):
+        for outcome in ("late_old", "late_old_without_prior"):
+            with self.subTest(outcome=outcome):
+                self._exercise_refresh(outcome)
+
     def _exercise_refresh(self, outcome):
         repo_meta = {"id": driver.canary.REPOSITORY_ID}
         pr_data = {
@@ -308,6 +313,7 @@ class DriveCanaryTests(unittest.TestCase):
             "pulls/4/reviews?per_page=100": [
                 {
                     "id": 501,
+                    "commit_id": CLEAN_OLD,
                     "state": "APPROVED",
                     "user": {"login": driver.canary.APP, "type": "Bot"},
                 },
@@ -343,6 +349,8 @@ class DriveCanaryTests(unittest.TestCase):
                 }
             ],
         }
+        if outcome == "late_old_without_prior":
+            pr_data["pulls/4/reviews?per_page=100"].clear()
         pushes: list[list[str]] = []
         dismissals: list[list[str]] = []
         events: list[str] = []
@@ -389,9 +397,18 @@ class DriveCanaryTests(unittest.TestCase):
                     pr_data["pulls/4"]["head"]["sha"] = (
                         "d" * 40 if outcome == "changed" else state["sha"]
                     )
-                    # A fresh App review can appear before the second listing.
+                    # An approval can race the leased push on either commit.
                     reviews = pr_data["pulls/4/reviews?per_page=100"]
-                    reviews.append({**reviews[0], "id": 505})
+                    reviews.append(
+                        {
+                            "id": 505,
+                            "commit_id": CLEAN_OLD
+                            if outcome.startswith("late_old")
+                            else state["sha"],
+                            "state": "APPROVED",
+                            "user": {"login": driver.canary.APP, "type": "Bot"},
+                        }
+                    )
                 return subprocess.CompletedProcess(args, 0, "", "")
             return subprocess.CompletedProcess(args, 0, "", "")
 
@@ -414,8 +431,13 @@ class DriveCanaryTests(unittest.TestCase):
                     if outcome == "rejected"
                     else driver.CanaryDriveError
                 )
-                with self.assertRaises(expected):
+                with self.assertRaises(expected) as raised:
                     driver.refresh_canary_repo(**kwargs)
+                if outcome.startswith("late_old"):
+                    self.assertEqual(
+                        str(raised.exception),
+                        "unexpected prior canary approval after push",
+                    )
                 self.assertEqual(len(pushes), 2)
                 self.assertEqual(dismissals, [])
                 return
@@ -459,6 +481,7 @@ class DriveCanaryTests(unittest.TestCase):
         page_1.append(
             {
                 "id": 201,
+                "commit_id": CLEAN_OLD,
                 "state": "APPROVED",
                 "user": {"login": driver.canary.APP, "type": "Bot"},
             }
@@ -486,6 +509,7 @@ class DriveCanaryTests(unittest.TestCase):
             },
             {
                 "id": 206,
+                "commit_id": CLEAN_OLD,
                 "state": "APPROVED",
                 "user": {"login": driver.canary.APP, "type": "Bot"},
             },
@@ -515,7 +539,8 @@ class DriveCanaryTests(unittest.TestCase):
                 4,
                 "canary-tok",
                 reason="fresh approval required",
-                prior_ids=frozenset({201, 206}),
+                prior={201: CLEAN_OLD, 206: CLEAN_OLD},
+                new_head="b" * 40,
             )
         self.assertEqual(result, [201, 206])
         self.assertEqual(dismissed_ids, [201, 206])
@@ -527,10 +552,51 @@ class DriveCanaryTests(unittest.TestCase):
             ],
         )
 
+    def test_approval_snapshot_rejects_rebound_ids_and_preserves_fresh_reviews(self):
+        def approval(commit):
+            return {
+                "id": 301,
+                "state": "APPROVED",
+                "commit_id": commit,
+                "user": {"login": driver.canary.APP, "type": "Bot"},
+            }
+
+        new = "b" * 40
+        for rows, error in (
+            ([approval("a" * 40)], "canary approval identity changed"),
+            ([approval(new)], "canary approval identity changed"),
+            ([approval(None)], "invalid canary approval commit"),
+            ([approval(CLEAN_OLD)] * 2, "invalid canary review ID"),
+            ([], None),
+            ([{**approval(new), "id": 302}], None),
+        ):
+            with (
+                self.subTest(rows=rows),
+                patch.object(driver.canary, "list_pr_reviews", return_value=rows),
+                patch.object(subprocess, "run") as write,
+            ):
+
+                def dismiss():
+                    return driver._dismiss_prior_app_approvals(
+                        4,
+                        "canary-tok",
+                        prior={301: CLEAN_OLD},
+                        new_head=new,
+                        reason="refresh",
+                    )
+
+                if error:
+                    with self.assertRaisesRegex(driver.CanaryDriveError, error):
+                        dismiss()
+                else:
+                    self.assertEqual(dismiss(), [])
+                write.assert_not_called()
+
     def test_dismiss_prior_app_approvals_fails_closed_without_leaking_token(self):
         valid_review = [
             {
                 "id": 301,
+                "commit_id": CLEAN_OLD,
                 "state": "APPROVED",
                 "user": {"login": driver.canary.APP, "type": "Bot"},
             }
@@ -556,7 +622,11 @@ class DriveCanaryTests(unittest.TestCase):
                 ),
             ):
                 driver._dismiss_prior_app_approvals(
-                    4, "secret-tok", prior_ids=frozenset({301, 302}), reason="refresh"
+                    4,
+                    "secret-tok",
+                    prior={301: CLEAN_OLD, 302: CLEAN_OLD},
+                    new_head="b" * 40,
+                    reason="refresh",
                 )
             write.assert_not_called()
 
@@ -574,7 +644,11 @@ class DriveCanaryTests(unittest.TestCase):
                 ),
             ):
                 driver._dismiss_prior_app_approvals(
-                    4, "secret-tok", prior_ids=frozenset({301}), reason="refresh"
+                    4,
+                    "secret-tok",
+                    prior={301: CLEAN_OLD},
+                    new_head="b" * 40,
+                    reason="refresh",
                 )
 
         # HTTP / body / size / transport failures
@@ -605,7 +679,11 @@ class DriveCanaryTests(unittest.TestCase):
                 self.assertRaises(driver.CanaryDriveError) as ctx,
             ):
                 driver._dismiss_prior_app_approvals(
-                    4, "secret-tok", prior_ids=frozenset({301}), reason="refresh"
+                    4,
+                    "secret-tok",
+                    prior={301: CLEAN_OLD},
+                    new_head="b" * 40,
+                    reason="refresh",
                 )
             self.assertNotIn("secret-tok", str(ctx.exception))
 
@@ -617,7 +695,11 @@ class DriveCanaryTests(unittest.TestCase):
             ),
         ):
             driver._dismiss_prior_app_approvals(
-                4, "secret-tok", prior_ids=frozenset({301}), reason="refresh"
+                4,
+                "secret-tok",
+                prior={301: CLEAN_OLD},
+                new_head="b" * 40,
+                reason="refresh",
             )
 
         # Empty, whitespace-only, or oversized reason fails closed before any API call.
@@ -630,7 +712,11 @@ class DriveCanaryTests(unittest.TestCase):
                 ),
             ):
                 driver._dismiss_prior_app_approvals(
-                    4, "secret-tok", prior_ids=frozenset({301}), reason=bad_reason
+                    4,
+                    "secret-tok",
+                    prior={301: CLEAN_OLD},
+                    new_head="b" * 40,
+                    reason=bad_reason,
                 )
             mock_list.assert_not_called()
 
@@ -646,7 +732,11 @@ class DriveCanaryTests(unittest.TestCase):
             ) as mock_run,
         ):
             driver._dismiss_prior_app_approvals(
-                4, "secret-tok", prior_ids=frozenset({301}), reason="line1\nline2\x00"
+                4,
+                "secret-tok",
+                prior={301: CLEAN_OLD},
+                new_head="b" * 40,
+                reason="line1\nline2\x00",
             )
         self.assertIn("message=line1line2", mock_run.call_args.args[0])
 

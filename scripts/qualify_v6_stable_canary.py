@@ -62,7 +62,9 @@ def list_pr_reviews(pr_number: int, *, max_pages: int = MAX_REVIEW_PAGES) -> lis
     raise ValueError("canary review evidence is incomplete")
 
 
-def validate_native_review(reviews, sha, expected, started, completed):
+def validate_native_review(pr_number: int, sha, expected, started, completed):
+    """Fetch all pages here so a caller cannot supply a truncated slice."""
+    reviews = list_pr_reviews(pr_number)
     if not isinstance(reviews, list) or not all(
         isinstance(item, dict) for item in reviews
     ):
@@ -189,7 +191,7 @@ def verify_case(pr_number, run_id, expected, receipt, tag, tag_object, multiplie
     if read_run_receipt(run) != receipt:
         raise ValueError("canary package provenance differs from qualified publication")
     original_review = validate_native_review(
-        list_pr_reviews(pr_number),
+        pr_number,
         head,
         expected,
         run["run_started_at"],
@@ -218,7 +220,7 @@ def verify_case(pr_number, run_id, expected, receipt, tag, tag_object, multiplie
     # PR readiness and a native App review can change independently of the
     # completed Actions run, even when the PR commit remains the same.
     current_review = validate_native_review(
-        list_pr_reviews(pr_number),
+        pr_number,
         head,
         expected,
         run["run_started_at"],
