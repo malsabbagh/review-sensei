@@ -1,0 +1,52 @@
+{
+  "schema": "autofix-pilot/1",
+  "repository": "malsabbagh/review-sensei",
+  "repository_id": 1336322077,
+  "pull_request": 811,
+  "review_id": 6468388472,
+  "base": "c84b38f10060900b2b4837d906ca9e7b1e1b017b",
+  "concern": "4628b891c0c217a45f958c5fb3b99a36b78cf7162344669337a7052c611003cd",
+  "allowed_paths": ["src/review_sensei/role_routing.py"],
+  "findings": {
+    "RS-AE245B": {
+      "comment": 5023866129,
+      "line": 141,
+      "instance": "ae245be9e6db24f0ae6d695bcb4a419d1cec1013bcb811cd58ca673b532b788f"
+    },
+    "RS-D4B29F": {
+      "comment": 5023866119,
+      "line": 137,
+      "instance": "d4b29f75963acb18d801e4aaa691a338d58fe1a16161339be1bcaa2a4b12ed53"
+    }
+  },
+  "environment": {
+    "implementation": "cpython",
+    "python": "3.12",
+    "jsonschema": "4.26.0",
+    "certifi": "2026.11.20"
+  },
+  "oracle_sha256": "758caeaeabe66b5c92c1d38ba890a050da37ab53ebc1ff09ad0aa738a915001a",
+  "subjects": {
+    "original": {
+      "commit": "64962f9c50ad0c3fffb510ac79d9616dea2ee756",
+      "tree": "87e2e2c060dff4ef737bad2db81114bbc42ec9ab",
+      "source_sha256": "c550af6248882df056f396a69d7684860478f8e430bdf0da1555622b13653383",
+      "RS-AE245B": "derived_lines_absent",
+      "RS-D4B29F": "disabled_route_rejected"
+    },
+    "corrected": {
+      "commit": "efd3d6dc49d6a03a2f5b955f461b992ee2e51a06",
+      "tree": "8548dfa16a4c5e39dd06b2ee179be574b9b43be8",
+      "source_sha256": "424c3799ecb6268ce9c628f005fc21533d240a82b71b19af8a6ca64133d9ded6",
+      "RS-AE245B": "selector_lines_preserved",
+      "RS-D4B29F": "disabled_route_rejected"
+    },
+    "hardcoded": {
+      "commit": null,
+      "tree": null,
+      "source_sha256": "88d13ee6d6bca3764a9b8ea0a89bc9b323cbb9050706a9ed8ab8093ae66453a7",
+      "RS-AE245B": "shifted_selector_incorrect",
+      "RS-D4B29F": "disabled_route_rejected"
+    }
+  }
+}

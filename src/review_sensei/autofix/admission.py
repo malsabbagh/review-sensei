@@ -104,7 +104,10 @@ class RepairScope:
             refuse("invalid_scope")
 
     def policy_digest(self) -> str:
-        # Expiry is in the request, never in the deduplication identity.
+        """Bind the validated enrollment, including enabled state, mode,
+        behavior, allowed files, oracle and diff. Expiry is checked separately.
+        A new digest does not grant permission to repeat an existing operation.
+        """
         policy = asdict(self)
         policy["reads"] = sorted(self.reads)
         del policy["expires_at"]

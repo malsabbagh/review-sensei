@@ -27,19 +27,16 @@ GETTING_STARTED = REPO_ROOT / "docs" / "site" / "getting-started" / "index.html"
 
 PATH_LABELS = (
     "App-assisted GitHub reviews",
-    "Manual Actions setup",
     "Local CLI",
 )
 
 MATRIX_TERMS = (
-    "analysis",
-    "comment publication",
-    "automatic approval",
-    "request changes",
-    "learning proposal generation",
-    "learning PR publication",
-    "conversations",
-    "artifact retention",
+    "github.automatic_reviews",
+    "github.writes",
+    "github.reviews",
+    "github.mentions",
+    "github.learning",
+    "github.artifacts",
 )
 
 SITE_VERSION = json.loads(
@@ -78,13 +75,18 @@ class GettingStartedSiteTests(unittest.TestCase):
         for label in PATH_LABELS:
             self.assertIn(label, self.html, f"missing installation path: {label}")
 
-    def test_new_install_and_legacy_workflow_download_are_distinguished(self):
-        manual = self.html.split('id="panel-actions"', 1)[1].split("</section>", 1)[0]
-        self.assertIn("review-sensei-v6.yml@v6-stable", manual)
-        self.assertIn("Legacy v5", manual)
-        self.assertLess(manual.index("Legacy v5"), manual.index("curl --fail"))
-        self.assertIn("review-sensei-run.yml@v5", manual)
-        self.assertIn("review-sensei-v6.yml@v6</code>", self.html)
+    def test_quickstart_precedes_matrix_and_quarantines_legacy_v5(self):
+        self.assertLess(
+            self.html.index('id="paths"'),
+            self.html.index('id="matrix"'),
+            "installation paths must appear before the configuration matrix",
+        )
+        app_panel = self.html.split('id="panel-app"', 1)[1].split('id="panel-cli"', 1)[
+            0
+        ]
+        self.assertIn("review-sensei-v6.yml@v6-stable", app_panel)
+        self.assertIn("docs/operations-and-migration.md", app_panel)
+        self.assertNotIn("curl --fail", self.html)
         self.assertNotIn("The v6 callable builds its own runtime", self.html)
 
     def test_setup_can_be_read_before_script_enhancement(self) -> None:
@@ -102,7 +104,7 @@ class GettingStartedSiteTests(unittest.TestCase):
             attrs["id"]: (tag, attrs) for tag, attrs in tags.elements if "id" in attrs
         }
         self.assertEqual(len(by_id), sum("id" in attrs for _, attrs in tags.elements))
-        for name in ("app", "actions", "cli"):
+        for name in ("app", "cli"):
             tab, attrs = by_id[f"tab-{name}"]
             self.assertEqual(tab, "a")
             self.assertEqual(attrs["href"], f"#panel-{name}")
@@ -273,15 +275,25 @@ class GettingStartedSiteTests(unittest.TestCase):
                                 status = main(args)
                             report = json.loads(out.getvalue())
                             if args[0] == "doctor":
-                                # No persistent session was created for this check.
-                                self.assertEqual(status, 2)
-                                self.assertIn(
-                                    ("automation-admission", "action"),
-                                    {
-                                        (c["name"], c["status"])
-                                        for c in report["checks"]
-                                    },
+                                checks = {
+                                    (c["name"], c["status"]) for c in report["checks"]
+                                }
+                                self.assertNotIn(
+                                    "automation-admission",
+                                    {c["name"] for c in report["checks"]},
                                 )
+                                if present:
+                                    self.assertEqual(status, 0)
+                                    self.assertEqual(report["status"], "pass")
+                                else:
+                                    self.assertEqual(status, 2)
+                                    self.assertIn(
+                                        (
+                                            "credential",
+                                            "action",
+                                        ),
+                                        checks,
+                                    )
                             else:
                                 self.assertEqual(status, 0)
                                 self.assertEqual(report["status"], "ready")

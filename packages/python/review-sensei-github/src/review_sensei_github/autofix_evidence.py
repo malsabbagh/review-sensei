@@ -27,16 +27,20 @@ from .v6_post_delivery import (
     V6ReviewBinding,
     _completed_finding_review,
     _owned_native_review,
+    _proved_unsubmitted,
     _receipted_review_proof,
 )
 from .v6_recovery_ledger import (
     CompletionReceiptRecord,
     DurableHoldRecord,
+    NonSubmissionProofRecord,
     OwnerMarkerRecord,
+    UnresolvedResultRecord,
     V6LedgerRecord,
     WriteIntentRecord,
     canonical_sha256,
     extract_v6_record_markers,
+    parse_v6_slot_key,
     verify_app_authored_record,
 )
 
@@ -76,21 +80,84 @@ class FindingProof:
     inline_id: int | None
 
 
-def _guard_writer(records: Sequence[V6LedgerRecord], head: str, now: int) -> None:
-    completed = {
-        (r.operation_id, r.payload_sha256, r.writer_epoch)
-        for r in records
-        if isinstance(r, CompletionReceiptRecord)
-    }
+def _settled_writes(
+    records: Sequence[V6LedgerRecord], scope: RepairScope, app: ReviewApp
+) -> None:
+    """Match one receipt or proven abort to one PR write on its original head."""
+    intents: dict[tuple[str, int], WriteIntentRecord] = {}
+    receipts: dict[tuple[str, int], str] = {}
+    owners: dict[int, OwnerMarkerRecord] = {}
+    proofs: dict[str, list[NonSubmissionProofRecord]] = {}
+    legacy: dict[tuple[str, str], set[str]] = {}
     for record in records:
-        if getattr(record, "pr_head_sha", None) != head:
-            continue
-        if (
-            isinstance(record, WriteIntentRecord)
-            and (record.operation_id, record.payload_sha256, record.writer_epoch)
-            not in completed
+        if isinstance(record, WriteIntentRecord):
+            key = record.operation_id, record.writer_epoch
+            if key in intents:
+                refuse("uncertain_review_effect")
+            intents[key] = record
+        elif isinstance(record, CompletionReceiptRecord):
+            key = record.operation_id, record.writer_epoch
+            if key in receipts:
+                refuse("uncertain_review_effect")
+            receipts[key] = record.payload_sha256
+        elif isinstance(record, NonSubmissionProofRecord):
+            proofs.setdefault(record.operation_id, []).append(record)
+        elif isinstance(record, OwnerMarkerRecord):
+            host, app_id, _, repo_id, pr = parse_v6_slot_key(record.slot_key)
+            if record.generation in owners or (host, app_id, repo_id, pr) != (
+                "github.com",
+                app.app_id,
+                scope.repository_id,
+                scope.pull_request,
+            ):
+                refuse("uncertain_review_effect")
+            owners[record.generation] = record
+        elif isinstance(record, UnresolvedResultRecord):
+            if canonical_sha256(record.findings_payload) == record.payload_sha256:
+                legacy.setdefault(
+                    (record.operation_id, record.payload_sha256), set()
+                ).add(record.pr_head_sha)
+
+    # v6 receipts do not carry a head. Never use a shortened operation ID
+    # as head evidence or let a receipt resolve several candidate intents.
+    if receipts.keys() - intents.keys():
+        refuse("uncertain_review_effect")
+    for key, intent in intents.items():
+        if not intent.operation_id.startswith(
+            f"v6:{scope.repository_id}:{scope.pull_request}:"
         ):
             refuse("uncertain_review_effect")
+        if intent.generation is None:
+            heads = legacy.get((intent.operation_id, intent.payload_sha256))
+            if heads != {intent.pr_head_sha}:
+                refuse("uncertain_review_effect")
+        else:
+            owner = owners.get(intent.generation)
+            if (
+                owner is None
+                or owner.lease_epoch != intent.writer_epoch
+                or owner.pr_head_sha != intent.pr_head_sha
+            ):
+                refuse("uncertain_review_effect")
+            # Checks and detail comments have their own operations under
+            # the review's lease. The proof still names this exact operation.
+            if _proved_unsubmitted(
+                proofs.get(intent.operation_id, ()), intent, owner.slot_key
+            ):
+                if key in receipts:
+                    refuse("uncertain_review_effect")
+                continue
+        if receipts.get(key) != intent.payload_sha256:
+            refuse("uncertain_review_effect")
+
+
+def _guard_writer(
+    records: Sequence[V6LedgerRecord], scope: RepairScope, app: ReviewApp, now: int
+) -> None:
+    _settled_writes(records, scope, app)
+    for record in records:
+        if getattr(record, "pr_head_sha", None) != scope.head_sha:
+            continue
         if (
             isinstance(record, DurableHoldRecord)
             and record.resolved_by_record_id is None
@@ -195,7 +262,7 @@ def prove_finding(
                 extract_v6_record_markers(body, strict=True)
         entries = _extract_verified_records(comments, **expected)
         records = [r for _, _, r in entries]
-        _guard_writer(records, scope.head_sha, now)
+        _guard_writer(records, scope, app, now)
         state = load_v6_maintainer_state(comments, head_sha=scope.head_sha, **expected)
         if state.paused:
             refuse("review_paused")

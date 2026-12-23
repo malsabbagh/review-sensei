@@ -669,6 +669,7 @@ def run_doctor(
     opener: Callable[..., Any] = urlopen,
     session_ledger: Path | str | None = None,
     pull_request: int | None = None,
+    include_session: bool = False,
 ) -> dict[str, Any]:
     """Return bounded, side-effect-free installation diagnostics.
 
@@ -696,8 +697,12 @@ def run_doctor(
     ``session_ledger`` reports the issue #136 C3 durable session record when a
     local ledger path is supplied or ``REVIEWSENSEI_SESSION_LEDGER`` is set.
     Missing, expired, or tampered state is explicit. Doctor never writes.
-    Operator modes also report C4 verification scope and C5 automation
-    admission. Without a ledger, operator modes cannot enforce round budgets.
+    By default, ``run_doctor`` checks local workstation readiness and exits
+    ``0`` when configured checks pass. Pass ``include_session=True`` (CLI
+    ``--session`` / ``--ci``) or configure a session ledger to evaluate C5
+    ``automation-admission``; without a ready ledger, that check reports
+    ``status=action`` and exits ``2``.
+    Operator modes always report C4 verification scope.
     ``legacy`` stays unscoped. After a completed initial review the next pass
     is verification over existing concerns plus changed and related paths.
     """
@@ -815,6 +820,7 @@ def run_doctor(
     if (
         review_convergence is not None
         and review_convergence.mode in OPERATOR_REVIEW_MODES
+        and (include_session or session_check is not None)
     ):
         if session_check is None:
             checks.append(

@@ -36,46 +36,41 @@
 <main id="main">
   <section class="page-hero">
     <div class="container">
-      <div class="kicker">Trust boundaries</div>
-      <h1>Security &amp; data flow</h1>
-      <p class="lede">ReviewSensei is an open-source review engine you run in your own GitHub Actions environment or locally. This page explains what crosses each boundary, what may persist, and what the project does <em>not</em> guarantee about model quality or provider retention.</p>
-      <p class="callout" style="margin-top:20px"><strong>Alpha software.</strong> Capabilities, defaults, and distribution channels evolve. Treat public examples as illustrative unless they link to retained evaluation or live-run evidence.</p>
+      <div class="kicker">Layered verification &amp; trust boundaries</div>
+      <h1>Security &amp; guarantees</h1>
+      <p class="lede">ReviewSensei treats LLM output as untrusted candidate data that must pass deterministic gates before publication. Passing an outer structural gate never implies an inner semantic guarantee.</p>
+      <p class="callout" style="margin-top:20px"><strong>Guarantees &amp; Non-Goals.</strong> The core engine enforces versioned schema validation, canonical diff-line bounds, optional snapshot evidence checks, and explicit coverage/approval gating, and does not persist raw prompts or raw provider responses. It does not guarantee formal absence of bugs or third-party provider retention policies.</p>
     </div>
   </section>
 
   <section class="section">
     <div class="container">
-      <h2>What ReviewSensei validates</h2>
-      <p>These are separate layers. A finding passing one layer is not proof of another.</p>
+      <h2>Layered Verification &amp; Explicit Non-Guarantees</h2>
+      <p>Each layer enforces a distinct deterministic contract. A passing outer check never proves an inner semantic property.</p>
       <table class="data-table">
         <thead>
-          <tr><th>Layer</th><th>What it means</th><th>What it does <em>not</em> prove</th></tr>
+          <tr><th>Verification Layer</th><th>What ReviewSensei Enforces</th><th>Explicit Non-Guarantee (What Remains Yours)</th></tr>
         </thead>
         <tbody>
           <tr>
-            <td><strong>JSON / schema validation</strong></td>
-            <td>Provider output conforms to the versioned review-result contract.</td>
-            <td>That a reported defect exists in your code.</td>
+            <td><strong>1. Schema Contract</strong></td>
+            <td>Schema validation ensures output conforms to the versioned <code>review-result.schema.json</code> contract.</td>
+            <td>Does not prove a reported defect exists in runtime behavior.</td>
           </tr>
           <tr>
-            <td><strong>Diff / location validation</strong></td>
-            <td>Inline comments target paths and lines present in the supplied diff.</td>
-            <td>That coverage is complete or that omitted files are safe.</td>
+            <td><strong>2. Diff &amp; Location Bounds</strong></td>
+            <td>Inline comments map strictly to paths and line ranges inside the reviewed diff.</td>
+            <td>Does not guarantee full-repository safety outside touched hunks.</td>
           </tr>
           <tr>
-            <td><strong>Deterministic evidence checks</strong></td>
-            <td>The <code>evidence_policy</code> on a result names the publication gate. <code>legacy</code> is the default and publishes single-pass comments unchanged. Under <code>confirmed</code>, only candidates whose evidence exists in the exact reviewed snapshot are publishable, and incomplete verification downgrades the result to <code>partial</code>.</td>
-            <td>That every finding was independently verified. <code>legacy</code> is still the default, so a result without <code>evidence_policy: "confirmed"</code> ran no candidate verification — and a second model's agreement is never treated as proof.</td>
+            <td><strong>3. Candidate Evidence Gate (<code>ADR 0039</code>)</strong></td>
+            <td>Under <code>evidence_policy: confirmed</code>, findings require verifiable snapshot evidence; incomplete verification downgrades <code>review_status</code> to <code>partial</code>. (<code>legacy</code> remains the default and publishes single-pass findings.)</td>
+            <td>Multi-model agreement is never treated as formal proof of defect presence or absence.</td>
           </tr>
           <tr>
-            <td><strong>Model evaluation</strong></td>
-            <td>Live promotion records bind specific model/policy/distribution combinations to retained evaluation evidence.</td>
-            <td>Broad model superiority or absence of security issues.</td>
-          </tr>
-          <tr>
-            <td><strong>Approval eligibility</strong></td>
-            <td>Automatic approval or request-changes requires completeness, current head, resolved threads, and promotion gates where applicable.</td>
-            <td>That a clean approval means no bugs remain.</td>
+            <td><strong>4. Coverage &amp; Approval Gate (<code>ADR 0044</code>)</strong></td>
+            <td>Approval eligibility requires <code>fully_reviewed: true</code>, matching head SHA, zero unresolved blocking findings, and active promotion gates where applicable.</td>
+            <td>A clean review approval is a bounded check, not a formal proof that zero bugs remain.</td>
           </tr>
         </tbody>
       </table>
@@ -84,18 +79,18 @@
 
   <section class="section">
     <div class="container">
-      <h2>Execution vs inference</h2>
+      <h2>Trust Boundary Architecture</h2>
       <div class="content-block">
-        <h3>Where review logic runs</h3>
-        <p>ReviewSensei executes in <strong>your</strong> GitHub Actions runner, self-hosted runner, or local CLI environment. The open-source engine prepares bounded prompts, validates responses, and produces review artifacts.</p>
+        <h3>Review Engine (Your Runner / Workstation)</h3>
+        <p>Builds bounded prompts, enforces schemas, and computes finding fingerprints. Persists zero raw prompts or raw model responses.</p>
       </div>
       <div class="content-block">
-        <h3>Where model inference runs</h3>
-        <p>Inference runs at the endpoint you configure. Local Ollama keeps payloads on your machine. Ollama Cloud and other remote endpoints receive the selected diff, metadata, and trusted context. <strong>A local CLI configured for a remote service still sends review payloads to that service.</strong></p>
+        <h3>Token Broker (GitHub App / Cloudflare)</h3>
+        <p>Issues short-lived, capability-scoped GitHub tokens via OIDC. Never receives model API keys or inference payloads.</p>
       </div>
       <div class="content-block">
-        <h3>GitHub App / Cloudflare broker</h3>
-        <p>The optional setup App and token broker issue scoped GitHub capability tokens. The broker is <strong>not</strong> the review or inference service. It does not receive model credentials or full review payloads for inference.</p>
+        <h3>Inference Endpoint (Local Ollama or Configured Provider)</h3>
+        <p>Receives only the bounded diff and approved path-scoped context. When running local Ollama, zero code leaves your machine. <strong>A local CLI configured for a remote service still sends review payloads to that service.</strong></p>
       </div>
     </div>
   </section>
@@ -144,6 +139,7 @@
       <h2>Canonical documentation</h2>
       <p>For implementation detail, credential handling, and workflow-specific egress policy, use the repository docs:</p>
       <ul>
+        <li><a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/security-and-guarantees.md" style="color:var(--red-soft);font-weight:700">Security &amp; guarantees</a></li>
         <li><a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/data-handling.md" style="color:var(--red-soft);font-weight:700">Data handling</a></li>
         <li><a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/github-app-auth.md" style="color:var(--red-soft);font-weight:700">GitHub App authentication</a></li>
         <li><a href="https://github.com/malsabbagh/review-sensei/blob/main/SECURITY.md" style="color:var(--red-soft);font-weight:700">Security policy &amp; reporting</a></li>
