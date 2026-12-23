@@ -2,8 +2,14 @@
 
 ## Unreleased
 
+## 0.9.7 - 2026-12-23
+
 - Keep `local-reviewsensei` review-only by default, keep `github-reviewsensei` triage read-only, add self-contained skill docs/fixtures and `docs/skills.md`, and update `AGENTS.md` to refer to Code Sensei (#785, #786).
 - Paginate `migrate-reviewsensei-v6` owner discovery across all visible pages, fail closed on incomplete or conflicting discovery, require a strictly validated `--from-preview` for every `--apply` path (binding `repo_id`, default branch, caller hash, and replacement hash), reconcile human and JSON summaries, and make the skill folder self-contained with safe POSIX `/bin/sh` install/update/remove snippets (Refs #787).
+
+## review-sensei-github 0.3.42 - 2026-12-23
+
+- Pin `review-sensei==0.9.7`.
 
 ## 0.9.6 - 2026-12-21
 
