@@ -1182,11 +1182,22 @@ def read_event_payload(path: Path) -> dict[str, Any]:
             data = source.read(1024 * 1024 + 1)
         if len(data) > 1024 * 1024:
             raise OSError
-        return _object(json.loads(data, object_pairs_hook=unique_object))
+        payload = _object(json.loads(data, object_pairs_hook=unique_object))
     except OSError:
         raise refuse("v6_event_unavailable_or_oversized") from None
     except (ValueError, RecursionError):
         raise refuse("v6_event_binding_invalid") from None
+    # A PR edit can carry a prior description in the same changes field.
+    if "comment" not in payload:
+        return payload
+    # Bound both spellings before scanning an edited comment for commands.
+    changes = payload.get("changes")
+    previous = changes.get("body") if isinstance(changes, dict) else None
+    for item, name in ((payload.get("comment"), "body"), (previous, "from")):
+        text = item.get(name) if isinstance(item, dict) else None
+        if isinstance(text, str) and len(text) > 65_536:
+            raise refuse("v6_event_unavailable_or_oversized")
+    return payload
 
 
 def read_workflow_event(

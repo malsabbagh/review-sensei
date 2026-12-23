@@ -306,10 +306,20 @@ def route_autofix(
 ) -> bool:
     if not reserved(payload):
         return False
-    result = _dispatch(
-        payload, env, {"propose": propose, "apply": apply, "direct": direct}
-    )
-    with Path(env["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+    # Establish an output channel before a handler can claim the operation.
+    try:
+        target = env.get("GITHUB_OUTPUT")
+        if not target:
+            raise ValueError
+        stream = Path(target).open("a", encoding="utf-8")
+    except (OSError, ValueError):
+        raise ReviewInputError(
+            "autofix_invalid_command", diagnostic="autofix_invalid_command"
+        ) from None
+    with stream as output:
+        result = _dispatch(
+            payload, env, {"propose": propose, "apply": apply, "direct": direct}
+        )
         print("enabled=false\ncredential=\nrunner_kind=\nartifacts=none", file=output)
         print("autofix_state=" + result.state, file=output)
         print("autofix_reason=" + (result.reason or ""), file=output)

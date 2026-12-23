@@ -67,7 +67,11 @@ The disabled and malformed routes do not read it. They return `enabled=false`,
 empty provider credential and runner selections, and `artifacts=none`. Direct
 `v6-run` and `v6-pilot-run` invocation refuses reserved input. On Actions
 comment events the explicit event path must match `GITHUB_EVENT_PATH`.
-Missing or unreadable comments stop the pilot before token access.
+Both direct CLI aliases also require a readable event file for comment
+events outside Actions. Missing or unreadable comments stop the pilot before
+token access. The planner limits the whole event to 1 MiB and each current
+or previous comment body to 65,536 characters. A reserved command needs an
+open Actions output file before its handler can run.
 
 ## Results and recovery
 
@@ -80,8 +84,11 @@ disposition, approval or branch update. A preview never proves CI or native
 approval.
 
 An uncertain handler outcome is held. Keep the signed intent even when a
-reply is lost. Recovery reads the original proposal or runs verification
-in read-only mode. An intent alone cannot authorize a private export.
+reply is lost. If authorization stops before both the signed admission and
+its matching receipt are retained, the operation stays held. Investigate
+the original controller. Never delete an intent to retry. Recovery reads
+the original proposal or runs verification in read-only mode. An intent
+alone cannot authorize a private export.
 Reconcile the original controller's receipt and operation. Preserve retained
 state and any unrelated review. To disable an enrollment, remove the corresponding
 handler and turn off the trusted policy while keeping the namespace guard.

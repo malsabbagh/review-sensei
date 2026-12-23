@@ -4278,15 +4278,16 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
 
     event_path = options.workflow_event_path
     actions_name = os.environ.get("GITHUB_EVENT_NAME")
-    if os.environ.get("GITHUB_ACTIONS") == "true" and (
-        actions_name in COMMENT_EVENTS or options.event in COMMENT_EVENTS
-    ):
+    if actions_name in COMMENT_EVENTS or options.event in COMMENT_EVENTS:
+        actions = os.environ.get("GITHUB_ACTIONS") == "true"
         actions_event = os.environ.get("GITHUB_EVENT_PATH")
-        if not actions_event or event_path is None or Path(actions_event) != event_path:
+        if actions and (
+            not actions_event or event_path is None or Path(actions_event) != event_path
+        ):
             raise ReviewInputError("v6_actions_context_mismatch")
         # A missing or ambiguous comment cannot establish a non-autofix route.
         try:
-            payload = read_event_payload(event_path)
+            payload = read_event_payload(event_path) if event_path is not None else {}
         except ReviewInputError:
             payload = {}
         comment = payload.get("comment")
@@ -4295,7 +4296,7 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
                 "v6_autofix_reserved", diagnostic="v6_autofix_reserved"
             )
         refuse_reserved(payload)
-        if actions_name != options.event:
+        if actions and actions_name != options.event:
             raise ReviewInputError("v6_actions_context_mismatch")
     elif event_path is not None and event_path.is_file():
         refuse_reserved(read_event_payload(event_path))

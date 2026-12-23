@@ -2,6 +2,7 @@
 
 import sys
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +12,7 @@ from test_autofix_cli import inspect, invoke, propose
 from test_autofix_contract import arguments
 from test_autofix_enrollment import Controls
 from test_autofix_preview import PATCH, CodeLedger
+from test_v6_autofix_ingress import NoSecrets, hosted_event
 
 from review_sensei.autofix import private
 from review_sensei.autofix.admission import CodeIdentity
@@ -167,6 +169,77 @@ def test_synthetic_controller_cannot_activate_a_live_route(case):
     ]:
         with pytest.raises(ReviewInputError, match="host_unqualified"):
             hosted.controller(changed)
+
+
+@pytest.mark.parametrize("operator", [True, False])
+def test_fixture_flag_cannot_route_an_operator_or_local_enrollment(
+    case, monkeypatch, operator
+):
+    box, command, ledger, binding = case
+    if operator:
+        home = box.root.parent / "unused-home"
+        home.mkdir(mode=0o700)
+        box.doc.update(qualification="operator", fixture_sha256=None)
+        box.doc["grant"].update(
+            authentication="existing-native-account", inference="remote"
+        )
+        box.doc["code"]["home"] = str(home)
+    else:
+        box.doc["grant"]["execution"] = "local"
+    box.save()
+    en = box.load()
+    # Keep the controller record valid so only the enrolled route can refuse.
+    marker = box.root / "host.json"
+    marker.unlink()
+    private.record(marker, en.key, binding | {"control_sha256": en.control_sha256})
+    _, env = hosted_event(
+        box.root.parent,
+        repository=command.repository,
+        repository_id=command.repository_id,
+        pull_request=command.pull_request,
+        actor_login=command.actor_login,
+        actor_id=command.actor_id,
+        comment_id=command.comment_id,
+        created_at=command.created_at,
+        body=command.body,
+    )
+    monkeypatch.setattr(hosted, "os", SimpleNamespace(environ=NoSecrets(env)))
+    monkeypatch.setattr(
+        hosted.Enrollment, "reader", lambda *_: pytest.fail("reader opened")
+    )
+    hosted.plan_hosted(box.root, fixture=True)
+    output = Path(env["GITHUB_OUTPUT"]).read_text()
+    assert (
+        "autofix_state=refused" in output
+        and "autofix_reason=route_unavailable" in output
+    )
+    assert (
+        not box.commands
+        and not ledger.calls
+        and not (box.root / "source.json").exists()
+    )
+
+
+@pytest.mark.parametrize("phase", ["propose", "verify"])
+def test_unconfirmed_dispatch_stays_held_without_a_second_attempt(
+    case, monkeypatch, phase
+):
+    box, command, ledger, _ = case
+    original = hosted.HostRuntime.invoke
+    attempts = []
+
+    def lose_response(runtime, action, **kwargs):
+        if action == phase and not kwargs.get("read_only"):
+            attempts.append(action)
+            raise ReviewInputError("autofix_code_command_unconfirmed")
+        return original(runtime, action, **kwargs)
+
+    monkeypatch.setattr(hosted.HostRuntime, "invoke", lose_response)
+    for _ in range(2):
+        result = hosted.handle(box.root, command)
+        assert result.state == "held" and result.reason == "ownership_uncertain"
+    assert attempts == [phase]
+    assert ledger.calls[-1] == ("read" if phase == "propose" else "verify-only")
 
 
 @pytest.mark.parametrize(

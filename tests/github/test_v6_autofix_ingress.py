@@ -265,6 +265,8 @@ class HostedAutofixIngressTest(unittest.TestCase):
             "@reviewsensei auto-fix RS-12ABCD",
             "@reviewsensei aut\u200bofix propose RS-12ABCD",
             PROPOSE.upper(),
+            PROPOSE.replace(" propose ", "\u2003propose\u2003"),
+            PROPOSE.replace(" propose ", "  propose "),
             PROPOSE.replace(" ", "\u2003"),
             PROPOSE.replace(" ", "\t"),
             PROPOSE.replace(" ", "\u200b"),
@@ -277,7 +279,7 @@ class HostedAutofixIngressTest(unittest.TestCase):
             "@sensei review remaining\n" + PROPOSE,
             "> " + PROPOSE,
             "```\n" + PROPOSE + "\n```",
-            "x" * 65500 + PROPOSE,
+            "x" * (65_536 - len(PROPOSE)) + PROPOSE,
             PROPOSE[:-1],
             PROPOSE[:-6] + "e" * 65,
             PROPOSE[:-6] + "１２ABCD",
@@ -460,6 +462,74 @@ class HostedAutofixIngressTest(unittest.TestCase):
                 ReviewInputError, "v6_actions_context_mismatch"
             ):
                 v6_pilot_runner.run_v6_pilot_cli(pilot_args(self.env)[:-2])
+
+    def test_direct_comment_cli_needs_a_readable_comment_before_token_access(self):
+        self.env.pop("GITHUB_ACTIONS")
+        self.env.pop("GITHUB_EVENT_NAME")
+        self.env["HEAD_SHA"] = "a" * 40
+        for event in ("issue_comment", "pull_request_review_comment"):
+            self.env["EVENT_KIND"] = event
+            args = pilot_args(self.env)
+            direct = args[: args.index("--analyze-fresh-pr")]
+            for alias in ("v6-run", "v6-pilot-run"):
+                for command in (direct, [*args[:-1], str(self.root / "missing")], args):
+                    with (
+                        self.subTest(alias=alias, event=event, command=command),
+                        self.blocked(),
+                    ):
+                        stream = io.StringIO()
+                        with redirect_stdout(stream), redirect_stderr(stream):
+                            self.assertEqual(cli.main([alias, *command]), 1)
+                        self.assertEqual(
+                            stream.getvalue(), "review-sensei: v6_autofix_reserved\n"
+                        )
+
+    def test_reserved_route_needs_writable_output_before_dispatch(self):
+        handler = Mock(return_value=READY)
+        for output in (None, "", str(self.root), str(self.root / "absent" / "file")):
+            with self.subTest(output=output), self.blocked(), patch.dict(self.env):
+                if output is None:
+                    self.env.pop("GITHUB_OUTPUT")
+                else:
+                    self.env["GITHUB_OUTPUT"] = output
+                with self.assertRaisesRegex(
+                    ReviewInputError, "autofix_invalid_command"
+                ):
+                    v6_workflow_event.plan_workflow(autofix_handler=handler)
+                handler.assert_not_called()
+                self.assertFalse(self.summary.exists())
+
+    def test_comment_limit_preserves_other_event_fields_and_exact_boundary(self):
+        for payload in (
+            {"comment": {"body": "x" * 65_536}},
+            {"comment": {"body": "ok"}, "changes": {"body": {"from": "x" * 65_536}}},
+            {
+                "pull_request": {"number": 12},
+                "changes": {"body": {"from": "x" * 65_537}},
+            },
+        ):
+            self.path.write_text(json.dumps(payload), encoding="utf-8")
+            self.assertEqual(v6_workflow_event.read_event_payload(self.path), payload)
+
+    def test_oversized_current_and_previous_comments_stop_before_scanning(self):
+        handler = Mock(return_value=READY)
+        for previous in (False, True):
+            with self.subTest(previous=previous), self.blocked():
+                large = "x" * 65_537
+                payload = {"comment": {"body": large}}
+                if previous:
+                    payload = {
+                        "comment": {"body": PROPOSE},
+                        "changes": {"body": {"from": large}},
+                    }
+                self.path.write_text(json.dumps(payload), encoding="utf-8")
+                with self.assertRaisesRegex(
+                    ReviewInputError, "v6_event_unavailable_or_oversized"
+                ):
+                    v6_workflow_event.plan_workflow(autofix_handler=handler)
+                with self.assertRaisesRegex(ReviewInputError, "v6_autofix_reserved"):
+                    v6_pilot_runner.run_v6_pilot_cli(pilot_args(self.env))
+                handler.assert_not_called()
 
     def test_pilot_requires_the_bound_readable_actions_comment_before_tokens(self):
         for name in ("issue_comment", "pull_request_review_comment"):
