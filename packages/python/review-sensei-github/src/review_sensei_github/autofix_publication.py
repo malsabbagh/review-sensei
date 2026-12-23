@@ -110,7 +110,7 @@ class Attempt:
 
 
 def retained(
-    root: Path, *, expected: str, head: str | None, trigger: str | None
+    root: Path, *, expected: str | None, head: str | None, trigger: str | None
 ) -> Attempt | None:
     folder = root / "publication"
     witness = root / ".confirmation"
@@ -131,8 +131,9 @@ def retained(
         refuse("publisher_history_changed")
     auth = attempt.authorization["body"]
     if (
-        expected != attempt.proposal["proposal_digest"]
-        or auth["proposal_digest"] != expected
+        (expected is None and trigger is None)
+        or (expected is not None and expected != attempt.proposal["proposal_digest"])
+        or auth["proposal_digest"] != attempt.proposal["proposal_digest"]
         or head is not None
         and auth["expected_head_sha"] != head
         or trigger is not None

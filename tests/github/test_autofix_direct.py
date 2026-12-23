@@ -1,0 +1,193 @@
+"""Exercise delegated workflow ingress against the same preview and publication stores."""
+
+from __future__ import annotations
+
+import sys
+from dataclasses import replace
+from datetime import UTC, datetime
+
+import pytest
+from review_sensei_github import autofix_hosted as hosted
+from review_sensei_github.autofix_direct import handle_direct
+from test_autofix_apply import ready, setup_case
+from test_autofix_cli import invoke
+from test_autofix_delegation_control import install_synthetic_delegation
+from test_autofix_preview import NOW, stop_at
+
+from review_sensei.autofix import private
+from review_sensei.autofix.contract import digest
+from review_sensei.errors import ReviewInputError
+from tests.support import autofix_publisher_fixture as peer
+
+pytestmark = pytest.mark.skipif(
+    sys.platform not in ("linux", "darwin"), reason="POSIX operator store"
+)
+
+
+@pytest.fixture
+def box(tmp_path, monkeypatch, capsys):
+    return setup_case(tmp_path.resolve(), monkeypatch, capsys, remote=True, direct=True)
+
+
+def enroll(box):
+    install_synthetic_delegation(
+        box.root,
+        enrollment=box.owner,
+        actor_id=box.command.actor_id,
+        key=b"d" * 32,
+        now=NOW,
+    )
+
+
+def prepare(box):
+    enroll(box)
+    outcome = handle_direct(box.root, box.command)
+    assert outcome.state == "held" and outcome.reason == "publisher_not_ready"
+    assert outcome.proposal_digest and not box.calls
+    box.selected = box.observe[-1] = box.apply[-2] = outcome.proposal_digest
+    return ready(box)
+
+
+def test_one_human_command_one_submission_one_publication_then_read_only(box, capsys):
+    authorization = prepare(box)
+    request = box.ledger.request
+    auth = authorization["body"]
+    delegation = private.reopen(box.root / "delegated.json", box.owner.proposal_key)
+    assert delegation["body"]["request"] == request
+    assert auth["delegation_sha256"] == digest(delegation)
+    assert auth["source_kind"] == "delegated_issue_comment"
+    assert auth["source_id"] == request["source_id"] == box.command.comment_id
+    assert auth["confirmed_at"] == NOW - 1 and "previewed_at" not in auth
+    assert invoke(capsys, box.apply, status=2)["state"] == "held"
+    assert not box.calls
+    report = handle_direct(box.root, box.command)
+    assert report.state == "confirmed" and report.commit_sha == peer.COMMIT
+    assert report.reason == "fresh_gates_pending"
+    private.create(box.root / "delegation/disabled", b"")
+    assert handle_direct(box.root, box.command) == report
+    assert invoke(capsys, box.observe)["commit_sha"] == peer.COMMIT
+    assert box.calls == ["apply", "read", "read"]
+    assert box.ledger.effects == ["baseline", "propose", "verify"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(actor_id=100),
+        dict(comment_id=806),
+        dict(identifier="RS-AAAAAA"),
+        dict(action="propose"),
+    ],
+)
+def test_another_command_cannot_rebind_or_observe_the_held_attempt(box, change):
+    prepare(box)
+    with pytest.raises(ReviewInputError):
+        handle_direct(box.root, replace(box.command, **change))
+    assert not box.calls and box.ledger.effects.count("propose") == 1
+
+
+@pytest.mark.parametrize("offset", [-6, -5, 1])
+def test_comment_must_follow_opt_in(box, offset):
+    enroll(box)
+    stamp = datetime.fromtimestamp(NOW + offset, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with pytest.raises(ReviewInputError, match="delegation_ineligible"):
+        handle_direct(box.root, replace(box.command, created_at=stamp))
+    assert not box.ledger.calls and not (box.root / "source.json").exists()
+
+
+def test_no_grant_or_wrong_actor_cannot_claim_the_subject(box):
+    with pytest.raises(ReviewInputError):
+        handle_direct(box.root, box.command)
+    enroll(box)
+    with pytest.raises(ReviewInputError):
+        handle_direct(box.root, replace(box.command, actor_id=88))
+    assert not box.ledger.calls and not (box.root / "source.json").exists()
+
+
+def test_direct_requires_an_issue_comment_and_apply_mode(box):
+    with pytest.raises(ReviewInputError):
+        box.history.admit(action="direct")
+    with pytest.raises(ReviewInputError):
+        box.history.admit(action="propose", hosted=True)
+    with pytest.raises(ReviewInputError):
+        box.history.admit(
+            action="direct",
+            hosted=True,
+            scope=replace(box.history.scope, mode="explicit"),
+        )
+    assert not box.ledger.calls
+
+
+@pytest.mark.parametrize("phase", ["baseline", "propose", "verify", "export"])
+def test_disable_during_generation_stops_the_next_effect(box, monkeypatch, phase):
+    enroll(box)
+    previous = box.ledger.invoke
+
+    def run(*args, **kwargs):
+        assert (box.root / "delegated.json").is_file()
+        output = previous(*args, **kwargs)
+        if box.ledger.calls[-1] == phase:
+            private.create(box.root / "delegation/disabled", b"")
+        return output
+
+    monkeypatch.setattr(box.ledger, "invoke", run)
+    with pytest.raises(ReviewInputError):
+        handle_direct(box.root, box.command)
+    assert box.ledger.calls[-1] == phase
+    assert not box.calls and not (box.root / ".publication-attempt").exists()
+
+
+@pytest.mark.parametrize(
+    "file", ["delegated.json", "delegation/owner-opt-in.json", "publisher/control.json"]
+)
+def test_lost_proof_cannot_create_a_new_delegation_or_dispatch(box, file):
+    prepare(box)
+    (box.root / file).unlink()
+    with pytest.raises((OSError, ReviewInputError)):
+        handle_direct(box.root, box.command)
+    assert not box.calls and box.ledger.effects.count("propose") == 1
+
+
+@pytest.mark.parametrize(
+    "phase,reason,outcome",
+    [
+        ("baseline", "disputed", "disputed"),
+        ("propose", "needs_planning", "needs_planning"),
+        ("verify", "failed", "unverified"),
+    ],
+)
+def test_failure_or_dispute_has_no_publication(box, phase, reason, outcome):
+    enroll(box)
+    stop_at(box.ledger, phase, reason)
+    first = handle_direct(box.root, box.command)
+    assert first.state == outcome
+    assert handle_direct(box.root, box.command) == first
+    assert not box.calls and not (box.root / "publication").exists()
+    assert box.ledger.effects.count("propose") == (phase != "baseline")
+
+
+def test_an_uncertain_implementation_is_read_and_never_resubmitted(box):
+    enroll(box)
+    box.ledger.interrupt = "propose"
+    with pytest.raises(TimeoutError):
+        handle_direct(box.root, box.command)
+    assert handle_direct(box.root, box.command).reason == "publisher_not_ready"
+    assert box.ledger.effects.count("propose") == 1 and "read" in box.ledger.calls
+    assert not box.calls
+
+
+def test_lost_publication_reply_cannot_repeat_the_send(box):
+    prepare(box)
+    box.lose = True
+    with pytest.raises(ReviewInputError):
+        handle_direct(box.root, box.command)
+    private.create(box.root / "delegation/disabled", b"")
+    assert handle_direct(box.root, box.command).commit_sha == peer.COMMIT
+    assert box.calls == ["apply", "read"]
+    assert box.ledger.effects.count("propose") == 1
+
+
+def test_a_propose_only_delivery_never_selects_the_delegated_path(box):
+    enroll(box)
+    assert hosted.handle(box.root, box.command).state == "refused"
+    assert not box.calls and not box.ledger.calls

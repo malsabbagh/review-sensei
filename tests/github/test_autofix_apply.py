@@ -34,11 +34,19 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def setup_case(base, monkeypatch, capsys, *, remote=False):
+def setup_case(base, monkeypatch, capsys, *, remote=False, direct=False):
     box = Controls(base, monkeypatch)
-    policy = CONFIG.replace(b"mode: propose", b"mode: explicit")
+    mode = "apply" if direct else "explicit"
+    policy = CONFIG.replace(b"mode: propose", b"mode: " + mode.encode())
     gh = box.history = History(oracle=box.history.scope.oracle_sha256, policy=policy)
-    gh.scope = replace(gh.scope, mode="explicit")
+    gh.scope = replace(gh.scope, mode=mode)
+    if direct:
+        assert remote
+        stamp = datetime.fromtimestamp(NOW - 1, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        gh.comment.update(
+            body="@reviewsensei autofix " + gh.label, created_at=stamp, updated_at=stamp
+        )
+        gh.source = replace(gh.source, body=gh.comment["body"], created_at=stamp)
     box.doc["scope"] = asdict(gh.scope) | {"reads": []}
     box.write("policy.yml", policy)
     fixture = canonical(gh.routes)
@@ -61,7 +69,9 @@ def setup_case(base, monkeypatch, capsys, *, remote=False):
         facts[phase]["oracle_sha256"] = gh.scope.oracle_sha256
     identity = CodeIdentity("codex", "synthetic-model", en.grant.configuration_sha256)
     box.ledger = CodeLedger(
-        gh.admit(hosted=remote), SimpleNamespace(identity=identity), facts
+        gh.admit(hosted=remote, action="direct" if direct else "propose"),
+        SimpleNamespace(identity=identity),
+        facts,
     )
     publisher = base / "separate-state"
     publisher.mkdir(mode=0o700)
@@ -102,12 +112,16 @@ def setup_case(base, monkeypatch, capsys, *, remote=False):
             "human",
             805,
             gh.source.created_at,
-            "propose",
+            "direct" if direct else "propose",
             gh.label,
         )
-        result = hosted.handle(box.root, command)
-        assert result.state == "preview_ready"
-        selected = result.proposal_digest
+        if direct:
+            box.command = command
+            selected = None
+        else:
+            result = hosted.handle(box.root, command)
+            assert result.state == "preview_ready"
+            selected = result.proposal_digest
     else:
         selected = invoke(capsys, propose(box))["proposal_digest"]
     box.selected = selected

@@ -69,7 +69,11 @@ def original(en: Enrollment) -> HostedAutofixCommand:
 
 
 def hosted_session(
-    en: Enrollment, *, head: str, event: HostedAutofixCommand | None = None
+    en: Enrollment,
+    *,
+    head: str,
+    event: HostedAutofixCommand | None = None,
+    action: str = "propose",
 ) -> Session:
     """Retain only the canonical command fields after current admission.
 
@@ -77,7 +81,12 @@ def hosted_session(
     new binding. The operator holds the same subject lock in both paths.
     """
     command = event if event is not None else original(en)
-    source = source_for(en, command, "propose")
+    if event is None and command.action == "direct":
+        # Inspection reads the original bound subject without granting delegation.
+        action = "direct"
+    if action not in ("propose", "direct"):
+        refuse("invalid_command")
+    source = source_for(en, command, action)
     hosted = controller(en)
     session = en.session(
         pr=f"{command.repository}#{command.pull_request}",
@@ -85,6 +94,7 @@ def hosted_session(
         label=command.identifier,
         source=source,
         runtime=hosted,
+        action=action,
     )
     saved = en.root / "source.json"
     if not private.exists(saved):
@@ -185,10 +195,12 @@ def plan_hosted(root: Path) -> None:
     if not reserved(read_event_payload(Path(os.environ["GITHUB_EVENT_PATH"]))):
         refuse("invalid_command")
     from .autofix_apply import handle_apply
+    from .autofix_direct import handle_direct
 
     plan_workflow(
         autofix_handler=partial(handle, root),
         autofix_apply_handler=partial(handle_apply, root),
+        autofix_direct_handler=partial(handle_direct, root),
     )
 
 

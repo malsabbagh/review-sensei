@@ -9,6 +9,7 @@ import runpy
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import asdict, replace
 from importlib.metadata import version
 from pathlib import Path
@@ -60,7 +61,7 @@ def artifacts():
     return p
 
 
-def setup(temp, args, *, hosted=False, mode="propose", dispute=False):
+def setup(temp, args, *, hosted=False, mode="propose", dispute=False, direct=False):
     root = temp / "review"
     root.mkdir(mode=0o700)
     (root / "records").mkdir(mode=0o700)
@@ -83,6 +84,13 @@ def setup(temp, args, *, hosted=False, mode="propose", dispute=False):
         policy=policy,
     )
     gh.scope = replace(gh.scope, mode=mode, expires_at=d["expires_at"])
+    if direct:
+        assert hosted and mode == "apply"
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        gh.comment.update(
+            body="@reviewsensei autofix " + gh.label, created_at=stamp, updated_at=stamp
+        )
+        gh.source = replace(gh.source, body=gh.comment["body"], created_at=stamp)
     fixture = canonical(gh.routes)
     reviews = args.review_wheel
     github = args.github_wheel

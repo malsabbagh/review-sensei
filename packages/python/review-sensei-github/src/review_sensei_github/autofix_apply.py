@@ -20,6 +20,26 @@ from .autofix_publisher_control import load_publisher
 from .v6_autofix_ingress import HostedAutofixCommand, HostedAutofixResult
 
 
+def observe_attempt(attempt: Attempt) -> Document:
+    """Reuse the authenticated role of a previous send, even after disablement."""
+    owner = load_publisher(attempt.root, read_only=True)
+    if attempt.authorization["body"]["schema"] == "sensei.autofix-publish-delegated/1":
+        from functools import partial
+
+        from review_sensei.autofix.delegation import invoke_delegated
+
+        from .autofix_delegation_control import load_delegation
+
+        policy = load_delegation(attempt.root, enrollment=owner, read_only=True)
+        return publish(
+            attempt,
+            owner,
+            observe=True,
+            invoke=partial(invoke_delegated, policy=policy),
+        )
+    return publish(attempt, owner, observe=True)
+
+
 def apply_locked(
     root: Path,
     *,
@@ -49,9 +69,11 @@ def apply_locked(
         root, expected=expected, head=head, trigger=None if reconcile else trigger
     )
     if prior and (prior.dispatched() or reconcile):
-        return publish(prior, load_publisher(root, read_only=True), observe=True)
+        return observe_attempt(prior)
     if reconcile:
         refuse("publisher_history_missing")
+    if private.exists(root / "delegated.json"):
+        refuse("publisher_confirmation_mismatch")
 
     en = load_enrollment(root, now=clock())
     s = en.scope

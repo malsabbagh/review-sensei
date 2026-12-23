@@ -40,6 +40,11 @@ CodeSensei owns the conditional update. ReviewSensei stores its receipt.
 [observer](autofix-status.md). It reads the signed publisher
 receipt, current PR, native reviews and required CI independently.
 
+[ADR 0162](adr/0162-autofix-delegation.md) describes [delegated repair](autofix-delegation.md).
+The hosted adapter binds a fresh human request to a prequalified scope,
+checks the [owner decision](autofix-delegation-control.md) before each
+effect, and shares the explicit publisher's operation record.
+
 ## v6 GitHub review inputs
 
 The batch plan partitions reviewable hunks and fragments into provider batches.
