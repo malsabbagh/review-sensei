@@ -32,7 +32,7 @@ BOT = {
 HUMAN = {"id": 99, "login": "human", "type": "User"}
 ROUTE = CodeIdentity("codex", "synthetic-model", "f" * 64)
 DATE = "2026-12-22T21:00:00Z"
-CONFIG = b"integrations:\n  autofix:\n    enabled: true\n    mode: propose\n"
+CONFIG = b"schema: 1\nintegrations:\n  autofix:\n    enabled: true\n    mode: propose\n"
 
 
 class History:

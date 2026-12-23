@@ -438,3 +438,71 @@ Two origins cannot share a credential name. **Hosted v6 requires remote
 Decision requests to use the Review provider's approved HTTPS origin and
 credential.** Local Decision needs the local runner. Gemini is available in
 the core CLI. Hosted v6 stops incompatible plans before inference.
+
+## Optional Code routing
+
+Ordinary reviews work with no coding harness installed. The default is off.
+This example keeps one backend and three distinct models. The Code model
+must already be configured and qualified for the selected coding harness.
+
+```yaml
+schema: 1
+routing:
+  default_profile: cloud-ollama
+  code:
+    model: code:cloud
+decision:
+  enabled: true
+  allow_remote: true
+integrations:
+  autofix:
+    enabled: true
+    mode: propose
+```
+
+When specifying `routing.code` or an autofix mode, set
+`integrations.autofix.enabled` explicitly. Use `false` to validate a dormant
+route without starting Code. A pinned default-branch policy that cannot be
+decoded as UTF-8 or parsed stops admission with `autofix_policy_parse_failed`.
+Both CLI and hosted admission require the pinned mode to equal the operator's
+enrolled mode. A mismatch in either direction returns `autofix_disabled`,
+as does a disabled policy. A change to the pinned bytes or commit returns
+`autofix_policy_changed` before parsing.
+
+Set `routing.code.profile` to a named provider or to an independently
+configured harness such as `codex` or `claude-code`. A profile override wins
+over Code's existing configured default. Code's default wins over
+`routing.default_profile`. With no selection, only a single configured
+profile is unambiguous. Choose an explicit profile when prompted by
+`autofix_choose_routing_code_profile`. An unavailable choice stays on hold.
+A model-only override constrains that same selection. It never copies the
+Review model, retries a different account or changes Decision.
+
+`doctor` and `plan` report the repository request without starting Code or
+reading its credentials. A dedicated preflight must also match the installed
+[capabilities](../src/review_sensei/schemas/autofix-capabilities.schema.json)
+to a fresh operator enrollment. The enrolled digest covers Code's adapter
+settings, including endpoint and runtime limits. A qualified Ollama Cloud
+adapter can share the common provider. A generic OpenAI-compatible endpoint
+does not select a native ChatGPT account. Unknown transports, ambiguous
+proxy destinations and unqualified combinations stay unavailable.
+Review, Decision and Code never exchange tokens.
+
+An incompatible capability document header or profile list type returns
+`autofix_code_runtime_incompatible` before any profile is examined. A malformed
+profile returns `autofix_code_capabilities_invalid`. Every profile must include
+`reason`. Set it to `null` for an available profile and a reason code otherwise.
+
+A null effort is valid in a capability listing. Selecting that profile stops
+with `autofix_code_effort_unsupported` before authorization. The `keyed` flag
+indicates support for operation replay and recovery. Synthetic fixtures also
+require it. They use the `codex` fixture with `synthetic-model`, a null backend,
+`native-only` context and `high` effort. Their separate grant requires synthetic
+authentication, local inference and no network egress, including on hosted
+runners. Fixture results cannot qualify an operator account.
+
+`propose` requests a private preview. `explicit` additionally permits
+considering a separate confirmation. `apply` permits evaluating a separately
+qualified delegation. Neither mode authorizes writing by itself. Setting
+`enabled: false` stops new work and leaves historical evidence intact.
+See [ADR 0156](adr/0156-code-role-routing.md).

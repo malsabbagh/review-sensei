@@ -58,7 +58,12 @@ from .providers.openrouter import (
     OpenRouterRoutingPolicy,
     is_allowlisted_openrouter_endpoint,
 )
-from .role_routing import expand_role_routing, validate_core_role_credentials
+from .role_routing import (
+    AutofixConfiguration,
+    autofix_configuration,
+    expand_role_routing,
+    validate_core_role_credentials,
+)
 from .validation import (
     DEFAULT_TOTAL_WORK_MAX_PROVIDER_CALLS,
     MAX_PROVIDER_CALL_RESERVE,
@@ -105,6 +110,7 @@ _OPENAI_DEFAULT_HOSTNAME = "api.openai.com"
 
 ROOT_FIELDS = (
     "routing",
+    "integrations",
     "decision",
     "schema",
     "api_request_limit",
@@ -570,6 +576,7 @@ class ProductConfiguration:
     api_request_limit: int = DEFAULT_API_REQUEST_LIMIT
     review: ReviewSection = field(default_factory=ReviewSection)
     decision: DecisionConfiguration = field(default_factory=DecisionConfiguration)
+    autofix: AutofixConfiguration = field(default_factory=AutofixConfiguration)
 
     @property
     def review_backend_path(self) -> str:
@@ -1169,6 +1176,7 @@ def _build_configuration(
         declared=dict(lines),
         api_request_limit=api_request_limit,
         review=review,
+        autofix=autofix_configuration(values, lines, source=source),
         decision=DecisionConfiguration.from_dict(
             values.get("decision"),
             review_budget=advanced.apply_review_budget(ResourceBudget()),

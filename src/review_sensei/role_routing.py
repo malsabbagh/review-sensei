@@ -6,6 +6,7 @@ Legacy configurations that omit it are untouched. A route does not enable a role
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -123,6 +124,75 @@ class _RoutingSource:
         return role
 
 
+@dataclass(frozen=True)
+class AutofixConfiguration:
+    """Repository intent only. Code accounts and grants belong to the operator."""
+
+    enabled: bool = False
+    mode: str = "propose"
+    profile: str | None = None
+    model: str | None = None
+    shared_profile: str | None = None
+
+    def requested(self) -> dict[str, object]:
+        return {
+            "mode": self.mode,
+            "profile": self.profile,
+            "model": self.model,
+            "shared_profile": self.shared_profile,
+            "eligibility": "requires-autofix-preflight" if self.enabled else "disabled",
+        }
+
+
+def autofix_configuration(
+    values: Mapping[str, Any], lines: Mapping[str, int], *, source: str
+) -> AutofixConfiguration:
+    fields = _RoutingSource(source, lines)
+    integrations = fields.mapping(
+        values.get("integrations", {}), "integrations", {"autofix"}
+    )
+    raw = fields.mapping(
+        integrations.get("autofix", {}), "integrations.autofix", {"enabled", "mode"}
+    )
+    enabled = raw.get("enabled", False)
+    mode = raw.get("mode", "propose")
+    if type(enabled) is not bool:
+        raise fields.error("integrations.autofix.enabled", "requires true or false")
+    if mode not in ("propose", "explicit", "apply"):
+        raise fields.error(
+            "integrations.autofix.mode", "requires propose, explicit or apply"
+        )
+    routes = values.get("routing", {})
+    if "enabled" not in raw and ("code" in routes or "mode" in raw):
+        raise fields.error(
+            "integrations.autofix.enabled",
+            "set true or false when configuring routing.code or an autofix mode",
+        )
+    code = fields.mapping(routes.get("code", {}), "routing.code", {"profile", "model"})
+    if "code" in routes and not code:
+        raise fields.error("routing.code", "requires a profile or a model")
+    profile = None
+    if "profile" in code:
+        raw_profile = code["profile"]
+        profile = (
+            raw_profile
+            if raw_profile in ("codex", "claude-code", "antigravity")
+            else fields.profile(raw_profile, "routing.code.profile")
+        )
+    model = code.get("model")
+    if "model" in code and (
+        not isinstance(model, str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/+-]{0,159}", model)
+    ):
+        raise fields.error("routing.code.model", "requires a named coding model")
+    shared = (
+        fields.profile(routes["default_profile"], "routing.default_profile")
+        if enabled and "default_profile" in routes
+        else None
+    )
+    return AutofixConfiguration(enabled, mode, profile, model, shared)
+
+
 def expand_role_routing(
     values: Mapping[str, Any], lines: Mapping[str, int], *, source: str
 ) -> tuple[Mapping[str, Any], Mapping[str, int]]:
@@ -131,7 +201,7 @@ def expand_role_routing(
         return values, lines
     fields = _RoutingSource(source, lines)
     opts = fields.mapping(
-        values["routing"], "routing", {"default_profile", "review", "decision"}
+        values["routing"], "routing", {"default_profile", "review", "decision", "code"}
     )
     if not opts:
         raise fields.error("routing", "needs a default_profile or an explicit role")

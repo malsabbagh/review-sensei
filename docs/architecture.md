@@ -18,6 +18,11 @@ The core receives frozen scope,
 live evidence identities and role configuration. It derives the request
 key without an SDK, a GitHub token or a dependency on CodeSensei.
 
+[ADR 0156](adr/0156-code-role-routing.md) keeps the optional Code route
+independent of Review and Decision. Opting in activates checks of installed
+capabilities and the operator grant for the selected profile. Ordinary
+review skips these checks.
+
 ## Interrupted inventory reads
 
 [ADR 0163](adr/0163-interrupted-inventory-recovery.md) proposes a narrow way to

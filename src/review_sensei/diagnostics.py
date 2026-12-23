@@ -139,6 +139,8 @@ def _diagnostic_provider_configuration(
                 configuration["credential_required"],
             )
         configuration["decision"] = configuration_file.decision.to_dict()
+        if configuration_file.autofix.enabled:
+            configuration["autofix"] = configuration_file.autofix.requested()
         return mode, configuration
     # Only provider and model overrides participate in selecting the route.
     # Read the selected key after validating the final CLI endpoint and name.
@@ -218,6 +220,11 @@ def _diagnostic_provider_configuration(
         "qualification_status": "unknown",
         "provenance": provenance,
         "decision": configuration_file.decision.to_dict(),
+        **(
+            {"autofix": configuration_file.autofix.requested()}
+            if configuration_file.autofix.enabled
+            else {}
+        ),
     }
 
 
@@ -1234,6 +1241,11 @@ def render_diagnostic(document: dict[str, Any], *, as_json: bool = False) -> str
         timeout_seconds = provider_configuration.get("timeout_seconds")
         if timeout_seconds is not None:
             lines.append(f"timeout_seconds: {timeout_seconds}")
+        if "autofix" in provider_configuration:
+            lines.append(
+                "autofix: "
+                + json.dumps(provider_configuration["autofix"], sort_keys=True)
+            )
         if "decision" in provider_configuration:
             lines.append(
                 "decision: "

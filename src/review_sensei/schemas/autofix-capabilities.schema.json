@@ -1,0 +1,132 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://reviewsensei.dev/schemas/v1/autofix-capabilities.schema.json",
+  "title": "Installed CodeSensei keyed profiles",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "version",
+    "platform",
+    "default_provider",
+    "profiles"
+  ],
+  "properties": {
+    "schema": {
+      "const": "sensei.autofix-capabilities/1"
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80
+    },
+    "platform": {
+      "enum": [
+        "linux",
+        "darwin"
+      ]
+    },
+    "default_provider": {
+      "enum": [
+        null,
+        "codex",
+        "claude-code",
+        "antigravity"
+      ]
+    },
+    "profiles": {
+      "type": "array",
+      "maxItems": 3,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "provider",
+          "backend",
+          "model",
+          "effort",
+          "context",
+          "configuration_sha256",
+          "available",
+          "reason",
+          "keyed"
+        ],
+        "properties": {
+          "provider": {
+            "enum": [
+              "codex",
+              "claude-code",
+              "antigravity"
+            ]
+          },
+          "backend": {
+            "enum": [
+              null,
+              "native-chatgpt",
+              "existing-ollama-proxy",
+              "anthropic",
+              "ollama-local",
+              "ollama-cloud"
+            ]
+          },
+          "model": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,159}$"
+          },
+          "effort": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[a-z0-9_-]{1,40}$"
+          },
+          "context": {
+            "enum": [
+              "native-only",
+              "include"
+            ]
+          },
+          "configuration_sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$",
+            "maxLength": 64
+          },
+          "available": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[a-z][a-z0-9_]{0,95}$"
+          },
+          "keyed": {
+            "type": "boolean"
+          }
+        },
+        "if": {
+          "properties": {
+            "available": {
+              "const": true
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "reason": {
+              "type": "null"
+            }
+          }
+        },
+        "else": {
+          "properties": {
+            "reason": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  }
+}

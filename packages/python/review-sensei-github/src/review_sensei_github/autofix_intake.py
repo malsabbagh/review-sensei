@@ -21,6 +21,7 @@ from review_sensei.autofix.contract import (
     _validate_ref,
     digest,
 )
+from review_sensei.configuration import parse_configuration_text
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
 
 from .autofix_evidence import ReviewApp, prove_finding
@@ -221,12 +222,21 @@ class GitHubReader:
             or config.get("type") != "file"
             or config.get("encoding") != "base64"
             or type(config.get("content")) is not str
-            or hashlib.sha256(
-                base64.b64decode(config["content"].replace("\n", ""), validate=True)
-            ).hexdigest()
-            != scope.policy_file_sha256
         ):
             refuse("policy_changed")
+        raw = base64.b64decode(config["content"].replace("\n", ""), validate=True)
+        if hashlib.sha256(raw).hexdigest() != scope.policy_file_sha256:
+            refuse("policy_changed")
+        try:
+            selected = parse_configuration_text(raw.decode("utf-8")).autofix
+        except (UnicodeDecodeError, ReviewInputError):
+            # ConfigurationError is a ReviewInputError. Refuse outside the handler
+            # to keep policy text and parser details out of the exception chain.
+            selected = None
+        if selected is None:
+            refuse("policy_parse_failed")
+        if selected.enabled is not True or selected.mode != scope.mode:
+            refuse("disabled")
         return default
 
     def _files(
