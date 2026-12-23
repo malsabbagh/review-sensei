@@ -54,9 +54,10 @@ Credential isolation is enforced across six jobs:
    GitHub App (`STABLE_CANARY_APP_*`) — scoped strictly to
    `malsabbagh/review-sensei-stable-canary` (never write access to
    `review-sensei`), switches the canary caller to the signed core release tag,
-   dismisses any prior `reviewsensei[bot]` `APPROVED` reviews on the clean
-   canary PR before force-pushing so the pre-promotion run earns a fresh native
-   approval, refreshes both fixture PR branches with `--force-with-lease`, and
+   records active ReviewSensei approval IDs on the clean PR and refreshes
+   each fixture branch with `--force-with-lease`. After a successful clean
+   push it verifies the new PR head and dismisses only recorded approvals
+   that remain active. A rejected push leaves prior approvals intact. It
    waits for both fresh `pull_request` runs to complete. Release Marshal
    credentials and signing keys are not present in this job.
 3. `preflight` (read-only, no secrets): runs `promote_v6_stable.py preflight`
@@ -68,18 +69,18 @@ Credential isolation is enforced across six jobs:
    `refs/tags/v6-stable` using only the existing Release Marshal App and GPG
    key; canary driver secrets are not present in this job.
 5. `canary-post` (`environment: stable-canary-driver`): after verified signed
-   readback, switches the canary caller back to `@v6-stable`, dismisses the
-   pre-promotion `reviewsensei[bot]` `APPROVED` review on the clean canary PR
-   before force-pushing so the post-promotion `@v6-stable` smoke run earns a
-   fresh native approval, and refreshes both fixture PR branches with
-   `--force-with-lease`.
+   readback, switches the canary caller back to `@v6-stable` and repeats
+   the same leased refresh and prior approval checks. Fresh reviews are
+   excluded by the pre-push ID list. If the head changes or GitHub cannot
+   confirm dismissal, stop and reconcile the canary before continuing.
 6. `smoke` (read-only, no secrets): polls for both fresh post-promotion
    `@v6-stable` runs and verifies their native verdicts and wheel receipts.
 
 ### One-time activation
 
-1. Create a **fine-grained PAT** (not a classic PAT) scoped **only** to
-   `malsabbagh/review-sensei-stable-canary` with repository permissions:
+1. Create a **fine-grained PAT**. Under **Only select repositories**, choose
+   `malsabbagh/review-sensei-stable-canary` alone. The operator must check
+   that no other public repository is selected. Grant these permissions:
    `Contents: Read & write`, `Workflows: Read & write`,
    `Pull requests: Read & write`, and `Metadata: Read`.
    *(Alternatively, create a GitHub App installed only on
