@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The GitHub runner now reads later pages of pull request reviews when GitHub uses a numeric repository ID in the next link. This lets the runner confirm an existing approval after a lost response without submitting it again.
+
 ## 0.9.7 - 2026-12-23
 
 - Keep `local-reviewsensei` review-only by default, keep `github-reviewsensei` triage read-only, add self-contained skill docs/fixtures and `docs/skills.md`, and update `AGENTS.md` to refer to Code Sensei (#785, #786).

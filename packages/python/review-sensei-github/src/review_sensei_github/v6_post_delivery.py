@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import cached_property
 from typing import Any
+from urllib.parse import parse_qs
 
 from review_sensei.configuration import ProductConfiguration, default_configuration
 from review_sensei.context import finding_lifecycle_for_comment
@@ -1447,6 +1448,7 @@ def _scan_existing_reviews(
     *,
     owner: str,
     repo: str,
+    repository_id: int,
     pull_request: int,
     event: GitHubEventKind,
     visibility: RepositoryVisibility,
@@ -1454,18 +1456,14 @@ def _scan_existing_reviews(
     now_epoch: float | None,
 ) -> list[Mapping[str, Any]] | None:
     reviews: list[Mapping[str, Any]] = []
-    path: str | None = (
-        f"/repos/{owner}/{repo}/pulls/{pull_request}/reviews?per_page=100"
-    )
-    seen_paths: set[str] = set()
-    for _ in range(_MAX_SCAN_PAGES):
-        if path is None or path in seen_paths:
-            break
-        seen_paths.add(path)
+    named = f"/repos/{owner}/{repo}/pulls/{pull_request}/reviews"
+    numeric = f"/repositories/{repository_id}/pulls/{pull_request}/reviews"
+    first_page = f"{named}?per_page=100"
+    for page in range(1, _MAX_SCAN_PAGES + 1):
         resp = dual_client.execute(
             "pr_reviews",
             method="GET",
-            path=path,
+            path=first_page if page == 1 else f"{first_page}&page={page}",
             event=event,
             visibility=visibility,
             granted_scopes=granted_scopes,
@@ -1480,14 +1478,19 @@ def _scan_existing_reviews(
             reviews.append(entry)
         if resp.link_next_url is None:
             return reviews
-        next_url = resp.link_next_url
-        if next_url.startswith("https://"):
-            idx = next_url.find("/repos/")
-            if idx < 0:
-                return None
-            path = next_url[idx:]
-        else:
-            path = next_url
+        # GitHub can switch to a repository ID in Link. Confirm the next page
+        # belongs to this PR, then issue the read using our original endpoint.
+        api = getattr(
+            dual_client.workflow_token_transport, "api_url", "https://api.github.com"
+        )
+        target, _, query = resp.link_next_url.partition("?")
+        params = parse_qs(query, keep_blank_values=True)
+        if (
+            target not in (named, numeric, f"{api}{named}", f"{api}{numeric}")
+            or params.pop("page", None) != [str(page + 1)]
+            or params not in ({}, {"per_page": ["100"]})
+        ):
+            return None
     return None
 
 
@@ -3050,6 +3053,7 @@ def _publish_eligible_approval(
                 dual_client,
                 owner=owner,
                 repo=repo,
+                repository_id=repository_id,
                 pull_request=pull_request,
                 event=event,
                 visibility=visibility,
@@ -4089,6 +4093,7 @@ def run_v6_post_delivery(
             dual_client,
             owner=owner,
             repo=repo,
+            repository_id=repository_id,
             pull_request=pull_request,
             event=event,
             visibility=visibility,
