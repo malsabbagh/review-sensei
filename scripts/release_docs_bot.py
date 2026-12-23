@@ -102,6 +102,53 @@ def check_app(app_id: int, slug: str) -> dict[str, str]:
     }
 
 
+def is_isolated_status_checks_ruleset(ruleset: dict[str, Any], app_id: int) -> bool:
+    """Return True only for an active, isolated main required_status_checks ruleset."""
+    if (
+        ruleset.get("enforcement") != "active"
+        or ruleset.get("target") != "branch"
+        or ruleset.get("source_type") != "Repository"
+        or ruleset.get("source") != docs.REPOSITORY
+        or ruleset.get("conditions") != MAIN_CONDITIONS
+    ):
+        return False
+    rules = ruleset.get("rules")
+    if (
+        not isinstance(rules, list)
+        or len(rules) != 1
+        or not isinstance(rules[0], dict)
+        or rules[0].get("type") != "required_status_checks"
+    ):
+        return False
+    parameters = rules[0].get("parameters")
+    checks = (
+        parameters.get("required_status_checks")
+        if isinstance(parameters, dict)
+        else None
+    )
+    if not isinstance(checks, list) or not checks:
+        return False
+    bypass = ruleset.get("bypass_actors")
+    if bypass is not None:
+        if not isinstance(bypass, list) or not all(
+            isinstance(actor, dict) for actor in bypass
+        ):
+            return False
+        grants = [
+            actor
+            for actor in bypass
+            if actor.get("actor_type") == "Integration"
+            and actor.get("actor_id") == app_id
+        ]
+        if grants != [app_bypass(app_id)]:
+            return False
+        if len(bypass) not in (1, 2) or (
+            len(bypass) == 2 and ADMIN_BYPASS not in bypass
+        ):
+            return False
+    return True
+
+
 def check_rules(app_id: int) -> None:
     rules = docs.api_pages("rules/branches/main")
     if not CORE_RULES.issubset({rule.get("type") for rule in rules}):
@@ -158,6 +205,18 @@ def check_rules(app_id: int) -> None:
                 raise ValueError(
                     "main requires a pull request: the dedicated App exception must "
                     "cover only the unchanged main PR rule and this authenticated App"
+                )
+        elif types == {"required_status_checks"}:
+            if not grants and ruleset.get("current_user_can_bypass") == "never":
+                continue
+            if (
+                not is_isolated_status_checks_ruleset(ruleset, app_id)
+                or ruleset.get("current_user_can_bypass") != "always"
+            ):
+                raise ValueError(
+                    "main required status checks: the dedicated App exception must "
+                    "cover only an isolated main required_status_checks ruleset and "
+                    "this authenticated App"
                 )
         elif grants or ruleset.get("current_user_can_bypass") != "never":
             raise ValueError("docs App must not bypass main's non-PR protections")
