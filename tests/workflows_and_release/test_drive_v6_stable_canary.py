@@ -69,97 +69,123 @@ class DriveCanaryTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["env"]["GH_TOKEN"], "tok")
 
     def test_verify_canary_only_token_pat_accepts_fine_grained_canary_only(self):
-        listing_ok = _http_raw(
+        canary_ok = _http_raw(
             200,
-            [
-                {
-                    "id": driver.canary.REPOSITORY_ID,
-                    "full_name": driver.canary.REPOSITORY,
-                    "permissions": {"push": True, "pull": True},
-                }
-            ],
+            {
+                "id": driver.canary.REPOSITORY_ID,
+                "full_name": driver.canary.REPOSITORY,
+                "permissions": {"push": True, "pull": True},
+            },
         )
+        private_empty = _http_raw(200, [])
         with patch.object(
             subprocess,
             "run",
-            return_value=subprocess.CompletedProcess([], 0, listing_ok, ""),
+            side_effect=[
+                subprocess.CompletedProcess([], 0, canary_ok, ""),
+                subprocess.CompletedProcess([], 0, private_empty, ""),
+            ],
         ) as run:
-            driver.verify_canary_only_token("fg-pat", auth_mode="pat")
-        self.assertIn("user/repos?per_page=2", run.call_args.args[0])
-        self.assertEqual(run.call_args.kwargs["env"]["GH_TOKEN"], "fg-pat")
+            driver.verify_canary_only_token("github_pat_testtoken", auth_mode="pat")
+        self.assertEqual(run.call_count, 2)
+        self.assertIn(
+            f"repos/{driver.canary.REPOSITORY}", run.call_args_list[0].args[0]
+        )
+        self.assertIn(
+            "user/repos?visibility=private&per_page=2", run.call_args_list[1].args[0]
+        )
+        self.assertEqual(
+            run.call_args_list[0].kwargs["env"]["GH_TOKEN"], "github_pat_testtoken"
+        )
 
     def test_verify_canary_only_token_pat_rejects_classic_broad_or_readonly(self):
-        canary_entry = {
-            "id": driver.canary.REPOSITORY_ID,
-            "full_name": driver.canary.REPOSITORY,
-            "permissions": {"push": True},
-        }
-        main_entry = {
-            "id": 1336322077,
-            "full_name": driver.docs.REPOSITORY,
-            "permissions": {"push": True},
-        }
+        canary_ok = _http_raw(
+            200,
+            {
+                "id": driver.canary.REPOSITORY_ID,
+                "full_name": driver.canary.REPOSITORY,
+                "permissions": {"push": True},
+            },
+        )
+        # Reject non-fine-grained prefixes before any API call.
+        for bad_token in ("ghp_classic", "gho_oauth", "REPLACE_ME"):
+            with (
+                self.subTest(bad_token=bad_token),
+                self.assertRaises(driver.CanaryDriveError),
+            ):
+                driver.verify_canary_only_token(bad_token, auth_mode="pat")
+
         cases = [
-            # Classic PAT (X-OAuth-Scopes present)
-            _http_raw(
-                200,
-                [canary_entry],
-                headers={"X-OAuth-Scopes": "repo, workflow"},
-            ),
-            # Empty list
-            _http_raw(200, []),
-            # Multiple repos selected
-            _http_raw(200, [canary_entry, main_entry]),
-            # Single wrong repo (review-sensei)
-            _http_raw(200, [main_entry]),
-            # Wrong repo ID
-            _http_raw(
-                200,
-                [
+            # Classic PAT (X-OAuth-Scopes present on canary check)
+            [
+                _http_raw(
+                    200,
                     {
-                        "id": 999,
+                        "id": driver.canary.REPOSITORY_ID,
                         "full_name": driver.canary.REPOSITORY,
                         "permissions": {"push": True},
-                    }
-                ],
-            ),
-            # Pagination Link header indicates more repos exist
-            _http_raw(
-                200,
-                [canary_entry],
-                headers={
-                    "Link": '<https://api.github.com/user/repos?page=2>; rel="next"'
-                },
-            ),
+                    },
+                    headers={"X-OAuth-Scopes": "repo, workflow"},
+                )
+            ],
             # Read-only canary PAT
-            _http_raw(
-                200,
-                [
+            [
+                _http_raw(
+                    200,
                     {
                         "id": driver.canary.REPOSITORY_ID,
                         "full_name": driver.canary.REPOSITORY,
                         "permissions": {"push": False},
-                    }
-                ],
-            ),
-            # Non-200 HTTP responses
-            _http_raw(401, {"message": "Bad credentials"}),
-            _http_raw(403, {"message": "Forbidden"}),
+                    },
+                )
+            ],
+            # Wrong repo ID
+            [
+                _http_raw(
+                    200,
+                    {
+                        "id": 999,
+                        "full_name": driver.canary.REPOSITORY,
+                        "permissions": {"push": True},
+                    },
+                )
+            ],
+            # Non-200 on canary repo
+            [_http_raw(401, {"message": "Bad credentials"})],
+            # Private repo accessible (non-empty list)
+            [canary_ok, _http_raw(200, [{"id": 1, "full_name": "malsabbagh/private"}])],
+            # Pagination Link header on private repo listing
+            [
+                canary_ok,
+                _http_raw(
+                    200,
+                    [],
+                    headers={
+                        "Link": '<https://api.github.com/user/repos?page=2>; rel="next"'
+                    },
+                ),
+            ],
+            # X-OAuth-Scopes present on private listing
+            [canary_ok, _http_raw(200, [], headers={"X-OAuth-Scopes": "repo"})],
+            # Non-200 on private repo listing
+            [canary_ok, _http_raw(403, {"message": "Forbidden"})],
         ]
-        for raw in cases:
+        for responses in cases:
             with (
-                self.subTest(case=raw[:60]),
+                self.subTest(case=responses[-1][:60]),
                 patch.object(
                     subprocess,
                     "run",
-                    return_value=subprocess.CompletedProcess([], 0, raw, ""),
+                    side_effect=[
+                        subprocess.CompletedProcess([], 0, raw, "") for raw in responses
+                    ],
                 ),
                 self.assertRaises(driver.CanaryDriveError),
             ):
-                driver.verify_canary_only_token("bad-pat", auth_mode="pat")
+                driver.verify_canary_only_token("github_pat_badtoken", auth_mode="pat")
 
         with self.assertRaises(driver.CanaryDriveError):
-            driver.verify_canary_only_token("tok", auth_mode="unknown")
+            driver.verify_canary_only_token("github_pat_testtoken", auth_mode="unknown")
 
     def test_verify_canary_only_token_rejects_broad_or_wrong_scope(self):
         for payload in (

@@ -1,6 +1,7 @@
 """A held blob fetch can be reconciled only before an independent new-head review."""
 
 import os
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from unittest.mock import patch
@@ -14,11 +15,14 @@ from review_sensei_github.v6_recovery_ledger import (
     BatchAttemptRecord,
     BatchDispatchRecord,
     BatchOutputRecord,
+    BatchPlanPartRecord,
     BatchPlanRecord,
     CompletionReceiptRecord,
     DurableHoldRecord,
     OwnerMarkerRecord,
     ReassessmentPartRecord,
+    ResultManifestRecord,
+    ResultPartRecord,
     UnresolvedResultRecord,
     WriteIntentRecord,
     canonical_sha256,
@@ -32,6 +36,10 @@ from tests.github import test_v6_wave2b_integration as workflow
 
 HELD = "d" * 40
 NEW = "e" * 40
+LATER = "9" * 40
+SPLIT_AGGREGATE = (
+    "review_sensei_github.v6_recovery_engine.engine_takeover.MAX_MARKER_ENCODED_BYTES"
+)
 FAILURE = "v6_diff_inventory_incomplete"
 MISSING = f"failed to fetch git blob {'f' * 40}: GitHub HTTP request failed (RemoteDisconnected)"
 PREPARE = "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context"
@@ -61,7 +69,14 @@ def hosted():
 
 
 def _run(
-    h, head, *, fail=False, trigger="pull_request", remaining=False, blocking=False
+    h,
+    head,
+    *,
+    fail=False,
+    trigger="pull_request",
+    remaining=False,
+    blocking=False,
+    needs_human=False,
 ):
     h.pull["head"]["sha"] = h.pr.head_sha = h.store.live_head_sha = head
     h.pr.run_id += 1
@@ -82,6 +97,7 @@ def _run(
                     severity="high",
                     blocking=True,
                     effective_blocking=True,
+                    needs_human=needs_human,
                 ),
             ),
         )
@@ -130,15 +146,15 @@ def _assert_blocked(h, *, head=NEW, **kwargs):
     assert (h.pr.comments, h.pr.check_runs, h.pr.reviews) == before
 
 
-def _generation_four(h):
-    # Three settled but blocking reviews. Generations 2/3 carry earlier
-    # findings with a retained intent and final aggregate accounting.
+@contextmanager
+def _carried_work(h, generations):
     send = h.pr.handle_app
 
     def include_prior_claim(call):
         body = (call.get("body") or {}).get("body", "")
-        if h.store.generation in (2, 3) and any(
+        if h.store.generation in generations and any(
             isinstance(rec, UnresolvedResultRecord)
+            or (isinstance(rec, ResultPartRecord) and rec.part_index == 0)
             for rec in extract_v6_record_markers(body, strict=False)
         ):
             plan = _records(h, BatchPlanRecord)[-1][1]
@@ -165,6 +181,13 @@ def _generation_four(h):
         return send(call)
 
     with patch.object(h.pr, "handle_app", side_effect=include_prior_claim):
+        yield
+
+
+def _generation_four(h):
+    # Three settled but blocking reviews. Generations 2/3 carry earlier
+    # findings with a retained intent and final aggregate accounting.
+    with _carried_work(h, (2, 3)):
         for sha in ("a", "5", "8"):
             assert _run(h, sha * 40, blocking=True)[0] == 0
     hold = _held(h)
@@ -262,6 +285,303 @@ def test_inventory_failure_reconciles_confirmed_check_only_before_new_head_revie
     # The historical marker remains. A subsequent review verifies the settled successor.
     assert _run(h, "9" * 40)[0] == 0
     assert _records(h, DurableHoldRecord)[0][1] == hold
+
+
+def _published_split_successor(h):
+    _generation_four(h)
+    old_ledger, old_checks = deepcopy((h.pr.comments, h.pr.check_runs))
+    h.store.analysis_run_by_head[HELD] = "previous-summary-only"
+    # Force only the aggregate writer's choice of storage. The plan, batch,
+    # part, manifest, review and check all go through their normal writers.
+    with _carried_work(h, (5,)), patch(SPLIT_AGGREGATE, 1):
+        rc, result, prepared, calls = _run(h, NEW, blocking=True, needs_human=True)
+    # Publication is settled even though the partial review cannot approve.
+    assert (rc, result["status"], prepared, calls) == (1, "hold", 1, 1), result
+    assert result["diagnostic"] == "v6_published_verdict_unverified"
+    assert result["check_conclusion"] == "failure"
+    assert result["generation"] == 5
+    assert result["lease_released"] and h.store.state == "IDLE"
+    assert "published_review_verdict" not in result
+    assert h.pr.comments[: len(old_ledger)] == old_ledger
+    assert h.pr.check_runs[: len(old_checks)] == old_checks
+    assert len(h.pr.comments) == 44
+    [(root, manifest)] = _records(h, ResultManifestRecord)
+    [(row, part)] = _records(h, ResultPartRecord)
+    assert manifest.part_record_ids == (part.record_id,)
+    assert manifest.part_comment_ids == (row["id"],)
+    assert len(_records(h, UnresolvedResultRecord)) == 3
+    assert len(_records(h, ReassessmentPartRecord)) == 3
+    assert (
+        len(_records(h, WriteIntentRecord))
+        == len(_records(h, CompletionReceiptRecord))
+        == 9
+    )
+    # Model a previously charged carried assessment, in addition to the
+    # dispatch. Its cost belongs to this published review alone.
+    tags = tuple(
+        t
+        for t in manifest.required_evidence_digests
+        if not t.startswith("v6:post_batch_provider_calls:")
+    ) + ("v6:post_batch_provider_calls:1",)
+    root["body"] = format_v6_record_comment(
+        replace(manifest, required_evidence_digests=tags)
+    )
+    h.store.calls.clear()
+
+
+def _assert_denied_delivery(h):
+    before = deepcopy((h.pr.comments, h.pr.check_runs, h.pr.reviews))
+    rc, result, prepared, calls = _run(h, LATER)
+    assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+    assert result["generation"] == 6
+    assert result["diagnostic"] == "unresolved_durable_hold"
+    assert result["missing_evidence"] == ["inventory_hold_witness"]
+    assert result["model_calls_started"] == 0
+    assert not result["lease_released"]
+    assert h.store.state == "RECONCILING" and h.store.token_cleared
+    assert before == (h.pr.comments, h.pr.check_runs, h.pr.reviews)
+
+
+def _deny_historical_check_read(h):
+    # The check is temporarily absent from the reader's view. Leave the
+    # resulting ownerless generation and coordinator state exactly as written.
+    visible = [r for r in h.pr.check_runs if r["head_sha"] != HELD]
+    assert len(visible) == len(h.pr.check_runs) - 1
+    with patch.object(h.pr, "check_runs", visible):
+        _assert_denied_delivery(h)
+    assert _records(h, OwnerMarkerRecord)[-1][1].generation == 5
+    h.store.calls.clear()
+
+
+@pytest.mark.parametrize("after_denial", [False, True])
+def test_later_review_verifies_a_published_split_successor(hosted, after_denial):
+    h = hosted
+    _published_split_successor(h)
+    ledger, checks, reviews = deepcopy((h.pr.comments, h.pr.check_runs, h.pr.reviews))
+    if after_denial:
+        _deny_historical_check_read(h)
+    else:
+        # Reconstruct the historical result under the original plan's scope.
+        h.pull["base"]["sha"] = h.pr.base_sha = "7" * 40
+    rc, result, prepared, calls = _run(h, LATER)
+    assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+    assert result["generation"] == (7 if after_denial else 6)
+    assert result["lease_released"] and h.store.state == "IDLE"
+    assert result["model_calls_started"] == result["operation_model_calls_total"] == 1
+    assert h.pr.comments[: len(ledger)] == ledger
+    assert h.pr.check_runs[: len(checks)] == checks
+    assert h.pr.reviews[: len(reviews)] == reviews
+    assert [(r["commit_id"], r["state"]) for r in h.pr.reviews[len(reviews) :]] == [
+        (LATER, "COMMENTED"),
+        (LATER, "APPROVED"),
+    ]
+    assert [r.provider_calls for _, r in _records(h, BatchOutputRecord)] == [1] * 5
+    assert h.store.analysis_run_by_head == {HELD: "previous-summary-only"}
+    if after_denial:
+        writes = [(r, b) for r, b in h.store.calls if not r.endswith("/status")]
+        assert writes[0][0].endswith("/complete-reconcile")
+        assert writes[0][1]["reconciliation_outcome"] == "clean_receipts"
+        assert writes[0][1]["reconciliation_evidence"] == {
+            "old_generation": 6,
+            "intent_resolutions": [],
+        }
+        assert writes[1][0].endswith("/acquire") and writes[1][1]["head_sha"] == LATER
+
+
+def test_ownerless_reconciliation_cannot_bypass_coordinator_refusal(hosted):
+    h = hosted
+    _published_split_successor(h)
+    _deny_historical_check_read(h)
+    before = deepcopy((h.pr.comments, h.pr.check_runs, h.pr.reviews))
+    with patch.object(
+        h.store,
+        "_verify_pr_reconciliation_evidence",
+        return_value="v6_lease_reconciliation_evidence_invalid",
+    ) as gate:
+        rc, result, prepared, calls = _run(h, LATER)
+    assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+    gate.assert_called_once()
+    assert not any(path.endswith(("/claim", "/acquire")) for path, _ in h.store.calls)
+    assert before == (h.pr.comments, h.pr.check_runs, h.pr.reviews)
+
+
+def test_split_result_before_interrupted_inventory_remains_unsupported(hosted):
+    h = hosted
+    with patch(SPLIT_AGGREGATE, 1):
+        assert _run(h, "a" * 40, blocking=True)[0] == 0
+    assert len(_records(h, ResultManifestRecord)) == 1
+    _held(h)
+    _assert_blocked(h)
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_later_aggregate_requires_all_parts_in_their_recorded_positions(hosted, swap):
+    h = hosted
+    _generation_four(h)
+    # Shrink only the writer's chunk size so the real codec produces multiple parts.
+    with (
+        patch(SPLIT_AGGREGATE, 1),
+        patch("review_sensei.bounded_evidence.PACKED_CHUNK_BYTES", 512),
+    ):
+        assert _run(h, NEW, blocking=True)[0] == 0
+    parts = _records(h, ResultPartRecord)
+    assert len(parts) > 1
+    if swap:
+        first, second = parts[0][0], parts[1][0]
+        first["body"], second["body"] = second["body"], first["body"]
+        _assert_denied_delivery(h)
+    else:
+        before = deepcopy(h.pr.comments)
+        rc, result, prepared, calls = _run(h, LATER)
+        assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1)
+        assert h.pr.comments[: len(before)] == before
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "missing_part",
+        "missing_manifest",
+        "duplicate_part",
+        "duplicate_manifest",
+        "extra_part",
+        "batch_part",
+        "missing_batch_parts",
+        "plan_part",
+        "part_digest",
+        "part_count",
+        "part_comment",
+        "part_order",
+        "manifest_binding",
+        "policy_binding",
+        "missing_charge",
+        "conflicting_charge",
+        "missing_review_pair",
+        "missing_check_pair",
+        "missing_check_receipt",
+        "review_order",
+        "check_target",
+        "check_pair_digest",
+        "review_pair_digest",
+        "receipt_effect",
+        "receipt_digest",
+    ],
+)
+def test_incomplete_split_successor_cannot_authorize_a_later_review(hosted, change):
+    h = hosted
+    _published_split_successor(h)
+    [(root, manifest)] = _records(h, ResultManifestRecord)
+    [(row, part)] = _records(h, ResultPartRecord)
+    (review, review_op), (check, check_op) = _records(h, WriteIntentRecord)[-2:]
+    (published, receipt), (checked, check_receipt) = _records(
+        h, CompletionReceiptRecord
+    )[-2:]
+    assert (review_op.effect_kind, check_op.effect_kind) == (
+        "pr_review_publish",
+        "check_run",
+    )
+    drop = {
+        "missing_part": (row,),
+        "missing_manifest": (root,),
+        "missing_review_pair": (review, published),
+        "missing_check_pair": (check, checked),
+        "missing_check_receipt": (checked,),
+    }
+    if change in drop:
+        for marker in drop[change]:
+            h.pr.comments.remove(marker)
+    elif change in {"duplicate_part", "duplicate_manifest"}:
+        h.pr.add_comment((row if change == "duplicate_part" else root)["body"])
+    elif change in {"extra_part", "batch_part"}:
+        prefix = "batch-part" if change == "batch_part" else "result-part"
+        h.pr.add_comment(
+            format_v6_record_comment(
+                replace(part, record_id=f"{prefix}:{part.operation_id}:extra")
+            )
+        )
+    elif change == "missing_batch_parts":
+        batch, output = _records(h, BatchOutputRecord)[-1]
+        batch["body"] = format_v6_record_comment(
+            replace(output, findings=(), summary=f"__partitioned__:{'a' * 64}:1")
+        )
+    elif change == "plan_part":
+        plan = _records(h, BatchPlanRecord)[-1][1]
+        h.pr.add_comment(
+            format_v6_record_comment(
+                BatchPlanPartRecord(
+                    f"batch-plan-part:{plan.operation_id}:000",
+                    plan.operation_id,
+                    plan.pr_head_sha,
+                    canonical_sha256(record_to_dict(plan)),
+                    0,
+                    1,
+                    canonical_sha256({}),
+                    {},
+                )
+            )
+        )
+    elif change in {"part_count", "part_digest"}:
+        update = (
+            {"part_count": 2} if change == "part_count" else {"part_sha256": "0" * 64}
+        )
+        row["body"] = format_v6_record_comment(replace(part, **update))
+    elif change == "part_comment":
+        root["body"] = format_v6_record_comment(
+            replace(manifest, part_comment_ids=(review["id"],))
+        )
+    elif change == "part_order":
+        row["body"], root["body"] = root["body"], row["body"]
+    elif change == "manifest_binding":
+        binding = {**manifest.manifest["binding"], "head_sha": LATER}
+        root["body"] = format_v6_record_comment(
+            replace(manifest, manifest={**manifest.manifest, "binding": binding})
+        )
+    elif change == "policy_binding":
+        tags = tuple(
+            "v6:policy:" + "0" * 64 if t.startswith("v6:policy:") else t
+            for t in manifest.required_evidence_digests
+        )
+        assert tags != manifest.required_evidence_digests
+        root["body"] = format_v6_record_comment(
+            replace(manifest, required_evidence_digests=tags)
+        )
+    elif change in {"missing_charge", "conflicting_charge"}:
+        tags = tuple(
+            t
+            for t in manifest.required_evidence_digests
+            if not t.startswith("v6:post_batch_provider_calls:")
+        )
+        if change == "conflicting_charge":
+            tags += ("v6:post_batch_provider_calls:1", "v6:post_batch_provider_calls:0")
+        root["body"] = format_v6_record_comment(
+            replace(manifest, required_evidence_digests=tags)
+        )
+    elif change == "review_order":
+        review["body"], published["body"] = published["body"], review["body"]
+    elif change == "check_target":
+        check["body"] = format_v6_record_comment(
+            replace(check_op, target_location="/repos/other/repo/check-runs")
+        )
+    elif change in {"check_pair_digest", "review_pair_digest"}:
+        # An internally matched pair must still bind the historical effect.
+        pair = (
+            ((review, review_op), (published, receipt))
+            if change == "review_pair_digest"
+            else ((check, check_op), (checked, check_receipt))
+        )
+        for marker, record in pair:
+            marker["body"] = format_v6_record_comment(
+                replace(record, payload_sha256="0" * 64)
+            )
+    elif change == "receipt_effect":
+        checked["body"] = format_v6_record_comment(
+            replace(check_receipt, github_effect_id="unknown")
+        )
+    else:
+        published["body"] = format_v6_record_comment(
+            replace(receipt, payload_sha256="0" * 64)
+        )
+    _assert_denied_delivery(h)
 
 
 @pytest.mark.parametrize(

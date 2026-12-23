@@ -52,12 +52,24 @@ head, content, receipt and `action_required` conclusion. Require zero known
 calls and no plan, dispatch, result, competing review or other effect for the
 interrupted operation.
 
-Earlier owners must have complete inline histories. Every dispatch needs a
-recorded outcome and every intent must have one matching receipt. Carried
-finding work requires an explicit post-batch charge, including when that
-charge is zero. Missing evidence, ambiguous records, other holds and split
-histories stay held. The coordinator remains the authority for writer
-identity, revocation and existing analysis claims.
+Owners before the interruption must have complete inline histories. Every
+dispatch needs a recorded outcome and every intent must have one matching
+receipt. Carried finding work requires an explicit post-batch charge,
+including when that charge is zero.
+
+A later automatic review can publish a result large enough to require a
+manifest and parts. On the next event, read that result with the existing
+aggregate verifier. Use the later review's own authenticated plan to bind
+the repository, PR, base, head, inventory, policy and configuration. Check
+the part IDs, digests and order against the original comments. Require both
+the published review and its check, each with an ordered intent and matching
+receipt from the same writer. Account for calls on the original records
+without adding a second copy of the reconstructed result.
+
+This exception covers only the final result of a later automatic review.
+Split plans, partitioned batch outputs, mixed inline and partitioned copies,
+missing or ambiguous evidence and other holds stay blocked. The coordinator
+remains the authority for writer identity, revocation and analysis claims.
 
 ## Consequences
 
@@ -66,7 +78,8 @@ introduced. The old check and any previous findings remain. A new head can
 still receive a blocking or partial review. A missing acknowledgment after
 reconciliation, a refused lease or an already claimed successor can leave
 a hold requiring separate investigation. Idle status alone cannot establish
-an accepted handoff.
+an accepted handoff. A published partial review keeps its findings and
+approval status regardless of how the result was stored.
 
 ## Alternatives considered
 
@@ -82,7 +95,11 @@ the four-generation history, original check identity, historical charges,
 owner attestation refusal, drain and lease changes, incomplete evidence,
 the previously claimed successor and a lost response. On refusal, assert
 that no analysis or replacement publication occurs. Check the repeated
-event and a separately settled later review.
+event and a separately settled later review. Force the later aggregate
+through the partition writer. Exercise a missing part, a wrong binding,
+an altered charge and missing write receipts. When a subsequent attempt
+stops before persisting its owner marker, require independent coordinator
+reconciliation before a new event can start work.
 
 ## Rollout and rollback
 
@@ -95,6 +112,6 @@ writer state, call totals and completed effects.
 ## Follow-up work
 
 Qualify actual coordinator attestation and charged history independently
-before enabling recovery. Evaluate other network failure shapes or
-multipart histories separately. Keep manual resolution of an uncertain
+before enabling recovery. Evaluate other network failures and partitioned
+plans or batches separately. Keep manual resolution of an uncertain
 coordinator acknowledgment outside this path.

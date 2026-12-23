@@ -116,13 +116,22 @@ def _parse_http_response(raw: str) -> tuple[int, dict[str, str], object]:
 
 
 def _verify_canary_pat(token: str) -> None:
-    """Verify fine-grained PAT is scoped exclusively to the canary repository."""
-    resp = subprocess.run(
+    """Verify fine-grained PAT format, canary write access, and zero private-repo access.
+
+    On GitHub, public owner repositories appear in `GET /user/repos` and expose owner
+    permissions even for a fine-grained PAT restricted to the canary repo. Checking the
+    `github_pat_` prefix, absent `X-OAuth-Scopes`, canary push permission, and empty
+    `visibility=private` listing catches classic PATs, placeholders, and broad access.
+    """
+    if not token.startswith("github_pat_"):
+        raise CanaryDriveError("classic PATs are not permitted; use a fine-grained PAT")
+
+    canary_resp = subprocess.run(
         [
             "gh",
             "api",
             "--include",
-            "user/repos?per_page=2",
+            f"repos/{canary.REPOSITORY}",
             "--hostname",
             "github.com",
         ],
@@ -132,26 +141,50 @@ def _verify_canary_pat(token: str) -> None:
         check=False,
         timeout=30,
     )
-    if len(resp.stdout) > 128 * 1024:
-        raise CanaryDriveError("canary PAT repository listing too large")
-    status, headers, body = _parse_http_response(resp.stdout)
+    if len(canary_resp.stdout) > 128 * 1024:
+        raise CanaryDriveError("canary repository response too large")
+    status, headers, body = _parse_http_response(canary_resp.stdout)
     if status != 200:
-        raise CanaryDriveError("canary PAT could not list selected repositories")
+        raise CanaryDriveError("canary PAT cannot access the canary repository")
     if headers.get("x-oauth-scopes", "").strip():
         raise CanaryDriveError("classic PATs are not permitted; use a fine-grained PAT")
-    if headers.get("link", "").strip():
-        raise CanaryDriveError("canary PAT must be scoped only to the canary repo")
-    if not isinstance(body, list) or len(body) != 1 or not isinstance(body[0], dict):
-        raise CanaryDriveError("canary PAT must be scoped only to the canary repo")
-    repo = body[0]
-    permissions = repo.get("permissions")
+    if not isinstance(body, dict):
+        raise CanaryDriveError("unexpected canary repository response")
+    permissions = body.get("permissions")
     if (
-        repo.get("id") != canary.REPOSITORY_ID
-        or repo.get("full_name") != canary.REPOSITORY
+        body.get("id") != canary.REPOSITORY_ID
+        or body.get("full_name") != canary.REPOSITORY
+        or not isinstance(permissions, dict)
+        or permissions.get("push") is not True
     ):
-        raise CanaryDriveError("canary PAT must be scoped only to the canary repo")
-    if not isinstance(permissions, dict) or permissions.get("push") is not True:
         raise CanaryDriveError("canary PAT lacks write access to the canary repository")
+
+    private_resp = subprocess.run(
+        [
+            "gh",
+            "api",
+            "--include",
+            "user/repos?visibility=private&per_page=2",
+            "--hostname",
+            "github.com",
+        ],
+        env=_git_env(token),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    if len(private_resp.stdout) > 128 * 1024:
+        raise CanaryDriveError("canary PAT private repository listing too large")
+    priv_status, priv_headers, priv_body = _parse_http_response(private_resp.stdout)
+    if priv_status != 200:
+        raise CanaryDriveError("could not verify canary PAT private-repo isolation")
+    if priv_headers.get("x-oauth-scopes", "").strip():
+        raise CanaryDriveError("classic PATs are not permitted; use a fine-grained PAT")
+    if priv_headers.get("link", "").strip() or priv_body != []:
+        raise CanaryDriveError(
+            "canary PAT must not have access to private repositories"
+        )
 
 
 def verify_canary_only_token(token: str, *, auth_mode: str = "pat") -> None:

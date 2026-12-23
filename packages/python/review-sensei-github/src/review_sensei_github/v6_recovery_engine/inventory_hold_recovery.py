@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING
 
+from review_sensei.bounded_evidence import MAX_PARTS
 from review_sensei.errors import ReviewSenseiError
 
 from ..v6_credential_matrix import GitHubEventKind
@@ -15,8 +17,11 @@ from ..v6_recovery_ledger import (
     THROTTLE_MARKER_PREFIX,
     BatchAttemptRecord,
     BatchOutputRecord,
+    BatchPlanRecord,
     DurableHoldRecord,
     OwnerMarkerRecord,
+    ResultManifestRecord,
+    UnresolvedResultRecord,
     canonical_sha256,
     parse_v6_slot_key,
     reconcile_immutable_records,
@@ -32,10 +37,11 @@ from .ledger_window import (
     _summarize_operation_provider_calls,
 )
 from .models import RecoveryHold, RecoveryRequest
-from .result_persistence_recovery import _comment_id
+from .result_persistence_recovery import _comment_id, _verified_aggregate
 
 if TYPE_CHECKING:
     from ..v6_coordinator_client import V6SlotStatus
+    from ..v6_native_check import NativeCheck
 
 INVENTORY_FAILURE = "v6_diff_inventory_incomplete"
 _INTERRUPTED_FETCH = re.compile(
@@ -43,8 +49,93 @@ _INTERRUPTED_FETCH = re.compile(
 )
 
 
+def _published_partition(
+    ledger: _CollectedLedger,
+    *,
+    request: RecoveryRequest,
+    owner: OwnerMarkerRecord,
+    plan: BatchPlanRecord,
+    manifest: ResultManifestRecord,
+    check: NativeCheck,
+) -> UnresolvedResultRecord | None:
+    """Read a later automatic review under its own plan, without replaying it."""
+    op, head = owner.operation_id, owner.pr_head_sha
+    if (
+        len(manifest.part_record_ids) > MAX_PARTS
+        or op
+        != f"v6:{request.repository_id}:{request.pull_request}:{head[:12]}:pr_review_publish"
+    ):
+        return None
+    owner_id = _comment_id(ledger, request, owner)
+    plan_id = _comment_id(ledger, request, plan)
+    if owner_id is None or plan_id is None or owner_id >= plan_id:
+        return None
+
+    # The current event has a different head and may have a different base,
+    # inventory, policy and configuration. Use only the historical plan here.
+    historical = replace(
+        request,
+        operation_id=op,
+        ownership_proof=replace(request.ownership_proof, pr_head_sha=head),
+        has_active_write_lease=False,
+        observed_evidence_digests=None,
+        base_sha=plan.base_sha,
+        merge_base_sha=plan.merge_base_sha,
+        inventory_sha256=plan.inventory_sha256,
+        policy_digest=plan.policy_digest,
+        configuration_digest=plan.configuration_digest,
+    )
+    aggregate = _verified_aggregate(
+        ledger, request=historical, plan=plan, owner_cid=owner_id
+    )
+    if aggregate is None:
+        return None
+    result, manifest_id = aggregate
+    positions = (plan_id, *manifest.part_comment_ids, manifest_id)
+    if any(a >= b for a, b in zip(positions, positions[1:])):
+        return None
+
+    # A verified manifest alone says nothing about delivery. Require the
+    # published review and its check, in order, from this same writer.
+    previous = manifest_id
+    path = f"/repos/{request.owner}/{request.repo}/pulls/{request.pull_request}/reviews"
+    for operation, kind, target, digest in (
+        (op, "pr_review_publish", path, result.payload_sha256),
+        (check.op, "check_run", check.path, check.digest),
+    ):
+        intents = [i for i in ledger.intents if i.operation_id == operation]
+        receipts = [r for r in ledger.receipts if r.operation_id == operation]
+        if len(intents) != 1 or len(receipts) != 1:
+            return None
+        intent, receipt = intents[0], receipts[0]
+        intent_id = _comment_id(ledger, request, intent)
+        receipt_id = _comment_id(ledger, request, receipt)
+        if (
+            intent_id is None
+            or receipt_id is None
+            or not previous < intent_id < receipt_id
+            or intent.generation != owner.generation
+            or intent.pr_head_sha != head
+            or intent.effect_kind != kind
+            or intent.target_location != target
+            or intent.record_id != f"intent:{operation}:{owner.lease_epoch}"
+            or receipt.record_id != f"receipt:{operation}:{owner.lease_epoch}"
+            or not intent.writer_epoch == receipt.writer_epoch == owner.lease_epoch
+            or not intent.payload_sha256 == receipt.payload_sha256 == digest
+            or type(receipt.github_effect_id) is not int
+        ):
+            return None
+        previous = receipt_id
+    return result
+
+
 def _published_history(
-    ledger: _CollectedLedger, owners: Sequence[OwnerMarkerRecord]
+    ledger: _CollectedLedger,
+    owners: Sequence[OwnerMarkerRecord],
+    *,
+    request: RecoveryRequest,
+    hold: DurableHoldRecord,
+    check: NativeCheck,
 ) -> bool:
     """Exclude unfinished work. Earlier receipted reviews retain their original costs and verdicts."""
     summary = reconcile_immutable_records(ledger.intents, ledger.receipts)
@@ -54,15 +145,25 @@ def _published_history(
         or summary.unreconciled_intents
         or ledger.non_submissions
         or ledger.hints
-        or ledger.result_parts
-        or ledger.result_manifests
+        or any(p.record_id.startswith("batch-part:") for p in ledger.result_parts)
+        or any(
+            not output.findings and output.summary.startswith("__partitioned__:")
+            for output in ledger.batch_outputs
+        )
+        or {p.operation_id for p in ledger.result_parts}
+        != {m.operation_id for m in ledger.result_manifests}
         or ledger.batch_plan_parts
         or ledger.batch_plan_manifests
     ):
         return False
-    # This proof supports a prefix of ordinary inline results only. Neither a
-    # plan nor a charged attempt on its own is a settled prior review.
+    # Each operation has exactly one result in one physical representation.
+    # The original records stay intact for call and dispatch accounting.
     by_op = {o.operation_id: o for o in owners}
+    roots: tuple[UnresolvedResultRecord | ResultManifestRecord, ...] = (
+        *ledger.unresolved_results,
+        *ledger.result_manifests,
+    )
+    results_by_op = {r.operation_id: r for r in roots}
     writers = {(o.generation, o.lease_epoch, o.pr_head_sha) for o in ledger.owners}
     if (
         any(
@@ -71,7 +172,8 @@ def _published_history(
         )
         or len(by_op) != len(owners)
         or len(ledger.batch_plans) != len(owners)
-        or len(ledger.unresolved_results) != len(owners)
+        or len(roots) != len(owners)
+        or results_by_op.keys() != by_op.keys()
         or len(ledger.intents) != len(summary.matched_receipts)
         or len(ledger.receipts) != len(summary.matched_receipts)
         or {(i.operation_id, i.writer_epoch) for i in ledger.intents}
@@ -82,12 +184,26 @@ def _published_history(
         verified = ledger.verified_plan_and_prompts(
             operation_id=op, pr_head_sha=owner.pr_head_sha
         )
-        results = [r for r in ledger.unresolved_results if r.operation_id == op]
-        if verified is None or len(results) != 1:
+        if verified is None:
             return False
-        result = results[0]
+        plan, digest, prompts = verified
+        root = results_by_op[op]
+        if isinstance(root, ResultManifestRecord):
+            if owner.generation <= hold.generation:
+                return False
+            result = _published_partition(
+                ledger,
+                request=request,
+                owner=owner,
+                plan=plan,
+                manifest=root,
+                check=replace(check, head=owner.pr_head_sha),
+            )
+        else:
+            result = root
         if (
-            result.pr_head_sha != owner.pr_head_sha
+            result is None
+            or result.pr_head_sha != owner.pr_head_sha
             or canonical_sha256(result.findings_payload) != result.payload_sha256
             or not any(
                 i.operation_id == op
@@ -101,7 +217,6 @@ def _published_history(
             or _summarize_operation_provider_calls(ledger, operation_id=op)[1]
         ):
             return False
-        _, digest, prompts = verified
         claims = [p for p in ledger.assessment_parts if p.operation_id == op]
         if len(claims) > 1:
             return False
@@ -333,8 +448,6 @@ def prove_inventory_hold(
         ):
             return None
 
-    if not _published_history(ledger, [o for o in owners if o != owner]):
-        return None
     check = NativeCheck(
         client=client,
         repository=f"{request.owner}/{request.repo}",
@@ -351,6 +464,14 @@ def prove_inventory_hold(
         ledger=lambda: (),
         writer=None,
     )
+    if not _published_history(
+        ledger,
+        [o for o in owners if o != owner],
+        request=request,
+        hold=hold,
+        check=check,
+    ):
+        return None
     intents = [
         i
         for i in ledger.intents
