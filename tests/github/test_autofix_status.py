@@ -27,6 +27,7 @@ from review_sensei.autofix.contract import canonical, digest
 from review_sensei.errors import ReviewInputError
 from scripts.ci import named_approval_preflight as preflight
 from tests.support.autofix_status import (
+    DATE,
     KEY,
     MERGE,
     NEW,
@@ -35,6 +36,7 @@ from tests.support.autofix_status import (
     PR,
     QUEUE,
     REPO,
+    REVIEW_DATE,
     TRAILER,
     History,
     evidence_documents,
@@ -125,6 +127,141 @@ class StatusTests(unittest.TestCase):
             (gates["ci_0"]["tested_sha"], gates["qa_1"]["tested_sha"]), (MERGE, NEW)
         )
         self.assertEqual(self.history.pr_reads, 3)
+
+    def test_exact_authorized_trailer_must_be_in_the_final_block(self):
+        for message, reason in (
+            ("Fix\n" + TRAILER + "\n", "trailer_missing_or_ambiguous"),
+            ("Fix\n\nBody\n\n" + TRAILER + "\n", "independent_gates_observed"),
+            ("Fix\n\n" + TRAILER + "\n\nBody\n", "trailer_unverified"),
+            ("Fix\n\nBody\n" + TRAILER + "\n", "trailer_unverified"),
+        ):
+            with self.subTest(reason=reason):
+                self.history.commits[NEW]["commit"]["message"] = message
+                self.assertEqual(self.observe()["reason"], reason)
+
+    def test_approval_must_strictly_follow_the_verified_push(self):
+        for timestamp in ("2026-12-22T11:59:59Z", DATE, None):
+            history = History()
+            if timestamp is None:
+                history.events.clear()
+            else:
+                for approval in history.reviews[1:]:
+                    approval.update(submitted_at=timestamp)
+            with self.subTest(timestamp=timestamp):
+                report = self.observe(history)
+                self.assertEqual(report["state"], "pending")
+                for gate in ("native_review", "owner", "code_owners", "last_push"):
+                    self.assertEqual(report["gates"][gate]["state"], "pending")
+
+    def test_returning_sha_does_not_revive_old_approvals(self):
+        # The PR reads show NEW throughout. Delivery of the push back to NEW
+        # may lag the outgoing branch change, or the ref may have been restored.
+        for kind, ref, timestamp, expected in (
+            ("PushEvent", "fix/stock", "2026-12-22T12:00:08Z", "unknown"),
+            ("PushEvent", "fix/stock", DATE, "unknown"),
+            ("DeleteEvent", "fix/stock", REVIEW_DATE, "unknown"),
+            ("CreateEvent", "fix/stock", REVIEW_DATE, "unknown"),
+            ("PushEvent", "other", REVIEW_DATE, "observed"),
+            ("PushEvent", "fix/stock", "2026-12-22T11:59:59Z", "observed"),
+        ):
+            history = History()
+            payload = (
+                {"ref": "refs/heads/" + ref, "head": MERGE, "before": NEW}
+                if kind == "PushEvent"
+                else {"ref_type": "branch", "ref": ref}
+            )
+            history.events.insert(
+                0, dict(id="2002", type=kind, created_at=timestamp, payload=payload)
+            )
+            with self.subTest(kind=kind, ref=ref, timestamp=timestamp):
+                report = self.observe(history)
+                self.assertEqual(report["state"], expected)
+                if expected == "unknown":
+                    self.assertEqual(report["reason"], "branch_or_head_changed")
+                    self.assertNotEqual(
+                        report["gates"]["native_review"]["state"], "observed"
+                    )
+        history = History()
+        history.events.append(
+            dict(history.events[0], id="2003", created_at=REVIEW_DATE)
+        )
+        report = self.observe(history)
+        self.assertEqual(report["reason"], "ambiguous_push")
+        self.assertNotEqual(report["gates"]["native_review"]["state"], "observed")
+
+    def test_fresh_native_approval_requires_proven_dismissal_order(self):
+        for timestamp, expected in (
+            (None, "unknown"),
+            (DATE, "unknown"),  # Dismissal before its review.
+            ("2026-12-22T12:00:02Z", "observed"),
+            (REVIEW_DATE, "unknown"),
+            ("2026-12-22T12:00:08Z", "unknown"),
+        ):
+            history = History()
+            history.reviews.append(
+                dict(
+                    history.reviews[1],
+                    id=86,
+                    submitted_at="2026-12-22T12:00:01Z",
+                    state="DISMISSED",
+                )
+            )
+            if timestamp:
+                history.issue_events.append(
+                    dict(
+                        id=301,
+                        event="review_dismissed",
+                        created_at=timestamp,
+                        dismissed_review={"review_id": 86},
+                    )
+                )
+            with self.subTest(timestamp=timestamp):
+                report = self.observe(history)
+                self.assertEqual(report["state"], expected)
+                self.assertEqual(report["gates"]["native_review"]["state"], expected)
+                self.assertEqual(report["gates"]["owner"]["state"], "observed")
+
+    def test_older_commit_dismissal_does_not_replace_current_native_review(self):
+        self.history.reviews[0].update(state="DISMISSED", submitted_at=DATE)
+        self.assertEqual(self.observe()["state"], "observed")
+        self.assertFalse(
+            any("/issues/" in request["path"] for request in self.history.captured)
+        )
+
+    def test_only_one_matching_dismissal_event_can_establish_freshness(self):
+        for ids in ((999,), (86, 86), (86, 84), (86, 999), None):
+            history = History()
+            history.reviews.append(
+                dict(history.reviews[1], id=86, state="DISMISSED", submitted_at=DATE)
+            )
+            if ids is None:
+                history.denied = f"{PATH}/issues/{PR}/events"
+            history.issue_events = [
+                dict(
+                    id=index,
+                    event="review_dismissed",
+                    created_at="2026-12-22T12:00:02Z",
+                    dismissed_review={"review_id": rid},
+                )
+                for index, rid in enumerate(ids or (86,), start=301)
+            ]
+            with self.subTest(ids=ids):
+                gate = self.observe(history)["gates"]["native_review"]
+                self.assertEqual(
+                    gate["state"], "observed" if ids == (86, 999) else "unknown"
+                )
+        history = History()
+        history.reviews.append(
+            dict(
+                history.reviews[1],
+                id=86,
+                state="DISMISSED",
+                submitted_at="2026-12-22T12:00:06Z",
+            )
+        )
+        self.assertEqual(
+            self.observe(history)["gates"]["native_review"]["reason"], "dismissed"
+        )
 
     def test_green_job_cannot_replace_current_native_approval_or_human_gates(self):
         for state, expected in (
@@ -347,6 +484,14 @@ class StatusTests(unittest.TestCase):
             ("observed", "delegated_issue_comment"),
         )
         self.assertFalse(report["canary_qualified"])
+        for key in ("delegation_sha256", "qualification_sha256"):
+            changed = deepcopy(self.docs)
+            changed["authorization"]["body"][key] = digest("different")
+            with (
+                self.subTest(key=key),
+                self.assertRaisesRegex(Hold, "^original_evidence_mismatch$"),
+            ):
+                self.evidence(changed)
         auth.pop("qualification_sha256")
         self.reseal()
         with self.assertRaises(Hold):

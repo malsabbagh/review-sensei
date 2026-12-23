@@ -93,12 +93,11 @@ def _trailers(message: str, name: str, expected: str | None) -> None:
     if expected is None:
         require(not matches, "unexpected_attribution")
         return
+    boundary = max((i for i, row in enumerate(lines) if not row), default=-1)
+    require(len(matches) == 1 and boundary >= 0, "trailer_missing_or_ambiguous")
+    block = lines[boundary + 1 :]
     require(
-        len(matches) == 1 and "" in lines[: matches[0]], "trailer_missing_or_ambiguous"
-    )
-    block = lines[len(lines) - lines[::-1].index("") :]
-    require(
-        lines[matches[0]] in block
+        matches[0] > boundary
         and all(re.fullmatch(r"[A-Za-z0-9-]+: [^\r\n]+", row) for row in block)
         and lines[matches[0]].startswith(name + ": ")
         and sha(lines[matches[0]].encode()) == expected,
@@ -271,6 +270,22 @@ class _Reader:
             < self.confirmation["expires_at"],
             "push_event_mismatch",
         )
+        # The same commit can become current again. The return event might
+        # not have arrived yet, even when all three PR reads show this SHA.
+        for event in events:
+            if event is item:
+                continue
+            if event["type"] == "PushEvent":
+                same_ref = event["payload"]["ref"] == payload["ref"]
+            elif event["type"] in ("CreateEvent", "DeleteEvent"):
+                same_ref = (
+                    event["payload"]["ref_type"] == "branch"
+                    and event["payload"]["ref"] == self.original["head_ref"]
+                )
+            else:
+                continue
+            if same_ref:
+                require(_time(event["created_at"]) < pushed, "branch_or_head_changed")
         return _gate(
             "observed",
             "push_verified",
@@ -279,9 +294,37 @@ class _Reader:
             pushed_at=item["created_at"],
         )
 
-    def reviews(self, pr: Document, after: float) -> Document:
+    def native_approval(
+        self, review: Document, submitted: float, dismissed: dict[int, float]
+    ) -> Document:
+        op = f"v6:{self.policy['repository_id']}:{self.number}:{self.head}:approval"
+        require(
+            review["body"] == _approval_payload(self.head, op)[1]["body"],
+            "app_approval_unverified",
+        )
+        if dismissed:
+            # A DISMISSED review retains its original submission time. Only
+            # the PR's matching dismissal event establishes when it was revoked.
+            seen: set[int] = set()
+            for event in self.rows(f"{self.path}/issues/{self.number}/events"):
+                if event["event"] != "review_dismissed":
+                    continue
+                rid = event["dismissed_review"]["review_id"]
+                require(positive(rid) and rid != review["id"], "dismissal_unverified")
+                if rid in dismissed:
+                    when = _time(event["created_at"])
+                    require(
+                        rid not in seen and dismissed[rid] <= when < submitted,
+                        "dismissal_unverified",
+                    )
+                    seen.add(rid)
+            require(seen == dismissed.keys(), "dismissal_unverified")
+        return _gate("observed", "approved", review_id=review["id"])
+
+    def reviews(self, pr: Document, after: float | None) -> Document:
         reviews = self.rows(f"{self.pr_path}/reviews")
         latest: dict[int, tuple[float, Document]] = {}
+        dismissed: dict[int, float] = {}
         original = False
         app_approvals = 0
         for review in reviews:
@@ -301,12 +344,11 @@ class _Reader:
                 and identity(review["commit_id"], 40)
             )
             when = _time(review["submitted_at"])
-            if (
-                who == REVIEWER
-                and review["state"] == "APPROVED"
-                and review["commit_id"] == self.head
-            ):
-                app_approvals += 1
+            if who == REVIEWER and review["commit_id"] == self.head:
+                if review["state"] == "APPROVED":
+                    app_approvals += 1
+                elif review["state"] == "DISMISSED":
+                    dismissed[review["id"]] = when
             previous = latest.get(who[0])
             require(previous is None or previous[0] != when, "ambiguous_latest_review")
             if previous is None or previous[0] < when:
@@ -316,21 +358,22 @@ class _Reader:
         valid: dict[int, int] = {}
         app = _gate("pending", "native_approval_missing")
         for uid, (submitted, review) in latest.items():
-            if review["commit_id"] != self.head or submitted < after:
+            if review["commit_id"] != self.head:
+                continue
+            if after is not None and submitted < after:
+                continue
+            # Neither a confirmation nor an equal-second timestamp proves
+            # that an approval was submitted after the observed push.
+            if review["state"] == "APPROVED" and (after is None or submitted == after):
                 continue
             if uid == REVIEWER[0]:
                 state = review["state"]
                 if state == "APPROVED":
-                    op = f"v6:{self.policy['repository_id']}:{self.number}:{self.head}:approval"
-                    require(
-                        review["body"] == _approval_payload(self.head, op)[1]["body"],
-                        "app_approval_unverified",
+                    app = _observe_gate(
+                        lambda: self.native_approval(review, submitted, dismissed)
                     )
-                app = _gate(
-                    "observed" if state == "APPROVED" else "failed",
-                    state.lower(),
-                    review_id=review["id"],
-                )
+                else:
+                    app = _gate("failed", state.lower(), review_id=review["id"])
             elif (
                 review["state"] == "APPROVED"
                 and review["user"]["type"] == "User"
@@ -582,8 +625,9 @@ class _Reader:
         peers = self.peers()
         gates = {"publication": self.publication(), "trigger": _observe_gate(self.push)}
         start = gates["trigger"].get("pushed_at")
-        after = _time(start) if start else self.confirmation["confirmed_at"]
-        gates.update(self.reviews(pr, after))
+        pushed = _time(start) if start else None
+        gates.update(self.reviews(pr, pushed))
+        after = pushed if pushed is not None else self.confirmation["confirmed_at"]
         graph, gates["threads"] = self.threads()
         gates["protections"] = (
             _gate("observed", "github_reports_clean")

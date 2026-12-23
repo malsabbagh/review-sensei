@@ -59,7 +59,10 @@ commit IDs and digests.
 The distinct delegated authorization requires its own schema, delegation
 digest, prior qualification digest and original comment. It shares the same
 proposal publication key. Its source is always reported as
-`delegated_issue_comment`. It can never prove an explicit human inspection.
+`delegated_issue_comment`. The authenticated publication receipt binds
+`authorization_sha256` to the entire authorization envelope, including both
+digests. This verifies which authorization the publisher used. It does not
+independently qualify delegation or prove an explicit human inspection.
 
 ## Invocation and interpretation
 
@@ -88,6 +91,14 @@ It also checks the v6 operation marker on the App check and the current native
 review. A partial or ambiguous success cannot satisfy the control. Human
 gates, unresolved threads and GitHub protection status remain independent.
 Keep the separate preflight and ordinary repository gates in place.
+
+Approvals must follow the unique verified push. Equal timestamps are
+insufficient. A later push, deletion or recreation of the same branch makes
+the original push ambiguous even if the PR shows the same commit again.
+When an earlier ReviewSensei review of that commit is dismissed, the reader
+also checks the PR's issue events. Each matching dismissal must be recorded
+after or at its own submission and strictly before the current approval.
+Unavailable or conflicting dismissal history leaves approval unverified.
 
 The reader compares [push events](https://docs.github.com/en/rest/using-the-rest-api/github-event-types#pushevent),
 [Actions runs](https://docs.github.com/en/rest/actions/workflow-runs),
