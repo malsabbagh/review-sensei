@@ -35,13 +35,13 @@ def workflow(name):
 
 
 class GitHub:
-    def __init__(self, mode):
+    def __init__(self, mode, base_ref="main"):
         self.mode = mode
         self.posts = []
         pr = {
             "number": 7,
             "head": {"sha": HEAD, "repo": REPOSITORY},
-            "base": {"sha": BASE, "repo": REPOSITORY, "ref": "main"},
+            "base": {"sha": BASE, "repo": REPOSITORY, "ref": base_ref},
         }
         self.live = dict(deepcopy(pr), state="open", draft=False)
         common = {
@@ -79,6 +79,7 @@ class GitHub:
             ],
         )
         self.runs = {"total_count": 1, "workflow_runs": [self.run]}
+        self.next_runs = None
         self.current = deepcopy(self.run)
         if mode == "verify":
             self.current.update(
@@ -113,13 +114,22 @@ class GitHub:
         self.tag = {
             "sha": TAG,
             "tag": "v6",
-            "object": {"type": "commit"},
+            "object": {"type": "commit", "sha": "d" * 40},
             "verification": {"verified": True},
         }
         self.file = {
             "type": "file",
             "encoding": "base64",
             "content": base64.b64encode((ROOT / CALLER).read_bytes()).decode(),
+        }
+        self.verifier = dict(
+            self.file, content=base64.encodebytes(SCRIPT.read_bytes()).decode()
+        )
+        self.skipped = {
+            "total_count": 1,
+            "jobs": [
+                dict(plan, run_id=20, name="review", conclusion="skipped", steps=[])
+            ],
         }
         self.approval = {
             "id": 83,
@@ -153,7 +163,14 @@ class GitHub:
             "PR_NUMBER": "7",
             "PR_HEAD": HEAD,
             "PR_BASE": BASE,
+            "GITHUB_BASE_REF": base_ref,
         }
+
+    def add_run(self, **updates):
+        other = dict(deepcopy(self.run), id=20, **updates)
+        self.runs["workflow_runs"].insert(0, other)
+        self.runs["total_count"] += 1
+        return other
 
     def gh(self, args, **kwargs):
         assert (
@@ -172,6 +189,8 @@ class GitHub:
             "actions/runs/21": self.current,
             f"actions/workflows/357112209/runs?event=pull_request&head_sha={HEAD}&per_page=100": self.runs,
             "actions/runs/21/attempts/1/jobs?per_page=100": self.jobs,
+            "actions/runs/20/attempts/1/jobs?per_page=100": self.skipped,
+            f"contents/scripts/ci/retry_approved_review.py?ref={'d' * 40}": self.verifier,
             f"contents/{CALLER}?ref={HEAD}": self.file,
             f"contents/{CALLER}?ref={BASE}": self.file,
             f"git/tags/{TAG}": self.tag,
@@ -179,6 +198,8 @@ class GitHub:
             "pulls/7/reviews?per_page=100": self.reviews,
             f"commits/{HEAD}/check-runs?app_id=4619866&check_name=ReviewSensei&filter=latest&per_page=100": self.checks,
         }[path]
+        if value is self.runs and self.next_runs is not None:
+            self.runs = self.next_runs
         if isinstance(value, Exception):
             raise value
         return subprocess.CompletedProcess(args, 0, json.dumps(value))
@@ -202,6 +223,117 @@ class GitHub:
 
 
 class ApprovalRetryTest(unittest.TestCase):
+    def test_stacked_and_release_bases_retry_only_the_original_job(self):
+        for ref in ("codex/autofix-820-hosted-preview", "release/6.2"):
+            with self.subTest(ref=ref):
+                request = GitHub("request", ref)
+                self.assertIn("Requested approval-only retry", request.execute()[0])
+                self.assertEqual(request.posts, ["actions/jobs/32/rerun"])
+                retry = GitHub("verify", ref)
+                self.assertEqual(retry.execute()[0], "approved")
+                self.assertFalse(retry.posts)
+
+    def test_old_pinned_verifier_supports_only_main(self):
+        for ref in ("main", "stack/parent"):
+            github = GitHub("request", ref)
+            github.verifier["content"] = base64.b64encode(b"old verifier").decode()
+            github.execute()
+            self.assertEqual(
+                github.posts, ["actions/jobs/32/rerun"] if ref == "main" else []
+            )
+        for change in (
+            lambda g: g.tag["object"].update(sha="main"),
+            lambda g: g.verifier.update(type="symlink"),
+            lambda g: g.verifier.update(encoding="other"),
+            lambda g: g.file.update(content=""),
+        ):
+            github = GitHub("request", "stack/parent")
+            change(github)
+            self.assertIn("No retry", github.execute()[0])
+            self.assertFalse(github.posts)
+
+    def test_retarget_at_same_commit_invalidates_each_binding(self):
+        for mode in ("request", "verify"):
+            for source in ("live", "check", "current", "listener", "run", "event"):
+                if (mode == "request" and source == "event") or (
+                    mode == "verify" and source == "listener"
+                ):
+                    continue
+                with self.subTest(mode=mode, source=source):
+                    github = GitHub(mode, "stack/parent")
+                    if source == "event":
+                        github.env["GITHUB_BASE_REF"] = "main"
+                    elif source == "live":
+                        github.live["base"]["ref"] = "main"
+                    else:
+                        getattr(github, source)["pull_requests"][0]["base"]["ref"] = (
+                            "main"
+                        )
+                    if mode == "request":
+                        self.assertIn("No retry", github.execute()[0])
+                    else:
+                        with self.assertRaises(SystemExit):
+                            github.execute()
+                    self.assertFalse(github.posts)
+
+    def test_completed_prior_base_and_skipped_draft_do_not_mask_current_run(self):
+        for mode in ("request", "verify"):
+            for prior in ("prior-ref", "prior-sha", "draft"):
+                with self.subTest(mode=mode, prior=prior):
+                    github = GitHub(mode, "stack/parent")
+                    old = github.add_run()
+                    if prior == "draft":
+                        old.update(conclusion="skipped")
+                    elif prior == "prior-ref":
+                        old["pull_requests"][0]["base"]["ref"] = "stack/earlier"
+                    else:
+                        old["pull_requests"][0]["base"]["sha"] = TAG
+                    output, _ = github.execute()
+                    if mode == "request":
+                        self.assertEqual(github.posts, ["actions/jobs/32/rerun"])
+                    else:
+                        self.assertEqual(output, "approved")
+                        self.assertFalse(github.posts)
+
+    def test_ambiguous_active_or_unproven_skips_fail_closed(self):
+        for change in (
+            lambda g: g.add_run(),
+            lambda g: g.add_run(conclusion="success"),
+            lambda g: g.add_run(status="queued", conclusion=None),
+            lambda g: g.add_run(status="in_progress", conclusion=None)["pull_requests"][
+                0
+            ]["base"].update(ref="main"),
+            lambda g: g.add_run(pull_requests=[]),
+            lambda g: g.add_run(conclusion="skipped", run_attempt=2),
+            lambda g: (
+                g.add_run(conclusion="skipped"),
+                g.skipped["jobs"][0].update(steps=[{}]),
+            ),
+            lambda g: (
+                g.add_run(conclusion="skipped"),
+                g.skipped["jobs"][0].update(run_id=33),
+            ),
+        ):
+            for mode in ("request", "verify"):
+                with self.subTest(mode=mode, line=change.__code__.co_firstlineno):
+                    github = GitHub(mode, "stack/parent")
+                    change(github)
+                    if mode == "request":
+                        self.assertIn("No retry", github.execute()[0])
+                    else:
+                        with self.assertRaises(SystemExit):
+                            github.execute()
+                    self.assertFalse(github.posts)
+
+    def test_new_run_during_approval_lookup_blocks_post(self):
+        github = GitHub("request")
+        github.next_runs = {
+            "total_count": 2,
+            "workflow_runs": [github.run, dict(github.run, id=22, status="queued")],
+        }
+        self.assertIn("No retry", github.execute()[0])
+        self.assertFalse(github.posts)
+
     def test_one_request_to_original_job_then_read_only_retry(self):
         original = GitHub("request")
         self.assertIn("Requested approval-only retry", original.execute()[0])
@@ -271,6 +403,8 @@ class ApprovalRetryTest(unittest.TestCase):
             lambda g: g.live["head"].update(sha=TAG),
             lambda g: g.live["base"].update(sha=TAG),
             lambda g: g.live["head"].update(repo={"id": 1}),
+            lambda g: g.live["base"].update(repo={"id": 1}),
+            lambda g: g.live["base"].update(ref=""),
             lambda g: g.live.update(draft=True),
             lambda g: g.check.update(conclusion="failure"),
             lambda g: g.check.update(status="queued"),

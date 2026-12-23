@@ -575,13 +575,20 @@ commit. It fails closed if the App check cannot be uniquely identified. It does
 not rerun inference, change branch protection, or grant
 approval.
 
-For compatible future runs in `malsabbagh/review-sensei`, a successful
-listener can trigger **ReviewSensei approval-only retry**. It requests one
-new attempt of the original failed `review / v6` job only when that job
-ran the versioned retry marker, only the review step failed, and the
-repository, PR, head, base, signed v6 workflow and current App verdict match.
-Older runs, forks, ambiguous targets, other workflows and consumer repositories
-do not qualify. Attempt one stays visible.
+In `malsabbagh/review-sensei`, the **ReviewSensei approval-only retry**
+workflow runs on trusted `main` even when the PR targets a stacked or release
+branch in the same repository. It requests one retry of the original
+`review / v6` job after the listener succeeds. The job must have passed
+the versioned routing step and failed only at review. The PR number, head
+commit, base branch name and base commit must still match. Retargeting a PR
+invalidates the old match even if the two branches point to the same commit.
+
+Only one review run may qualify. Completed runs for an earlier base and
+confirmed skipped callers with no executed steps do not compete with it.
+An active run, ambiguous history or fork blocks the request. For bases other
+than `main`, the verifier pinned by the original signed v6 tag must also
+match the trusted verifier byte for byte. Older main-only jobs cannot gain
+this support through a job retry. Attempt one stays visible.
 
 On the Actions bot retry, the pinned verifier checks the App approval and
 check again. A mismatch or read error fails the retry without running a
