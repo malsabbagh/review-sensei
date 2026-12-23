@@ -335,15 +335,23 @@ class DocumentedCommandExecutionTests(unittest.TestCase):
     def test_documented_doctor_command_reports_json(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             result = self._run(Path(temporary), "doctor", "--json")
-            # A bare directory legitimately reports `action` for the
-            # automated-review admission check; both documented verdicts are
-            # exit 0 (configured checks passed) and exit 2 (action required).
-            self.assertIn(result.returncode, (0, 2), result.stderr)
+            self.assertEqual(result.returncode, 0, result.stderr)
             report = json.loads(result.stdout)
-            self.assertIn(report.get("status"), ("pass", "action"))
+            self.assertEqual(report.get("status"), "pass")
             self.assertIn("checks", report)
             self.assertTrue(
                 any(check.get("name") == "package" for check in report["checks"])
+            )
+            ci_result = self._run(Path(temporary), "doctor", "--ci", "--json")
+            self.assertEqual(ci_result.returncode, 2, ci_result.stderr)
+            ci_report = json.loads(ci_result.stdout)
+            self.assertEqual(ci_report.get("status"), "action")
+            self.assertIn(
+                ("automation-admission", "action"),
+                {
+                    (check.get("name"), check.get("status"))
+                    for check in ci_report["checks"]
+                },
             )
 
     def test_documented_plan_command_runs_on_a_bounded_diff(self) -> None:

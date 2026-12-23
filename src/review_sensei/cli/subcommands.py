@@ -290,6 +290,7 @@ def _run_doctor_command(arguments: list[str]) -> int:
             allow_data_egress=args.allow_data_egress,
             session_ledger=args.session_ledger,
             pull_request=args.pull_request,
+            include_session=args.include_session,
         )
         sys.stdout.write(render_diagnostic(report, as_json=args.as_json))
         return (

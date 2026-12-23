@@ -2,57 +2,80 @@
 
 ## First review on GitHub
 
-1. Select the repository when installing the [ReviewSensei GitHub App](https://github.com/apps/reviewsensei).
-   In its setup PR, inspect `.github/workflows/review-sensei-review.yml`, the
-   uninstall workflow, and the root `.reviewsensei.yml`. The caller's
-   `uses:` line identifies the [workflow channel](review-channel-references.md).
-2. Provision inference. The generated local configuration uses
-   `qwen3.5:4b`. Start Ollama and run `ollama pull qwen3.5:4b` on an online
-   runner labelled `self-hosted`, `linux`, `x64`, and `ollama`. For a
-   GitHub-hosted runner, select a hosted backend in `inference.backend`.
-   Remove the generated local `inference.model` to use the selected backend's
-   default, or set a compatible model. Set its Actions secret
-   (`OLLAMA_API_KEY`, `OPENROUTER_API_KEY`, or `OPENAI_API_KEY`).
-   The repository owner supplies runner capacity and pays for inference.
-3. Inspect the **App-generated caller** before merging the setup PR:
-   - **Production V6:** `review-sensei-v6.yml@v6-stable` is the published-only
-     channel after the operator activates it. An existing bare `@v6`
-     caller is the source-built channel and stays unchanged. Neither standard
-     caller needs an enrollment receipt. No per-repository receipt or
-     one-hour wait is required on that route. Keep writes off for a read-only
-     first review. Do not add a receipt or edit a caller to switch routes.
-   - **Receipt-gated v6:** If the generated caller contains a
-     `# ReviewSensei v6 enrollment receipt:` header, have the App operator
-     verify the receipt, v5 writer fence, and full one-hour drain after
-     `fenced_at` **before** merging. See the
-     [operator rollout procedure](v6-new-install-onboarding.md#rollout-sequence).
-   - **v5:** Use the advisory publication settings below. An existing v5
-     caller is not a v6 install.
-4. Merge the setup PR after reviewing its policy, then open a **new, non-draft
-   PR from a branch in the same repository** with a small text change.
+ReviewSensei separates **analysis** from **publication**. By default,
+installing the GitHub App runs in **read-only mode**: reviews appear solely in
+your GitHub Actions job summary so you can evaluate signal quality and runner
+latency before posting comments on teammate pull requests.
 
-| Reusable workflow in the caller | Settings for a first review | Where to look |
+### Step 1: Install the GitHub App (Zero PR Noise)
+
+1. Select your repository in the
+   [ReviewSensei GitHub App](https://github.com/apps/reviewsensei) to open an
+   automated setup pull request.
+2. Verify the generated caller (`.github/workflows/review-sensei-review.yml`)
+   uses `review-sensei-v6.yml@v6-stable` (or an existing `@v6` caller; see
+   [workflow channel references](review-channel-references.md)) and commits a
+   zero-write root `.reviewsensei.yml`:
+
+```yaml
+# .reviewsensei.yml — Safe read-only default
+schema: 1
+inference:
+  backend: local-ollama
+github:
+  automatic_reviews: true
+  writes: false
+```
+
+3. **Provision your model endpoint:**
+   - **Self-hosted local Ollama (default):** Attach a runner labeled
+     `self-hosted`, `linux`, `x64`, `ollama` with `ollama pull qwen3.5:4b`. No
+     API keys required.
+   - **Hosted provider:** Set `inference.backend` in `.reviewsensei.yml` and
+     add the matching repository Actions secret (`OLLAMA_API_KEY`,
+     `OPENROUTER_API_KEY`, or `OPENAI_API_KEY`). The repository owner supplies
+     runner capacity and pays for inference.
+4. Merge the setup PR and open a small **non-draft PR from the same
+   repository**. Open the **ReviewSensei review** Actions run summary to inspect
+   your first **ReviewSensei read-only review** tied to the exact PR head SHA.
+
+> **Migrations & legacy setups:** Standard `@v6-stable` and `@v6` installs need
+> no enrollment receipt or waiting period. For receipt-gated `@v6` callers,
+> manual `@v5` Actions setup, or fast failure triage, see the
+> [Operator Runbook](operations-and-migration.md).
+
+### Step 2: Enable PR Comments & Choose Your Merge Policy
+
+Once you are satisfied with read-only output in Actions summaries, enable PR
+publication in `.reviewsensei.yml` using the policy level that matches your
+team's workflow:
+
+```yaml
+schema: 1
+inference:
+  backend: local-ollama
+github:
+  automatic_reviews: true
+  writes: true
+  reviews: advisory # Options: advisory | blocking | auto-approve
+```
+
+| Policy Mode (`github.reviews`) | Inline Comments & Summary | Merge Gate Behavior | Best For |
+| --- | --- | --- | --- |
+| `advisory` | Published | Neutral check run; never blocks or auto-approves | Initial team rollout and signal tuning |
+| `blocking` | Published | Enforces via the `ReviewSensei` check run; never auto-approves | Teams requiring human approval alongside automated defect gating |
+| `auto-approve` (default when `writes: true`) | Published | Approves clean, fully covered heads; submits `REQUEST_CHANGES` on required fixes; withholds on partial coverage | High-velocity repos with strict deterministic coverage rules |
+
+### Step 3: Advanced Capabilities (Opt-In)
+
+Keep your root `.reviewsensei.yml` minimal; enable additional surfaces only when
+needed:
+
+| Setting | Default | Behavior When Enabled |
 | --- | --- | --- |
-| `review-sensei-v6.yml@v6-stable` (or existing `@v6`) | Keep the generated `github.automatic_reviews: true` and `github.writes: false` (v6-specific read-only analysis; v5 requires `github.writes: true`). The coordinator admits read-only analysis for the PR head. | Open the **ReviewSensei review** Actions run. Its job summary shows **ReviewSensei read-only review** with the head SHA and review text. The PR receives no review or check in this mode. |
-| `review-sensei-run.yml@v5` | The public v5 workflow gates its review jobs on `github.writes: true`. Choose `github.reviews: advisory` for a first App-authored review without automatic approval. Keep automatic reviews on. | Look for the review on the PR. The caller handles OIDC and the broker-attested PR session ledger. With writes off, bootstrap can finish while the review jobs are skipped. |
-
-For manual Actions setup on v5, take the **complete caller** from
-[this workflow revision](https://github.com/malsabbagh/review-sensei/blob/40b4f52face3402fc3a9cd51387bde7cf53c3951/examples/github-actions/review-sensei-review.yml).
-It supplies the event filters, required inputs, token permissions and named
-secrets. The caller follows the managed `@v5` tag. Publication requires the
-App installation and its broker. A receipt-gated v6 proposal carries a
-repository-specific enrollment receipt. Only that rollout follows the
-[v6 onboarding procedure](v6-new-install-onboarding.md#rollout-sequence).
-
-If the run waits for a runner, check its labels and online status. If the
-planner skips the review, check the caller channel, event, and policy on the
-default branch. If the coordinator holds admission (for example,
-`v6_lease_unauthorized_tuple` in the Actions run summary), ask the App operator
-to match the installed repository and signed workflow tag to the Actions run.
-Check for a rollback hold or a restricted rollout. On a receipt-gated install also match
-the receipt and the repository to `V6_NEW_INSTALL_ONBOARDING.activations` and
-verify the fence and drain. Compare the Actions run’s head SHA with the current
-PR head on GitHub, not with the installation activation.
+| `github.mentions` | `true` | Enables bounded thread replies to authorized `@reviewsensei` questions when `github.writes: true`. Maintainer operational commands (`@reviewsensei review status\|pause\|continue\|reenroll`, `@reviewsensei verify`, `@reviewsensei dismiss\|defer\|accept-risk`) stay active whenever writes are enabled, re-authorized against the broker-attested actor. |
+| `github.learning` | `disabled` | `proposals` emits candidate learnings in `review.json`; `pull-requests` opens or updates a maintainer-reviewed draft learning PR on the default branch. |
+| `github.artifacts` | `none` | `diagnostics` uploads `review.json` as a retained GitHub Actions workflow artifact. |
 
 ## Copy agent skills into another repository
 
@@ -141,34 +164,17 @@ Repair actions:
 | `repository-metadata` action | Use a read-only `GITHUB_TOKEN` you already have; doctor never mints a broker token. |
 | `compatibility` action | Supply a validated compatibility manifest path. |
 
-Optional `--network` probes are read-only GETs. In a bare directory
-`package` and `packaged-assets` can pass while `automation-admission`
-reports `action` and doctor exits `2`. A one-shot local review can still
-run. The following historical output is from core 0.6.16.
-
-```text
-status: action
-version: 0.6.16
-pass: package — 0.6.16
-pass: packaged-assets — default stages and categories available
-pass: provider-mode — local (offline check)
-pass: review-convergence — mode=merge-focused enforcement=publication compatibility=explicit-opt-in rounds=uncapped failed_attempts=6
-action: automation-admission — operator mode cannot report automated-review admission without a session ledger
-pass: verification-scope — status=baseline-required round=initial late_admission=False reason=missing-baseline
-pass: stages — packaged default stages selected
-pass: categories — packaged default categories selected
-pass: context — no supplemental context configured
-pass: symbol-context — opt-in trusted-base symbol context is disabled by default
-pass: review-gate — the merge gate is the check 'ReviewSensei' produced by App 'reviewsensei[bot]'; 'ReviewSensei' must be marked required by a repository administrator (ReviewSensei requests no Administration permission and never changes branch protection), the App needs Checks: write to publish the gate (eligible auto-approval may still proceed without it), and GitHub never runs required checks on App-authored pull requests
-unknown: network — not checked (offline mode)
-```
-
-`status: pass` (exit `0`) appears only when every configured check passes —
-including `automation-admission`, which reports `pass` when the session ledger
-for the configured repository and pull request admits the round. `review-gate`
-reports `pass` as guidance that the gate contract is understood, not as proof
-that branch protection is configured. See
-[`docs/diagnostics.md`](diagnostics.md) for the exit-code contract.
+Optional `--network` probes are read-only GETs. By default,
+`review-sensei doctor --json` checks **local workstation readiness** and exits
+`0` when package, packaged assets, provider configuration, credential presence,
+and configured directory checks pass. Pass `--session` or `--ci` (or supply
+`--session-ledger` / `REVIEWSENSEI_SESSION_LEDGER`) to also evaluate
+session-backed PR automation admission (`automation-admission`), which exits
+`2` if no ready session ledger exists. `review-gate` reports `pass` as
+guidance that the gate contract is understood, not as proof that branch
+protection is configured. See [`docs/diagnostics.md`](diagnostics.md) for the
+exit-code contract and [`docs/operations-and-migration.md`](operations-and-migration.md)
+for failure triage.
 
 Preview a review without provider or GitHub writes:
 
@@ -540,12 +546,14 @@ publication job of one run resolve the same broker-attested comment ledger, so
 rounds, baselines, and dispositions recorded by one job are visible to the next
 instead of living on a runner filesystem no later job can read; the first job
 of a fresh installation enrolls the marker when the broker reports no prior
-session. The ledger requirement is
-operator-visible only on the local CLI path: `review-sensei github review`
-without `--session-ledger` or `--github-session-ledger` reports `doctor`
-`status=action` (exit 2) and `plan` lists `session-ledger-required`, and an
-unadmitted round is skipped with zero provider calls rather than silently
-downgraded. See [`docs/diagnostics.md`](diagnostics.md) and
+session. The ledger requirement applies to session-backed PR automation: running
+`review-sensei doctor --session` (or `--ci`) or `review-sensei github review`
+without `--session-ledger` / `--github-session-ledger` reports
+`automation-admission: action` (exit `2`), and `plan` lists
+`session-ledger-required`. An unadmitted round is skipped with zero provider
+calls rather than silently downgraded. Default `review-sensei doctor` checks
+local workstation readiness only. See [`docs/diagnostics.md`](diagnostics.md)
+and
 [ADR 0055](adr/archive/0055-merge-focused-default-and-legacy-retirement.md).
 
 To enable automatic same-repository analysis, set

@@ -13,13 +13,13 @@ j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
 <meta name="theme-color" content="#070913" />
 <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
 <link rel="canonical" href="https://reviewsensei.dev/" />
-<title>ReviewSensei — AI code review. Your models. Your standards. Your control.</title>
-<meta name="description" content="Review pull requests with repository-owned knowledge, configurable review stages, and explicit coverage. Run in your own GitHub Actions environment or locally, and decide what it can publish and learn." />
+<title>ReviewSensei — Deterministic guardrails for AI code review.</title>
+<meta name="description" content="Open-source, provider-neutral PR review engine with focused specialist stages, versioned JSON schemas, explicit per-file coverage, and zero-write previews. Your models. Your runners. Your merge gates." />
 
 <meta property="og:type" content="website" />
 <meta property="og:url" content="https://reviewsensei.dev/" />
-<meta property="og:title" content="ReviewSensei — AI code review. Your models. Your standards. Your control." />
-<meta property="og:description" content="Review pull requests with repository-owned knowledge, configurable review stages, and explicit coverage. Run in your own GitHub Actions environment or locally." />
+<meta property="og:title" content="ReviewSensei — Deterministic guardrails for AI code review." />
+<meta property="og:description" content="Open-source, provider-neutral PR review engine with focused specialist stages, versioned JSON schemas, explicit per-file coverage, and zero-write previews." />
 <meta property="og:image" content="https://reviewsensei.dev/assets/favicon.svg" />
 <meta property="og:site_name" content="ReviewSensei" />
 
@@ -498,19 +498,19 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
 <section class="hero">
   <div class="container hero-grid">
     <div>
-      <div class="eyebrow"><span class="dot"></span> Open source · Alpha · Repository-aware</div>
-      <h1><span class="grad">AI code review.</span><br/>Your models. Your standards. Your control.</h1>
+      <div class="eyebrow"><span class="dot"></span> Open source · Provider-neutral · Deterministic guardrails</div>
+      <h1><span class="grad">Deterministic guardrails</span><br/>for AI code review.<br/>Your models. Your runners. Your merge gates.</h1>
       <p class="lede">
-        Review pull requests with repository-owned knowledge, configurable review stages, and explicit coverage. Run in your own GitHub Actions environment or locally, and decide what it can publish and learn.
+        Instead of piping a raw <code>git diff</code> into one opaque prompt, ReviewSensei decomposes review into focused specialist stages — <strong>Correctness, Architecture, Security, and Performance</strong> — and validates every output against versioned JSON schemas, diff-line bounds, and explicit per-file coverage contracts before anything touches your pull request.
       </p>
       <div class="actions">
         <a class="btn btn-primary" href="/getting-started/">Set up GitHub reviews <span aria-hidden="true">→</span></a>
         <a class="btn btn-ghost" href="/getting-started/#panel-cli">Try the CLI</a>
       </div>
       <div class="meta">
-        <span><i></i>Bring your own model</span>
+        <span><i></i>Read-only by default</span>
         <span><i></i>Your execution environment</span>
-        <span><i></i>Separate write controls</span>
+        <span><i></i>Zero-write previews</span>
       </div>
       <div class="review-seal" aria-hidden="true">Reviewed<br>with context</div>
     </div>
@@ -591,18 +591,18 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
 <section class="section" id="features">
   <div class="container">
     <div class="section-head reveal">
-      <div class="kicker">Demonstrable controls</div>
-      <h2>Review behavior you can inspect and reproduce.</h2>
-      <p>Capabilities below ship in the open-source engine today. Defaults and opt-in gates are noted where release posture matters — see <a href="/examples/" style="color:var(--red-soft);font-weight:700">fixture walkthroughs</a> for reproducible examples.</p>
+      <div class="kicker">Why platform &amp; security teams choose ReviewSensei</div>
+      <h2>Review behavior you can inspect, reproduce, and gate.</h2>
+      <p>Every output passes deterministic schema, location, and coverage checks before publication. Inspect our <a href="/security/" style="color:var(--red-soft);font-weight:700">Verification Guarantees &amp; Boundaries</a> or replay <a href="/examples/" style="color:var(--red-soft);font-weight:700">reproducible fixture walkthroughs</a>.</p>
     </div>
 
     <div class="feature-grid">
-      <article class="feature reveal"><span class="tag">Coverage</span><div class="ficon">◎</div><h3>Per-file coverage outcomes</h3><p>Large-change orchestration (opt-in) emits explicit per-path outcomes: reviewed, partially-reviewed, excluded-by-policy, unsupported, and budget-exhausted. Incomplete enumeration never reports a fully reviewed plan.</p></article>
-      <article class="feature reveal"><span class="tag">Identity</span><div class="ficon">◇</div><h3>Stable finding identities</h3><p>Incremental reviews derive lifecycle states (<code>new</code>, <code>still-present</code>, <code>fixed</code>, <code>outdated</code>, <code>uncertain</code>) from stable fingerprints. A later response omitting a concern is not treated as proof the defect is fixed.</p></article>
-      <article class="feature reveal"><span class="tag">Learning</span><div class="ficon">↗</div><h3>Learning lifecycle</h3><p>Proposed learnings appear in the review result → draft learning PR → maintainer approval on the trusted base → future selection for matching paths. Thread resolution and learning approval are separate from code correctness.</p></article>
-      <article class="feature reveal"><span class="tag">Context</span><div class="ficon">⌘</div><h3>Trusted lenses &amp; stages</h3><p>Configure path-scoped stages, categories, and trusted-base context. Symbol-aware source context is opt-in trusted-base policy, disabled by default.</p></article>
-      <article class="feature reveal"><span class="tag">Controls</span><div class="ficon">↔</div><h3>Separate write switches</h3><p>Independent controls for analysis, comment publication, automatic approval/request-changes, learning proposals, learning PRs, <code>@reviewsensei</code> conversations, and artifact retention.</p></article>
-      <article class="feature reveal"><span class="tag">Diagnostics</span><div class="ficon">{"</>"}</div><h3>Bounded diagnostics &amp; plans</h3><p><code>review-sensei doctor</code> and <code>review-sensei plan</code> perform zero-provider-call, zero-write previews of configuration, stages, budgets, and skip reasons before you publish.</p></article>
+      <article class="feature reveal"><span class="tag">Control</span><div class="ficon">◇</div><h3>Execution and inference stay yours</h3><p>Run completely offline with local Ollama (<code>qwen3.5:4b</code>), or select Ollama Cloud, OpenRouter (Zero Data Retention, upstream pinned, no silent fallbacks), Google Gemini (core CLI), or OpenAI-compatible endpoints. The core engine never persists raw prompts or raw provider responses.</p></article>
+      <article class="feature reveal"><span class="tag">Coverage</span><div class="ficon">◎</div><h3>No silent partial approvals</h3><p>Large diffs and token-budget limits emit explicit per-file coverage states (<code>reviewed</code>, <code>partially-reviewed</code>, <code>excluded-by-policy</code>, <code>unsupported</code>, <code>budget-exhausted</code>). Incomplete coverage automatically withholds PR approval rather than emitting a fabricated confidence score.</p></article>
+      <article class="feature reveal"><span class="tag">Identity</span><div class="ficon">◇</div><h3>Stateful finding lifecycles</h3><p>Stable finding fingerprints track defects across commits (<code>new</code>, <code>still-present</code>, <code>fixed</code>, <code>outdated</code>, <code>uncertain</code>). Resolving a conversation on GitHub or an omission from a later model pass never silently marks an unpatched bug as fixed.</p></article>
+      <article class="feature reveal"><span class="tag">Memory</span><div class="ficon">↗</div><h3>Git-native team memory</h3><p>Approved review learnings live as versioned files in your repository via maintainer-reviewed draft PRs — never locked inside a third-party SaaS database.</p></article>
+      <article class="feature reveal"><span class="tag">Preview</span><div class="ficon">{"</>"}</div><h3>Zero-write previews</h3><p>Inspect execution plans, active stages, and budgets offline via <code>review-sensei plan</code>, and verify local workstation readiness with <code>review-sensei doctor</code> before enabling a single provider call or GitHub write.</p></article>
+      <article class="feature reveal"><span class="tag">Boundaries</span><div class="ficon">↔</div><h3>Verification guarantees &amp; boundaries</h3><p>LLM output is treated as untrusted candidate data across four deterministic gates: schema contract, diff-line bounds, candidate evidence (<code>ADR 0039</code>), and coverage/approval gating (<code>ADR 0044</code>). <a href="/security/" style="color:var(--red-soft);font-weight:700">See guarantees →</a></p></article>
     </div>
   </div>
 </section>
@@ -659,10 +659,9 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
     <div class="install reveal">
     <div class="tabs" role="tablist" aria-label="Install examples">
       <button class="tab active" data-command="gh" role="tab" aria-selected="true" aria-controls="command" id="tab-gh" tabindex="0">GitHub App</button>
-      <button class="tab" data-command="action" role="tab" aria-selected="false" aria-controls="command" id="tab-action" tabindex="-1">GitHub Action</button>
-      <button class="tab" data-command="cli" role="tab" aria-selected="false" aria-controls="command" id="tab-cli" tabindex="-1">CLI</button>
+      <button class="tab" data-command="cli" role="tab" aria-selected="false" aria-controls="command" id="tab-cli" tabindex="-1">Local CLI</button>
     </div>
-      <div class="command" id="command" role="tabpanel" aria-labelledby="tab-gh"><a href="https://github.com/apps/reviewsensei">Install the ReviewSensei GitHub App →</a><br/>Look for <code>@v6-stable</code> in a new production setup PR and follow the <a href="/getting-started/">first-review steps for its channel</a>.</div>
+      <div class="command" id="command" role="tabpanel" aria-labelledby="tab-gh"><a href="https://github.com/apps/reviewsensei">Install the ReviewSensei GitHub App →</a><br/>Generates a read-only <code>@v6-stable</code> setup PR. Reviews appear in Actions summaries until you enable PR writes. <a href="/getting-started/">Getting started →</a></div>
       <div class="install-grid">
         <div class="mini"><b>Your model credentials stay yours</b><p>Configure your provider in your own execution environment. ReviewSensei should not need to become the owner of your model account.</p></div>
         <div class="mini"><b>Your review memory stays portable</b><p>Repository-specific learnings can live in Git so they remain reviewable, versioned, and independent from any individual LLM vendor.</p></div>
@@ -717,9 +716,8 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
 
 <script>
 const commands = {
-  gh: '<a href="https://github.com/apps/reviewsensei">Install the ReviewSensei GitHub App →</a><br>Look for <code>@v6-stable</code> in a new production setup PR and follow the <a href="/getting-started/">first-review steps for its channel</a>.',
-  action: '<a href="/getting-started/#panel-actions">Manual Actions setup →</a><br>For new production installs, use the App-generated <code>@v6-stable</code> caller. The v5 download is for legacy setups.',
-  cli: '<span class="accent"># In a Python virtual environment on a feature branch based on main</span><br><!-- release-installation:home-cli:start -->pip install review-sensei==0.9.6<!-- release-installation:home-cli:end --><br># With local Ollama running:<br>ollama pull qwen3.5:4b<br>review-sensei prepare-diff --repository . --base-ref main --head-ref HEAD --output pr.patch<br>review-sensei --diff pr.patch --format json --output review.json'
+  gh: '<a href="https://github.com/apps/reviewsensei">Install the ReviewSensei GitHub App →</a><br>Generates a read-only <code>@v6-stable</code> setup PR. Reviews appear in Actions summaries until you enable PR writes. <a href="/getting-started/">Getting started →</a>',
+  cli: '<span class="accent"># In a Python virtual environment on a feature branch based on main</span><br><!-- release-installation:home-cli:start -->pip install review-sensei==0.9.6<!-- release-installation:home-cli:end --><br># With local Ollama running:<br>ollama pull qwen3.5:4b<br>review-sensei prepare-diff --repository . --base-ref main --head-ref HEAD --output pr.patch<br>review-sensei plan --diff pr.patch --json<br>review-sensei --diff pr.patch --format json --output review.json'
 };
 const tabs = Array.from(document.querySelectorAll(".tab"));
 function selectTab(tab){

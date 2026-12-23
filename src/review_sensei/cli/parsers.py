@@ -513,6 +513,17 @@ def _doctor_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--session",
+        "--ci",
+        action="store_true",
+        dest="include_session",
+        help=(
+            "Check session-backed PR automation admission "
+            "(also enabled automatically when --session-ledger or "
+            "REVIEWSENSEI_SESSION_LEDGER is set)."
+        ),
+    )
+    parser.add_argument(
         "--session-ledger",
         type=Path,
         help=(

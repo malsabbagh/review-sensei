@@ -72,10 +72,10 @@
 <main id="main">
   <section class="page-hero">
     <div class="container">
-      <div class="kicker">Fixture walkthroughs</div>
+      <div class="kicker">Reproducibility harness</div>
       <h1>Reproducible review examples</h1>
-      <p class="lede">Every walkthrough on this page is a <strong>fixture demonstration</strong> or <strong>illustration</strong> using the CC0-1.0 synthetic corpus in <code>evaluation/v1/</code>. Nothing here is a live public pull request, retained production run, or measured quality claim.</p>
-      <p class="callout" style="margin-top:20px"><strong>Alpha software.</strong> Capabilities and defaults evolve. Re-run the commands below from a checkout of the matching source release to reproduce the deterministic review content shown here. Runtime documents also carry additive outcome fields, so treat the corpus evaluator — not a byte comparison — as the reproduction check.</p>
+      <p class="lede">These walkthroughs replay the CC0-1.0 synthetic fixture corpus in <code>evaluation/v1/</code> offline with zero credentials — exercising deterministic schema validation, diff-line bounds, coverage states, and finding lifecycles.</p>
+      <p class="callout" style="margin-top:20px"><strong>Verification Guarantees &amp; Boundaries.</strong> The <code>evaluation/v1/</code> corpus is a deterministic regression harness, not a live pull-request benchmark. Re-run the commands below from a checkout of the matching source release to verify runtime output with the corpus evaluator. See <a href="/security/" style="color:var(--red-soft);font-weight:700">Security &amp; guarantees</a> for the 4-layer verification contract.</p>
     </div>
   </section>
 

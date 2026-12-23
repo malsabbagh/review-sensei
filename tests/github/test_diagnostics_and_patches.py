@@ -46,12 +46,18 @@ class DiagnosticsTests(unittest.TestCase):
     def test_doctor_is_bounded_and_reports_unknown_network(self):
         report = run_doctor()
         self.assertEqual(report["schema_version"], "v1")
-        self.assertEqual(report["status"], "action")
+        self.assertEqual(report["status"], "pass")
         self.assertTrue(
             any(
                 check["name"] == "network" and check["status"] == "unknown"
                 for check in report["checks"]
             )
+        )
+        session_report = run_doctor(include_session=True)
+        self.assertEqual(session_report["status"], "action")
+        self.assertIn(
+            ("automation-admission", "action"),
+            {(check["name"], check["status"]) for check in session_report["checks"]},
         )
 
     def test_doctor_reports_the_expected_check_identity_and_producer(self):
@@ -190,7 +196,7 @@ class DiagnosticsTests(unittest.TestCase):
                 categories_dir=categories_dir,
                 context_root=context_dir,
             )
-            self.assertEqual(report["status"], "action")
+            self.assertEqual(report["status"], "pass")
             self.assertTrue(
                 all(
                     check["status"] == "pass"
@@ -493,7 +499,7 @@ class DiagnosticProbeTests(unittest.TestCase):
             provider_mode="local",
             base_url="http://127.0.0.1:11434/api",
         )
-        self.assertEqual(report["status"], "action")
+        self.assertEqual(report["status"], "pass")
         names = {check["name"] for check in report["checks"]}
         self.assertIn("endpoint", names)
         self.assertIn("model", names)
