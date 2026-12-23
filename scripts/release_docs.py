@@ -33,10 +33,8 @@ INSTALLATION_TARGETS = {
     "getting-started/index.html": (
         "release-heading",
         "release-info",
-        "actions-pip",
         "cli-pip",
         "cli-npm",
-        "fallback-actions",
         "fallback-cli",
     ),
 }

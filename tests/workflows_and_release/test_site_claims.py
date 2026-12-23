@@ -23,15 +23,12 @@ BANNED_PATTERNS = [
     re.compile(r"\b(?:fully|100%)\s+(?:secure|private|accurate)\b", re.I),
 ]
 
-# Honesty qualifiers each claim-bearing page must keep somewhere in its copy.
-# The original "illustrative"/"schema"/"alpha" set is preserved for every page
-# that makes capability claims; the security page carries one more because it
-# is the page that states what the project does not promise. Getting-started is
-# absent because it is instructional and makes no capability claim.
+# Honesty and verification-boundary qualifiers each claim-bearing page must keep.
+# Getting-started is absent because it is instructional and makes no capability claim.
 REQUIRED_QUALIFIERS = {
-    INDEX: ("illustrative", "schema", "alpha"),
-    SECURITY: ("illustrative", "schema", "alpha", "does not guarantee"),
-    EXAMPLES: ("illustrative", "schema", "alpha"),
+    INDEX: ("schema", "boundaries"),
+    SECURITY: ("schema", "non-guarantee", "does not guarantee"),
+    EXAMPLES: ("schema", "synthetic", "fixture"),
 }
 
 ANY_LINK = re.compile(r'href="([^"]+)"')

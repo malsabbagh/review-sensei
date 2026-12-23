@@ -324,10 +324,10 @@ class OpenAIConfigurationTests(IsolatedWorkingDirectoryMixin, unittest.TestCase)
         for command in ("doctor", "plan", "host-plan"):
             with self.subTest(command=command):
                 status, output, error = self.invoke([command, "--json"])
-                # This offline fixture has no automation ledger or diff.
-                # Doctor needs action; plan is incomplete; host-plan is valid.
+                # This offline fixture has no diff; doctor checks local
+                # workstation readiness, plan is incomplete, host-plan is valid.
                 self.assertEqual(
-                    status, {"doctor": 2, "plan": 3, "host-plan": 0}[command], error
+                    status, {"doctor": 0, "plan": 3, "host-plan": 0}[command], error
                 )
                 report = json.loads(output)
                 effective = (
@@ -350,7 +350,7 @@ class OpenAIConfigurationTests(IsolatedWorkingDirectoryMixin, unittest.TestCase)
             status, output, error = self.invoke(
                 [command, "--base-url", OTHER, "--allow-custom-endpoint", "--json"]
             )
-            self.assertEqual(status, {"doctor": 2, "plan": 3}[command], error)
+            self.assertEqual(status, {"doctor": 0, "plan": 3}[command], error)
             self.assertEqual(
                 json.loads(output)["provider_configuration"]["base_url"], OTHER
             )
@@ -366,7 +366,7 @@ class OpenAIConfigurationTests(IsolatedWorkingDirectoryMixin, unittest.TestCase)
             status, output, error = self.invoke(
                 [command, "--base-url", "https://api.openai.com/v1", "--json"]
             )
-            self.assertEqual(status, {"doctor": 2, "plan": 3}[command], error)
+            self.assertEqual(status, {"doctor": 0, "plan": 3}[command], error)
             effective = json.loads(output)["provider_configuration"]
             self.assertFalse(effective["allow_custom_endpoint"])
             self.assertEqual(
