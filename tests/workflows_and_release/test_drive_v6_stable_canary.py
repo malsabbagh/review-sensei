@@ -12,7 +12,7 @@ import unittest
 from contextlib import redirect_stderr
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -327,6 +327,13 @@ class DriveCanaryTests(unittest.TestCase):
                     "patch": '@@ -1 +1,3 @@\n+def hours_to_seconds(hours: int) -> int:\n+    """Convert whole hours to seconds."""\n+    return hours * 60',
                 }
             ],
+            "pulls/5/reviews?per_page=100": [
+                {
+                    "id": 504,
+                    "state": "APPROVED",
+                    "user": {"login": driver.canary.APP, "type": "Bot"},
+                }
+            ],
         }
         pushes: list[list[str]] = []
         dismissals: list[list[str]] = []
@@ -469,7 +476,9 @@ class DriveCanaryTests(unittest.TestCase):
             )
 
         with (
-            patch.object(driver.canary, "api", side_effect=pages.__getitem__),
+            patch.object(
+                driver.canary, "api", side_effect=pages.__getitem__
+            ) as mock_api,
             patch.object(subprocess, "run", side_effect=fake_put),
         ):
             result = driver._dismiss_prior_app_approvals(
@@ -477,6 +486,13 @@ class DriveCanaryTests(unittest.TestCase):
             )
         self.assertEqual(result, [201, 206])
         self.assertEqual(dismissed_ids, [201, 206])
+        self.assertEqual(
+            mock_api.call_args_list,
+            [
+                call("pulls/4/reviews?per_page=100"),
+                call("pulls/4/reviews?per_page=100&page=2"),
+            ],
+        )
 
     def test_dismiss_prior_app_approvals_fails_closed_without_leaking_token(self):
         valid_review = [
@@ -527,6 +543,62 @@ class DriveCanaryTests(unittest.TestCase):
             ):
                 driver._dismiss_prior_app_approvals(4, "secret-tok", reason="refresh")
             self.assertNotIn("secret-tok", str(ctx.exception))
+
+        # Non-dict review returned directly by list_pr_reviews fails closed.
+        with (
+            patch.object(driver.canary, "list_pr_reviews", return_value=["bad-entry"]),
+            self.assertRaisesRegex(
+                driver.CanaryDriveError, "unexpected canary review payload"
+            ),
+        ):
+            driver._dismiss_prior_app_approvals(4, "secret-tok", reason="refresh")
+
+        # Empty, whitespace-only, or oversized reason fails closed before any API call.
+        for bad_reason in ("", "   \n\t", "a" * 1025):
+            with (
+                self.subTest(bad_reason_len=len(bad_reason)),
+                patch.object(driver.canary, "list_pr_reviews") as mock_list,
+                self.assertRaisesRegex(
+                    driver.CanaryDriveError, "invalid canary review dismissal reason"
+                ),
+            ):
+                driver._dismiss_prior_app_approvals(4, "secret-tok", reason=bad_reason)
+            mock_list.assert_not_called()
+
+        # Control characters and newlines are stripped from dismissal reason.
+        with (
+            patch.object(driver.canary, "list_pr_reviews", return_value=valid_review),
+            patch.object(
+                subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    [], 0, _http_raw(200, {"id": 301, "state": "DISMISSED"}), ""
+                ),
+            ) as mock_run,
+        ):
+            driver._dismiss_prior_app_approvals(
+                4, "secret-tok", reason="line1\nline2\x00"
+            )
+        self.assertIn("message=line1line2", mock_run.call_args.args[0])
+
+        # Non-int or non-positive PR numbers fail closed at entry before subprocess calls.
+        for bad_pr in (True, 0, -1):
+            with (
+                self.subTest(bad_pr=bad_pr),
+                patch.object(subprocess, "run") as mock_run,
+                self.assertRaisesRegex(
+                    driver.CanaryDriveError, "positive canary PR number required"
+                ),
+            ):
+                driver.refresh_canary_repo(
+                    token="secret-tok",
+                    target_ref="v1.2.3",
+                    source_sha=SOURCE,
+                    mode="pre-promotion",
+                    clean_pr=bad_pr,
+                    required_pr=5,
+                )
+            mock_run.assert_not_called()
 
     def test_refresh_canary_repo_detects_concurrent_branch_modification(self):
         repo_meta = {"id": driver.canary.REPOSITORY_ID}

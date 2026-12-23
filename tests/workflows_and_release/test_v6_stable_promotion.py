@@ -689,6 +689,10 @@ class StablePromotionTests(unittest.TestCase):
         self.assertEqual(always_fail.call_count, 3)
         self.assertEqual(exhausted["eligible"], "false")
         self.assertEqual(exhausted["reason"], "awaiting-paired-publication")
+        self.assertEqual(exhausted["drive_canary"], "false")
+        self.assertEqual(exhausted["should_promote"], "false")
+        self.assertEqual(exhausted["clean_pr"], "")
+        self.assertEqual(exhausted["required_pr"], "")
 
         # Already-current stable tag exits ineligible cleanly.
         self.publish_status["status"] = "completed"
@@ -773,14 +777,20 @@ class StablePromotionTests(unittest.TestCase):
         ]
         self.data[f"pulls/{pr}/reviews?per_page=100"] = filler
         self.data[f"pulls/{pr}/reviews?per_page=100&page=2"] = [latest_review]
-        obs = marshal.current_case(
-            pr,
-            run_id,
-            "APPROVED",
-            SOURCE,
-            RELEASE,
-            CORE,
-        )
+        with patch.object(
+            marshal.canary,
+            "list_pr_reviews",
+            wraps=marshal.canary.list_pr_reviews,
+        ) as list_reviews:
+            obs = marshal.current_case(
+                pr,
+                run_id,
+                "APPROVED",
+                SOURCE,
+                RELEASE,
+                CORE,
+            )
+        list_reviews.assert_called_once_with(pr)
         self.assertEqual(obs["case"]["review_id"], latest_review["id"])
 
     def test_workflow_isolates_canary_driver_and_signing_credentials(self):

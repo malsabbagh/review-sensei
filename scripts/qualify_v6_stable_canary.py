@@ -50,7 +50,11 @@ def list_pr_reviews(pr_number: int, *, max_pages: int = MAX_REVIEW_PAGES) -> lis
         if page_num > 1:
             path += f"&page={page_num}"
         page = api(path)
-        if not isinstance(page, list) or len(page) > 100:
+        if (
+            not isinstance(page, list)
+            or len(page) > 100
+            or not all(isinstance(item, dict) for item in page)
+        ):
             raise ValueError("canary review evidence is incomplete")
         reviews.extend(page)
         if len(page) < 100:
@@ -59,7 +63,9 @@ def list_pr_reviews(pr_number: int, *, max_pages: int = MAX_REVIEW_PAGES) -> lis
 
 
 def validate_native_review(reviews, sha, expected, started, completed):
-    if not isinstance(reviews, list):
+    if not isinstance(reviews, list) or not all(
+        isinstance(item, dict) for item in reviews
+    ):
         raise ValueError("canary review evidence is incomplete")
     candidates = [
         review

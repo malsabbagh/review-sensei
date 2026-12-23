@@ -279,10 +279,15 @@ def _dismiss_prior_app_approvals(
     pr_number: int, token: str, *, reason: str
 ) -> list[int]:
     """Dismiss active bot APPROVED reviews so a patch-identical rebase earns a fresh one."""
+    clean_reason = "".join(ch for ch in reason if ch >= " " and ch != "\x7f").strip()
+    if not clean_reason or len(clean_reason.encode("utf-8")) > 1024:
+        raise CanaryDriveError("invalid canary review dismissal reason")
     reviews = canary.list_pr_reviews(pr_number)
     dismissed: list[int] = []
     for review in reviews:
-        if not isinstance(review, dict) or review.get("state") != "APPROVED":
+        if not isinstance(review, dict):
+            raise CanaryDriveError("unexpected canary review payload")
+        if review.get("state") != "APPROVED":
             continue
         user = review.get("user")
         if (
@@ -305,7 +310,7 @@ def _dismiss_prior_app_approvals(
                 "--hostname",
                 "github.com",
                 "-f",
-                f"message={reason}",
+                f"message={clean_reason}",
             ],
             env=_git_env(token),
             capture_output=True,
@@ -358,6 +363,13 @@ def refresh_canary_repo(
     """Update canary main caller ref and refresh both synthetic fixture PR branches."""
     _validate_target_ref(target_ref, mode=mode)
     source = sha(source_sha)
+    if (
+        type(clean_pr) is not int
+        or clean_pr < 1
+        or type(required_pr) is not int
+        or required_pr < 1
+    ):
+        raise CanaryDriveError("positive canary PR number required")
     if clean_pr == required_pr:
         raise CanaryDriveError("clean and required-fix PRs must be distinct")
 

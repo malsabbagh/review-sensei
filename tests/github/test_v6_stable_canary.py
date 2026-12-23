@@ -317,7 +317,27 @@ class StableCanaryTests(unittest.TestCase):
         ]
         data["pulls/10/reviews?per_page=100"] = filler
         data["pulls/10/reviews?per_page=100&page=2"] = [review()]
-        self.assertEqual(self.check(data)["review_id"], 57)
+        seen_review_paths: list[str] = []
+
+        def spy_api(path):
+            if path.startswith("pulls/10/reviews"):
+                seen_review_paths.append(path)
+            return data[path]
+
+        with (
+            patch.object(canary, "api", side_effect=spy_api),
+            patch.object(canary, "read_run_receipt", return_value=RECEIPT),
+        ):
+            result = canary.verify_case(
+                10, 41, "APPROVED", RECEIPT, TAG, TAG_OBJECT, 3600
+            )
+        self.assertEqual(result["review_id"], 57)
+        expected_pages = [
+            "pulls/10/reviews?per_page=100",
+            "pulls/10/reviews?per_page=100&page=2",
+        ]
+        # verify_case reads reviews twice (initial + post-run recheck), stopping at page 2 each time.
+        self.assertEqual(seen_review_paths, expected_pages * 2)
 
     def test_list_pr_reviews_rejects_exhausted_non_list_or_oversized_pages(self):
         full_page = [{"id": i} for i in range(100)]
@@ -326,9 +346,13 @@ class StableCanaryTests(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "evidence is incomplete"),
         ):
             canary.list_pr_reviews(10, max_pages=2)
-        for bad_page in ({"items": []}, [{"id": i} for i in range(101)]):
+        for bad_page in (
+            {"items": []},
+            [{"id": i} for i in range(101)],
+            ["not-a-dict"],
+        ):
             with (
-                self.subTest(bad_type=type(bad_page).__name__),
+                self.subTest(bad_page=type(bad_page).__name__, size=len(bad_page)),
                 patch.object(canary, "api", return_value=bad_page),
                 self.assertRaisesRegex(ValueError, "evidence is incomplete"),
             ):
