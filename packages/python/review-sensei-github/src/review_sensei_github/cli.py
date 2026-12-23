@@ -28,6 +28,7 @@ _PUBLIC = (
     "v6-run",
     "v6-pilot-run",
     "host-plan",
+    "autofix-status",
     "check-hosted-routes",
     "resolve-hosted-openrouter",
     "doctor",
@@ -38,6 +39,7 @@ _HELP = {
     "v6-run": "one v6 per-PR coordinator review lifecycle",
     "v6-pilot-run": "one opt-in v6 per-PR coordinator recovery lifecycle",
     "host-plan": "resolve the hosted runner plan",
+    "autofix-status": "observe an authenticated publication and independent PR gates",
     "check-hosted-routes": "inspect proposed hosted role bindings offline",
     "resolve-hosted-openrouter": "resolve the hosted OpenRouter model",
     "doctor": "run hosted diagnostics",
@@ -255,6 +257,10 @@ def _main(argv: list[str] | None = None) -> int:
             return 1
     if command == "host-plan":
         return run_host_plan(rest)
+    if command == "autofix-status":
+        from .autofix_status_cli import run_status
+
+        return run_status(rest)
     if command == "check-hosted-routes":
         from .v6_workflow_event import check_hosted_routes
 

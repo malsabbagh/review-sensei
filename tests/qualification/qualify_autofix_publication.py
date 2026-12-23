@@ -22,6 +22,7 @@ sys.path[:0] = [
 ]
 from autofix_publication import install_synthetic_publisher, install_synthetic_ready  # noqa: E402
 from qualify_autofix_preview import artifacts, git, invoke, setup  # noqa: E402
+from qualify_autofix_status import observe  # noqa: E402
 
 # The installed Code interpreter executes these fixed test operations in
 # separate processes. Only the first sees the original provider State.
@@ -373,6 +374,7 @@ def qualify(args, temp):
     assert git(repo, "show-ref") == before and git(repo, "status", "--porcelain") == b""
     assert calls.read_bytes() == b"one\n"
     return dict(
+        status=observe(temp, root, confirmed),
         state="confirmed",
         qualification="synthetic",
         live_qualified=False,

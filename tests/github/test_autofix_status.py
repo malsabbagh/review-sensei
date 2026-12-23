@@ -1,0 +1,417 @@
+"""The observer can hold or report independently observed gates, never write."""
+
+import hmac
+import io
+import json
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from copy import deepcopy
+from pathlib import Path
+from unittest.mock import patch
+
+from review_sensei_github import cli
+from review_sensei_github.autofix_status import observe_status
+from review_sensei_github.autofix_status_evidence import (
+    APP_ID,
+    OWNER,
+    REPOSITORIES,
+    REVIEWER,
+    Hold,
+    load_status_evidence,
+)
+from review_sensei_github.http import GitHubHttp
+
+from review_sensei.autofix.contract import canonical, digest
+from review_sensei.errors import ReviewInputError
+from scripts.ci import named_approval_preflight as preflight
+from tests.support.autofix_status import (
+    KEY,
+    MERGE,
+    NEW,
+    OLD,
+    PATH,
+    PR,
+    QUEUE,
+    REPO,
+    TRAILER,
+    History,
+    evidence_documents,
+    sha,
+    write_documents,
+)
+
+
+@unittest.skipUnless(
+    os.name == "posix", "the operator's receipt key requires POSIX owner checks"
+)
+class StatusTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.directory = root / "evidence"
+        self.directory.mkdir()
+        self.key = root / "receipt.key"
+        self.key.write_bytes(KEY)
+        self.key.chmod(0o600)
+        self.docs = evidence_documents()
+        self.history = History()
+        self.enterContext(
+            patch(
+                "socket.create_connection",
+                side_effect=AssertionError("unexpected network"),
+            )
+        )
+
+    def evidence(self, documents=None, key=None):
+        pinned = write_documents(self.directory, documents or self.docs)
+        return load_status_evidence(
+            self.directory,
+            expected_sha256=pinned,
+            expected_head=NEW,
+            receipt_key_file=key or self.key,
+        )
+
+    def observe(self, history=None):
+        result = observe_status(
+            self.evidence(),
+            http=GitHubHttp(opener=history or self.history),
+            token="synthetic-status-reader",
+        )
+        self.assertFalse(result["canary_qualified"])
+        self.assertEqual(result["authorized_effects"], [])
+        for private in (
+            "synthetic-status-reader",
+            TRAILER,
+            "PRIVATE_INPUT",
+            "Fix the fixture",
+        ):
+            self.assertNotIn(private, json.dumps(result))
+        return result
+
+    def test_synthetic_preview_subject_cannot_expand_live_reader_scope(self):
+        from review_sensei_github.autofix_status_evidence import _check_policy
+
+        subject = self.docs["status"] | {
+            "repository": "example/rules",
+            "repository_id": 101,
+        }
+        _check_policy(subject)
+        self.assertNotIn("example/rules", REPOSITORIES)
+        for invalid in (
+            {"fixture_sha256": None},
+            {"fixture_sha256": ""},
+            {"repository": "example/other"},
+            {"repository_id": 102},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(Hold):
+                _check_policy(subject | invalid)
+
+    def test_exact_head_and_tested_merge_with_standalone_named_preflight_parity(self):
+        self.assertEqual(
+            (APP_ID, OWNER, REVIEWER, REPOSITORIES),
+            (preflight.APP_ID, preflight.OWNER, preflight.REVIEWER, preflight.REPOS),
+        )
+        evidence = preflight.assess(preflight.Subject(REPO, PR, NEW), History().get)
+        result = self.observe()
+        self.assertEqual(
+            (result["state"], result["qualification"]), ("observed", "synthetic")
+        )
+        gates = result["gates"]
+        self.assertEqual(gates["native_review"]["review_id"], evidence.app_review_id)
+        self.assertEqual(gates["owner"]["review_ids"], [evidence.owner_review_id])
+        self.assertEqual(gates["app_check"]["check_id"], evidence.app_check_id)
+        self.assertEqual(
+            (gates["ci_0"]["tested_sha"], gates["qa_1"]["tested_sha"]), (MERGE, NEW)
+        )
+        self.assertEqual(self.history.pr_reads, 3)
+
+    def test_green_job_cannot_replace_current_native_approval_or_human_gates(self):
+        for state, expected in (
+            ("COMMENTED", "pending"),
+            ("DISMISSED", "failed"),
+            ("CHANGES_REQUESTED", "failed"),
+        ):
+            history = History()
+            history.reviews[1].update(state=state, body="APPROVED PRIVATE_INPUT")
+            with self.subTest(state=state):
+                report = self.observe(history)
+                self.assertEqual(report["state"], expected)
+                self.assertEqual(
+                    report["gates"]["review_workflow"]["state"], "observed"
+                )
+                if state == "CHANGES_REQUESTED":
+                    self.assertEqual(
+                        report["gates"]["native_review"]["reason"], "changes_requested"
+                    )
+                with self.assertRaises(preflight.Hold):
+                    preflight.assess(preflight.Subject(REPO, PR, NEW), history.get)
+        self.history.reviews.pop()
+        gates = self.observe()["gates"]
+        self.assertEqual(gates["native_review"]["state"], "observed")
+        for key in ("owner", "code_owners", "last_push"):
+            self.assertEqual(gates[key]["state"], "pending")
+
+    def test_missing_trigger_and_requested_actions_approval_are_distinct(self):
+        self.history.events = []
+        self.assertEqual(self.observe()["reason"], "push_event_not_observed")
+        self.history.events = History().events
+        run = self.history.runs[NEW].pop(0)
+        self.assertEqual(self.observe()["reason"], "workflow_trigger_missing")
+        run.update(status="waiting", conclusion=None)
+        self.history.runs[NEW].append(run)
+        report = self.observe()
+        self.assertEqual(
+            (report["state"], report["reason"]),
+            ("pending", "actions_approval_required"),
+        )
+
+    def test_stale_shared_spoofed_or_partial_evidence_never_passes(self):
+        for change in (
+            lambda h: h.pr["base"].update(ref="OTHER"),
+            lambda h: h.pr["head"].update(ref="OTHER"),
+            lambda h: h.pr["head"]["repo"].update(id=90),
+            lambda h: h.reader.update(id=111),
+            lambda h: h.events[0]["actor"].update(id=222),
+            lambda h: h.events[0]["payload"].update(before=NEW),
+            lambda h: h.events[0].update(created_at="2025-12-22T00:00:00Z"),
+            lambda h: h.commits[OLD]["commit"]["tree"].update(sha="a" * 40),
+            lambda h: h.commits[NEW]["commit"]["tree"].update(sha="3" * 40),
+            lambda h: h.commits[NEW]["parents"].append({"sha": NEW}),
+            lambda h: h.commits[NEW]["author"].update(id=901),
+            lambda h: h.commits[NEW]["committer"].update(id=901),
+            lambda h: h.commits[NEW]["commit"]["verification"].update(verified=False),
+            lambda h: h.commits[NEW]["commit"].update(message="PRIVATE_INPUT"),
+            lambda h: h.commits[NEW]["commit"].update(
+                message="X\n\n" + TRAILER + "\n" + TRAILER
+            ),
+            lambda h: h.commits[NEW]["commit"].update(
+                message="X\n\n" + TRAILER + "\nCo-authored-by: PRIVATE_INPUT"
+            ),
+            lambda h: h.peers.append(
+                dict(
+                    h.pr,
+                    id=404,
+                    number=41,
+                    draft=True,
+                    head={"sha": NEW, "repo": {"id": 999}},
+                )
+            ),
+            lambda h: h.reviews[0].update(commit_id=NEW),
+            lambda h: h.reviews[1].update(body="PRIVATE_INPUT"),
+            lambda h: h.reviews[1]["user"].update(id=91),
+            lambda h: h.reviews.append(dict(h.reviews[1], id=86, state="DISMISSED")),
+            lambda h: h.app_check["app"].update(id=1),
+            lambda h: h.app_check["output"].update(text="wrong PR"),
+            lambda h: h.app_check["output"].update(
+                summary="Partial review. PRIVATE_INPUT"
+            ),
+            lambda h: h.checks[NEW].append(dict(h.app_check, id=666)),
+            lambda h: h.checks[MERGE][0].update(head_sha=NEW),
+            lambda h: h.checks[MERGE][0]["check_suite"].update(id=100),
+            lambda h: h.checks[NEW][1]["pull_requests"][0].update(number=2),
+            lambda h: h.runs[MERGE][0].update(created_at="2020-12-22T12:00:00Z"),
+            lambda h: h.runs[NEW][0]["pull_requests"][0].update(id=9),
+            lambda h: h.runs[NEW][0]["pull_requests"][0]["base"].update(sha=OLD),
+            lambda h: h.commits[MERGE]["parents"][0].update(sha=OLD),
+            lambda h: h.graph["potentialMergeCommit"].update(oid=NEW),
+            lambda h: h.graph["reviewThreads"].update(totalCount=2),
+        ):
+            history = History()
+            change(history)
+            with self.subTest(line=change.__code__.co_firstlineno):
+                self.assertEqual(self.observe(history)["state"], "unknown")
+
+    def test_queued_single_pr_must_be_bound_to_live_base_and_head(self):
+        self.docs["status"]["required_checks"][0]["target"] = "merge_queue"
+        self.assertEqual(self.observe()["gates"]["ci_0"]["tested_sha"], QUEUE)
+        self.history.graph["mergeQueueEntry"]["pullRequest"]["headRefOid"] = OLD
+        self.assertEqual(self.observe()["state"], "unknown")
+
+    def test_pending_failed_and_unknown_states_remain_separate(self):
+        self.history.graph["reviewThreads"]["nodes"][0]["isResolved"] = False
+        self.assertEqual(self.observe()["reason"], "open_review_threads")
+        self.history.graph["reviewThreads"]["nodes"][0]["isResolved"] = True
+        self.history.graph["mergeStateStatus"] = "BLOCKED"
+        self.assertEqual(self.observe()["reason"], "repository_protections_outstanding")
+        self.history.graph["mergeStateStatus"] = "CLEAN"
+        self.history.checks[NEW][1]["conclusion"] = "skipped"
+        self.assertEqual(self.observe()["state"], "failed")
+        self.history.denied = PATH + "/events"
+        self.assertEqual(self.observe()["state"], "unknown")
+
+    def test_concurrent_push_and_lost_acknowledgement_never_start_an_effect(self):
+        self.history.change_at = 3
+        self.assertEqual(self.observe()["reason"], "branch_or_head_changed")
+        (self.directory / "publication.json").write_bytes(b"{}")
+        pending = deepcopy(self.docs)
+        pending.pop("publication")
+        with self.assertRaises(Hold):
+            self.evidence(pending)
+        good = History()
+        report = self.observe(good)
+        self.assertEqual(self.observe(History()), report)
+        self.assertEqual(report["state"], "observed")
+
+    def test_swapped_proof_policy_original_and_keys_cannot_authorize_reads(self):
+        for file, name, value in (
+            ("publication", "mac_sha256", "a" * 64),
+            ("publication", "extra", "unknown"),
+            ("request", "repository", "example/other"),
+            ("verification", "tree_sha", "a" * 40),
+            ("authorization", "mac_sha256", "e" * 64),
+            ("status", "base_ref", "other"),
+            ("status", "head_ref", "other"),
+            ("status", "reader_id", 111),
+            ("status", "fixture_sha256", None),
+            ("status", "required_checks", []),
+            ("status", "unknown", "PRIVATE_INPUT"),
+            ("status", "require_signature", 1),
+        ):
+            inputs = deepcopy(self.docs)
+            inputs[file][name] = value
+            with (
+                self.subTest(file=file, field=name),
+                self.assertRaises(ReviewInputError),
+            ):
+                self.evidence(inputs)
+        self.key.chmod(0o644)
+        with self.assertRaisesRegex(Hold, "key_not_private"):
+            self.evidence()
+        copied = self.directory / "receipt.key"
+        copied.write_bytes(KEY)
+        copied.chmod(0o600)
+        with self.assertRaisesRegex(Hold, "not_independent"):
+            self.evidence(key=copied)
+
+    def test_actual_cli_synthetic_replay_is_offline_and_explicitly_unqualified(self):
+        expected = self.observe()
+        capture = canonical({"requests": self.history.captured})
+        (self.directory / "responses.json").write_bytes(capture)
+        self.docs["status"]["fixture_sha256"] = sha(capture)
+        pinned = write_documents(self.directory, self.docs)
+        args = [
+            "autofix-status",
+            "--evidence",
+            str(self.directory),
+            "--expect-sha256",
+            pinned,
+            "--expect-head",
+            NEW,
+            "--receipt-key-file",
+            str(self.key),
+        ]
+        with patch(
+            "review_sensei_github.autofix_status_cli._reader",
+            side_effect=AssertionError("live reader not allowed"),
+        ):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(cli.main(args), 1)
+            self.assertEqual(json.loads(output.getvalue()), expected)
+            (self.directory / "responses.json").write_bytes(capture + b" ")
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(cli.main(args), 2)
+            self.assertEqual(json.loads(output.getvalue())["reason"], "fixture_changed")
+
+    def reseal(self):
+        proof = self.docs["publication"]
+        body = proof["body"]
+        body["authorization_sha256"] = digest(self.docs["authorization"])
+        proof["receipt_digest"] = digest(body)
+        proof["mac_sha256"] = hmac.digest(
+            KEY, b"codesensei:autofix-publication:v1\0" + canonical(body), "sha256"
+        ).hex()
+        self.docs["status"].update(
+            receipt_digest=proof["receipt_digest"],
+            authorization_sha256=body["authorization_sha256"],
+        )
+
+    def test_delegated_authorization_remains_distinct_from_human_inspection(self):
+        auth = self.docs["authorization"]["body"]
+        for item in (auth, self.docs["publication"]["body"]):
+            item.update(source_kind="delegated_issue_comment", source_id=338)
+        self.reseal()
+        with self.assertRaises(Hold):
+            self.evidence()
+        auth.update(
+            schema="sensei.autofix-publish-delegated/1",
+            delegation_sha256=digest("delegation"),
+            qualification_sha256=digest("qualification"),
+        )
+        self.reseal()
+        report = self.observe()
+        self.assertEqual(
+            (report["state"], report["source_kind"]),
+            ("observed", "delegated_issue_comment"),
+        )
+        self.assertFalse(report["canary_qualified"])
+        auth.pop("qualification_sha256")
+        self.reseal()
+        with self.assertRaises(Hold):
+            self.evidence()
+
+    def test_review_or_trigger_permission_loss_never_falls_back_to_writer(self):
+        self.docs["publication"]["body"]["qualification"] = "live"
+        self.docs["status"]["fixture_sha256"] = None
+        self.reseal()
+        pinned = write_documents(self.directory, self.docs)
+        args = [
+            "autofix-status",
+            "--evidence",
+            str(self.directory),
+            "--expect-sha256",
+            pinned,
+            "--expect-head",
+            NEW,
+            "--receipt-key-file",
+            str(self.key),
+        ]
+        output = io.StringIO()
+        with (
+            patch.dict(os.environ, {"GITHUB_TOKEN": "not-an-observer"}, clear=True),
+            redirect_stdout(output),
+        ):
+            self.assertEqual(cli.main(args), 2)
+        self.assertEqual(
+            json.loads(output.getvalue())["reason"], "independent_reader_required"
+        )
+        output = io.StringIO()
+        with (
+            patch.dict(
+                os.environ,
+                {"REVIEWSENSEI_AUTOFIX_STATUS_TOKEN": "synthetic-status-reader"},
+                clear=True,
+            ),
+            patch(
+                "review_sensei_github.autofix_status_cli._reader",
+                return_value=GitHubHttp(opener=self.history),
+            ),
+            redirect_stdout(output),
+        ):
+            self.assertEqual(cli.main(args), 0)
+        result = json.loads(output.getvalue())
+        self.assertFalse(result["canary_qualified"])
+        self.assertTrue(
+            result["gates"]["native_review"]["review_url"].endswith("review-84")
+        )
+
+    def test_status_enrollment_cannot_be_replaced_inside_the_capture(self):
+        pinned = write_documents(self.directory, self.docs)
+        status = self.directory / "status.json"
+        status.write_bytes(status.read_bytes() + b" ")
+        with self.assertRaisesRegex(Hold, "status_enrollment_changed"):
+            load_status_evidence(
+                self.directory,
+                expected_sha256=pinned,
+                expected_head=NEW,
+                receipt_key_file=self.key,
+            )
+        with self.assertRaisesRegex(Hold, "unexpected_published_head"):
+            load_status_evidence(
+                self.directory,
+                expected_sha256=sha(status.read_bytes()),
+                expected_head=OLD,
+                receipt_key_file=self.key,
+            )
