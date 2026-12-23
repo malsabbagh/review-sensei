@@ -371,30 +371,25 @@ def test_cli_uses_only_the_checked_publication_view(box, capsys, monkeypatch):
 
 
 @pytest.mark.parametrize("break_at", ["folder", "proposal.json", "authorization.json"])
-def test_partial_confirmation_is_preserved_and_blocks_all_reentry(
+def test_legacy_partial_confirmation_still_blocks_all_reentry(
     box, capsys, monkeypatch, break_at
 ):
     folder = box.root / "publication"
-    create = private.create
-    mkdir = type(folder).mkdir
 
-    def interrupted_create(path, data):
-        if path == folder / break_at:
-            if break_at == "authorization.json":
-                create(path, data[:5])
-            raise OSError("SENSITIVE_SENTINEL")
-        create(path, data)
-
-    def interrupted_mkdir(path, *args, **kwargs):
-        if path == folder and break_at == "folder":
-            raise OSError("SENSITIVE_SENTINEL")
-        return mkdir(path, *args, **kwargs)
+    def legacy_persist(self, owner):
+        private.record(box.root / ".confirmation", owner.proposal_key, self.claim())
+        if break_at != "folder":
+            folder.mkdir(mode=0o700)
+        if break_at == "authorization.json":
+            private.create(folder / "proposal.json", canonical(self.proposal))
+            private.create(
+                folder / "authorization.json", canonical(self.authorization)[:5]
+            )
+        publication.refuse("publisher_history_changed")
 
     with monkeypatch.context() as changes:
-        changes.setattr(private, "create", interrupted_create)
-        changes.setattr(type(folder), "mkdir", interrupted_mkdir)
+        changes.setattr(publication.Attempt, "persist", legacy_persist)
         held = invoke(capsys, box.apply, status=2)
-        assert held["state"] == "held"
         assert held["reason"] == "autofix_publisher_history_changed"
     claim = private.read(box.root / ".confirmation")
     files = {p: p.read_bytes() for p in folder.glob("*")}
@@ -407,6 +402,216 @@ def test_partial_confirmation_is_preserved_and_blocks_all_reentry(
     assert {p: p.read_bytes() for p in folder.glob("*")} == files
     assert not (box.root / ".publication-attempt").exists()
     assert not box.calls and box.ledger.calls == before
+
+
+@pytest.mark.parametrize("name", ["proposal.json", "authorization.json", "claim.json"])
+def test_handoff_is_invisible_until_both_documents_are_durable(
+    box, capsys, monkeypatch, name
+):
+    create = private.create
+
+    def interrupt(path, data):
+        if path.name == name:
+            create(path, data[:5])
+            raise OSError("SENSITIVE_SENTINEL")
+        create(path, data)
+
+    with monkeypatch.context() as changes:
+        changes.setattr(private, "create", interrupt)
+        held = invoke(capsys, box.apply, status=2)
+        assert held["reason"] == "autofix_publisher_history_changed"
+    for marker in (".handoff", "publication", ".confirmation", ".publication-attempt"):
+        assert not private.exists(box.root / marker)
+    assert (
+        invoke(capsys, box.observe, status=2)["reason"]
+        == "autofix_publisher_history_missing"
+    )
+    assert not box.calls
+    assert (
+        invoke(capsys, box.apply, status=2)["reason"] == "autofix_publisher_not_ready"
+    )
+    ready(box)
+    assert invoke(capsys, box.apply)["state"] == "confirmed"
+    assert box.calls == ["apply"]
+
+
+def test_complete_older_handoff_still_reconciles(box, capsys):
+    invoke(capsys, box.apply, status=2)
+    ready(box)
+    observed = invoke(capsys, box.apply)
+    # Original handoffs had an authenticated outer witness alone.
+    (box.root / "publication" / "claim.json").unlink()
+    assert invoke(capsys, box.observe)["receipt_digest"] == observed["receipt_digest"]
+    assert box.calls == ["apply", "read"]
+
+
+@pytest.mark.parametrize(
+    "name", ["dispatch.json", ".publication-attempt", "result.json"]
+)
+def test_torn_dispatch_or_receipt_does_not_open_a_retry(box, capsys, monkeypatch, name):
+    invoke(capsys, box.apply, status=2)
+    ready(box)
+    create = private.create
+
+    def partial(path, data):
+        if path.name == name:
+            create(path, data[:5])
+            raise OSError("SENSITIVE_SENTINEL")
+        create(path, data)
+
+    with monkeypatch.context() as changes:
+        changes.setattr(private, "create", partial)
+        assert invoke(capsys, box.apply, status=2)["state"] == "held"
+    sent = int(name == "result.json")
+    assert box.calls.count("apply") == sent
+    for command in (box.observe, box.apply):
+        assert invoke(capsys, command, status=2)["state"] == "held"
+        assert box.calls.count("apply") == sent
+
+
+@pytest.mark.parametrize("phase", ["torn", "conflict", "linked"])
+def test_external_claim_is_installed_complete_and_without_replacement(
+    box, capsys, monkeypatch, phase
+):
+    witness = box.root / ".confirmation"
+    create = private.create
+    link = publication.os.link
+
+    def partial(path, data):
+        if path.name == ".confirmation" and phase == "torn":
+            create(path, data[:5])
+            raise OSError("SENSITIVE_SENTINEL")
+        create(path, data)
+
+    def interrupted_link(source, target, **kwargs):
+        if target == witness and phase == "conflict":
+            create(witness, b"another claimant")
+        link(source, target, **kwargs)
+        if target == witness and phase == "linked":
+            raise OSError("SENSITIVE_SENTINEL")
+
+    with monkeypatch.context() as changes:
+        changes.setattr(private, "create", partial)
+        changes.setattr(publication.os, "link", interrupted_link)
+        held = invoke(capsys, box.apply, status=2)
+        assert held["reason"] == "autofix_publisher_history_changed"
+    stage = box.root / ".handoff"
+    assert not box.calls and not private.exists(box.root / "publication")
+    if phase == "conflict":
+        for command in (box.observe, box.apply):
+            assert (
+                invoke(capsys, command, status=2)["reason"]
+                == "autofix_publisher_history_changed"
+            )
+        assert private.read(witness) == b"another claimant" and not box.calls
+        return
+    if phase == "torn":
+        assert not private.exists(witness)
+    else:
+        assert private.read(witness) == private.read(stage / "claim.json")
+    assert invoke(capsys, box.observe, status=2)["recovered"]
+    assert (
+        invoke(capsys, box.apply, status=2)["reason"] == "autofix_publisher_not_ready"
+    )
+    assert not box.calls
+    ready(box)
+    assert invoke(capsys, box.apply)["state"] == "confirmed"
+    assert box.calls == ["apply"]
+
+
+def interrupt_handoff(box, capsys, monkeypatch, *, after_claim):
+    record, rename = private.record, type(box.root).rename
+
+    def interrupted_record(path, key, body):
+        if path.name == ".confirmation" and not after_claim:
+            raise OSError("SENSITIVE_SENTINEL")
+        record(path, key, body)
+
+    def interrupted_rename(path, target):
+        if target == box.root / "publication" and after_claim:
+            raise OSError("SENSITIVE_SENTINEL")
+        return rename(path, target)
+
+    with monkeypatch.context() as changes:
+        changes.setattr(private, "record", interrupted_record)
+        changes.setattr(type(box.root), "rename", interrupted_rename)
+        held = invoke(capsys, box.apply, status=2)
+        assert held["reason"] == "autofix_publisher_history_changed"
+    assert not box.calls
+    assert not private.exists(box.root / "publication")
+    assert private.exists(box.root / ".confirmation") is after_claim
+    return box.root / ".handoff"
+
+
+@pytest.mark.parametrize("after_claim", [True, False])
+def test_interrupted_install_preserves_exact_claim_until_fresh_admission(
+    box, capsys, monkeypatch, after_claim
+):
+    staged = interrupt_handoff(box, capsys, monkeypatch, after_claim=after_claim)
+    files = {p.name: private.read(p) for p in staged.iterdir()}
+    assert set(files) == {"proposal.json", "authorization.json", "claim.json"}
+    report = invoke(capsys, box.observe, status=2)
+    assert report["recovered"] and report["reason"] == "autofix_publisher_not_ready"
+    assert not box.calls and not private.exists(box.root / "publication")
+    assert private.exists(box.root / ".confirmation") is after_claim
+    assert {p.name: private.read(p) for p in staged.iterdir()} == files
+    with pytest.raises(ReviewInputError, match="publisher_confirmation_mismatch"):
+        publication.retained(
+            box.root, expected=box.selected, head=None, trigger="b" * 64
+        )
+    assert (
+        invoke(capsys, box.apply, status=2)["reason"] == "autofix_publisher_not_ready"
+    )
+    assert not private.exists(staged)
+    assert {
+        p.name: private.read(p) for p in (box.root / "publication").iterdir()
+    } == files
+    auth = ready(box)
+    assert digest(auth) == report["authorization_sha256"]
+    assert invoke(capsys, box.apply)["state"] == "confirmed"
+    assert invoke(capsys, box.observe)["recovered"]
+    assert box.calls == ["apply", "read"]
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "proposal.json",
+        "authorization.json",
+        "claim.json",
+        "dispatch.json",
+        "result.json",
+        "publication",
+        ".publication-attempt",
+        ".confirmation",
+    ],
+)
+def test_damaged_or_ambiguous_staging_cannot_authorize(
+    box, capsys, monkeypatch, damage
+):
+    staged = interrupt_handoff(box, capsys, monkeypatch, after_claim=False)
+    if damage == "publication":
+        (box.root / damage).mkdir(mode=0o700)
+    elif damage.startswith("."):
+        private.create(box.root / damage, b"{}")
+    elif private.exists(staged / damage):
+        (staged / damage).unlink()
+    else:
+        private.create(staged / damage, b"{}")
+    original = {p.name: private.read(p) for p in staged.iterdir()}
+    for command in (box.observe, box.apply):
+        held = invoke(capsys, command, status=2)
+        assert held["reason"] == "autofix_publisher_history_changed"
+    assert not box.calls
+    assert {p.name: private.read(p) for p in staged.iterdir()} == original
+
+
+def test_revoked_confirmation_cannot_finish_staged_handoff(box, capsys, monkeypatch):
+    staged = interrupt_handoff(box, capsys, monkeypatch, after_claim=False)
+    (box.root / "policy.yml").unlink()
+    assert invoke(capsys, box.apply, status=2)["state"] == "held"
+    assert staged.exists() and not (box.root / "publication").exists()
+    assert not box.calls
 
 
 @pytest.mark.parametrize(

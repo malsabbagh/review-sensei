@@ -104,7 +104,10 @@ class PublisherEnrollment:
             )
             or self.coauthor_id is not None
             and (
-                not _positive(self.coauthor_id) or self.coauthor_id == self.publisher_id
+                not _positive(self.coauthor_id)
+                or self.coauthor_id == self.publisher_id
+                # Preserve historical receipt reads across an enrollment upgrade.
+                or (not read_only and self.coauthor_id == self.committer_id)
             )
             or not all(
                 type(flag) is bool

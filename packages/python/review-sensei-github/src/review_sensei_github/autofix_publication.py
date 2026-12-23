@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from review_sensei.autofix import private
 from review_sensei.autofix.admission import refuse
@@ -58,18 +60,55 @@ class Attempt:
                 refuse("publisher_history_changed")
 
     def persist(self, owner: PublisherEnrollment) -> None:
-        # Keep the subject claim outside the handoff directory. Losing
-        # a partial handoff cannot turn it into a new confirmation.
+        """The first durable claim always includes both authenticated documents."""
+        staged = self.root / ".handoff"
         try:
-            private.record(
-                self.root / ".confirmation", owner.proposal_key, self.claim()
-            )
-            self.folder.mkdir(mode=0o700)
+            with TemporaryDirectory(dir=self.root) as tmp:
+                pair = Path(tmp) / "pair"
+                pair.mkdir(mode=0o700)
+                private.create(pair / "proposal.json", canonical(self.proposal))
+                private.create(
+                    pair / "authorization.json", canonical(self.authorization)
+                )
+                private.record(pair / "claim.json", owner.proposal_key, self.claim())
+                if any(
+                    private.exists(path)
+                    for path in (
+                        staged,
+                        self.folder,
+                        self.root / ".confirmation",
+                        *self.witnesses,
+                    )
+                ):
+                    refuse("publisher_history_changed")
+                pair.rename(staged)
+                private.sync_directory(self.root)
+        except OSError:
+            refuse("publisher_history_changed")
+
+    def install(self, owner: PublisherEnrollment) -> None:
+        """Finish a prepared handoff under the subject lock without reissuing it."""
+        staged = self.root / ".handoff"
+        witness = self.root / ".confirmation"
+        try:
+            if canonical(_stored(self.root, owner).claim()) != canonical(
+                self.claim()
+            ) or private.exists(self.folder):
+                refuse("publisher_history_changed")
+            if not private.exists(witness):
+                # Make the complete file visible without replacing an existing
+                # witness. The temporary link is gone before the private read.
+                with TemporaryDirectory(dir=self.root) as tmp:
+                    candidate = Path(tmp) / ".confirmation"
+                    private.record(candidate, owner.proposal_key, self.claim())
+                    os.link(candidate, witness, follow_symlinks=False)
+                private.sync_directory(self.root)
+            if canonical(private.reopen(witness, owner.proposal_key)) != canonical(
+                self.claim()
+            ):
+                refuse("publisher_history_changed")
+            staged.rename(self.folder)
             private.sync_directory(self.root)
-            private.create(self.folder / "proposal.json", canonical(self.proposal))
-            private.create(
-                self.folder / "authorization.json", canonical(self.authorization)
-            )
         except OSError:
             refuse("publisher_history_changed")
 
@@ -118,31 +157,64 @@ class Attempt:
         }
 
 
-def retained(
-    root: Path, *, expected: str, head: str | None, trigger: str | None
-) -> Attempt | None:
-    folder = root / "publication"
-    witness = root / ".confirmation"
-    if not any(
-        private.exists(p) for p in (folder, witness, root / ".publication-attempt")
-    ):
-        return None
-    owner = load_publisher(root, read_only=True)
-    # The claim is written first. A crash may leave no folder, a missing
-    # document or a partial write. None of those permits a new confirmation.
+def _stored(root: Path, owner: PublisherEnrollment) -> Attempt:
+    """A staged confirmation can never have a dispatch or an observation."""
+    folder, witness, staged = (
+        root / "publication",
+        root / ".confirmation",
+        root / ".handoff",
+    )
     try:
-        private.directory(folder)
-        claim = private.reopen(witness, owner.proposal_key)
+        if private.exists(staged):
+            private.directory(staged)
+            if (
+                private.exists(folder)
+                or private.exists(root / ".publication-attempt")
+                or any(
+                    p.name not in {"proposal.json", "authorization.json", "claim.json"}
+                    for p in staged.iterdir()
+                )
+            ):
+                refuse("publisher_history_changed")
+            claim = private.reopen(staged / "claim.json", owner.proposal_key)
+            if private.exists(witness) and canonical(
+                private.reopen(witness, owner.proposal_key)
+            ) != canonical(claim):
+                refuse("publisher_history_changed")
+            folder = staged
+        else:
+            private.directory(folder)
+            claim = private.reopen(witness, owner.proposal_key)
+            # A prior version used the external witness alone.
+            inner = folder / "claim.json"
+            if private.exists(inner) and canonical(
+                private.reopen(inner, owner.proposal_key)
+            ) != canonical(claim):
+                refuse("publisher_history_changed")
         attempt = Attempt(
             root,
             parse_document(private.read(folder / "proposal.json")),
             parse_document(private.read(folder / "authorization.json")),
             claim["trigger"],
         )
+        if canonical(claim) != canonical(attempt.claim()):
+            refuse("publisher_history_changed")
+        return attempt
     except (OSError, ValueError, KeyError, TypeError):
         refuse("publisher_history_changed")
-    if canonical(claim) != canonical(attempt.claim()):
-        refuse("publisher_history_changed")
+
+
+def retained(
+    root: Path, *, expected: str, head: str | None, trigger: str | None
+) -> Attempt | None:
+    folder = root / "publication"
+    if not any(
+        private.exists(root / name)
+        for name in ("publication", ".handoff", ".confirmation", ".publication-attempt")
+    ):
+        return None
+    owner = load_publisher(root, read_only=True)
+    attempt = _stored(root, owner)
     auth = attempt.authorization["body"]
     if (
         expected != attempt.proposal["proposal_digest"]
@@ -178,6 +250,9 @@ def publish(
     else:
         if current is None or attempt.dispatched():
             refuse("publisher_unresolved")
+        if private.exists(attempt.root / ".handoff"):
+            current()
+            attempt.install(owner)
         if not publication_ready(
             owner,
             authorization=attempt.authorization,

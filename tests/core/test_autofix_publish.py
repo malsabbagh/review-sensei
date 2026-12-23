@@ -21,6 +21,24 @@ requires_posix_publisher = pytest.mark.skipif(
 )
 
 
+@pytest.mark.parametrize("read_only", [True, False])
+def test_coauthor_is_distinct_from_publisher_and_committer(tmp_path, read_only):
+    options, _, _ = scenario(tmp_path)
+    owner = options["enrollment"]
+    with pytest.raises(ReviewInputError, match="publisher_disabled"):
+        replace(owner, coauthor_id=owner.publisher_id).validate(
+            now=NOW, read_only=read_only
+        )
+    historical = replace(owner, coauthor_id=owner.committer_id)
+    if read_only:
+        historical.validate(now=NOW, read_only=True)
+    else:
+        with pytest.raises(ReviewInputError, match="publisher_disabled"):
+            historical.validate(now=NOW, read_only=False)
+    for identity in (None, 43):
+        replace(owner, coauthor_id=identity).validate(now=NOW, read_only=read_only)
+
+
 def handoff(options):
     return {
         "enrollment": options["enrollment"],

@@ -33,8 +33,8 @@ The control document has the following closed set of fields.
 | `executable`, `executable_sha256` | Absolute installed Code launcher and SHA-256 of its exact bytes. The publisher installation must match the Code wheel pinned by the Review inventory. |
 | `state_dir` | Existing absolute directory for the distinct publisher State. The readiness check validates directory isolation without opening its contents. |
 | `proposal_key_sha256`, `authorization_key_sha256`, `receipt_key_sha256` | SHA-256 of each role's raw key bytes. |
-| `publisher_id`, `committer_id` | Independently enrolled positive numeric account IDs. |
-| `signature_required`, `dco_required`, `coauthor_id` | Independent policy booleans and either null or a separately verified co-author account ID. No identity or certification is inferred. |
+| `publisher_id`, `committer_id` | Independently enrolled positive numeric account IDs. Historical receipt reads keep the original actor and committer. |
+| `signature_required`, `dco_required`, `coauthor_id` | Independent policy booleans and either null or a separately verified co-author account ID. For a new send, the co-author must differ from both publisher and committer. No identity or certification is inferred. |
 | `expires_at`, `max_preflight_age_seconds` | Positive Unix expiry and maximum age in seconds of the publisher's verified observations. |
 
 The operator must protect the entire runtime, interpreter and dependencies.

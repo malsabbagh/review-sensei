@@ -65,9 +65,18 @@ live authority and deployment remain separate operator decisions.
 ## Publisher readiness and inspection
 
 Use the [private preview](autofix-preview.md) and [operator controls](autofix-publisher-control.md)
-with the same subject root. A fresh confirmation writes an authenticated
-claim and the original sealed proposal and authorization under
-`publication/`. A missing independent acknowledgement returns
+with the same subject root. A fresh confirmation prepares the original
+sealed proposal, authorization and authenticated claim in one private
+directory. After flushing the three files, the owner renames the directory
+to `.handoff` under the subject lock. This is the point at which the
+confirmation takes effect. The owner rechecks admission, records the same
+claim in `.confirmation` outside the directory and installs the complete
+directory as `publication/` before any dispatch. The store must support
+hard links on the same filesystem. The owner links the complete witness
+without replacing an existing file and checks that the temporary link is
+gone. A remaining second link puts recovery on hold.
+
+A missing independent acknowledgement returns
 `autofix_publisher_not_ready`. The operator must register the exact
 grant and verified postimages. Resume with the original command or delivery.
 The comment ID and original creation time are part of a hosted confirmation.
@@ -105,10 +114,21 @@ commands after disablement must return the same receipt.
 
 ## Recovery and rollback
 
-- **Interrupted confirmation.** An incomplete claim, proposal or authorization
-  holds with `autofix_publisher_history_changed`. Preserve all surviving files.
-  Recover the original evidence before proceeding. Never delete the claim or
-  reconstruct an authorization from a new confirmation.
+- **Interrupted preparation.** Temporary files created before the rename to
+  `.handoff` have no authority. A read-only request with no recorded history
+  reports `autofix_publisher_history_missing`. A fresh human request and
+  current admission are required to prepare a confirmation.
+- **Interrupted installation.** A complete `.handoff` is the original
+  confirmation even if the external witness is still missing. Reconciliation
+  checks it in place and reports the publisher as not ready. Repeating the
+  original command rechecks admission before installation. It cannot replace
+  the confirmation, extend its lifetime or skip the independent grant.
+- **Damaged history.** Missing documents, a partial or contradictory witness,
+  simultaneous staging and installed directories, or dispatch evidence beside
+  a staged handoff stop recovery with `autofix_publisher_history_changed`.
+  Earlier complete records with just the external claim still work. Preserve
+  surviving evidence and restore only the original bytes. Never delete a
+  claim or reconstruct an authorization from a new confirmation.
 - **Unavailable, stale or revoked before dispatch.** Retain the preview and
   existing evidence. Recheck the operator enrollment and current PR. Never
   generate another implementation from a rejected apply.
