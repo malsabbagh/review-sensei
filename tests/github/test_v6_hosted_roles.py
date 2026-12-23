@@ -5,6 +5,7 @@ import io
 import json
 import os
 import socket
+import stat
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -207,6 +208,37 @@ class HostedRoleTests(unittest.TestCase):
                         self.command(target, MIXED, workflow=True),
                         (2, "", "v6_role_policy_unavailable\n"),
                     )
+
+    def test_portable_policy_rejects_links_without_symlink_privileges(self):
+        policy = self.root / ".reviewsensei.yml"
+        policy.write_bytes((FIXTURES / "isolated/.reviewsensei.yml").read_bytes())
+        original_lstat = Path.lstat
+
+        for component in (self.root.parent, self.root, policy):
+            for kind in ("reparse", "symlink"):
+                with self.subTest(component=component.name, kind=kind):
+                    info = SimpleNamespace(
+                        st_mode=stat.S_IFLNK
+                        if kind == "symlink"
+                        else component.stat().st_mode,
+                        st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT
+                        if kind == "reparse"
+                        else 0,
+                    )
+
+                    def lstat(path, target=component, result=info):
+                        return result if path == target else original_lstat(path)
+
+                    with (
+                        patch.object(v6_hosted_roles, "_POLICY_OPENAT", False),
+                        patch.object(Path, "lstat", lstat),
+                        patch.object(os, "open") as opened,
+                    ):
+                        self.assertEqual(
+                            self.command(self.root, MIXED),
+                            (2, "", "v6_role_policy_unavailable\n"),
+                        )
+                        opened.assert_not_called()
 
     def test_policy_file_replaced_before_open_is_never_parsed(self):
         policy = self.root / ".reviewsensei.yml"
