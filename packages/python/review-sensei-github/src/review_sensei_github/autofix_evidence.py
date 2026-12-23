@@ -83,14 +83,15 @@ def _guard_writer(records: Sequence[V6LedgerRecord], head: str, now: int) -> Non
         if isinstance(r, CompletionReceiptRecord)
     }
     for record in records:
-        if getattr(record, "pr_head_sha", None) != head:
-            continue
+        # An unconfirmed PR write can still land after the branch advances.
         if (
             isinstance(record, WriteIntentRecord)
             and (record.operation_id, record.payload_sha256, record.writer_epoch)
             not in completed
         ):
             refuse("uncertain_review_effect")
+        if getattr(record, "pr_head_sha", None) != head:
+            continue
         if (
             isinstance(record, DurableHoldRecord)
             and record.resolved_by_record_id is None

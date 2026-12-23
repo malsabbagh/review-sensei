@@ -24,11 +24,12 @@ from review_sensei.autofix.contract import (
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
 
 from .autofix_evidence import ReviewApp, prove_finding
-from .http import GitHubHttp
+from .http import MAX_PAGINATION_ITEMS, MAX_PAGINATION_PAGES, GitHubHttp
 from .v6_post_delivery import _THREADS_QUERY
 from .v6_workflow_event import _NoRedirect
 
 _ORIGIN = "https://api.github.com"
+_MAX_TREE_READS = 64
 
 
 def _obj(value: Any) -> Document:
@@ -102,11 +103,16 @@ class GitHubReader:
 
     @classmethod
     def authenticated(cls, token: str) -> GitHubReader:
-        from urllib.request import build_opener
+        from urllib.request import Request, build_opener
 
-        return cls(
-            GitHubHttp(api_url=_ORIGIN, opener=build_opener(_NoRedirect()).open), token
-        )
+        opener = build_opener(_NoRedirect())
+
+        def open_github(request: Request, *, timeout: float) -> Any:
+            if request.type != "https" or request.host != "api.github.com":
+                refuse("invalid_read")
+            return opener.open(request, timeout=timeout)
+
+        return cls(GitHubHttp(api_url=_ORIGIN, opener=open_github), token)
 
     def _read(self, path: str, *, variables: Document | None = None) -> Document:
         # The only POST is the existing static read-only review-thread query.
@@ -235,8 +241,12 @@ class GitHubReader:
         for file in sorted((scope.path, *scope.reads)):
             current = tree
             parts = file.split("/")
+            if len(parts) > _MAX_TREE_READS:
+                refuse("tree_incomplete")
             for index, name in enumerate(parts):
                 if current not in cache:
+                    if len(cache) >= _MAX_TREE_READS:
+                        refuse("tree_incomplete")
                     node = self._read(f"{path}/git/trees/{current}")
                     if node.get("sha") != current or node.get("truncated") is not False:
                         refuse("tree_incomplete")
@@ -268,6 +278,8 @@ class GitHubReader:
         seen: set[str] = set()
         found = []
         while True:
+            if len(seen) >= MAX_PAGINATION_PAGES:
+                refuse("thread_unverified")
             result = self._read(
                 "/graphql",
                 variables={
@@ -282,7 +294,10 @@ class GitHubReader:
             if pr.get("headRefOid") != scope.head_sha or pr.get("baseRefOid") != base:
                 refuse("pr_changed")
             connection = _obj(pr["reviewThreads"])
-            for thread in _rows(connection["nodes"]):
+            nodes = _rows(connection["nodes"])
+            if len(nodes) > 100:
+                refuse("thread_unverified")
+            for thread in nodes:
                 roots = _rows(thread["comments"]["nodes"])
                 if len(roots) != 1:
                     refuse("thread_unverified")
@@ -319,14 +334,23 @@ class GitHubReader:
     def _idle(self, path: str, scope: RepairScope, app: ReviewApp) -> None:
         page = 1
         seen: set[int] = set()
+        expected_total = None
         while True:
+            if page > MAX_PAGINATION_PAGES:
+                refuse("check_state_unknown")
             checks = self._read(
                 f"{path}/commits/{scope.head_sha}/check-runs?filter=all&per_page=100&page={page}"
             )
             rows = _rows(checks.get("check_runs"))
             total = checks.get("total_count")
-            if type(total) is not int or total < 0:
+            if (
+                type(total) is not int
+                or not 0 <= total <= MAX_PAGINATION_ITEMS
+                or len(rows) > 100
+                or (expected_total is not None and total != expected_total)
+            ):
                 refuse("check_state_unknown")
+            expected_total = total
             for check in rows:
                 cid = _id(check.get("id"))
                 if cid in seen or check.get("head_sha") != scope.head_sha:

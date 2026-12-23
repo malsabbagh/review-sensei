@@ -13,8 +13,10 @@ Keep integration disabled where that independent scope is unavailable.
    non-fork base, and the same repository on both sides. Refuse a default
    or base branch as the repair target. Verify the authenticated CLI human
    or original comment sender and current write, maintain or admin access.
-2. Compare the trusted default branch and configuration bytes with the
-   enrolled policy. Read the current comparison and exact Git tree. Walk
+2. Match the default branch tip to the operator's `policy_commit_sha`.
+   Read `.reviewsensei.yml` at that commit and match its decoded SHA-256
+   to the separately enrolled `policy_file_sha256`. The file alone cannot
+   grant a repair. Read the current comparison and exact Git tree. Walk
    each path by its tree entry, refusing symlinks, hidden components,
    instructions, case aliases and truncated trees. CodeSensei must also
    verify the full Git diff and every selected blob on the clean source.
@@ -30,11 +32,27 @@ Keep integration disabled where that independent scope is unavailable.
    and no pending human assessment. A concern shared by two findings or an
    ambiguous short label selects neither. A carried item needs fresh
    assessment. A superseding native verdict invalidates the old selection.
-5. Hold on a paused review, an active App check or owner, a pending write
-   or an unresolved ledger hold. Repeat admission before dispatch and
+5. Hold on a paused review, an active App check or owner, or an unresolved
+   ledger hold for the current head. A pending App write on this PR blocks
+   admission even after the head changes until a matching receipt confirms
+   the effect. Repeat admission before dispatch and
    require the same immutable observation. A fresh permission denial or
    changed binding stops the operation. A duplicate event derives the same
    key and must use the original controller.
+
+The trusted caller supplies the enrollment outside the PR. The operator
+pins the complete diff and independent check separately from repository
+configuration. Both are part of the operation identity. The CLI authenticates
+its human with GitHub and checks repository permission, the PR head and the
+App-owned review just as the comment path does. A change of mode or evidence
+cannot continue a saved admission. A command adapter must also parse the
+pinned policy and verify that the enrolled mode is enabled before dispatch.
+
+The reader shares at most 64 distinct tree reads across all approved paths
+and accepts at most 64 components per path. The HTTP reader limits each
+response to 512 KiB. Lists, review threads and check runs each have the
+existing ten-page budget. Missing, inconsistent or excessive pages leave
+the admission unverified.
 
 ## Interpreting refusals
 
