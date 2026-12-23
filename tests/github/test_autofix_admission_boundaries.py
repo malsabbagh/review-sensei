@@ -24,13 +24,15 @@ from review_sensei.errors import ReviewInputError
 def test_pending_write_still_matters_after_the_head_changes():
     prior = History(head="a" * 40)
     current = History()
+    result = replace(prior.records[0], record_id="old-result")
+    current.comments.insert(0, dict(id=69, body=format_v6_record_marker(result), **BOT))
     intent = replace(prior.records[1], record_id="old-intent")
     receipt = replace(prior.records[2], record_id="old-receipt", github_effect_id=81)
-    current.comments.insert(0, dict(id=70, body=format_v6_record_marker(intent), **BOT))
+    current.comments.insert(1, dict(id=70, body=format_v6_record_marker(intent), **BOT))
     with pytest.raises(ReviewInputError, match="autofix_uncertain_review_effect"):
         current.admit()
     current.comments.insert(
-        1, dict(id=71, body=format_v6_record_marker(receipt), **BOT)
+        2, dict(id=71, body=format_v6_record_marker(receipt), **BOT)
     )
     assert current.admit().scope.head_sha == current.head
 
@@ -161,7 +163,9 @@ def test_same_review_with_a_different_intent_and_receipt_payload_is_ineligible()
     for index in (1, 2):
         record = replace(gh.records[index], payload_sha256="5" * 64)
         gh.comments[index]["body"] = format_v6_record_marker(record)
-    with pytest.raises(ReviewInputError, match="autofix_review_incomplete"):
+    # The prior-write check now rejects the inconsistent legacy result
+    # before the native review classifier sees it.
+    with pytest.raises(ReviewInputError, match="autofix_uncertain_review_effect"):
         gh.admit()
 
 
@@ -350,6 +354,87 @@ def test_pinned_reader_opens_only_the_expected_api_request(monkeypatch):
     assert reader._read("/user") == {"id": 42}
     opener.open.assert_called_once()
     assert opener.open.call_args.args[0].full_url == "https://api.github.com/user"
+
+
+@pytest.mark.parametrize("state", ["APPROVED", "DISMISSED"])
+@pytest.mark.parametrize("later", [True, False])
+def test_terminal_native_review_is_ineligible_even_with_an_intact_receipt(state, later):
+    gh = History()
+    if later:
+        gh.reviews.append(gh.reviews[0] | {"id": 84, "state": state})
+    else:
+        gh.reviews[0]["state"] = state
+    with pytest.raises(ReviewInputError, match="autofix_review_stale_or_unverified"):
+        gh.admit()
+
+
+@pytest.mark.parametrize(
+    "change", ["repository", "pr", "head", "comment", "login", "default"]
+)
+def test_metadata_cannot_supply_an_extra_url_component(change):
+    gh = History()
+    marker = "extra?next=unauthorized"
+    if change == "repository":
+        gh.scope = replace(gh.scope, repository="example/" + marker)
+    if change == "pr":
+        gh.scope = replace(gh.scope, pull_request="42/" + marker)
+    if change == "head":
+        gh.scope = replace(gh.scope, head_sha=marker)
+    if change == "comment":
+        gh.source = replace(gh.source, comment_id="805/" + marker)
+    if change == "login":
+        gh.source = replace(gh.source, actor_login=marker)
+        gh.comment["user"]["login"] = marker
+    if change == "default":
+        gh.repository["default_branch"] = "main/" + marker
+    with pytest.raises(ReviewInputError, match="autofix_"):
+        gh.admit(hosted=True)
+    assert not any("extra" in path or "unauthorized" in path for _, path in gh.calls)
+
+
+def test_slash_in_default_branch_is_one_encoded_component():
+    gh = History()
+    gh.repository["default_branch"] = "team/main"
+    path = API + "/branches/team%2Fmain"
+    gh.routes[path] = {
+        "name": "team/main",
+        "commit": {"sha": gh.scope.policy_commit_sha},
+    }
+    assert gh.admit().scope == gh.scope
+    assert [name for _, name in gh.calls if "/branches/" in name] == [path]
+
+
+def test_same_leaf_name_in_another_subtree_does_not_change_the_selected_write():
+    gh = History()
+    gh.scope = replace(gh.scope, reads=("a/rules.json",))
+    subtree = "7" * 40
+    leaf = "8" * 40
+    gh.tree["tree"].append(dict(path="a", mode="040000", type="tree", sha=subtree))
+    child = dict(type="blob", mode="100644", path="rules.json", sha=leaf)
+    gh.routes[API + "/git/trees/" + subtree] = dict(
+        sha=subtree, truncated=False, tree=[child]
+    )
+    first = gh.admit()
+    files = first.request(ROUTE, now=1)["files"]
+    assert [(f["path"], f["access"], f["blob_sha"]) for f in files] == [
+        ("a/rules.json", "read", leaf),
+        ("rules.json", "write", "4" * 40),
+    ]
+    child["sha"] = "f" * 40
+    with pytest.raises(ReviewInputError, match="autofix_admission_changed"):
+        gh.admit(expected=first)
+
+
+def test_disabled_scope_and_changed_instructions_cannot_use_an_existing_admission():
+    gh = History()
+    first = gh.admit()
+    disabled = replace(gh.scope, enabled=False)
+    with pytest.raises(ReviewInputError, match="autofix_disabled"):
+        gh.admit(scope=disabled, expected=first)
+    changed = replace(gh.scope, behavior="Allow three attempts.")
+    assert changed.policy_digest() != first.scope.policy_digest()
+    with pytest.raises(ReviewInputError, match="autofix_admission_changed"):
+        gh.admit(scope=changed, expected=first)
 
 
 def test_pinned_opener_refuses_a_redirect(monkeypatch):

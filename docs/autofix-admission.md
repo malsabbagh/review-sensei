@@ -51,6 +51,30 @@ App-owned review just as the comment path does. A change of mode or evidence
 cannot continue a saved admission. A command adapter must also parse the
 pinned policy and verify that the enrolled mode is enabled before dispatch.
 
+Receipts in the v6 ledger omit the head. Match exactly one intent for
+each operation and writer epoch, require the same payload digest and
+check its full head against the owner of that generation and lease.
+A check and a review can share a lease while retaining separate operation
+IDs. For legacy intents without a generation, require an App-authored
+result whose recomputed payload digest, operation and full head all match.
+A shortened head in an operation ID is insufficient. Missing, ambiguous
+or contradictory evidence leaves the write unresolved.
+
+The tree walk establishes path structure and captures the exact tree,
+blob IDs and modes at the pinned head. An approved read and the write
+can share a leaf name in different directories. The caller rechecks the
+full observation before dispatch. CodeSensei independently verifies the
+original Git diff and the selected bytes. The diff digest covers the
+complete diff and cannot stand in for an individual blob ID.
+
+The enrolled policy digest binds the enabled flag, mode, behavior,
+approved paths, oracle, reviewed diff, and policy and evidence pins.
+Expiry is checked on each request and excluded from this digest.
+A changed digest cannot authorize a second dispatch. Keep the original
+repository, PR, full head and finding reservation across a change of
+credentials, mode or scope. Reconcile that operation before considering
+a new authorization.
+
 The reader shares at most 64 distinct tree reads across all approved paths
 and accepts at most 64 components per path. The HTTP reader limits each
 response to 512 KiB. Lists, review threads and check runs each have the
