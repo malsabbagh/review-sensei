@@ -263,6 +263,31 @@ def test_changed_admission_stops_before_the_next_effect(session, phase):
     assert not (session.record / "ready.json").exists()
 
 
+def test_admission_change_during_export_preflight_leaves_no_patch(session, monkeypatch):
+    code = session.runtime
+    exists = private.exists
+
+    def inspect(path):
+        found = exists(path)
+        if path == session.record / "ready.json" and code.calls[-1:] == ["verify"]:
+            code.live = replace(session.subject, actor_id=101)
+        return found
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(private, "exists", inspect)
+        with pytest.raises(ReviewInputError, match="admission_changed"):
+            run(session)
+    assert code.calls == ["baseline", "propose", "verify"]
+    for name in ("proposal.patch", "proposal.json", "ready.json"):
+        assert not (session.record / name).exists()
+    assert not (session.root / (session.record.name + ".sealed")).exists()
+
+    code.live = session.subject
+    assert run(session).report["state"] == "preview_ready"
+    assert code.calls[3:] == ["baseline-only", "read", "verify-only", "export"]
+    assert code.effects == ["baseline", "propose", "verify"]
+
+
 @pytest.mark.parametrize("expected", ["", True, "a" * 63, "a" * 64 + "\n", "A" * 64])
 def test_bad_inspection_cannot_finish_an_interrupted_preview(session, expected):
     code = session.runtime

@@ -264,13 +264,16 @@ def _ready(
     verification: Document,
     expected: str | None,
 ) -> PreviewResult:
-    s.recheck()
     target = s.record / "proposal.patch"
     manifest = s.record / "proposal.json"
     ready = s.record / "ready.json"
-    if not private.exists(target):
-        if expected is not None or private.exists(manifest) or private.exists(ready):
-            refuse("patch_missing")
+    export = not private.exists(target)
+    if export and (
+        expected is not None or private.exists(manifest) or private.exists(ready)
+    ):
+        refuse("patch_missing")
+    s.recheck()
+    if export:
         exported = s.runtime.invoke(
             "read",
             root=s.root,
