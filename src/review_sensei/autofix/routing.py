@@ -87,11 +87,14 @@ class CodeSelection:
 
 
 def _profiles(caps: Document, *, version: str, platform: str) -> list[Document]:
-    canonical(caps)
+    if type(caps) is not dict:
+        refuse("code_runtime_incompatible")
+    try:
+        canonical(caps)
+    except ReviewInputError:
+        refuse("code_capabilities_invalid")
     if (
-        type(caps) is not dict
-        or set(caps)
-        != {"schema", "version", "platform", "default_provider", "profiles"}
+        set(caps) != {"schema", "version", "platform", "default_provider", "profiles"}
         or caps["schema"] != "sensei.autofix-capabilities/1"
         or caps["version"] != version
         or platform not in ("darwin", "linux")

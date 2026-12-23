@@ -233,6 +233,36 @@ def test_repository_policy_never_selects_a_secret_or_command(text):
         parse_configuration_text(text)
 
 
+@pytest.mark.parametrize("value", [None, False, "profile", [], 1.5, 2**53, b"invalid"])
+def test_wrong_capability_root_reports_runtime_error_before_authorization(value):
+    reads = []
+    with pytest.raises(ReviewInputError) as caught:
+        choose(SINGLE, value, reads=reads)
+    assert caught.value.diagnostic == "autofix_code_runtime_incompatible"
+    assert not reads
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        None,
+        "codex",
+        [],
+        *[{k: v for k, v in CODEX.items() if k != missing} for missing in CODEX],
+        CODEX | {"provider": []},
+        CODEX | {"model": {}},
+        CODEX | {"effort": 1.5},
+        CODEX | {"configuration_sha256": 2**53},
+    ],
+)
+def test_malformed_rows_fail_validation_before_selection(row):
+    reads = []
+    with pytest.raises(ReviewInputError) as caught:
+        choose(SINGLE, caps(row), reads=reads)
+    assert caught.value.diagnostic == "autofix_code_capabilities_invalid"
+    assert not reads
+
+
 def test_code_disabled_is_lazy_and_legacy_review_remains_independent():
     def fail(*args):
         pytest.fail("unselected runtime or credential access")
