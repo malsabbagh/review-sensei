@@ -485,6 +485,35 @@ class HostedAutofixIngressTest(unittest.TestCase):
                         [*args[:-1], str(self.root / "other")]
                     )
 
+    def test_declared_actions_comment_cannot_fall_back_to_direct_pilot(self):
+        self.env["HEAD_SHA"] = "a" * 40
+        for event in ("issue_comment", "pull_request_review_comment"):
+            self.env["EVENT_KIND"] = event
+            args = pilot_args(self.env)
+            direct = args[: args.index("--analyze-fresh-pr")]
+            for name in ("", "pull_request"):
+                with self.subTest(event=event, name=name), self.blocked():
+                    self.env["GITHUB_EVENT_NAME"] = name
+                    for command in (direct, [*args[:-1], str(self.root / "other")]):
+                        with self.assertRaisesRegex(
+                            ReviewInputError, "v6_actions_context_mismatch"
+                        ):
+                            v6_pilot_runner.run_v6_pilot_cli(command)
+                    with self.assertRaisesRegex(
+                        ReviewInputError, "v6_autofix_reserved"
+                    ):
+                        v6_pilot_runner.run_v6_pilot_cli(args)
+
+        self.env["EVENT_KIND"] = "issue_comment"
+        self.env["GITHUB_EVENT_NAME"] = "pull_request"
+        self.event["comment"]["body"] = "@reviewsensei verify"
+        self.path.write_text(json.dumps(self.event), encoding="utf-8")
+        with (
+            self.blocked(),
+            self.assertRaisesRegex(ReviewInputError, "v6_actions_context_mismatch"),
+        ):
+            v6_pilot_runner.run_v6_pilot_cli(pilot_args(self.env))
+
     def test_fixture_must_be_explicit_and_cannot_dispatch_ordinary_review(self):
         enrollment = ["--enrollment", str(self.root)]
         with self.blocked(), patch.object(autofix_hosted, "handle") as handler:
