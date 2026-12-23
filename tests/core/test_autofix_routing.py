@@ -1,6 +1,8 @@
 """Resolve only selected Code capabilities. No credential or provider fixture required."""
 
+import json
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -161,7 +163,7 @@ def test_independent_precedence_and_no_unselected_account_reads(
             "transport_unqualified",
         ),
         (SINGLE, caps(CODEX | {"backend": None}), "transport_unqualified"),
-        (SINGLE, caps(CODEX | {"effort": None}), "check_configured_code_runtime"),
+        (SINGLE, caps(CODEX | {"effort": None}), "code_effort_unsupported"),
         (SINGLE, caps(CODEX | {"credential": "never-read"}), "capabilities_invalid"),
         (SINGLE, caps(CODEX, CODEX), "capabilities_invalid"),
         (SINGLE, caps(CODEX) | {"version": "unknown"}, "runtime_incompatible"),
@@ -274,6 +276,136 @@ def test_plan_and_doctor_show_only_requested_code_without_runtime_or_credentials
     assert "requires-autofix-preflight" in render_diagnostic(
         {"provider_configuration": detail}
     )
+
+
+@pytest.fixture
+def fixture_listing():
+    path = (
+        Path(__file__).parents[1] / "fixtures/schemas/golden/autofix-capabilities.json"
+    )
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+FIXTURE_GRANT = CodeGrant(
+    configuration_sha256="b" * 64,
+    platform="linux",
+    execution="local",
+    authentication="synthetic",
+    inference="local",
+    context="native-only",
+    egress_allowed=False,
+    qualified=True,
+    expires_at=1000,
+    attempt_seconds=60,
+    max_proposal_bytes=65536,
+)
+
+
+@pytest.mark.parametrize("execution", ["local", "hosted"])
+def test_keyed_golden_fixture_requires_separate_synthetic_enrollment(
+    fixture_listing, execution
+):
+    reads = []
+    grant = replace(FIXTURE_GRANT, execution=execution)
+    selected = choose(
+        SINGLE,
+        fixture_listing,
+        reads=reads,
+        synthetic=True,
+        grant=grant,
+        execution=execution,
+    )
+    diagnostic = selected.diagnostic(parse_configuration_text(SINGLE).autofix)
+    assert reads == ["codex"]
+    assert selected.backend is None
+    assert diagnostic["qualification"] == diagnostic["authentication"] == "synthetic"
+    assert diagnostic["inference"] == "local" and not selected.grant.egress_allowed
+    assert diagnostic["controller_submissions"] == 0
+    assert (
+        diagnostic["reported_model"]
+        is diagnostic["independently_verified_model"]
+        is None
+    )
+    reads.clear()
+    with pytest.raises(ReviewInputError, match="code_transport_unqualified"):
+        choose(SINGLE, fixture_listing, reads=reads, grant=grant, execution=execution)
+    assert not reads
+
+
+@pytest.mark.parametrize("marker", [1, 0, None, "true"])
+def test_synthetic_selection_requires_an_explicit_boolean(fixture_listing, marker):
+    for listing in (fixture_listing, caps(CODEX)):
+        reads = []
+        with pytest.raises(ReviewInputError, match="code_transport_unqualified"):
+            choose(SINGLE, listing, reads=reads, synthetic=marker, grant=FIXTURE_GRANT)
+        assert not reads
+
+
+@pytest.mark.parametrize(
+    "row,grant,grant_read",
+    [
+        ({"keyed": False}, {}, False),
+        ({"model": "coding-model"}, {}, False),
+        ({"backend": "native-chatgpt"}, {}, False),
+        ({"effort": "low"}, {}, False),
+        ({"context": "include"}, {"context": "include"}, False),
+        (
+            {},
+            {
+                "authentication": "existing-native-account",
+                "inference": "remote",
+                "egress_allowed": True,
+            },
+            True,
+        ),
+        ({}, {"authentication": "existing-native-account"}, True),
+        ({}, {"inference": "remote"}, True),
+        ({}, {"egress_allowed": True}, True),
+        ({}, {"configuration_sha256": "a" * 64}, True),
+    ],
+)
+def test_synthetic_route_refuses_operator_or_drifted_fixture(
+    fixture_listing, row, grant, grant_read
+):
+    fixture_listing["profiles"][0].update(row)
+    reads = []
+    with pytest.raises(ReviewInputError):
+        choose(
+            SINGLE,
+            fixture_listing,
+            reads=reads,
+            synthetic=True,
+            grant=replace(FIXTURE_GRANT, **grant),
+        )
+    assert reads == (["codex"] if grant_read else [])
+
+
+def test_only_selected_route_needs_supported_effort():
+    unavailable = CLAUDE | {
+        "effort": None,
+        "available": False,
+        "reason": "autofix_effort_unsupported",
+    }
+    reads = []
+    with pytest.raises(ReviewInputError, match="autofix_code_effort_unsupported"):
+        choose(SINGLE, caps(unavailable), reads=reads)
+    assert not reads
+    selected = choose(SINGLE, caps(unavailable, CODEX, default="codex"), reads=reads)
+    assert selected.identity.provider == "codex" and reads == ["codex"]
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        "routing:\n  code:\n    profile: codex\n",
+        "integrations:\n  autofix:\n    mode: propose\n",
+    ],
+)
+def test_staged_route_or_mode_requires_an_explicit_enabled_value(settings):
+    with pytest.raises(
+        ReviewInputError, match=r"integrations\.autofix\.enabled.*true or false"
+    ):
+        parse_configuration_text("schema: 1\n" + settings)
 
 
 def test_disabled_configuration_can_retain_dormant_routing():

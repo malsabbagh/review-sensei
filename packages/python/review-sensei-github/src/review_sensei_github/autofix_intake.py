@@ -227,7 +227,13 @@ class GitHubReader:
         raw = base64.b64decode(config["content"].replace("\n", ""), validate=True)
         if hashlib.sha256(raw).hexdigest() != scope.policy_file_sha256:
             refuse("policy_changed")
-        selected = parse_configuration_text(raw.decode("utf-8")).autofix
+        try:
+            selected = parse_configuration_text(raw.decode("utf-8")).autofix
+        except (UnicodeDecodeError, ReviewInputError):
+            # Keep policy text and parser details out of the refusal chain.
+            selected = None
+        if selected is None:
+            refuse("policy_parse_failed")
         if not selected.enabled or selected.mode != scope.mode:
             refuse("disabled")
         return default

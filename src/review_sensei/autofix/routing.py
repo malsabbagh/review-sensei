@@ -142,11 +142,31 @@ def _select(
     if len(possible) != 1:
         refuse("choose_routing_code_profile")
     row = possible[0]
-    if not row["keyed"] or not row["available"] or not row["effort"]:
+    if row["effort"] is None:
+        refuse("code_effort_unsupported")
+    if not row["keyed"] or not row["available"]:
         refuse("check_configured_code_runtime")
     if cfg.model is not None and row["model"] != cfg.model:
         refuse("configure_selected_code_model")
     return origin, row
+
+
+def _transport(row: Document, *, synthetic: bool) -> tuple[str, str]:
+    # Keyed means the owner can reconcile an operation. Both routes require it.
+    if synthetic is True:
+        if (
+            row["provider"] != "codex"
+            or row["model"] != "synthetic-model"
+            or row["backend"] is not None
+            or row["context"] != "native-only"
+            or row["effort"] != "high"
+        ):
+            refuse("expected_synthetic_profile")
+        return ("synthetic", "local")
+    transport = _TRANSPORTS.get((row["provider"], row["backend"]))
+    if synthetic is not False or transport is None:
+        refuse("code_transport_unqualified")
+    return transport
 
 
 def resolve_code(
@@ -168,17 +188,7 @@ def resolve_code(
         cfg, caps, _profiles(caps, version=version, platform=platform)
     )
     identity = CodeIdentity(row["provider"], row["model"], row["configuration_sha256"])
-    transport = _TRANSPORTS.get((identity.provider, row["backend"]))
-    if synthetic:
-        if (
-            identity.provider != "codex"
-            or identity.model != "synthetic-model"
-            or row["backend"] is not None
-        ):
-            refuse("expected_synthetic_profile")
-        transport = ("synthetic", "local")
-    if transport is None:
-        refuse("code_transport_unqualified")
+    transport = _transport(row, synthetic=synthetic)
     grant = authorize(identity)
     if (
         type(grant) is not CodeGrant
@@ -199,6 +209,8 @@ def resolve_code(
         refuse("check_code_qualification")
     if (grant.authentication, grant.inference) != transport:
         refuse("check_code_authentication_and_origin")
+    if synthetic and grant.egress_allowed:
+        refuse("synthetic_egress_forbidden")
     if grant.inference == "remote" and not grant.egress_allowed:
         refuse("code_egress_denied")
     return CodeSelection(

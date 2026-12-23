@@ -460,6 +460,11 @@ integrations:
     mode: propose
 ```
 
+When specifying `routing.code` or an autofix mode, set
+`integrations.autofix.enabled` explicitly. Use `false` to validate a dormant
+route without starting Code. A pinned default-branch policy that cannot be
+decoded as UTF-8 or parsed stops admission with `autofix_policy_parse_failed`.
+
 Set `routing.code.profile` to a named provider or to an independently
 configured harness such as `codex` or `claude-code`. A profile override wins
 over Code's existing configured default. Code's default wins over
@@ -478,6 +483,14 @@ adapter can share the common provider. A generic OpenAI-compatible endpoint
 does not select a native ChatGPT account. Unknown transports, ambiguous
 proxy destinations and unqualified combinations stay unavailable.
 Review, Decision and Code never exchange tokens.
+
+A null effort is valid in a capability listing. Selecting that profile stops
+with `autofix_code_effort_unsupported` before authorization. The `keyed` flag
+indicates support for operation replay and recovery. Synthetic fixtures also
+require it. They use the `codex` fixture with `synthetic-model`, a null backend,
+`native-only` context and `high` effort. Their separate grant requires synthetic
+authentication, local inference and no network egress, including on hosted
+runners. Fixture results cannot qualify an operator account.
 
 `propose` requests a private preview. `explicit` additionally permits
 considering a separate confirmation. `apply` permits evaluating a separately

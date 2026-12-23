@@ -165,7 +165,8 @@ def autofix_configuration(
     routes = values.get("routing", {})
     if "enabled" not in raw and ("code" in routes or "mode" in raw):
         raise fields.error(
-            "integrations.autofix", "requires integrations.autofix.enabled: true"
+            "integrations.autofix.enabled",
+            "set true or false when configuring routing.code or an autofix mode",
         )
     code = fields.mapping(routes.get("code", {}), "routing.code", {"profile", "model"})
     if "code" in routes and not code:

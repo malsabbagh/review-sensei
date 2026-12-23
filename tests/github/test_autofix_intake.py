@@ -293,6 +293,25 @@ def test_held_review_has_no_work_and_scope_never_widens():
     )
 
 
+@pytest.mark.parametrize("hosted", [True, False])
+@pytest.mark.parametrize(
+    "policy",
+    [
+        b"\xffinvalid-utf8",
+        b"schema: 1\nintegrations: [invalid\n",
+        b"schema: 1\nschema: 1\n",
+        b"schema: 1\nunknown_policy_field: private-value\n",
+    ],
+)
+def test_malformed_pinned_policy_stops_before_tree_reads(policy, hosted):
+    gh = History(policy=policy)
+    with pytest.raises(ReviewInputError) as caught:
+        gh.admit(hosted=hosted)
+    assert str(caught.value) == caught.value.diagnostic == "autofix_policy_parse_failed"
+    assert caught.value.__context__ is None
+    assert not any("/git/" in path for _, path in gh.calls)
+
+
 def test_pr_level_comment_collection_preserves_native_line_and_side():
     gh = History()
     other = {**gh.inline[0], "id": 552, "pull_request_review_id": 82}
