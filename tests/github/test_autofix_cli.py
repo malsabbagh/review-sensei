@@ -114,6 +114,9 @@ def test_doctor_advertises_one_unverified_role_without_authenticating_github(
     }
     text = invoke(capsys, argv, human=True)
     assert "Autofix ready" in text and "synthetic-model" in text
+    # A head pin alone does not turn preflight into a publication receipt.
+    pinned = report | {"expected_head_sha": controls.history.head}
+    assert autofix_cli._render(pinned, as_json=False) == text
     assert controls.commands == ["capabilities"] * 2
     assert not list((controls.root / "records").iterdir())
 

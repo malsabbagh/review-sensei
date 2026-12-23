@@ -161,7 +161,7 @@ def _render(report: Document, *, as_json: bool) -> str:
     if as_json:
         return json.dumps(report, sort_keys=True, ensure_ascii=True)
     lines = ["Autofix " + report["state"]]
-    if report.get("expected_head_sha"):
+    if report.get("schema") == "sensei.autofix-publication-observation/1":
         lines.extend(
             [
                 f"{report['repository']}#{report['pull_request']} on {report['head_ref']}",
