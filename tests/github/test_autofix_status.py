@@ -6,12 +6,12 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
-from review_sensei_github import cli
+from review_sensei_github import autofix_status_cli, cli
 from review_sensei_github.autofix_status import observe_status
 from review_sensei_github.autofix_status_evidence import (
     APP_ID,
@@ -20,6 +20,7 @@ from review_sensei_github.autofix_status_evidence import (
     REVIEWER,
     Hold,
     load_status_evidence,
+    read_file,
 )
 from review_sensei_github.http import GitHubHttp
 
@@ -133,7 +134,10 @@ class StatusTests(unittest.TestCase):
             (1, {"user": dict(self.history.pr["user"], id=112)}),
             (2, {"user": dict(self.history.pr["user"], id=112)}),
             (3, {"user": self.history.reviews[2]["user"]}),
+            (3, {"user": dict(self.history.pr["user"], login="other")}),
+            (3, {"user": dict(self.history.pr["user"], type="Bot")}),
             (3, {"merge_commit_sha": QUEUE}),
+            (3, {"merge_commit_sha": None}),
         ):
             history = History()
             get = history.get
@@ -152,6 +156,36 @@ class StatusTests(unittest.TestCase):
                 self.assertEqual(report["state"], "unknown")
                 self.assertEqual(report["reason"], "observation_changed")
                 self.assertNotIn("gates", report)
+
+    def test_pr_display_metadata_may_change(self):
+        get = self.history.get
+
+        def changed(path):
+            result = get(path)
+            if result is self.history.pr:
+                n = self.history.pr_reads
+                return result | {
+                    "title": f"edited {n}",
+                    "comments": n,
+                    "user": dict(result["user"], avatar_url=f"image{n}"),
+                }
+            return result
+
+        with patch.object(self.history, "get", changed):
+            self.assertEqual(self.observe()["state"], "observed")
+            self.assertEqual(self.history.pr_reads, 3)
+
+    def test_protection_evidence_must_agree(self):
+        get = self.history.get
+
+        def protections(path):
+            result = get(path)
+            if path == "/graphql" and self.history.pr_reads == 2:
+                self.history.graph["reviewDecision"] = "CHANGES_REQUESTED"
+            return result
+
+        with patch.object(self.history, "get", protections):
+            self.assertEqual(self.observe()["reason"], "observation_changed")
 
     def test_exact_authorized_trailer_must_be_in_the_final_block(self):
         for message, reason in (
@@ -222,19 +256,51 @@ class StatusTests(unittest.TestCase):
                 )
 
     def test_partial_list_response_cannot_establish_a_complete_history(self):
-        for suffix in ("/events?", f"/pulls/{PR}/reviews?"):
+        for suffix, status in (
+            ("/events?", 204),
+            ("/events?", 206),
+            (f"/pulls/{PR}/reviews?", 206),
+        ):
             history = History()
 
             def partial(request, *, timeout):
                 response = history(request, timeout=timeout)
                 if suffix in request.full_url:
-                    response.status = 206
+                    response.status = status
                 return response
 
-            with self.subTest(suffix=suffix):
+            with self.subTest(suffix=suffix, status=status):
                 report = self.observe(partial)
                 self.assertEqual(report["state"], "unknown")
                 self.assertEqual(report["reason"], "incomplete_inventory")
+
+    def test_counted_checks_require_a_complete_stable_inventory(self):
+        for case in ("exact_page", "hidden_tail", "changed_id", "changed_total"):
+            history = History()
+            get = history.get
+            page = [
+                *history.checks[NEW],
+                *(dict(id=i, name="Other") for i in range(301, 399)),
+            ]
+            tail = [dict(id=400, name="Other")]
+
+            def checks(path):
+                result = get(path)
+                if f"/commits/{NEW}/check-runs?" not in path:
+                    return result
+                rows = page.copy()
+                if case == "changed_id" and history.pr_reads == 2:
+                    rows[-1] = tail[0]
+                added = case == "changed_total" and history.pr_reads == 2
+                if path.endswith("&page=2"):
+                    rows = tail if case == "hidden_tail" or added else []
+                return {"total_count": 101 if added else 100, "check_runs": rows}
+
+            with self.subTest(case=case), patch.object(history, "get", checks):
+                report = self.observe(history)
+                self.assertEqual(
+                    report["state"], "observed" if case == "exact_page" else "unknown"
+                )
 
     def test_shorter_review_inventory_holds_even_if_gate_results_agree(self):
         get = self.history.get
@@ -529,6 +595,79 @@ class StatusTests(unittest.TestCase):
                 self.assertRaisesRegex(Hold, "^receipt_key_unavailable$"),
             ):
                 self.evidence()
+
+    def test_key_requires_a_supported_owner_check(self):
+        with patch(
+            "review_sensei_github.autofix_status_evidence.os", wraps=os
+        ) as system:
+            system.name = "nt"
+            with self.assertRaisesRegex(Hold, "^receipt_key_platform_unsupported$"):
+                read_file(self.key, private=True)
+
+    def test_key_replaced_during_read_is_held(self):
+        replacement = self.key.with_name("other.key")
+        replacement.write_bytes(KEY)
+        replacement.chmod(0o600)
+        fstat = os.fstat
+
+        def swap(fd):
+            before = fstat(fd)
+            if replacement.exists():
+                replacement.replace(self.key)
+            return before
+
+        with (
+            patch.object(os, "fstat", swap),
+            self.assertRaisesRegex(Hold, "^evidence_unavailable$"),
+        ):
+            read_file(self.key, private=True)
+
+    def test_invalid_cli_inputs_and_hold_details_are_not_echoed(self):
+        flags = [
+            "--evidence",
+            "d",
+            "--expect-head",
+            NEW,
+            "--expect-sha256",
+            "a" * 64,
+            "--receipt-key-file",
+            "k",
+        ]
+        with (
+            patch.object(autofix_status_cli, "load_status_evidence") as load,
+            redirect_stderr(io.StringIO()),
+        ):
+            for args in (flags + flags[:2], flags[:2] + flags[:2] + flags[4:]):
+                self.assertEqual(autofix_status_cli.run_status(args), 2)
+            load.assert_not_called()
+        output = io.StringIO()
+        with (
+            patch.object(
+                autofix_status_cli,
+                "load_status_evidence",
+                side_effect=Hold("PRIVATE_INPUT /tmp/secret"),
+            ),
+            redirect_stdout(output),
+        ):
+            self.assertEqual(autofix_status_cli.run_status(flags), 2)
+        self.assertEqual(json.loads(output.getvalue())["reason"], "evidence_unverified")
+
+    def test_enrolled_reader_uses_the_redirect_guard_and_refuses_other_repositories(
+        self,
+    ):
+        with patch.object(autofix_status_cli, "build_opener") as build:
+            reader = autofix_status_cli._reader(REPO)
+            opener = build.return_value
+            with self.assertRaises(Hold):
+                reader.request("GET", "/repos/other/repo/pulls/42", token="synthetic")
+            opener.open.assert_not_called()
+            handler = build.call_args.args[0]
+            opener.open.side_effect = lambda req, **kw: handler.redirect_request(
+                req, None, 302, "Found", {}, "https://example.invalid/"
+            )
+            with self.assertRaisesRegex(Hold, "^github_redirect_refused$"):
+                reader.request("GET", "/user", token="synthetic")
+            opener.open.assert_called_once()
 
     def test_actual_cli_synthetic_replay_is_offline_and_explicitly_unqualified(self):
         expected = self.observe()

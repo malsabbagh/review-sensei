@@ -26,7 +26,8 @@ The host must authenticate the authorization and proposal before curating
 the record. The observer checks their digests against the retained request,
 verification and publication. It checks the publisher HMAC with a dedicated
 32–64 byte raw receipt key stored in an operator-owned, private regular file
-outside the evidence directory. Keep that symmetric key with the trusted
+outside the evidence directory. The reader requires POSIX ownership checks
+and holds if a file changes during a read. Keep that symmetric key with the trusted
 verification host. Anyone possessing it could also create a MAC. Never put
 the publisher PAT, proposal key, authorization key or a receipt key into a
 PR, fixture transcript, model input or status report.
@@ -84,8 +85,9 @@ review-sensei-github autofix-status \
 
 Exit 0 means that the independent live gates were observed. Exit 1 covers a
 pending or failed gate and every completed synthetic example. Exit 2 holds
-unknown, changed or unreadable evidence. Inspect `state`, `reason`,
-`next_action` and individual gates. A missing receipt after a lost
+unknown, changed or unreadable evidence. The summary reports the first
+reason at the highest priority, in order of `unknown`, `failed`, then
+`pending`. Inspect `gates` for every observed blocker. A missing receipt after a lost
 acknowledgement requires readback by the original publisher. Do not repeat
 application to obtain a receipt.
 
@@ -96,10 +98,16 @@ review. A partial or ambiguous success cannot satisfy the control. Human
 gates, unresolved threads and GitHub protection status remain independent.
 Keep the separate preflight and ordinary repository gates in place.
 
-The reader compares all three PR responses, including the author and test
-merge candidate. Review and event lists have no total count. Both paginated
-reads must return HTTP 200 on every page and agree on the set of IDs.
-A consistently omitted row cannot be detected from those lists alone.
+All three PR reads must agree on the PR identity, open and ready state,
+branches, repositories, base and head commits, author and any required test
+merge commit. Changes to display fields such as title or avatar are harmless.
+The reader checks protection and review decisions separately.
+
+Both paginated reads must return HTTP 200 on every page and agree on the
+set of IDs. Workflow and check runs must also match their reported totals.
+The reader checks for an empty next page after a full final page. Review
+and event lists have no total count. A consistently omitted row cannot be
+detected from those lists alone.
 
 Only a reviewer's latest verdict across all commits can count toward
 approval. It must apply to the current head and follow the unique verified
@@ -112,6 +120,8 @@ the original push ambiguous even if the PR shows the same commit again.
 When an earlier ReviewSensei review of that commit is dismissed, the reader
 also checks the PR's issue events. Each matching dismissal must be recorded
 after or at its own submission and strictly before the current approval.
+Dismissal of an older commit's verdict does not revoke the current
+commit's independent approval.
 Unavailable or conflicting dismissal history leaves approval unverified.
 
 The reader compares [push events](https://docs.github.com/en/rest/using-the-rest-api/github-event-types#pushevent),

@@ -143,7 +143,7 @@ class _Reader:
                 path=path, token=self.token, require_http_200=True
             )
         except GitHubHTTPError as exc:
-            if exc.http_status == 206:
+            if exc.http_status is not None and 200 < exc.http_status < 300:
                 raise Hold("incomplete_inventory") from exc
             raise
         require(all(type(row) is dict for row in rows))
@@ -155,24 +155,35 @@ class _Reader:
     def inventory(self, path: str, name: str) -> list[Document]:
         rows: list[Document] = []
         total = None
-        for page in range(1, 11):
+        # At most ten pages of records. A full final page needs one more
+        # read to establish EOF, even when it exactly matches total_count.
+        for page in range(1, 12):
             data = self.get(f"{self.path}{path}&per_page=100&page={page}")
             count = data["total_count"]
             require(
-                type(count) is int and 0 <= count <= 1000 and total in (None, count)
+                type(count) is int and 0 <= count <= 1000 and total in (None, count),
+                "incomplete_inventory",
             )
             total = count
             batch = data[name]
-            require(type(batch) is list and len(batch) <= 100)
+            require(
+                type(batch) is list
+                and len(batch) <= 100
+                and len(rows) + len(batch) <= total,
+                "incomplete_inventory",
+            )
             rows.extend(batch)
-            if len(rows) == total:
-                ids = [row["id"] for row in rows]
-                require(all(map(positive, ids)) and len(set(ids)) == total)
+            if len(batch) < 100:
+                require(len(rows) == total, "incomplete_inventory")
+                ids = {row["id"] for row in rows}
+                require(all(map(positive, ids)) and len(ids) == total)
+                require(
+                    self.row_ids.setdefault(path, ids) == ids, "incomplete_inventory"
+                )
                 return rows
-            require(len(batch) == 100 and len(rows) < total)
         raise Hold("incomplete_inventory")
 
-    def pr(self) -> Document:
+    def pr(self) -> tuple[Document, str]:
         pr = self.get(self.pr_path)
         require(
             _same(pr["id"], self.policy["pull_request_id"])
@@ -192,8 +203,20 @@ class _Reader:
                 and _same(repo["owner"]["id"], OWNER[0]),
                 "branch_or_head_changed",
             )
-        _actor(pr["user"])
-        return pr
+        # Each read checks both branches and the PR against enrollment.
+        # Bind the observed author and tested merge too, excluding display
+        # fields such as title, comment counts and avatar URLs.
+        subject: Document = {
+            "id": pr["id"],
+            "head": pr["head"]["sha"],
+            "base": pr["base"]["sha"],
+            "author": _actor(pr["user"]),
+        }
+        if any(
+            item["target"] == "test_merge" for item in self.policy["required_checks"]
+        ):
+            subject["merge_commit_sha"] = pr["merge_commit_sha"]
+        return pr, canonical_sha256(subject)
 
     def peers(self) -> list[tuple[int, int, str]]:
         peers = self.rows(f"{self.path}/pulls?state=open&sort=created&direction=asc")
@@ -640,7 +663,7 @@ class _Reader:
         return result
 
     def snapshot(self) -> tuple[Document, list[tuple[int, int, str]], str]:
-        pr = self.pr()
+        pr, pr_digest = self.pr()
         peers = self.peers()
         gates = {"publication": self.publication(), "trigger": _observe_gate(self.push)}
         start = gates["trigger"].get("pushed_at")
@@ -713,7 +736,7 @@ class _Reader:
             gates[f"{item['kind']}_{index}"] = dict(
                 result, name=item["name"], target=item["target"]
             )
-        return gates, peers, canonical_sha256(pr)
+        return gates, peers, pr_digest
 
 
 def _completion(row: Document, label: str, **ids: int) -> Document:
@@ -777,7 +800,8 @@ def _observe(evidence: StatusEvidence, *, http: GitHubHttp, token: str) -> Docum
         first = reader.snapshot()
         gates, peers, pr_digest = reader.snapshot()
         require(first == (gates, peers, pr_digest), "observation_changed")
-        require(canonical_sha256(reader.pr()) == pr_digest, "observation_changed")
+        _, final_digest = reader.pr()
+        require(final_digest == pr_digest, "observation_changed")
         report["gates"] = gates
         for state in ("unknown", "failed", "pending"):
             blocked = [
