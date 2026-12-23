@@ -230,11 +230,12 @@ class GitHubReader:
         try:
             selected = parse_configuration_text(raw.decode("utf-8")).autofix
         except (UnicodeDecodeError, ReviewInputError):
-            # Keep policy text and parser details out of the refusal chain.
+            # ConfigurationError is a ReviewInputError. Refuse outside the handler
+            # to keep policy text and parser details out of the exception chain.
             selected = None
         if selected is None:
             refuse("policy_parse_failed")
-        if not selected.enabled or selected.mode != scope.mode:
+        if selected.enabled is not True or selected.mode != scope.mode:
             refuse("disabled")
         return default
 
