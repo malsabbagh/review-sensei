@@ -74,7 +74,14 @@ def _execute(args: argparse.Namespace) -> Document:
     with private.exclusive(root):
         en = load_enrollment(root, now=clock())
         if args.action == "doctor":
-            route = en.route(now=clock())
+            if en.grant.execution == "hosted":
+                from .autofix_hosted import controller
+
+                route = en.route(
+                    now=clock(), runtime=controller(en), execution="hosted"
+                )
+            else:
+                route = en.route(now=clock())
             return {
                 "schema": "sensei.autofix-preflight/1",
                 "state": "ready",
@@ -83,6 +90,8 @@ def _execute(args: argparse.Namespace) -> Document:
                 "github_writes": 0,
             }
         if args.action == "propose":
+            if en.grant.execution == "hosted":
+                refuse("invalid_command")
             session = en.session(pr=args.pr, head=args.head, label=args.finding)
             workload = _workload(en.scope)
             return preview(session).report | {"workload": workload}
@@ -99,16 +108,26 @@ def _execute(args: argparse.Namespace) -> Document:
         ]
         if en.code.home is not None:
             protected.append(en.code.home)
+        if en.grant.execution == "hosted":
+            from .autofix_hosted import controller
+
+            runtime = controller(en)
+            protected.extend((runtime.controller, runtime.service))
         if any(output.is_relative_to(path) for path in protected):
             refuse("unsafe_output")
         private.directory(output.parent)
         private.separate(output, *protected)
         s = en.scope
-        session = en.session(
-            pr=f"{s.repository}#{s.pull_request}",
-            head=args.expect_head,
-            label=s.finding_id,
-        )
+        if en.grant.execution == "hosted":
+            from .autofix_hosted import hosted_session
+
+            session = hosted_session(en, head=args.expect_head)
+        else:
+            session = en.session(
+                pr=f"{s.repository}#{s.pull_request}",
+                head=args.expect_head,
+                label=s.finding_id,
+            )
         result = preview(session, expected=args.proposal)
         if result.proposal is None:
             refuse("unverified_proposal")

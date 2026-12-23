@@ -28,6 +28,10 @@ review skips these checks.
 one durable record per repository, PR, head and finding. Lost responses
 lead to reads against that operation.
 
+[ADR 0159](adr/0159-hosted-autofix-preview.md) reserves [autofix commands](autofix-hosted-ingress.md)
+before conversation and review. An explicitly selected synthetic entrypoint
+binds current admission to an [authenticated controller](autofix-host-runtime.md).
+
 ## Interrupted inventory reads
 
 [ADR 0163](adr/0163-interrupted-inventory-recovery.md) proposes a narrow way to

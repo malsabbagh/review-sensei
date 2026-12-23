@@ -31,6 +31,7 @@ from .errors import (
     GitHubResponseTooLargeError,
 )
 from .http import _header_value
+from .v6_autofix_ingress import refuse_reserved
 from .v6_coordinator_client import (
     COORDINATOR_STATES,
     DEFAULT_COORDINATOR_BASE_URL,
@@ -120,8 +121,10 @@ from .v6_transport import (
     on_github_wake_throttle,
 )
 from .v6_workflow_event import (
+    COMMENT_EVENTS,
     WorkflowOperation,
     analyze_mention,
+    read_event_payload,
     read_workflow_event,
     workflow_plan_digest,
 )
@@ -4333,6 +4336,31 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         "--affirmative-non-submission", action="store_true", default=False
     )
     options = parser.parse_args(list(argv))
+
+    event_path = options.workflow_event_path
+    actions_name = os.environ.get("GITHUB_EVENT_NAME")
+    if actions_name in COMMENT_EVENTS or options.event in COMMENT_EVENTS:
+        actions = os.environ.get("GITHUB_ACTIONS") == "true"
+        actions_event = os.environ.get("GITHUB_EVENT_PATH")
+        if actions and (
+            not actions_event or event_path is None or Path(actions_event) != event_path
+        ):
+            raise ReviewInputError("v6_actions_context_mismatch")
+        # A missing or ambiguous comment cannot establish a non-autofix route.
+        try:
+            payload = read_event_payload(event_path) if event_path is not None else {}
+        except ReviewInputError:
+            payload = {}
+        comment = payload.get("comment")
+        if not isinstance(comment, dict) or not isinstance(comment.get("body"), str):
+            raise ReviewInputError(
+                "v6_autofix_reserved", diagnostic="v6_autofix_reserved"
+            )
+        refuse_reserved(payload)
+        if actions and actions_name != options.event:
+            raise ReviewInputError("v6_actions_context_mismatch")
+    elif event_path is not None and event_path.is_file():
+        refuse_reserved(read_event_payload(event_path))
 
     if _REPO_SLUG_RE.fullmatch(options.repository) is None:
         raise ReviewInputError("repository slug is invalid")
