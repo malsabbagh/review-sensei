@@ -1,5 +1,6 @@
 """Drive both CLI entry points with an enrolled synthetic GitHub transport."""
 
+import hashlib
 import json
 import os
 import stat
@@ -132,6 +133,27 @@ def test_doctor_holds_at_grant_expiry_without_starting_work(
     assert not list((controls.root / "records").iterdir())
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"\xffSENSITIVE_SENTINEL",
+        b"schema: 1\nschema: 1\n",
+        b"schema: 1\nrouting:\n  default_profile: SENSITIVE_SENTINEL\n",
+    ],
+)
+def test_enrolled_policy_drift_precedes_sanitized_parse_error(controls, capsys, raw):
+    controls.write("policy.yml", raw)
+    argv = ["doctor", "--enrollment", str(controls.root)]
+    changed = invoke(capsys, argv, status=2)
+    assert changed["state"] == "held" and changed["reason"] == "autofix_policy_changed"
+    controls.doc["scope"]["policy_file_sha256"] = hashlib.sha256(raw).hexdigest()
+    controls.save()
+    invalid = invoke(capsys, argv, status=2)
+    assert invalid["state"] == "held"
+    assert invalid["reason"] == "autofix_policy_parse_failed"
+    assert not controls.commands and not list((controls.root / "records").iterdir())
+
+
 @pytest.mark.parametrize("change", ["missing-home", "unexpected-key"])
 def test_malformed_code_enrollment_is_held_before_lookup(controls, capsys, change):
     code = controls.doc["code"]
@@ -143,6 +165,22 @@ def test_malformed_code_enrollment_is_held_before_lookup(controls, capsys, chang
     report = invoke(capsys, propose(controls), status=2)
     assert report["state"] == "held"
     assert report["reason"] == "autofix_invalid_enrollment"
+    assert not controls.commands and not list((controls.root / "records").iterdir())
+
+
+@pytest.mark.parametrize("duplicate", [b'"home":false', b'"ho\\u006de":null'])
+@pytest.mark.parametrize("first", [False, True])
+def test_duplicate_installation_field_is_never_a_last_value_wins_override(
+    controls, capsys, duplicate, first
+):
+    doc = (controls.root / "enrollment.json").read_bytes()
+    home = b'"home":null'
+    assert doc.count(home) == 1
+    pair = (duplicate, home) if first else (home, duplicate)
+    controls.write("enrollment.json", doc.replace(home, b",".join(pair)))
+    result = invoke(capsys, propose(controls), status=2)
+    assert result["state"] == "held"
+    assert result["reason"] == "autofix_invalid_enrollment"
     assert not controls.commands and not list((controls.root / "records").iterdir())
 
 

@@ -42,7 +42,13 @@ The normal result is `sensei.autofix-preview/1`. Exit zero means
 | `refused` | Check the subject, controls and output location. |
 | `held` | Preserve evidence and reconcile the original operation. Do not start a substitute. |
 
-An `autofix_invalid_enrollment` hold means the controls are malformed.
+An `autofix_invalid_enrollment` hold means the enrollment is malformed.
+Check for duplicate, missing or unexpected fields and incorrect value types.
+A relative path returns `autofix_invalid_enrollment_path`. Both the local
+copy of the policy and the live default-branch policy must match the enrolled
+digest. A mismatch returns `autofix_policy_changed` before parsing. Matching
+bytes with invalid UTF-8 or invalid settings return `autofix_policy_parse_failed`.
+
 An `autofix_request_changed` hold identifies different retained request
 bytes. An `autofix_intent_changed` hold identifies a phase marker that
 does not match the current operation. For `autofix_patch_missing`, recover

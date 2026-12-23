@@ -1,5 +1,6 @@
 """Operator controls and synthetic GitHub history. No network or real profiles."""
 
+import json
 import sys
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -260,6 +261,26 @@ def test_invalid_nested_field_types_are_held_before_lookup(
 ):
     controls.doc[section][field] = value
     controls.save()
+    with pytest.raises(ReviewInputError, match="^autofix_invalid_enrollment$"):
+        controls.load()
+    assert not controls.commands
+
+
+@pytest.mark.parametrize("name", ["state", "repository", "executable", "wheel", "home"])
+@pytest.mark.parametrize("value", [1, []])
+@pytest.mark.parametrize("first", [False, True])
+def test_installation_types_checked_before_any_path_conversion(
+    controls, monkeypatch, name, value, first
+):
+    def unexpected(*args):
+        pytest.fail("path conversion before field validation")
+
+    monkeypatch.setattr(enrollment, "_path", unexpected)
+    code = controls.doc["code"]
+    del code[name]
+    field = {name: value}
+    controls.doc["code"] = field | code if first else code | field
+    controls.write("enrollment.json", json.dumps(controls.doc).encode())
     with pytest.raises(ReviewInputError, match="^autofix_invalid_enrollment$"):
         controls.load()
     assert not controls.commands
