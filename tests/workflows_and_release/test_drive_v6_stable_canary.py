@@ -1,0 +1,568 @@
+"""Exercise the isolated v6-stable canary driver without network or real tokens."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    import drive_v6_stable_canary as driver
+finally:
+    sys.path.pop(0)
+
+SOURCE = "2" * 40
+OBJECT = "7" * 40
+MAIN_SHA = "1" * 40
+CLEAN_OLD = "3" * 40
+REQ_OLD = "4" * 40
+
+CALLER_TEMPLATE = (
+    "jobs:\n"
+    "  review:\n"
+    "    uses: malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@{ref}\n"
+    "    with:\n"
+    "      repository: ${{{{ github.repository }}}}\n"
+)
+
+
+def _http_raw(
+    status: int, body: dict | None = None, *, headers: dict[str, str] | None = None
+) -> str:
+    header_lines = [f"HTTP/2.0 {status} Status"]
+    for key, value in (headers or {}).items():
+        header_lines.append(f"{key}: {value}")
+    payload = json.dumps(body) if body is not None else ""
+    return "\r\n".join(header_lines) + "\r\n\r\n" + payload
+
+
+class DriveCanaryTests(unittest.TestCase):
+    def test_verify_canary_only_token_accepts_single_canary_repo(self):
+        payload = {
+            "total_count": 1,
+            "repositories": [
+                {
+                    "id": driver.canary.REPOSITORY_ID,
+                    "full_name": driver.canary.REPOSITORY,
+                }
+            ],
+        }
+        with patch.object(
+            subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess([], 0, json.dumps(payload), ""),
+        ) as run:
+            driver.verify_canary_only_token("tok", auth_mode="app")
+        self.assertEqual(run.call_args.kwargs["env"]["GH_TOKEN"], "tok")
+
+    def test_verify_canary_only_token_pat_accepts_fine_grained_canary_only(self):
+        canary_ok = _http_raw(
+            200,
+            {
+                "id": driver.canary.REPOSITORY_ID,
+                "full_name": driver.canary.REPOSITORY,
+                "permissions": {"push": True, "pull": True},
+            },
+        )
+        for main_resp in (
+            _http_raw(403, {"message": "Forbidden"}),
+            _http_raw(404, {"message": "Not Found"}),
+            _http_raw(
+                200,
+                {
+                    "id": 1336322077,
+                    "full_name": driver.docs.REPOSITORY,
+                    "permissions": {"pull": True, "push": False, "admin": False},
+                },
+            ),
+        ):
+            with (
+                self.subTest(main_resp=main_resp[:20]),
+                patch.object(
+                    subprocess,
+                    "run",
+                    side_effect=[
+                        subprocess.CompletedProcess([], 0, canary_ok, ""),
+                        subprocess.CompletedProcess([], 0, main_resp, ""),
+                    ],
+                ),
+            ):
+                driver.verify_canary_only_token("fg-pat", auth_mode="pat")
+
+    def test_verify_canary_only_token_pat_rejects_classic_broad_or_readonly(self):
+        canary_ok = _http_raw(
+            200,
+            {
+                "id": driver.canary.REPOSITORY_ID,
+                "full_name": driver.canary.REPOSITORY,
+                "permissions": {"push": True},
+            },
+        )
+        cases = [
+            # Classic PAT (X-OAuth-Scopes present)
+            [
+                _http_raw(
+                    200,
+                    {
+                        "id": driver.canary.REPOSITORY_ID,
+                        "full_name": driver.canary.REPOSITORY,
+                        "permissions": {"push": True},
+                    },
+                    headers={"X-OAuth-Scopes": "repo, workflow"},
+                ),
+            ],
+            # Read-only canary PAT
+            [
+                _http_raw(
+                    200,
+                    {
+                        "id": driver.canary.REPOSITORY_ID,
+                        "full_name": driver.canary.REPOSITORY,
+                        "permissions": {"push": False},
+                    },
+                ),
+            ],
+            # Wrong canary repo ID
+            [
+                _http_raw(
+                    200,
+                    {
+                        "id": 999,
+                        "full_name": driver.canary.REPOSITORY,
+                        "permissions": {"push": True},
+                    },
+                ),
+            ],
+            # Write/maintain/admin on review-sensei
+            [
+                canary_ok,
+                _http_raw(
+                    200,
+                    {
+                        "id": 1336322077,
+                        "full_name": driver.docs.REPOSITORY,
+                        "permissions": {"push": True},
+                    },
+                ),
+            ],
+            [
+                canary_ok,
+                _http_raw(
+                    200,
+                    {
+                        "id": 1336322077,
+                        "full_name": driver.docs.REPOSITORY,
+                        "permissions": {"maintain": True},
+                    },
+                ),
+            ],
+            [
+                canary_ok,
+                _http_raw(
+                    200,
+                    {
+                        "id": 1336322077,
+                        "full_name": driver.docs.REPOSITORY,
+                        "permissions": {"admin": True},
+                    },
+                ),
+            ],
+            # Unexpected status on review-sensei
+            [canary_ok, _http_raw(500, {})],
+        ]
+        for responses in cases:
+            with (
+                self.subTest(case=responses[-1][:40]),
+                patch.object(
+                    subprocess,
+                    "run",
+                    side_effect=[
+                        subprocess.CompletedProcess([], 0, raw, "") for raw in responses
+                    ],
+                ),
+                self.assertRaises(driver.CanaryDriveError),
+            ):
+                driver.verify_canary_only_token("bad-pat", auth_mode="pat")
+
+        with self.assertRaises(driver.CanaryDriveError):
+            driver.verify_canary_only_token("tok", auth_mode="unknown")
+
+    def test_verify_canary_only_token_rejects_broad_or_wrong_scope(self):
+        for payload in (
+            {"total_count": 0, "repositories": []},
+            {
+                "total_count": 2,
+                "repositories": [
+                    {
+                        "id": driver.canary.REPOSITORY_ID,
+                        "full_name": driver.canary.REPOSITORY,
+                    },
+                    {"id": 1336322077, "full_name": "malsabbagh/review-sensei"},
+                ],
+            },
+            {
+                "total_count": 1,
+                "repositories": [
+                    {"id": 1336322077, "full_name": "malsabbagh/review-sensei"}
+                ],
+            },
+            {
+                "total_count": 1,
+                "repositories": [{"id": 999, "full_name": driver.canary.REPOSITORY}],
+            },
+        ):
+            with (
+                self.subTest(payload=payload),
+                patch.object(
+                    subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(
+                        [], 0, json.dumps(payload), ""
+                    ),
+                ),
+                self.assertRaises(driver.CanaryDriveError),
+            ):
+                driver.verify_canary_only_token("tok", auth_mode="app")
+
+        with self.assertRaises(driver.CanaryDriveError):
+            driver.verify_canary_only_token("")
+
+    def test_rewrite_caller_ref_enforces_exact_match_and_mode(self):
+        updated = driver.rewrite_caller_ref(
+            CALLER_TEMPLATE.format(ref="v6-stable"),
+            "v1.2.3",
+            mode="pre-promotion",
+        )
+        self.assertEqual(updated, CALLER_TEMPLATE.format(ref="v1.2.3"))
+
+        restored = driver.rewrite_caller_ref(
+            updated,
+            "v6-stable",
+            mode="post-promotion",
+        )
+        self.assertEqual(restored, CALLER_TEMPLATE.format(ref="v6-stable"))
+
+        for bad_ref, mode in (
+            ("v6-stable", "pre-promotion"),
+            ("v6", "pre-promotion"),
+            ("v1.2.3-rc.1", "pre-promotion"),
+            ("main", "pre-promotion"),
+            ("v1.2.3", "post-promotion"),
+            ("v6", "post-promotion"),
+        ):
+            with (
+                self.subTest(bad_ref=bad_ref, mode=mode),
+                self.assertRaises(driver.CanaryDriveError),
+            ):
+                driver.rewrite_caller_ref(
+                    CALLER_TEMPLATE.format(ref="v6-stable"),
+                    bad_ref,
+                    mode=mode,
+                )
+
+        # Missing or duplicate reusable workflow lines must fail closed.
+        for bad_content in (
+            "jobs:\n  review:\n    uses: other/repo/.github/workflows/x.yml@v1.0.0\n",
+            CALLER_TEMPLATE.format(ref="v6-stable")
+            + CALLER_TEMPLATE.format(ref="v1.2.3"),
+        ):
+            with self.assertRaises(driver.CanaryDriveError):
+                driver.rewrite_caller_ref(bad_content, "v1.2.3", mode="pre-promotion")
+
+    def test_fixture_duration_source_appends_exact_function(self):
+        base = '"""doc"""\n\ndef minutes_to_seconds(minutes: int) -> int:\n    return minutes * 60\n'
+        rendered = driver.fixture_duration_source(base, 3600)
+        self.assertTrue(rendered.startswith(base.rstrip("\n")))
+        self.assertIn("def hours_to_seconds(hours: int) -> int:", rendered)
+        self.assertIn("return hours * 3600", rendered)
+
+        with self.assertRaises(driver.CanaryDriveError):
+            driver.fixture_duration_source(base, 999)
+        with self.assertRaises(driver.CanaryDriveError):
+            driver.fixture_duration_source(rendered, 60)
+
+    def test_refresh_canary_repo_updates_caller_and_leased_branches(self):
+        repo_meta = {"id": driver.canary.REPOSITORY_ID}
+        pr_data = {
+            "pulls/4": {
+                "head": {"ref": "smoke/clean", "sha": CLEAN_OLD, "repo": repo_meta},
+                "base": {"ref": "main", "sha": MAIN_SHA, "repo": repo_meta},
+                "draft": False,
+                "state": "open",
+            },
+            "pulls/4/files?per_page=2": [
+                {
+                    "filename": "duration.py",
+                    "deletions": 0,
+                    "patch": '@@ -1 +1,3 @@\n+def hours_to_seconds(hours: int) -> int:\n+    """Convert whole hours to seconds."""\n+    return hours * 3600',
+                }
+            ],
+            "pulls/5": {
+                "head": {"ref": "smoke/required", "sha": REQ_OLD, "repo": repo_meta},
+                "base": {"ref": "main", "sha": MAIN_SHA, "repo": repo_meta},
+                "draft": False,
+                "state": "open",
+            },
+            "pulls/5/files?per_page=2": [
+                {
+                    "filename": "duration.py",
+                    "deletions": 0,
+                    "patch": '@@ -1 +1,3 @@\n+def hours_to_seconds(hours: int) -> int:\n+    """Convert whole hours to seconds."""\n+    return hours * 60',
+                }
+            ],
+        }
+        pushes: list[list[str]] = []
+        state = {"sha": MAIN_SHA}
+
+        def fake_subprocess(args, **kwargs):
+            if "clone" in args:
+                target = Path(args[-1])
+                (target / driver.CALLER_PATH).parent.mkdir(parents=True)
+                (target / driver.CALLER_PATH).write_text(
+                    CALLER_TEMPLATE.format(ref="v6-stable"), encoding="utf-8"
+                )
+                (target / driver.DURATION_PATH).write_text(
+                    "def minutes_to_seconds(minutes: int) -> int:\n    return minutes * 60\n",
+                    encoding="utf-8",
+                )
+                return subprocess.CompletedProcess(args, 0, "", "")
+            if "rev-parse" in args:
+                return subprocess.CompletedProcess(args, 0, state["sha"] + "\n", "")
+            if "commit" in args:
+                state["sha"] = {
+                    MAIN_SHA: "a" * 40,
+                    "a" * 40: "b" * 40,
+                    "b" * 40: "c" * 40,
+                }[state["sha"]]
+                return subprocess.CompletedProcess(args, 0, "", "")
+            if "push" in args:
+                self.assertEqual(kwargs["env"]["GH_TOKEN"], "canary-tok")
+                pushes.append(args)
+                return subprocess.CompletedProcess(args, 0, "", "")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with (
+            patch.object(driver.canary, "api", side_effect=lambda p: pr_data[p]),
+            patch.object(subprocess, "run", side_effect=fake_subprocess),
+        ):
+            result = driver.refresh_canary_repo(
+                token="canary-tok",
+                target_ref="v1.2.3",
+                source_sha=SOURCE,
+                mode="pre-promotion",
+                clean_pr=4,
+                required_pr=5,
+            )
+
+        self.assertEqual(result["main_sha"], "a" * 40)
+        self.assertEqual(result["clean_head"], "b" * 40)
+        self.assertEqual(result["required_head"], "c" * 40)
+        self.assertEqual(len(pushes), 3)
+        self.assertIn(f"--force-with-lease=refs/heads/main:{MAIN_SHA}", pushes[0])
+        self.assertIn(
+            f"--force-with-lease=refs/heads/smoke/clean:{CLEAN_OLD}", pushes[1]
+        )
+        self.assertIn(
+            f"--force-with-lease=refs/heads/smoke/required:{REQ_OLD}", pushes[2]
+        )
+
+    def test_refresh_canary_repo_detects_concurrent_branch_modification(self):
+        repo_meta = {"id": driver.canary.REPOSITORY_ID}
+        calls = {"pulls/4": 0}
+
+        def api(path):
+            if path == "pulls/4":
+                calls["pulls/4"] += 1
+                sha_val = CLEAN_OLD if calls["pulls/4"] == 1 else "f" * 40
+                return {
+                    "head": {"ref": "smoke/clean", "sha": sha_val, "repo": repo_meta},
+                    "base": {"ref": "main", "sha": MAIN_SHA, "repo": repo_meta},
+                    "draft": False,
+                    "state": "open",
+                }
+            if path == "pulls/4/files?per_page=2":
+                return [
+                    {
+                        "filename": "duration.py",
+                        "deletions": 0,
+                        "patch": '@@ -1 +1,3 @@\n+def hours_to_seconds(hours: int) -> int:\n+    """Convert whole hours to seconds."""\n+    return hours * 3600',
+                    }
+                ]
+            if path == "pulls/5":
+                return {
+                    "head": {
+                        "ref": "smoke/required",
+                        "sha": REQ_OLD,
+                        "repo": repo_meta,
+                    },
+                    "base": {"ref": "main", "sha": MAIN_SHA, "repo": repo_meta},
+                    "draft": False,
+                    "state": "open",
+                }
+            return [
+                {
+                    "filename": "duration.py",
+                    "deletions": 0,
+                    "patch": '@@ -1 +1,3 @@\n+def hours_to_seconds(hours: int) -> int:\n+    """Convert whole hours to seconds."""\n+    return hours * 60',
+                }
+            ]
+
+        def fake_subprocess(args, **kwargs):
+            if "clone" in args:
+                target = Path(args[-1])
+                (target / driver.CALLER_PATH).parent.mkdir(parents=True)
+                (target / driver.CALLER_PATH).write_text(
+                    CALLER_TEMPLATE.format(ref="v6-stable"), encoding="utf-8"
+                )
+                (target / driver.DURATION_PATH).write_text(
+                    "def minutes_to_seconds(minutes: int) -> int:\n    return minutes * 60\n",
+                    encoding="utf-8",
+                )
+                return subprocess.CompletedProcess(args, 0, "", "")
+            if "rev-parse" in args:
+                return subprocess.CompletedProcess(args, 0, MAIN_SHA + "\n", "")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with (
+            patch.object(driver.canary, "api", side_effect=api),
+            patch.object(subprocess, "run", side_effect=fake_subprocess),
+            self.assertRaisesRegex(
+                driver.CanaryDriveError, "canary PR branch was concurrently modified"
+            ),
+        ):
+            driver.refresh_canary_repo(
+                token="canary-tok",
+                target_ref="v1.2.3",
+                source_sha=SOURCE,
+                mode="pre-promotion",
+                clean_pr=4,
+                required_pr=5,
+            )
+
+    def test_wait_for_pre_promotion_runs_filters_by_time_and_completion(self):
+        pushed_at = "2026-12-23T10:00:00+00:00"
+        clean_head = "b" * 40
+        req_head = "c" * 40
+        responses = {
+            f"actions/workflows/review-sensei-review.yml/runs?event=pull_request&head_sha={clean_head}&created=>=2026-12-23&per_page=100": {
+                "total_count": 2,
+                "workflow_runs": [
+                    {
+                        "id": 100,
+                        "head_sha": clean_head,
+                        "event": "pull_request",
+                        "path": driver.CALLER_PATH,
+                        "created_at": "2026-12-23T09:00:00Z",
+                        "status": "completed",
+                    },
+                    {
+                        "id": 201,
+                        "head_sha": clean_head,
+                        "event": "pull_request",
+                        "path": driver.CALLER_PATH,
+                        "created_at": "2026-12-23T10:00:05Z",
+                        "status": "completed",
+                    },
+                ],
+            },
+            f"actions/workflows/review-sensei-review.yml/runs?event=pull_request&head_sha={req_head}&created=>=2026-12-23&per_page=100": {
+                "total_count": 1,
+                "workflow_runs": [
+                    {
+                        "id": 202,
+                        "head_sha": req_head,
+                        "event": "pull_request",
+                        "path": driver.CALLER_PATH,
+                        "created_at": "2026-12-23T10:00:06Z",
+                        "status": "completed",
+                    }
+                ],
+            },
+        }
+        with patch.object(driver.canary, "api", side_effect=lambda p: responses[p]):
+            self.assertEqual(
+                driver.wait_for_pre_promotion_runs(
+                    (clean_head, req_head), pushed_at, polls=1, interval=0
+                ),
+                (201, 202),
+            )
+
+        with (
+            patch.object(
+                driver.canary,
+                "api",
+                return_value={"total_count": 0, "workflow_runs": []},
+            ),
+            self.assertRaises(driver.CanaryDriveError),
+        ):
+            driver.wait_for_pre_promotion_runs(
+                (clean_head, req_head), pushed_at, polls=1, interval=0
+            )
+
+    def test_main_post_promotion_verifies_signed_readback_and_redacts_secrets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "out"
+            env = {
+                "GH_TOKEN": "read-only",
+                "STABLE_CANARY_TOKEN": "super-secret-canary-token",
+                "RELEASE_SOURCE": SOURCE,
+                "CLEAN_PR": "4",
+                "REQUIRED_PR": "5",
+                "STABLE_OBJECT": OBJECT,
+                "CONFIRMED": datetime.now(timezone.utc).isoformat(),
+                "GITHUB_OUTPUT": str(output),
+            }
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(driver, "verify_canary_only_token") as verify,
+                patch.object(driver, "signed_identity", return_value=(OBJECT, SOURCE)),
+                patch.object(
+                    driver,
+                    "refresh_canary_repo",
+                    return_value={
+                        "main_sha": MAIN_SHA,
+                        "clean_head": "b" * 40,
+                        "required_head": "c" * 40,
+                        "pushed_at": env["CONFIRMED"],
+                    },
+                ) as refresh,
+                patch.object(
+                    sys, "argv", ["drive_v6_stable_canary.py", "post-promotion"]
+                ),
+            ):
+                self.assertEqual(driver.main(), 0)
+            verify.assert_called_once_with("super-secret-canary-token", auth_mode="pat")
+            refresh.assert_called_once()
+            written = output.read_text(encoding="utf-8")
+            self.assertIn(f"main_sha={MAIN_SHA}", written)
+            self.assertNotIn("super-secret-canary-token", written)
+
+            stderr = io.StringIO()
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(
+                    driver,
+                    "verify_canary_only_token",
+                    side_effect=ValueError("super-secret-canary-token"),
+                ),
+                patch.object(
+                    sys, "argv", ["drive_v6_stable_canary.py", "post-promotion"]
+                ),
+                redirect_stderr(stderr),
+            ):
+                self.assertEqual(driver.main(), 1)
+            self.assertNotIn("super-secret-canary-token", stderr.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

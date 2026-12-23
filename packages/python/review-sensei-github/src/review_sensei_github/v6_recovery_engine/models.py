@@ -287,6 +287,7 @@ class TakeoverReconciliationResult:
     verified_lost_write_hold_comment_id: int | None = None
     reconciled_zero_call_mention_hold: bool = False
     recovered_publication_hold: str | None = None
+    recovered_inventory_hold: str | None = None
 
     def __post_init__(self) -> None:
         if self.reconciliation_outcome not in {
@@ -367,6 +368,7 @@ class RecoveryRequest:
     review_remaining: bool = False
     full_rescan: bool = False
     recovered_publication_hold: str | None = None
+    recovered_inventory_hold: str | None = None
     required_throttle_checkpoint: GitHubThrottleCheckpoint | None = None
     requests_changes: (
         Callable[[UnresolvedResultRecord, BatchPlanRecord | None], bool] | None

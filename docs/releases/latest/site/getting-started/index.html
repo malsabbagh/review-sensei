@@ -7,7 +7,7 @@
 <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
 <link rel="canonical" href="https://reviewsensei.dev/getting-started/" />
 <title>Getting started — ReviewSensei</title>
-<meta name="description" content="Choose an installation route for ReviewSensei: GitHub App-assisted setup, manual GitHub Actions, or local CLI. Understand execution location, credentials, write controls, and first-review outcomes." />
+<meta name="description" content="Get to your first ReviewSensei review read-only first with the GitHub App (@v6-stable) or run a zero-write local CLI review in 60 seconds." />
 <style>
 :root{
   --ink:#090a0c;--paper:#f2efe7;--muted:#8f928f;--line:#262a2f;
@@ -56,7 +56,7 @@ button,input{font:inherit}
   padding:10px 15px;border-radius:10px;border:1px solid rgba(225,90,66,.45);
   background:rgba(225,90,66,.08);color:#fff !important;font-weight:700;
 }
-.hero{padding:72px 0 40px}
+.hero{padding:72px 0 32px}
 .eyebrow{
   display:inline-flex;align-items:center;gap:9px;padding:7px 11px;border-radius:999px;
   border:1px solid #2a2f35;background:#101216;color:#b9b6ad;
@@ -64,13 +64,13 @@ button,input{font:inherit}
 }
 .dot{width:7px;height:7px;border-radius:50%;background:var(--jade)}
 h1{font-size:clamp(36px,5vw,56px);line-height:1.05;letter-spacing:-.05em;margin:20px 0 16px;max-width:820px}
-.lede{font-size:18px;line-height:1.7;color:#a4a8a5;max-width:720px;margin:0 0 24px}
+.lede{font-size:18px;line-height:1.7;color:#a4a8a5;max-width:720px;margin:0 0 20px}
 .kicker{color:var(--red-soft);font-size:12px;text-transform:uppercase;letter-spacing:.18em;font-weight:850}
 h2{font-size:clamp(28px,3.5vw,40px);line-height:1.1;letter-spacing:-.04em;margin:0 0 12px}
 h3{font-size:18px;margin:28px 0 10px;letter-spacing:-.02em}
 h4{font-size:14px;margin:20px 0 8px;color:#dedbd2}
-.section{padding:56px 0}
-.section-head{max-width:760px;margin-bottom:28px}
+.section{padding:48px 0}
+.section-head{max-width:760px;margin-bottom:24px}
 .section-head p{color:#969b96;font-size:16px;line-height:1.7;margin:0}
 .card{
   padding:28px;border-radius:18px;border:1px solid #272c32;
@@ -81,6 +81,7 @@ h4{font-size:14px;margin:20px 0 8px;color:#dedbd2}
   background:#101216;color:#a4a8a5;font-size:14px;margin:16px 0;
 }
 .note strong{color:#ece8de}
+.note a{color:var(--red-soft);font-weight:650;text-decoration:underline;text-underline-offset:2px}
 .path-tablist{display:flex;flex-wrap:wrap;gap:7px;border-bottom:1px solid #272c32}
 .path-tab{
   border:1px solid transparent;border-bottom:none;border-radius:8px 8px 0 0;
@@ -163,210 +164,141 @@ ul.checks strong,ol.steps strong{color:#ece8de}
 <main id="main" tabindex="-1">
 <section class="hero">
   <div class="container">
-    <div class="eyebrow"><span class="dot"></span> <!-- release-installation:release-heading:start -->Release 0.9.6<!-- release-installation:release-heading:end --> · Three installation routes</div>
+    <div class="eyebrow"><span class="dot"></span> <!-- release-installation:release-heading:start -->Release 0.9.7<!-- release-installation:release-heading:end --> · Read-only first</div>
     <h1>Get to your first review without guessing where code runs.</h1>
     <p class="lede">
-      ReviewSensei is free, open-source software. Inference, GitHub Actions minutes, and self-hosted runner capacity are yours to provision.
-      Pick a route, understand the control matrix, and know what writes are enabled before you merge.
+      ReviewSensei separates <strong>analysis</strong> from <strong>publication</strong>. Start read-only in GitHub Actions summaries with the <code>@v6-stable</code> App, or run a zero-write local CLI review in 60 seconds.
     </p>
-    <p class="note">
-      Inspect the caller in the App's setup PR. An admitted <code>@v6</code> caller can produce a read-only review in the Actions summary. The <code>@v5</code> review jobs require GitHub writes. Both need a runner and a reachable model.
-    </p>
-  </div>
-</section>
-
-<section class="section" id="matrix">
-  <div class="container">
-    <div class="section-head">
-      <div class="kicker">Operational controls</div>
-      <h2>Setup-v5 control matrix</h2>
-      <p>These settings live in <code>.reviewsensei.yml</code> on the default branch. For v6, see the <a href="https://github.com/malsabbagh/review-sensei/blob/1bf6fbc50a7aead0c69443245b3c597c27b9e907/docs/installation.md#first-review-on-github">first-review guide</a>.</p>
-    </div>
-    <div class="card matrix-wrap" role="region" aria-label="Scrollable setup-v5 control matrix" tabindex="0">
-      <table class="matrix" aria-label="ReviewSensei operational control matrix">
-        <thead>
-          <tr>
-            <th scope="col">Capability</th>
-            <th scope="col">.reviewsensei.yml setting</th>
-            <th scope="col">Default</th>
-            <th scope="col">When enabled</th>
-            <th scope="col">Observation-only example</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td><strong>Analysis</strong></td>
-            <td><code>github.automatic_reviews</code></td>
-            <td class="opt">true</td>
-            <td>On v5, starts review of an eligible, non-draft PR from the same repository when <code>github.writes: true</code>. (An admitted v6 caller runs read-only analysis with <code>github.writes: false</code>.)</td>
-            <td>Set <code>false</code> to choose a PR through manual dispatch. Use CLI <code>plan</code> for an offline preview.</td>
-          </tr>
-          <tr>
-            <td><strong>Comment publication</strong></td>
-            <td><code>github.writes</code></td>
-            <td class="no">false</td>
-            <td>Publishes validated inline comments, the review summary, and the <code>ReviewSensei</code> check run.</td>
-            <td>With writes disabled, v5 bootstrap can finish with both review jobs skipped.</td>
-          </tr>
-          <tr>
-            <td><strong>Review policy / automatic approval</strong></td>
-            <td><code>github.reviews</code></td>
-            <td class="opt">auto-approve</td>
-            <td>Publishes one exact-head <code>COMMENT</code> review; eligible clean heads may receive <code>APPROVE</code>. <code>blocking</code> publishes and enforces through the <code>ReviewSensei</code> check run without approving and emits no persistent request changes review as a second gate; <code>advisory</code> imposes no ReviewSensei merge gate.</td>
-            <td>Set <code>blocking</code> for enforcement without automatic approval, or <code>advisory</code> for comment-only publication with a neutral check.</td>
-          </tr>
-          <tr>
-            <td><strong>Learning</strong></td>
-            <td><code>github.learning</code></td>
-            <td class="no">disabled</td>
-            <td><code>proposals</code> enables learning proposal generation during review runs; <code>pull-requests</code> additionally enables learning PR publication, opening or refreshing a draft learning pull request on the default branch.</td>
-            <td>Leave disabled; learnings remain ordinary repository files you manage manually.</td>
-          </tr>
-          <tr>
-            <td><strong>Conversations</strong></td>
-            <td><code>github.mentions</code></td>
-            <td class="opt">true</td>
-            <td>Authorized <code>@reviewsensei</code> mentions receive bounded thread replies (requires <code>github.writes: true</code>). This setting controls only conversational replies: the maintainer commands <code>@reviewsensei review status|pause|continue|reenroll</code>, <code>@reviewsensei verify</code>, and <code>@reviewsensei dismiss|defer|accept-risk</code> run whenever <code>github.writes: true</code> and the comment body matches the caller workflow's <code>@reviewsensei</code> routing gate. Those caller checks route the run; the mutation is re-authorized inside the reusable workflow against the broker-attested actor and the session ledger before any write.</td>
-            <td>Set <code>false</code> to skip conversational replies; mention events are ignored for reply publication. This setting does not disable commands: the maintainer surface <code>@reviewsensei review status|pause|continue|reenroll</code>, <code>@reviewsensei verify</code>, and <code>@reviewsensei dismiss|defer|accept-risk</code> stays available whenever <code>github.writes: true</code> — <code>@reviewsensei review status</code> is read-only but still routes through the command job against the broker-attested actor. See the <a href="https://github.com/malsabbagh/review-sensei/blob/1bf6fbc50a7aead0c69443245b3c597c27b9e907/docs/installation.md">installation guide</a> for the full grammar.</td>
-          </tr>
-          <tr>
-            <td><strong>Artifact retention</strong></td>
-            <td><code>github.artifacts</code></td>
-            <td class="no">none</td>
-            <td><code>diagnostics</code> uploads <code>review.json</code> as a GitHub Actions artifact.</td>
-            <td>Leave <code>none</code>; validated results stay inside the job unless you add your own upload step.</td>
-          </tr>
-        </tbody>
-      </table>
-      <p class="note" style="margin-top:16px;margin-bottom:0">
-        Automatic approval applies only when automatic review <em>and</em> GitHub writes are enabled and all eligibility gates pass; the default policy is <code>github.reviews: auto-approve</code>.
-      </p>
-    </div>
   </div>
 </section>
 
 <section class="section" id="paths">
   <div class="container">
     <div class="section-head">
-      <div class="kicker">Installation paths</div>
-      <h2>Three ways to run your first review</h2>
-      <p>Every path lists execution location, provider destination, credential <em>names</em> (never values), cost ownership, enabled writes, expected first-success output, and cleanup steps.</p>
+      <div class="kicker">Quickstart</div>
+      <h2>Two safe default paths</h2>
+      <p>Pick GitHub App setup for pull requests or the local CLI for your workstation. Both keep writes disabled until you explicitly opt in.</p>
     </div>
 
     <div class="card path-tabs" id="path-tabs">
       <nav class="path-tablist" aria-label="Installation paths">
         <a class="path-tab" id="tab-app" href="#panel-app">App-assisted GitHub reviews</a>
-        <a class="path-tab" id="tab-actions" href="#panel-actions">Manual Actions setup</a>
         <a class="path-tab" id="tab-cli" href="#panel-cli">Local CLI</a>
       </nav>
 
       <section class="path-panel" id="panel-app" aria-labelledby="heading-app">
         <h3 id="heading-app">App-assisted GitHub reviews</h3>
-        <p style="color:#a4a8a5">Select your repository in the <a href="https://github.com/apps/reviewsensei">ReviewSensei GitHub App</a>. Inspect the generated caller, cleanup workflow and root policy in the setup PR. Review execution runs in your repository's Actions.</p>
+        <p style="color:#a4a8a5">By default, installing the <a href="https://github.com/apps/reviewsensei">ReviewSensei GitHub App</a> runs in <strong>read-only mode</strong>: reviews appear solely in your GitHub Actions job summary so you can evaluate signal quality and runner latency before posting comments on teammate pull requests.</p>
         <dl class="meta-grid">
-          <div class="meta-item"><dt>Execution location</dt><dd>Your repository's GitHub Actions runners — <code>ubuntu-latest</code> (cloud) or labelled self-hosted runner (<code>self-hosted, linux, x64, ollama</code>) for local mode.</dd></div>
-          <div class="meta-item"><dt>Provider destination</dt><dd>Ollama on the runner at <code>http://127.0.0.1:11434/api</code> by default. A hosted backend sends review input to the selected Ollama Cloud, OpenRouter or OpenAI-compatible endpoint.</dd></div>
-          <div class="meta-item"><dt>Credentials</dt><dd>Local Ollama needs no key. Set the matching Actions secret for a hosted backend: <code>OLLAMA_API_KEY</code>, <code>OPENROUTER_API_KEY</code>, or <code>OPENAI_API_KEY</code>. <code>REVIEWSENSEI_PROVIDER</code> and <code>REVIEWSENSEI_MODEL</code> are optional variable overrides.</dd></div>
+          <div class="meta-item"><dt>Execution location</dt><dd>Your repository's GitHub Actions runners — labelled self-hosted runner (<code>self-hosted, linux, x64, ollama</code>) for local mode, or <code>ubuntu-latest</code> for hosted backends.</dd></div>
+          <div class="meta-item"><dt>Provider destination</dt><dd>Local Ollama at <code>http://127.0.0.1:11434/api</code> by default. Hosted backends send bounded review input to Ollama Cloud, OpenRouter, or your OpenAI-compatible endpoint.</dd></div>
+          <div class="meta-item"><dt>Credentials</dt><dd>Local Ollama needs no key. For hosted backends, add the matching Actions secret: <code>OLLAMA_API_KEY</code>, <code>OPENROUTER_API_KEY</code>, or <code>OPENAI_API_KEY</code>.</dd></div>
           <div class="meta-item"><dt>Compute / inference cost</dt><dd>You supply runner capacity or Actions minutes and pay for model usage.</dd></div>
-          <div class="meta-item"><dt>Enabled writes (defaults)</dt><dd>The setup pull request writes <code>.reviewsensei.yml</code> with <code>github.writes: false</code>, so nothing publishes until you enable it.</dd></div>
-          <div class="meta-item"><dt>First-success output</dt><dd>For an admitted <code>@v6</code> caller with writes off, open the Actions run summary and find <strong>ReviewSensei read-only review</strong> with the PR head SHA. For <code>@v5</code> with writes on, look for the App-authored review on the PR.</dd></div>
+          <div class="meta-item"><dt>Enabled writes (defaults)</dt><dd><code>github.writes: false</code> — nothing is posted to pull requests until you enable publication.</dd></div>
+          <div class="meta-item"><dt>First-success output</dt><dd>Open the <strong>Actions run summary</strong> and inspect <strong>ReviewSensei read-only review</strong> tied to the exact PR head SHA.</dd></div>
         </dl>
-        <h4>Setup steps</h4>
+
+        <h4>Step 1: Install the GitHub App (Zero PR Noise)</h4>
         <ol class="steps">
-          <li><strong>Provision inference.</strong> For the generated defaults, start Ollama and run <code>ollama pull qwen3.5:4b</code> on the labelled runner. For a hosted backend, select it in <code>.reviewsensei.yml</code>, remove the generated local model or select a compatible one, and configure its secret.</li>
-          <li><strong>Check the generated caller.</strong> Read the <code>uses:</code> line and headers in the setup PR. Do not add or remove headers yourself.
-            <ul>
-              <li><strong>Standard v6:</strong> <code>review-sensei-v6.yml@v6</code> has no enrollment receipt or one-hour wait. Keep writes off for a read-only first review.</li>
-              <li><strong>Receipt-gated v6:</strong> If the caller includes <code># ReviewSensei v6 enrollment receipt:</code>, wait for the operator to verify its receipt, v5 writer fence and one-hour drain before merging.</li>
-              <li><strong>v5:</strong> For <code>review-sensei-run.yml@v5</code>, set <code>github.writes: true</code> and choose <code>github.reviews: advisory</code> for publication without automatic approval.</li>
-            </ul>
-          </li>
-          <li><strong>Open a new, non-draft PR</strong> from the same repository after setup is on the default branch. Use a small text change and check the output for the channel above.</li>
+          <li>Select your repository in the <a href="https://github.com/apps/reviewsensei">ReviewSensei GitHub App</a> to open an automated setup pull request.</li>
+          <li>Verify the generated caller uses <code>review-sensei-v6.yml@v6-stable</code> (or an existing <code>@v6</code> caller) and commits <code>.reviewsensei.yml</code> with writes disabled:</li>
         </ol>
         <div class="command-wrap">
-          <pre class="command" id="cmd-app"># .reviewsensei.yml for a read-only first review on v6
+          <pre class="command" id="cmd-app"># .reviewsensei.yml — Safe read-only default
 schema: 1
 inference:
   backend: local-ollama
 github:
   automatic_reviews: true
-  writes: false
-</pre>
-          <button class="copy" type="button" hidden data-copy="cmd-app" aria-label="Copy v6 policy YAML">Copy</button>
+  writes: false</pre>
+          <button class="copy" type="button" hidden data-copy="cmd-app" aria-label="Copy read-only v6 policy YAML">Copy</button>
         </div>
-        <p><a href="#first-review-help">Troubleshoot a first review</a></p>
-        <h4 id="cleanup-app">Cleanup / disable / uninstall</h4>
-        <p style="color:#a4a8a5">For receipt-gated v6, coordinate the <a href="https://github.com/malsabbagh/review-sensei/blob/1bf6fbc50a7aead0c69443245b3c597c27b9e907/docs/v6-new-install-onboarding.md#rollout-sequence">drain and removal</a> with the App operator. Run the generated <strong>Remove ReviewSensei setup</strong> workflow and review its cleanup PR. Remove this repository from the installation (or uninstall for all selected repositories only if intended). Remove secrets only if no other workflow needs them. Existing PR reviews, comments, and artifacts are not erased by uninstalling.</p>
-      </section>
+        <ol class="steps" start="3">
+          <li><strong>Provision your model endpoint.</strong> For self-hosted local Ollama (default), attach a runner labeled <code>self-hosted, linux, x64, ollama</code> with <code>ollama pull qwen3.5:4b</code>. For a hosted provider, set <code>inference.backend</code> in <code>.reviewsensei.yml</code> and add its repository Actions secret (<code>OLLAMA_API_KEY</code>, <code>OPENROUTER_API_KEY</code>, or <code>OPENAI_API_KEY</code>).</li>
+          <li>Merge the setup PR and open a small non-draft PR from the same repository. Open the <strong>Actions run summary</strong> to inspect your first <strong>ReviewSensei read-only review</strong> tied to the exact PR head SHA.</li>
+        </ol>
 
-      <section class="path-panel" id="panel-actions" aria-labelledby="heading-actions">
-        <h3 id="heading-actions">Manual Actions setup</h3>
-        <p style="color:#a4a8a5">To install the v5 caller manually, start on a setup branch in a repository that has no caller yet. Use the complete workflow below. The App installation, OIDC and broker are required for the PR session and publication. For v6, use the App-generated setup proposal; do not copy a caller from another repository.</p>
-        <dl class="meta-grid">
-          <div class="meta-item"><dt>Execution location</dt><dd>GitHub Actions. For local Ollama use the runner labels <code>self-hosted, linux, x64, ollama</code>.</dd></div>
-          <div class="meta-item"><dt>Provider destination</dt><dd>Local Ollama on the runner by default, or the hosted endpoint you select. Use the same model and runner prerequisites as the App setup above.</dd></div>
-          <div class="meta-item"><dt>Credential names</dt><dd><code>OLLAMA_API_KEY</code> (cloud), <code>OPENROUTER_API_KEY</code> (OpenRouter), <code>OPENAI_API_KEY</code> (OpenAI-compatible), and the optional <code>REVIEWSENSEI_PROVIDER</code> / <code>REVIEWSENSEI_MODEL</code> overrides — the caller reads no repository variables.</dd></div>
-          <div class="meta-item"><dt>Compute / inference cost</dt><dd>Actions minutes or self-hosted capacity plus provider inference.</dd></div>
-          <div class="meta-item"><dt>Enabled writes</dt><dd>The v5 review jobs require <code>github.writes: true</code>. Choose <code>github.reviews: advisory</code> to publish without automatic approval.</dd></div>
-          <div class="meta-item"><dt>First-success output</dt><dd>Once the caller and policy are on the default branch, open a new same-repository, non-draft PR. Look for the App's review on that PR.</dd></div>
-        </dl>
+        <h4>Step 2: Enable PR Comments &amp; Choose Your Merge Policy</h4>
+        <p style="color:#a4a8a5">Once you are satisfied with read-only output in Actions summaries, enable PR publication in <code>.reviewsensei.yml</code>:</p>
         <div class="command-wrap">
-          <pre class="command" id="cmd-actions">mkdir -p .github/workflows
-curl --fail --location --output .github/workflows/review-sensei-review.yml \
-  https://raw.githubusercontent.com/malsabbagh/review-sensei/40b4f52face3402fc3a9cd51387bde7cf53c3951/examples/github-actions/review-sensei-review.yml</pre>
-          <button class="copy" type="button" hidden data-copy="cmd-actions" aria-label="Copy v5 caller retrieval commands">Copy</button>
-        </div>
-        <p style="color:#a4a8a5">The downloaded caller invokes <code>review-sensei-run.yml@v5</code> with the required inputs and permissions. Save the following as <code>.reviewsensei.yml</code> at the repository root.</p>
-        <div class="command-wrap">
-          <pre class="command" id="cmd-v5-policy"># .reviewsensei.yml for a v5 advisory review with local Ollama
+          <pre class="command" id="cmd-app-writes"># .reviewsensei.yml — Enable PR comments (advisory)
 schema: 1
 inference:
   backend: local-ollama
 github:
   automatic_reviews: true
   writes: true
-  reviews: advisory</pre>
-          <button class="copy" type="button" hidden data-copy="cmd-v5-policy" aria-label="Copy v5 policy YAML">Copy</button>
+  reviews: advisory # Options: advisory | blocking | auto-approve</pre>
+          <button class="copy" type="button" hidden data-copy="cmd-app-writes" aria-label="Copy write-enabled v6 policy YAML">Copy</button>
         </div>
-        <details><summary>Optional workstation diagnostics</summary>
-        <p>The Actions workflow installs its own runtime. To inspect your local CLI in an activated Python virtual environment, run these commands.</p>
-        <div class="command-wrap">
-          <pre class="command" id="cmd-actions-install"><!-- release-installation:actions-pip:start -->pip install review-sensei==0.9.6<!-- release-installation:actions-pip:end -->
-review-sensei doctor --json</pre>
-          <button class="copy" type="button" hidden data-copy="cmd-actions-install" aria-label="Copy package install commands">Copy</button>
+        <div class="matrix-wrap" role="region" aria-label="Review policy modes" tabindex="0">
+          <table class="matrix">
+            <thead>
+              <tr>
+                <th scope="col">Policy Mode (<code>github.reviews</code>)</th>
+                <th scope="col">Inline Comments &amp; Summary</th>
+                <th scope="col">Merge Gate Behavior</th>
+                <th scope="col">Best For</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>advisory</code></td>
+                <td>Published</td>
+                <td>Neutral check run; never blocks or auto-approves</td>
+                <td>Initial team rollout and signal tuning</td>
+              </tr>
+              <tr>
+                <td><code>blocking</code></td>
+                <td>Published</td>
+                <td>Enforces via the <code>ReviewSensei</code> check run; never auto-approves</td>
+                <td>Teams requiring human approval alongside automated defect gating</td>
+              </tr>
+              <tr>
+                <td><code>auto-approve</code> (default)</td>
+                <td>Published</td>
+                <td>Enforces via the <code>ReviewSensei</code> check run; approves clean, fully covered heads and withholds approval on partial coverage or unresolved findings</td>
+                <td>High-velocity repos with strict deterministic coverage rules</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
-        </details>
+
+        <p class="note"><strong>Migrations &amp; legacy setups:</strong> Standard <code>@v6-stable</code> and <code>@v6</code> installs require no enrollment receipt or waiting period. For receipt-gated <code>@v6</code> callers or legacy <code>@v5</code> manual Actions migration, see the <a href="https://github.com/malsabbagh/review-sensei/blob/294ade1d46891e137e325be010d665a283b94bf3/docs/operations-and-migration.md">Operator Runbook</a>.</p>
         <p><a href="#first-review-help">Troubleshoot a first review</a></p>
-        <h4 id="cleanup-actions">Cleanup / disable / uninstall</h4>
-        <p style="color:#a4a8a5">Disable the caller in Actions to stop future runs, or remove it in a PR. Remove its policy, variables, and secrets only if unused. Existing reviews, repository learnings and retained Actions artifacts are separate from the caller.</p>
+        <h4 id="cleanup-app">Cleanup / disable / uninstall</h4>
+        <p style="color:#a4a8a5">Run the generated <strong>Remove ReviewSensei setup</strong> workflow to open a cleanup PR, or remove the repository from the GitHub App settings. Learnings and repository secrets stay intact for explicit operator review.</p>
       </section>
 
       <section class="path-panel" id="panel-cli" aria-labelledby="heading-cli">
-        <h3 id="heading-cli"><span id="cli">Local CLI</span></h3>
-        <p style="color:#a4a8a5">Start Ollama and run <code>ollama pull qwen3.5:4b</code> on your workstation. Use the published Python CLI in a virtual environment, or prefix each command with the versioned npm launcher. Run the review commands on a branch with a committed change relative to <code>main</code>.</p>
+        <span id="cli"></span>
+        <h3 id="heading-cli">Local CLI</h3>
+        <p style="color:#a4a8a5">Run a zero-write, zero-API-key review locally in 60 seconds. Prerequisite: local <a href="https://ollama.com">Ollama</a> running with <code>ollama pull qwen3.5:4b</code>, plus Node.js 22+ (or Python 3.11–3.14) and <code>git</code>.</p>
         <dl class="meta-grid">
-          <div class="meta-item"><dt>Execution location</dt><dd>Your workstation. Python 3.11+ or Node.js 22+. External <code>git</code> required for <code>prepare-diff</code>.</dd></div>
+          <div class="meta-item"><dt>Execution location</dt><dd>Your workstation (no GitHub App, OIDC token, or workflow required).</dd></div>
           <div class="meta-item"><dt>Provider destination</dt><dd>Local Ollama at <code>http://127.0.0.1:11434/api</code> by default; <code>--provider</code> or <code>REVIEWSENSEI_PROVIDER</code> selects another canonical backend.</dd></div>
-          <div class="meta-item"><dt>Credential names</dt><dd><code>OLLAMA_API_KEY</code> (cloud), <code>OPENROUTER_API_KEY</code> (OpenRouter), <code>OPENAI_API_KEY</code> (OpenAI-compatible), <code>REVIEWSENSEI_PROVIDER</code>, <code>REVIEWSENSEI_MODEL</code>.</dd></div>
-          <div class="meta-item"><dt>Compute / inference cost</dt><dd>Your machine plus model inference. <code>doctor</code> and <code>plan</code> perform zero provider calls.</dd></div>
+          <div class="meta-item"><dt>Credential names</dt><dd>None required for local Ollama. Hosted backends require <code>OLLAMA_API_KEY</code>, <code>OPENROUTER_API_KEY</code>, <code>GEMINI_API_KEY</code> (core CLI), or <code>OPENAI_API_KEY</code>.</dd></div>
+          <div class="meta-item"><dt>Compute / inference cost</dt><dd>Your machine plus model inference. <code>doctor</code> and <code>plan</code> make zero provider calls.</dd></div>
           <div class="meta-item"><dt>Enabled writes</dt><dd>None from CLI alone.</dd></div>
-          <div class="meta-item"><dt>First-success output</dt><dd>Read the summary and findings in <code>review.json</code>. Exit <code>0</code> means no required fixes or required decisions, <code>1</code> means required fixes remain, and <code>2</code> means the review could not complete or requires a human decision.</dd></div>
+          <div class="meta-item"><dt>First-success output</dt><dd>Validated <code>review.json</code>. Exit <code>0</code> (clean), <code>1</code> (required fixes remain), or <code>2</code> (incomplete coverage or human decision required).</dd></div>
         </dl>
+
+        <h4>Quickstart with npx (Node.js 22+)</h4>
+        <div class="command-wrap">
+          <pre class="command" id="cmd-cli-npm"><!--email_off--><!-- release-installation:cli-npm:start -->npx --yes @reviewsensei/cli@0.9.7 prepare-diff --repository . --base-ref main --head-ref HEAD --output pr.patch
+npx --yes @reviewsensei/cli@0.9.7 plan --diff pr.patch --json
+npx --yes @reviewsensei/cli@0.9.7 --diff pr.patch --format json --output review.json<!-- release-installation:cli-npm:end --><!--/email_off--></pre>
+          <button class="copy" type="button" hidden data-copy="cmd-cli-npm" aria-label="Copy npm launcher commands">Copy</button>
+        </div>
+
+        <h4>Or install with Python (3.11–3.14)</h4>
         <div class="command-wrap">
           <pre class="command" id="cmd-cli-pip">python3 -m venv .venv
 source .venv/bin/activate
-<!-- release-installation:cli-pip:start -->python -m pip install review-sensei==0.9.6<!-- release-installation:cli-pip:end -->
+<!-- release-installation:cli-pip:start -->python -m pip install review-sensei==0.9.7<!-- release-installation:cli-pip:end -->
 review-sensei --version</pre>
           <button class="copy" type="button" hidden data-copy="cmd-cli-pip" aria-label="Copy pip install commands">Copy</button>
         </div>
-        <div class="command-wrap">
-          <pre class="command" id="cmd-cli-npm"><!--email_off--><!-- release-installation:cli-npm:start -->npx --yes @reviewsensei/cli@0.9.6 --version
-npx --yes @reviewsensei/cli@0.9.6 prepare-diff \
-  --repository . --base-ref main --head-ref HEAD --output pr.patch
-npx --yes @reviewsensei/cli@0.9.6 --diff pr.patch --format json --output review.json<!-- release-installation:cli-npm:end --><!--/email_off--></pre>
-          <button class="copy" type="button" hidden data-copy="cmd-cli-npm" aria-label="Copy npm launcher commands">Copy</button>
-        </div>
-        <p style="color:#a4a8a5">With the Python CLI installed, use your base branch in place of <code>main</code> if it differs. Both <code>doctor</code> and <code>plan</code> are offline: <code>plan</code> requires only <code>--diff</code> for a ready local preview (<code>--repository</code>, <code>--pull-request</code>, <code>--base-sha</code>, and <code>--head-sha</code> are optional). A fresh <code>review-sensei doctor --json</code> is expected to exit <code>2</code> with <code>package: pass</code> and <code>automation-admission: action</code> before any session ledger exists; a one-shot local review needs no ledger. See <a href="https://github.com/malsabbagh/review-sensei/blob/1bf6fbc50a7aead0c69443245b3c597c27b9e907/docs/diagnostics.md">session diagnostics</a> only for persistent multi-round local reviews.</p>
         <div class="command-wrap">
           <pre class="command" id="cmd-cli-plan">review-sensei prepare-diff --repository . --base-ref main --head-ref HEAD --output pr.patch
 review-sensei plan --diff pr.patch --json</pre>
@@ -376,56 +308,103 @@ review-sensei plan --diff pr.patch --json</pre>
           <pre class="command" id="cmd-cli-review">review-sensei --diff pr.patch --format json --output review.json</pre>
           <button class="copy" type="button" hidden data-copy="cmd-cli-review" aria-label="Copy review command">Copy</button>
         </div>
+        <p style="color:#a4a8a5"><code>review-sensei doctor --json</code> checks local workstation readiness and exits <code>0</code> when package, packaged assets, and configured provider checks pass. For session-backed PR automation admission checks, pass <code>--session</code> or <code>--ci</code>.</p>
         <p><a href="#first-review-help">Troubleshoot a first review</a></p>
         <h4 id="cleanup-cli">Cleanup / disable / uninstall</h4>
-        <p style="color:#a4a8a5">To remove the Python CLI, run <code>python -m pip uninstall review-sensei</code> in the environment where you installed it. The one-shot npm launcher needs no repository workflow or App removal. Keep or remove the <code>pr.patch</code> and <code>review.json</code> files you created according to your retention policy; uninstalling does not erase them or a provider’s records.</p>
+        <p style="color:#a4a8a5">To remove the Python CLI, run <code>python -m pip uninstall review-sensei</code> in the environment where you installed it. The one-shot npm launcher needs no workflow or App removal. Keep or remove <code>pr.patch</code> and <code>review.json</code> according to your retention policy; uninstalling does not erase them or a provider’s records.</p>
       </section>
     </div>
+  </div>
+</section>
 
+<section class="section" id="matrix">
+  <div class="container">
+    <div class="section-head">
+      <div class="kicker">Configuration reference</div>
+      <h2><code>.reviewsensei.yml</code> controls (opt-in)</h2>
+      <p>Keep your root <code>.reviewsensei.yml</code> minimal and enable additional capabilities only when needed.</p>
+    </div>
+    <div class="card matrix-wrap" role="region" aria-label="Scrollable .reviewsensei.yml control matrix" tabindex="0">
+      <table class="matrix" aria-label="ReviewSensei configuration control matrix">
+        <thead>
+          <tr>
+            <th scope="col">Setting</th>
+            <th scope="col">Default</th>
+            <th scope="col">Behavior When Enabled</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>github.automatic_reviews</code></td>
+            <td class="opt">true</td>
+            <td>Starts read-only review analysis on eligible non-draft PRs from the same repository (writes remain off until enabled).</td>
+          </tr>
+          <tr>
+            <td><code>github.writes</code></td>
+            <td class="no">false</td>
+            <td>Enables PR comment publication, the review summary, and the <code>ReviewSensei</code> check run.</td>
+          </tr>
+          <tr>
+            <td><code>github.reviews</code></td>
+            <td class="opt">auto-approve</td>
+            <td>Selects <code>advisory</code> (neutral check), <code>blocking</code> (check-run enforcement, no auto-approve), or <code>auto-approve</code> (default; enforces via the check run, approves clean fully covered heads, and withholds approval on partial coverage or unresolved findings).</td>
+          </tr>
+          <tr>
+            <td><code>github.mentions</code></td>
+            <td class="opt">true</td>
+            <td>Enables bounded thread replies to authorized <code>@reviewsensei</code> questions when <code>github.writes: true</code>. Maintainer operational commands (<code>@reviewsensei review status|pause|continue|reenroll</code>, <code>@reviewsensei verify</code>, <code>@reviewsensei dismiss|defer|accept-risk</code>) stay active whenever writes are enabled, re-authorized against the broker-attested actor.</td>
+          </tr>
+          <tr>
+            <td><code>github.learning</code></td>
+            <td class="no">disabled</td>
+            <td><code>proposals</code> emits candidate learnings in <code>review.json</code>; <code>pull-requests</code> opens or updates a maintainer-reviewed draft learning PR on the default branch.</td>
+          </tr>
+          <tr>
+            <td><code>github.artifacts</code></td>
+            <td class="no">none</td>
+            <td><code>diagnostics</code> uploads <code>review.json</code> as a retained GitHub Actions workflow artifact.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="section" id="troubleshooting">
+  <div class="container">
     <article class="card troubleshooting" id="first-review-help" aria-labelledby="help-title">
       <div class="kicker">Troubleshooting</div>
-      <h3 id="help-title">Why didn't my first review appear?</h3>
-      <p>Open the original Actions run beside the PR. Note the PR head SHA, the caller’s <code>uses:</code> revision and the first skipped or failed job. These checks need no new model call, token exchange or policy change.</p>
+      <h3 id="help-title">Fast failure triage</h3>
+      <p>Check the original Actions run beside the PR first. For legacy <code>@v5</code> callers, receipt-gated drains, or coordinator holds, see the <a href="https://github.com/malsabbagh/review-sensei/blob/294ade1d46891e137e325be010d665a283b94bf3/docs/operations-and-migration.md">Operator Runbook</a>.</p>
       <nav aria-label="First-review symptoms">
         <ul>
-          <li><a href="#review-event">No run, skipped, or an older commit</a> · <a href="#review-runner">Queued or unable to start</a></li>
-          <li><a href="#review-provider">Missing credential or model</a> · <a href="#review-support">Unsupported caller or provider</a></li>
-          <li><a href="#review-read-only">Green run, no comment or artifact</a> · <a href="#review-evidence">No approval or incomplete review</a></li>
-          <li><a href="#review-throttle">GitHub rate limit</a> · <a href="#review-denied">GitHub permission denied</a></li>
-          <li><a href="#review-mention">No mention reply</a> · <a href="#review-cli">CLI or native package not found</a></li>
+          <li><a href="#review-read-only">Green run, no PR comment</a> · <a href="#review-runner">Job stuck queued</a></li>
+          <li><a href="#review-provider">Missing credential or model</a> · <a href="#review-evidence">Approval withheld</a></li>
+          <li><a href="#review-throttle">HTTP 429 rate limited</a> · <a href="#review-denied">HTTP 403 permission denied</a> · <a href="#review-cli">CLI or package not found</a></li>
         </ul>
       </nav>
-      <section id="review-event"><h4>No run, skipped review, or wrong commit</h4>
-        <p>Compare the PR’s current head (not the test merge SHA) with the head named by the review. Check the event, draft status, source repository and default-branch <code>.reviewsensei.yml</code>. With <code>github.automatic_reviews: false</code>, no automatic review is expected. A draft or fork may be skipped. Keep those boundaries. For an eligible change, look for the current-head run after marking the PR ready or pushing the change; rerunning an older event does not review the new head.</p>
+      <section id="review-read-only"><h4>Green <code>@v6</code> run, no PR comment</h4>
+        <p><code>github.writes</code> is <code>false</code> by default. Inspect <strong>ReviewSensei read-only review</strong> inside the <strong>Actions job summary</strong>, or set <code>github.writes: true</code> to publish to the PR. With <code>github.artifacts: none</code>, no workflow artifact is expected.</p>
       </section>
-      <section id="review-runner"><h4>Job queued or unable to start</h4>
-        <p>Read the waiting job’s runner labels and check for an online runner matching every requested label. For local Ollama check the analysis runner, not just the hosted planning job. Bring the intended matching runner online; the same job leaving the queue confirms scheduling, not model access. If the caller requested the wrong label, correct it and check the next eligible run; the already queued job keeps its original labels. If the run was rejected before queuing, check the caller below.</p>
+      <section id="review-runner"><h4>Job stuck queued</h4>
+        <p>Verify an online self-hosted runner matches every label requested by the analysis job (<code>self-hosted, linux, x64, ollama</code>). Already-queued jobs retain their original label request.</p>
       </section>
       <section id="review-provider"><h4>Missing credential or unavailable model</h4>
-        <p>Read the planner’s selected backend and model. Compare the trusted root policy to any <code>REVIEWSENSEI_PROVIDER</code> or <code>REVIEWSENSEI_MODEL</code> repository variable overrides. For hosted review, check the selected backend’s Actions <em>secret name</em> and its binding in the caller; repair only that mapping. Do not print the key or store it in a variable or tracked file. For local Ollama, check the model is installed on the analysis runner, not just on your laptop; for the CLI, check its own environment. For an offline check, use <code>review-sensei doctor --json</code> and, with a <a href="#cmd-cli-plan">prepared patch</a>, <code>review-sensei plan --diff pr.patch --json</code>. Check the selected model and whether its credential is present; this does not prove provider access. Actual success is the intended model producing review output for this head.</p>
+        <p>Check that the selected backend's Actions secret name is set (<code>OLLAMA_API_KEY</code>, <code>OPENROUTER_API_KEY</code>, or <code>OPENAI_API_KEY</code>) or that <code>qwen3.5:4b</code> is pulled on the Ollama runner. For an offline check with zero network egress, run <code>review-sensei doctor --json</code> and <code>review-sensei plan --diff pr.patch --json</code>.</p>
       </section>
-      <section id="review-support"><h4>Unsupported provider, model, or caller</h4>
-        <p>Check the reusable workflow file and revision that the run used. The v6 callable builds its own runtime; your published CLI version and today’s <code>main</code> are not evidence that this caller supports a route. Compare the <a href="/providers/">provider support evidence</a> and <a href="#panel-app">generated caller types</a>. Use the supported mapping for your installed route; if none exists under your strict policy, stop there. A receipt-gated caller needs its operator’s confirmation; do not strip the receipt or relax privacy settings. Success is admission on the intended caller and backend.</p>
+      <section id="review-evidence"><h4>Approval withheld on a clean-looking diff</h4>
+        <p>Check whether <code>github.reviews</code> is <code>advisory</code> or <code>blocking</code>, or whether <code>coverage.fully_reviewed</code> is <code>false</code> (<code>coverage-partial</code> / <code>budget-exhausted</code>). Partial runs retain valid findings but never auto-approve. See <a href="https://github.com/malsabbagh/review-sensei/blob/294ade1d46891e137e325be010d665a283b94bf3/docs/approval-recovery.md">approval recovery</a>.</p>
       </section>
-      <section id="review-read-only"><h4>Green run, no review comment, check or artifact</h4>
-        <p>For admitted v6 with <code>github.writes: false</code>, the expected result is <strong>ReviewSensei read-only review</strong> in the Actions job summary with the current head SHA and review text. No PR review is required; keep writes off. On v5, writes off skips the review jobs instead. With <code>github.artifacts: none</code> no diagnostic artifact is expected. A green job or an absent artifact alone proves neither coverage nor approval. See the <a href="#matrix">control matrix</a>.</p>
+      <section id="review-throttle"><h4>HTTP 429 rate limited</h4>
+        <p>HTTP 429 (or 403 with <code>Retry-After</code> or zero remaining quota) is GitHub rate throttling. Wait until the reported UTC retry timestamp, then rerun only the eligible downstream <code>v6</code> delivery job.</p>
       </section>
-      <section id="review-evidence"><h4>Approval withheld, partial review, or missing receipt</h4>
-        <p>First check whether the trusted policy is advisory: it never promises approval. Otherwise read the original run summary and current-head PR records for incomplete coverage, unresolved findings, or missing publication evidence. Keep the run link, head SHA and PR ledger intact. Follow the <a href="https://github.com/malsabbagh/review-sensei/blob/1bf6fbc50a7aead0c69443245b3c597c27b9e907/docs/approval-recovery.md#choose-the-operation-from-the-retained-evidence">recovery path for the retained evidence</a>. A partial result stays partial; clearing a thread, deleting a comment, or starting a new run does not prove the missing work. Verify the actual current-head review and its receipt, not just a green job.</p>
-      </section>
-      <section id="review-throttle"><h4>GitHub says rate limited</h4>
-        <p>Read the original job’s sanitized diagnostic. HTTP 429, or 403 with a rate-limit signal such as <code>Retry-After</code>, zero remaining quota, or a secondary-limit message, indicates throttling. Follow the reported UTC retry time. If the original v6 job explicitly offers <strong>Re-run job</strong> for a verified checkpoint with a completed review awaiting delivery, wait for the run to finish, then rerun only that downstream <code>v6</code> job when eligible, not <code>plan</code> or the whole workflow. For unfinished inference or an unconfirmed checkpoint, use the evidence path above instead. Check the delivery receipt; a new dispatch or more permissions is not the repair.</p>
-      </section>
-      <section id="review-denied"><h4>GitHub says permission denied</h4>
-        <p>HTTP 403 alone does not mean quota. For an access denial such as <code>FORBIDDEN</code> or “Resource not accessible by integration” without a limit signal, identify the failed step and credential: workflow reader or App writer. Compare the repository selection, caller’s declared permissions and intended operation with the <a href="https://github.com/malsabbagh/review-sensei/blob/1bf6fbc50a7aead0c69443245b3c597c27b9e907/docs/installation.md">installation contract</a>. Do not retry unchanged or grant broader access. If the operation is intended, have the owner correct the specific mismatch. Verify the original denied step now succeeds on a supported run; otherwise leave it blocked.</p>
-      </section>
-      <section id="review-mention"><h4>An authorized mention gets no reply</h4>
-        <p>Check the event and author against the caller and the trusted <code>github.mentions</code> and <code>github.writes</code> settings. An unauthorized author or disabled conversation means no reply by design. For enabled conversations, use the <a href="https://github.com/malsabbagh/review-sensei/blob/1bf6fbc50a7aead0c69443245b3c597c27b9e907/docs/installation.md#canonical-mention-handle-and-caller-upgrades">documented handle and supported event</a>; the reply belongs on that PR or thread. Do not broaden fork or author permissions to force a response.</p>
+      <section id="review-denied"><h4>HTTP 403 permission denied</h4>
+        <p>HTTP 403 <code>FORBIDDEN</code> without quota signals is a permission boundary mismatch. Compare workflow reader vs. App writer installation scope against the <a href="https://github.com/malsabbagh/review-sensei/blob/294ade1d46891e137e325be010d665a283b94bf3/docs/installation.md">installation guide</a> without broadening fork permissions.</p>
       </section>
       <section id="review-cli"><h4>Local command or native platform package not found</h4>
-        <p>This guide targets <code><!-- release-installation:fallback-actions:start -->review-sensei 0.9.6<!-- release-installation:fallback-actions:end --></code>. Check <code>review-sensei --version</code> in the environment where you intend to review. Activate the intended Python environment and use the <a href="#cmd-cli-pip">pinned Python instructions</a> if needed. For <code><!--email_off--><!-- release-installation:fallback-cli:start -->@reviewsensei/cli@0.9.6<!-- release-installation:fallback-cli:end --><!--/email_off--></code>, match the <a href="https://github.com/malsabbagh/review-sensei/blob/1bf6fbc50a7aead0c69443245b3c597c27b9e907/docs/installation.md#from-npm-launcher">native platform, architecture and launcher versions</a>. A matching version verifies installation, not inference.</p>
+        <p>Check <code>review-sensei --version</code> in your active Python environment, or use the <a href="#cmd-cli-pip">pinned Python instructions</a>. For <code><!--email_off--><!-- release-installation:fallback-cli:start -->@reviewsensei/cli@0.9.7<!-- release-installation:fallback-cli:end --><!--/email_off--></code>, match the <a href="https://github.com/malsabbagh/review-sensei/blob/294ade1d46891e137e325be010d665a283b94bf3/docs/installation.md#from-npm-launcher">native platform, architecture, and launcher versions</a>.</p>
       </section>
-      <p id="review-cleanup"><strong>Stopping after the test?</strong> Follow the cleanup for <a href="#cleanup-app">the App</a>, <a href="#cleanup-actions">manual Actions</a>, or <a href="#cleanup-cli">the local CLI</a>. Removing that integration stops future activity through it; it does not erase earlier PR records, completed runs or provider records. Preserve the evidence needed for recovery.</p>
+      <p id="review-cleanup"><strong>Stopping after the test?</strong> Follow the cleanup for <a href="#cleanup-app">the App</a> or <a href="#cleanup-cli">the local CLI</a>. Removing an integration stops future runs; it does not erase earlier PR records, completed runs, or provider records.</p>
     </article>
   </div>
 </section>
@@ -434,19 +413,19 @@ review-sensei plan --diff pr.patch --json</pre>
   <div class="container">
     <div class="section-head">
       <div class="kicker">Further reading</div>
-      <h2>Security, providers, and canonical docs</h2>
+      <h2>Guarantees, providers, and operator docs</h2>
     </div>
     <div class="links-grid">
-      <article class="link-card"><h3>Security</h3><p>Trust boundaries and data handling.</p><a href="/security/">Security overview →</a></article>
-      <article class="link-card"><h3>Providers</h3><p>Ollama local/cloud, OpenRouter, and CLI-only OpenAI-compatible presets.</p><a href="/providers/">Provider matrix →</a></article>
-      <article class="link-card"><h3>Examples</h3><p>Portable GitHub Actions workflow.</p><a href="https://github.com/malsabbagh/review-sensei/tree/1bf6fbc50a7aead0c69443245b3c597c27b9e907/examples/github-actions">Workflow examples →</a></article>
-      <article class="link-card"><h3>Release info</h3><p><!-- release-installation:release-info:start -->Release 0.9.6<!-- release-installation:release-info:end --> release notes.</p><a href="https://github.com/malsabbagh/review-sensei/releases">Releases →</a></article>
-      <article class="link-card"><h3>Installation guide</h3><p>Full install and workflow details.</p><a href="https://github.com/malsabbagh/review-sensei/blob/1bf6fbc50a7aead0c69443245b3c597c27b9e907/docs/installation.md">Canonical install docs →</a></article>
-      <article class="link-card"><h3>Data handling</h3><p>What leaves your repository.</p><a href="https://github.com/malsabbagh/review-sensei/blob/1bf6fbc50a7aead0c69443245b3c597c27b9e907/docs/data-handling.md">Data handling →</a></article>
+      <article class="link-card"><h3>Security &amp; guarantees</h3><p>Layered verification contracts and trust boundaries.</p><a href="/security/">Security &amp; data flow →</a></article>
+      <article class="link-card"><h3>Providers</h3><p>Local/cloud Ollama, OpenRouter, Gemini (CLI), and OpenAI-compatible presets.</p><a href="/providers/">Provider matrix →</a></article>
+      <article class="link-card"><h3>Operator runbook</h3><p>Legacy <code>@v5</code>, receipt-gated <code>@v6</code> rollouts, and session diagnostics.</p><a href="https://github.com/malsabbagh/review-sensei/blob/294ade1d46891e137e325be010d665a283b94bf3/docs/operations-and-migration.md">Operations &amp; migration →</a></article>
+      <article class="link-card"><h3>Release info</h3><p><!-- release-installation:release-info:start -->Release 0.9.7<!-- release-installation:release-info:end --> release notes.</p><a href="https://github.com/malsabbagh/review-sensei/releases">Releases →</a></article>
+      <article class="link-card"><h3>Installation guide</h3><p>Full configuration, runner, and source build details.</p><a href="https://github.com/malsabbagh/review-sensei/blob/294ade1d46891e137e325be010d665a283b94bf3/docs/installation.md">Canonical install docs →</a></article>
+      <article class="link-card"><h3>Data handling</h3><p>What leaves your repository and retention limits.</p><a href="https://github.com/malsabbagh/review-sensei/blob/294ade1d46891e137e325be010d665a283b94bf3/docs/data-handling.md">Data handling →</a></article>
     </div>
   </div>
 </section>
-<p class="release-provenance" style="padding:12px;text-align:center">Released docs: <a href="https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.6">v0.9.6</a> · <a href="https://github.com/malsabbagh/review-sensei/tree/1bf6fbc50a7aead0c69443245b3c597c27b9e907">source 1bf6fbc50a7a</a> · <a href="/data/release-provenance.json">build provenance</a></p></main>
+<p class="release-provenance" style="padding:12px;text-align:center">Released docs: <a href="https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.7">v0.9.7</a> · <a href="https://github.com/malsabbagh/review-sensei/tree/294ade1d46891e137e325be010d665a283b94bf3">source 294ade1d4689</a> · <a href="/data/release-provenance.json">build provenance</a></p></main>
 
 <footer class="footer">
   <div class="container footer-inner">
@@ -461,7 +440,6 @@ review-sensei plan --diff pr.patch --json</pre>
 
 <script>
 (function(){
-  // The native links and all complete sections work until enhancement is ready.
   const tablist = document.querySelector(".path-tablist");
   const tabs = Array.from(tablist.querySelectorAll("a.path-tab"));
   const panels = tabs.map(tab => document.getElementById(tab.hash.slice(1)));
@@ -483,7 +461,6 @@ review-sensei plan --diff pr.patch --json</pre>
     for (let ancestor = target; ancestor; ancestor = ancestor.parentElement) {
       if (ancestor.tagName === "DETAILS") ancestor.open = true;
     }
-    // Native navigation may have targeted a hidden panel before it was revealed.
     if (!target.hasAttribute("tabindex") && !target.matches("a[href],button,summary")) {
       target.tabIndex = -1;
     }
@@ -497,7 +474,6 @@ review-sensei plan --diff pr.patch --json</pre>
     panels[i].setAttribute("role", "tabpanel");
     panels[i].setAttribute("aria-labelledby", tab.id);
     panels[i].tabIndex = 0;
-    // Keep the fragment, selection and keyboard focus in agreement, without jumping to the panel.
     function choose(index) {
       activate(index);
       tabs[index].focus();

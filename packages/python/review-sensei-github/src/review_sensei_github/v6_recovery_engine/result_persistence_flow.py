@@ -32,9 +32,12 @@ def publication_owner_login(
 ) -> str | None:
     """Find the single bot login on owner comments already authenticated to this App ID."""
     if expected_app_id is None or not any(
-        h.reason_code == "ambiguous_write_outcome"
-        and h.missing_evidence[:1]
-        == (f"result_persistence:{h.operation_id}:{h.pr_head_sha}",)
+        h.reason_code == "v6_diff_inventory_incomplete"
+        or (
+            h.reason_code == "ambiguous_write_outcome"
+            and h.missing_evidence[:1]
+            == (f"result_persistence:{h.operation_id}:{h.pr_head_sha}",)
+        )
         for h in ledger.holds
     ):
         return None

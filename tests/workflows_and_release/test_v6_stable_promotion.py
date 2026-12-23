@@ -553,25 +553,210 @@ class StablePromotionTests(unittest.TestCase):
             self.command("promote", 1, ADMISSION="a" * 64)
         self.assertNotIn("do-not-print", message.getvalue())
 
-    def test_workflow_only_signs_on_explicit_fresh_main_dispatch(self):
+    def test_resolve_manual_explicit_runs_and_partial_rejection(self):
+        resolved = marshal.resolve_run(os.environ)
+        self.assertEqual(resolved["eligible"], "true")
+        self.assertEqual(resolved["drive_canary"], "false")
+        self.assertEqual(resolved["should_promote"], "true")
+        self.assertEqual(resolved["clean_run"], "31")
+        self.assertEqual(resolved["required_run"], "32")
+
+        with (
+            patch.dict(os.environ, {"REQUIRED_RUN": ""}),
+            self.assertRaises(marshal.Hold),
+        ):
+            marshal.resolve_run(os.environ)
+
+    def test_resolve_one_click_dispatch_and_workflow_run(self):
+        # Discover unique clean (3600) and required-fix (60) open PRs.
+        repo = {"id": marshal.canary.REPOSITORY_ID}
+        pulls = [
+            {
+                "number": 12,
+                "head": {"sha": "8" * 40, "repo": repo},
+                "base": {"repo": repo, "ref": "main", "sha": "c" * 40},
+                "draft": False,
+                "state": "open",
+            },
+            {
+                "number": 13,
+                "head": {"sha": "9" * 40, "repo": repo},
+                "base": {"repo": repo, "ref": "main", "sha": "c" * 40},
+                "draft": False,
+                "state": "open",
+            },
+        ]
+        self.data["pulls?state=open&base=main&per_page=100"] = pulls
+
+        one_click_env = {
+            **os.environ,
+            "RELEASE_TAG": "",
+            "RELEASE_SOURCE": "",
+            "OLD_STABLE_OBJECT": "",
+            "CLEAN_PR": "",
+            "REQUIRED_PR": "",
+            "CLEAN_RUN": "",
+            "REQUIRED_RUN": "",
+            "PROMOTE": "false",
+        }
+        resolved = marshal.resolve_run(one_click_env)
+        self.assertEqual(resolved["eligible"], "true")
+        self.assertEqual(resolved["drive_canary"], "true")
+        self.assertEqual(resolved["should_promote"], "false")
+        self.assertEqual(resolved["release_tag"], RELEASE)
+        self.assertEqual(resolved["source_sha"], SOURCE)
+        self.assertEqual(resolved["old_stable_object"], PREVIOUS)
+        self.assertEqual(resolved["clean_pr"], "12")
+        self.assertEqual(resolved["required_pr"], "13")
+
+        event_file = self.temp / "event.json"
+        event_payload = {
+            "action": "completed",
+            "repository": {
+                "full_name": marshal.docs.REPOSITORY,
+                "id": 1336322077,
+            },
+            "workflow_run": {
+                "repository": {
+                    "full_name": marshal.docs.REPOSITORY,
+                    "id": 1336322077,
+                },
+                "head_repository": {
+                    "full_name": marshal.docs.REPOSITORY,
+                    "id": 1336322077,
+                },
+                "event": "push",
+                "status": "completed",
+                "conclusion": "success",
+                "path": ".github/workflows/release.yml",
+                "workflow_id": 337032351,
+                "head_branch": RELEASE,
+                "head_sha": SOURCE,
+            },
+            "workflow": {
+                "id": 337032351,
+                "path": ".github/workflows/release.yml",
+            },
+        }
+        event_file.write_text(json.dumps(event_payload), encoding="utf-8")
+        auto_env = {
+            **one_click_env,
+            "GITHUB_EVENT_NAME": "workflow_run",
+            "GITHUB_EVENT_PATH": str(event_file),
+            "GITHUB_ACTOR": "other",
+            "GITHUB_TRIGGERING_ACTOR": "other",
+            "V6_STABLE_AUTO_PROMOTION": "true",
+        }
+        auto_resolved = marshal.resolve_run(auto_env)
+        self.assertEqual(auto_resolved["eligible"], "true")
+        self.assertEqual(auto_resolved["drive_canary"], "true")
+        self.assertEqual(auto_resolved["should_promote"], "true")
+
+        # When paired publisher is not yet complete, workflow_run exits ineligible cleanly.
+        self.publish_status["status"] = "in_progress"
+        waiting = marshal.resolve_run(auto_env)
+        self.assertEqual(waiting["eligible"], "false")
+        self.assertEqual(waiting["reason"], "awaiting-paired-publication")
+
+        # Already-current stable tag exits ineligible cleanly.
+        self.publish_status["status"] = "completed"
+        self.previous = (PREVIOUS, SOURCE)
+        current = marshal.resolve_run(auto_env)
+        self.assertEqual(current["eligible"], "false")
+        self.assertEqual(current["reason"], "already-current")
+
+        # Older tag workflow_run exits ineligible cleanly.
+        self.previous = (PREVIOUS, PRIOR)
+        self.latest = MAIN
+        stale = marshal.resolve_run(auto_env)
+        self.assertEqual(stale["eligible"], "false")
+        self.assertEqual(stale["reason"], "not-latest-pair")
+
+        # Mismatched workflow_id fails closed even when display path matches.
+        self.latest = SOURCE
+        bad_event = json.loads(json.dumps(event_payload))
+        bad_event["workflow_run"]["workflow_id"] = 999999
+        event_file.write_text(json.dumps(bad_event), encoding="utf-8")
+        with self.assertRaises(marshal.Hold):
+            marshal.resolve_run(auto_env)
+
+    def test_current_main_allows_docs_only_advance_and_rejects_code_changes(self):
+        live = "f" * 40
+        compare = {
+            "status": "ahead",
+            "behind_by": 0,
+            "files": [{"filename": "docs/releases.md"}, {"filename": "CHANGELOG.md"}],
+        }
+
+        def docs_github(path):
+            if path == "branches/main":
+                return {"protected": True, "commit": {"sha": live}}
+            if path == f"compare/{MAIN}...{live}":
+                return compare
+            return self.github(path)
+
+        with patch.object(marshal.docs, "api", side_effect=docs_github):
+            marshal.current_main(self.plan)
+            compare["files"] = [{"filename": ".publication/release-preparation.json"}]
+            with self.assertRaises(marshal.Hold):
+                marshal.current_main(self.plan)
+            compare["files"] = [{"filename": "scripts/promote_v6_stable.py"}]
+            with self.assertRaises(marshal.Hold):
+                marshal.current_main(self.plan)
+            compare["files"] = [{"filename": f"docs/page-{i}.md"} for i in range(299)]
+            compare["truncated"] = True
+            with self.assertRaises(marshal.Hold):
+                marshal.current_main(self.plan)
+            compare.pop("truncated")
+            compare["files"] = [{"filename": f"docs/page-{i}.md"} for i in range(300)]
+            with self.assertRaises(marshal.Hold):
+                marshal.current_main(self.plan)
+
+    def test_discover_canary_prs_rejects_ambiguous_or_missing_fixtures(self):
+        repo = {"id": marshal.canary.REPOSITORY_ID}
+        self.data["pulls?state=open&base=main&per_page=100"] = [
+            {
+                "number": 12,
+                "head": {"sha": "8" * 40, "repo": repo},
+                "base": {"repo": repo, "ref": "main", "sha": "c" * 40},
+                "draft": False,
+                "state": "open",
+            }
+        ]
+        with self.assertRaises(marshal.Hold):
+            marshal.discover_canary_prs()
+
+    def test_workflow_isolates_canary_driver_and_signing_credentials(self):
         text = (ROOT / ".github/workflows/promote-v6-stable.yml").read_text()
-        before, rest = text.split("  sign:\n")
-        sign, after = rest.split("  smoke:\n")
+        resolve_part, rest = text.split("  canary-pre:\n")
+        canary_pre, rest = rest.split("  preflight:\n")
+        preflight, rest = rest.split("  sign:\n")
+        sign, rest = rest.split("  canary-post:\n")
+        canary_post, smoke = rest.split("  smoke:\n")
+
         self.assertIn("cache-mode: none", text)
-        self.assertNotIn("workflow_run:", text)
-        self.assertNotIn("secrets.", before + after)
-        self.assertIn("default: false", before)
-        self.assertIn("inputs.promote && needs.preflight.result == 'success'", sign)
-        self.assertIn("github.triggering_actor == 'malsabbagh'", sign)
+        self.assertIn("workflow_run:", resolve_part)
+        self.assertIn("workflow_dispatch:", resolve_part)
+        self.assertIn("default: false", resolve_part)
+        self.assertNotIn("secrets.", resolve_part + preflight + smoke)
+        self.assertNotIn("RELEASE_DOCS_", canary_pre + canary_post)
+        self.assertNotIn("RELEASE_SIGNING_", canary_pre + canary_post)
+        self.assertIn("environment: stable-canary-driver", canary_pre)
+        self.assertIn("environment: stable-canary-driver", canary_post)
+        self.assertIn("repositories: review-sensei-stable-canary", canary_pre)
+        self.assertIn("repositories: review-sensei-stable-canary", canary_post)
+        self.assertNotIn("STABLE_CANARY_", sign)
         self.assertIn("environment: release-docs-main", sign)
-        self.assertNotIn("ref: ${{ inputs.source_sha }}", text)
+        self.assertIn("vars.V6_STABLE_AUTO_PROMOTION == 'true'", sign)
+        self.assertIn("inputs.promote", sign)
+        self.assertIn("needs.preflight.result == 'success'", sign)
         self.assertEqual(sign.count("uses: actions/checkout@"), 1)
         self.assertIn("ref: ${{ github.sha }}", sign)
-        self.assertIn("--no-cache-dir", before)
+        self.assertIn("--no-cache-dir", preflight)
         self.assertNotIn("actions/cache", text)
         self.assertNotIn("download-artifact", sign)
         self.assertNotIn("pip install", sign)
-        self.assertIn("needs: [preflight, sign]", after)
+        self.assertNotIn("ref: ${{ inputs.source_sha }}", text)
         self.assertNotIn("actions: write", text)
         self.assertNotIn("V6_STABLE_ENABLED", text)
         self.assertNotIn("id-token: write", text)

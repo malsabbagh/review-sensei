@@ -23,6 +23,16 @@ independent of Review and Decision. Opting in activates checks of installed
 capabilities and the operator grant for the selected profile. Ordinary
 review skips these checks.
 
+## Interrupted inventory reads
+
+[ADR 0163](adr/0163-interrupted-inventory-recovery.md) proposes a narrow way to
+verify the previous writer when a blob read stopped before planning.
+The runner accounts for earlier results, confirms the original
+action-required check and verifies zero calls for the interrupted
+operation. The new head needs the coordinator's attestation of the
+previous owner and a fresh check of the evidence under a new lease.
+Ambiguous replies and read-only summaries never authorize publication.
+
 ## v6 GitHub review inputs
 
 The batch plan partitions reviewable hunks and fragments into provider batches.
