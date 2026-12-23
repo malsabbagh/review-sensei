@@ -23,6 +23,11 @@ independent of Review and Decision. Opting in activates checks of installed
 capabilities and the operator grant for the selected profile. Ordinary
 review skips these checks.
 
+[ADR 0158](adr/0158-installed-autofix-preview.md) defines the private
+[preview and inspection commands](autofix-preview.md). The operator keeps
+one durable record per repository, PR, head and finding. Lost responses
+lead to reads against that operation.
+
 ## Interrupted inventory reads
 
 [ADR 0163](adr/0163-interrupted-inventory-recovery.md) proposes a narrow way to

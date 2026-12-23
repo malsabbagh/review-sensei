@@ -44,6 +44,11 @@ configuration document cannot declare qualification. Unknown endpoints
 and unqualified runtime combinations stay unavailable. A fixture route
 has a separate synthetic identity and cannot establish live qualification.
 
+## Scope
+
+Apply this decision to the optional coding role and its operator preflight.
+Keep existing Review and Decision routing and the Code default intact.
+
 ## Consequences
 
 Ordinary review keeps its existing credential selection. Code cannot inherit
@@ -53,6 +58,9 @@ costs stay unknown. Changing the configured model requires matching
 CodeSensei configuration and renewed qualification. A hold preserves the
 original identity and charge.
 
+## Rollout and rollback
+
+Start with a pinned pair in a private synthetic environment.
 Disable the integration to stop new work. Preserve outstanding operator
 records, capabilities and receipts for reconciliation. No new hosted grant,
 package dependency or cross-provider key forwarding is included.
@@ -62,3 +70,15 @@ package dependency or cross-provider key forwarding is included.
 Using the Review model as a coding default would bypass the harness's
 qualified model. Trying all installed harnesses would give availability
 precedence over owner intent. Both choices make recovery ambiguous.
+
+## Validation
+
+Run the [selection tests](../../tests/core/test_autofix_routing.py) and
+[installed preview check](../autofix-preview.md#reproduce-the-synthetic-check).
+Exercise unavailable providers, partial overrides, ambiguous configuration,
+a denied origin and a changed grant without a second dispatch.
+
+## Follow-up work
+
+Each live provider needs its own independently approved profile and
+evidence of the actual account and context before enabling that route.
