@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -14,7 +15,7 @@ from typing import Any, TypeGuard
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from review_sensei.configuration import ProductConfiguration
+from review_sensei.configuration import ProductConfiguration, ProviderEnvironment
 from review_sensei.conversation import ConversationService
 from review_sensei.disposition import parse_maintainer_command
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
@@ -1248,6 +1249,49 @@ def workflow_plan_digest(plan: HostedPlan) -> str:
     )
 
 
+def _planning_environment() -> Mapping[str, str]:
+    # The workflow needs the selected key's name only. Its presence is checked
+    # by the selected runtime after the credential-free plan has been admitted.
+    return ProviderEnvironment(
+        filtered_hosted_environ(),
+        frozenset({"REVIEWSENSEI_PROVIDER", "REVIEWSENSEI_MODEL"}),
+    )
+
+
+def check_hosted_routes(arguments: Sequence[str]) -> int:
+    """Inspect trusted role requirements without event, token or output-file access."""
+    from .v6_hosted_roles import ISOLATED, RoleSetupError, inspect_hosted_roles
+
+    usage = "usage: review-sensei-github check-hosted-routes --policy-root DIR --policy-sha256 HEX"
+    if list(arguments) in (["--help"], ["-h"]):
+        print(usage)
+        return 0
+    if (
+        len(arguments) != 4
+        or arguments[0] != "--policy-root"
+        or not arguments[1]
+        or arguments[2] != "--policy-sha256"
+        or not _SHA256.fullmatch(arguments[3])
+    ):
+        print(usage, file=sys.stderr)
+        return 2
+    try:
+        environment = _planning_environment()
+        if environment.get("REVIEWSENSEI_PROVIDER") or environment.get(
+            "REVIEWSENSEI_MODEL"
+        ):
+            raise RoleSetupError("v6_role_overrides_forbidden")
+        inspected = inspect_hosted_roles(Path(arguments[1]), arguments[3])
+    except RoleSetupError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except (OSError, ValueError, ReviewSenseiError):
+        print("v6_role_policy_invalid", file=sys.stderr)
+        return 2
+    print(json.dumps(inspected.report(), sort_keys=True))
+    return 2 if ISOLATED in inspected.roles else 0
+
+
 def plan_workflow(
     *,
     autofix_handler: AutofixHandler | None = None,
@@ -1276,7 +1320,7 @@ def plan_workflow(
         token=env["GITHUB_TOKEN"],
     )
     config = _load_trusted_configuration(Path(env["POLICY_ROOT"]))
-    plan = plan_hosted_execution(config, environ=filtered_hosted_environ())
+    plan = plan_hosted_execution(config, environ=_planning_environment())
     if plan.credential_required and plan.credential_env not in {
         "OLLAMA_API_KEY",
         "OPENROUTER_API_KEY",
@@ -1306,9 +1350,13 @@ def plan_workflow(
         print("artifacts=" + config.github.artifacts, file=output)
 
 
-def main() -> None:
+def main(argv: Sequence[str] = ()) -> None:
+    if argv:
+        if argv[0] != "check-hosted-routes":
+            raise SystemExit(2)
+        raise SystemExit(check_hosted_routes(argv[1:]))
     plan_workflow()
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

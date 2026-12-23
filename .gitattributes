@@ -35,3 +35,6 @@ docs/validation/review-0.9.4.lock.json text eol=lf
 # Keep the independent PR autofix check and its lock byte-identical.
 tests/fixtures/autofix-pilot/v1.json text eol=lf
 tests/qualification/autofix_pilot_oracle.py text eol=lf
+
+# Keep the hosted role inspection policy digests portable.
+tests/fixtures/hosted-roles/*/.reviewsensei.yml text eol=lf

@@ -424,6 +424,12 @@ unavailable, it installs the same version from the executing workflow commit
 SHA in the public GitHub repository; other PyPI failures remain fatal. The
 install step verifies the package metadata and dependency set before review.
 
+[Proposed ADR 0157](adr/0157-hosted-decision-role-isolation.md) separates
+offline role inspection from live v6 admission. The planner resolves credential
+names without reading their values. Live remote Decision still requires the
+Review credential on the same HTTPS origin. The isolated inspection command
+cannot grant access or produce workflow outputs.
+
 ## GitHub App setup migration boundary
 
 The installation bootstrap is a narrow deployment adapter, not a repository

@@ -1,0 +1,6 @@
+schema: 1
+routing:
+  default_profile: cloud-ollama
+decision:
+  enabled: true
+  allow_remote: true
