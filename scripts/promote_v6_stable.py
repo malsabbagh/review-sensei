@@ -33,12 +33,10 @@ WORKFLOW = f"{docs.REPOSITORY}/.github/workflows/promote-v6-stable.yml@refs/head
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ("APPROVED", "CHANGES_REQUESTED")
 REPO_ID = "1336322077"
-RELEASE_WORKFLOWS = frozenset(
-    {
-        ".github/workflows/release.yml",
-        ".github/workflows/release-github.yml",
-    }
-)
+RELEASE_WORKFLOWS = {
+    ".github/workflows/release.yml": 337032351,
+    ".github/workflows/release-github.yml": 382222068,
+}
 ACTIVATE = "V6_STABLE_AUTO_PROMOTION"
 MAX_EVENT_BYTES = 2 * 1024 * 1024
 CANONICAL_RELEASE_TAG_RE = re.compile(
@@ -106,8 +104,14 @@ def _load_workflow_run_trigger(env):
         or run.get("status") != "completed"
         or run.get("conclusion") != "success"
         or run.get("path") not in RELEASE_WORKFLOWS
+        or run.get("workflow_id") != RELEASE_WORKFLOWS[run["path"]]
     ):
         raise Hold("workflow_run is not a successful canonical release run")
+    workflow = event.get("workflow")
+    if isinstance(workflow, dict) and (
+        workflow.get("id") != run["workflow_id"] or workflow.get("path") != run["path"]
+    ):
+        raise Hold("workflow_run workflow metadata mismatch")
     tag = run.get("head_branch", "")
     if not isinstance(tag, str) or not CANONICAL_RELEASE_TAG_RE.fullmatch(tag):
         raise Hold("workflow_run ref is not a canonical release tag")
@@ -179,6 +183,7 @@ def current_main(plan):
     if (
         compare.get("status") != "ahead"
         or compare.get("behind_by") != 0
+        or compare.get("truncated") is True
         or not isinstance(files, list)
         or not files
         or len(files) >= 300

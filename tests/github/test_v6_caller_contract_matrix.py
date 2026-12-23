@@ -2344,6 +2344,8 @@ class V6TwoChannelContractMatrixTests(_MatrixTestBase):
                 canary_token_step["with"]["permission-pull-requests"], "write"
             )
             self.assertIs(canary_token_step["with"]["skip-token-revoke"], False)
+            self.assertIn("STABLE_CANARY_PAT", json.dumps(canary_job))
+            self.assertIn("STABLE_CANARY_AUTH_MODE", json.dumps(canary_job))
         sign_job = promote_stable["jobs"]["sign"]
         self.assertEqual(sign_job["environment"], "release-docs-main")
         self.assertNotIn("STABLE_CANARY_", json.dumps(sign_job))

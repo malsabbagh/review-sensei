@@ -136,6 +136,7 @@ jobs:
           python-version: "3.11"
       - name: Mint canary-repository-only App token
         id: canary-token
+        if: vars.STABLE_CANARY_APP_CLIENT_ID != '' || vars.STABLE_CANARY_APP_ID != ''
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.STABLE_CANARY_APP_CLIENT_ID || vars.STABLE_CANARY_APP_ID }}
@@ -152,7 +153,8 @@ jobs:
         id: drive
         env:
           GH_TOKEN: ${{ github.token }}
-          STABLE_CANARY_TOKEN: ${{ steps.canary-token.outputs.token }}
+          STABLE_CANARY_TOKEN: ${{ steps.canary-token.outputs.token || secrets.STABLE_CANARY_PAT }}
+          STABLE_CANARY_AUTH_MODE: ${{ steps.canary-token.outputs.token != '' && 'app' || 'pat' }}
           RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
           RELEASE_SOURCE: ${{ needs.resolve.outputs.source_sha }}
           CLEAN_PR: ${{ needs.resolve.outputs.clean_pr }}
@@ -298,6 +300,7 @@ jobs:
           python-version: "3.11"
       - name: Mint canary-repository-only App token
         id: canary-token
+        if: vars.STABLE_CANARY_APP_CLIENT_ID != '' || vars.STABLE_CANARY_APP_ID != ''
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.STABLE_CANARY_APP_CLIENT_ID || vars.STABLE_CANARY_APP_ID }}
@@ -313,7 +316,8 @@ jobs:
       - name: Switch canary caller back to v6-stable and refresh both PRs
         env:
           GH_TOKEN: ${{ github.token }}
-          STABLE_CANARY_TOKEN: ${{ steps.canary-token.outputs.token }}
+          STABLE_CANARY_TOKEN: ${{ steps.canary-token.outputs.token || secrets.STABLE_CANARY_PAT }}
+          STABLE_CANARY_AUTH_MODE: ${{ steps.canary-token.outputs.token != '' && 'app' || 'pat' }}
           RELEASE_SOURCE: ${{ needs.resolve.outputs.source_sha }}
           CLEAN_PR: ${{ needs.resolve.outputs.clean_pr }}
           REQUIRED_PR: ${{ needs.resolve.outputs.required_pr }}

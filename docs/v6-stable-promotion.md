@@ -49,13 +49,14 @@ Credential isolation is enforced across six jobs:
    current `v6-stable` object lease (or `absent`), and discovers the unique
    open clean (`3600`) and required-fix (`60`) synthetic PRs in
    `malsabbagh/review-sensei-stable-canary`.
-2. `canary-pre` (`environment: stable-canary-driver`): mints a token from the
-   separate canary-only GitHub App (installed **only** on
-   `malsabbagh/review-sensei-stable-canary`, never on `review-sensei`),
-   switches the canary caller to the signed core release tag, refreshes both
-   fixture PR branches with `--force-with-lease`, and waits for both fresh
-   `pull_request` runs to complete. Release Marshal credentials and signing
-   keys are not present in this job.
+2. `canary-pre` (`environment: stable-canary-driver`): uses a fine-grained
+   PAT (`STABLE_CANARY_PAT` secret) — or optionally a separate canary-only
+   GitHub App (`STABLE_CANARY_APP_*`) — scoped strictly to
+   `malsabbagh/review-sensei-stable-canary` (never write access to
+   `review-sensei`), switches the canary caller to the signed core release tag,
+   refreshes both fixture PR branches with `--force-with-lease`, and waits for
+   both fresh `pull_request` runs to complete. Release Marshal credentials and
+   signing keys are not present in this job.
 3. `preflight` (read-only, no secrets): runs `promote_v6_stable.py preflight`
    to verify PyPI provenance, installed wheel behavior, exact fixture diffs,
    package receipts, and native `APPROVED` / `CHANGES_REQUESTED` verdicts.
@@ -72,15 +73,17 @@ Credential isolation is enforced across six jobs:
 
 ### One-time activation
 
-1. Create a GitHub App installed **only** on
+1. Create a **fine-grained PAT** (not a classic PAT) scoped **only** to
    `malsabbagh/review-sensei-stable-canary` with repository permissions:
    `Contents: Read & write`, `Workflows: Read & write`,
-   `Pull requests: Read & write`, `Actions: Read`, and `Metadata: Read`.
+   `Pull requests: Read & write`, and `Metadata: Read`.
+   *(Alternatively, create a GitHub App installed only on
+   `malsabbagh/review-sensei-stable-canary` with the same permissions plus
+   `Actions: Read`, and set `STABLE_CANARY_APP_CLIENT_ID` /
+   `STABLE_CANARY_APP_PRIVATE_KEY`.)*
 2. Create the `stable-canary-driver` GitHub Environment in
-   `malsabbagh/review-sensei` with:
-   - Repository or environment variable `STABLE_CANARY_APP_CLIENT_ID` (or
-     `STABLE_CANARY_APP_ID`).
-   - Environment secret `STABLE_CANARY_APP_PRIVATE_KEY`.
+   `malsabbagh/review-sensei` (restricted to `main`) and add the
+   `STABLE_CANARY_PAT` environment **secret** containing that fine-grained PAT.
 3. Set repository variable `V6_STABLE_AUTO_PROMOTION=true` in
    `malsabbagh/review-sensei` once ready for automatic `v6-stable` signing
    after both PyPI releases and pre-promotion canary checks pass. Keep it

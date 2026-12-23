@@ -87,10 +87,107 @@ def _git_run(
     return (result.stdout or "").strip() if capture else ""
 
 
-def verify_canary_only_token(token: str) -> None:
-    """Confirm the minted token can access only the synthetic canary repository."""
+def _parse_http_response(raw: str) -> tuple[int, dict[str, str], dict[str, object]]:
+    """Parse `gh api --include` output into (status, lower-case headers, json body)."""
+    separator = "\r\n\r\n" if "\r\n\r\n" in raw else "\n\n"
+    if separator not in raw:
+        raise CanaryDriveError("malformed GitHub API response")
+    header_block, body_text = raw.split(separator, 1)
+    lines = header_block.splitlines()
+    if not lines:
+        raise CanaryDriveError("missing GitHub API status line")
+    match = re.match(r"^HTTP/\S+ (\d{3})\b", lines[0])
+    if not match:
+        raise CanaryDriveError("invalid GitHub API status line")
+    status = int(match.group(1))
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" in line:
+            key, value = line.split(":", 1)
+            headers[key.strip().lower()] = value.strip()
+    body: dict[str, object] = {}
+    stripped = body_text.strip()
+    if stripped:
+        parsed = json.loads(stripped)
+        if not isinstance(parsed, dict):
+            raise CanaryDriveError("unexpected GitHub API JSON payload")
+        body = parsed
+    return status, headers, body
+
+
+def _verify_canary_pat(token: str) -> None:
+    """Verify fine-grained PAT has canary write access and no review-sensei write access."""
+    canary_resp = subprocess.run(
+        [
+            "gh",
+            "api",
+            "--include",
+            f"repos/{canary.REPOSITORY}",
+            "--hostname",
+            "github.com",
+        ],
+        env=_git_env(token),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    if len(canary_resp.stdout) > 128 * 1024:
+        raise CanaryDriveError("canary repository response too large")
+    status, headers, body = _parse_http_response(canary_resp.stdout)
+    if status != 200:
+        raise CanaryDriveError("canary PAT cannot access the canary repository")
+    if headers.get("x-oauth-scopes", "").strip():
+        raise CanaryDriveError("classic PATs are not permitted; use a fine-grained PAT")
+    permissions = body.get("permissions")
+    if (
+        body.get("id") != canary.REPOSITORY_ID
+        or body.get("full_name") != canary.REPOSITORY
+        or not isinstance(permissions, dict)
+        or permissions.get("push") is not True
+    ):
+        raise CanaryDriveError("canary PAT lacks write access to the canary repository")
+
+    main_resp = subprocess.run(
+        [
+            "gh",
+            "api",
+            "--include",
+            f"repos/{docs.REPOSITORY}",
+            "--hostname",
+            "github.com",
+        ],
+        env=_git_env(token),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    if len(main_resp.stdout) > 128 * 1024:
+        raise CanaryDriveError("main repository response too large")
+    main_status, _, main_body = _parse_http_response(main_resp.stdout)
+    if main_status in (403, 404):
+        return
+    if main_status != 200:
+        raise CanaryDriveError("could not verify canary PAT isolation")
+    main_perms = main_body.get("permissions")
+    if isinstance(main_perms, dict) and any(
+        main_perms.get(perm) is True for perm in ("push", "maintain", "admin")
+    ):
+        raise CanaryDriveError(
+            "canary PAT must not have write or admin access to review-sensei"
+        )
+
+
+def verify_canary_only_token(token: str, *, auth_mode: str = "pat") -> None:
+    """Confirm the token can access only the synthetic canary repository."""
     if not token:
         raise CanaryDriveError("missing canary driver token")
+    if auth_mode == "pat":
+        _verify_canary_pat(token)
+        return
+    if auth_mode != "app":
+        raise CanaryDriveError("unsupported canary auth mode")
     result = subprocess.run(
         [
             "gh",
@@ -254,9 +351,9 @@ def refresh_canary_repo(
         main_duration = duration_file.read_text(encoding="utf-8")
         pushed_at = datetime.now(timezone.utc)
         new_heads: dict[str, str] = {}
-        for head_ref, old_head, label, multiplier in (
-            (clean_ref, clean_old, "clean", 3600),
-            (required_ref, required_old, "required-fix", 60),
+        for pr_number, head_ref, old_head, label, multiplier in (
+            (clean_pr, clean_ref, clean_old, "clean", 3600),
+            (required_pr, required_ref, required_old, "required-fix", 60),
         ):
             _git_run(repo, "checkout", "-B", head_ref, main_sha, env=env)
             duration_file.write_text(
@@ -271,6 +368,9 @@ def refresh_canary_repo(
                 f"chore(canary): refresh {label} fixture for {target_ref} ({source[:12]})",
                 env=env,
             )
+            latest_pr = canary.api(f"pulls/{pr_number}")
+            if latest_pr.get("head", {}).get("sha") != old_head:
+                raise CanaryDriveError("canary PR branch was concurrently modified")
             _push_branch_with_lease(repo, head_ref, old_head, env)
             new_heads[label] = sha(_git_run(repo, "rev-parse", "HEAD", env=env))
 
@@ -283,8 +383,9 @@ def refresh_canary_repo(
 
 
 def _latest_completed_run(head_sha: str, cutoff: datetime) -> int | None:
+    created_filter = cutoff.strftime("%Y-%m-%d")
     inventory = canary.api(
-        f"actions/workflows/review-sensei-review.yml/runs?event=pull_request&head_sha={sha(head_sha)}&per_page=100"
+        f"actions/workflows/review-sensei-review.yml/runs?event=pull_request&head_sha={sha(head_sha)}&created=>={created_filter}&per_page=100"
     )
     rows = inventory.get("workflow_runs")
     if (
@@ -341,7 +442,8 @@ def main() -> int:
     try:
         env = os.environ
         token = env.pop("STABLE_CANARY_TOKEN", "")
-        verify_canary_only_token(token)
+        auth_mode = env.get("STABLE_CANARY_AUTH_MODE", "pat").strip() or "pat"
+        verify_canary_only_token(token, auth_mode=auth_mode)
 
         source = sha(env["RELEASE_SOURCE"])
         clean_pr = _parse_pr_number(env["CLEAN_PR"])

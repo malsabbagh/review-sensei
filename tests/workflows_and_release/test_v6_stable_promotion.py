@@ -629,8 +629,13 @@ class StablePromotionTests(unittest.TestCase):
                 "status": "completed",
                 "conclusion": "success",
                 "path": ".github/workflows/release.yml",
+                "workflow_id": 337032351,
                 "head_branch": RELEASE,
                 "head_sha": SOURCE,
+            },
+            "workflow": {
+                "id": 337032351,
+                "path": ".github/workflows/release.yml",
             },
         }
         event_file.write_text(json.dumps(event_payload), encoding="utf-8")
@@ -667,6 +672,14 @@ class StablePromotionTests(unittest.TestCase):
         self.assertEqual(stale["eligible"], "false")
         self.assertEqual(stale["reason"], "not-latest-pair")
 
+        # Mismatched workflow_id fails closed even when display path matches.
+        self.latest = SOURCE
+        bad_event = json.loads(json.dumps(event_payload))
+        bad_event["workflow_run"]["workflow_id"] = 999999
+        event_file.write_text(json.dumps(bad_event), encoding="utf-8")
+        with self.assertRaises(marshal.Hold):
+            marshal.resolve_run(auto_env)
+
     def test_current_main_allows_docs_only_advance_and_rejects_code_changes(self):
         live = "f" * 40
         compare = {
@@ -688,6 +701,14 @@ class StablePromotionTests(unittest.TestCase):
             with self.assertRaises(marshal.Hold):
                 marshal.current_main(self.plan)
             compare["files"] = [{"filename": "scripts/promote_v6_stable.py"}]
+            with self.assertRaises(marshal.Hold):
+                marshal.current_main(self.plan)
+            compare["files"] = [{"filename": f"docs/page-{i}.md"} for i in range(299)]
+            compare["truncated"] = True
+            with self.assertRaises(marshal.Hold):
+                marshal.current_main(self.plan)
+            compare.pop("truncated")
+            compare["files"] = [{"filename": f"docs/page-{i}.md"} for i in range(300)]
             with self.assertRaises(marshal.Hold):
                 marshal.current_main(self.plan)
 
