@@ -1,0 +1,656 @@
+"""A held blob fetch can be reconciled only before an independent new-head review."""
+
+import os
+from copy import deepcopy
+from dataclasses import replace
+from unittest.mock import patch
+
+import pytest
+from review_sensei_github.v6_coordinator_client import V6CoordinatorError
+from review_sensei_github.v6_fresh_analysis import V6FreshAnalysisError
+from review_sensei_github.v6_pilot_runner import V6PilotRunner
+from review_sensei_github.v6_recovery_engine import V6RecoveryEngine
+from review_sensei_github.v6_recovery_ledger import (
+    BatchAttemptRecord,
+    BatchDispatchRecord,
+    BatchOutputRecord,
+    BatchPlanRecord,
+    CompletionReceiptRecord,
+    DurableHoldRecord,
+    OwnerMarkerRecord,
+    ReassessmentPartRecord,
+    UnresolvedResultRecord,
+    WriteIntentRecord,
+    canonical_sha256,
+    extract_v6_record_markers,
+    format_v6_record_comment,
+    record_to_dict,
+)
+
+from review_sensei.models import ReviewComment
+from tests.github import test_v6_wave2b_integration as workflow
+
+HELD = "d" * 40
+NEW = "e" * 40
+FAILURE = "v6_diff_inventory_incomplete"
+MISSING = f"failed to fetch git blob {'f' * 40}: GitHub HTTP request failed (RemoteDisconnected)"
+PREPARE = "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context"
+
+
+@pytest.fixture
+def hosted():
+    harness = workflow.V6Wave2BIntegrationTests()
+    try:
+        harness.setUp()
+        harness.sandbox.enter_context(
+            patch(
+                "review_sensei_github.v6_recovery_engine.engine_takeover._utc_now_iso",
+                return_value="2025-11-29T01:33:20Z",
+            )
+        )
+        harness.sandbox.enter_context(
+            patch.object(
+                V6PilotRunner,
+                "_analyze_read_only",
+                side_effect=AssertionError("no fallback"),
+            )
+        )
+        yield harness
+    finally:
+        harness.doCleanups()
+
+
+def _run(
+    h, head, *, fail=False, trigger="pull_request", remaining=False, blocking=False
+):
+    h.pull["head"]["sha"] = h.pr.head_sha = h.store.live_head_sha = head
+    h.pr.run_id += 1
+    event = h._event(trigger)
+    if trigger == "pull_request":
+        event["action"] = "synchronize"
+    elif trigger == "workflow_dispatch":
+        event["inputs"]["review_remaining"] = "true" if remaining else "false"
+    context = replace(h._fresh_context(), head_sha=head, repository_id=workflow.REPO_ID)
+    if blocking:
+        context.service.review.return_value = replace(
+            context.service.review.return_value,
+            comments=(
+                ReviewComment(
+                    "src/a.py",
+                    1,
+                    "Retain the existing limit.",
+                    severity="high",
+                    blocking=True,
+                    effective_blocking=True,
+                ),
+            ),
+        )
+    error = V6FreshAnalysisError(FAILURE, MISSING, provider_calls=0) if fail else None
+    with (
+        patch.dict(os.environ, {"GITHUB_RUN_ID": str(h.pr.run_id)}),
+        patch(PREPARE, return_value=context, side_effect=error) as prepare,
+    ):
+        rc, result = h._invoke_cli(trigger, event, require_published_verdict=True)
+    return rc, result, prepare.call_count, context.service.review.call_count
+
+
+def _records(h, kind):
+    return [
+        (row, record)
+        for row in h.pr.comments
+        for record in extract_v6_record_markers(row["body"])
+        if isinstance(record, kind)
+    ]
+
+
+def _held(h):
+    rc, result, prepared, calls = _run(h, HELD, fail=True)
+    assert (rc, result["status"], result["diagnostic"], prepared, calls) == (
+        1,
+        "hold",
+        FAILURE,
+        1,
+        0,
+    ), result
+    assert result["operation_model_calls_total"] == 0
+    assert result["check_conclusion"] == "action_required"
+    assert h.store.state == "RECONCILING" and h.store.token_cleared
+    h.store.calls.clear()
+    return _records(h, DurableHoldRecord)[0][1]
+
+
+def _assert_blocked(h, *, head=NEW, **kwargs):
+    before = deepcopy((h.pr.comments, h.pr.check_runs, h.pr.reviews))
+    generation = h.store.generation
+    rc, result, prepared, calls = _run(h, head, **kwargs)
+    assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+    assert result["model_calls_started"] == 0
+    assert h.store.generation == generation
+    assert all(route.endswith("/status") for route, _ in h.store.calls)
+    assert (h.pr.comments, h.pr.check_runs, h.pr.reviews) == before
+
+
+def _generation_four(h):
+    # Three settled but blocking reviews. Generations 2/3 carry earlier
+    # findings with a retained intent and final aggregate accounting.
+    send = h.pr.handle_app
+
+    def include_prior_claim(call):
+        body = (call.get("body") or {}).get("body", "")
+        if h.store.generation in (2, 3) and any(
+            isinstance(rec, UnresolvedResultRecord)
+            for rec in extract_v6_record_markers(body, strict=False)
+        ):
+            plan = _records(h, BatchPlanRecord)[-1][1]
+            claim = {
+                "kind": "packed-carried-finding-intent-v1",
+                "input_digest": plan.record_id.rsplit(":", 1)[1],
+                "plan_sha256": canonical_sha256(record_to_dict(plan)),
+                "deadline_ms": int(h.now * 1000) + 60000,
+                "remaining_calls": 1,
+                "remaining_output_bytes": 1024,
+            }
+            digest = canonical_sha256(claim)
+            h.pr.add_comment(
+                format_v6_record_comment(
+                    ReassessmentPartRecord(
+                        f"carried-finding-intent:{plan.operation_id}:{digest[:24]}",
+                        plan.operation_id,
+                        plan.pr_head_sha,
+                        digest,
+                        claim,
+                    )
+                )
+            )
+        return send(call)
+
+    with patch.object(h.pr, "handle_app", side_effect=include_prior_claim):
+        for sha in ("a", "5", "8"):
+            assert _run(h, sha * 40, blocking=True)[0] == 0
+    hold = _held(h)
+    assert hold.generation == 4
+    assert len(_records(h, ReassessmentPartRecord)) == 2
+    assert len(h.pr.comments) == 33
+    assert (
+        len(_records(h, WriteIntentRecord))
+        == len(_records(h, CompletionReceiptRecord))
+        == 7
+    )
+    return hold
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["missing_charge", "conflicting_charge", "renamed_claim", "distant_anchor"],
+)
+def test_earlier_carried_work_needs_a_bound_result_and_contiguous_owner(hosted, change):
+    h = hosted
+    _generation_four(h)
+    if change == "renamed_claim":
+        row, claim = _records(h, ReassessmentPartRecord)[-1]
+        row["body"] = format_v6_record_comment(
+            replace(claim, record_id=f"{claim.record_id}-other")
+        )
+    elif change == "distant_anchor":
+        row, first = _records(h, OwnerMarkerRecord)[0]
+        h.store.owner_comment_id = row["id"]
+        h.store.owner_record_sha256 = canonical_sha256(record_to_dict(first))
+    else:
+        row, result = _records(h, UnresolvedResultRecord)[-1]
+        tags = tuple(
+            t
+            for t in result.required_evidence_digests
+            if not t.startswith("v6:post_batch_provider_calls:")
+        )
+        if change == "conflicting_charge":
+            tags += ("v6:post_batch_provider_calls:0", "v6:post_batch_provider_calls:1")
+        row["body"] = format_v6_record_comment(
+            replace(result, required_evidence_digests=tags)
+        )
+    _assert_blocked(h)
+
+
+def test_inventory_failure_reconciles_confirmed_check_only_before_new_head_review(
+    hosted,
+):
+    h = hosted
+    hold = _generation_four(h)
+    # Retain nonzero post-batch costs from the two earlier carried reviews.
+    for row, result in _records(h, UnresolvedResultRecord)[1:]:
+        tags = tuple(
+            t
+            for t in result.required_evidence_digests
+            if not t.startswith("v6:post_batch_provider_calls:")
+        ) + ("v6:post_batch_provider_calls:1",)
+        row["body"] = format_v6_record_comment(
+            replace(result, required_evidence_digests=tags)
+        )
+    old_ledger = deepcopy(h.pr.comments)
+    old_checks = deepcopy(h.pr.check_runs)
+    h.store.analysis_run_by_head[HELD] = "previous-summary-only"
+    owner, intent, receipt = [
+        _records(h, kind)[-1][0]["id"]
+        for kind in (OwnerMarkerRecord, WriteIntentRecord, CompletionReceiptRecord)
+    ]
+    rc, result, prepared, calls = _run(h, NEW)
+    assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+    assert result["generation"] == 5
+    assert result["model_calls_started"] == result["operation_model_calls_total"] == 1
+    assert h.pr.comments[: len(old_ledger)] == old_ledger
+    assert h.pr.check_runs[: len(old_checks)] == old_checks
+    assert [r for r in h.pr.reviews if r["commit_id"] == HELD] == []
+    assert h.store.analysis_run_by_head == {HELD: "previous-summary-only"}
+    assert [r.provider_calls for _, r in _records(h, BatchOutputRecord)] == [1] * 4
+    writes = [(r, b) for r, b in h.store.calls if not r.endswith("/status")]
+    assert writes[0][0].endswith("/complete-reconcile")
+    assert writes[1][0].endswith("/acquire") and writes[1][1]["head_sha"] == NEW
+    evidence = writes[0][1]
+    assert evidence["reconciliation_outcome"] == "clean_receipts"
+    assert evidence["head_sha"] == HELD
+    assert evidence["reconciliation_evidence"] == {
+        "old_generation": 4,
+        "old_owner_comment_id": owner,
+        "intent_resolutions": [
+            {
+                "operation_id": f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:{HELD}:check",
+                "intent_comment_id": intent,
+                "receipt_comment_id": receipt,
+                "resolution": "receipt_present",
+            }
+        ],
+    }
+    # The historical marker remains. A subsequent review verifies the settled successor.
+    assert _run(h, "9" * 40)[0] == 0
+    assert _records(h, DurableHoldRecord)[0][1] == hold
+
+
+@pytest.mark.parametrize(
+    "head,trigger,remaining",
+    [
+        (HELD, "pull_request", False),
+        (HELD, "workflow_dispatch", False),
+        (HELD, "workflow_dispatch", True),
+        (NEW, "workflow_dispatch", False),
+        (HELD[:12] + "1" * 28, "pull_request", False),
+    ],
+)
+def test_same_head_rescan_remaining_and_operation_collision_stay_held(
+    hosted, head, trigger, remaining
+):
+    _held(hosted)
+    _assert_blocked(hosted, head=head, trigger=trigger, remaining=remaining)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "owner",
+        "intent",
+        "receipt",
+        "hold",
+        "native",
+        "duplicate_native",
+        "duplicate_hold",
+        "login",
+        "app",
+        "target",
+        "payload",
+        "receipt_epoch",
+        "receipt_effect",
+        "generation",
+        "evidence",
+        "order",
+        "slot_run",
+        "slot_epoch",
+        "slot_head",
+        "slot_workflow",
+        "success",
+        "summary",
+        "tag",
+        "old_review",
+        "dispatch",
+        "dangling_receipt",
+        "mixed_actor",
+        "bad_time",
+        "invalid_owner_anchor",
+        "charged",
+        "partial",
+        "other_hold",
+    ],
+)
+def test_incomplete_or_inconsistent_inventory_proof_cannot_write_or_infer(
+    hosted, change
+):
+    h = hosted
+    hold = _held(h)
+    row, owner, intent, receipt = h.pr.comments
+    check = h.pr.check_runs[0]
+    drop = {"hold": row, "owner": owner, "intent": intent, "receipt": receipt}
+    if change in drop:
+        h.pr.comments.remove(drop[change])
+    elif change == "native":
+        h.pr.check_runs.clear()
+    elif change == "duplicate_native":
+        h.pr.check_runs.append({**check, "id": 9876})
+    elif change == "duplicate_hold":
+        h.pr.add_comment(row["body"])
+    elif change == "login":
+        owner["user"]["type"] = "User"
+    elif change == "app":
+        intent["performed_via_github_app"]["id"] += 1
+    elif change in {"target", "payload", "generation"}:
+        attr = {
+            "target": "target_digest",
+            "payload": "payload_sha256",
+            "generation": "generation",
+        }[change]
+        value = 2 if change == "generation" else "0" * 64
+        intent["body"] = format_v6_record_comment(
+            replace(_records(h, WriteIntentRecord)[0][1], **{attr: value})
+        )
+    elif change in {"receipt_epoch", "receipt_effect"}:
+        attr = "writer_epoch" if change == "receipt_epoch" else "github_effect_id"
+        receipt["body"] = format_v6_record_comment(
+            replace(_records(h, CompletionReceiptRecord)[0][1], **{attr: 99})
+        )
+    elif change == "evidence":
+        row["body"] = format_v6_record_comment(
+            replace(hold, missing_evidence=("other",))
+        )
+    elif change == "order":
+        row["body"], owner["body"] = owner["body"], row["body"]
+    elif change == "slot_run":
+        h.store.owner_run_id = "111"
+    elif change == "slot_epoch":
+        h.store.lease_epoch += 1
+    elif change == "slot_head":
+        h.store.owner_head_sha = "1" * 40
+    elif change == "slot_workflow":
+        h.store.workflow_sha = "2" * 40
+    elif change == "success":
+        check["conclusion"] = "success"
+    elif change in {"summary", "tag"}:
+        check["output"]["summary" if change == "summary" else "text"] = "other"
+    elif change == "old_review":
+        h.pr.add_review("unexpected", commit_id=HELD)
+    elif change == "dangling_receipt":
+        h.pr.add_comment(
+            format_v6_record_comment(
+                replace(
+                    _records(h, CompletionReceiptRecord)[0][1],
+                    record_id="extra",
+                    operation_id="foreign",
+                    writer_epoch=12,
+                )
+            )
+        )
+    elif change == "mixed_actor":
+        receipt["user"]["id"] += 1
+    elif change == "bad_time":
+        row["body"] = format_v6_record_comment(
+            replace(hold, held_at="2025-11-29T01:33:19Z")
+        )
+    elif change == "invalid_owner_anchor":
+        h.store.owner_comment_id = intent["id"]
+    elif change == "dispatch":
+        h.pr.add_comment(
+            format_v6_record_comment(
+                BatchDispatchRecord(
+                    "dispatch",
+                    hold.operation_id,
+                    "batch",
+                    1,
+                    "a" * 64,
+                    "b" * 64,
+                    hold.generation,
+                )
+            )
+        )
+    elif change == "charged":
+        h.pr.add_comment(
+            format_v6_record_comment(
+                BatchAttemptRecord(
+                    "charged",
+                    hold.operation_id,
+                    "batch",
+                    1,
+                    "a" * 64,
+                    "failed",
+                    2,
+                    "provider_failed",
+                )
+            )
+        )
+    elif change == "partial":
+        h.pr.add_comment(
+            format_v6_record_comment(
+                ReassessmentPartRecord(
+                    "pending", hold.operation_id, HELD, "b" * 64, {"kind": "intent"}
+                )
+            )
+        )
+    else:
+        h.pr.add_comment(
+            format_v6_record_comment(
+                replace(
+                    hold, record_id="another", reason_code="ambiguous_write_outcome"
+                )
+            )
+        )
+    _assert_blocked(h)
+
+
+def test_idle_without_takeover_witness_cannot_restart_or_replace_a_check(hosted):
+    h = hosted
+    _held(h)
+    before = deepcopy((h.pr.comments, h.pr.check_runs, h.pr.reviews))
+    h.store.state = "IDLE"
+    h.store.reservation_id = None
+    rc, result, prepared, calls = _run(h, NEW)
+    assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+    assert (h.pr.comments, h.pr.check_runs, h.pr.reviews) == before
+
+
+def test_missing_earlier_dispatch_outcome_blocks_recovery(hosted):
+    h = hosted
+    assert _run(h, "a" * 40)[0] == 0
+    _held(h)
+    h.pr.comments.remove(_records(h, BatchOutputRecord)[0][0])
+    _assert_blocked(h)
+
+
+@pytest.mark.parametrize(
+    ("initial", "revocation"),
+    [("RECONCILING", "204"), ("DRAINING", "401_expired"), ("ACTIVE", "204")],
+)
+def test_inventory_drain_rechecks_the_cleared_slot_once(hosted, initial, revocation):
+    h = hosted
+    _held(h)
+    old = deepcopy(h.pr.comments)
+    h.store.state = initial
+    h.store.token_cleared = False
+    h.store.drain_revocation_outcome = revocation
+    h.store.predecessor_terminal = True
+    rc, result, prepared, calls = _run(h, NEW)
+    assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+    assert h.pr.comments[: len(old)] == old
+    paths = [path.rsplit("/", 1)[-1] for path, _ in h.store.calls]
+    assert paths[:4] == ["status", "drain", "status", "complete-reconcile"]
+    assert paths.count("drain") == 1
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["uncertain", "unavailable", "owner", "generation", "epoch", "state", "clearance"],
+)
+def test_drain_does_not_prove_identity_or_release_an_uncertain_writer(hosted, change):
+    h = hosted
+    _held(h)
+    before = deepcopy((h.pr.comments, h.pr.check_runs, h.pr.reviews))
+    h.store.token_cleared = False
+    h.store.drain_revocation_outcome = "uncertain" if change == "uncertain" else "204"
+    h.store.predecessor_terminal = True
+    status = h.coordinator.status
+
+    def observe(**kwargs):
+        slot = status(**kwargs)
+        if not slot.token_cleared:
+            return slot
+        if change == "unavailable":
+            raise V6CoordinatorError("status unavailable")
+        return replace(
+            slot,
+            **{
+                "owner": {"owner_run_id": "78299"},
+                "generation": {"generation": slot.generation + 1},
+                "epoch": {"lease_epoch": slot.lease_epoch + 1},
+                "state": {"state": "IDLE"},
+                "clearance": {"token_cleared": False},
+            }[change],
+        )
+
+    with patch.object(h.coordinator, "status", side_effect=observe) as reads:
+        rc, result, prepared, calls = _run(h, NEW)
+    assert reads.call_count == (1 if change == "uncertain" else 2)
+    assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+    assert before == (h.pr.comments, h.pr.check_runs, h.pr.reviews)
+    assert all(path.endswith(("/status", "/drain")) for path, _ in h.store.calls)
+
+
+@pytest.mark.parametrize("condition", ["lost_reply", "claimed_head"])
+def test_no_fresh_analysis_if_external_confirmation_is_lost(hosted, condition):
+    h = hosted
+    _held(h)
+    before = deepcopy((h.pr.comments, h.pr.check_runs, h.pr.reviews))
+    complete = h.coordinator.complete_reconcile
+
+    def settle(**kwargs):
+        reply = complete(**kwargs)
+        if condition == "lost_reply":
+            raise V6CoordinatorError(
+                "reply unavailable", diagnostic="v6_lease_reconciling"
+            )
+        return reply
+
+    def acquire(**kwargs):
+        # The coordinator rejects an existing analysis claim before granting a writer.
+        assert kwargs["head_sha"] in h.store.analysis_run_by_head
+        raise V6CoordinatorError(
+            "already started", diagnostic="v6_head_analysis_already_started"
+        )
+
+    if condition == "claimed_head":
+        h.store.analysis_run_by_head[NEW] = "earlier-analysis"
+    with (
+        patch.object(h.coordinator, "complete_reconcile", side_effect=settle),
+        patch.object(h.coordinator, "acquire", side_effect=acquire) as acquire_call,
+    ):
+        rc, result, prepared, calls = _run(h, NEW)
+    assert acquire_call.call_count == int(condition == "claimed_head")
+    assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+    assert h.store.state == "IDLE"
+    assert not any(path.endswith("/claim") for path, _ in h.store.calls)
+    # An IDLE slot alone is not evidence of an accepted transition.
+    rc, result, prepared, calls = _run(h, "7" * 40)
+    assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+    assert before == (h.pr.comments, h.pr.check_runs, h.pr.reviews)
+
+
+def test_repeated_successor_does_not_republish_or_repeat_analysis(hosted):
+    h = hosted
+    _held(h)
+    assert _run(h, NEW)[3] == 1
+    before = deepcopy((h.pr.reviews, h.pr.check_runs))
+    rc, result, _, calls = _run(h, NEW)
+    assert calls == 0
+    assert result["operation_model_calls_total"] == 1
+    assert before == (h.pr.reviews, h.pr.check_runs)
+    assert not any(r["commit_id"] == HELD for r in h.pr.reviews)
+
+
+def test_failed_gate_two_never_falls_back_to_analysis(hosted):
+    h = hosted
+    _held(h)
+    with patch.object(
+        h.store,
+        "_verify_pr_reconciliation_evidence",
+        return_value="v6_lease_reconciliation_evidence_invalid",
+    ) as gate:
+        rc, result, prepared, calls = _run(h, NEW)
+    assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+    gate.assert_called_once()
+    assert not any(path.endswith(("/claim", "/acquire")) for path, _ in h.store.calls)
+
+
+def test_event_must_still_bind_new_head_before_reconciliation(hosted):
+    h = hosted
+    _held(h)
+    read = h.pr.handle_wf
+
+    def changed(call):
+        response = read(call)
+        if f"/commits/{HELD}/check-runs" in call["path"]:
+            h.pull["head"]["sha"] = "8" * 40
+        return response
+
+    with patch.object(h.pr, "handle_wf", side_effect=changed):
+        _assert_blocked(h)
+
+
+def test_token_clearance_is_required_even_with_valid_records(hosted):
+    h = hosted
+    _held(h)
+    reconcile = V6RecoveryEngine.reconcile_takeover_read_only
+
+    def uncleared(engine, **kwargs):
+        kwargs["inventory_slot"] = replace(
+            kwargs["inventory_slot"], token_cleared=False
+        )
+        return reconcile(engine, **kwargs)
+
+    with patch.object(V6RecoveryEngine, "reconcile_takeover_read_only", new=uncleared):
+        _assert_blocked(h)
+
+
+@pytest.mark.parametrize(
+    "change", ["receipt", "hold", "native", "calls", "owner", "witness"]
+)
+def test_delivery_requires_unchanged_proof_even_after_coordinator_accepts(
+    hosted, change
+):
+    h = hosted
+    hold = _held(h)
+    original = V6RecoveryEngine.recover_and_publish
+
+    def after_gate(engine, request, **kwargs):
+        if change == "native":
+            h.pr.check_runs[0]["conclusion"] = "success"
+        elif change == "witness":
+            request = replace(request, recovered_inventory_hold="a" * 64)
+        elif change == "owner":
+            h.pr.comments[1]["user"]["type"] = "User"
+        elif change == "calls":
+            h.pr.add_comment(
+                format_v6_record_comment(
+                    BatchAttemptRecord(
+                        "late",
+                        hold.operation_id,
+                        "batch",
+                        1,
+                        "a" * 64,
+                        "failed",
+                        2,
+                        "provider_failed",
+                    )
+                )
+            )
+        else:
+            h.pr.comments.pop(0 if change == "hold" else -1)
+        return original(engine, request, **kwargs)
+
+    with patch.object(V6RecoveryEngine, "recover_and_publish", new=after_gate):
+        rc, result, prepared, calls = _run(h, NEW)
+    assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+    assert h.store.generation == 2
+    assert len(h.pr.check_runs) == 1 and not h.pr.reviews
+    assert len(_records(h, OwnerMarkerRecord)) == 1

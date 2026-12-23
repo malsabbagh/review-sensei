@@ -18,6 +18,16 @@ The core receives frozen scope,
 live evidence identities and role configuration. It derives the request
 key without an SDK, a GitHub token or a dependency on CodeSensei.
 
+## Interrupted inventory reads
+
+[ADR 0163](adr/0163-interrupted-inventory-recovery.md) proposes a narrow way to
+verify the previous writer when a blob read stopped before planning.
+The runner must account for earlier results, confirm the original
+action-required check and establish zero calls for the interrupted
+operation. A distinct review still needs the coordinator's attestation,
+a new lease and a fresh check of the same evidence. An ambiguous reply
+or earlier read-only summary supplies no authority to publish.
+
 ## v6 GitHub review inputs
 
 The batch plan partitions reviewable hunks and fragments into provider batches.
