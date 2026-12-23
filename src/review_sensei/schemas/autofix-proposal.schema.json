@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://reviewsensei.dev/schemas/v1/autofix-proposal.schema.json",
+  "title": "Private, authenticated repair preview",
+  "description": "Validate the MAC, frozen request, exact patch and verification receipt before use. This is never a publication grant.",
+  "$defs": {
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64}
+  },
+  "type": "object", "additionalProperties": false,
+  "required": ["body", "proposal_digest", "mac_sha256"],
+  "properties": {
+    "body": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema", "request", "result", "verification", "review_build_sha256", "code_build_sha256"],
+      "properties": {
+        "schema": {"const": "sensei.autofix-proposal/1"},
+        "request": {"$ref": "https://reviewsensei.dev/schemas/v1/autofix-request.schema.json"},
+        "result": {"$ref": "https://reviewsensei.dev/schemas/v1/autofix-result.schema.json", "properties": {"state": {"const": "proposal_ready"}}},
+        "verification": {"$ref": "https://reviewsensei.dev/schemas/v1/autofix-verification.schema.json", "properties": {"status": {"const": "verified"}}},
+        "review_build_sha256": {"$ref": "#/$defs/digest"},
+        "code_build_sha256": {"$ref": "#/$defs/digest"}
+      }
+    },
+    "proposal_digest": {"$ref": "#/$defs/digest"},
+    "mac_sha256": {"$ref": "#/$defs/digest"}
+  }
+}

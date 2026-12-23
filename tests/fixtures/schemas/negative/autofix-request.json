@@ -1,0 +1,40 @@
+{
+  "schema": "sensei.autofix-request/1",
+  "repository": "example/stock",
+  "repository_id": 101,
+  "pull_request": 42,
+  "head_repository_id": 101,
+  "head_ref": "fix/stock",
+  "base_sha": "1111111111111111111111111111111111111111",
+  "merge_base_sha": "1111111111111111111111111111111111111111",
+  "head_sha": "2222222222222222222222222222222222222222",
+  "tree_sha": "3333333333333333333333333333333333333333",
+  "review_id": 83,
+  "result_sha256": "d9fd9a3d81d750e6edc61aec66e7c4112f7af7c34ebe0a0d20189464ec9df135",
+  "finding_id": "bd1496cecb90d7d9c17ba0ad061874d9d371fa3b5b70673f55b0a2b01ea0f22d",
+  "evidence_sha256": "edecec53ab11f560816e75a17681eb83886beace01d7fb927d99707d3d031aac",
+  "diff_sha256": "8bea7e9c7834644aa94f23efa9e4c3bbb90570de5dffa3f547f6ba37e611fe53",
+  "actor_id": 99,
+  "source_kind": "cli",
+  "source_id": null,
+  "source_sha256": "409aabf8f2f7834415426237106ef8fff00777d0a7bd3ad095ec643c0809bdd8",
+  "policy_sha256": "17ad92e63c962393c0329c658937d16eccaea13036412a3d1d0a5b6b8f29d738",
+  "oracle_sha256": "cdb0cf25e67c6117f4fa2b2b2a4df315f7a1d41461b8bb4ac29ade91a48ec889",
+  "behavior": "Selling the final unit must leave zero units in stock.",
+  "files": [
+    {
+      "path": "src/stock.py",
+      "access": "write",
+      "mode": "100644",
+      "blob_sha": "4444444444444444444444444444444444444444"
+    }
+  ],
+  "provider": "codex",
+  "model": "synthetic-model",
+  "configuration_sha256": "0e57ae90f420d845c9bc973dea8fcbab9baa3809be286830eaca40dc94266a2c",
+  "effects": [
+    "publish"
+  ],
+  "operation_key": "a0b03dddf4e6111f950fad0d3ee55bda1ebd32d9b77463ce5979299afceb5777",
+  "expires_at": 2000000000
+}

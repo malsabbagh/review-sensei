@@ -1,0 +1,36 @@
+{
+  "schema": "sensei.autofix-verification/1",
+  "request_sha256": "ec5cf37b64ae06173f2e35636a59909c06bbe4846b1f846e5a190bc8aa4d9a1b",
+  "operation_key": "a0b03dddf4e6111f950fad0d3ee55bda1ebd32d9b77463ce5979299afceb5777",
+  "run_id": "af1887a6-6142-4c6e-9f75-e2584b52f111",
+  "patch_sha256": "522082ee85713e7d5e8488a752626c22ee34f08762c11ce712531c64b043fbbd",
+  "oracle_sha256": "cdb0cf25e67c6117f4fa2b2b2a4df315f7a1d41461b8bb4ac29ade91a48ec889",
+  "environment_sha256": "b086de7b32510701e873f3d4ae742917ca1cc1141ffe4a8387d604ef474ef9e4",
+  "head_sha": "2222222222222222222222222222222222222222",
+  "tree_sha": "5555555555555555555555555555555555555555",
+  "diff_sha256": "8bea7e9c7834644aa94f23efa9e4c3bbb90570de5dffa3f547f6ba37e611fe53",
+  "baseline": {
+    "expected": "failure",
+    "verdict": "failure",
+    "reason": "expected_failure",
+    "observation_sha256": "26c4f38e162a98454d54dcd80b8e01c962b52de3b4c965ccfe9d1a91ae7f1862"
+  },
+  "candidate": {
+    "expected": "pass",
+    "verdict": "pass",
+    "reason": "expected_behavior",
+    "observation_sha256": "e5396a5787cfb54f2f489fc64a419526b04056feae5dd1785217ec70f4dc8b18"
+  },
+  "candidate_files": [
+    {
+      "path": "src/stock.py",
+      "mode": "100644",
+      "blob_sha": "6666666666666666666666666666666666666666"
+    }
+  ],
+  "status": "verified",
+  "evidence": "matched",
+  "publication": true,
+  "independently_accepted": false,
+  "digest": "ff43d08ded0474d15ecfa4bb4ff8bc74da1210faff696d8774519df959be30b0"
+}

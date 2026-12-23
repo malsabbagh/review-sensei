@@ -1,5 +1,15 @@
 # Architecture
 
+## Optional PR repair exchange
+
+[ADR 0155](adr/0155-pr-autofix-exchange.md) proposes a direct,
+[versioned exchange](autofix-exchange.md) with standalone CodeSensei.
+Core owns closed documents and suggestion validation. A trusted adapter
+owns live evidence, permission checks and the private seal. Code owns
+the keyed operation and independent candidate materialization. Neither
+a proposal nor a verification result can authorize a branch update or
+native review. Ordinary review needs no coding runtime.
+
 ## v6 GitHub review inputs
 
 The batch plan partitions reviewable hunks and fragments into provider batches.

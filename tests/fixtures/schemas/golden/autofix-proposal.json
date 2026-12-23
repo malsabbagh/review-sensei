@@ -1,0 +1,110 @@
+{
+  "body": {
+    "code_build_sha256": "4a1933b06cf695fcff4acaba1fdbaa7f10ce109d3c7f57bbf62f6bb572658de8",
+    "request": {
+      "actor_id": 99,
+      "base_sha": "1111111111111111111111111111111111111111",
+      "behavior": "Selling the final unit must leave zero units in stock.",
+      "configuration_sha256": "0e57ae90f420d845c9bc973dea8fcbab9baa3809be286830eaca40dc94266a2c",
+      "diff_sha256": "8bea7e9c7834644aa94f23efa9e4c3bbb90570de5dffa3f547f6ba37e611fe53",
+      "effects": [
+        "propose"
+      ],
+      "evidence_sha256": "edecec53ab11f560816e75a17681eb83886beace01d7fb927d99707d3d031aac",
+      "expires_at": 2000000000,
+      "files": [
+        {
+          "access": "write",
+          "blob_sha": "4444444444444444444444444444444444444444",
+          "mode": "100644",
+          "path": "src/stock.py"
+        }
+      ],
+      "finding_id": "bd1496cecb90d7d9c17ba0ad061874d9d371fa3b5b70673f55b0a2b01ea0f22d",
+      "head_ref": "fix/stock",
+      "head_repository_id": 101,
+      "head_sha": "2222222222222222222222222222222222222222",
+      "merge_base_sha": "1111111111111111111111111111111111111111",
+      "model": "synthetic-model",
+      "operation_key": "a0b03dddf4e6111f950fad0d3ee55bda1ebd32d9b77463ce5979299afceb5777",
+      "oracle_sha256": "cdb0cf25e67c6117f4fa2b2b2a4df315f7a1d41461b8bb4ac29ade91a48ec889",
+      "policy_sha256": "17ad92e63c962393c0329c658937d16eccaea13036412a3d1d0a5b6b8f29d738",
+      "provider": "codex",
+      "pull_request": 42,
+      "repository": "example/stock",
+      "repository_id": 101,
+      "result_sha256": "d9fd9a3d81d750e6edc61aec66e7c4112f7af7c34ebe0a0d20189464ec9df135",
+      "review_id": 83,
+      "schema": "sensei.autofix-request/1",
+      "source_id": null,
+      "source_kind": "cli",
+      "source_sha256": "409aabf8f2f7834415426237106ef8fff00777d0a7bd3ad095ec643c0809bdd8",
+      "tree_sha": "3333333333333333333333333333333333333333"
+    },
+    "result": {
+      "configuration_sha256": "0e57ae90f420d845c9bc973dea8fcbab9baa3809be286830eaca40dc94266a2c",
+      "operation_key": "a0b03dddf4e6111f950fad0d3ee55bda1ebd32d9b77463ce5979299afceb5777",
+      "patch_sha256": "522082ee85713e7d5e8488a752626c22ee34f08762c11ce712531c64b043fbbd",
+      "plan_sha256": "dbf9868785714c2519824d5a01bea297a3ef16fa141bec86a4caff8320cdbc4c",
+      "proposal_sha256": "4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+      "provenance": {
+        "backend": "native-chatgpt",
+        "controller_submissions": 1,
+        "effective_effort": null,
+        "effort": "high",
+        "input_tokens": null,
+        "model": "synthetic-model",
+        "output_tokens": null,
+        "owned_descendant_cessation": "unknown",
+        "provider": "codex",
+        "reported_model": null,
+        "version": "0.1.0a1"
+      },
+      "reason": null,
+      "request_sha256": "ec5cf37b64ae06173f2e35636a59909c06bbe4846b1f846e5a190bc8aa4d9a1b",
+      "run_id": "af1887a6-6142-4c6e-9f75-e2584b52f111",
+      "schema": "sensei.autofix-result/1",
+      "state": "proposal_ready"
+    },
+    "review_build_sha256": "fe82cb229e29dfc87a309c8d1679ff9f58be239c8e6f3ff52bc431efb3709b6b",
+    "schema": "sensei.autofix-proposal/1",
+    "verification": {
+      "baseline": {
+        "expected": "failure",
+        "observation_sha256": "26c4f38e162a98454d54dcd80b8e01c962b52de3b4c965ccfe9d1a91ae7f1862",
+        "reason": "expected_failure",
+        "verdict": "failure"
+      },
+      "candidate": {
+        "expected": "pass",
+        "observation_sha256": "e5396a5787cfb54f2f489fc64a419526b04056feae5dd1785217ec70f4dc8b18",
+        "reason": "expected_behavior",
+        "verdict": "pass"
+      },
+      "candidate_files": [
+        {
+          "blob_sha": "6666666666666666666666666666666666666666",
+          "mode": "100644",
+          "path": "src/stock.py"
+        }
+      ],
+      "diff_sha256": "8bea7e9c7834644aa94f23efa9e4c3bbb90570de5dffa3f547f6ba37e611fe53",
+      "digest": "ff43d08ded0474d15ecfa4bb4ff8bc74da1210faff696d8774519df959be30b0",
+      "environment_sha256": "b086de7b32510701e873f3d4ae742917ca1cc1141ffe4a8387d604ef474ef9e4",
+      "evidence": "matched",
+      "head_sha": "2222222222222222222222222222222222222222",
+      "independently_accepted": false,
+      "operation_key": "a0b03dddf4e6111f950fad0d3ee55bda1ebd32d9b77463ce5979299afceb5777",
+      "oracle_sha256": "cdb0cf25e67c6117f4fa2b2b2a4df315f7a1d41461b8bb4ac29ade91a48ec889",
+      "patch_sha256": "522082ee85713e7d5e8488a752626c22ee34f08762c11ce712531c64b043fbbd",
+      "publication": null,
+      "request_sha256": "ec5cf37b64ae06173f2e35636a59909c06bbe4846b1f846e5a190bc8aa4d9a1b",
+      "run_id": "af1887a6-6142-4c6e-9f75-e2584b52f111",
+      "schema": "sensei.autofix-verification/1",
+      "status": "verified",
+      "tree_sha": "5555555555555555555555555555555555555555"
+    }
+  },
+  "mac_sha256": "30bb9218376dda229e91c4b1031c41069ca636cef95a668ab8a2df921b4994a9",
+  "proposal_digest": "d73ece829bb38b7051d255c86bad4da634f132447ebd01e0215bb5d8c14a9f2e"
+}

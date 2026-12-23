@@ -31,6 +31,10 @@ from review_sensei.session import (
 
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA_NAMES = (
+    "autofix-request",
+    "autofix-result",
+    "autofix-verification",
+    "autofix-proposal",
     "eligibility-v5",
     "conversation-reply",
     "review-result",

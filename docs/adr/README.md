@@ -11,6 +11,7 @@ Process: `docs/process/adr-process.md`
 
 | ADR | Status | Decision | Related issue | Notes |
 | --- | --- | --- | --- | --- |
+| [0155](0155-pr-autofix-exchange.md) | Proposed | Bind a private repair preview to one independently verified finding | [#815](https://github.com/malsabbagh/review-sensei/issues/815) | Direct CodeSensei CLI exchange, disabled by default, separate publication authority |
 | [0154](0154-maintainer-triggered-fork-pr-reviews.md) | Proposed | Permit maintainer-triggered v6 fork PR reviews on the default branch | Hosted v6 fork PRs | No `pull_request_target`, no head execution, live maintainer auth, fork base/deleted forks rejected |
 | [0153](0153-recover-verified-publication.md) | Proposed | Recover a demonstrably identical staged review under a newly fenced continuation | Hosted v6 publication | No funding, duplicate native write, or transfer of approval |
 | [0152](0152-review-protocol.md) | Proposed | Bind Review projections to original native evidence | [#681](https://github.com/malsabbagh/review-sensei/issues/681) | Offline catalog and trust boundaries; no live settlement |
