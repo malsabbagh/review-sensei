@@ -64,7 +64,7 @@ github:
 | --- | --- | --- | --- |
 | `advisory` | Published | Neutral check run; never blocks or auto-approves | Initial team rollout and signal tuning |
 | `blocking` | Published | Enforces via the `ReviewSensei` check run; never auto-approves | Teams requiring human approval alongside automated defect gating |
-| `auto-approve` (default when `writes: true`) | Published | Approves clean, fully covered heads; submits `REQUEST_CHANGES` on required fixes; withholds on partial coverage | High-velocity repos with strict deterministic coverage rules |
+| `auto-approve` (default) | Published | Enforces via the `ReviewSensei` check run; approves clean, fully covered heads and withholds approval on partial coverage or unresolved findings | High-velocity repos with strict deterministic coverage rules |
 
 ### Step 3: Advanced Capabilities (Opt-In)
 

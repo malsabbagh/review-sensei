@@ -1691,37 +1691,59 @@ class DoctorPlanCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
         self.assertTrue(args.as_json)
 
     def test_doctor_cli_renders_json_and_exit_code(self):
-        stdout = io.StringIO()
-        with redirect_stderr(io.StringIO()):
-            with patch("sys.stdout", stdout):
-                status = main(["doctor", "--json"])
-        self.assertEqual(status, 0)
-        payload = json.loads(stdout.getvalue())
-        self.assertEqual(payload["schema_version"], "v1")
-        self.assertIn("checks", payload)
-        self.assertEqual(payload["status"], "pass")
-        self.assertNotIn(
-            "automation-admission",
-            {check["name"] for check in payload["checks"]},
-        )
-        self.assertEqual(payload["review_convergence"]["mode"], "merge-focused")
-        self.assertEqual(payload["review_convergence"]["enforcement"], "publication")
-        for flag in ("--session", "--ci"):
-            with self.subTest(flag=flag):
-                session_stdout = io.StringIO()
-                with redirect_stderr(io.StringIO()):
-                    with patch("sys.stdout", session_stdout):
-                        session_status = main(["doctor", flag, "--json"])
-                self.assertEqual(session_status, 2)
-                session_payload = json.loads(session_stdout.getvalue())
-                self.assertEqual(session_payload["status"], "action")
-                self.assertIn(
-                    ("automation-admission", "action"),
-                    {
-                        (check["name"], check["status"])
-                        for check in session_payload["checks"]
-                    },
-                )
+        with patch.dict("os.environ", {}, clear=True):
+            stdout = io.StringIO()
+            with redirect_stderr(io.StringIO()):
+                with patch("sys.stdout", stdout):
+                    status = main(["doctor", "--json"])
+            self.assertEqual(status, 0)
+            payload = json.loads(stdout.getvalue())
+            self.assertEqual(payload["schema_version"], "v1")
+            self.assertIn("checks", payload)
+            self.assertEqual(payload["status"], "pass")
+            self.assertNotIn(
+                "automation-admission",
+                {check["name"] for check in payload["checks"]},
+            )
+            self.assertEqual(payload["review_convergence"]["mode"], "merge-focused")
+            self.assertEqual(
+                payload["review_convergence"]["enforcement"], "publication"
+            )
+            for flag in ("--session", "--ci"):
+                with self.subTest(flag=flag):
+                    session_stdout = io.StringIO()
+                    with redirect_stderr(io.StringIO()):
+                        with patch("sys.stdout", session_stdout):
+                            session_status = main(["doctor", flag, "--json"])
+                    self.assertEqual(session_status, 2)
+                    session_payload = json.loads(session_stdout.getvalue())
+                    self.assertEqual(session_payload["status"], "action")
+                    self.assertIn(
+                        ("automation-admission", "action"),
+                        {
+                            (check["name"], check["status"])
+                            for check in session_payload["checks"]
+                        },
+                    )
+        with (
+            tempfile.TemporaryDirectory() as ledger_dir,
+            patch.dict(
+                "os.environ",
+                {"REVIEWSENSEI_SESSION_LEDGER": ledger_dir},
+                clear=True,
+            ),
+        ):
+            env_stdout = io.StringIO()
+            with redirect_stderr(io.StringIO()):
+                with patch("sys.stdout", env_stdout):
+                    env_status = main(["doctor", "--json"])
+            self.assertEqual(env_status, 2)
+            env_payload = json.loads(env_stdout.getvalue())
+            self.assertEqual(env_payload["status"], "action")
+            self.assertIn(
+                ("automation-admission", "action"),
+                {(check["name"], check["status"]) for check in env_payload["checks"]},
+            )
 
     def test_doctor_cli_network_flag_reports_unreachable_endpoint(self):
         stdout = io.StringIO()

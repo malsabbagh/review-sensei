@@ -255,9 +255,9 @@ github:
                 <td>Teams requiring human approval alongside automated defect gating</td>
               </tr>
               <tr>
-                <td><code>auto-approve</code> (default when <code>writes: true</code>)</td>
+                <td><code>auto-approve</code> (default)</td>
                 <td>Published</td>
-                <td>Approves clean, fully covered heads; submits <code>REQUEST_CHANGES</code> on required fixes; withholds on partial coverage</td>
+                <td>Enforces via the <code>ReviewSensei</code> check run; approves clean, fully covered heads and withholds approval on partial coverage or unresolved findings</td>
                 <td>High-velocity repos with strict deterministic coverage rules</td>
               </tr>
             </tbody>
@@ -347,7 +347,7 @@ review-sensei plan --diff pr.patch --json</pre>
           <tr>
             <td><code>github.reviews</code></td>
             <td class="opt">auto-approve</td>
-            <td>Selects <code>advisory</code> (neutral check), <code>blocking</code> (check-run enforcement, no auto-approve), or <code>auto-approve</code> (approves clean fully covered heads; <code>REQUEST_CHANGES</code> on required fixes).</td>
+            <td>Selects <code>advisory</code> (neutral check), <code>blocking</code> (check-run enforcement, no auto-approve), or <code>auto-approve</code> (default; enforces via the check run, approves clean fully covered heads, and withholds approval on partial coverage or unresolved findings).</td>
           </tr>
           <tr>
             <td><code>github.mentions</code></td>

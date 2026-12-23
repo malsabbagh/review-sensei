@@ -2,7 +2,7 @@ import json
 import shutil
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import chdir, redirect_stdout
 from io import StringIO
 from itertools import repeat
 from pathlib import Path
@@ -44,21 +44,29 @@ DIFF = """diff --git a/src/app.py b/src/app.py
 
 class DiagnosticsTests(unittest.TestCase):
     def test_doctor_is_bounded_and_reports_unknown_network(self):
-        report = run_doctor()
-        self.assertEqual(report["schema_version"], "v1")
-        self.assertEqual(report["status"], "pass")
-        self.assertTrue(
-            any(
-                check["name"] == "network" and check["status"] == "unknown"
-                for check in report["checks"]
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            chdir(temporary),
+            patch.dict("os.environ", {}, clear=True),
+        ):
+            report = run_doctor()
+            self.assertEqual(report["schema_version"], "v1")
+            self.assertEqual(report["status"], "pass")
+            self.assertTrue(
+                any(
+                    check["name"] == "network" and check["status"] == "unknown"
+                    for check in report["checks"]
+                )
             )
-        )
-        session_report = run_doctor(include_session=True)
-        self.assertEqual(session_report["status"], "action")
-        self.assertIn(
-            ("automation-admission", "action"),
-            {(check["name"], check["status"]) for check in session_report["checks"]},
-        )
+            session_report = run_doctor(include_session=True)
+            self.assertEqual(session_report["status"], "action")
+            self.assertIn(
+                ("automation-admission", "action"),
+                {
+                    (check["name"], check["status"])
+                    for check in session_report["checks"]
+                },
+            )
 
     def test_doctor_reports_the_expected_check_identity_and_producer(self):
         report = with_github_checks(run_doctor())
@@ -191,37 +199,43 @@ class DiagnosticsTests(unittest.TestCase):
                 source_root / "default_stages" / "01-default-review.json",
                 stages_dir / "01-default-review.json",
             )
-            report = run_doctor(
-                stages_dir=stages_dir,
-                categories_dir=categories_dir,
-                context_root=context_dir,
-            )
-            self.assertEqual(report["status"], "pass")
-            self.assertTrue(
-                all(
-                    check["status"] == "pass"
-                    for check in report["checks"]
-                    if check["name"] in {"stages", "categories", "context"}
+            with chdir(root), patch.dict("os.environ", {}, clear=True):
+                report = run_doctor(
+                    stages_dir=stages_dir,
+                    categories_dir=categories_dir,
+                    context_root=context_dir,
                 )
-            )
-            (categories_dir / "broken.json").write_text("{}", encoding="utf-8")
-            broken = run_doctor(categories_dir=categories_dir)
-            category_check = next(
-                check for check in broken["checks"] if check["name"] == "categories"
-            )
-            self.assertEqual(category_check["status"], "action")
-            with patch("review_sensei.diagnostics.load_stages_from_dir") as load_stages:
-                skipped = run_doctor(
-                    stages_dir=stages_dir, categories_dir=categories_dir
+                self.assertEqual(report["status"], "pass")
+                self.assertTrue(
+                    all(
+                        check["status"] == "pass"
+                        for check in report["checks"]
+                        if check["name"] in {"stages", "categories", "context"}
+                    )
                 )
-            self.assertTrue(
-                all(call.args[0] != stages_dir for call in load_stages.call_args_list)
-            )
-            stages_check = next(
-                check for check in skipped["checks"] if check["name"] == "stages"
-            )
-            self.assertEqual(stages_check["status"], "action")
-            self.assertIn("categories configuration failed", stages_check["detail"])
+                (categories_dir / "broken.json").write_text("{}", encoding="utf-8")
+                broken = run_doctor(categories_dir=categories_dir)
+                category_check = next(
+                    check for check in broken["checks"] if check["name"] == "categories"
+                )
+                self.assertEqual(category_check["status"], "action")
+                with patch(
+                    "review_sensei.diagnostics.load_stages_from_dir"
+                ) as load_stages:
+                    skipped = run_doctor(
+                        stages_dir=stages_dir, categories_dir=categories_dir
+                    )
+                self.assertTrue(
+                    all(
+                        call.args[0] != stages_dir
+                        for call in load_stages.call_args_list
+                    )
+                )
+                stages_check = next(
+                    check for check in skipped["checks"] if check["name"] == "stages"
+                )
+                self.assertEqual(stages_check["status"], "action")
+                self.assertIn("categories configuration failed", stages_check["detail"])
 
     def test_plan_rejects_invalid_identity_and_provider_inputs(self):
         with self.assertRaises(ReviewInputError):
@@ -492,13 +506,18 @@ class DiagnosticProbeTests(unittest.TestCase):
                 ),
             }
         )
-        report = run_doctor(
-            include_network=True,
-            opener=opener,
-            model="qwen3.5:4b",
-            provider_mode="local",
-            base_url="http://127.0.0.1:11434/api",
-        )
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            chdir(temporary),
+            patch.dict("os.environ", {}, clear=True),
+        ):
+            report = run_doctor(
+                include_network=True,
+                opener=opener,
+                model="qwen3.5:4b",
+                provider_mode="local",
+                base_url="http://127.0.0.1:11434/api",
+            )
         self.assertEqual(report["status"], "pass")
         names = {check["name"] for check in report["checks"]}
         self.assertIn("endpoint", names)
