@@ -176,12 +176,27 @@ def test_an_uncertain_implementation_is_read_and_never_resubmitted(box):
     assert not box.calls
 
 
-def test_lost_publication_reply_cannot_repeat_the_send(box):
+def test_lost_publication_reply_cannot_repeat_the_send(box, monkeypatch, capsys):
     prepare(box)
     box.lose = True
     with pytest.raises(ReviewInputError):
         handle_direct(box.root, box.command)
     private.create(box.root / "delegation/disabled", b"")
+    marker = box.root / ".publication-attempt"
+    witness = private.read(marker)
+    calls = list(box.ledger.calls)
+    for module in (
+        "review_sensei.autofix.delegation",
+        "review_sensei_github.autofix_delegation_control",
+    ):
+        with monkeypatch.context() as missing:
+            missing.setitem(sys.modules, module, None)
+            report = invoke(capsys, box.observe, status=2)
+        assert report["state"] == "held"
+        assert report["reason"] == "autofix_delegation_control_unavailable"
+        assert box.calls == ["apply"] and box.ledger.calls == calls
+        assert private.read(marker) == witness
+        assert not (box.root / "publication/result.json").exists()
     assert handle_direct(box.root, box.command).commit_sha == peer.COMMIT
     assert box.calls == ["apply", "read"]
     assert box.ledger.effects.count("propose") == 1

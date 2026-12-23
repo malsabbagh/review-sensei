@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import asdict
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 from review_sensei.autofix import private
@@ -24,11 +25,12 @@ def observe_attempt(attempt: Attempt) -> Document:
     """Reuse the authenticated role of a previous send, even after disablement."""
     owner = load_publisher(attempt.root, read_only=True)
     if attempt.authorization["body"]["schema"] == "sensei.autofix-publish-delegated/1":
-        from functools import partial
+        try:
+            from review_sensei.autofix.delegation import invoke_delegated
 
-        from review_sensei.autofix.delegation import invoke_delegated
-
-        from .autofix_delegation_control import load_delegation
+            from .autofix_delegation_control import load_delegation
+        except (ImportError, AttributeError):
+            refuse("delegation_control_unavailable")
 
         policy = load_delegation(attempt.root, enrollment=owner, read_only=True)
         return publish(
