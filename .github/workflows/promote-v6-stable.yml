@@ -1,38 +1,49 @@
 name: Release Marshal / promote published v6-stable
 
-# Publication is not a tag-write authorization. Keep this separate from both
-# workflow_run preflight and the independent, source-built numeric channel.
+# Runs automatically after either Python publisher completes or via owner
+# dispatch. Canary driving, preflight verification, signed tag promotion, and
+# post-promotion smoke stay isolated in separate jobs and App scopes.
 on:
+  workflow_run:
+    workflows: ["Release", "Release review-sensei-github"]
+    types: [completed]
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Immutable signed core tag (vX.Y.Z)
+        description: Optional immutable signed core tag (defaults to latest pair)
         type: string
-        required: true
+        default: ""
+        required: false
       source_sha:
-        description: Exact Marshal preparation commit shared by both releases
+        description: Optional exact Marshal preparation commit (defaults to latest pair)
         type: string
-        required: true
+        default: ""
+        required: false
       old_stable_object:
-        description: Signed v6-stable tag object SHA, or absent for first publication only
+        description: Optional signed v6-stable tag object SHA or absent (defaults to live ref)
         type: string
-        required: true
+        default: ""
+        required: false
       clean_pr:
-        description: Clean canary PR number
+        description: Optional clean canary PR number (defaults to unique open clean fixture PR)
         type: string
-        required: true
+        default: ""
+        required: false
       clean_run:
-        description: Its pre-promotion pull request run ID
+        description: Optional pre-promotion clean run ID (leave blank to drive canary automatically)
         type: string
-        required: true
+        default: ""
+        required: false
       required_pr:
-        description: Required-fix canary PR number
+        description: Optional required-fix canary PR number (defaults to unique open required-fix fixture PR)
         type: string
-        required: true
+        default: ""
+        required: false
       required_run:
-        description: Its pre-promotion pull request run ID
+        description: Optional pre-promotion required-fix run ID (leave blank to drive canary automatically)
         type: string
-        required: true
+        default: ""
+        required: false
       promote:
         description: Sign and move only v6-stable after the live gates, then require fresh smoke
         type: boolean
@@ -49,21 +60,112 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RELEASE_TAG: ${{ inputs.release_tag }}
-  RELEASE_SOURCE: ${{ inputs.source_sha }}
-  OLD_STABLE_OBJECT: ${{ inputs.old_stable_object }}
-  CLEAN_PR: ${{ inputs.clean_pr }}
-  CLEAN_RUN: ${{ inputs.clean_run }}
-  REQUIRED_PR: ${{ inputs.required_pr }}
-  REQUIRED_RUN: ${{ inputs.required_run }}
   GIT_TERMINAL_PROMPT: "0"
 
 jobs:
-  preflight:
+  resolve:
     if: >-
       github.repository == 'malsabbagh/review-sensei' && github.repository_id == '1336322077' &&
       github.ref == 'refs/heads/main' && github.run_attempt == '1' &&
-      github.actor == 'malsabbagh' && github.triggering_actor == 'malsabbagh'
+      ((github.event_name == 'workflow_dispatch' &&
+        github.actor == 'malsabbagh' && github.triggering_actor == 'malsabbagh') ||
+       (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        (github.event.workflow_run.path == '.github/workflows/release.yml' ||
+         github.event.workflow_run.path == '.github/workflows/release-github.yml')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      eligible: ${{ steps.resolve.outputs.eligible }}
+      drive_canary: ${{ steps.resolve.outputs.drive_canary }}
+      should_promote: ${{ steps.resolve.outputs.should_promote }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      source_sha: ${{ steps.resolve.outputs.source_sha }}
+      old_stable_object: ${{ steps.resolve.outputs.old_stable_object }}
+      clean_pr: ${{ steps.resolve.outputs.clean_pr }}
+      required_pr: ${{ steps.resolve.outputs.required_pr }}
+      clean_run: ${{ steps.resolve.outputs.clean_run }}
+      required_run: ${{ steps.resolve.outputs.required_run }}
+      reason: ${{ steps.resolve.outputs.reason }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Resolve paired release and canary mode
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_SOURCE: ${{ inputs.source_sha }}
+          OLD_STABLE_OBJECT: ${{ inputs.old_stable_object }}
+          CLEAN_PR: ${{ inputs.clean_pr }}
+          CLEAN_RUN: ${{ inputs.clean_run }}
+          REQUIRED_PR: ${{ inputs.required_pr }}
+          REQUIRED_RUN: ${{ inputs.required_run }}
+          PROMOTE: ${{ inputs.promote }}
+          V6_STABLE_AUTO_PROMOTION: ${{ vars.V6_STABLE_AUTO_PROMOTION }}
+        run: python "${{ github.workspace }}/scripts/promote_v6_stable.py" resolve
+
+  canary-pre:
+    needs: resolve
+    if: >-
+      needs.resolve.result == 'success' &&
+      needs.resolve.outputs.eligible == 'true' &&
+      needs.resolve.outputs.drive_canary == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: stable-canary-driver
+    outputs:
+      clean_run: ${{ steps.drive.outputs.clean_run }}
+      required_run: ${{ steps.drive.outputs.required_run }}
+    steps:
+      # Only the isolated canary-repo App token is available in this job.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Mint canary-repository-only App token
+        id: canary-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.STABLE_CANARY_APP_CLIENT_ID || vars.STABLE_CANARY_APP_ID }}
+          private-key: ${{ secrets.STABLE_CANARY_APP_PRIVATE_KEY }}
+          owner: malsabbagh
+          repositories: review-sensei-stable-canary
+          permission-contents: write
+          permission-workflows: write
+          permission-pull-requests: write
+          permission-actions: read
+          permission-metadata: read
+          skip-token-revoke: false
+      - name: Switch canary caller to release tag and wait for both PR runs
+        id: drive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STABLE_CANARY_TOKEN: ${{ steps.canary-token.outputs.token }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          RELEASE_SOURCE: ${{ needs.resolve.outputs.source_sha }}
+          CLEAN_PR: ${{ needs.resolve.outputs.clean_pr }}
+          REQUIRED_PR: ${{ needs.resolve.outputs.required_pr }}
+        run: python "${{ github.workspace }}/scripts/drive_v6_stable_canary.py" pre-promotion
+
+  preflight:
+    needs: [resolve, canary-pre]
+    if: >-
+      always() && !cancelled() &&
+      needs.resolve.result == 'success' &&
+      needs.resolve.outputs.eligible == 'true' &&
+      (needs.resolve.outputs.drive_canary != 'true' || needs.canary-pre.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
@@ -86,6 +188,13 @@ jobs:
         id: gate
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          RELEASE_SOURCE: ${{ needs.resolve.outputs.source_sha }}
+          OLD_STABLE_OBJECT: ${{ needs.resolve.outputs.old_stable_object }}
+          CLEAN_PR: ${{ needs.resolve.outputs.clean_pr }}
+          REQUIRED_PR: ${{ needs.resolve.outputs.required_pr }}
+          CLEAN_RUN: ${{ needs.canary-pre.outputs.clean_run || needs.resolve.outputs.clean_run }}
+          REQUIRED_RUN: ${{ needs.canary-pre.outputs.required_run || needs.resolve.outputs.required_run }}
         run: python "${{ github.workspace }}/scripts/promote_v6_stable.py" preflight
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -97,12 +206,23 @@ jobs:
           retention-days: 30
 
   sign:
-    needs: preflight
+    needs: [resolve, canary-pre, preflight]
     if: >-
-      inputs.promote && needs.preflight.result == 'success' && needs.preflight.outputs.admission != '' &&
-      needs.preflight.outputs.pair != '' && github.repository == 'malsabbagh/review-sensei' &&
-      github.repository_id == '1336322077' && github.ref == 'refs/heads/main' &&
-      github.run_attempt == '1' && github.actor == 'malsabbagh' && github.triggering_actor == 'malsabbagh'
+      always() && !cancelled() &&
+      needs.resolve.result == 'success' &&
+      needs.resolve.outputs.eligible == 'true' &&
+      needs.resolve.outputs.should_promote == 'true' &&
+      (needs.resolve.outputs.drive_canary != 'true' || needs.canary-pre.result == 'success') &&
+      needs.preflight.result == 'success' &&
+      needs.preflight.outputs.admission != '' &&
+      needs.preflight.outputs.pair != '' &&
+      github.repository == 'malsabbagh/review-sensei' &&
+      github.repository_id == '1336322077' &&
+      github.ref == 'refs/heads/main' &&
+      github.run_attempt == '1' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.promote &&
+        github.actor == 'malsabbagh' && github.triggering_actor == 'malsabbagh') ||
+       (github.event_name == 'workflow_run' && vars.V6_STABLE_AUTO_PROMOTION == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: release-docs-main
@@ -146,12 +266,70 @@ jobs:
           RELEASE_SIGNING_PASSPHRASE: ${{ secrets.RELEASE_SIGNING_PASSPHRASE }}
           RELEASE_SIGNING_FINGERPRINT: ${{ vars.RELEASE_SIGNING_FINGERPRINT }}
           RELEASE_SIGNING_EMAIL: ${{ vars.RELEASE_SIGNING_EMAIL }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          RELEASE_SOURCE: ${{ needs.resolve.outputs.source_sha }}
+          OLD_STABLE_OBJECT: ${{ needs.resolve.outputs.old_stable_object }}
+          CLEAN_PR: ${{ needs.resolve.outputs.clean_pr }}
+          REQUIRED_PR: ${{ needs.resolve.outputs.required_pr }}
+          CLEAN_RUN: ${{ needs.canary-pre.outputs.clean_run || needs.resolve.outputs.clean_run }}
+          REQUIRED_RUN: ${{ needs.canary-pre.outputs.required_run || needs.resolve.outputs.required_run }}
           ADMISSION: ${{ needs.preflight.outputs.admission }}
-          PROMOTE: ${{ inputs.promote }}
+          PROMOTE: ${{ needs.resolve.outputs.should_promote }}
         run: python scripts/promote_v6_stable.py promote
 
+  canary-post:
+    needs: [resolve, preflight, sign]
+    if: >-
+      needs.resolve.outputs.drive_canary == 'true' &&
+      needs.sign.result == 'success' &&
+      needs.sign.outputs.object != '' &&
+      needs.sign.outputs.confirmed != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: stable-canary-driver
+    steps:
+      # Only the isolated canary-repo App token is available in this job.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Mint canary-repository-only App token
+        id: canary-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.STABLE_CANARY_APP_CLIENT_ID || vars.STABLE_CANARY_APP_ID }}
+          private-key: ${{ secrets.STABLE_CANARY_APP_PRIVATE_KEY }}
+          owner: malsabbagh
+          repositories: review-sensei-stable-canary
+          permission-contents: write
+          permission-workflows: write
+          permission-pull-requests: write
+          permission-actions: read
+          permission-metadata: read
+          skip-token-revoke: false
+      - name: Switch canary caller back to v6-stable and refresh both PRs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STABLE_CANARY_TOKEN: ${{ steps.canary-token.outputs.token }}
+          RELEASE_SOURCE: ${{ needs.resolve.outputs.source_sha }}
+          CLEAN_PR: ${{ needs.resolve.outputs.clean_pr }}
+          REQUIRED_PR: ${{ needs.resolve.outputs.required_pr }}
+          STABLE_OBJECT: ${{ needs.sign.outputs.object }}
+          CONFIRMED: ${{ needs.sign.outputs.confirmed }}
+        run: python "${{ github.workspace }}/scripts/drive_v6_stable_canary.py" post-promotion
+
   smoke:
-    needs: [preflight, sign]
+    needs: [resolve, canary-pre, preflight, sign, canary-post]
+    if: >-
+      always() && !cancelled() &&
+      needs.preflight.result == 'success' &&
+      needs.sign.result == 'success' &&
+      needs.sign.outputs.object != '' &&
+      needs.sign.outputs.confirmed != '' &&
+      (needs.resolve.outputs.drive_canary != 'true' || needs.canary-post.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -166,6 +344,13 @@ jobs:
       - name: Require fresh PR runs on both canary fixtures through the promoted object
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          RELEASE_SOURCE: ${{ needs.resolve.outputs.source_sha }}
+          OLD_STABLE_OBJECT: ${{ needs.resolve.outputs.old_stable_object }}
+          CLEAN_PR: ${{ needs.resolve.outputs.clean_pr }}
+          REQUIRED_PR: ${{ needs.resolve.outputs.required_pr }}
+          CLEAN_RUN: ${{ needs.canary-pre.outputs.clean_run || needs.resolve.outputs.clean_run }}
+          REQUIRED_RUN: ${{ needs.canary-pre.outputs.required_run || needs.resolve.outputs.required_run }}
           STABLE_OBJECT: ${{ needs.sign.outputs.object }}
           CONFIRMED: ${{ needs.sign.outputs.confirmed }}
           PAIR: ${{ needs.preflight.outputs.pair }}

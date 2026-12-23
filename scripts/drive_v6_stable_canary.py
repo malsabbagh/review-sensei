@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+"""Drive the isolated public canary repository for v6-stable Release Marshal runs."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import qualify_v6_stable_canary as canary
+import release_docs as docs
+from major_tag_gate import sha
+from published_cli_release_gate import signed_identity
+
+CANARY_ORIGIN = f"https://github.com/{canary.REPOSITORY}.git"
+CALLER_PATH = canary.WORKFLOW
+DURATION_PATH = "duration.py"
+BOT_NAME = "ReviewSensei Stable Canary"
+BOT_EMAIL = "reviewsensei-stable-canary[bot]@users.noreply.github.com"
+TAG_RE = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
+CALLER_USES_RE = re.compile(
+    r"^([ \t]*uses:[ \t]+malsabbagh/review-sensei/\.github/workflows/review-sensei-v6\.yml@)"
+    r"(?:v6-stable|v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))"
+    r"([ \t]*)$",
+    re.MULTILINE,
+)
+CLOCK_SKEW = timedelta(seconds=5)
+
+
+class CanaryDriveError(ValueError):
+    """Fixed public failure label only; never emit tokens or raw remote data."""
+
+
+def _validate_target_ref(target_ref: str, *, mode: str) -> str:
+    if mode == "post-promotion":
+        if target_ref != canary.STABLE_TAG:
+            raise CanaryDriveError("post-promotion target must be v6-stable")
+        return target_ref
+    if mode != "pre-promotion" or not TAG_RE.fullmatch(target_ref):
+        raise CanaryDriveError("pre-promotion target must be a canonical vX.Y.Z tag")
+    docs.version_tuple(target_ref)
+    return target_ref
+
+
+def _parse_pr_number(raw: str) -> int:
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", raw):
+        raise CanaryDriveError("positive canary PR number required")
+    return int(raw)
+
+
+def _git_env(token: str) -> dict[str, str]:
+    # Strip unrelated credentials so only the canary App token is passed to git/gh.
+    clean = {
+        key: value
+        for key, value in os.environ.items()
+        if key in {"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"}
+    }
+    clean.update(
+        GH_TOKEN=token,
+        GH_HOST="github.com",
+        GIT_TERMINAL_PROMPT="0",
+    )
+    return clean
+
+
+def _git_run(
+    cwd: Path,
+    *args: str,
+    env: dict[str, str] | None = None,
+    capture: bool = True,
+) -> str:
+    result = subprocess.run(
+        ["git", "-C", str(cwd), "-c", "core.hooksPath=/dev/null", *args],
+        env=env,
+        capture_output=capture,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    return (result.stdout or "").strip() if capture else ""
+
+
+def verify_canary_only_token(token: str) -> None:
+    """Confirm the minted token can access only the synthetic canary repository."""
+    if not token:
+        raise CanaryDriveError("missing canary driver token")
+    result = subprocess.run(
+        [
+            "gh",
+            "api",
+            "installation/repositories?per_page=2",
+            "--hostname",
+            "github.com",
+        ],
+        env=_git_env(token),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    if len(result.stdout) > 128 * 1024:
+        raise CanaryDriveError("canary installation repository response too large")
+    payload = json.loads(result.stdout)
+    repositories = payload.get("repositories")
+    if (
+        payload.get("total_count") != 1
+        or not isinstance(repositories, list)
+        or len(repositories) != 1
+        or repositories[0].get("full_name") != canary.REPOSITORY
+        or repositories[0].get("id") != canary.REPOSITORY_ID
+    ):
+        raise CanaryDriveError("canary token must be scoped only to the canary repo")
+
+
+def rewrite_caller_ref(content: str, target_ref: str, *, mode: str) -> str:
+    """Rewrite exactly one reusable workflow ref in the canary caller file."""
+    _validate_target_ref(target_ref, mode=mode)
+    matches = list(CALLER_USES_RE.finditer(content))
+    if len(matches) != 1:
+        raise CanaryDriveError("expected exactly one reusable workflow ref in caller")
+    return CALLER_USES_RE.sub(rf"\g<1>{target_ref}\g<2>", content, count=1)
+
+
+def fixture_duration_source(main_duration: str, multiplier: int) -> str:
+    """Append the deterministic synthetic hours_to_seconds fixture."""
+    if multiplier not in (3600, 60):
+        raise CanaryDriveError("unexpected canary fixture multiplier")
+    if "def hours_to_seconds" in main_duration:
+        raise CanaryDriveError("canary main duration.py already defines fixture")
+    return (
+        main_duration.rstrip("\n")
+        + "\n\n\n"
+        + "def hours_to_seconds(hours: int) -> int:\n"
+        + '    """Convert whole hours to seconds."""\n'
+        + f"    return hours * {multiplier}\n"
+    )
+
+
+def validate_canary_pr(pr_number: int, multiplier: int) -> tuple[str, str]:
+    """Validate an open synthetic canary PR and return (head_ref, head_sha)."""
+    pr = canary.api(f"pulls/{pr_number}")
+    head_sha = canary.ready_pr_head(pr)
+    head_ref = pr.get("head", {}).get("ref")
+    if not isinstance(head_ref, str) or not head_ref or head_ref == "main":
+        raise CanaryDriveError("canary PR must use a dedicated non-main branch")
+    files = canary.api(f"pulls/{pr_number}/files?per_page=2")
+    if len(files) != 1 or files[0].get("filename") != DURATION_PATH:
+        raise CanaryDriveError("canary PR must change only duration.py")
+    additions = [
+        line[1:]
+        for line in files[0].get("patch", "").splitlines()
+        if line.startswith("+") and line[1:].strip()
+    ]
+    expected = [
+        "def hours_to_seconds(hours: int) -> int:",
+        '    """Convert whole hours to seconds."""',
+        f"    return hours * {multiplier}",
+    ]
+    if additions != expected or files[0].get("deletions") != 0:
+        raise CanaryDriveError("canary PR patch does not match expected fixture")
+    return head_ref, head_sha
+
+
+def _push_branch_with_lease(
+    repo: Path, branch: str, old_sha: str, env: dict[str, str]
+) -> None:
+    _git_run(
+        repo,
+        "-c",
+        "credential.helper=",
+        "-c",
+        "credential.helper=!gh auth git-credential",
+        "push",
+        f"--force-with-lease=refs/heads/{branch}:{sha(old_sha)}",
+        "origin",
+        f"HEAD:refs/heads/{branch}",
+        env=env,
+    )
+
+
+def refresh_canary_repo(
+    *,
+    token: str,
+    target_ref: str,
+    source_sha: str,
+    mode: str,
+    clean_pr: int,
+    required_pr: int,
+) -> dict[str, str]:
+    """Update canary main caller ref and refresh both synthetic fixture PR branches."""
+    _validate_target_ref(target_ref, mode=mode)
+    source = sha(source_sha)
+    if clean_pr == required_pr:
+        raise CanaryDriveError("clean and required-fix PRs must be distinct")
+
+    clean_ref, clean_old = validate_canary_pr(clean_pr, 3600)
+    required_ref, required_old = validate_canary_pr(required_pr, 60)
+    if clean_ref == required_ref:
+        raise CanaryDriveError("canary PR branches must be distinct")
+
+    env = _git_env(token)
+    with tempfile.TemporaryDirectory(prefix="stable-canary-driver-") as temp:
+        repo = Path(temp) / "canary"
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "credential.helper=",
+                "-c",
+                "credential.helper=!gh auth git-credential",
+                "clone",
+                "--no-tags",
+                "--branch",
+                "main",
+                CANARY_ORIGIN,
+                str(repo),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60,
+        )
+        _git_run(repo, "config", "user.name", BOT_NAME, env=env)
+        _git_run(repo, "config", "user.email", BOT_EMAIL, env=env)
+
+        old_main = sha(_git_run(repo, "rev-parse", "HEAD", env=env))
+        caller_file = repo / CALLER_PATH
+        caller_text = caller_file.read_text(encoding="utf-8")
+        updated_caller = rewrite_caller_ref(caller_text, target_ref, mode=mode)
+        if updated_caller != caller_text:
+            caller_file.write_text(updated_caller, encoding="utf-8")
+            _git_run(repo, "add", CALLER_PATH, env=env)
+            _git_run(
+                repo,
+                "commit",
+                "-m",
+                f"chore(canary): switch caller to {target_ref} ({source[:12]})",
+                env=env,
+            )
+            _push_branch_with_lease(repo, "main", old_main, env)
+        main_sha = sha(_git_run(repo, "rev-parse", "HEAD", env=env))
+
+        duration_file = repo / DURATION_PATH
+        main_duration = duration_file.read_text(encoding="utf-8")
+        pushed_at = datetime.now(timezone.utc)
+        new_heads: dict[str, str] = {}
+        for head_ref, old_head, label, multiplier in (
+            (clean_ref, clean_old, "clean", 3600),
+            (required_ref, required_old, "required-fix", 60),
+        ):
+            _git_run(repo, "checkout", "-B", head_ref, main_sha, env=env)
+            duration_file.write_text(
+                fixture_duration_source(main_duration, multiplier),
+                encoding="utf-8",
+            )
+            _git_run(repo, "add", DURATION_PATH, env=env)
+            _git_run(
+                repo,
+                "commit",
+                "-m",
+                f"chore(canary): refresh {label} fixture for {target_ref} ({source[:12]})",
+                env=env,
+            )
+            _push_branch_with_lease(repo, head_ref, old_head, env)
+            new_heads[label] = sha(_git_run(repo, "rev-parse", "HEAD", env=env))
+
+    return {
+        "main_sha": main_sha,
+        "clean_head": new_heads["clean"],
+        "required_head": new_heads["required-fix"],
+        "pushed_at": pushed_at.isoformat(),
+    }
+
+
+def _latest_completed_run(head_sha: str, cutoff: datetime) -> int | None:
+    inventory = canary.api(
+        f"actions/workflows/review-sensei-review.yml/runs?event=pull_request&head_sha={sha(head_sha)}&per_page=100"
+    )
+    rows = inventory.get("workflow_runs")
+    if (
+        not isinstance(rows, list)
+        or inventory.get("total_count") != len(rows)
+        or len(rows) >= 100
+    ):
+        raise CanaryDriveError("incomplete canary workflow run inventory")
+    eligible = [
+        row
+        for row in rows
+        if isinstance(row, dict)
+        and row.get("head_sha") == head_sha
+        and row.get("event") == "pull_request"
+        and row.get("path", "").split("@", 1)[0] == CALLER_PATH
+        and canary.github_time(row["created_at"]) >= cutoff
+    ]
+    if not eligible:
+        return None
+    latest = max(eligible, key=lambda row: row["id"])
+    if latest.get("status") != "completed":
+        return None
+    run_id = latest.get("id")
+    if type(run_id) is not int or run_id < 1:
+        raise CanaryDriveError("invalid canary workflow run ID")
+    return run_id
+
+
+def wait_for_pre_promotion_runs(
+    heads: tuple[str, str],
+    pushed_at: str,
+    *,
+    polls: int = 60,
+    interval: int = 20,
+) -> tuple[int, int]:
+    """Wait until both freshly pushed canary PR heads have completed PR runs."""
+    cutoff = canary.github_time(pushed_at) - CLOCK_SKEW
+    for attempt in range(polls):
+        clean_run = _latest_completed_run(heads[0], cutoff)
+        required_run = _latest_completed_run(heads[1], cutoff)
+        if clean_run is not None and required_run is not None:
+            if clean_run == required_run:
+                raise CanaryDriveError("distinct canary run IDs required")
+            return clean_run, required_run
+        if attempt + 1 < polls:
+            time.sleep(interval)
+    raise CanaryDriveError("timed out waiting for pre-promotion canary runs")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=("pre-promotion", "post-promotion"))
+    args = parser.parse_args()
+    try:
+        env = os.environ
+        token = env.pop("STABLE_CANARY_TOKEN", "")
+        verify_canary_only_token(token)
+
+        source = sha(env["RELEASE_SOURCE"])
+        clean_pr = _parse_pr_number(env["CLEAN_PR"])
+        required_pr = _parse_pr_number(env["REQUIRED_PR"])
+
+        if args.operation == "pre-promotion":
+            target_ref = _validate_target_ref(env["RELEASE_TAG"], mode="pre-promotion")
+            refreshed = refresh_canary_repo(
+                token=token,
+                target_ref=target_ref,
+                source_sha=source,
+                mode="pre-promotion",
+                clean_pr=clean_pr,
+                required_pr=required_pr,
+            )
+            clean_run, required_run = wait_for_pre_promotion_runs(
+                (refreshed["clean_head"], refreshed["required_head"]),
+                refreshed["pushed_at"],
+            )
+            outputs = {
+                "clean_run": str(clean_run),
+                "required_run": str(required_run),
+                "main_sha": refreshed["main_sha"],
+                "clean_head": refreshed["clean_head"],
+                "required_head": refreshed["required_head"],
+            }
+        else:
+            stable_object = sha(env["STABLE_OBJECT"])
+            canary.github_time(env["CONFIRMED"])
+            if signed_identity(docs.api, canary.STABLE_TAG) != (stable_object, source):
+                raise CanaryDriveError("promoted stable tag readback mismatch")
+            refreshed = refresh_canary_repo(
+                token=token,
+                target_ref=canary.STABLE_TAG,
+                source_sha=source,
+                mode="post-promotion",
+                clean_pr=clean_pr,
+                required_pr=required_pr,
+            )
+            outputs = {
+                "main_sha": refreshed["main_sha"],
+                "clean_head": refreshed["clean_head"],
+                "required_head": refreshed["required_head"],
+            }
+
+        output_path = env.get("GITHUB_OUTPUT")
+        if output_path:
+            with Path(output_path).open("a", encoding="utf-8") as handle:
+                for key, value in outputs.items():
+                    print(f"{key}={value}", file=handle)
+        print(json.dumps({"operation": args.operation, "source": source, **outputs}))
+        return 0
+    except (
+        ValueError,
+        OSError,
+        LookupError,
+        TypeError,
+        AttributeError,
+        subprocess.SubprocessError,
+    ) as error:
+        reason = (
+            str(error) if isinstance(error, CanaryDriveError) else type(error).__name__
+        )
+        print(
+            f"Canary {args.operation} held: {reason}; raw diagnostics withheld",
+            file=sys.stderr,
+        )
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

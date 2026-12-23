@@ -2291,12 +2291,19 @@ class V6TwoChannelContractMatrixTests(_MatrixTestBase):
                 text = (ROOT / wf_path).read_text(encoding="utf-8")
                 self.assertEqual(surface.check_workflow_text(text, source=wf_path), [])
 
-        # 1. promote-v6-stable.yml: manual dispatch only, read-only top level, leased sign.
+        # 1. promote-v6-stable.yml: automated release workflow_run or owner dispatch,
+        # read-only top level, isolated canary driver App, and leased review-sensei signer.
         promote_stable_text = (ROOT / self.PROMOTE_STABLE_PATH).read_text(
             encoding="utf-8"
         )
         promote_stable = surface.workflow_data(promote_stable_text)
-        self.assertEqual(set(promote_stable["on"]), {"workflow_dispatch"})
+        self.assertEqual(
+            set(promote_stable["on"]), {"workflow_run", "workflow_dispatch"}
+        )
+        self.assertEqual(
+            promote_stable["on"]["workflow_run"]["workflows"],
+            ["Release", "Release review-sensei-github"],
+        )
         self.assertIs(
             promote_stable["on"]["workflow_dispatch"]["inputs"]["promote"]["default"],
             False,
@@ -2305,7 +2312,7 @@ class V6TwoChannelContractMatrixTests(_MatrixTestBase):
             promote_stable["permissions"], {"contents": "read", "actions": "read"}
         )
         self.assertEqual(promote_stable["cache-mode"], "none")
-        for job_name in ("preflight", "sign"):
+        for job_name in ("resolve", "sign"):
             cond = promote_stable["jobs"][job_name]["if"]
             for needle in (
                 "github.repository == 'malsabbagh/review-sensei'",
@@ -2314,11 +2321,34 @@ class V6TwoChannelContractMatrixTests(_MatrixTestBase):
                 "github.run_attempt == '1'",
                 "github.actor == 'malsabbagh'",
                 "github.triggering_actor == 'malsabbagh'",
+                "workflow_dispatch",
+                "workflow_run",
             ):
                 self.assertIn(needle, cond)
+        for canary_job_name in ("canary-pre", "canary-post"):
+            canary_job = promote_stable["jobs"][canary_job_name]
+            self.assertEqual(canary_job["environment"], "stable-canary-driver")
+            self.assertNotIn("RELEASE_DOCS_", json.dumps(canary_job))
+            self.assertNotIn("RELEASE_SIGNING_", json.dumps(canary_job))
+            canary_token_step = next(
+                s for s in canary_job["steps"] if s.get("id") == "canary-token"
+            )
+            self.assertEqual(canary_token_step["with"]["owner"], "malsabbagh")
+            self.assertEqual(
+                canary_token_step["with"]["repositories"],
+                "review-sensei-stable-canary",
+            )
+            self.assertEqual(canary_token_step["with"]["permission-contents"], "write")
+            self.assertEqual(canary_token_step["with"]["permission-workflows"], "write")
+            self.assertEqual(
+                canary_token_step["with"]["permission-pull-requests"], "write"
+            )
+            self.assertIs(canary_token_step["with"]["skip-token-revoke"], False)
         sign_job = promote_stable["jobs"]["sign"]
         self.assertEqual(sign_job["environment"], "release-docs-main")
+        self.assertNotIn("STABLE_CANARY_", json.dumps(sign_job))
         self.assertIn("inputs.promote", sign_job["if"])
+        self.assertIn("vars.V6_STABLE_AUTO_PROMOTION == 'true'", sign_job["if"])
         self.assertIn("needs.preflight.result == 'success'", sign_job["if"])
         token_step = next(
             s for s in sign_job["steps"] if s.get("id") == "release-token"
@@ -2331,10 +2361,11 @@ class V6TwoChannelContractMatrixTests(_MatrixTestBase):
             for step in job["steps"]:
                 if step.get("uses", "").startswith("actions/checkout@"):
                     self.assertIs(step["with"]["persist-credentials"], False)
-            if job_name in ("preflight", "smoke"):
+            if job_name in ("resolve", "preflight", "smoke"):
                 self.assertNotIn("secrets.", json.dumps(job))
         self.assertEqual(
-            promote_stable["jobs"]["smoke"]["needs"], ["preflight", "sign"]
+            promote_stable["jobs"]["smoke"]["needs"],
+            ["resolve", "canary-pre", "preflight", "sign", "canary-post"],
         )
 
         # 2. v6-stable-qualification.yml: read-only, zero secrets, verified signed tag.

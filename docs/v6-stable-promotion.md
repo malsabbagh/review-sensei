@@ -34,7 +34,59 @@ preflight, or a dry run does **not** authorize moving a tag or enabling the App.
    the canary operator to switch the caller and refresh both PRs immediately
    after signed readback. The workflow does **not** write to the canary.
 
-## Dispatch and confirm
+## Automated post-publication promotion
+
+`promote-v6-stable.yml` runs automatically on `workflow_run` when either
+`Release` or `Release review-sensei-github` completes on a verified signed
+release tag, and remains available via `workflow_dispatch` (either one-click
+with defaults or with explicit run IDs for manual recovery).
+
+Credential isolation is enforced across six jobs:
+
+1. `resolve` (read-only, no secrets): verifies the latest paired Marshal
+   preparation commit, checks whether both Python packages are published on
+   PyPI (exiting cleanly if only the first publisher finished), resolves the
+   current `v6-stable` object lease (or `absent`), and discovers the unique
+   open clean (`3600`) and required-fix (`60`) synthetic PRs in
+   `malsabbagh/review-sensei-stable-canary`.
+2. `canary-pre` (`environment: stable-canary-driver`): mints a token from the
+   separate canary-only GitHub App (installed **only** on
+   `malsabbagh/review-sensei-stable-canary`, never on `review-sensei`),
+   switches the canary caller to the signed core release tag, refreshes both
+   fixture PR branches with `--force-with-lease`, and waits for both fresh
+   `pull_request` runs to complete. Release Marshal credentials and signing
+   keys are not present in this job.
+3. `preflight` (read-only, no secrets): runs `promote_v6_stable.py preflight`
+   to verify PyPI provenance, installed wheel behavior, exact fixture diffs,
+   package receipts, and native `APPROVED` / `CHANGES_REQUESTED` verdicts.
+4. `sign` (`environment: release-docs-main`): gated on
+   `vars.V6_STABLE_AUTO_PROMOTION == 'true'` for `workflow_run` (or explicit
+   `inputs.promote: true` for `workflow_dispatch`). Signs and lease-pushes
+   `refs/tags/v6-stable` using only the existing Release Marshal App and GPG
+   key; canary driver secrets are not present in this job.
+5. `canary-post` (`environment: stable-canary-driver`): after verified signed
+   readback, switches the canary caller back to `@v6-stable` and refreshes both
+   fixture PR branches with `--force-with-lease`.
+6. `smoke` (read-only, no secrets): polls for both fresh post-promotion
+   `@v6-stable` runs and verifies their native verdicts and wheel receipts.
+
+### One-time activation
+
+1. Create a GitHub App installed **only** on
+   `malsabbagh/review-sensei-stable-canary` with repository permissions:
+   `Contents: Read & write`, `Workflows: Read & write`,
+   `Pull requests: Read & write`, `Actions: Read`, and `Metadata: Read`.
+2. Create the `stable-canary-driver` GitHub Environment in
+   `malsabbagh/review-sensei` with:
+   - Repository or environment variable `STABLE_CANARY_APP_CLIENT_ID` (or
+     `STABLE_CANARY_APP_ID`).
+   - Environment secret `STABLE_CANARY_APP_PRIVATE_KEY`.
+3. Set repository variable `V6_STABLE_AUTO_PROMOTION=true` in
+   `malsabbagh/review-sensei` once ready for automatic `v6-stable` signing
+   after both PyPI releases and pre-promotion canary checks pass. Keep it
+   unset or `false` to run automated preflight without moving `v6-stable`.
+
+## Dispatch and confirm (manual override or dry run)
 
 The owner dispatches `promote-v6-stable.yml` from protected main. Start with
 the default read-only mode, using public identifiers only:
