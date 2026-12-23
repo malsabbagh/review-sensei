@@ -777,7 +777,9 @@ class V6PostDeliveryTests(unittest.TestCase):
         named = f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
         numeric = f"/repositories/{REPO_ID}/pulls/{PR_NUMBER}/reviews"
 
-        def scan(links: list[str]) -> tuple[list[int] | None, list[str]]:
+        def scan(
+            links: list[str], transport: type[_RecordingTransport] = _RecordingTransport
+        ) -> tuple[list[int] | None, list[str]]:
             def page(call: dict[str, Any]) -> tuple[int, Mapping[str, str], Any]:
                 self.assertEqual(call["method"], "GET")
                 n = len(workflow.calls)
@@ -786,7 +788,7 @@ class V6PostDeliveryTests(unittest.TestCase):
                 )
                 return 200, headers, [{"id": n}]
 
-            workflow = _RecordingTransport(page)
+            workflow = transport(page)
             client = DualCredentialGitHubClient(
                 workflow_token_transport=workflow,
                 broker_app_transport=_RecordingTransport(
@@ -819,6 +821,29 @@ class V6PostDeliveryTests(unittest.TestCase):
                         ([1, 2, 3], [first, first + "&page=2", first + "&page=3"]),
                     )
 
+        # Missing per_page retains the original page size, even with a query-only link.
+        for target in (named, f"https://api.github.com{numeric}", ""):
+            with self.subTest(target=target):
+                self.assertEqual(
+                    scan([f"{target}?page=2"]), ([1, 2], [first, first + "&page=2"])
+                )
+
+        class EnterpriseTransport(_RecordingTransport):
+            api_url = "https://ghe.example.invalid/api/v3/"
+
+        enterprise = "https://ghe.example.invalid/api/v3"
+        self.assertEqual(
+            scan(
+                [f"{enterprise}{numeric}?page=2", f"{enterprise}{named}?page=3"],
+                EnterpriseTransport,
+            ),
+            ([1, 2, 3], [first, first + "&page=2", first + "&page=3"]),
+        )
+        self.assertEqual(
+            scan([f"https://api.github.com{numeric}?page=2"], EnterpriseTransport),
+            (None, [first]),
+        )
+
         for link in (
             f"/repositories/{REPO_ID + 1}/pulls/{PR_NUMBER}/reviews?page=2",
             f"/repos/{OWNER}/other/pulls/{PR_NUMBER}/reviews?page=2",
@@ -830,6 +855,10 @@ class V6PostDeliveryTests(unittest.TestCase):
             f"{named}?page=3",
             f"{named}?page=2&page=3",
             f"{named}?page=2&per_page=50",
+            "?page=2&per_page=",
+            "?page=2&per_page=100&per_page=100",
+            "?page=2&unexpected=1",
+            "?page=3",
         ):
             with self.subTest(link=link):
                 self.assertEqual(scan([link]), (None, [first]))

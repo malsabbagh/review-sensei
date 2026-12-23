@@ -1483,12 +1483,23 @@ def _scan_existing_reviews(
         api = getattr(
             dual_client.workflow_token_transport, "api_url", "https://api.github.com"
         )
+        if not isinstance(api, str):
+            return None
+        api = api.rstrip("/")
         target, _, query = resp.link_next_url.partition("?")
+        # A query-only reference inherits the current endpoint.
+        if target and target not in (
+            named,
+            numeric,
+            f"{api}{named}",
+            f"{api}{numeric}",
+        ):
+            return None
         params = parse_qs(query, keep_blank_values=True)
         if (
-            target not in (named, numeric, f"{api}{named}", f"{api}{numeric}")
-            or params.pop("page", None) != [str(page + 1)]
-            or params not in ({}, {"per_page": ["100"]})
+            params.pop("page", None) != [str(page + 1)]
+            or params.pop("per_page", ["100"]) != ["100"]
+            or params
         ):
             return None
     return None
