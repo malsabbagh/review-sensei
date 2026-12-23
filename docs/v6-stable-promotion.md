@@ -84,6 +84,10 @@ Credential isolation is enforced across six jobs:
 2. Create the `stable-canary-driver` GitHub Environment in
    `malsabbagh/review-sensei` (restricted to `main`) and add the
    `STABLE_CANARY_PAT` environment **secret** containing that fine-grained PAT.
+   *(Fine-grained PAT validation checks the `github_pat_` prefix, absence of
+   `X-OAuth-Scopes`, canary write permission, and zero private-repo access,
+   since GitHub returns public owner repos on `/user/repos`; GitHub App mode
+   enforces exact single-repo installation via `GET /installation/repositories`.)*
 3. Set repository variable `V6_STABLE_AUTO_PROMOTION=true` in
    `malsabbagh/review-sensei` once ready for automatic `v6-stable` signing
    after both PyPI releases and pre-promotion canary checks pass. Keep it
