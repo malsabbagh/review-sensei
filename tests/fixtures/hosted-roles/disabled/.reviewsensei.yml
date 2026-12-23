@@ -1,0 +1,5 @@
+schema: 1
+routing:
+  default_profile: cloud-ollama
+decision:
+  enabled: false
