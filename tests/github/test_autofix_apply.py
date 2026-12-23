@@ -349,6 +349,27 @@ def test_invalid_publisher_summary_is_held_before_cli_or_hosted_output(
     assert box.calls == ["apply"]
 
 
+def test_cli_uses_only_the_checked_publication_view(box, capsys, monkeypatch):
+    invoke(capsys, box.apply, status=2)
+    ready(box)
+    good = invoke(capsys, box.apply)
+    raw = good | {
+        "private_detail": "SENSITIVE_SENTINEL",
+        "review": "approved",
+        "ci": "passed",
+        "native_approval": "approved",
+        "merged": True,
+        "next_action": "SENSITIVE_SENTINEL",
+    }
+    monkeypatch.setattr(apply, "apply_locked", lambda *_a, **_kw: raw)
+    for args in (box.observe, box.apply):
+        assert invoke(capsys, args) == good
+        assert "Recorded commit " + peer.COMMIT in invoke(capsys, args, human=True)
+    raw["reason"] = "SENSITIVE_SENTINEL"
+    assert invoke(capsys, box.observe, status=2)["state"] == "held"
+    assert box.calls == ["apply"]
+
+
 @pytest.mark.parametrize("break_at", ["folder", "proposal.json", "authorization.json"])
 def test_partial_confirmation_is_preserved_and_blocks_all_reentry(
     box, capsys, monkeypatch, break_at

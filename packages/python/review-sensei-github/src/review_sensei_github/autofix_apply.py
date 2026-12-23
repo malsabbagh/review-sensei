@@ -11,7 +11,7 @@ from review_sensei.autofix import private
 from review_sensei.autofix.admission import Admission, refuse
 from review_sensei.autofix.contract import Document, canonical, digest
 from review_sensei.autofix.preview import preview
-from review_sensei.autofix.publish import authorize_apply
+from review_sensei.autofix.publish import authorize_apply, valid_nonconfirmation
 
 from .autofix_enrollment import clock, load_enrollment
 from .autofix_hosted import hosted_session, source_for
@@ -165,6 +165,71 @@ def publication_summary(
     ):
         refuse("publisher_unresolved")
     return result
+
+
+def publication_view(report: Document, *, expected: str, head: str) -> Document:
+    """Only the checked result and selected authorization/receipt facts reach the CLI."""
+    summary = publication_summary(report, expected=expected, head=head)
+    confirmed = summary.state == "confirmed"
+    current = confirmed and summary.commit_sha == summary.observed_head_sha
+    reason = report["reason"]
+    if confirmed:
+        if reason is not None and (
+            reason != "autofix_head_unavailable"
+            or summary.observed_head_sha is not None
+        ):
+            refuse("publisher_unresolved")
+    elif summary.reason == "publisher_not_ready":
+        if summary.state != "held" or summary.observed_head_sha is not None:
+            refuse("publisher_unresolved")
+    elif not valid_nonconfirmation(summary.state, reason):
+        refuse("publisher_unresolved")
+    view = {
+        "schema": "sensei.autofix-publication-observation/1",
+        "state": summary.state,
+        "reason": reason,
+        "expected_head_sha": summary.head_sha,
+        "observed_head_sha": summary.observed_head_sha,
+        "proposal_digest": summary.proposal_digest,
+        "receipt_digest": summary.receipt_digest,
+        "commit_sha": summary.commit_sha,
+        "current": current,
+        "review": "pending" if confirmed else "unknown",
+        "ci": "pending" if confirmed else "unknown",
+        "native_approval": "unobserved",
+        "merged": False,
+        "next_action": (
+            "Await the independent publisher grant and verified postimages. Resume this exact confirmation."
+            if summary.reason == "publisher_not_ready"
+            else "Check fresh review and required CI on the recorded commit."
+            if current
+            else "Compare the recorded commit to the current PR head. Preserve this receipt."
+            if confirmed
+            else "Reconcile the original publication and retained evidence. Do not send a replacement."
+        ),
+    }
+    for key in (
+        "repository",
+        "pull_request",
+        "head_ref",
+        "operation_key",
+        "authorization_sha256",
+        "publisher_id",
+        "committer_id",
+        "actor_id",
+        "signature",
+        "dco",
+        "coauthor_id",
+        "qualification",
+        "recovered",
+    ):
+        view[key] = report[key]
+    if "first_observation" in report:
+        first = report["first_observation"]
+        if not valid_nonconfirmation(first["state"], first["reason"]):
+            refuse("publisher_unresolved")
+        view["first_observation"] = {"state": first["state"], "reason": first["reason"]}
+    return view
 
 
 def handle_apply(root: Path, command: HostedAutofixCommand) -> HostedAutofixResult:

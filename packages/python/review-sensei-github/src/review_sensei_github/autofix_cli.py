@@ -77,7 +77,7 @@ def _execute(args: argparse.Namespace) -> Document:
     root = args.enrollment
     with private.exclusive(root):
         if args.action in ("apply", "reconcile"):
-            from .autofix_apply import apply_locked, publication_summary
+            from .autofix_apply import apply_locked, publication_view
 
             report = apply_locked(
                 root,
@@ -86,8 +86,9 @@ def _execute(args: argparse.Namespace) -> Document:
                 push=getattr(args, "push", False),
                 reconcile=args.action == "reconcile",
             )
-            publication_summary(report, expected=args.proposal, head=args.expect_head)
-            return report
+            return publication_view(
+                report, expected=args.proposal, head=args.expect_head
+            )
         en = load_enrollment(root, now=clock())
         if args.action == "doctor":
             if en.grant.execution == "hosted":

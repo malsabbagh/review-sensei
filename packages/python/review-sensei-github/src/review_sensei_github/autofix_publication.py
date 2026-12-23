@@ -94,7 +94,6 @@ class Attempt:
         status = data["status"] if data else "held"
         reason = data["reason"] if data else "autofix_publisher_not_ready"
         return {
-            "schema": "sensei.autofix-publication-observation/1",
             "state": status,
             "reason": reason,
             "repository": auth["repository"],
@@ -116,19 +115,6 @@ class Attempt:
             "coauthor_id": actual.get("coauthor_id"),
             "qualification": actual.get("qualification"),
             "recovered": recovered,
-            "review": "pending" if receipt else "unknown",
-            "ci": "pending" if receipt else "unknown",
-            "native_approval": "unobserved",
-            "merged": False,
-            "next_action": (
-                "Await the independent publisher grant and verified postimages. Resume this exact confirmation."
-                if data is None
-                else "Check fresh review and required CI on the recorded commit."
-                if receipt and data["current"]
-                else "Compare the recorded commit to the current PR head. Preserve this receipt."
-                if receipt
-                else "Reconcile the original publication and retained evidence. Do not send a replacement."
-            ),
         }
 
 
