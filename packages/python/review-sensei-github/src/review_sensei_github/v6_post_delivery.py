@@ -133,6 +133,7 @@ from .v6_transport import DualCredentialGitHubClient
 _MENTION_REPLY_SCHEMA = "reviewsensei:v6:mention-reply:v1"
 _DEFAULT_APP_SLUG = "reviewsensei[bot]"
 _MAX_SCAN_PAGES = 10
+_REVIEW_PAGE_SIZE = 100
 
 _THREADS_QUERY = """query V6PostDeliveryThreads($owner: String!, $name: String!, $number: Int!, $after: String, $first: Int!) {
  repository(owner: $owner, name: $name) {
@@ -1458,7 +1459,8 @@ def _scan_existing_reviews(
     reviews: list[Mapping[str, Any]] = []
     named = f"/repos/{owner}/{repo}/pulls/{pull_request}/reviews"
     numeric = f"/repositories/{repository_id}/pulls/{pull_request}/reviews"
-    first_page = f"{named}?per_page=100"
+    page_size = str(_REVIEW_PAGE_SIZE)
+    first_page = f"{named}?per_page={page_size}"
     for page in range(1, _MAX_SCAN_PAGES + 1):
         resp = dual_client.execute(
             "pr_reviews",
@@ -1496,11 +1498,10 @@ def _scan_existing_reviews(
         ):
             return None
         params = parse_qs(query, keep_blank_values=True)
-        if (
-            params.pop("page", None) != [str(page + 1)]
-            or params.pop("per_page", ["100"]) != ["100"]
-            or params
-        ):
+        next_size = params.pop("per_page", None)
+        if next_size is not None and next_size != [page_size]:
+            return None
+        if params != {"page": [str(page + 1)]}:
             return None
     return None
 

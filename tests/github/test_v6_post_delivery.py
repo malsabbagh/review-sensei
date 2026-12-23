@@ -828,6 +828,14 @@ class V6PostDeliveryTests(unittest.TestCase):
                     scan([f"{target}?page=2"]), ([1, 2], [first, first + "&page=2"])
                 )
 
+        with mock.patch("review_sensei_github.v6_post_delivery._REVIEW_PAGE_SIZE", 50):
+            smaller = f"{named}?per_page=50"
+            self.assertEqual(
+                scan(["?page=2", f"{numeric}?per_page=50&page=3"]),
+                ([1, 2, 3], [smaller, smaller + "&page=2", smaller + "&page=3"]),
+            )
+            self.assertEqual(scan(["?page=2&per_page=100"]), (None, [smaller]))
+
         class EnterpriseTransport(_RecordingTransport):
             api_url = "https://ghe.example.invalid/api/v3/"
 
