@@ -10,7 +10,7 @@ implies an inner semantic guarantee.
 | --- | --- | --- |
 | **1. Schema Contract** | Output conforms to the versioned `review-result.schema.json` contract. | Does not prove a reported defect exists in runtime behavior. |
 | **2. Diff & Location Bounds** | Inline comments map strictly to canonical repository paths and line ranges inside the reviewed diff. | Does not guarantee full-repository safety outside touched hunks or omitted files. |
-| **3. Candidate Evidence Gate (`ADR 0039`)** | Under `evidence_policy: confirmed`, findings require verifiable snapshot evidence; incomplete verification downgrades `review_status` to `partial`. (`legacy` remains the default and publishes single-pass findings unchanged.) | Multi-model agreement is never treated as formal proof of defect presence or absence. A result without `evidence_policy: confirmed` ran no candidate verification. |
+| **3. Candidate Evidence Gate (`ADR 0039`)** | Under `evidence_policy: confirmed`, findings require verifiable snapshot evidence; incomplete verification downgrades `review_status` to `partial`. (`legacy` remains the default and publishes single-pass findings without candidate verification.) | Multi-model agreement is never treated as formal proof of defect presence or absence. |
 | **4. Coverage & Approval Gate (`ADR 0044`, `ADR 0032`)** | Auto-approval requires `fully_reviewed: true`, matching head SHA, zero unresolved blocking findings or threads, and active promotion gates where applicable. | A clean review approval is a bounded check, not a formal proof that zero bugs or security issues remain. |
 
 ## Trust Boundary Architecture
