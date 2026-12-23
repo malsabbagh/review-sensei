@@ -22,11 +22,11 @@ key without an SDK, a GitHub token or a dependency on CodeSensei.
 
 [ADR 0163](adr/0163-interrupted-inventory-recovery.md) proposes a narrow way to
 verify the previous writer when a blob read stopped before planning.
-The runner must account for earlier results, confirm the original
-action-required check and establish zero calls for the interrupted
-operation. A distinct review still needs the coordinator's attestation,
-a new lease and a fresh check of the same evidence. An ambiguous reply
-or earlier read-only summary supplies no authority to publish.
+The runner accounts for earlier results, confirms the original
+action-required check and verifies zero calls for the interrupted
+operation. The new head needs the coordinator's attestation of the
+previous owner and a fresh check of the evidence under a new lease.
+Ambiguous replies and read-only summaries never authorize publication.
 
 ## v6 GitHub review inputs
 
