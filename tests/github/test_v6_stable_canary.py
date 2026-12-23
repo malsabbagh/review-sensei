@@ -302,3 +302,34 @@ class StableCanaryTests(unittest.TestCase):
             lane["sha"] = sha
             with self.assertRaisesRegex(ValueError, "immutable release"):
                 canary.validate_caller(workflow, SOURCE, "v6-stable", STABLE_OBJECT)
+
+    def test_list_pr_reviews_paginates_and_verify_case_reads_page_two(self):
+        data = documents()
+        filler = [
+            {
+                "id": i,
+                "user": {"login": "other", "type": "User"},
+                "commit_id": SOURCE,
+                "submitted_at": "2026-12-01T00:00:00Z",
+                "state": "COMMENTED",
+            }
+            for i in range(1, 101)
+        ]
+        data["pulls/10/reviews?per_page=100"] = filler
+        data["pulls/10/reviews?per_page=100&page=2"] = [review()]
+        self.assertEqual(self.check(data)["review_id"], 57)
+
+    def test_list_pr_reviews_rejects_exhausted_non_list_or_oversized_pages(self):
+        full_page = [{"id": i} for i in range(100)]
+        with (
+            patch.object(canary, "api", return_value=full_page),
+            self.assertRaisesRegex(ValueError, "evidence is incomplete"),
+        ):
+            canary.list_pr_reviews(10, max_pages=2)
+        for bad_page in ({"items": []}, [{"id": i} for i in range(101)]):
+            with (
+                self.subTest(bad_type=type(bad_page).__name__),
+                patch.object(canary, "api", return_value=bad_page),
+                self.assertRaisesRegex(ValueError, "evidence is incomplete"),
+            ):
+                canary.list_pr_reviews(10)

@@ -658,6 +658,38 @@ class StablePromotionTests(unittest.TestCase):
         self.assertEqual(waiting["eligible"], "false")
         self.assertEqual(waiting["reason"], "awaiting-paired-publication")
 
+        # Transient PyPI lag on workflow_run retries and succeeds when the 3rd attempt passes.
+        self.publish_status["status"] = "completed"
+        real_pub_id = marshal.publication_identity
+        calls = {"count": 0}
+
+        def flaky_pub_id(plan):
+            calls["count"] += 1
+            if calls["count"] < 3:
+                raise ValueError("transient PyPI propagation lag")
+            return real_pub_id(plan)
+
+        with patch.object(marshal, "publication_identity", side_effect=flaky_pub_id):
+            retried = marshal.resolve_run(
+                auto_env, publication_attempts=3, publication_delay=0
+            )
+        self.assertEqual(calls["count"], 3)
+        self.assertEqual(retried["eligible"], "true")
+        self.assertEqual(retried["should_promote"], "true")
+
+        # Exhausting all retry attempts returns awaiting-paired-publication cleanly.
+        with patch.object(
+            marshal,
+            "publication_identity",
+            side_effect=ValueError("still propagating"),
+        ) as always_fail:
+            exhausted = marshal.resolve_run(
+                auto_env, publication_attempts=3, publication_delay=0
+            )
+        self.assertEqual(always_fail.call_count, 3)
+        self.assertEqual(exhausted["eligible"], "false")
+        self.assertEqual(exhausted["reason"], "awaiting-paired-publication")
+
         # Already-current stable tag exits ineligible cleanly.
         self.publish_status["status"] = "completed"
         self.previous = (PREVIOUS, SOURCE)
@@ -725,6 +757,31 @@ class StablePromotionTests(unittest.TestCase):
         ]
         with self.assertRaises(marshal.Hold):
             marshal.discover_canary_prs()
+
+    def test_current_case_accepts_paginated_reviews_over_100(self):
+        pr, run_id = self.plan.prs[0], self.plan.runs[0]
+        latest_review = self.data[f"pulls/{pr}/reviews?per_page=100"][0]
+        filler = [
+            {
+                "id": i,
+                "user": {"login": "other", "type": "User"},
+                "commit_id": "0" * 40,
+                "submitted_at": "2026-12-01T00:00:00Z",
+                "state": "COMMENTED",
+            }
+            for i in range(1, 101)
+        ]
+        self.data[f"pulls/{pr}/reviews?per_page=100"] = filler
+        self.data[f"pulls/{pr}/reviews?per_page=100&page=2"] = [latest_review]
+        obs = marshal.current_case(
+            pr,
+            run_id,
+            "APPROVED",
+            SOURCE,
+            RELEASE,
+            CORE,
+        )
+        self.assertEqual(obs["case"]["review_id"], latest_review["id"])
 
     def test_workflow_isolates_canary_driver_and_signing_credentials(self):
         text = (ROOT / ".github/workflows/promote-v6-stable.yml").read_text()

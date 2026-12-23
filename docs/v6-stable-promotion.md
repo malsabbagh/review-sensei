@@ -54,9 +54,11 @@ Credential isolation is enforced across six jobs:
    GitHub App (`STABLE_CANARY_APP_*`) — scoped strictly to
    `malsabbagh/review-sensei-stable-canary` (never write access to
    `review-sensei`), switches the canary caller to the signed core release tag,
-   refreshes both fixture PR branches with `--force-with-lease`, and waits for
-   both fresh `pull_request` runs to complete. Release Marshal credentials and
-   signing keys are not present in this job.
+   dismisses any prior `reviewsensei[bot]` `APPROVED` reviews on the clean
+   canary PR before force-pushing so the pre-promotion run earns a fresh native
+   approval, refreshes both fixture PR branches with `--force-with-lease`, and
+   waits for both fresh `pull_request` runs to complete. Release Marshal
+   credentials and signing keys are not present in this job.
 3. `preflight` (read-only, no secrets): runs `promote_v6_stable.py preflight`
    to verify PyPI provenance, installed wheel behavior, exact fixture diffs,
    package receipts, and native `APPROVED` / `CHANGES_REQUESTED` verdicts.
@@ -66,8 +68,11 @@ Credential isolation is enforced across six jobs:
    `refs/tags/v6-stable` using only the existing Release Marshal App and GPG
    key; canary driver secrets are not present in this job.
 5. `canary-post` (`environment: stable-canary-driver`): after verified signed
-   readback, switches the canary caller back to `@v6-stable` and refreshes both
-   fixture PR branches with `--force-with-lease`.
+   readback, switches the canary caller back to `@v6-stable`, dismisses the
+   pre-promotion `reviewsensei[bot]` `APPROVED` review on the clean canary PR
+   before force-pushing so the post-promotion `@v6-stable` smoke run earns a
+   fresh native approval, and refreshes both fixture PR branches with
+   `--force-with-lease`.
 6. `smoke` (read-only, no secrets): polls for both fresh post-promotion
    `@v6-stable` runs and verifies their native verdicts and wheel receipts.
 
@@ -85,9 +90,11 @@ Credential isolation is enforced across six jobs:
    `malsabbagh/review-sensei` (restricted to `main`) and add the
    `STABLE_CANARY_PAT` environment **secret** containing that fine-grained PAT.
    *(Fine-grained PAT validation checks the `github_pat_` prefix, absence of
-   `X-OAuth-Scopes`, canary write permission, and zero private-repo access,
-   since GitHub returns public owner repos on `/user/repos`; GitHub App mode
-   enforces exact single-repo installation via `GET /installation/repositories`.)*
+   `X-OAuth-Scopes`, canary write permission, and zero private-repo visibility,
+   since GitHub returns public owner repos on `/user/repos`. Explicit grants to
+   a second public repository cannot be detected via the GitHub API and remain
+   an operator responsibility; GitHub App mode enforces exact single-repo
+   installation via `GET /installation/repositories`.)*
 3. Set repository variable `V6_STABLE_AUTO_PROMOTION=true` in
    `malsabbagh/review-sensei` once ready for automatic `v6-stable` signing
    after both PyPI releases and pre-promotion canary checks pass. Keep it

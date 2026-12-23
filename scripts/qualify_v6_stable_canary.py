@@ -21,6 +21,7 @@ WORKFLOW = ".github/workflows/review-sensei-review.yml"
 CALLEE = "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml"
 APP = "reviewsensei[bot]"
 STABLE_TAG = "v6-stable"
+MAX_REVIEW_PAGES = 20
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 
 
@@ -40,14 +41,33 @@ def github_time(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
+def list_pr_reviews(pr_number: int, *, max_pages: int = MAX_REVIEW_PAGES) -> list[dict]:
+    if type(pr_number) is not int or pr_number < 1 or max_pages < 1:
+        raise ValueError("positive canary PR number and page limit required")
+    reviews: list[dict] = []
+    for page_num in range(1, max_pages + 1):
+        path = f"pulls/{pr_number}/reviews?per_page=100"
+        if page_num > 1:
+            path += f"&page={page_num}"
+        page = api(path)
+        if not isinstance(page, list) or len(page) > 100:
+            raise ValueError("canary review evidence is incomplete")
+        reviews.extend(page)
+        if len(page) < 100:
+            return reviews
+    raise ValueError("canary review evidence is incomplete")
+
+
 def validate_native_review(reviews, sha, expected, started, completed):
-    if not isinstance(reviews, list) or len(reviews) >= 100:
+    if not isinstance(reviews, list):
         raise ValueError("canary review evidence is incomplete")
     candidates = [
         review
         for review in reviews
-        if review.get("user", {}).get("login") == APP
-        and review.get("user", {}).get("type") == "Bot"
+        if isinstance(review, dict)
+        and isinstance(review.get("user"), dict)
+        and review["user"].get("login") == APP
+        and review["user"].get("type") == "Bot"
         and review.get("commit_id") == sha
         and review.get("submitted_at")
     ]
@@ -162,9 +182,12 @@ def verify_case(pr_number, run_id, expected, receipt, tag, tag_object, multiplie
     workflow_sha = validate_caller(run, receipt["source"], tag, tag_object)
     if read_run_receipt(run) != receipt:
         raise ValueError("canary package provenance differs from qualified publication")
-    reviews_path = f"{pr_path}/reviews?per_page=100"
     original_review = validate_native_review(
-        api(reviews_path), head, expected, run["run_started_at"], run["updated_at"]
+        list_pr_reviews(pr_number),
+        head,
+        expected,
+        run["run_started_at"],
+        run["updated_at"],
     )
     current = api(f"actions/runs/{run_id}")
     if any(
@@ -189,7 +212,11 @@ def verify_case(pr_number, run_id, expected, receipt, tag, tag_object, multiplie
     # PR readiness and a native App review can change independently of the
     # completed Actions run, even when the PR commit remains the same.
     current_review = validate_native_review(
-        api(reviews_path), head, expected, run["run_started_at"], run["updated_at"]
+        list_pr_reviews(pr_number),
+        head,
+        expected,
+        run["run_started_at"],
+        run["updated_at"],
     )
     if current_review != original_review:
         raise ValueError("canary App review changed while qualifying")
