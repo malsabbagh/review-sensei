@@ -218,13 +218,20 @@ def test_bad_confirmation_cannot_record_or_send(box, capsys, variant):
 
 
 def test_lost_ack_and_one_missing_marker_only_allow_reads(box, capsys):
-    invoke(capsys, box.apply, status=2)
+    waiting = invoke(capsys, box.apply, status=2)
+    assert waiting["schema"] == "sensei.autofix-publication-observation/1"
+    assert waiting["state"] == "held" and waiting["operation_key"]
     ready(box)
     box.lose = True
     held = invoke(capsys, box.apply, status=2)
+    assert held["schema"] == "sensei.autofix-observation/1"
+    assert set(held) == {"schema", "state", "reason", "next_action"}
+    assert held["reason"] == "autofix_publisher_unresolved"
     assert held["state"] == "held" and "private transport detail" not in str(held)
     (box.root / "publication/dispatch.json").unlink()
-    assert invoke(capsys, box.apply)["recovered"]
+    recovered = invoke(capsys, box.apply)
+    assert recovered["schema"] == waiting["schema"] and recovered["recovered"]
+    assert recovered["operation_key"] == waiting["operation_key"]
     assert box.calls == ["apply", "read"]
     (box.root / ".publication-attempt").unlink()
     assert invoke(capsys, box.apply, status=2)["state"] == "held"

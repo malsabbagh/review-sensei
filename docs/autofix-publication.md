@@ -94,6 +94,16 @@ review-sensei autofix reconcile --enrollment "$CONTROL" \
   --proposal "$PROPOSAL_SHA256" --expect-head "$ORIGINAL_HEAD" --json
 ```
 
+For `apply` and `reconcile` with `--json`, check `schema` before reading
+publication fields. A `sensei.autofix-publication-observation/1` result
+includes the operation key even while waiting for the publisher grant.
+If the command cannot return a checked observation, it emits
+`sensei.autofix-observation/1` with only `schema`, `state` (`held` or
+`refused`), `reason` and `next_action`. A lost acknowledgement can produce
+this shorter response after a write. Use `reconcile` to check the original
+operation before taking further action. Both commands exit 0 for
+`confirmed` and 2 otherwise.
+
 A confirmed result records the commit and authenticated receipt in the
 private store. Review, CI, owner approval and merge remain independent.
 The command reports an advancing branch separately from the recorded commit.
