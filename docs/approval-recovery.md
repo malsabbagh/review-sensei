@@ -447,6 +447,13 @@ head can use this path. A same-head rerun, a rescan and a remaining-work
 request cannot recover this hold. Do not manufacture a new revision to
 trigger it.
 
+After a successful handoff, a later review can store its final result in
+parts. The runner verifies the manifest against that review's own plan and
+requires receipts for both the review and its check. Partial findings and
+charges stay in force. If the job reports `inventory_hold_witness`, retain
+the original records and inspect the plan, part comments, manifest, write
+receipts and coordinator status. A missing witness grants no retry.
+
 If the coordinator cannot confirm the original operation, the evidence
 changes, a successor already has an analysis claim or a response is lost,
 stop and preserve the evidence. An idle slot does not prove the handoff.
