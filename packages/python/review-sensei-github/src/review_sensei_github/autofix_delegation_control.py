@@ -182,7 +182,8 @@ def _observed(
             continue
         ids = gate["review_ids"]
         _require(
-            gate["state"] == "observed"
+            set(gate) == {"state", "reason", "review_ids"}
+            and gate["state"] == "observed"
             and gate["reason"] == "approved"
             and type(ids) is list
             and len(ids) > 0
@@ -420,7 +421,7 @@ def _load(root: Path, owner: PublisherEnrollment, read_only: bool) -> Delegation
 def load_delegation(
     root: Path, *, enrollment: PublisherEnrollment, read_only: bool = False
 ) -> DelegationPolicy:
-    """Load the sealed operator decision. Historical readers cannot authorize a send."""
+    """Read under the caller's lock without reacquiring it. Historical reads grant nothing."""
     try:
         return _load(root, enrollment, read_only)
     except (

@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
+from review_sensei_github import autofix_direct as direct
 from review_sensei_github import autofix_hosted as hosted
 from review_sensei_github.autofix_direct import handle_direct
 from test_autofix_apply import ready, setup_case
@@ -15,7 +16,7 @@ from test_autofix_delegation_control import install_synthetic_delegation
 from test_autofix_preview import NOW, stop_at
 
 from review_sensei.autofix import private
-from review_sensei.autofix.contract import digest
+from review_sensei.autofix.contract import canonical, digest, parse_document
 from review_sensei.errors import ReviewInputError
 from tests.support import autofix_publisher_fixture as peer
 
@@ -102,6 +103,78 @@ def test_no_grant_or_wrong_actor_cannot_claim_the_subject(box):
     with pytest.raises(ReviewInputError):
         handle_direct(box.root, replace(box.command, actor_id=88))
     assert not box.ledger.calls and not (box.root / "source.json").exists()
+
+
+def test_ordinary_hosted_session_cannot_store_a_fresh_direct_command(box):
+    en = box.load()
+    with pytest.raises(ReviewInputError):
+        hosted.hosted_session(
+            en, head=en.scope.head_sha, event=box.command, action="direct"
+        )
+    assert not (box.root / "source.json").exists()
+    assert not box.calls and not box.ledger.calls
+
+
+@pytest.mark.parametrize("when", ["installation", "before_source", "after_source"])
+def test_delegation_must_be_current_before_either_initial_record(
+    box, monkeypatch, when
+):
+    enroll(box)
+    source = box.root / "source.json"
+    proof = box.root / "delegated.json"
+    stop = box.root / "delegation/disabled"
+    begin = direct.begin_delegation
+    record = private.record
+
+    def validate(**kwargs):
+        if when == "installation":
+            raise ReviewInputError("autofix_delegation_publisher_unavailable")
+        result = begin(**kwargs)
+        if when == "before_source":
+            private.create(stop, b"")
+        return result
+
+    def save(path, key, body):
+        record(path, key, body)
+        if path == source and when == "after_source":
+            private.create(stop, b"")
+
+    monkeypatch.setattr(direct, "begin_delegation", validate)
+    monkeypatch.setattr(private, "record", save)
+    with pytest.raises(ReviewInputError, match="delegation_"):
+        handle_direct(box.root, box.command)
+    assert source.exists() == (when == "after_source")
+    assert not proof.exists() and not list((box.root / "records").iterdir())
+    assert not box.calls and not box.ledger.calls
+    if source.exists():
+        retained = source.read_bytes()
+        with pytest.raises(ReviewInputError):
+            handle_direct(box.root, box.command)
+        assert source.read_bytes() == retained
+
+
+@pytest.mark.parametrize("artifact", ["proposal", "authorization"])
+@pytest.mark.parametrize("sent", [False, True])
+def test_same_trigger_cannot_reopen_substituted_publication_evidence(
+    box, artifact, sent
+):
+    prepare(box)
+    if sent:
+        assert handle_direct(box.root, box.command).state == "confirmed"
+        private.create(box.root / "delegation/disabled", b"")
+    path = box.root / "publication" / (artifact + ".json")
+    stored = parse_document(private.read(path))
+    if artifact == "proposal":
+        stored["proposal_digest"] = digest("changed proposal")
+    else:
+        stored["body"]["qualification_sha256"] = digest("changed qualification")
+    path.chmod(0o600)
+    path.write_bytes(canonical(stored))
+    calls = list(box.ledger.calls)
+    with pytest.raises(ReviewInputError, match="publisher_history_changed"):
+        handle_direct(box.root, box.command)
+    assert box.calls == (["apply"] if sent else []) and box.ledger.calls == calls
+    assert (box.root / ".publication-attempt").exists() == sent
 
 
 def test_direct_requires_an_issue_comment_and_apply_mode(box):

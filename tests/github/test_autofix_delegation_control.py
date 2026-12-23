@@ -548,6 +548,19 @@ class DelegationControlTests(unittest.TestCase):
                 self._repin(lambda d, p, o: change(p["observation"]))
                 self._refused()
 
+    def test_human_gates_are_closed_even_after_operator_repinning(self):
+        for name in ("owner", "code_owners", "last_push"):
+            with self.subTest(gate=name):
+                self._repin(
+                    lambda d, p, o: p["observation"]["gates"][name].update(
+                        state="observed",
+                        reason="approved",
+                        review_ids=[63],
+                        bypass=True,
+                    )
+                )
+                self._refused()
+
     def test_changed_scope_route_host_or_installed_publisher_stops_new_work(self):
         self.publisher.return_value = replace(self.owner, expires_at=self.now + 50)
         self._refused()

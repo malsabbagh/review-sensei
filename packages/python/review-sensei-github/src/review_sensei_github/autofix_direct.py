@@ -20,7 +20,7 @@ from review_sensei.autofix.preview import preview
 from .autofix_apply import observe_attempt, publication_summary
 from .autofix_delegation_control import load_delegation
 from .autofix_enrollment import clock, load_enrollment
-from .autofix_hosted import hosted_session, summary
+from .autofix_hosted import _bind_source, _prepare_hosted, summary
 from .autofix_publication import Attempt, publish, retained
 from .autofix_publisher_control import load_publisher
 from .v6_autofix_ingress import HostedAutofixCommand, HostedAutofixResult
@@ -51,9 +51,13 @@ def direct_locked(root: Path, command: HostedAutofixCommand) -> HostedAutofixRes
     ):
         refuse("delegation_ineligible")
 
-    original = hosted_session(
-        en, head=en.scope.head_sha, event=command, action="direct"
-    )
+    def active() -> None:
+        # The loader reopens the publisher and checks the stop marker.
+        if load_delegation(root, enrollment=owner) != policy:
+            refuse("delegation_changed")
+
+    original = _prepare_hosted(en, command, head=en.scope.head_sha, action="direct")
+    active()
     delegation = begin_delegation(
         enrollment=owner,
         policy=policy,
@@ -63,6 +67,10 @@ def direct_locked(root: Path, command: HostedAutofixCommand) -> HostedAutofixRes
         now=clock(),
     )
     proof = root / "delegated.json"
+    active()
+    _bind_source(
+        en, command, original, create=prior is None and not private.exists(proof)
+    )
     if not private.exists(proof):
         if (
             prior
@@ -74,15 +82,13 @@ def direct_locked(root: Path, command: HostedAutofixCommand) -> HostedAutofixRes
         ):
             refuse("delegation_missing")
         original.recheck()
+        active()
         private.record(proof, en.key, delegation)
 
     def current() -> Admission:
         admitted = original.current()
-        if (
-            load_publisher(root) != owner
-            or load_delegation(root, enrollment=owner) != policy
-            or canonical(private.reopen(proof, en.key)) != canonical(delegation)
-        ):
+        active()
+        if canonical(private.reopen(proof, en.key)) != canonical(delegation):
             refuse("delegation_changed")
         return admitted
 

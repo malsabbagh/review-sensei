@@ -184,10 +184,13 @@ def test_changed_input_or_revocation_after_proposal_refuses_original_record(tmp_
         bind_delegation(**(finish | dict(delegation=tampered)))
     for update in (
         dict(policy=replace(start["policy"], enabled=False)),
+        dict(policy=replace(start["policy"], qualification="live")),
         dict(policy=replace(start["policy"], expires_at=NOW + 50)),
         dict(enrollment=replace(owner, committer_id=200)),
         dict(enrollment=replace(owner, dco_required=True)),
     ):
+        with pytest.raises(ReviewInputError):
+            bind_delegation(**(finish | update))
         with pytest.raises(ReviewInputError):
             invoke_delegated(**(call | update))
     assert not (owner.state_dir / "calls").exists()

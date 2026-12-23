@@ -33,6 +33,9 @@ real account nor reads Code grants. It cannot establish real design acceptance,
 waive manual review for unrelated tasks, supply a signature or DCO consent,
 approve a PR, or merge it. The test helper `install_synthetic_delegation` in
 `tests/github/test_autofix_delegation_control.py` creates fixture records only.
+The direct handler tests and `tests/qualification/qualify_autofix_direct.py`
+share that helper from the same trusted test tree. The installed handler does
+not import it or accept a fixture supplied by a PR.
 
 ## Revocation and recovery
 
@@ -41,7 +44,10 @@ before publication. Recheck current permissions, finding, head and the retained
 delegation at the corresponding admission and publication boundaries. Any
 changed binding or missing record holds the operation.
 
-Create `delegation/disabled` to stop new effects. Preserve all records, keys,
+Create `delegation/disabled` and keep it in place to stop new effects.
+The handler checks at admission, before each initial record and at later
+effect boundaries. It cannot detect a marker created and removed between
+checks or recall an operation already sent. Preserve all records, keys,
 the original publisher identity and the existing operation journal. With that
 retained publisher enrollment, `read_only=True` authenticates historical evidence
 after disablement, expiry or removal of active scope policy. Its returned

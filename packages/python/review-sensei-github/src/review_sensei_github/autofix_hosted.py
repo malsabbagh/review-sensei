@@ -84,8 +84,21 @@ def hosted_session(
     if event is None and command.action == "direct":
         # Inspection reads the original bound subject without granting delegation.
         action = "direct"
-    if action not in ("propose", "direct"):
+    # Only direct_locked may claim a new delegated command, after verifying
+    # the current operator decision and preparing the signed delegation.
+    if action not in ("propose", "direct") or (
+        event is not None and action == "direct"
+    ):
         refuse("invalid_command")
+    session = _prepare_hosted(en, command, head=head, action=action)
+    _bind_source(en, command, session, create=event is not None)
+    return session
+
+
+def _prepare_hosted(
+    en: Enrollment, command: HostedAutofixCommand, *, head: str, action: str
+) -> Session:
+    """Admit without writing. The returned session still requires the saved source."""
     source = source_for(en, command, action)
     hosted = controller(en)
     session = en.session(
@@ -96,28 +109,6 @@ def hosted_session(
         runtime=hosted,
         action=action,
     )
-    saved = en.root / "source.json"
-    if not private.exists(saved):
-        if (
-            event is None
-            or private.exists(session.record)
-            or any(
-                private.exists(en.root / (session.record.name + suffix))
-                for suffix in (".owner", ".sealed")
-            )
-        ):
-            refuse("host_source_missing")
-        private.record(
-            saved,
-            en.key,
-            {
-                "schema": "sensei.autofix-host-source/1",
-                "command": asdict(command),
-                "control_sha256": en.control_sha256,
-            },
-        )
-    if original(en) != command:
-        refuse("subject_already_bound")
 
     def current() -> Admission:
         if controller(en) != hosted or original(en) != command:
@@ -136,6 +127,33 @@ def hosted_session(
             }
         ),
     )
+
+
+def _bind_source(
+    en: Enrollment, command: HostedAutofixCommand, session: Session, *, create: bool
+) -> None:
+    saved = en.root / "source.json"
+    if not private.exists(saved):
+        if (
+            not create
+            or private.exists(session.record)
+            or any(
+                private.exists(en.root / (session.record.name + suffix))
+                for suffix in (".owner", ".sealed")
+            )
+        ):
+            refuse("host_source_missing")
+        private.record(
+            saved,
+            en.key,
+            {
+                "schema": "sensei.autofix-host-source/1",
+                "command": asdict(command),
+                "control_sha256": en.control_sha256,
+            },
+        )
+    if original(en) != command:
+        refuse("subject_already_bound")
 
 
 def summary(report: Document) -> HostedAutofixResult:
