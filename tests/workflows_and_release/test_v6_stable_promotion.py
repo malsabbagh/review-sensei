@@ -933,6 +933,30 @@ class StablePromotionTests(unittest.TestCase):
         list_reviews.assert_called_once_with(pr)
         self.assertEqual(obs["case"]["review_id"], latest_review["id"])
 
+    def test_current_case_refuses_incomplete_review_pages_despite_an_approval(self):
+        pr, run_id = self.plan.prs[0], self.plan.runs[0]
+        path = f"pulls/{pr}/reviews?per_page=100"
+        self.data[path] += [{"id": i} for i in range(1, 100)]
+        for page in range(2, marshal.canary.MAX_REVIEW_PAGES + 1):
+            self.data[f"{path}&page={page}"] = [
+                {"id": i} for i in range(100 * page, 100 * (page + 1))
+            ]
+        for case, last_page in (
+            ("exhausted", marshal.canary.MAX_REVIEW_PAGES),
+            ("malformed", 2),
+        ):
+            if case == "malformed":
+                self.data[f"{path}&page=2"] = {"unexpected": True}
+            marshal.canary.api.reset_mock()
+            with (
+                self.subTest(case=case),
+                self.assertRaisesRegex(ValueError, "evidence is incomplete"),
+            ):
+                marshal.current_case(pr, run_id, "APPROVED", SOURCE, RELEASE, CORE)
+            self.assertEqual(
+                marshal.canary.api.call_args, call(f"{path}&page={last_page}")
+            )
+
     def test_workflow_isolates_canary_driver_and_signing_credentials(self):
         text = (ROOT / ".github/workflows/promote-v6-stable.yml").read_text()
         resolve_part, rest = text.split("  canary-pre:\n")

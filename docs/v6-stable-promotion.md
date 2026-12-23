@@ -65,8 +65,13 @@ Credential isolation is enforced across six jobs:
    even if there were no prior approvals. An unexpected approval on an
    older commit stops the refresh before any dismissal. The driver keeps
    approvals on the new commit and dismisses only previously recorded
-   approvals with unchanged IDs and commits. A rejected push leaves prior
-   approvals intact. The driver waits for both fresh `pull_request` runs
+   approvals with unchanged IDs and commits. As in qualification, the App
+   identity requires login `reviewsensei[bot]` and type `Bot`. An approval
+   with that login and a missing or different type stops the refresh.
+   After any dismissals the driver reads all pages once more. If an active
+   App approval still has a prior ID or targets another commit, the driver
+   stops without another dismissal. A rejected push leaves prior approvals intact.
+   The driver waits for both fresh `pull_request` runs
    to complete. Release Marshal credentials and signing keys are not present in this job.
 3. `preflight` (read-only, no secrets): runs `promote_v6_stable.py preflight`
    to verify PyPI provenance, installed wheel behavior, exact fixture diffs,

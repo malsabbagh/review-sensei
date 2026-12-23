@@ -351,6 +351,12 @@ def _dismiss_prior_app_approvals(
         ):
             raise CanaryDriveError("failed to dismiss prior canary approval")
         dismissed.append(review_id)
+    if dismissed:
+        # A successful PUT covers only its own ID. Check once for stale
+        # approvals that raced the writes, without widening the dismissal set.
+        for review_id, commit in _active_app_approvals(pr_number).items():
+            if review_id in prior or commit != new_head:
+                raise CanaryDriveError("unexpected canary approval after dismissal")
     return dismissed
 
 

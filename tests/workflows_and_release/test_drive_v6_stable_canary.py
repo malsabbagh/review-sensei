@@ -381,6 +381,7 @@ class DriveCanaryTests(unittest.TestCase):
                 self.assertEqual(kwargs["env"]["GH_TOKEN"], "canary-tok")
                 dismissals.append(args)
                 events.append(f"dismiss:{args[args.index('PUT') + 1]}")
+                pr_data["pulls/4/reviews?per_page=100"][0]["state"] = "DISMISSED"
                 return subprocess.CompletedProcess(
                     args,
                     0,
@@ -525,6 +526,9 @@ class DriveCanaryTests(unittest.TestCase):
             rid = int(endpoint.split("/")[-2])
             dismissed_ids.append(rid)
             self.assertEqual(kwargs["env"]["GH_TOKEN"], "canary-tok")
+            for row in page_1 + page_2:
+                if row["id"] == rid:
+                    row["state"] = "DISMISSED"
             return subprocess.CompletedProcess(
                 args, 0, _http_raw(200, {"id": rid, "state": "DISMISSED"}), ""
             )
@@ -549,8 +553,42 @@ class DriveCanaryTests(unittest.TestCase):
             [
                 call("pulls/4/reviews?per_page=100"),
                 call("pulls/4/reviews?per_page=100&page=2"),
-            ],
+            ]
+            * 2,
         )
+
+    def test_dismissal_rechecks_stale_and_rebound_approvals_without_retry(self):
+        # Minimal GitHub App review shape, with synthetic ID and commit.
+        old = {
+            "id": 301,
+            "state": "APPROVED",
+            "user": {"login": "reviewsensei[bot]", "type": "Bot"},
+            "commit_id": CLEAN_OLD,
+        }
+        fresh = {**old, "id": 302, "commit_id": "b" * 40}
+        reply = _http_raw(200, {"id": old["id"], "state": "DISMISSED"})
+        for last in (old, {**old, "id": 303}, {**fresh, "id": old["id"]}):
+            with (
+                self.subTest(last=last),
+                patch.object(
+                    driver.canary, "list_pr_reviews", side_effect=[[old], [fresh, last]]
+                ) as reads,
+                patch.object(
+                    subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess([], 0, reply, ""),
+                ) as write,
+            ):
+                with self.assertRaisesRegex(driver.CanaryDriveError, "after dismissal"):
+                    driver._dismiss_prior_app_approvals(
+                        4,
+                        "canary-tok",
+                        prior={old["id"]: CLEAN_OLD},
+                        new_head=fresh["commit_id"],
+                        reason="refresh",
+                    )
+                self.assertEqual(reads.call_args_list, [call(4), call(4)])
+                write.assert_called_once()
 
     def test_approval_snapshot_rejects_rebound_ids_and_preserves_fresh_reviews(self):
         def approval(commit):
@@ -722,7 +760,9 @@ class DriveCanaryTests(unittest.TestCase):
 
         # Control characters and newlines are stripped from dismissal reason.
         with (
-            patch.object(driver.canary, "list_pr_reviews", return_value=valid_review),
+            patch.object(
+                driver.canary, "list_pr_reviews", side_effect=[valid_review, []]
+            ),
             patch.object(
                 subprocess,
                 "run",
