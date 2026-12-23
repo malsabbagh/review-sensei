@@ -1,0 +1,119 @@
+# Confirm a repair preview
+
+This is an optional, disabled-by-default boundary for the trusted controller.
+It requires a compatible standalone CodeSensei publisher. A preview remains
+available for manual use when there is no enrolled writer. No existing
+ReviewSensei installation gains branch-write access.
+
+## What the human confirms
+
+Inspect the private preview, including its repository, PR, branch, complete
+original head, finding, expected behavior, affected paths, proposed diff and
+the results of the independent checks. Use the digest of that **whole
+preview**. The patch digest alone cannot select an authorization.
+
+The explicit command forms for a qualified installation are
+
+```text
+review-sensei autofix apply --enrollment "$CONTROL" --proposal <proposal-digest> --expect-head <original-head-sha> --push
+@reviewsensei autofix apply <proposal-digest>
+```
+
+The second form is a new, unedited PR conversation comment by a currently
+authorized human. The trusted host derives the expected head from the selected
+preview and rechecks it against the live PR. A PR comment is public to everyone
+who can read that PR. Keep the private record, keys and credentials out of
+comments, logs and artifacts.
+
+## Enrollment and handoff
+
+1. The operator pins the two builds, the installed publisher executable and
+   digest, the pre-existing private publisher State, supported route, test or
+   live qualification, publisher and committer accounts, expiry and signing
+   requirements outside the checkout. A local route targets a trusted bare
+   receiver. It cannot represent a hosted GitHub push or receive an issue
+   comment. The hosted route requires its own separately authorized publisher.
+2. The Review owner reopens the retained native result, exact bytes, baseline,
+   candidate and signed preview. It checks the current human, source, policy,
+   finding, dispute state, Git evidence, provider configuration and permission
+   again. A changed input stops the request. Any broader change needs a new
+   human decision.
+3. The owner signs a single `sensei.autofix-publish/1` authorization covering
+   the actor, source, confirmation time, original request, review policy, head,
+   branch, proposal, verified tree, verification digest, ordered changed paths
+   and expiry. Keep the preview, authorization and receipt keys distinct. The
+   publication key depends only on the proposal digest and publication protocol.
+   All commands for this preview must preserve the first authorization.
+4. Persist that exact authorization before dispatch. Only the authorization and
+   sealed proposal are sent in private files to the pinned `autofix-publish`
+   executable. The subprocess gets a fresh working directory and an allowlist
+   of environment variables. It receives no caller tokens. An independently
+   protected Code owner must provide its own fresh preflight grant and checked
+   postimages. No PAT belongs in ReviewSensei, a model process, the PR checkout
+   or the preview record. Existing App permissions stay unchanged.
+5. Code owns the sole conditional append to an existing branch. Its authenticated
+   receipt binds the exact authorization and records publisher, author,
+   committer, signature, DCO and any separately verified co-author. Signing a
+   receipt does not sign a Git commit or certify DCO. Do not configure a
+   co-author before the owner independently verifies the account.
+
+The owner must maintain an isolated, immutable installation and a single
+durable publisher State for the repository. A launcher digest alone cannot
+attest the installed interpreter, dependencies or filesystem. Provisioning,
+live authority and deployment remain separate operator decisions.
+
+## Publisher readiness and inspection
+
+Use the [private preview](autofix-preview.md) and [operator controls](autofix-publisher-control.md)
+with the same subject root. A fresh confirmation writes an authenticated
+claim and the original sealed proposal and authorization under
+`publication/`. A missing independent acknowledgement returns
+`autofix_publisher_not_ready`. The operator must register the exact
+grant and verified postimages. Resume with the original command or delivery.
+No other confirmation may take over this proposal. Before sending, the
+controller rechecks the live source, permission, policy, enrollment and
+publisher readiness. It writes two durable dispatch markers. Either one
+requires read-only reconciliation, even if no response arrived.
+
+Use the following command to read the original publication without any
+permission to send it.
+
+```sh
+review-sensei autofix reconcile --enrollment "$CONTROL" \
+  --proposal "$PROPOSAL_SHA256" --expect-head "$ORIGINAL_HEAD" --json
+```
+
+A confirmed result records the commit and authenticated receipt in the
+private store. Review, CI, owner approval and merge remain independent.
+The command reports an advancing branch separately from the recorded commit.
+
+## Installed synthetic check
+
+Use the [preview qualification arguments](autofix-preview.md#reproduce-the-synthetic-check)
+with `tests/qualification/qualify_autofix_publication.py` and a publisher-capable
+Code build. The temporary receiver is a local bare Git repository. The
+fixture inspects the patch, exercises missing consent and a missing
+acknowledgement, independently exports checked native postimages and
+verifies one commit with the expected parent and tested tree. Repeated
+commands after disablement must return the same receipt.
+
+## Recovery and rollback
+
+- **Unavailable, stale or revoked before dispatch.** Retain the preview and
+  existing evidence. Recheck the operator enrollment and current PR. Never
+  generate another implementation from a rejected apply.
+- **Uncertain or missing acknowledgement.** Preserve the original authorization,
+  operation key and publisher State. Use the publisher's read operation with
+  the original authenticated inputs, even after expiration or disablement.
+  Keep an unresolved or discrepant operation on hold for the operator. A
+  second confirmation cannot authorize another attempt.
+- **Confirmed.** Show the original head, recorded commit, proposal digest,
+  receipt digest and separately observed current head. A recorded commit may
+  already have been superseded. Report fresh review, CI and any native approval
+  as pending until each is independently observed on the new head. Never
+  dismiss reviews, resolve discussions, approve or merge here.
+
+Disable admission and revoke the publisher's grant to stop pending changes.
+Retain the installed reader, private verification material, receipts, holds
+and usage history. A committed change requires a separately authorized revert.
+See [ADR 0161](adr/0161-explicit-autofix-publication.md) for the decision.

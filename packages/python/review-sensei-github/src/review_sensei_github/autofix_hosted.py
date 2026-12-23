@@ -184,7 +184,12 @@ def plan_hosted(root: Path) -> None:
     # invocation has no authority to dispatch an unrelated review.
     if not reserved(read_event_payload(Path(os.environ["GITHUB_EVENT_PATH"]))):
         refuse("invalid_command")
-    plan_workflow(autofix_handler=partial(handle, root))
+    from .autofix_apply import handle_apply
+
+    plan_workflow(
+        autofix_handler=partial(handle, root),
+        autofix_apply_handler=partial(handle_apply, root),
+    )
 
 
 def main() -> int:

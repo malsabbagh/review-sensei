@@ -200,6 +200,7 @@ def _report(
         "repository": request["repository"],
         "pull_request": request["pull_request"],
         "head_sha": request["head_sha"],
+        "head_ref": request["head_ref"],
         "review_id": request["review_id"],
         "finding_id": request["finding_id"],
         "result_sha256": request["result_sha256"],

@@ -1,0 +1,159 @@
+"""Explicit confirmation for the exact retained preview, never a repair retry."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import asdict
+from datetime import datetime
+from pathlib import Path
+
+from review_sensei.autofix import private
+from review_sensei.autofix.admission import Admission, refuse
+from review_sensei.autofix.contract import Document, canonical, digest
+from review_sensei.autofix.preview import preview
+from review_sensei.autofix.publish import authorize_apply
+
+from .autofix_enrollment import clock, load_enrollment
+from .autofix_hosted import hosted_session, source_for
+from .autofix_publication import Attempt, publish, retained
+from .autofix_publisher_control import load_publisher
+from .v6_autofix_ingress import HostedAutofixCommand, HostedAutofixResult
+
+
+def apply_locked(
+    root: Path,
+    *,
+    expected: str,
+    head: str | None,
+    push: bool,
+    event: HostedAutofixCommand | None = None,
+    reconcile: bool = False,
+) -> Document:
+    """Both installed CLI and trusted handler hold the enrollment lock."""
+    if (
+        not re.fullmatch("[a-f0-9]{64}", expected)
+        or event is None
+        and (head is None or not re.fullmatch("[a-f0-9]{40}", head))
+        or event is not None
+        and (event.action != "apply" or event.identifier != expected)
+        or (not reconcile and push is not True)
+        or (reconcile and (event is not None or push))
+    ):
+        refuse("invalid_command")
+    trigger = (
+        digest(asdict(event))
+        if event
+        else digest({"action": "apply", "proposal": expected, "head": head})
+    )
+    prior = retained(
+        root, expected=expected, head=head, trigger=None if reconcile else trigger
+    )
+    if prior and (prior.dispatched() or reconcile):
+        return publish(prior, load_publisher(root, read_only=True), observe=True)
+    if reconcile:
+        refuse("publisher_history_missing")
+
+    en = load_enrollment(root, now=clock())
+    s = en.scope
+    if s.mode not in ("explicit", "apply"):
+        refuse("disabled")
+    if head is not None and head != s.head_sha:
+        refuse("wrong_subject")
+    if event and en.grant.execution != "hosted":
+        refuse("wrong_execution_environment")
+    owner = load_publisher(root)
+    if event and owner.route != "hosted":
+        refuse("wrong_execution_environment")
+    source = source_for(en, event, "apply") if event else None
+    session = (
+        hosted_session(en, head=s.head_sha)
+        if en.grant.execution == "hosted"
+        else en.session(
+            pr=f"{s.repository}#{s.pull_request}", head=s.head_sha, label=s.finding_id
+        )
+    )
+    result = preview(session, expected=expected)
+    if result.proposal is None or result.previewed_at is None:
+        refuse("unverified_proposal")
+    proposal = result.proposal
+
+    def confirmation() -> Admission:
+        return en.reader(confirmation_id=source.comment_id if source else None).admit(
+            scope=s,
+            app=en.app,
+            expected_head=s.head_sha,
+            label=s.finding_id,
+            now=clock(),
+            source=source,
+            action="apply",
+            proposal_digest=expected,
+        )
+
+    first = confirmation()
+    # On repeats reuse the original time and authorization. A later clock
+    # cannot create a different publisher grant or revive an expired one.
+    confirmed_at = (
+        int(datetime.fromisoformat(event.created_at).timestamp())
+        if event
+        else prior.authorization["body"]["confirmed_at"]
+        if prior
+        else clock()
+    )
+    authorization = authorize_apply(
+        enrollment=owner,
+        proposal=proposal,
+        admission=first,
+        expected_digest=expected,
+        expected_head=s.head_sha,
+        previewed_at=result.previewed_at,
+        confirmed_at=confirmed_at,
+        now=clock(),
+        push=push,
+    )
+    attempt = Attempt(root, proposal, authorization, trigger)
+    if prior is not None and (
+        attempt != prior or canonical(prior.authorization) != canonical(authorization)
+    ):
+        refuse("publisher_confirmation_mismatch")
+
+    def current() -> None:
+        session.recheck()
+        if confirmation() != first or load_publisher(root) != owner:
+            refuse("publisher_admission_changed")
+
+    if prior is None:
+        current()
+        attempt.persist(owner)
+    return publish(attempt, owner, observe=False, current=current)
+
+
+def publication_summary(report: Document) -> HostedAutofixResult:
+    status = report["state"]
+    return HostedAutofixResult(
+        state=status,
+        head_sha=report["expected_head_sha"],
+        proposal_digest=report["proposal_digest"],
+        commit_sha=report["commit_sha"],
+        receipt_digest=report["receipt_digest"],
+        observed_head_sha=report["observed_head_sha"],
+        reason=(
+            "publisher_not_ready"
+            if report["reason"] == "autofix_publisher_not_ready"
+            else "fresh_gates_pending"
+            if status == "confirmed" and report["current"]
+            else "head_unconfirmed"
+            if status == "confirmed"
+            else "policy_denied"
+            if status == "refused"
+            else "ownership_uncertain"
+        ),
+    )
+
+
+def handle_apply(root: Path, command: HostedAutofixCommand) -> HostedAutofixResult:
+    with private.exclusive(root):
+        return publication_summary(
+            apply_locked(
+                root, expected=command.identifier, head=None, event=command, push=True
+            )
+        )

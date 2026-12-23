@@ -32,6 +32,10 @@ lead to reads against that operation.
 before conversation and review. An explicitly selected synthetic entrypoint
 binds current admission to an [authenticated controller](autofix-host-runtime.md).
 
+[ADR 0161](adr/0161-explicit-autofix-publication.md) separates a fresh
+[human confirmation](autofix-publication.md) from the [independent publisher](autofix-publisher-control.md).
+CodeSensei owns the conditional update. ReviewSensei stores its receipt.
+
 ## v6 GitHub review inputs
 
 The batch plan partitions reviewable hunks and fragments into provider batches.

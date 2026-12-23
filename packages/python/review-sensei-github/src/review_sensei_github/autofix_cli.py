@@ -32,7 +32,7 @@ def _arguments(argv: list[str]) -> argparse.Namespace:
         description="Operate on a trusted enrollment outside the PR checkout.",
     )
     subs = parser.add_subparsers(dest="action", required=True)
-    for command in ("doctor", "propose", "inspect"):
+    for command in ("doctor", "propose", "inspect", "apply", "reconcile"):
         selected = subs.add_parser(command, allow_abbrev=False)
         selected.add_argument(
             "--enrollment", type=Path, required=True, metavar="DIRECTORY"
@@ -42,9 +42,12 @@ def _arguments(argv: list[str]) -> argparse.Namespace:
             selected.add_argument("--pr", required=True, metavar="OWNER/REPO#NUMBER")
             selected.add_argument("--head", required=True, metavar="FULL_SHA")
             selected.add_argument("--finding", required=True, metavar="RS-ID")
-        if command == "inspect":
+        if command in ("inspect", "apply", "reconcile"):
             selected.add_argument("--proposal", required=True, metavar="SHA256")
             selected.add_argument("--expect-head", required=True, metavar="FULL_SHA")
+        if command == "apply":
+            selected.add_argument("--push", action="store_true", required=True)
+        if command == "inspect":
             selected.add_argument(
                 "--output", type=Path, required=True, metavar="NEW_PRIVATE_PATCH"
             )
@@ -73,6 +76,16 @@ def _workload(scope: RepairScope) -> Document:
 def _execute(args: argparse.Namespace) -> Document:
     root = args.enrollment
     with private.exclusive(root):
+        if args.action in ("apply", "reconcile"):
+            from .autofix_apply import apply_locked
+
+            return apply_locked(
+                root,
+                expected=args.proposal,
+                head=args.expect_head,
+                push=getattr(args, "push", False),
+                reconcile=args.action == "reconcile",
+            )
         en = load_enrollment(root, now=clock())
         if args.action == "doctor":
             if en.grant.execution == "hosted":
@@ -145,6 +158,28 @@ def _render(report: Document, *, as_json: bool) -> str:
     if as_json:
         return json.dumps(report, sort_keys=True, ensure_ascii=True)
     lines = ["Autofix " + report["state"]]
+    if report.get("expected_head_sha"):
+        lines.extend(
+            [
+                f"{report['repository']}#{report['pull_request']} on {report['head_ref']}",
+                "Original head " + report["expected_head_sha"],
+                "Proposal " + report["proposal_digest"],
+                "Operation " + report["operation_key"],
+                "Observed head " + (report["observed_head_sha"] or "unavailable"),
+            ]
+        )
+        if report.get("commit_sha"):
+            lines.extend(
+                [
+                    "Recorded commit " + report["commit_sha"],
+                    "Receipt " + report["receipt_digest"],
+                    "Fresh review and CI are pending. Native approval is unobserved.",
+                ]
+            )
+        if report.get("reason"):
+            lines.append(report["reason"])
+        lines.append(report["next_action"])
+        return "\n".join(lines)
     if "role" in report:
         lines.append(json.dumps(report["role"], sort_keys=True))
     if "workload" in report:
@@ -153,6 +188,7 @@ def _render(report: Document, *, as_json: bool) -> str:
         lines.extend(
             [
                 f"{report['repository']}#{report['pull_request']} at {report['head_sha']}",
+                "Target branch " + report.get("head_ref", "unavailable"),
                 f"Review {report['review_id']} · finding {report['finding_id']}",
                 "Checked paths " + ", ".join(report["paths"]),
                 f"Before {report['before']['verdict']} · after {(report['after'] or {}).get('verdict', 'unverified')}",
@@ -210,7 +246,7 @@ def run_autofix(argv: list[str]) -> int:
             "reason": reason,
             "next_action": "Check the original enrollment, current head and retained evidence. Preserve any existing operation.",
         }
-    if report["state"] not in ("ready", "preview_ready"):
+    if report["state"] not in ("ready", "preview_ready", "confirmed"):
         report.setdefault(
             "next_action",
             {
@@ -224,4 +260,4 @@ def run_autofix(argv: list[str]) -> int:
             ),
         )
     print(_render(report, as_json="--json" in argv))
-    return 0 if report["state"] in ("ready", "preview_ready") else 2
+    return 0 if report["state"] in ("ready", "preview_ready", "confirmed") else 2

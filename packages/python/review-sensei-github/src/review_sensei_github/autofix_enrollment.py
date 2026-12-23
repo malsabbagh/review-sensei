@@ -112,12 +112,32 @@ class Enrollment:
     def synthetic(self) -> bool:
         return self.fixture_sha256 is not None
 
-    def reader(self) -> GitHubReader:
+    def reader(self, *, confirmation_id: int | None = None) -> GitHubReader:
         if self.fixture_sha256 is not None:
             raw = private.read(self.root / "github-fixture.json")
             if sha(raw) != self.fixture_sha256:
                 refuse("fixture_changed")
-            return GitHubReader(cast(GitHubHttp, _Fixture(parse_document(raw))), "")
+            routes = parse_document(raw)
+            if confirmation_id is not None:
+                # An independent fixture authority supplies the later live comment.
+                # Never infer its body or permission from the triggering event.
+                receipt = private.reopen(
+                    self.root / "confirmation-fixture.json", self.key
+                )
+                if (
+                    set(receipt) != {"schema", "control_sha256", "comment"}
+                    or receipt["schema"] != "sensei.autofix-fixture-comment/1"
+                    or receipt["control_sha256"] != self.control_sha256
+                    or receipt["comment"]["id"] != confirmation_id
+                ):
+                    refuse("comment_changed")
+                path = (
+                    f"/repos/{self.scope.repository}/issues/comments/{confirmation_id}"
+                )
+                if path in routes:
+                    refuse("comment_changed")
+                routes[path] = receipt["comment"]
+            return GitHubReader(cast(GitHubHttp, _Fixture(routes)), "")
         credential = os.environ.get(_READ_TOKEN, "")
         if not credential.strip():
             refuse("operator_read_token_required")

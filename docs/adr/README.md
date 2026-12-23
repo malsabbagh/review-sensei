@@ -11,6 +11,7 @@ Process: `docs/process/adr-process.md`
 
 | ADR | Status | Decision | Related issue | Notes |
 | --- | --- | --- | --- | --- |
+| [0161](0161-explicit-autofix-publication.md) | Proposed | Bind explicit publication to one verified preview | [#822](https://github.com/malsabbagh/review-sensei/issues/822) | One independently provisioned publisher and read-only recovery |
 | [0159](0159-hosted-autofix-preview.md) | Proposed | Reserve the autofix namespace before v6 dispatch | [#820](https://github.com/malsabbagh/review-sensei/issues/820) | Trusted synthetic controller, private inspection and no new grants |
 | [0158](0158-installed-autofix-preview.md) | Proposed | Recover one private preview through installed CLIs | [#819](https://github.com/malsabbagh/review-sensei/issues/819) | Record intent before each effect and revalidate before inspection |
 | [0157](0157-hosted-decision-role-isolation.md) | Proposed | Inspect independent hosted Decision bindings offline | [#821](https://github.com/malsabbagh/review-sensei/issues/821) | Mixed-origin execution remains held |
