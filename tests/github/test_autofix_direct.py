@@ -275,6 +275,45 @@ def test_lost_publication_reply_cannot_repeat_the_send(box, monkeypatch, capsys)
     assert box.ledger.effects.count("propose") == 1
 
 
+@pytest.mark.parametrize("lost_reply", [False, True])
+@pytest.mark.parametrize("drift", ["missing", "replaced"])
+def test_reconciliation_requires_original_delegation(box, capsys, lost_reply, drift):
+    prepare(box)
+    box.lose = lost_reply
+    if lost_reply:
+        with pytest.raises(ReviewInputError):
+            handle_direct(box.root, box.command)
+    else:
+        assert handle_direct(box.root, box.command).state == "confirmed"
+    private.create(box.root / "delegation/disabled", b"")
+    marker = box.root / ".publication-attempt"
+    witness = private.read(marker)
+    calls = list(box.ledger.calls)
+    path = box.root / "delegated.json"
+    original = private.read(path)
+    proof = private.reopen(path, box.owner.proposal_key)
+    path.unlink()
+    if drift == "replaced":
+        other = peer.signed(
+            proof["body"] | {"qualification_sha256": digest("different")},
+            b"d" * 32,
+            b"reviewsensei:autofix-delegation:v1\0",
+        )
+        private.record(path, box.owner.proposal_key, other)
+    with pytest.raises(ReviewInputError, match="delegation_"):
+        handle_direct(box.root, box.command)
+    assert invoke(capsys, box.observe, status=2)["state"] == "held"
+    assert box.calls == ["apply"] and box.ledger.calls == calls
+    assert private.read(marker) == witness
+    assert (box.root / "publication/result.json").exists() != lost_reply
+
+    # Restoring the exact proof allows readback, never a second send.
+    path.unlink(missing_ok=True)
+    private.create(path, original)
+    assert invoke(capsys, box.observe)["commit_sha"] == peer.COMMIT
+    assert box.calls == ["apply", "read"] and box.ledger.calls == calls
+
+
 def test_a_propose_only_delivery_never_selects_the_delegated_path(box):
     enroll(box)
     assert hosted.handle(box.root, box.command).state == "refused"

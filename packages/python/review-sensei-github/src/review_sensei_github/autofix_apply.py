@@ -33,6 +33,13 @@ def observe_attempt(attempt: Attempt) -> Document:
             refuse("delegation_control_unavailable")
 
         policy = load_delegation(attempt.root, enrollment=owner, read_only=True)
+        # Readback needs the original instruction, even after new sends are disabled.
+        try:
+            proof = private.reopen(attempt.root / "delegated.json", owner.proposal_key)
+        except OSError:
+            refuse("delegation_control_unavailable")
+        if digest(proof) != attempt.authorization["body"].get("delegation_sha256"):
+            refuse("delegation_changed")
         return publish(
             attempt,
             owner,
