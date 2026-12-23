@@ -89,6 +89,8 @@ def check_other_grants(
             actor.get("actor_type") == "Integration" and actor.get("actor_id") == app_id
             for actor in value["bypass_actors"]
         ):
+            if bot.is_isolated_status_checks_ruleset(value, app_id):
+                continue
             raise ValueError("dedicated App already bypasses another active ruleset")
 
 

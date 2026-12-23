@@ -185,6 +185,112 @@ class DocsAppGuardTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "non-PR"):
             self.check()
 
+    def test_isolated_status_checks_ruleset_exception_is_bounded(self):
+        def status_ruleset(ruleset_id=30164489, *, bypass=None, can_bypass="always"):
+            return {
+                "id": ruleset_id,
+                "name": "main-ci-required",
+                "target": "branch",
+                "source_type": "Repository",
+                "source": "malsabbagh/review-sensei",
+                "enforcement": "active",
+                "conditions": copy.deepcopy(BOT.MAIN_CONDITIONS),
+                "rules": [
+                    {
+                        "type": "required_status_checks",
+                        "parameters": {
+                            "strict_required_status_checks_policy": False,
+                            "do_not_enforce_on_create": True,
+                            "required_status_checks": [
+                                {"context": "Required checks", "integration_id": 15368}
+                            ],
+                        },
+                    }
+                ],
+                "bypass_actors": [BOT.app_bypass(APP_ID)] if bypass is None else bypass,
+                "current_user_can_bypass": can_bypass,
+            }
+
+        def check_with(ci_rule):
+            values = [self.core, self.pr, ci_rule]
+            with (
+                patch.object(BOT, "api", side_effect=self.api),
+                patch.object(BOT.docs, "api_pages", return_value=active_rules(values)),
+                patch.object(
+                    BOT.docs,
+                    "api",
+                    side_effect=lambda path: {f"rulesets/{v['id']}": v for v in values}[
+                        path
+                    ],
+                ),
+            ):
+                return BOT.check(str(APP_ID), SLUG)
+
+        for allowed in (
+            status_ruleset(bypass=[BOT.app_bypass(APP_ID)], can_bypass="always"),
+            status_ruleset(
+                bypass=[BOT.ADMIN_BYPASS, BOT.app_bypass(APP_ID)],
+                can_bypass="always",
+            ),
+            status_ruleset(bypass=[], can_bypass="never"),
+        ):
+            with self.subTest(allowed=allowed["bypass_actors"]):
+                self.assertEqual(check_with(allowed)["name"], f"{SLUG}[bot]")
+
+        for label, bad in (
+            (
+                "mixed-core-rule",
+                {
+                    **status_ruleset(),
+                    "rules": [
+                        *status_ruleset()["rules"],
+                        {"type": "non_fast_forward"},
+                    ],
+                },
+            ),
+            (
+                "wrong-conditions",
+                {
+                    **status_ruleset(),
+                    "conditions": {
+                        "ref_name": {"include": ["refs/heads/*"], "exclude": []}
+                    },
+                },
+            ),
+            (
+                "empty-checks",
+                {
+                    **status_ruleset(),
+                    "rules": [
+                        {
+                            "type": "required_status_checks",
+                            "parameters": {"required_status_checks": []},
+                        }
+                    ],
+                },
+            ),
+            (
+                "wrong-actor",
+                status_ruleset(bypass=[BOT.app_bypass(999)], can_bypass="always"),
+            ),
+            (
+                "extra-actor",
+                status_ruleset(
+                    bypass=[
+                        BOT.ADMIN_BYPASS,
+                        BOT.app_bypass(APP_ID),
+                        {"actor_id": 1, "actor_type": "Team", "bypass_mode": "always"},
+                    ],
+                    can_bypass="always",
+                ),
+            ),
+            ("bypass-never-with-grant", status_ruleset(can_bypass="never")),
+            ("bypass-none", status_ruleset(can_bypass=None)),
+            ("bypass-pr-only", status_ruleset(can_bypass="pull_requests_only")),
+        ):
+            with self.subTest(rejected=label), self.assertRaises(ValueError):
+                check_with(bad)
+
     def test_mixed_rules_wrong_actor_or_weakened_pr_are_rejected(self):
         original = copy.deepcopy(self.pr)
         for key, value in (
@@ -385,6 +491,34 @@ class DocsAppConfigurationTests(unittest.TestCase):
         self.values[88] = other
         with self.assertRaisesRegex(ValueError, "another active ruleset"):
             self.configure()
+        self.assertEqual(self.writes, [])
+
+    def test_isolated_status_checks_grant_is_allowed_by_owner_setup(self):
+        ci_ruleset = {
+            "id": 30164489,
+            "name": "main-ci-required",
+            "target": "branch",
+            "source_type": "Repository",
+            "source": "malsabbagh/review-sensei",
+            "enforcement": "active",
+            "conditions": copy.deepcopy(BOT.MAIN_CONDITIONS),
+            "rules": [
+                {
+                    "type": "required_status_checks",
+                    "parameters": {
+                        "strict_required_status_checks_policy": False,
+                        "do_not_enforce_on_create": True,
+                        "required_status_checks": [
+                            {"context": "Required checks", "integration_id": 15368}
+                        ],
+                    },
+                }
+            ],
+            "bypass_actors": [BOT.app_bypass(APP_ID)],
+        }
+        self.values[30164489] = ci_ruleset
+        change = self.configure(False)
+        self.assertEqual(change["review_source"]["rules"], [BOT.PR_RULE])
         self.assertEqual(self.writes, [])
 
 
