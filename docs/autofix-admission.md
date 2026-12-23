@@ -34,9 +34,12 @@ Keep integration disabled where that independent scope is unavailable.
    assessment. A superseding native verdict invalidates the old selection.
 5. Hold on a paused review, an active App check or owner, or an unresolved
    ledger hold for the current head. A pending App write on this PR blocks
-   admission even after the head changes until a matching receipt confirms
-   the effect. Repeat admission before dispatch and
-   require the same immutable observation. A fresh permission denial or
+   admission even after the head changes. Require a matching receipt or
+   the App's proof that this exact write was never submitted or was
+   definitively rejected. The proof requires the original owner, PR slot,
+   writer epoch, generation, operation, head and payload. Conflicting
+   evidence keeps the hold. Repeat admission before dispatch and require
+   the same immutable observation. A fresh permission denial or
    changed binding stops the operation. A duplicate event derives the same
    key and must use the original controller.
 

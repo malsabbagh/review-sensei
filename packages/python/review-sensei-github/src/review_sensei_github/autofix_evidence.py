@@ -27,16 +27,19 @@ from .v6_post_delivery import (
     V6ReviewBinding,
     _completed_finding_review,
     _owned_native_review,
+    _proved_unsubmitted,
     _receipted_review_proof,
 )
 from .v6_recovery_ledger import (
     CompletionReceiptRecord,
     DurableHoldRecord,
+    NonSubmissionProofRecord,
     OwnerMarkerRecord,
     V6LedgerRecord,
     WriteIntentRecord,
     canonical_sha256,
     extract_v6_record_markers,
+    parse_v6_slot_key,
     verify_app_authored_record,
 )
 
@@ -76,21 +79,40 @@ class FindingProof:
     inline_id: int | None
 
 
-def _guard_writer(records: Sequence[V6LedgerRecord], head: str, now: int) -> None:
-    completed = {
-        (r.operation_id, r.payload_sha256, r.writer_epoch)
-        for r in records
-        if isinstance(r, CompletionReceiptRecord)
-    }
+def _guard_writer(
+    records: Sequence[V6LedgerRecord], scope: RepairScope, app: ReviewApp, now: int
+) -> None:
+    # Only verified markers from this PR's issue comments reach this boundary.
+    # A write can still land after the branch advances. A different operation
+    # or a later generation cannot settle it.
+    receipts: dict[tuple[str, int], str] = {}
+    lineage: dict[str, list[V6LedgerRecord]] = {}
     for record in records:
-        # An unconfirmed PR write can still land after the branch advances.
-        if (
-            isinstance(record, WriteIntentRecord)
-            and (record.operation_id, record.payload_sha256, record.writer_epoch)
-            not in completed
-        ):
-            refuse("uncertain_review_effect")
-        if getattr(record, "pr_head_sha", None) != head:
+        if isinstance(record, (OwnerMarkerRecord, NonSubmissionProofRecord)):
+            lineage.setdefault(record.operation_id, []).append(record)
+        if isinstance(record, CompletionReceiptRecord):
+            key = record.operation_id, record.writer_epoch
+            if key in receipts:
+                refuse("uncertain_review_effect")
+            receipts[key] = record.payload_sha256
+        if isinstance(record, OwnerMarkerRecord):
+            host, app_id, _, repo_id, pr = parse_v6_slot_key(record.slot_key)
+            if (host, app_id, repo_id, pr) != (
+                "github.com",
+                app.app_id,
+                scope.repository_id,
+                scope.pull_request,
+            ):
+                refuse("uncertain_review_effect")
+    for record in records:
+        if isinstance(record, WriteIntentRecord):
+            receipt = receipts.get((record.operation_id, record.writer_epoch))
+            if _proved_unsubmitted(lineage.get(record.operation_id, ()), record):
+                if receipt is not None:
+                    refuse("uncertain_review_effect")
+            elif receipt != record.payload_sha256:
+                refuse("uncertain_review_effect")
+        if getattr(record, "pr_head_sha", None) != scope.head_sha:
             continue
         if (
             isinstance(record, DurableHoldRecord)
@@ -196,7 +218,7 @@ def prove_finding(
                 extract_v6_record_markers(body, strict=True)
         entries = _extract_verified_records(comments, **expected)
         records = [r for _, _, r in entries]
-        _guard_writer(records, scope.head_sha, now)
+        _guard_writer(records, scope, app, now)
         state = load_v6_maintainer_state(comments, head_sha=scope.head_sha, **expected)
         if state.paused:
             refuse("review_paused")

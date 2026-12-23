@@ -8,10 +8,15 @@ from unittest.mock import MagicMock, Mock
 from urllib.request import Request
 
 import pytest
-from autofix_github import API, BOT, ROUTE, History
+from autofix_github import API, APP, BOT, DATE, ROUTE, History
 from review_sensei_github import autofix_evidence, autofix_intake
 from review_sensei_github.http import MAX_PAGINATION_PAGES
-from review_sensei_github.v6_recovery_ledger import format_v6_record_marker
+from review_sensei_github.v6_coordinator_client import build_v6_slot_key
+from review_sensei_github.v6_recovery_ledger import (
+    NonSubmissionProofRecord,
+    OwnerMarkerRecord,
+    format_v6_record_marker,
+)
 
 from review_sensei.errors import ReviewInputError
 
@@ -28,6 +33,152 @@ def test_pending_write_still_matters_after_the_head_changes():
         1, dict(id=71, body=format_v6_record_marker(receipt), **BOT)
     )
     assert current.admit().scope.head_sha == current.head
+
+
+def _unsubmitted(*, fault=None):
+    gh = History()
+    prior = History(head="a" * 40)
+    intent = replace(prior.records[1], record_id="prior", generation=1)
+    slot = build_v6_slot_key(
+        host="example.invalid" if fault == "host" else "github.com",
+        app_id=APP.app_id + 1 if fault == "app" else APP.app_id,
+        installation_id=4,
+        base_repo_id=102 if fault == "repository" else gh.scope.repository_id,
+        pr_number=43 if fault == "other_pr" else 42,
+    )
+    owner = OwnerMarkerRecord(
+        record_id="publisher",
+        slot_key=slot,
+        operation_id=intent.operation_id,
+        reservation_id="reserved",
+        generation=1,
+        lease_epoch=1,
+        run_id="110",
+        run_attempt=1,
+        pr_head_sha=prior.head,
+        workflow_sha="1" * 40,
+        acquired_at="2026-12-22T20:57:00Z",
+        expires_at=DATE,
+        coordinator_attestation_mac="2" * 64,
+    )
+    proof = NonSubmissionProofRecord(
+        record_id="aborted",
+        slot_key=slot,
+        operation_id=intent.operation_id,
+        generation=1,
+        pr_head_sha=prior.head,
+        proof_kind="pre_dispatch_terminal_abort",
+        payload_sha256=intent.payload_sha256,
+        recorded_at=DATE,
+    )
+    if fault == "rejected":
+        proof = replace(
+            proof, proof_kind="definitive_github_rejection", http_status=422
+        )
+    if fault == "epoch":
+        owner = replace(owner, lease_epoch=2)
+    if fault == "generation":
+        proof = replace(proof, generation=2)
+    if fault == "payload":
+        proof = replace(proof, payload_sha256="f" * 64)
+    if fault == "head":
+        proof = replace(proof, pr_head_sha=gh.head)
+    if fault == "operation":
+        proof = replace(proof, operation_id="other")
+    if fault == "slot":
+        proof = replace(proof, slot_key=slot.replace(":4:", ":5:"))
+    records = [intent, proof] if fault == "no_owner" else [owner, intent, proof]
+    if fault == "conflict":
+        records.append(
+            replace(prior.records[2], record_id="prior-receipt", github_effect_id=82)
+        )
+    for index, record in enumerate(records):
+        gh.comments.insert(
+            index, dict(id=70 + index, body=format_v6_record_marker(record), **BOT)
+        )
+    if fault == "unverified":
+        gh.comments[2]["user"] = {"login": "someone", "type": "User", "id": 79}
+    return gh
+
+
+@pytest.mark.parametrize("reason", ["aborted", "rejected"])
+def test_attested_non_submission_settles_only_the_prior_intent(reason):
+    gh = _unsubmitted(fault=reason)
+    assert gh.admit().scope == gh.scope
+    assert gh.admit(hosted=True).scope == gh.scope
+    comment_paths = [
+        path
+        for _, path in gh.calls
+        if path.endswith("/comments") and "/issues/" in path
+    ]
+    assert comment_paths == [API + "/issues/42/comments"] * 2
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "epoch",
+        "generation",
+        "payload",
+        "head",
+        "operation",
+        "slot",
+        "no_owner",
+        "unverified",
+        "other_pr",
+        "repository",
+        "app",
+        "host",
+        "conflict",
+    ],
+)
+def test_unproven_or_contradictory_non_submission_still_holds(fault):
+    with pytest.raises(ReviewInputError, match="autofix_uncertain_review_effect"):
+        _unsubmitted(fault=fault).admit()
+
+
+@pytest.mark.parametrize(
+    "kind,mode",
+    [
+        ("commit", "160000"),
+        ("blob", "120000"),
+        ("tree", "160000"),
+        ("blob", "040000"),
+    ],
+)
+def test_an_intermediate_entry_must_be_a_directory_before_descent(kind, mode):
+    gh = History()
+    gh.scope = replace(gh.scope, reads=("a/rules.json",))
+    child = "9" * 40
+    gh.tree["tree"].append(dict(type=kind, mode=mode, path="a", sha=child))
+    with pytest.raises(ReviewInputError, match="autofix_scope_not_regular"):
+        gh.admit()
+    assert not any(path.endswith(child) for _, path in gh.calls)
+
+
+def test_same_review_with_a_different_intent_and_receipt_payload_is_ineligible():
+    gh = History()
+    for index in (1, 2):
+        record = replace(gh.records[index], payload_sha256="5" * 64)
+        gh.comments[index]["body"] = format_v6_record_marker(record)
+    with pytest.raises(ReviewInputError, match="autofix_review_incomplete"):
+        gh.admit()
+
+
+@pytest.mark.parametrize("field", ["line", "side", "body"])
+def test_native_inline_projection_requires_the_original_fields(field):
+    gh = History()
+    del gh.inline[0][field]
+    with pytest.raises(ReviewInputError, match="autofix_native_review_changed"):
+        gh.admit()
+
+
+def test_multiple_receipts_cannot_settle_one_writer_epoch():
+    gh = History()
+    receipt = replace(gh.records[2], record_id="second-receipt", github_effect_id=84)
+    gh.comments.append(dict(id=72, body=format_v6_record_marker(receipt), **BOT))
+    with pytest.raises(ReviewInputError, match="autofix_uncertain_review_effect"):
+        gh.admit()
 
 
 def test_writer_cannot_select_a_directory():
@@ -95,7 +246,9 @@ def test_incomplete_or_unstable_check_pages_never_clear_the_gate(fault):
         gh.routes[prefix + str(page)] = dict(total_count=total, check_runs=rows)
     with pytest.raises(ReviewInputError, match="autofix_check_state_unknown"):
         gh.admit()
-    assert sum(path.startswith(prefix) for _, path in gh.calls) <= MAX_PAGINATION_PAGES
+    expected = {"too_many": 1, "over_budget": MAX_PAGINATION_PAGES}.get(fault, 2)
+    pages = [path for _, path in gh.calls if path.startswith(prefix)]
+    assert pages == [prefix + str(page) for page in range(1, expected + 1)]
 
 
 def test_thread_cursors_cannot_extend_the_read_budget(monkeypatch):
