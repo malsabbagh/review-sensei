@@ -22,6 +22,7 @@ from .autofix_status_evidence import (
     sha,
 )
 from .checks import REVIEW_CHECK_EXTERNAL_ID, REVIEW_CHECK_NAME, review_check_outcome
+from .errors import GitHubHTTPError
 from .http import GitHubHttp
 from .v6_post_delivery import _approval_payload
 from .v6_recovery_ledger import canonical_sha256, effect_tag
@@ -118,6 +119,7 @@ class _Reader:
         self.pr_path = f"{self.path}/pulls/{self.number}"
         self.http = http
         self.token = token
+        self.row_ids: dict[str, set[int | str]] = {}
 
     def get(self, path: str, *, variables: Document | None = None) -> Document:
         body: Document | None = (
@@ -134,10 +136,20 @@ class _Reader:
         return result
 
     def rows(self, path: str) -> list[Document]:
-        rows = self.http.paginate(path=path, token=self.token)
+        # These endpoints return bare arrays without total_count. Require a
+        # complete response on every page and the same IDs on both walks.
+        try:
+            rows = self.http.paginate(
+                path=path, token=self.token, require_http_200=True
+            )
+        except GitHubHTTPError as exc:
+            if exc.http_status == 206:
+                raise Hold("incomplete_inventory") from exc
+            raise
         require(all(type(row) is dict for row in rows))
-        ids = [row["id"] for row in rows]
-        require(len(ids) == len(set(ids)), "ambiguous_inventory")
+        ids = {row["id"] for row in rows}
+        require(len(rows) == len(ids), "ambiguous_inventory")
+        require(self.row_ids.setdefault(path, ids) == ids, "incomplete_inventory")
         return rows
 
     def inventory(self, path: str, name: str) -> list[Document]:
@@ -355,6 +367,8 @@ class _Reader:
                 latest[who[0]] = when, review
         require(original, "original_review_missing")
         require(app_approvals <= 1, "ambiguous_app_approval")
+        # Choose each reviewer's latest verdict across the PR before filtering
+        # by head. A later verdict on another commit supersedes a head approval.
         valid: dict[int, int] = {}
         app = _gate("pending", "native_approval_missing")
         for uid, (submitted, review) in latest.items():
@@ -605,6 +619,11 @@ class _Reader:
         result = _completion(check, "check", check_id=check["id"])
         if check["status"] == "completed":
             require(
+                check.get("started_at") is not None
+                and check.get("completed_at") is not None,
+                "check_time_missing",
+            )
+            require(
                 after <= _time(check["started_at"]) <= _time(check["completed_at"]),
                 "stale_check",
             )
@@ -620,7 +639,7 @@ class _Reader:
             )
         return result
 
-    def snapshot(self) -> tuple[Document, list[tuple[int, int, str]]]:
+    def snapshot(self) -> tuple[Document, list[tuple[int, int, str]], str]:
         pr = self.pr()
         peers = self.peers()
         gates = {"publication": self.publication(), "trigger": _observe_gate(self.push)}
@@ -694,7 +713,7 @@ class _Reader:
             gates[f"{item['kind']}_{index}"] = dict(
                 result, name=item["name"], target=item["target"]
             )
-        return gates, peers
+        return gates, peers, canonical_sha256(pr)
 
 
 def _completion(row: Document, label: str, **ids: int) -> Document:
@@ -756,9 +775,9 @@ def _observe(evidence: StatusEvidence, *, http: GitHubHttp, token: str) -> Docum
             "independent_reader_mismatch",
         )
         first = reader.snapshot()
-        gates, peers = reader.snapshot()
-        require(first == (gates, peers), "observation_changed")
-        reader.pr()
+        gates, peers, pr_digest = reader.snapshot()
+        require(first == (gates, peers, pr_digest), "observation_changed")
+        require(canonical_sha256(reader.pr()) == pr_digest, "observation_changed")
         report["gates"] = gates
         for state in ("unknown", "failed", "pending"):
             blocked = [

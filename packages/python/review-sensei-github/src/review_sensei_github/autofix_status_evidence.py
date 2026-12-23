@@ -116,7 +116,11 @@ def read_file(path: Path, *, private: bool = False) -> bytes:
     maximum = 64 if private else MAX_DOCUMENT
     with path.open("rb") as stream:
         info = os.fstat(stream.fileno())
-        require(stat.S_ISREG(info.st_mode) and info.st_size <= maximum)
+        require(stat.S_ISREG(info.st_mode))
+        require(
+            info.st_size <= maximum,
+            "receipt_key_unavailable" if private else "evidence_unverified",
+        )
         if private:
             require(
                 os.name == "posix"

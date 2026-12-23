@@ -270,6 +270,8 @@ def test_refuse_private_or_unbounded_capture_fields_without_echo(tmp_path):
         dict(headers={}),
         dict(method="DELETE"),
         dict(path="https://private.invalid/"),
+        dict(body_sha256=hashlib.sha256(b"unexpected").hexdigest()),
+        dict(method="POST", path="/graphql"),
     ):
         args = deepcopy(original)
         args["responses"]["requests"][0].update(update)

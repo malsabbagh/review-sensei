@@ -128,6 +128,31 @@ class StatusTests(unittest.TestCase):
         )
         self.assertEqual(self.history.pr_reads, 3)
 
+    def test_all_three_pr_reads_must_agree_even_when_the_head_is_stable(self):
+        for read, change in (
+            (1, {"user": dict(self.history.pr["user"], id=112)}),
+            (2, {"user": dict(self.history.pr["user"], id=112)}),
+            (3, {"user": self.history.reviews[2]["user"]}),
+            (3, {"merge_commit_sha": QUEUE}),
+        ):
+            history = History()
+            get = history.get
+
+            def changing(path):
+                result = get(path)
+                if result is history.pr and history.pr_reads == read:
+                    return result | change
+                return result
+
+            with (
+                self.subTest(read=read, field=next(iter(change))),
+                patch.object(history, "get", changing),
+            ):
+                report = self.observe(history)
+                self.assertEqual(report["state"], "unknown")
+                self.assertEqual(report["reason"], "observation_changed")
+                self.assertNotIn("gates", report)
+
     def test_exact_authorized_trailer_must_be_in_the_final_block(self):
         for message, reason in (
             ("Fix\n" + TRAILER + "\n", "trailer_missing_or_ambiguous"),
@@ -152,6 +177,81 @@ class StatusTests(unittest.TestCase):
                 self.assertEqual(report["state"], "pending")
                 for gate in ("native_review", "owner", "code_owners", "last_push"):
                     self.assertEqual(report["gates"][gate]["state"], "pending")
+
+    def test_trailer_digest_cannot_authorize_alternative_spelling(self):
+        for trailer in (
+            TRAILER.replace("Signed-off-by", "signed-off-by"),
+            TRAILER.replace(":", " :"),
+        ):
+            with self.subTest(trailer=trailer):
+                self.docs["status"]["signoff_sha256"] = sha(trailer.encode())
+                self.history.commits[NEW]["commit"]["message"] = "Fix\n\n" + trailer
+                self.assertEqual(self.observe()["reason"], "trailer_unverified")
+
+    def test_latest_human_verdict_precedes_head_filtering(self):
+        for submitted, state in (
+            ("2026-12-22T12:00:06Z", "pending"),
+            ("2026-12-22T12:00:04Z", "observed"),
+        ):
+            history = History()
+            history.reviews.insert(
+                0,
+                dict(
+                    history.reviews[-1],
+                    id=86,
+                    state="CHANGES_REQUESTED",
+                    commit_id=OLD,
+                    submitted_at=submitted,
+                ),
+            )
+            with self.subTest(submitted=submitted):
+                gates = self.observe(history)["gates"]
+                self.assertEqual(gates["native_review"]["state"], "observed")
+                for gate in ("owner", "code_owners", "last_push"):
+                    self.assertEqual(gates[gate]["state"], state)
+
+    def test_completed_check_needs_both_freshness_timestamps(self):
+        for field in ("started_at", "completed_at"):
+            history = History()
+            history.app_check[field] = None
+            with self.subTest(field=field):
+                report = self.observe(history)
+                self.assertEqual(report["state"], "unknown")
+                self.assertEqual(
+                    report["gates"]["app_check"]["reason"], "check_time_missing"
+                )
+
+    def test_partial_list_response_cannot_establish_a_complete_history(self):
+        for suffix in ("/events?", f"/pulls/{PR}/reviews?"):
+            history = History()
+
+            def partial(request, *, timeout):
+                response = history(request, timeout=timeout)
+                if suffix in request.full_url:
+                    response.status = 206
+                return response
+
+            with self.subTest(suffix=suffix):
+                report = self.observe(partial)
+                self.assertEqual(report["state"], "unknown")
+                self.assertEqual(report["reason"], "incomplete_inventory")
+
+    def test_shorter_review_inventory_holds_even_if_gate_results_agree(self):
+        get = self.history.get
+
+        def changed(path):
+            result = get(path)
+            if result is not self.history.reviews:
+                return result
+            if path.endswith("&page=1"):
+                return [*result, *(dict(result[0], id=i) for i in range(86, 183))]
+            self.assertTrue(path.endswith("&page=2"))
+            return [dict(result[0], id=183)] if self.history.pr_reads == 1 else []
+
+        with patch.object(self.history, "get", changed):
+            report = self.observe()
+            self.assertEqual(report["state"], "unknown")
+            self.assertEqual(report["reason"], "incomplete_inventory")
 
     def test_returning_sha_does_not_revive_old_approvals(self):
         # The PR reads show NEW throughout. Delivery of the push back to NEW
@@ -420,6 +520,15 @@ class StatusTests(unittest.TestCase):
         copied.chmod(0o600)
         with self.assertRaisesRegex(Hold, "not_independent"):
             self.evidence(key=copied)
+
+    def test_reader_rejects_both_key_length_errors_consistently(self):
+        for size in (31, 65):
+            self.key.write_bytes(b"x" * size)
+            with (
+                self.subTest(size=size),
+                self.assertRaisesRegex(Hold, "^receipt_key_unavailable$"),
+            ):
+                self.evidence()
 
     def test_actual_cli_synthetic_replay_is_offline_and_explicitly_unqualified(self):
         expected = self.observe()

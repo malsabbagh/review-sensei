@@ -47,7 +47,11 @@ commit IDs and digests.
 - `require_signature`, `require_dco` and `require_last_push_approval` are
   booleans. `signoff_sha256` and `coauthor_sha256` are null when absent or
   the SHA-256 of the exact independently approved UTF-8 trailer line without
-  its line terminator. No identity or sign-off is inferred.
+  its line terminator. The final trailer block must use the exact spelling
+  `Signed-off-by: ` or `Co-authored-by: ` followed by the authorized identity.
+  A different case or space before the colon cannot establish authorization.
+  The reader also checks for duplicates and forbidden variants regardless
+  of case. No identity or sign-off is inferred.
 - `code_owner_ids` lists the required independent code owners.
   `required_checks` lists every mandatory Actions check. Each entry has
   `kind` (`ci` or `qa`), `name`, `app_id`, `workflow_id` and `target`
@@ -92,8 +96,18 @@ review. A partial or ambiguous success cannot satisfy the control. Human
 gates, unresolved threads and GitHub protection status remain independent.
 Keep the separate preflight and ordinary repository gates in place.
 
-Approvals must follow the unique verified push. Equal timestamps are
-insufficient. A later push, deletion or recreation of the same branch makes
+The reader compares all three PR responses, including the author and test
+merge candidate. Review and event lists have no total count. Both paginated
+reads must return HTTP 200 on every page and agree on the set of IDs.
+A consistently omitted row cannot be detected from those lists alone.
+
+Only a reviewer's latest verdict across all commits can count toward
+approval. It must apply to the current head and follow the unique verified
+push. Equal timestamps are insufficient. Completed checks need both a
+start time at or after the push and a completion time at or after the start.
+Missing times leave freshness unknown.
+
+A later push, deletion or recreation of the same branch makes
 the original push ambiguous even if the PR shows the same commit again.
 When an earlier ReviewSensei review of that commit is dismissed, the reader
 also checks the PR's issue events. Each matching dismissal must be recorded
