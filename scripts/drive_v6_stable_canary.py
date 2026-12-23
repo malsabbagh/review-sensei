@@ -87,7 +87,7 @@ def _git_run(
     return (result.stdout or "").strip() if capture else ""
 
 
-def _parse_http_response(raw: str) -> tuple[int, dict[str, str], dict[str, object]]:
+def _parse_http_response(raw: str) -> tuple[int, dict[str, str], object]:
     """Parse `gh api --include` output into (status, lower-case headers, json body)."""
     separator = "\r\n\r\n" if "\r\n\r\n" in raw else "\n\n"
     if separator not in raw:
@@ -105,24 +105,24 @@ def _parse_http_response(raw: str) -> tuple[int, dict[str, str], dict[str, objec
         if ":" in line:
             key, value = line.split(":", 1)
             headers[key.strip().lower()] = value.strip()
-    body: dict[str, object] = {}
+    body: object = None
     stripped = body_text.strip()
     if stripped:
         parsed = json.loads(stripped)
-        if not isinstance(parsed, dict):
+        if not isinstance(parsed, (dict, list)):
             raise CanaryDriveError("unexpected GitHub API JSON payload")
         body = parsed
     return status, headers, body
 
 
 def _verify_canary_pat(token: str) -> None:
-    """Verify fine-grained PAT has canary write access and no review-sensei write access."""
-    canary_resp = subprocess.run(
+    """Verify fine-grained PAT is scoped exclusively to the canary repository."""
+    resp = subprocess.run(
         [
             "gh",
             "api",
             "--include",
-            f"repos/{canary.REPOSITORY}",
+            "user/repos?per_page=2",
             "--hostname",
             "github.com",
         ],
@@ -132,51 +132,26 @@ def _verify_canary_pat(token: str) -> None:
         check=False,
         timeout=30,
     )
-    if len(canary_resp.stdout) > 128 * 1024:
-        raise CanaryDriveError("canary repository response too large")
-    status, headers, body = _parse_http_response(canary_resp.stdout)
+    if len(resp.stdout) > 128 * 1024:
+        raise CanaryDriveError("canary PAT repository listing too large")
+    status, headers, body = _parse_http_response(resp.stdout)
     if status != 200:
-        raise CanaryDriveError("canary PAT cannot access the canary repository")
+        raise CanaryDriveError("canary PAT could not list selected repositories")
     if headers.get("x-oauth-scopes", "").strip():
         raise CanaryDriveError("classic PATs are not permitted; use a fine-grained PAT")
-    permissions = body.get("permissions")
+    if headers.get("link", "").strip():
+        raise CanaryDriveError("canary PAT must be scoped only to the canary repo")
+    if not isinstance(body, list) or len(body) != 1 or not isinstance(body[0], dict):
+        raise CanaryDriveError("canary PAT must be scoped only to the canary repo")
+    repo = body[0]
+    permissions = repo.get("permissions")
     if (
-        body.get("id") != canary.REPOSITORY_ID
-        or body.get("full_name") != canary.REPOSITORY
-        or not isinstance(permissions, dict)
-        or permissions.get("push") is not True
+        repo.get("id") != canary.REPOSITORY_ID
+        or repo.get("full_name") != canary.REPOSITORY
     ):
+        raise CanaryDriveError("canary PAT must be scoped only to the canary repo")
+    if not isinstance(permissions, dict) or permissions.get("push") is not True:
         raise CanaryDriveError("canary PAT lacks write access to the canary repository")
-
-    main_resp = subprocess.run(
-        [
-            "gh",
-            "api",
-            "--include",
-            f"repos/{docs.REPOSITORY}",
-            "--hostname",
-            "github.com",
-        ],
-        env=_git_env(token),
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
-    )
-    if len(main_resp.stdout) > 128 * 1024:
-        raise CanaryDriveError("main repository response too large")
-    main_status, _, main_body = _parse_http_response(main_resp.stdout)
-    if main_status in (403, 404):
-        return
-    if main_status != 200:
-        raise CanaryDriveError("could not verify canary PAT isolation")
-    main_perms = main_body.get("permissions")
-    if isinstance(main_perms, dict) and any(
-        main_perms.get(perm) is True for perm in ("push", "maintain", "admin")
-    ):
-        raise CanaryDriveError(
-            "canary PAT must not have write or admin access to review-sensei"
-        )
 
 
 def verify_canary_only_token(token: str, *, auth_mode: str = "pat") -> None:
