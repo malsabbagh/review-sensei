@@ -234,3 +234,89 @@ def test_admission_expiring_during_confirmation_cannot_be_frozen(
     assert not (box.root / ".confirmation").exists()
     assert not (box.root / ".publication-attempt").exists()
     assert not box.calls and box.ledger.effects == ["baseline", "propose", "verify"]
+
+
+@pytest.mark.parametrize(
+    "state,reason",
+    [
+        ("refused", "autofix_grant_revoked"),
+        ("discrepant", "autofix_commit_mismatch"),
+    ],
+)
+def test_cli_holds_inconsistent_nonconfirmation_before_rendering(
+    box, capsys, monkeypatch, state, reason
+):
+    waiting = invoke(capsys, box.apply, status=2)
+    declined = waiting | dict(state=state, reason=reason)
+    for change in (
+        {"receipt_digest": "d" * 64},
+        {"commit_sha": peer.COMMIT},
+        {"observed_head_sha": "1" * 40 if state == "refused" else "invalid"},
+        {"current": True},
+        {"observed_head_sha": "0" * 40},
+    ):
+        monkeypatch.setattr(
+            apply, "apply_locked", lambda *_args, **_kwargs: declined | change
+        )
+        for argv in (box.apply, box.observe):
+            held = invoke(capsys, argv, status=2)
+            assert held["reason"] == "autofix_publisher_unresolved"
+            assert "commit_sha" not in held and "receipt_digest" not in held
+            assert "Recorded commit" not in invoke(capsys, argv, status=2, human=True)
+    assert not box.calls
+
+
+def test_replay_after_confirmation_cannot_append_a_first_refusal(
+    box, capsys, monkeypatch
+):
+    installed(box, capsys)
+    folder = box.root / "publication"
+    response = peer.response
+    saved = private.read(folder / "result.json")
+
+    def decline(*args):
+        frame = response(*args)
+        frame["data"].update(
+            status="refused",
+            reason="autofix_grant_revoked",
+            current=False,
+            observed_head_sha=None,
+            receipt=None,
+        )
+        return frame
+
+    monkeypatch.setattr(peer, "response", decline)
+    for argv in (box.apply, box.observe):
+        assert (
+            invoke(capsys, argv, status=2)["reason"]
+            == "autofix_publisher_receipt_mismatch"
+        )
+        assert private.read(folder / "result.json") == saved
+        assert not (folder / "first-observation.json").exists()
+    assert box.calls == ["apply", "read", "read"]
+
+
+def test_reconciliation_and_post_dispatch_repeats_bypass_preview(
+    box, capsys, monkeypatch
+):
+    held = invoke(capsys, box.apply, status=2)
+    assert box.ledger.effects == ["baseline", "propose", "verify"]
+    with monkeypatch.context() as changes:
+        changes.setattr(
+            apply,
+            "preview",
+            lambda *a, **kw: pytest.fail("preview during reconciliation"),
+        )
+        assert (
+            invoke(capsys, box.observe, status=2)["operation_key"]
+            == held["operation_key"]
+        )
+    ready(box)
+    assert invoke(capsys, box.apply)["operation_key"] == held["operation_key"]
+    monkeypatch.setattr(
+        apply, "preview", lambda *a, **kw: pytest.fail("preview after dispatch")
+    )
+    for argv in (box.apply, box.observe):
+        assert invoke(capsys, argv)["operation_key"] == held["operation_key"]
+    assert box.ledger.effects == ["baseline", "propose", "verify"]
+    assert box.calls == ["apply", "read", "read"]

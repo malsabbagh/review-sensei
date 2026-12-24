@@ -83,7 +83,32 @@ def test_exact_cli_and_historical_reconciliation(tmp_path, monkeypatch, hosted):
     )
     assert b"p" * 32 not in canonical(authorization)
     expected = install_response(owner, authorization, args["proposal"])
-    for name in ("GH_TOKEN", "GITHUB_TOKEN", "HTTPS_PROXY", "GIT_DIR", "PYTHONPATH"):
+    launch = publish.subprocess.Popen
+
+    def checked_launch(*args, **kwargs):
+        assert kwargs["env"] == {
+            "HOME": str(kwargs["cwd"]),
+            "PATH": os.defpath,
+            "LC_ALL": "C",
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONSAFEPATH": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(publish.subprocess, "Popen", checked_launch)
+    for name in (
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "HTTPS_PROXY",
+        "GIT_DIR",
+        "PYTHONPATH",
+        "ALL_PROXY",
+        "GIT_ASKPASS",
+        "GIT_CONFIG_GLOBAL",
+        "SSH_AUTH_SOCK",
+        "AUTOFIX_UNUSED_SETTING",
+    ):
         monkeypatch.setenv(name, "test-only-sentinel")
     assert invoke_publisher(**args) == expected
     closed = replace(owner, enabled=False)

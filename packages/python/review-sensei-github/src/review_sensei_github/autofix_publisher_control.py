@@ -263,33 +263,15 @@ def _authorized(
         or request["configuration_sha256"] != owner.code_configuration_sha256
     ):
         refuse("publisher_admission_changed")
-    auth = authorization["body"]
-    expected = _target(proposal, owner) | _time_fields(auth, request, owner, now, False)
-    if auth["schema"] == _AUTH:
-        _authenticated(authorization, owner.authorization_key, _AUTH_DOMAIN)
-        expected.update(_explicit_source(request, auth, owner.route), schema=_AUTH)
-    else:
-        # The role-specific verifier binds this independently again at invocation.
-        # The publisher acknowledgement below covers the *whole* signed handoff.
-        if (
-            owner.route != "hosted"
-            or owner.scope.mode != "apply"
-            or request["source_kind"] != "issue_comment"
-            or set(authorization) != {"body", "mac_sha256"}
-            or not _hex(authorization["mac_sha256"])
-            or not _hex(auth["delegation_sha256"])
-            or not _hex(auth["qualification_sha256"])
-        ):
-            refuse("delegation_mismatch")
-        expected.update(
-            schema="sensei.autofix-publish-delegated/1",
-            source_kind="delegated_issue_comment",
-            actor_id=request["actor_id"],
-            source_id=request["source_id"],
-            source_sha256=request["source_sha256"],
-            delegation_sha256=auth["delegation_sha256"],
-            qualification_sha256=auth["qualification_sha256"],
-        )
+    # An acknowledgement binds the bytes it saw, but cannot authenticate a
+    # different authorization role. This path accepts explicit consent only.
+    auth = _authenticated(authorization, owner.authorization_key, _AUTH_DOMAIN)
+    expected = (
+        _target(proposal, owner)
+        | _time_fields(auth, request, owner, now, False)
+        | _explicit_source(request, auth, owner.route)
+        | {"schema": _AUTH}
+    )
     if canonical(auth) != canonical(expected):
         refuse("publisher_confirmation_mismatch")
     return auth

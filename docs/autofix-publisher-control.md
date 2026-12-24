@@ -82,6 +82,10 @@ the exact authorization and ask the publisher operator to reconcile the
 registration. Never submit another proposal to replace a missing response.
 After a send might have occurred, use only the original readback operation.
 
+Readiness for an explicit confirmation requires authorization under the
+explicit role key and the exact confirmation source. A publisher acknowledgement
+alone cannot authorize a delegated request or substitute another role.
+
 An explicitly disabled control reports `autofix_publisher_control_disabled`
 on admission. A failed control check reports `autofix_publisher_control_unavailable`
 without identifying a file or key. Check the inventory and installation with

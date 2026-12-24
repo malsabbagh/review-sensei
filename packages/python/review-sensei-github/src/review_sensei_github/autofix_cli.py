@@ -11,7 +11,7 @@ from typing import NoReturn
 
 from review_sensei.autofix import private
 from review_sensei.autofix.admission import RepairScope, refuse
-from review_sensei.autofix.contract import Document
+from review_sensei.autofix.contract import Document, _validate_ref
 from review_sensei.autofix.preview import preview, read_patch
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
 
@@ -222,6 +222,11 @@ def _text_list(value: object) -> bool:
 def _check_preview(report: Document, *, head: str, proposal: str | None = None) -> None:
     """Check the public preview before exporting a patch or rendering either format."""
     ready = report["state"] == "preview_ready"
+    if "head_ref" in report:
+        if type(report["head_ref"]) is not str or len(report["head_ref"]) > 255:
+            refuse("evidence_unavailable")
+        _validate_ref(report["head_ref"])
+    after = report["after"]
     if (
         report["schema"] != "sensei.autofix-preview/1"
         or report["state"]
@@ -242,8 +247,8 @@ def _check_preview(report: Document, *, head: str, proposal: str | None = None) 
         or not report["paths"]
         or not _text_list(report["paths"])
         or (
-            "head_ref" in report
-            and (type(report["head_ref"]) is not str or not report["head_ref"])
+            after is not None
+            and (type(after) is not dict or type(after.get("verdict")) is not str)
         )
         or (report["reason"] is not None and type(report["reason"]) is not str)
         or not report["before"]["verdict"]
@@ -259,7 +264,8 @@ def _check_preview(report: Document, *, head: str, proposal: str | None = None) 
     if ready:
         if (
             report["before"]["verdict"] != "failure"
-            or report["after"]["verdict"] != "pass"
+            or after is None
+            or after["verdict"] != "pass"
             or not re.fullmatch(r"[0-9a-f]{64}", report["proposal_digest"])
             or not re.fullmatch(r"[0-9a-f]{64}", report["patch_sha256"])
         ):

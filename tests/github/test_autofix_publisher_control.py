@@ -373,7 +373,7 @@ def test_changed_package_and_unsafe_marker_stop_at_readiness(tmp_path, monkeypat
         load_publisher(root, read_only=True)
 
 
-def test_delegation_acknowledges_original_comment_only(tmp_path, monkeypatch):
+def test_unenrolled_delegation_cannot_authorize_publication(tmp_path, monkeypatch):
     root, options, initial = setup_control(
         tmp_path, monkeypatch, mode="apply", hosted=True
     )
@@ -392,8 +392,11 @@ def test_delegation_acknowledges_original_comment_only(tmp_path, monkeypatch):
         )
         return signed(body, b"d" * 32, b"reviewsensei:autofix-publish-delegated:v1\0")
 
-    for event in (initial.source_id, 22):
-        options["authorization"] = delegate(event)
+    original = delegate(initial.source_id)
+    # Even a new acknowledgement over the changed envelope cannot give
+    # explicit confirmation authority to a delegated publisher.
+    for envelope in (original | {"mac_sha256": "0" * 64}, original, delegate(22)):
+        options["authorization"] = envelope
         assert not publication_ready(owner, **options)
         register(root, options)
-        assert publication_ready(owner, **options) is (event == initial.source_id)
+        assert not publication_ready(owner, **options)

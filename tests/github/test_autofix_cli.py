@@ -543,3 +543,29 @@ def test_preview_render_fields_reject_malformed_values_in_both_formats(
         else:
             assert held["reason"] == "autofix_evidence_unavailable"
     assert controls.ledger.effects == ["baseline", "propose", "verify"]
+
+
+@pytest.mark.parametrize(
+    "change", ["missing-after", "bad-after", "invalid-ref", "long-ref"]
+)
+def test_nonready_preview_is_checked_in_both_formats(
+    controls, capsys, monkeypatch, change
+):
+    stop_at(controls.ledger, "baseline", "disputed")
+    report = invoke(capsys, propose(controls), status=2)
+    if change == "missing-after":
+        report.pop("after")
+    elif change == "bad-after":
+        report["after"] = ["SENSITIVE_SENTINEL"]
+    else:
+        report["head_ref"] = (
+            "topic\nSENSITIVE_SENTINEL" if change == "invalid-ref" else "x" * 256
+        )
+    monkeypatch.setattr(autofix_cli, "_execute", lambda _args: report)
+    for human in (False, True):
+        observed = invoke(capsys, propose(controls), status=2, human=human)
+        if human:
+            assert observed.startswith("Autofix held")
+        else:
+            assert observed["state"] == "held" and "head_ref" not in observed
+    assert controls.ledger.effects == ["baseline"]
