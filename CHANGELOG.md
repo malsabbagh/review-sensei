@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.9.9 - 2026-12-24
+
+Changes since [v0.9.8](https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.8), from [c54f131d691653de8f9049fdb1bc327ab362a9fb](https://github.com/malsabbagh/review-sensei/commit/c54f131d691653de8f9049fdb1bc327ab362a9fb) through [31b33c2971959630b13fed2833c87ac73acb1891](https://github.com/malsabbagh/review-sensei/commit/31b33c2971959630b13fed2833c87ac73acb1891).
+
+Previous annotated tag object: `9a138651359fd94d6c924fca0f9783cde458502e`.
+
+- Wait for stable canary PR metadata to match the leased push \(\#848\) ([31b33c2971959630b13fed2833c87ac73acb1891](https://github.com/malsabbagh/review-sensei/commit/31b33c2971959630b13fed2833c87ac73acb1891)).
+
+## review-sensei-github 0.3.44 - 2026-12-24
+
+- Pin `review-sensei==0.9.9`.
+
 ## 0.9.8 - 2026-12-24
 
 - The GitHub runner now reads later pages of pull request reviews when GitHub uses a numeric repository ID in the next link. This lets the runner confirm an existing approval after a lost response without submitting it again.
