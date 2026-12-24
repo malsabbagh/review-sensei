@@ -16,6 +16,7 @@ from review_sensei.budgets import (
     MAX_TOTAL_OUTPUT_BYTES,
     EffectiveWorkBudget,
 )
+from review_sensei.configuration import DEFAULT_CONFIG_FILENAME, GeneratedMirrorRule
 from review_sensei.context import (
     ContextSnapshot,
     PromptContextOverflow,
@@ -42,6 +43,7 @@ from review_sensei.evidence import (
 )
 from review_sensei.generated_mirrors import (
     VerifiedMirrorAttestation,
+    load_pinned_mirror_rules,
     verify_generated_mirrors,
 )
 from review_sensei.human_file_review import coverage_only_binary
@@ -177,6 +179,7 @@ def prepare_v6_fresh_analysis_context(
     visibility: RepositoryVisibility = RepositoryVisibility.PUBLIC,
     granted_scopes: Collection[str] = (),
     policy_root: Path | None = None,
+    policy_commit: str | None = None,
     provider: str | None = None,
     model: str | None = None,
     provider_base_url: str | None = None,
@@ -345,6 +348,28 @@ def prepare_v6_fresh_analysis_context(
 
     record_stage("provider_setup")
     configuration = _load_trusted_configuration(policy_root)
+    mirror_repository: Path | None = None
+    mirror_rules: tuple[GeneratedMirrorRule, ...] = ()
+    if (
+        policy_root is not None
+        and policy_commit is not None
+        and _is_40_hex(policy_commit)
+    ):
+        try:
+            top = subprocess.run(
+                ["git", "-C", str(policy_root), "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            top = None
+        if top is not None and top.returncode == 0 and top.stdout.strip():
+            mirror_repository = Path(top.stdout.rstrip("\r\n"))
+            mirror_rules = load_pinned_mirror_rules(
+                mirror_repository, policy_root / DEFAULT_CONFIG_FILENAME, policy_commit
+            )
     from ..v6_exception_policy import eligible_repository_change
 
     exception_eligible = (
@@ -392,7 +417,7 @@ def prepare_v6_fresh_analysis_context(
         decision_provider=_facade()
         .default_decision_registry()
         .create(real_decision, os.environ),
-        generated_mirrors=configuration.advanced.generated_mirrors,
+        generated_mirrors=mirror_rules,
     )
 
     effective_work_budget: EffectiveWorkBudget = (
@@ -528,38 +553,15 @@ def prepare_v6_fresh_analysis_context(
     )
 
     verified_mirrors: tuple[VerifiedMirrorAttestation, ...] = ()
-    if policy_root is not None and configuration.advanced.generated_mirrors:
-        try:
-            top = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(policy_root),
-                    "-c",
-                    "core.hooksPath=",
-                    "rev-parse",
-                    "--show-toplevel",
-                    "HEAD",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=15,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            top = None
-        policy_checkout = (
-            top.stdout.splitlines() if top is not None and top.returncode == 0 else []
+    if mirror_repository is not None and policy_commit is not None and mirror_rules:
+        verified_mirrors = verify_generated_mirrors(
+            mirror_repository,
+            rules=mirror_rules,
+            base_sha=merge_base_sha,
+            head_sha=head_sha,
+            policy_commit=policy_commit,
+            changed_paths=changed_paths,
         )
-        if len(policy_checkout) == 2:
-            verified_mirrors = verify_generated_mirrors(
-                Path(policy_checkout[0]),
-                rules=configuration.advanced.generated_mirrors,
-                base_sha=merge_base_sha,
-                head_sha=head_sha,
-                policy_commit=policy_checkout[1],
-                changed_paths=changed_paths,
-            )
 
     propose_learnings = configuration.github.learning != "disabled"
 
@@ -2080,6 +2082,7 @@ def run_v6_fresh_pr_analysis(
     visibility: RepositoryVisibility = RepositoryVisibility.PUBLIC,
     granted_scopes: Collection[str] = (),
     policy_root: Path | None = None,
+    policy_commit: str | None = None,
     provider: str | None = None,
     model: str | None = None,
     provider_base_url: str | None = None,
@@ -2108,6 +2111,7 @@ def run_v6_fresh_pr_analysis(
         visibility=visibility,
         granted_scopes=granted_scopes,
         policy_root=policy_root,
+        policy_commit=policy_commit,
         provider=provider,
         model=model,
         provider_base_url=provider_base_url,

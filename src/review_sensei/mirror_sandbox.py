@@ -16,6 +16,12 @@ MIRROR_SANDBOX_IMAGE = (
     "public.ecr.aws/docker/library/python:3.11-bookworm"
     "@sha256:b99029c95d3d37fb1e4e76d287f7984373dca77c665885986e31b2c95260c13c"
 )
+_MIRROR_SANDBOX_IMAGES = (
+    MIRROR_SANDBOX_IMAGE,
+    MIRROR_SANDBOX_IMAGE.replace(
+        "public.ecr.aws/docker/library/", "docker.io/library/", 1
+    ),
+)
 _POLICY_MOUNT = "/generator"
 _PINNED_PYTHON = "/usr/local/bin/python3"
 _MANAGEMENT_TIMEOUT = 15
@@ -186,6 +192,18 @@ def run_mirror_generator(
             or "name=seccomp,profile=builtin" not in security_options
         ):
             return "generator-isolation-unavailable"
+        image = next(
+            (
+                reference
+                for reference in _MIRROR_SANDBOX_IMAGES
+                if not call(
+                    ("image", "inspect", reference), _MANAGEMENT_TIMEOUT
+                ).returncode
+            ),
+            None,
+        )
+        if image is None:
+            return "generator-isolation-unavailable"
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return "generator-isolation-unavailable"
 
@@ -229,7 +247,7 @@ def run_mirror_generator(
         "--env=NO_COLOR=1",
         "--entrypoint",
         _PINNED_PYTHON,
-        MIRROR_SANDBOX_IMAGE,
+        image,
         "-I",
         "-S",
         "-c",
@@ -254,4 +272,4 @@ def run_mirror_generator(
     finally:
         stopped = remove_container()
     # Consume output only after the daemon confirms all processes stopped.
-    return result if stopped else "generator-isolation-unavailable"
+    return result if stopped else "generator-cleanup-unconfirmed"

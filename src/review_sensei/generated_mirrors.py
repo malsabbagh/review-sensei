@@ -596,6 +596,7 @@ def verify_generated_mirrors(
     with tempfile.TemporaryDirectory(prefix="rs-merge-objs-") as merge_obj_dir:
         merge_env: dict[str, str] | None = None
         merge_tree: str | None = None
+        merge_failure = "merge-isolation-unavailable"
         for rule in relevant_rules:
             snapshots: tuple[SnapshotMirrorVerification, ...] = ()
             reason: str | None
@@ -627,6 +628,10 @@ def verify_generated_mirrors(
                             candidate
                         ):
                             merge_tree = candidate
+                        elif merge_proc.returncode == 1:
+                            merge_failure = "merge-conflict"
+                        else:
+                            merge_failure = "merge-tree-unavailable"
                 if merge_tree and merge_env is not None:
                     snapshots, reason = _verify_rule(
                         root_path,
@@ -638,11 +643,7 @@ def verify_generated_mirrors(
                         merge_env=merge_env,
                     )
                 else:
-                    reason = (
-                        "merge-isolation-unavailable"
-                        if merge_env is None
-                        else "merge-conflict"
-                    )
+                    reason = merge_failure
             attestations.append(
                 VerifiedMirrorAttestation(
                     rule_name=rule.name,

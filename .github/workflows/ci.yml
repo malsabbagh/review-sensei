@@ -55,14 +55,6 @@ jobs:
           python -m pip install -e packages/python/review-sensei-github --no-deps
       - name: Compile sources
         run: python -m compileall -q src
-      - name: Verify the generated mirror sandbox
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11' && matrix.shard == 1
-        env:
-          REVIEWSENSEI_TEST_MIRROR_SANDBOX: "1"
-        run: |
-          image="$(python -c 'from review_sensei.mirror_sandbox import MIRROR_SANDBOX_IMAGE; print(MIRROR_SANDBOX_IMAGE)')"
-          docker --host unix:///var/run/docker.sock image pull "$image"
-          python -m unittest tests.core.test_generated_mirrors
       - name: Run checkout test shard
         run: python -m pytest -n auto --shard "${{ matrix.shard }}/${{ matrix.shards }}"
 
@@ -468,6 +460,23 @@ jobs:
       - name: Build and smoke on Debian 12
         shell: bash
         run: bash scripts/build_linux_standalone_in_container.sh "${{ matrix.target }}"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: matrix.target == 'linux-x64-gnu'
+        with:
+          python-version: "3.11"
+      - name: Install mirror test dependencies
+        if: matrix.target == 'linux-x64-gnu'
+        run: |
+          python -m pip install -r requirements/test.txt
+          python -m pip install --no-deps -e .
+      # This GitHub-hosted Linux job uses the local daemon and the digest-pinned
+      # Python image already admitted by the native build above.
+      - name: Verify the generated mirror sandbox offline
+        if: matrix.target == 'linux-x64-gnu'
+        env:
+          REVIEWSENSEI_TEST_MIRROR_SANDBOX: "1"
+        run: python -m unittest tests.core.test_generated_mirrors
 
       - name: Archive exact Linux native candidate
         run: python scripts/qualify_candidate_artifacts.py archive --target "${{ matrix.target }}" --input "dist/standalone/${{ matrix.target }}/review-sensei" --output "dist/candidate-native/${{ matrix.target }}" --source-sha "${{ github.sha }}"

@@ -18,8 +18,9 @@ attestation can be issued for pull-request data.
 ## Decision
 
 The CLI reads mirror rules from the tracked configuration at the policy
-commit. Hosted analysis binds the rule to the trusted policy checkout's exact
-commit. A read-only mount contains the tracked policy tree, including the
+commit. The hosted planner transfers its resolved policy commit to the review
+job, which reads the mirror rules from that commit. A read-only mount contains
+the tracked policy tree, including the
 declared entrypoint and its repository dependencies. The pinned runtime starts
 the entrypoint from that mount with the snapshot's declared canonical inputs
 in a disposable working directory. The reviewer compares fresh output against
@@ -42,9 +43,12 @@ the generator. The client uses an empty credential environment and configuration
 Install the runtime image on the configured review runner before reviews.
 From the installed ReviewSensei environment, resolve its exact image with
 `python -c 'from review_sensei.mirror_sandbox import MIRROR_SANDBOX_IMAGE; print(MIRROR_SANDBOX_IMAGE)'`
-and preload that reference in the local engine. ReviewSensei uses the cached
-image during review. The checkout must contain the snapshot objects and
-history needed to compute the synthetic merge.
+and preload that reference or the same digest from Docker Hub in the local
+engine. On Linux the daemon must be reachable at `/var/run/docker.sock`.
+ReviewSensei uses the cached image during review. The checkout must contain
+the snapshot objects and history needed to compute the synthetic merge. The
+standard hosted depth-one checkout can hold an attestation when it lacks
+those Git objects.
 
 Use a declared executable in the policy tree or a declared script with the
 pinned Python 3.11 runtime. For portability, invoke Python as `python3`.
@@ -66,8 +70,8 @@ view independent of the candidate snapshot.
 
 The generated-mirror suite checks policy provenance, changed dependencies,
 missing isolation, exact output comparison, the three snapshots, and CLI
-coverage. The container lane exercises the runtime with synthetic data on
-required CI.
+coverage. The required Linux native candidate job runs the sandbox regression
+offline against the same pinned image already admitted by its native build.
 
 ## Rollout and rollback
 
