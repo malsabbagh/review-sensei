@@ -67,14 +67,20 @@ Credential isolation is enforced across six jobs:
    timeout holds the run without repeating the push. Once the clean PR shows
    the pushed commit, the driver reads all review pages again,
    even if there were no prior approvals. An unexpected approval on an
-   older commit stops the refresh before any dismissal. The driver keeps
-   approvals on the new commit and dismisses only previously recorded
-   approvals with unchanged IDs and commits. As in qualification, the App
-   identity requires login `reviewsensei[bot]` and type `Bot`. An approval
-   with that login and a missing or different type stops the refresh.
-   After any dismissals the driver reads all pages once more. If an active
-   App approval still has a prior ID or targets another commit, the driver
-   stops without another dismissal. A rejected push leaves prior approvals intact.
+   older commit stops the refresh before any dismissal. GitHub can update
+   an old review's REST `commit_id` after a push. Before each dismissal the
+   driver checks all pages against the pre-push review IDs, submission times
+   and exact v6 approval bodies. It verifies the App login `reviewsensei[bot]`,
+   bot type and numeric user ID, the repository, PR, full approved commit and
+   payload digest. Only the REST commit may change, and only to the pushed
+   head. An approval bound to that new head is never a retirement target.
+   The driver rechecks all pages after each dismissal. It requires the dismissed
+   ID to remain visible with the original bot identity, submission time and
+   approval marker. Missing or changed evidence stops the run before any
+   further dismissal. A rejected push leaves
+   prior approvals intact. A timeout stops the run without retrying the write.
+   Qualification requires both the approval marker and REST commit to match
+   the exact head, with a submission time inside the current workflow run.
    The required-fix PR gets the same branch and head checks. The driver
    never snapshots or dismisses approvals on that PR. Qualification checks
    the native App verdict on the exact new head of each PR.

@@ -6,6 +6,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from tests.support.stable_canary import approval
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 try:
@@ -46,13 +48,7 @@ def run():
 
 
 def review():
-    return {
-        "id": 57,
-        "user": {"login": canary.APP, "type": "Bot"},
-        "commit_id": HEAD,
-        "submitted_at": "2026-12-11T10:01:00Z",
-        "state": "APPROVED",
-    }
+    return approval(57, HEAD, pr=10, submitted="2026-12-11T10:01:00Z")
 
 
 def documents():
@@ -103,6 +99,26 @@ class StableCanaryTests(unittest.TestCase):
     def test_exact_case(self):
         self.assertEqual(self.check(documents())["review_id"], 57)
 
+    def test_published_approval_payload_and_wrong_event_digest(self):
+        # Fixed v6_post_delivery._approval_payload output. The standalone
+        # channel workflow runs without the hosted package installed.
+        digest = "91dc92ceeb6707b18459c1bafc34b894250d73ffa1a6dc6fa3cd7d71b2efd281"
+        body = (
+            "✅ **ReviewSensei approved** commit `bbbbbbbbbbbb`.\n\n"
+            "<!-- reviewsensei:v6:effect op=v6:1492927857:10:"
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:approval "
+            f"sha256={digest} -->"
+        )
+        data = documents()
+        row = data["pulls/10/reviews?per_page=100"][0]
+        row["body"] = body
+        self.assertEqual(self.check(data)["review_id"], 57)
+        # Same untagged payload with only event changed to REQUEST_CHANGES.
+        wrong = "233e791e99ea6347daec74d25951417178e851e9950556583b9193cf6ca7c622"
+        row["body"] = body.replace(digest, wrong)
+        with self.assertRaisesRegex(ValueError, "invalid canary approval marker"):
+            self.check(data)
+
     def test_exact_required_fix_case_keeps_the_same_app_verdict(self):
         data = documents()
         file = data["pulls/10/files?per_page=2"][0]
@@ -151,6 +167,36 @@ class StableCanaryTests(unittest.TestCase):
                 bad["pulls/10/reviews?per_page=100"][0].update(change)
                 with self.assertRaisesRegex(ValueError, error):
                     self.check(bad)
+
+    def test_retargeted_review_is_not_fresh_even_with_matching_rest_head_and_time(self):
+        current = review()
+        for body in (
+            approval(57, SOURCE, pr=10)["body"],
+            approval(57, HEAD[:12] + "c" * 28, pr=10)["body"],
+            approval(57, HEAD, pr=11)["body"],
+            current["body"].replace("1492927857", "1492927858"),
+            current["body"].replace("sha256=", "sha256=0"),
+            current["body"].split("sha256=")[0] + "sha256=" + "0" * 64 + " -->",
+            current["body"] + current["body"],
+            "",
+        ):
+            with self.subTest(body=body):
+                data = documents()
+                data["pulls/10/reviews?per_page=100"][0]["body"] = body
+                with self.assertRaises(ValueError):
+                    self.check(data)
+
+    def test_native_approval_requires_the_exact_app_user_and_positive_review_id(self):
+        for change in (
+            {"user": {**review()["user"], "id": 42}},
+            {"id": True},
+            {"id": 0},
+        ):
+            with self.subTest(change=change):
+                data = documents()
+                data["pulls/10/reviews?per_page=100"][0].update(change)
+                with self.assertRaises(ValueError):
+                    self.check(data)
 
     def test_changed_receipt_or_wrong_case_rejected(self):
         changed = copy.deepcopy(RECEIPT)
