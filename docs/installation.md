@@ -13,7 +13,9 @@ latency before posting comments on teammate pull requests.
    [ReviewSensei GitHub App](https://github.com/apps/reviewsensei) to open an
    automated setup pull request.
 2. Verify the generated caller (`.github/workflows/review-sensei-review.yml`)
-   uses `review-sensei-v6.yml@v6-stable` (or an existing `@v6` caller; see
+   uses `review-sensei-v6.yml@v6-stable` (use the moving `@v6` dev/source
+   channel only if you specifically need unreleased fixes from `main` or are
+   keeping an existing bare-`@v6` caller; see
    [workflow channel references](review-channel-references.md)) and commits a
    zero-write root `.reviewsensei.yml`:
 
@@ -39,10 +41,10 @@ github:
    repository**. Open the **ReviewSensei review** Actions run summary to inspect
    your first **ReviewSensei read-only review** tied to the exact PR head SHA.
 
-> **Migrations & legacy setups:** Standard `@v6-stable` and `@v6` installs need
-> no enrollment receipt or waiting period. For receipt-gated `@v6` callers,
-> manual `@v5` Actions setup, or fast failure triage, see the
-> [Operator Runbook](operations-and-migration.md).
+> **Migrations & legacy setups:** Standard `@v6-stable` installs need no
+> enrollment receipt or waiting period. For receipt-gated V6 callers, the
+> opt-in `@v6` dev channel, manual `@v5` Actions setup, or fast failure triage,
+> see the [Operator Runbook](operations-and-migration.md).
 
 ### Step 2: Enable PR Comments & Choose Your Merge Policy
 
@@ -105,7 +107,10 @@ repository, obtain the [official V6 example](https://github.com/malsabbagh/revie
 directly from reviewed upstream ReviewSensei source, not from the copied skill
 folder. The pinned link is a reviewed example; compare it with the contract at
 the target's exact qualified workflow commit and use the matching upstream
-template. Prepare the caller in a normal setup PR. Keep the reusable call,
+template. Replace its bare `@v6` workflow ref with
+`review-sensei-v6.yml@v6-stable` for production setups; keep `@v6` only if you
+intentionally want the moving `main` dev/source-built channel for unreleased
+fixes. Prepare the caller in a normal setup PR. Keep the reusable call,
 trusted policy, same-repository
 non-draft guard, named secrets, and OIDC permissions. A manual caller does
 not install the App or bypass coordinator admission. Use only declared
