@@ -469,9 +469,10 @@ jobs:
         if: matrix.target == 'linux-x64-gnu'
         run: |
           python -m pip install -r requirements/test.txt
-          python -m pip install --no-deps -e .
+          python -m pip install -e .
       # This GitHub-hosted Linux job uses the local daemon and the digest-pinned
       # Python image already admitted by the native build above.
+      # The separate Compatibility matrix runs the verifier's fixture path.
       - name: Verify the generated mirror sandbox offline
         if: matrix.target == 'linux-x64-gnu'
         env:
