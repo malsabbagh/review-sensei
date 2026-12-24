@@ -185,6 +185,31 @@ def box(tmp_path, monkeypatch, capsys):
     return setup_case(tmp_path.resolve(), monkeypatch, capsys)
 
 
+def test_explicit_attempt_needs_digest_even_with_its_original_trigger(box, capsys):
+    assert (
+        invoke(capsys, box.apply, status=2)["reason"] == "autofix_publisher_not_ready"
+    )
+    prior = publication.retained(
+        box.root, expected=box.selected, head=box.history.head, trigger=None
+    )
+    with pytest.raises(ReviewInputError, match="publisher_confirmation_mismatch"):
+        publication.retained(box.root, expected=None, head=None, trigger=prior.trigger)
+    assert not box.calls
+
+
+def test_readback_requires_a_known_authorization_schema(box, capsys):
+    invoke(capsys, box.apply, status=2)
+    prior = publication.retained(
+        box.root, expected=box.selected, head=box.history.head, trigger=None
+    )
+    unknown = prior.authorization | {
+        "body": prior.authorization["body"] | {"schema": "unknown"}
+    }
+    with pytest.raises(ReviewInputError, match="publisher_confirmation_mismatch"):
+        apply.observe_attempt(replace(prior, authorization=unknown))
+    assert not box.calls
+
+
 def test_fresh_confirmation_requires_separate_grant_and_reconciles_after_disablement(
     box, capsys
 ):

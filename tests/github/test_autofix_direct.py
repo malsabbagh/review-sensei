@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 
 import pytest
 from review_sensei_github import autofix_apply as apply
+from review_sensei_github import autofix_delegation_control as control
 from review_sensei_github import autofix_direct as direct
 from review_sensei_github import autofix_hosted as hosted
 from review_sensei_github import autofix_publication as publication
@@ -56,6 +57,54 @@ def prepare(box):
     return ready(box)
 
 
+@pytest.mark.parametrize(
+    "created",
+    [
+        None,
+        1234,
+        "2026-11-09T10:11:12",
+        "2026-11-09T10:11:12.000Z",
+        "2026-11-09T10:11:12+00:00",
+        "2026-11-09T11:11:12+01:00",
+        "2026-11-09 10:11:12Z",
+        "2026-11-09T10:11:12z",
+        "2026-11-9T10:11:12Z",
+        "2026-02-29T10:11:12Z",
+        "2026-11-09T10:11:60Z",
+    ],
+)
+def test_bad_delegation_time_refuses_without_binding(box, created):
+    enroll(box)
+    with pytest.raises(ReviewInputError, match="^autofix_invalid_command$") as caught:
+        handle_direct(box.root, replace(box.command, created_at=created))
+    assert caught.value.__context__ is None
+    assert not box.ledger.calls and not box.calls
+    assert not (box.root / "source.json").exists()
+    assert not (box.root / "delegated.json").exists()
+
+
+def test_hosted_publisher_exists_before_delegation_and_never_recurses(box, monkeypatch):
+    owner = load_publisher(box.root)
+    assert (owner.route, owner.qualification) == ("hosted", "synthetic")
+    assert box.selected is None and not (box.root / "delegation").exists()
+    reads = []
+
+    def counted(root):
+        reads.append((root / "delegation").exists())
+        assert len(reads) <= 2
+        return load_publisher(root)
+
+    monkeypatch.setattr(control, "load_publisher", counted)
+    with pytest.raises(
+        ReviewInputError, match="^autofix_delegation_control_unavailable$"
+    ):
+        control.load_delegation(box.root, enrollment=owner)
+    assert not reads
+    enroll(box)
+    assert reads == [False, True]
+    assert not box.calls and not box.ledger.calls
+
+
 def test_delegation_reuses_the_publisher_pins_and_review_seal(box):
     prepare(box)
     control = parse_document(private.read(box.root / "publisher/control.json"))
@@ -72,7 +121,9 @@ def test_delegation_reuses_the_publisher_pins_and_review_seal(box):
 
 
 @pytest.mark.parametrize("lost", [False, True])
-def test_original_proof_allows_only_bound_reads_after_revocation(box, lost):
+def test_original_proof_allows_only_bound_reads_after_revocation(
+    box, lost, monkeypatch
+):
     prepare(box)
     box.lose = lost
     if lost:
@@ -82,6 +133,12 @@ def test_original_proof_allows_only_bound_reads_after_revocation(box, lost):
         assert handle_direct(box.root, box.command).commit_sha == peer.COMMIT
     private.create(box.root / "delegation/disabled", b"")
     proof = private.read(box.root / "delegated.json")
+    # Observation must not re-enter active readiness after disablement.
+    monkeypatch.setattr(
+        publication,
+        "publication_ready",
+        lambda *a, **kw: pytest.fail("active readiness on read"),
+    )
     with private.exclusive(box.root):
         with pytest.raises(ReviewInputError, match="publisher_confirmation_mismatch"):
             publication.retained(box.root, expected=None, head=None, trigger=None)
@@ -96,6 +153,37 @@ def test_original_proof_allows_only_bound_reads_after_revocation(box, lost):
     assert private.read(box.root / "delegated.json") == proof
     assert box.calls == ["apply", "read"]
     assert box.ledger.effects == ["baseline", "propose", "verify"]
+
+
+def test_reconciliation_rechecks_hosted_route_without_an_event(box, monkeypatch):
+    prepare(box)
+    assert handle_direct(box.root, box.command).state == "confirmed"
+    prior = publication.retained(
+        box.root, expected=box.selected, head=box.history.head, trigger=None
+    )
+    original = parse_document(private.read(box.root / "publisher/control.json"))
+    box.write("publisher/control.json", canonical(original | {"route": "local"}))
+
+    read = private.read
+
+    def guarded(path, **kwargs):
+        if path.parent == box.root / "publisher" and path.name.endswith(".key"):
+            pytest.fail("reader opened a local role key")
+        return read(path, **kwargs)
+
+    monkeypatch.setattr(private, "read", guarded)
+    with private.exclusive(box.root):
+        with pytest.raises(ReviewInputError, match="wrong_execution_environment"):
+            apply.observe_attempt(prior)
+        with pytest.raises(ReviewInputError, match="wrong_execution_environment"):
+            apply.apply_locked(
+                box.root,
+                expected=box.selected,
+                head=box.history.head,
+                push=False,
+                reconcile=True,
+            )
+    assert box.calls == ["apply"]
 
 
 def test_delegated_readiness_authenticates_the_role_before_dispatch(box):

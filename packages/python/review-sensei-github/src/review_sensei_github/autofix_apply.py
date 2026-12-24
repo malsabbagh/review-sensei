@@ -12,23 +12,31 @@ from review_sensei.autofix import private
 from review_sensei.autofix.admission import Admission, refuse
 from review_sensei.autofix.contract import Document, canonical, digest
 from review_sensei.autofix.preview import preview
-from review_sensei.autofix.publish import authorize_apply, valid_nonconfirmation
+from review_sensei.autofix.publish import _AUTH, authorize_apply, valid_nonconfirmation
 
 from .autofix_enrollment import clock, load_enrollment
 from .autofix_hosted import hosted_session, source_for
 from .autofix_publication import Attempt, publish, retained
-from .autofix_publisher_control import load_publisher, require_hosted_fixture
+from .autofix_publisher_control import (
+    DELEGATED_SCHEMA,
+    load_publisher,
+    require_hosted_fixture,
+)
 from .v6_autofix_ingress import HostedAutofixCommand, HostedAutofixResult
 
 
 def observe_attempt(attempt: Attempt, *, hosted_fixture: bool = False) -> Document:
     """Reuse the authenticated role of a previous send, even after disablement."""
+    schema = attempt.authorization["body"].get("schema")
+    if schema not in (_AUTH, DELEGATED_SCHEMA):
+        refuse("publisher_confirmation_mismatch")
+    hosted = hosted_fixture or schema == DELEGATED_SCHEMA
+    if hosted:
+        require_hosted_fixture(attempt.root)
     owner = load_publisher(attempt.root, read_only=True)
-    if hosted_fixture and (
-        owner.route != "hosted" or owner.qualification != "synthetic"
-    ):
+    if hosted and (owner.route != "hosted" or owner.qualification != "synthetic"):
         refuse("wrong_execution_environment")
-    if attempt.authorization["body"]["schema"] == "sensei.autofix-publish-delegated/1":
+    if schema == DELEGATED_SCHEMA:
         try:
             from review_sensei.autofix.delegation import invoke_delegated
 

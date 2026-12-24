@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import asdict, replace
-from datetime import datetime
 from functools import partial
 from pathlib import Path
 
@@ -23,12 +22,17 @@ from .autofix_enrollment import clock, load_enrollment
 from .autofix_hosted import _bind_source, _prepare_hosted, summary
 from .autofix_publication import Attempt, publish, retained
 from .autofix_publisher_control import load_publisher, require_hosted_fixture
-from .v6_autofix_ingress import HostedAutofixCommand, HostedAutofixResult
+from .v6_autofix_ingress import (
+    HostedAutofixCommand,
+    HostedAutofixResult,
+    comment_timestamp,
+)
 
 
 def direct_locked(root: Path, command: HostedAutofixCommand) -> HostedAutofixResult:
     """Require one original event and the same durable lock as explicit apply."""
-    if command.action != "direct":
+    confirmed_at = comment_timestamp(command.created_at)
+    if command.action != "direct" or confirmed_at is None:
         refuse("invalid_command")
     require_hosted_fixture(root)
     trigger = digest(asdict(command))
@@ -43,11 +47,8 @@ def direct_locked(root: Path, command: HostedAutofixCommand) -> HostedAutofixRes
     policy = load_delegation(root, enrollment=owner)
     # GitHub event UTC precision is seconds. Simultaneous opt-in and request
     # cannot prove ordering. A pre-existing comment cannot acquire new rights.
-    stamp = datetime.strptime(command.created_at, "%Y-%m-%dT%H:%M:%S%z")
-    confirmed_at = int(stamp.timestamp())
     if (
-        not command.created_at.endswith("Z")
-        or command.actor_id != policy.actor_id
+        command.actor_id != policy.actor_id
         or not policy.opted_in_at < confirmed_at <= clock()
     ):
         refuse("delegation_ineligible")

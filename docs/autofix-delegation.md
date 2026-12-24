@@ -81,9 +81,11 @@ fixture handler in fresh processes with the normal issue-comment grammar.
 The ordinary workflow has no delegated handler.
 
 The issuing comment must postdate the owner's recorded decision. A comment
-in the same second cannot establish ordering. The handler stores the signed
-delegation before generation and binds it to the proposal after independent
-verification. A duplicate delivery may resume observation of that same
+in the same second cannot establish ordering. Both ingress and the direct
+handler require a valid UTC timestamp with whole seconds and a literal
+`Z` suffix. A malformed time stops before the event is saved. The handler
+stores the signed delegation before generation and binds it to the proposal
+after independent verification. A duplicate delivery may resume observation of that same
 operation. A new comment cannot reuse the authorization. Disabling
 delegation stops new effects. Use the original publication evidence and
 `autofix reconcile` for an uncertain send.

@@ -34,6 +34,9 @@ from review_sensei.errors import ReviewInputError, ReviewSenseiError
 
 from .autofix_enrollment import clock, load_enrollment
 
+# Keep ordinary explicit recovery independent of the optional delegation module.
+DELEGATED_SCHEMA = "sensei.autofix-publish-delegated/1"
+
 _FIELDS = {
     "schema",
     "enabled",
@@ -278,7 +281,7 @@ def _authorized(
         )
         if canonical(auth) != canonical(expected):
             refuse("publisher_confirmation_mismatch")
-    elif auth["schema"] == "sensei.autofix-publish-delegated/1":
+    elif auth["schema"] == DELEGATED_SCHEMA:
         if owner.route != "hosted" or owner.scope.mode != "apply":
             refuse("delegation_mismatch")
         # The delegation loader reopens this publisher's enrollment. Only
@@ -291,7 +294,7 @@ def _authorized(
             refuse("delegation_control_unavailable")
         request = validated_delegated_request(
             enrollment=owner,
-            policy=load_delegation(owner.root, enrollment=owner),
+            policy=load_delegation(owner.root, enrollment=owner, read_only=False),
             authorization=authorization,
             proposal=proposal,
             read_only=False,
