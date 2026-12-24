@@ -156,6 +156,18 @@ def _object(value: Any) -> dict[str, Any]:
     return value if type(value) is dict else {}
 
 
+def comment_timestamp(value: object) -> int | None:
+    """Accept only GitHub's UTC, whole-second comment timestamps."""
+    if type(value) is not str or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value
+    ):
+        return None
+    try:
+        return int(datetime.fromisoformat(value).timestamp())
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def _command(
     payload: Mapping[str, Any], env: Mapping[str, str], match: re.Match[str]
 ) -> HostedAutofixCommand | None:
@@ -187,9 +199,7 @@ def _command(
         )
         or comment.get("performed_via_github_app") is not None
         or type(created) is not str
-        or not re.fullmatch(
-            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", created
-        )
+        or comment_timestamp(created) is None
         or comment.get("updated_at") != created
         or not _positive(comment.get("id"))
         or not _positive(number)
@@ -224,10 +234,6 @@ def _command(
         or type(comment.get("author_association")) is not str
         or comment["author_association"] not in AUTHORIZED_ASSOCIATIONS
     ):
-        return None
-    try:
-        datetime.fromisoformat(created)
-    except ValueError:
         return None
     return HostedAutofixCommand(
         slug,

@@ -12,6 +12,7 @@ Process: `docs/process/adr-process.md`
 | ADR | Status | Decision | Related issue | Notes |
 | --- | --- | --- | --- | --- |
 | [0163](0163-interrupted-inventory-recovery.md) | Proposed | Reconcile an interrupted blob fetch before a new-head review | [#818](https://github.com/malsabbagh/review-sensei/issues/818) | Require authenticated owner history, complete charges and a verified action-required check. |
+| [0162](0162-autofix-delegation.md) | Proposed | Bind a delegated repair to one human request and verified proposal | [#824](https://github.com/malsabbagh/review-sensei/issues/824) | Independent owner opt-in and prior explicit qualification. Synthetic hosted fixtures only. |
 | [0161](0161-explicit-autofix-publication.md) | Proposed | Bind explicit publication to one verified preview | [#822](https://github.com/malsabbagh/review-sensei/issues/822) | One independently provisioned publisher and read-only recovery |
 | [0160](0160-autofix-status-observer.md) | Proposed | Observe a corrective commit through independent GitHub reads | [#823](https://github.com/malsabbagh/review-sensei/issues/823) | No trigger, write or merge authority |
 | [0159](0159-hosted-autofix-preview.md) | Proposed | Reserve the autofix namespace before v6 dispatch | [#820](https://github.com/malsabbagh/review-sensei/issues/820) | Trusted synthetic controller, private inspection and no new grants |

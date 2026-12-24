@@ -34,6 +34,9 @@ from review_sensei.errors import ReviewInputError, ReviewSenseiError
 
 from .autofix_enrollment import clock, load_enrollment
 
+# Keep ordinary explicit recovery independent of the optional delegation module.
+DELEGATED_SCHEMA = "sensei.autofix-publish-delegated/1"
+
 _FIELDS = {
     "schema",
     "enabled",
@@ -70,7 +73,15 @@ _READY_DOMAIN = b"codesensei:autofix-publisher-ready:v1\0"
 
 
 @dataclass(frozen=True, repr=False, kw_only=True)
-class _Registration(PublisherEnrollment):
+class PinnedPublisher(PublisherEnrollment):
+    """Role fingerprints checked against the publisher enrollment at load time."""
+
+    authorization_key_sha256: str
+    receipt_key_sha256: str
+
+
+@dataclass(frozen=True, repr=False, kw_only=True)
+class _Registration(PinnedPublisher):
     root: Path
     control_sha256: str
     scope: RepairScope
@@ -214,6 +225,8 @@ def _load(root: Path, *, read_only: bool, now: int) -> _Registration:
         proposal_key=keys["proposal"],
         authorization_key=keys["authorization"],
         receipt_key=keys["receipt"],
+        authorization_key_sha256=control["authorization_key_sha256"],
+        receipt_key_sha256=control["receipt_key_sha256"],
         expires_at=control["expires_at"],
         signature_required=control["signature_required"],
         dco_required=control["dco_required"],
@@ -238,7 +251,7 @@ def _load(root: Path, *, read_only: bool, now: int) -> _Registration:
     return owner
 
 
-def load_publisher(root: Path, *, read_only: bool = False) -> PublisherEnrollment:
+def load_publisher(root: Path, *, read_only: bool = False) -> PinnedPublisher:
     """Resolve trusted Review-side pins only. A reader is always disabled for new effects."""
     try:
         return _load(root, read_only=read_only, now=clock())
@@ -256,24 +269,48 @@ def load_publisher(root: Path, *, read_only: bool = False) -> PublisherEnrollmen
 def _authorized(
     owner: _Registration, authorization: Document, proposal: Document, now: int
 ) -> Document:
-    request = _proposal(owner, proposal, now=now, read_only=False)
+    auth = authorization["body"]
+    if auth["schema"] == _AUTH:
+        request = _proposal(owner, proposal, now=now, read_only=False)
+        _authenticated(authorization, owner.authorization_key, _AUTH_DOMAIN)
+        expected = (
+            _target(proposal, owner)
+            | _time_fields(auth, request, owner, now, False)
+            | _explicit_source(request, auth, owner.route)
+            | {"schema": _AUTH}
+        )
+        if canonical(auth) != canonical(expected):
+            refuse("publisher_confirmation_mismatch")
+    elif auth["schema"] == DELEGATED_SCHEMA:
+        if owner.route != "hosted" or owner.scope.mode != "apply":
+            refuse("delegation_mismatch")
+        # The delegation loader reopens this publisher's enrollment. Only
+        # this path needs the role-specific modules and independent policy.
+        try:
+            from review_sensei.autofix.delegation import validated_delegated_request
+
+            from .autofix_delegation_control import load_delegation
+        except ImportError:
+            refuse("delegation_control_unavailable")
+        request = validated_delegated_request(
+            enrollment=owner,
+            policy=load_delegation(owner.root, enrollment=owner, read_only=False),
+            authorization=authorization,
+            proposal=proposal,
+            read_only=False,
+            now=now,
+        )
+        proof = private.reopen(owner.root / "delegated.json", owner.proposal_key)
+        if digest(proof) != auth["delegation_sha256"]:
+            refuse("delegation_changed")
+    else:
+        refuse("publisher_confirmation_mismatch")
     if (
         request["policy_sha256"] != owner.scope.policy_digest()
         or request["expires_at"] != owner.scope.expires_at
         or request["configuration_sha256"] != owner.code_configuration_sha256
     ):
         refuse("publisher_admission_changed")
-    # An acknowledgement binds the bytes it saw, but cannot authenticate a
-    # different authorization role. This path accepts explicit consent only.
-    auth = _authenticated(authorization, owner.authorization_key, _AUTH_DOMAIN)
-    expected = (
-        _target(proposal, owner)
-        | _time_fields(auth, request, owner, now, False)
-        | _explicit_source(request, auth, owner.route)
-        | {"schema": _AUTH}
-    )
-    if canonical(auth) != canonical(expected):
-        refuse("publisher_confirmation_mismatch")
     return auth
 
 

@@ -37,11 +37,19 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def setup_case(base, monkeypatch, capsys, *, remote=False):
+def setup_case(base, monkeypatch, capsys, *, remote=False, direct=False):
     box = Controls(base, monkeypatch)
-    policy = CONFIG.replace(b"mode: propose", b"mode: explicit")
+    mode = "apply" if direct else "explicit"
+    policy = CONFIG.replace(b"mode: propose", b"mode: " + mode.encode())
     gh = box.history = History(oracle=box.history.scope.oracle_sha256, policy=policy)
-    gh.scope = replace(gh.scope, mode="explicit")
+    gh.scope = replace(gh.scope, mode=mode)
+    if direct:
+        assert remote
+        stamp = datetime.fromtimestamp(NOW - 1, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        gh.comment.update(
+            body="@reviewsensei autofix " + gh.label, created_at=stamp, updated_at=stamp
+        )
+        gh.source = replace(gh.source, body=gh.comment["body"], created_at=stamp)
     box.doc["scope"] = asdict(gh.scope) | {"reads": []}
     box.write("policy.yml", policy)
     fixture = canonical(gh.routes)
@@ -64,7 +72,9 @@ def setup_case(base, monkeypatch, capsys, *, remote=False):
         facts[phase]["oracle_sha256"] = gh.scope.oracle_sha256
     identity = CodeIdentity("codex", "synthetic-model", en.grant.configuration_sha256)
     box.ledger = CodeLedger(
-        gh.admit(hosted=remote), SimpleNamespace(identity=identity), facts
+        gh.admit(hosted=remote, action="direct" if direct else "propose"),
+        SimpleNamespace(identity=identity),
+        facts,
     )
     publisher = base / "separate-state"
     publisher.mkdir(mode=0o700)
@@ -105,12 +115,16 @@ def setup_case(base, monkeypatch, capsys, *, remote=False):
             "human",
             805,
             gh.source.created_at,
-            "propose",
+            "direct" if direct else "propose",
             gh.label,
         )
-        result = hosted.handle(box.root, command)
-        assert result.state == "preview_ready"
-        selected = result.proposal_digest
+        if direct:
+            box.command = command
+            selected = None
+        else:
+            result = hosted.handle(box.root, command)
+            assert result.state == "preview_ready"
+            selected = result.proposal_digest
     else:
         selected = invoke(capsys, propose(box))["proposal_digest"]
     box.selected = selected
@@ -169,6 +183,31 @@ def ready(box, *, checked_at=NOW):
 @pytest.fixture
 def box(tmp_path, monkeypatch, capsys):
     return setup_case(tmp_path.resolve(), monkeypatch, capsys)
+
+
+def test_explicit_attempt_needs_digest_even_with_its_original_trigger(box, capsys):
+    assert (
+        invoke(capsys, box.apply, status=2)["reason"] == "autofix_publisher_not_ready"
+    )
+    prior = publication.retained(
+        box.root, expected=box.selected, head=box.history.head, trigger=None
+    )
+    with pytest.raises(ReviewInputError, match="publisher_confirmation_mismatch"):
+        publication.retained(box.root, expected=None, head=None, trigger=prior.trigger)
+    assert not box.calls
+
+
+def test_readback_requires_a_known_authorization_schema(box, capsys):
+    invoke(capsys, box.apply, status=2)
+    prior = publication.retained(
+        box.root, expected=box.selected, head=box.history.head, trigger=None
+    )
+    unknown = prior.authorization | {
+        "body": prior.authorization["body"] | {"schema": "unknown"}
+    }
+    with pytest.raises(ReviewInputError, match="publisher_confirmation_mismatch"):
+        apply.observe_attempt(replace(prior, authorization=unknown))
+    assert not box.calls
 
 
 def test_fresh_confirmation_requires_separate_grant_and_reconciles_after_disablement(

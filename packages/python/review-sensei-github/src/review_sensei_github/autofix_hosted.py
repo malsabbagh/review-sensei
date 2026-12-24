@@ -69,7 +69,11 @@ def original(en: Enrollment) -> HostedAutofixCommand:
 
 
 def hosted_session(
-    en: Enrollment, *, head: str, event: HostedAutofixCommand | None = None
+    en: Enrollment,
+    *,
+    head: str,
+    event: HostedAutofixCommand | None = None,
+    action: str = "propose",
 ) -> Session:
     """Retain only the canonical command fields after current admission.
 
@@ -77,7 +81,25 @@ def hosted_session(
     new binding. The operator holds the same subject lock in both paths.
     """
     command = event if event is not None else original(en)
-    source = source_for(en, command, "propose")
+    if event is None and command.action == "direct":
+        # Inspection reads the original bound subject without granting delegation.
+        action = "direct"
+    # Only direct_locked may claim a new delegated command, after verifying
+    # the current operator decision and preparing the signed delegation.
+    if action not in ("propose", "direct") or (
+        event is not None and action == "direct"
+    ):
+        refuse("invalid_command")
+    session = _prepare_hosted(en, command, head=head, action=action)
+    _bind_source(en, command, session, create=event is not None)
+    return session
+
+
+def _prepare_hosted(
+    en: Enrollment, command: HostedAutofixCommand, *, head: str, action: str
+) -> Session:
+    """Admit without writing. The returned session still requires the saved source."""
+    source = source_for(en, command, action)
     hosted = controller(en)
     session = en.session(
         pr=f"{command.repository}#{command.pull_request}",
@@ -85,29 +107,8 @@ def hosted_session(
         label=command.identifier,
         source=source,
         runtime=hosted,
+        action=action,
     )
-    saved = en.root / "source.json"
-    if not private.exists(saved):
-        if (
-            event is None
-            or private.exists(session.record)
-            or any(
-                private.exists(en.root / (session.record.name + suffix))
-                for suffix in (".owner", ".sealed")
-            )
-        ):
-            refuse("host_source_missing")
-        private.record(
-            saved,
-            en.key,
-            {
-                "schema": "sensei.autofix-host-source/1",
-                "command": asdict(command),
-                "control_sha256": en.control_sha256,
-            },
-        )
-    if original(en) != command:
-        refuse("subject_already_bound")
 
     def current() -> Admission:
         if controller(en) != hosted or original(en) != command:
@@ -126,6 +127,33 @@ def hosted_session(
             }
         ),
     )
+
+
+def _bind_source(
+    en: Enrollment, command: HostedAutofixCommand, session: Session, *, create: bool
+) -> None:
+    saved = en.root / "source.json"
+    if not private.exists(saved):
+        if (
+            not create
+            or private.exists(session.record)
+            or any(
+                private.exists(en.root / (session.record.name + suffix))
+                for suffix in (".owner", ".sealed")
+            )
+        ):
+            refuse("host_source_missing")
+        private.record(
+            saved,
+            en.key,
+            {
+                "schema": "sensei.autofix-host-source/1",
+                "command": asdict(command),
+                "control_sha256": en.control_sha256,
+            },
+        )
+    if original(en) != command:
+        refuse("subject_already_bound")
 
 
 def summary(report: Document) -> HostedAutofixResult:
@@ -183,6 +211,7 @@ def plan_hosted(root: Path, *, fixture: bool = False) -> None:
     if fixture is not True:
         refuse("host_unqualified")
     from .autofix_apply import handle_apply
+    from .autofix_direct import handle_direct
 
     # Route a single snapshot. The fixture has no ordinary review fallback.
     env = os.environ
@@ -190,7 +219,11 @@ def plan_hosted(root: Path, *, fixture: bool = False) -> None:
         refuse("invalid_command")
     payload = read_event_payload(Path(env["GITHUB_EVENT_PATH"]))
     if not route_autofix(
-        payload, env, propose=partial(handle, root), apply=partial(handle_apply, root)
+        payload,
+        env,
+        propose=partial(handle, root),
+        apply=partial(handle_apply, root),
+        direct=partial(handle_direct, root),
     ):
         refuse("invalid_command")
 

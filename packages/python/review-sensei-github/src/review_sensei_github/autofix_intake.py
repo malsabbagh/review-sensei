@@ -455,6 +455,10 @@ class GitHubReader:
             ):
                 refuse("publisher_confirmation_mismatch")
             expected_body = f"@reviewsensei autofix apply {proposal_digest}"
+        elif action == "direct" and proposal_digest is None:
+            if source is None or scope.mode != "apply":
+                refuse("delegation_disabled")
+            expected_body = f"@reviewsensei autofix {label}"
         elif action == "propose" and proposal_digest is None:
             expected_body = f"@reviewsensei autofix propose {label}"
         else:

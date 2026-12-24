@@ -13,6 +13,7 @@ from review_sensei.autofix.admission import refuse
 from review_sensei.autofix.contract import Document, canonical, digest, parse_document
 from review_sensei.autofix.publish import (
     PublisherEnrollment,
+    _hex,
     invoke_publisher,
     valid_nonconfirmation,
     validate_publication_result,
@@ -20,7 +21,12 @@ from review_sensei.autofix.publish import (
 from review_sensei.errors import ReviewSenseiError
 
 from .autofix_enrollment import clock
-from .autofix_publisher_control import load_publisher, publication_ready
+from .autofix_publisher_control import (
+    DELEGATED_SCHEMA,
+    load_publisher,
+    publication_ready,
+    require_hosted_fixture,
+)
 
 _HISTORY_ERRORS = (OSError, ValueError, KeyError, TypeError, ReviewSenseiError)
 
@@ -234,20 +240,26 @@ def _stored(root: Path, owner: PublisherEnrollment) -> Attempt:
 
 
 def retained(
-    root: Path, *, expected: str, head: str | None, trigger: str | None
+    root: Path, *, expected: str | None, head: str | None, trigger: str | None
 ) -> Attempt | None:
+    # Only the original delegated event can resume without a proposal digest.
+    if expected is None and not _hex(trigger):
+        refuse("publisher_confirmation_mismatch")
     folder = root / "publication"
     if not any(
         private.exists(root / name)
         for name in ("publication", ".handoff", ".confirmation", ".publication-attempt")
     ):
         return None
+    if private.exists(root / "delegated.json"):
+        require_hosted_fixture(root)
     owner = load_publisher(root, read_only=True)
     attempt = _stored(root, owner)
     auth = attempt.authorization["body"]
     if (
-        expected != attempt.proposal["proposal_digest"]
-        or auth["proposal_digest"] != expected
+        (expected is None and auth.get("schema") != DELEGATED_SCHEMA)
+        or (expected is not None and expected != attempt.proposal["proposal_digest"])
+        or auth["proposal_digest"] != attempt.proposal["proposal_digest"]
         or head is not None
         and auth["expected_head_sha"] != head
         or trigger is not None

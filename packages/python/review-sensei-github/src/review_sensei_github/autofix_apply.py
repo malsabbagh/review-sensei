@@ -5,19 +5,60 @@ from __future__ import annotations
 import re
 from dataclasses import asdict
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 from review_sensei.autofix import private
 from review_sensei.autofix.admission import Admission, refuse
 from review_sensei.autofix.contract import Document, canonical, digest
 from review_sensei.autofix.preview import preview
-from review_sensei.autofix.publish import authorize_apply, valid_nonconfirmation
+from review_sensei.autofix.publish import _AUTH, authorize_apply, valid_nonconfirmation
 
 from .autofix_enrollment import clock, load_enrollment
 from .autofix_hosted import hosted_session, source_for
 from .autofix_publication import Attempt, publish, retained
-from .autofix_publisher_control import load_publisher, require_hosted_fixture
+from .autofix_publisher_control import (
+    DELEGATED_SCHEMA,
+    load_publisher,
+    require_hosted_fixture,
+)
 from .v6_autofix_ingress import HostedAutofixCommand, HostedAutofixResult
+
+
+def observe_attempt(attempt: Attempt, *, hosted_fixture: bool = False) -> Document:
+    """Reuse the authenticated role of a previous send, even after disablement."""
+    schema = attempt.authorization["body"].get("schema")
+    if schema not in (_AUTH, DELEGATED_SCHEMA):
+        refuse("publisher_confirmation_mismatch")
+    hosted = hosted_fixture or schema == DELEGATED_SCHEMA
+    if hosted:
+        require_hosted_fixture(attempt.root)
+    owner = load_publisher(attempt.root, read_only=True)
+    if hosted and (owner.route != "hosted" or owner.qualification != "synthetic"):
+        refuse("wrong_execution_environment")
+    if schema == DELEGATED_SCHEMA:
+        try:
+            from review_sensei.autofix.delegation import invoke_delegated
+
+            from .autofix_delegation_control import load_delegation
+        except (ImportError, AttributeError):
+            refuse("delegation_control_unavailable")
+
+        policy = load_delegation(attempt.root, enrollment=owner, read_only=True)
+        # Readback needs the original instruction, even after new sends are disabled.
+        try:
+            proof = private.reopen(attempt.root / "delegated.json", owner.proposal_key)
+        except OSError:
+            refuse("delegation_control_unavailable")
+        if digest(proof) != attempt.authorization["body"].get("delegation_sha256"):
+            refuse("delegation_changed")
+        return publish(
+            attempt,
+            owner,
+            observe=True,
+            invoke=partial(invoke_delegated, policy=policy),
+        )
+    return publish(attempt, owner, observe=True)
 
 
 def apply_locked(
@@ -51,14 +92,11 @@ def apply_locked(
         root, expected=expected, head=head, trigger=None if reconcile else trigger
     )
     if prior and (prior.dispatched() or reconcile):
-        observer = load_publisher(root, read_only=True)
-        if event and (
-            observer.route != "hosted" or observer.qualification != "synthetic"
-        ):
-            refuse("wrong_execution_environment")
-        return publish(prior, observer, observe=True)
+        return observe_attempt(prior, hosted_fixture=event is not None)
     if reconcile:
         refuse("publisher_history_missing")
+    if private.exists(root / "delegated.json"):
+        refuse("publisher_confirmation_mismatch")
 
     en = load_enrollment(root, now=clock())
     s = en.scope

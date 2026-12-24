@@ -184,6 +184,7 @@ class Enrollment:
         label: str,
         source: CommentSource | None = None,
         runtime: CodeRuntime | None = None,
+        action: str = "propose",
         now: Callable[[], int] = clock,
     ) -> Session:
         if (
@@ -203,6 +204,7 @@ class Enrollment:
                 label=label,
                 now=now(),
                 source=source,
+                action=action,
             )
 
         first = admit()
