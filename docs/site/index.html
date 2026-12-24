@@ -332,7 +332,7 @@ h2{font-size:clamp(34px,4vw,50px);line-height:1.06;letter-spacing:-.045em;margin
 .pipe:nth-child(2) .pipe-icon{color:#e0b665}
 .pipe:nth-child(3) .pipe-icon{color:var(--jade-bright)}
 .pipe:nth-child(4) .pipe-icon{color:#cfcac0}
-.pipe h4{margin:0 0 3px;font-size:13px}.pipe p{margin:0;font-size:11px;color:var(--muted)}
+.pipe h3{margin:0 0 3px;font-size:13px}.pipe p{margin:0;font-size:11px;color:var(--muted)}
 .status{
   font-size:10px;color:var(--jade-bright);border:1px solid rgba(85,184,155,.22);
   padding:4px 7px;border-radius:999px;background:rgba(85,184,155,.05)
@@ -387,7 +387,7 @@ h2{font-size:clamp(34px,4vw,50px);line-height:1.06;letter-spacing:-.045em;margin
 .cta h2{max-width:760px;margin-inline:auto}
 .cta p{color:#8e938e;max-width:680px;margin:0 auto 24px;line-height:1.65}
 
-.footer{border-top:1px solid #24282d;padding:28px 0 40px;color:#70756f;font-size:12px}
+.footer{border-top:1px solid #24282d;padding:28px 0 40px;color:#8a8f89;font-size:12px}
 .footer-inner{display:flex;justify-content:space-between;gap:20px;align-items:center;flex-wrap:wrap}
 .footer-links{display:flex;gap:18px;flex-wrap:wrap}
 .footer-links a:focus-visible{outline:2px solid var(--red-soft);outline-offset:2px;border-radius:4px}
@@ -622,10 +622,10 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
         </ul>
       </div>
       <div class="pipeline">
-        <div class="pipe"><div class="pipe-icon">✓</div><div><h4>Correctness reviewer</h4><p>Logic, error paths, state transitions, edge cases</p></div><span class="status">complete</span></div>
-        <div class="pipe"><div class="pipe-icon">⌘</div><div><h4>Architecture reviewer</h4><p>Boundaries, coupling, maintainability, design drift</p></div><span class="status">complete</span></div>
-        <div class="pipe"><div class="pipe-icon">◈</div><div><h4>Security reviewer</h4><p>Trust boundaries, authz, data exposure, risky patterns</p></div><span class="status">complete</span></div>
-        <div class="pipe"><div class="pipe-icon">↗</div><div><h4>Performance reviewer</h4><p>Scaling risks, hot paths, unnecessary work</p></div><span class="status">complete</span></div>
+        <div class="pipe"><div class="pipe-icon">✓</div><div><h3>Correctness reviewer</h3><p>Logic, error paths, state transitions, edge cases</p></div><span class="status">complete</span></div>
+        <div class="pipe"><div class="pipe-icon">⌘</div><div><h3>Architecture reviewer</h3><p>Boundaries, coupling, maintainability, design drift</p></div><span class="status">complete</span></div>
+        <div class="pipe"><div class="pipe-icon">◈</div><div><h3>Security reviewer</h3><p>Trust boundaries, authz, data exposure, risky patterns</p></div><span class="status">complete</span></div>
+        <div class="pipe"><div class="pipe-icon">↗</div><div><h3>Performance reviewer</h3><p>Scaling risks, hot paths, unnecessary work</p></div><span class="status">complete</span></div>
         <div class="final"><div><strong>Illustrative synthesis</strong><span>3 findings · explicit coverage fields · no fabricated quality score</span></div><div class="score" aria-hidden="true">—</div></div>
       </div>
     </div>
@@ -662,6 +662,7 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
       <button class="tab" data-command="cli" role="tab" aria-selected="false" aria-controls="command" id="tab-cli" tabindex="-1">Local CLI</button>
     </div>
       <div class="command" id="command" role="tabpanel" aria-labelledby="tab-gh"><a href="https://github.com/apps/reviewsensei">Install the ReviewSensei GitHub App →</a><br/>Generates a read-only <code>@v6-stable</code> setup PR. Reviews appear in Actions summaries until you enable PR writes. <a href="/getting-started/">Getting started →</a></div>
+      <noscript><div class="command" style="margin-top:12px">Local CLI: <code>npx @reviewsensei/cli</code> — see <a href="/getting-started/#panel-cli">Getting started (Local CLI) →</a></div></noscript>
       <div class="install-grid">
         <div class="mini"><b>Your model credentials stay yours</b><p>Configure your provider in your own execution environment. ReviewSensei should not need to become the owner of your model account.</p></div>
         <div class="mini"><b>Your review memory stays portable</b><p>Repository-specific learnings can live in Git so they remain reviewable, versioned, and independent from any individual LLM vendor.</p></div>
@@ -698,7 +699,7 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
 
 <footer class="footer">
   <div class="container footer-inner">
-    <div class="brand" style="font-size:13px"><span>ReviewSensei<span class="dev">.dev</span></span><span style="font-weight:500;color:#65718f">Open-source code review intelligence</span></div>
+    <div class="brand" style="font-size:13px"><span>ReviewSensei<span class="dev">.dev</span></span><span style="font-weight:500;color:#8a96b4">Open-source code review intelligence</span></div>
     <div class="footer-links">
       <a href="/examples/">Examples</a>
       <a href="https://github.com/malsabbagh/review-sensei">GitHub</a>
