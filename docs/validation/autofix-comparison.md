@@ -17,8 +17,8 @@ scorer=tests/qualification/compare_autofix.py
 data=tests/fixtures/autofix-comparison
 python -IB "$scorer" freeze "$data/synthetic-plan.json"
 python -IB "$scorer" score "$data/synthetic-plan.json" "$data/synthetic-observations.json" \
-  --registration-sha256 31cbe9bc6f324e5ea5cd5bccf278207ea7107ae6a6e30969aa23dff07d244507 \
-  --observations-sha256 3d84f3a532e4090a3142a5f8446bfdd617d1cabd90b18fc60338bdfbf3d27479
+  --registration-sha256 98f00f856ec5854800d2078abecc10125a44389024db63e94d522e05931edeb2 \
+  --observations-sha256 e7ca5ef2a9a6bf2d9bd0f219d642a5f75227869573d87e30f09715f4eb38e0b6
 ```
 
 Exit 0 means scoring completed. Check `recommendation` and `holds` separately.
@@ -55,7 +55,10 @@ a matched comparison. The synthetic outcomes imply no ranking.
 3. Create a private plan following the
    [synthetic example](../../tests/fixtures/autofix-comparison/synthetic-plan.json).
    Set `population` to `held-out` and use positive GitHub repository and PR IDs.
-   Give each subject a distinct pseudonym, immutable head and full finding ID.
+   Select one finding from one revision per repository and PR number. Counting
+   two revisions of one PR would give the same change extra weight. Different
+   repositories may have the same PR number. Give each subject a distinct
+   pseudonym, immutable head and full finding ID.
    Freeze its scope, original review and evidence, common context, allowed source,
    test access, hidden behavior oracle, regression suite and review coverage rubric.
    Store each artifact privately and put only its SHA-256 in the plan. Freeze
@@ -66,7 +69,8 @@ a matched comparison. The synthetic outcomes imply no ranking.
    allowed tools, test access and approved budget across arms. Include the
    authorized per-attempt cost in millionths of a US dollar and bind the full
    spend approval and usage limits in `budget_sha256`. A zero amount allows
-   no paid usage. Select the sample sizes and margins below before collected
+   no paid usage. An attempt at the exact approved amount is within budget.
+   Select the sample sizes and margins below before collected
    outcomes are visible. The demo numbers are for unit testing only.
 5. Run `freeze PRIVATE_PLAN` on the reviewed scorer. Archive its output, the
    exact scorer bytes and the private plan in a separately controlled, timestamped
@@ -108,8 +112,10 @@ File digests cover the original bytes.
   work even when unplanned. A read-only replay with new calls is inconsistent.
 - Measure elapsed and active human milliseconds, interventions, provider calls,
   input and output tokens and actual billed cost across the **whole** attempt.
-  Repeated active time and calls are subsets of those totals. Use `null` when
-  unavailable, including uncertain effects. Never infer a price from token counts.
+  Repeated calls cannot exceed total calls. Repeated active time cannot exceed
+  either known active time or known elapsed time. Keep a measured subtotal when
+  a total is unavailable and record the missing total as `null`. This holds
+  expansion. Keep uncertain costs unknown. Never infer a price from token counts.
 - An independent assessor binds its receipt to the structured digest of
   `[case_id, arm, run]`. Verify the original baseline and unchanged regression
   suite, then test the candidate against the frozen oracle, regressions and
@@ -119,9 +125,11 @@ File digests cover the original bytes.
   `null`. Keep missing slots missing. Never select a better retry.
 - If native review was separately authorized before registration, retain its
   authorization digest, exact candidate digest, decision and independent receipt
-  digest. The private receipt must verify the PR and reviewed commit against
-  that candidate. Native review is reported separately and cannot fill missing
-  coverage or override a behavior failure. The scorer never grants approval.
+  digest. Each native receipt must be distinct from all execution and assessment
+  receipts across all cases and arms. The private receipt must verify the PR
+  and reviewed commit against that candidate. Native review is reported
+  separately and cannot fill missing coverage or override a behavior failure.
+  The scorer never grants approval.
 
 Have the independent collector seal the complete observations file and supply
 its raw SHA-256 separately. Repeat the example `score` command with private paths,
@@ -157,7 +165,9 @@ Use basis points, where 100 equals one percentage point.
 
 - Conservative net wins divided by all subjects must reach `quality_gain_bps`.
 - Total active human time must fall by at least `active_saving_bps` relative to
-  that baseline. A zero baseline cannot demonstrate a positive saving.
+  that baseline. A zero baseline cannot demonstrate a positive saving. With a
+  zero saving target, matching a measured zero passes this margin. Any positive
+  active time against that zero baseline misses it.
 - Total cost may increase by at most `cost_increase_bps` relative to that baseline.
 
 Synthetic data, incomplete coverage, unmatched attempts or unknown metrics

@@ -14,8 +14,8 @@ from tests.qualification import compare_autofix as experiment
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures/autofix-comparison"
 PLAN = FIXTURES / "synthetic-plan.json"
 OBSERVATIONS = FIXTURES / "synthetic-observations.json"
-REGISTRATION = "31cbe9bc6f324e5ea5cd5bccf278207ea7107ae6a6e30969aa23dff07d244507"
-OBSERVED = "3d84f3a532e4090a3142a5f8446bfdd617d1cabd90b18fc60338bdfbf3d27479"
+REGISTRATION = "98f00f856ec5854800d2078abecc10125a44389024db63e94d522e05931edeb2"
+OBSERVED = "e7ca5ef2a9a6bf2d9bd0f219d642a5f75227869573d87e30f09715f4eb38e0b6"
 
 
 def rebind(record):
@@ -119,6 +119,105 @@ class ComparisonTests(unittest.TestCase):
                 with self.assertRaisesRegex(experiment.Refused, "public-control"):
                     experiment.freeze(self.plan)
                 first[key] = old
+
+    def private_plan_shape(self):
+        # Invented identities for validation only. No held-out observation is made.
+        plan = deepcopy(self.plan)
+        plan["population"] = "held-out"
+        for key, value in plan["setup"].items():
+            if value == "synthetic":
+                plan["setup"][key] = "unit-test"
+        for case in plan["cases"]:
+            case["repository_id"] = 1
+            case["head"] = experiment.digest(["unit-head", case["case"]])[:40]
+            case["finding"] = experiment.digest(["unit-finding", case["case"]])
+        return plan
+
+    def test_one_case_per_repository_and_pr_even_across_revisions(self):
+        plan = self.private_plan_shape()
+        first, second = plan["cases"][:2]
+        second["pr"] = first["pr"]
+        self.assertNotEqual(second["head"], first["head"])
+        self.assertNotEqual(second["finding"], first["finding"])
+        with self.assertRaisesRegex(experiment.Refused, "duplicate-subject"):
+            experiment.freeze(plan)
+        second["repository_id"] = 2
+        self.assertEqual(len(experiment.freeze(plan)["slots"]), 4)
+
+    def test_repeated_time_is_bounded_when_active_time_is_unknown(self):
+        record = self.records[3]
+        metrics = record["run"]["metrics"]
+        metrics.update(active_ms=None, elapsed_ms=4, repeated_active_ms=4)
+        rebind(record)
+        report = self.report()
+        self.assertIn("unknown-metrics", report["holds"])
+        usage = report["overall"]["arms"]["direct"]["metrics"]
+        self.assertIsNone(usage["active_ms"]["total"])
+        self.assertEqual(usage["repeated_active_ms"]["known_sum"], 4)
+        metrics["repeated_active_ms"] = 5
+        rebind(record)
+        with self.assertRaisesRegex(experiment.Refused, "metric-range"):
+            self.report()
+
+    def test_measured_zero_time_requires_zero_savings_and_zero_actual(self):
+        cases = self.report()["cases"]
+        for case in cases:
+            for row in case["arms"].values():
+                row["metrics"]["active_ms"] = 0
+        for target, actual, held in ((0, 0, False), (0, 1, True), (1, 0, True)):
+            with self.subTest(target=target, actual=actual):
+                self.plan["margins"]["active_saving_bps"] = target
+                cases[0]["arms"]["integrated"]["metrics"]["active_ms"] = actual
+                reasons = experiment.holds(
+                    self.plan, cases, experiment.summarize(cases)
+                )
+                for arm in ("direct", "standalone"):
+                    self.assertEqual(("active_ms-vs-" + arm) in reasons, held)
+
+    def test_budget_is_inclusive_and_requires_a_frozen_digest(self):
+        record = self.records[3]
+        self.assertEqual(self.plan["setup"]["authorized_microusd"], 0)
+        record["run"]["metrics"]["cost_microusd"] = 0
+        rebind(record)
+        self.assertNotIn(
+            "budget-exceeded", self.report()["cases"][1]["arms"]["direct"]["issues"]
+        )
+        self.plan["setup"]["budget_sha256"] = None
+        with self.assertRaises(experiment.Refused):
+            experiment.freeze(self.plan)
+        del self.plan["setup"]["budget_sha256"]
+        with self.assertRaises(experiment.Refused):
+            experiment.freeze(self.plan)
+
+    def test_native_and_assessment_receipts_cannot_overlap_across_arms(self):
+        plan = self.private_plan_shape()
+        plan["native_authorization_sha256"] = experiment.digest("unit consent")
+        frozen = experiment.freeze(plan)
+        pin = frozen["registration_sha256"]
+        records = self.records[:2]
+        for record in records:
+            run = record["run"]
+            run["binding_sha256"] = frozen["slots"][record["case"]][record["arm"]]
+            run["reported_model"] = run["verified_model"] = plan["setup"]["model"]
+            rebind(record)
+        observations = {"registration_sha256": pin, "records": records}
+        for target, other in (records, records[::-1]):
+            with self.subTest(arm=target["arm"]):
+                native = {
+                    "authorization_sha256": plan["native_authorization_sha256"],
+                    "decision": "withheld",
+                    "candidate_sha256": target["run"]["candidate_sha256"],
+                    "receipt_sha256": experiment.digest("independent receipt"),
+                }
+                target["assessment"]["native"] = native
+                result = experiment.score(plan, observations, pin)
+                self.assertEqual(
+                    result["cases"][0]["arms"][target["arm"]]["native"], "withheld"
+                )
+                native["receipt_sha256"] = other["assessment"]["receipt_sha256"]
+                with self.assertRaisesRegex(experiment.Refused, "reused-receipt"):
+                    experiment.score(plan, observations, pin)
+                target["assessment"]["native"] = None
 
     def test_one_repair_or_duplicate_subject_cannot_establish_sample(self):
         cases = self.plan["cases"]

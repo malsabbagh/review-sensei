@@ -217,6 +217,8 @@ def freeze(plan):
         validate_case(case, synthetic)
     for key in ("case", "finding", "head"):
         require(len({case[key] for case in cases}) == len(cases), "duplicate-subject")
+    pull_requests = {(case["repository_id"], case["pr"]) for case in cases}
+    require(len(pull_requests) == len(cases), "duplicate-subject")
     counts = Counter(case["kind"] for case in cases)
     require(
         counts["defect"] >= margins["min_defects"]
@@ -245,6 +247,7 @@ def check_metrics(metrics, interruption):
     for part, total in (
         ("active_ms", "elapsed_ms"),
         ("repeated_active_ms", "active_ms"),
+        ("repeated_active_ms", "elapsed_ms"),
         ("repeated_calls", "provider_calls"),
     ):
         if metrics[part] is not None and metrics[total] is not None:
