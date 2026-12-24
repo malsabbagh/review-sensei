@@ -25,12 +25,12 @@ MAX_REVIEW_PAGES = 20
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 
 
-def api(path: str):
+def api(path: str, *, timeout: float = 30):
     result = subprocess.run(
         ["gh", "api", f"repos/{REPOSITORY}/{path}", "--hostname", "github.com"],
         capture_output=True,
         check=True,
-        timeout=30,
+        timeout=timeout,
     )
     if len(result.stdout) > 512 * 1024:
         raise ValueError("canary API response exceeds the evidence bound")

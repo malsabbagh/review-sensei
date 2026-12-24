@@ -60,8 +60,12 @@ Credential isolation is enforced across six jobs:
    `malsabbagh/review-sensei-stable-canary` (never write access to
    `review-sensei`), switches the canary caller to the signed core release tag,
    records active ReviewSensei approval IDs on the clean PR and refreshes
-   each fixture branch with `--force-with-lease`. After a successful clean
-   push it verifies the new PR head and reads all review pages again,
+   each fixture branch with `--force-with-lease`. After each push, the driver
+   checks the exact remote branch before and after reading the open PR. It
+   waits up to 30 seconds only when the PR still shows the previous commit.
+   A changed branch, different commit or invalid PR stops the refresh. A
+   timeout holds the run without repeating the push. Once the clean PR shows
+   the pushed commit, the driver reads all review pages again,
    even if there were no prior approvals. An unexpected approval on an
    older commit stops the refresh before any dismissal. The driver keeps
    approvals on the new commit and dismisses only previously recorded
@@ -71,6 +75,9 @@ Credential isolation is enforced across six jobs:
    After any dismissals the driver reads all pages once more. If an active
    App approval still has a prior ID or targets another commit, the driver
    stops without another dismissal. A rejected push leaves prior approvals intact.
+   The required-fix PR gets the same branch and head checks. The driver
+   never snapshots or dismisses approvals on that PR. Qualification checks
+   the native App verdict on the exact new head of each PR.
    The driver waits for both fresh `pull_request` runs
    to complete. Release Marshal credentials and signing keys are not present in this job.
 3. `preflight` (read-only, no secrets): runs `promote_v6_stable.py preflight`

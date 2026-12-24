@@ -9,7 +9,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import call, patch
@@ -294,10 +295,173 @@ class DriveCanaryTests(unittest.TestCase):
             with self.subTest(outcome=outcome):
                 self._exercise_refresh(outcome)
 
-    def _exercise_refresh(self, outcome):
+    def test_only_the_old_head_is_polled_while_the_remote_stays_exact(self):
+        for change in (
+            "ready",
+            "other",
+            "branch",
+            "closed",
+            "draft",
+            "fork",
+            "number",
+            "malformed",
+            "uppercase",
+            "short",
+            "moved",
+            "advanced",
+            "wrong-ref",
+            "git_timeout",
+            "api_timeout",
+            "final_timeout",
+            "late",
+            "slow",
+            "expired",
+            "timeout",
+        ):
+            with self.subTest(change=change):
+                self._exercise_visibility(change)
+
+    def _exercise_visibility(self, change):
+        clock = [0.0]
+        reads = []
+        refs = []
+        sleeps = []
+        timeouts = []
+        branch = "smoke/clean"
+        expected = "b" * 40
+        ref = f"refs/heads/{branch}"
+
+        def sleep(seconds):
+            self.assertGreater(seconds, 0)
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+        def remote(repo, *args, **kwargs):
+            self.assertIn("ls-remote", args)
+            self.assertEqual(args[-2:], (driver.CANARY_ORIGIN, ref))
+            refs.append(args)
+            timeouts.append(kwargs["timeout"])
+            if change == "expired":
+                clock[0] += 30
+            elif change == "slow" and len(refs) == 1:
+                clock[0] += 24
+            if change == "moved" and len(refs) == 2:
+                return f"{CLEAN_OLD}\t{ref}"
+            if change == "advanced" and len(refs) == 2:
+                return f"{'f' * 40}\t{ref}"
+            if change == "git_timeout" or (
+                change == "final_timeout" and len(refs) == 2
+            ):
+                raise subprocess.TimeoutExpired("git", kwargs["timeout"])
+            if change == "wrong-ref":
+                return f"{expected}\t{ref}-other"
+            return f"{expected}\t{ref}"
+
+        def read(path, **kwargs):
+            self.assertEqual(path, "pulls/4")
+            reads.append(path)
+            timeouts.append(kwargs["timeout"])
+            if change == "api_timeout":
+                raise subprocess.TimeoutExpired("gh", kwargs["timeout"])
+            old = change == "timeout" or (
+                change in ("ready", "moved") and len(reads) == 1
+            )
+            head = {
+                "ref": branch,
+                "sha": CLEAN_OLD if old else expected,
+                "repo": {"id": driver.canary.REPOSITORY_ID},
+            }
+            pr = {
+                "number": 4,
+                "state": "open",
+                "draft": False,
+                "head": head,
+                "base": {"ref": "main", "repo": {"id": driver.canary.REPOSITORY_ID}},
+            }
+            if change == "other":
+                head["sha"] = "f" * 40
+            elif change == "branch":
+                head["ref"] = "another"
+            elif change == "closed":
+                pr["state"] = "closed"
+            elif change == "draft":
+                pr["draft"] = True
+            elif change == "fork":
+                head["repo"] = {"id": 0}
+            elif change == "number":
+                pr["number"] = 5
+            elif change == "malformed":
+                head["sha"] = "bogus"
+            elif change == "uppercase":
+                head["sha"] = expected.upper()
+            elif change == "short":
+                head["sha"] = expected[:12]
+            elif change == "slow":
+                clock[0] += 5
+            elif change == "late":
+                clock[0] += 31
+            return pr
+
+        with (
+            patch.object(driver, "_git_run", side_effect=remote),
+            patch.object(driver.canary, "api", side_effect=read),
+            patch.object(driver.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(driver.time, "sleep", side_effect=sleep),
+        ):
+            args = (ROOT, 4, branch, CLEAN_OLD, expected, {})
+            if change == "ready":
+                driver._wait_for_pushed_head(*args)
+                self.assertEqual(len(reads), 2)
+                self.assertEqual(len(sleeps), 1)
+            elif change == "slow":
+                driver._wait_for_pushed_head(*args)
+                self.assertEqual(timeouts, [30, 6, 1])
+            elif change == "expired":
+                with self.assertRaisesRegex(driver.CanaryDriveError, "timed out"):
+                    driver._wait_for_pushed_head(*args)
+                self.assertEqual(timeouts, [30])
+                self.assertEqual(reads, [])
+            elif change == "timeout":
+                with self.assertRaisesRegex(driver.CanaryDriveError, "timed out"):
+                    driver._wait_for_pushed_head(*args)
+                self.assertEqual(clock[0], 30)
+                self.assertEqual(len(reads), 30)
+            else:
+                if change in ("moved", "advanced", "wrong-ref"):
+                    reason = "^canary remote branch changed after push$"
+                elif change in ("branch", "number"):
+                    reason = "PR identity changed"
+                elif change == "other":
+                    reason = "PR head changed"
+                elif change == "late" or change.endswith("_timeout"):
+                    reason = "^timed out waiting for the pushed canary PR head$"
+                else:
+                    reason = "invalid canary PR"
+                with self.assertRaisesRegex(driver.CanaryDriveError, reason):
+                    driver._wait_for_pushed_head(*args)
+                if change in ("wrong-ref", "git_timeout"):
+                    self.assertEqual((len(refs), len(reads)), (1, 0))
+                elif change in ("moved", "advanced", "final_timeout"):
+                    self.assertEqual((len(refs), len(reads)), (2, 1))
+                else:
+                    self.assertEqual((len(refs), len(reads)), (1, 1))
+                self.assertEqual(sleeps, [])
+
+    def test_lag_on_either_fixture_never_repeats_a_push(self):
+        for mode in ("pre-promotion", "post-promotion"):
+            with self.subTest(mode=mode):
+                self._exercise_refresh("lag", mode)
+
+    def test_unconfirmed_heads_hold_without_repeating_writes(self):
+        for outcome in ("remote_moved", "stuck", "required_changed"):
+            with self.subTest(outcome=outcome):
+                self._exercise_refresh(outcome)
+
+    def _exercise_refresh(self, outcome, mode="pre-promotion"):
         repo_meta = {"id": driver.canary.REPOSITORY_ID}
         pr_data = {
             "pulls/4": {
+                "number": 4,
                 "head": {"ref": "smoke/clean", "sha": CLEAN_OLD, "repo": repo_meta},
                 "base": {"ref": "main", "sha": MAIN_SHA, "repo": repo_meta},
                 "draft": False,
@@ -329,6 +493,7 @@ class DriveCanaryTests(unittest.TestCase):
                 },
             ],
             "pulls/5": {
+                "number": 5,
                 "head": {"ref": "smoke/required", "sha": REQ_OLD, "repo": repo_meta},
                 "base": {"ref": "main", "sha": MAIN_SHA, "repo": repo_meta},
                 "draft": False,
@@ -355,13 +520,40 @@ class DriveCanaryTests(unittest.TestCase):
         dismissals: list[list[str]] = []
         events: list[str] = []
         state = {"sha": MAIN_SHA}
+        remote = {}
+        clock = [0.0]
+        seen = set()
+        observations = []
+
+        def read(path, **kwargs):
+            response = deepcopy(pr_data[path])
+            if path in ("pulls/4", "pulls/5"):
+                branch = "refs/heads/" + response["head"]["ref"]
+                if branch in remote:
+                    if (outcome == "changed" and path == "pulls/4") or (
+                        outcome == "required_changed" and path == "pulls/5"
+                    ):
+                        response["head"]["sha"] = "d" * 40
+                    elif outcome != "stuck" and (outcome != "lag" or path in seen):
+                        response["head"]["sha"] = (
+                            "b" * 40 if path == "pulls/4" else "c" * 40
+                        )
+                    observations.append((path, response["head"]["sha"]))
+                    seen.add(path)
+            return response
+
+        def sleep(seconds):
+            clock[0] += seconds
 
         def fake_subprocess(args, **kwargs):
             if "clone" in args:
                 target = Path(args[-1])
                 (target / driver.CALLER_PATH).parent.mkdir(parents=True)
                 (target / driver.CALLER_PATH).write_text(
-                    CALLER_TEMPLATE.format(ref="v6-stable"), encoding="utf-8"
+                    CALLER_TEMPLATE.format(
+                        ref="v6-stable" if mode == "pre-promotion" else "v1.2.3"
+                    ),
+                    encoding="utf-8",
                 )
                 (target / driver.DURATION_PATH).write_text(
                     "def minutes_to_seconds(minutes: int) -> int:\n    return minutes * 60\n",
@@ -377,7 +569,12 @@ class DriveCanaryTests(unittest.TestCase):
                     "b" * 40: "c" * 40,
                 }[state["sha"]]
                 return subprocess.CompletedProcess(args, 0, "", "")
+            if "ls-remote" in args:
+                ref = args[-1]
+                value = CLEAN_OLD if outcome == "remote_moved" else remote[ref]
+                return subprocess.CompletedProcess(args, 0, f"{value}\t{ref}\n", "")
             if "PUT" in args:
+                self.assertEqual(observations[-1], ("pulls/4", "b" * 40))
                 self.assertEqual(kwargs["env"]["GH_TOKEN"], "canary-tok")
                 dismissals.append(args)
                 events.append(f"dismiss:{args[args.index('PUT') + 1]}")
@@ -390,14 +587,12 @@ class DriveCanaryTests(unittest.TestCase):
                 )
             if "push" in args:
                 self.assertEqual(kwargs["env"]["GH_TOKEN"], "canary-tok")
+                remote[args[-1].removeprefix("HEAD:")] = state["sha"]
                 pushes.append(args)
                 events.append(f"push:{args[-1]}")
                 if args[-1] == "HEAD:refs/heads/smoke/clean":
                     if outcome == "rejected":
                         raise subprocess.CalledProcessError(1, args)
-                    pr_data["pulls/4"]["head"]["sha"] = (
-                        "d" * 40 if outcome == "changed" else state["sha"]
-                    )
                     # An approval can race the leased push on either commit.
                     reviews = pr_data["pulls/4/reviews?per_page=100"]
                     reviews.append(
@@ -414,7 +609,9 @@ class DriveCanaryTests(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0, "", "")
 
         with (
-            patch.object(driver.canary, "api", side_effect=lambda p: pr_data[p]),
+            patch.object(driver.canary, "api", side_effect=read),
+            patch.object(driver.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(driver.time, "sleep", side_effect=sleep),
             patch.object(subprocess, "run", side_effect=fake_subprocess),
         ):
             kwargs = dict(
@@ -426,7 +623,7 @@ class DriveCanaryTests(unittest.TestCase):
                 required_pr=5,
             )
 
-            if outcome != "success":
+            if outcome not in ("success", "lag"):
                 expected = (
                     subprocess.CalledProcessError
                     if outcome == "rejected"
@@ -434,16 +631,68 @@ class DriveCanaryTests(unittest.TestCase):
                 )
                 with self.assertRaises(expected) as raised:
                     driver.refresh_canary_repo(**kwargs)
+                if outcome in ("changed", "required_changed"):
+                    changed = "pulls/5" if outcome == "required_changed" else "pulls/4"
+                    self.assertEqual(observations[-1], (changed, "d" * 40))
+                    self.assertEqual(
+                        str(raised.exception), "canary PR head changed after push"
+                    )
+                    self.assertEqual(clock[0], 0)
+                if outcome == "stuck":
+                    self.assertIn("timed out", str(raised.exception))
+                    self.assertEqual(clock[0], 30)
                 if outcome.startswith("late_old"):
                     self.assertEqual(
                         str(raised.exception),
                         "unexpected prior canary approval after push",
                     )
-                self.assertEqual(len(pushes), 2)
-                self.assertEqual(dismissals, [])
+                self.assertEqual(len(pushes), 3 if outcome == "required_changed" else 2)
+                self.assertEqual(len(dismissals), int(outcome == "required_changed"))
                 return
-            result = driver.refresh_canary_repo(**kwargs)
+            if outcome == "lag":
+                env = dict(
+                    STABLE_CANARY_TOKEN="canary-tok",
+                    RELEASE_TAG="v1.2.3",
+                    RELEASE_SOURCE=SOURCE,
+                    CLEAN_PR="4",
+                    REQUIRED_PR="5",
+                    STABLE_OBJECT=OBJECT,
+                    CONFIRMED="2026-12-23T10:00:00Z",
+                )
+                with (
+                    patch.dict(os.environ, env, clear=True),
+                    patch.object(sys, "argv", ["drive_v6_stable_canary.py", mode]),
+                    patch.object(driver, "verify_canary_only_token"),
+                    patch.object(
+                        driver, "signed_identity", return_value=(OBJECT, SOURCE)
+                    ),
+                    patch.object(
+                        driver, "wait_for_pre_promotion_runs", return_value=(1, 2)
+                    ) as wait,
+                    redirect_stdout(io.StringIO()) as output,
+                ):
+                    self.assertEqual(driver.main(), 0)
+                result = json.loads(output.getvalue())
+                self.assertEqual(result["operation"], mode)
+                if mode == "pre-promotion":
+                    self.assertEqual(wait.call_args.args[0], ("b" * 40, "c" * 40))
+                else:
+                    wait.assert_not_called()
+            else:
+                result = driver.refresh_canary_repo(**kwargs)
 
+        self.assertEqual(seen, {"pulls/4", "pulls/5"})
+        if outcome == "lag":
+            self.assertEqual(
+                observations,
+                [
+                    ("pulls/4", CLEAN_OLD),
+                    ("pulls/4", "b" * 40),
+                    ("pulls/5", REQ_OLD),
+                    ("pulls/5", "c" * 40),
+                ],
+            )
+        self.assertEqual(clock[0], 2 if outcome == "lag" else 0)
         self.assertEqual(result["main_sha"], "a" * 40)
         self.assertEqual(result["clean_head"], "b" * 40)
         self.assertEqual(result["required_head"], "c" * 40)
