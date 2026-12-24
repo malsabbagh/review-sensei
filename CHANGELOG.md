@@ -2,7 +2,13 @@
 
 ## Unreleased
 
+## 0.9.8 - 2026-12-24
+
 - The GitHub runner now reads later pages of pull request reviews when GitHub uses a numeric repository ID in the next link. This lets the runner confirm an existing approval after a lost response without submitting it again.
+
+## review-sensei-github 0.3.43 - 2026-12-24
+
+- Pin `review-sensei==0.9.8`.
 
 ## 0.9.7 - 2026-12-23
 
