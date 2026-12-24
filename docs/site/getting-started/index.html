@@ -201,7 +201,7 @@ ul.checks strong,ol.steps strong{color:#ece8de}
         <h4>Step 1: Install the GitHub App (Zero PR Noise)</h4>
         <ol class="steps">
           <li>Select your repository in the <a href="https://github.com/apps/reviewsensei">ReviewSensei GitHub App</a> to open an automated setup pull request.</li>
-          <li>Verify the generated caller uses <code>review-sensei-v6.yml@v6-stable</code> (or an existing <code>@v6</code> caller) and commits <code>.reviewsensei.yml</code> with writes disabled:</li>
+          <li>Verify the generated caller uses <code>review-sensei-v6.yml@v6-stable</code> (use <code>@v6</code> only if you specifically need unreleased dev fixes from <code>main</code> or keep an existing bare-<code>@v6</code> caller) and commits <code>.reviewsensei.yml</code> with writes disabled:</li>
         </ol>
         <div class="command-wrap">
           <pre class="command" id="cmd-app"># .reviewsensei.yml — Safe read-only default
@@ -264,7 +264,7 @@ github:
           </table>
         </div>
 
-        <p class="note"><strong>Migrations &amp; legacy setups:</strong> Standard <code>@v6-stable</code> and <code>@v6</code> installs require no enrollment receipt or waiting period. For receipt-gated <code>@v6</code> callers or legacy <code>@v5</code> manual Actions migration, see the <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/operations-and-migration.md">Operator Runbook</a>.</p>
+        <p class="note"><strong>Migrations &amp; legacy setups:</strong> Standard <code>@v6-stable</code> installs require no enrollment receipt or waiting period. For receipt-gated V6 callers, the opt-in <code>@v6</code> dev channel, or legacy <code>@v5</code> manual Actions migration, see the <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/operations-and-migration.md">Operator Runbook</a>.</p>
         <p><a href="#first-review-help">Troubleshoot a first review</a></p>
         <h4 id="cleanup-app">Cleanup / disable / uninstall</h4>
         <p style="color:#a4a8a5">Run the generated <strong>Remove ReviewSensei setup</strong> workflow to open a cleanup PR, or remove the repository from the GitHub App settings. Learnings and repository secrets stay intact for explicit operator review.</p>
@@ -383,7 +383,7 @@ review-sensei plan --diff pr.patch --json</pre>
           <li><a href="#review-throttle">HTTP 429 rate limited</a> · <a href="#review-denied">HTTP 403 permission denied</a> · <a href="#review-cli">CLI or package not found</a></li>
         </ul>
       </nav>
-      <section id="review-read-only"><h4>Green <code>@v6</code> run, no PR comment</h4>
+      <section id="review-read-only"><h4>Green <code>@v6-stable</code> (or V6) run, no PR comment</h4>
         <p><code>github.writes</code> is <code>false</code> by default. Inspect <strong>ReviewSensei read-only review</strong> inside the <strong>Actions job summary</strong>, or set <code>github.writes: true</code> to publish to the PR. With <code>github.artifacts: none</code>, no workflow artifact is expected.</p>
       </section>
       <section id="review-runner"><h4>Job stuck queued</h4>
@@ -418,7 +418,7 @@ review-sensei plan --diff pr.patch --json</pre>
     <div class="links-grid">
       <article class="link-card"><h3>Security &amp; guarantees</h3><p>Layered verification contracts and trust boundaries.</p><a href="/security/">Security &amp; data flow →</a></article>
       <article class="link-card"><h3>Providers</h3><p>Local/cloud Ollama, OpenRouter, Gemini (CLI), and OpenAI-compatible presets.</p><a href="/providers/">Provider matrix →</a></article>
-      <article class="link-card"><h3>Operator runbook</h3><p>Legacy <code>@v5</code>, receipt-gated <code>@v6</code> rollouts, and session diagnostics.</p><a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/operations-and-migration.md">Operations &amp; migration →</a></article>
+      <article class="link-card"><h3>Operator runbook</h3><p>Legacy <code>@v5</code>, receipt-gated V6 rollouts, opt-in <code>@v6</code> dev fixes, and session diagnostics.</p><a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/operations-and-migration.md">Operations &amp; migration →</a></article>
       <article class="link-card"><h3>Release info</h3><p><!-- release-installation:release-info:start -->Release 0.9.9<!-- release-installation:release-info:end --> release notes.</p><a href="https://github.com/malsabbagh/review-sensei/releases">Releases →</a></article>
       <article class="link-card"><h3>Installation guide</h3><p>Full configuration, runner, and source build details.</p><a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/installation.md">Canonical install docs →</a></article>
       <article class="link-card"><h3>Data handling</h3><p>What leaves your repository and retention limits.</p><a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/data-handling.md">Data handling →</a></article>

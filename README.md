@@ -112,7 +112,7 @@ writes in `.reviewsensei.yml`.
   [`docs/operations-and-migration.md`](docs/operations-and-migration.md)
 - **Verification layers & trust boundaries:**
   [`docs/security-and-guarantees.md`](docs/security-and-guarantees.md)
-- **Workflow channels (`@v6-stable`, `@v6`, legacy `@v5`):**
+- **Workflow channels (`@v6-stable` production, `@v6` dev/source, legacy `@v5`):**
   [`docs/review-channel-references.md`](docs/review-channel-references.md)
 - **Pipelines, limits & merge-conflict behavior:**
   [`docs/review-pipelines.md`](docs/review-pipelines.md),
@@ -664,7 +664,10 @@ V6 uses two independently promoted channels (see
   smoke verification, `@v6-stable` can temporarily trail the latest published
   library release tag.
 - **`@v6`** (`malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6`)
-  moves with the latest qualified `main` commit and runs source-built wheels.
+  is the opt-in dev/source-built channel that moves with each qualified `main`
+  merge and runs source-built wheels. Use `@v6-stable` for normal production
+  setups; use `@v6` only when you specifically need unreleased fixes from
+  `main` (or are keeping an existing bare-`@v6` setup).
 
 Check the live GitHub `v6` and `v6-stable` tags to see the exact commit each
 channel currently serves.
@@ -689,7 +692,7 @@ which installs the exact core package from PyPI and falls back to its own source
 only on package-not-found) is being sunset; its workflows and runtime have been
 removed from `main`. Unmigrated `setup-v5` callers and receipt-gated migrations
 continue referencing the operator-managed `v5` git tag only until they move to
-v6. New setups should use v6. See [`docs/installation.md`](docs/installation.md)
+v6. New setups should use `@v6-stable`. See [`docs/installation.md`](docs/installation.md)
 and [`docs/github-app-registration.md`](docs/github-app-registration.md) for v6
 first-review, migration, and broker details.
 
@@ -743,7 +746,7 @@ this input can opt into Ubicloud with their existing repository variable:
 
 Do not add this argument to a caller of an older reusable workflow that does
 not declare it: GitHub rejects unknown workflow inputs. Updating `main` alone
-does not activate tag-pinned callers; new installations should migrate to v6
+does not activate tag-pinned callers; new installations should migrate to `@v6-stable`
 rather than targeting `@v5`. No setup variable or credential is created by this
 feature.
 
