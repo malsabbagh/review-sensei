@@ -75,6 +75,7 @@ def _git_run(
     *args: str,
     env: dict[str, str] | None = None,
     capture: bool = True,
+    timeout: float = 60,
 ) -> str:
     result = subprocess.run(
         ["git", "-C", str(cwd), "-c", "core.hooksPath=/dev/null", *args],
@@ -82,7 +83,7 @@ def _git_run(
         capture_output=capture,
         text=True,
         check=True,
-        timeout=60,
+        timeout=timeout,
     )
     return (result.stdout or "").strip() if capture else ""
 
@@ -377,6 +378,57 @@ def _push_branch_with_lease(
     )
 
 
+def _wait_for_pushed_head(
+    repo: Path,
+    pr_number: int,
+    branch: str,
+    old_head: str,
+    new_head: str,
+    env: dict[str, str],
+) -> None:
+    """Only PR metadata can lag. Never retry a push or accept a moved ref."""
+    ref = f"refs/heads/{branch}"
+    deadline = time.monotonic() + 30
+
+    def remaining() -> float:
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise CanaryDriveError("timed out waiting for the pushed canary PR head")
+        return seconds
+
+    def verify_remote() -> None:
+        advertised = _git_run(
+            repo,
+            "ls-remote",
+            "--exit-code",
+            "--refs",
+            CANARY_ORIGIN,
+            ref,
+            env=env,
+            timeout=remaining(),
+        )
+        if advertised != f"{new_head}\t{ref}":
+            raise CanaryDriveError("canary remote branch changed after push")
+
+    while True:
+        verify_remote()
+        pr = canary.api(f"pulls/{pr_number}", timeout=remaining())
+        current = canary.ready_pr_head(pr)
+        if (
+            type(pr.get("number")) is not int
+            or pr["number"] != pr_number
+            or pr["head"]["ref"] != branch
+            or current not in (old_head, new_head)
+        ):
+            raise CanaryDriveError("canary PR head changed after push")
+        # A racing update can invalidate even a matching PR response.
+        verify_remote()
+        budget = remaining()
+        if current == new_head:
+            return
+        time.sleep(min(1.0, budget))
+
+
 def refresh_canary_repo(
     *,
     token: str,
@@ -481,15 +533,10 @@ def refresh_canary_repo(
             ):
                 raise CanaryDriveError("canary PR branch was concurrently modified")
             _push_branch_with_lease(repo, head_ref, old_head, env)
+            _wait_for_pushed_head(repo, pr_number, head_ref, old_head, new_head, env)
             if label == "clean":
                 # A rejected lease leaves the old approval intact. A fast new
                 # review cannot be selected by the pre-push ID snapshot.
-                current_pr = canary.api(f"pulls/{pr_number}")
-                if (
-                    canary.ready_pr_head(current_pr) != new_head
-                    or current_pr["head"]["ref"] != head_ref
-                ):
-                    raise CanaryDriveError("canary PR head changed after push")
                 _dismiss_prior_app_approvals(
                     pr_number,
                     token,
