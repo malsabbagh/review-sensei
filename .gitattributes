@@ -38,3 +38,7 @@ tests/qualification/autofix_pilot_oracle.py text eol=lf
 
 # Keep the hosted role inspection policy digests portable.
 tests/fixtures/hosted-roles/*/.reviewsensei.yml text eol=lf
+
+# Freeze the exact bytes used to register and replay the comparison.
+tests/qualification/compare_autofix.py text eol=lf
+tests/fixtures/autofix-comparison/*.json text eol=lf
