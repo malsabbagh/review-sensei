@@ -5,6 +5,11 @@ It requires a compatible standalone CodeSensei publisher. A preview remains
 available for manual use when there is no enrolled writer. No existing
 ReviewSensei installation gains branch-write access.
 
+The installed hosted fixture reads each event once and accepts only
+synthetic hosted enrollments for both preview and publication. It checks
+the publisher route before opening publisher keys, including when reading
+an existing receipt. The ordinary review workflow has no enrolled writer.
+
 ## What the human confirms
 
 Inspect the private preview, including its repository, PR, branch, complete

@@ -384,6 +384,58 @@ def test_lost_acknowledgement_permits_only_observation(peer, phase, again):
     assert peer.calls[-2:] == [(phase, False), again]
 
 
+@pytest.mark.parametrize("proof_written", [False, True])
+def test_interrupted_authorization_never_releases_the_claim(
+    peer, monkeypatch, proof_written
+):
+    attempts = []
+
+    def interrupted(_installation, args, **kwargs):
+        attempts.append(args[1])
+        if proof_written:
+            peer.command(args, **kwargs)
+        raise OSError("private transport detail")
+
+    monkeypatch.setattr(Installation, "command", interrupted)
+    with pytest.raises(ReviewInputError, match="host_unavailable"):
+        peer.invoke("baseline")
+    marker = peer.record / "host-admission.intent"
+    first = private.read(marker)
+    assert not (peer.record / "host-admission.receipt").exists()
+    peer.runtime = replace(peer.runtime)
+    for action in ("baseline", "propose"):
+        with pytest.raises(
+            ReviewInputError,
+            match="host_admission_unconfirmed" if proof_written else "host_unavailable",
+        ):
+            peer.invoke(action)
+    assert attempts == ["authorize"]
+    assert private.read(marker) == first
+    assert not (peer.record / "host-propose.intent").exists()
+
+
+def test_export_after_lost_verification_reopens_signed_result_without_retry(peer):
+    peer.invoke("baseline")
+    proposal = peer.invoke("propose")
+
+    def lose_reply(phase, envelope):
+        if phase == "verify":
+            raise OSError("lost reply")
+        return envelope
+
+    peer.mutate = lose_reply
+    with pytest.raises(ReviewInputError, match="host_unavailable"):
+        peer.invoke("verify")
+    peer.runtime = replace(peer.runtime)
+    peer.mutate = lambda phase, envelope: envelope
+    target = peer.record / "proposal.patch"
+    assert peer.invoke("read", output=target) == proposal
+    assert peer.calls[-3:] == [("verify", False), ("verify", True), ("read", False)]
+    assert private.read(target) == PATCH
+    with pytest.raises(ReviewInputError, match="host_export_invalid"):
+        peer.invoke("read", output=target)
+
+
 def test_changed_binding_and_missing_or_replaced_admission_are_not_repaired(peer):
     peer.invoke("baseline")
     original_key = peer.args["key"]

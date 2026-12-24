@@ -16,7 +16,7 @@ from review_sensei.autofix.publish import authorize_apply, valid_nonconfirmation
 from .autofix_enrollment import clock, load_enrollment
 from .autofix_hosted import hosted_session, source_for
 from .autofix_publication import Attempt, publish, retained
-from .autofix_publisher_control import load_publisher
+from .autofix_publisher_control import load_publisher, require_hosted_fixture
 from .v6_autofix_ingress import HostedAutofixCommand, HostedAutofixResult
 
 
@@ -40,6 +40,8 @@ def apply_locked(
         or (reconcile and (event is not None or push))
     ):
         refuse("invalid_command")
+    if event is not None:
+        require_hosted_fixture(root)
     trigger = (
         digest(asdict(event))
         if event
@@ -49,7 +51,12 @@ def apply_locked(
         root, expected=expected, head=head, trigger=None if reconcile else trigger
     )
     if prior and (prior.dispatched() or reconcile):
-        return publish(prior, load_publisher(root, read_only=True), observe=True)
+        observer = load_publisher(root, read_only=True)
+        if event and (
+            observer.route != "hosted" or observer.qualification != "synthetic"
+        ):
+            refuse("wrong_execution_environment")
+        return publish(prior, observer, observe=True)
     if reconcile:
         refuse("publisher_history_missing")
 
@@ -59,10 +66,10 @@ def apply_locked(
         refuse("disabled")
     if head is not None and head != s.head_sha:
         refuse("wrong_subject")
-    if event and en.grant.execution != "hosted":
+    if event and (not en.synthetic or en.grant.execution != "hosted"):
         refuse("wrong_execution_environment")
     owner = load_publisher(root)
-    if event and owner.route != "hosted":
+    if event and (owner.route != "hosted" or owner.qualification != "synthetic"):
         refuse("wrong_execution_environment")
     source = source_for(en, event, "apply") if event else None
     session = (

@@ -15,6 +15,7 @@ import zipfile
 from datetime import datetime
 from email.parser import BytesParser
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -38,6 +39,10 @@ ENGINE_JOBS = {
 }
 PUBLISH_JOB = "Publish to PyPI with Trusted Publishing"
 HOSTED_JOB = "Publish review-sensei-github to PyPI"
+
+
+class PublicationPending(ValueError):
+    """The paired workflow or its exact PyPI release is not yet visible."""
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -78,7 +83,19 @@ def public_read(url, maximum):
                     raise ValueError("Python registry response exceeds its bound")
     except ValueError:
         raise
-    except Exception:
+    except Exception as exc:
+        if (
+            isinstance(exc, HTTPError)
+            and exc.code == 404
+            and exc.url == url
+            and re.fullmatch(
+                r"https://pypi\.org/pypi/review-sensei(?:-github)?/[0-9]+\.[0-9]+\.[0-9]+/json",
+                url,
+            )
+        ):
+            raise PublicationPending(
+                "Python release metadata not yet visible"
+            ) from None
         raise ValueError(
             "Python registry read failed; publication remains unqualified"
         ) from None
@@ -241,14 +258,18 @@ def _publication_origin(selected, candidates, run):
     return origin
 
 
-def publication_run(source, tag, workflow, required, publisher):
-    """Require newest executions of Python jobs; overall/npm status is irrelevant."""
+def publication_run(source, tag, workflow, required, publisher, *, awaiting_pair=False):
+    """Check Python jobs. Only stable promotion also waits for the companion run."""
     runs = docs.api_pages(
         f"actions/workflows/{workflow}/runs?head_sha={source}&event=push",
         "workflow_runs",
     )
     matches = [r for r in runs if r.get("head_branch") == tag]
     if not matches:
+        # A nonempty source-filtered inventory with a different or missing
+        # release tag is not evidence of a delayed companion.
+        if awaiting_pair and not runs:
+            raise PublicationPending("no source-bound Python publication run")
         raise ValueError("no source-bound Python publication run")
     if any(type(r.get("id")) is not int or r["id"] < 1 for r in matches):
         raise ValueError("invalid publication run identity")
@@ -264,6 +285,17 @@ def publication_run(source, tag, workflow, required, publisher):
         or run["run_attempt"] < 1
     ):
         raise ValueError("Python publication run/source differs")
+    if awaiting_pair:
+        # Only the other signed tag's live run can still be finishing when
+        # workflow_run fires. A failed or malformed run is a definitive error.
+        if (
+            run.get("status")
+            in {"queued", "in_progress", "waiting", "pending", "requested"}
+            and run["conclusion"] is None
+        ):
+            raise PublicationPending("paired Python publication is still in progress")
+        if run.get("status") != "completed" or run.get("conclusion") != "success":
+            raise ValueError("paired Python publication did not succeed")
     jobs = docs.api_pages(f"actions/runs/{run['id']}/jobs?filter=all", "jobs")
     selected = {}
     for name in required:

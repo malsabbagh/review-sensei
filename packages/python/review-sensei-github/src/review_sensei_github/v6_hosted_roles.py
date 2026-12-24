@@ -6,7 +6,10 @@ an assignment, never authorize a job. Actual v6 admission stays in hosted.py.
 
 from __future__ import annotations
 
+import os
+import stat
 from collections.abc import Mapping
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -18,7 +21,6 @@ from review_sensei.configuration import (
 )
 from review_sensei.decision_configuration import DecisionConfiguration
 from review_sensei.errors import ReviewInputError
-from review_sensei.validation import read_bounded_utf8
 
 from .v6_recovery_ledger import canonical_sha256, canonical_sha256_bytes
 
@@ -113,13 +115,16 @@ class RoleInspection:
         """
         if current_policy_sha256 != self.policy_sha256:
             raise RoleSetupError("v6_role_policy_stale")
+        assigned = set(assignments)
+        if assigned - {role.role for role in self.roles}:
+            raise RoleSetupError("v6_unexpected_role_binding")
         for role in self.roles:
-            if assignments.get(role.role) != self.reference(role):
+            if role.role not in assigned or assignments[role.role] != self.reference(
+                role
+            ):
                 raise RoleSetupError(f"v6_{role.role}_credential_binding_required")
             if role.credential not in available_names:
                 raise RoleSetupError(f"v6_{role.role}_credential_unavailable")
-        if len(assignments) != len(self.roles):
-            raise RoleSetupError("v6_unexpected_role_binding")
 
     def report(self) -> dict[str, object]:
         roles = {}
@@ -157,21 +162,76 @@ class RoleInspection:
         }
 
 
+_POLICY_OPENAT = (
+    os.open in os.supports_dir_fd
+    and os.stat in os.supports_dir_fd
+    and os.stat in os.supports_follow_symlinks
+    and hasattr(os, "O_NOFOLLOW")
+    and hasattr(os, "O_DIRECTORY")
+)
+
+
+def _portable_policy_stat(path: Path) -> os.stat_result:
+    """Check from the anchor down, including Windows directory junctions."""
+    for component in (*reversed(path.parents), path):
+        info = component.lstat()
+        is_reparse = bool(
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        )
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or is_reparse
+            or (component != path and not stat.S_ISDIR(info.st_mode))
+        ):
+            raise OSError
+    return info
+
+
+def _read_policy(root: Path) -> bytes:
+    """Open one regular file without trusting a previous path check."""
+    try:
+        path = root.absolute() / DEFAULT_CONFIG_FILENAME
+        if ".." in path.parts or path.drive.startswith("\\\\"):
+            raise OSError
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        with ExitStack() as parents:
+            directory = None
+            if _POLICY_OPENAT:
+                flags |= os.O_NOFOLLOW
+                for part in path.parts[:-1]:
+                    directory = os.open(part, flags | os.O_DIRECTORY, dir_fd=directory)
+                    parents.callback(os.close, directory)
+                before = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+            else:
+                before = _portable_policy_stat(path)
+            if not stat.S_ISREG(before.st_mode):
+                raise OSError
+            fd = os.open(
+                path.name if directory is not None else path, flags, dir_fd=directory
+            )
+            with os.fdopen(fd, "rb") as stream:
+                if not os.path.samestat(before, os.fstat(fd)):
+                    raise OSError
+                data = stream.read(MAX_CONFIG_BYTES + 1)
+                if not _POLICY_OPENAT and not os.path.samestat(
+                    before, _portable_policy_stat(path)
+                ):
+                    raise OSError
+    except (OSError, ValueError):
+        raise RoleSetupError("v6_role_policy_unavailable") from None
+    if len(data) > MAX_CONFIG_BYTES:
+        raise RoleSetupError("v6_role_policy_invalid")
+    return data
+
+
 def inspect_hosted_roles(policy_root: Path, expected_sha256: str) -> RoleInspection:
     """Read and parse the same bounded policy bytes without ambient overrides."""
-    path = policy_root / DEFAULT_CONFIG_FILENAME
-    if (
-        policy_root.is_symlink()
-        or not policy_root.is_dir()
-        or path.is_symlink()
-        or not path.is_file()
-    ):
-        raise RoleSetupError("v6_role_policy_unavailable")
-    text = read_bounded_utf8(path, maximum=MAX_CONFIG_BYTES, label="role policy")
-    observed = canonical_sha256_bytes(text.encode())
+    data = _read_policy(policy_root)
+    observed = canonical_sha256_bytes(data)
     if observed != expected_sha256:
         raise RoleSetupError("v6_role_policy_stale")
-    config = parse_configuration_text(text, root=policy_root)
+    # Parse only this snapshot. Inspection never loads root-relative sources.
+    config = parse_configuration_text(data.decode("utf-8"), root=policy_root)
     review = resolve_inference(config, environ={}, defer_credentials=True)
     if (
         review.backend != REVIEW.profile
@@ -188,6 +248,8 @@ def inspect_hosted_roles(policy_root: Path, expected_sha256: str) -> RoleInspect
     decision = config.decision
     if not decision.enabled:
         return RoleInspection(observed, decision, (REVIEW,))
+    # Profile, model and upstream mismatches share one bounded diagnostic.
+    # Installing another adapter cannot expand this reviewed matrix.
     route = {r.profile: r for r in (SHARED, ISOLATED)}.get(decision.provider or "")
     if route is None:
         raise RoleSetupError("v6_decision_route_unqualified")

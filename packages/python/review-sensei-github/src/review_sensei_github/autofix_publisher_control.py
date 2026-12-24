@@ -145,6 +145,24 @@ def _installed(owner: _Registration, code: Document) -> None:
     )
 
 
+def require_hosted_fixture(root: Path) -> None:
+    """Reject other routes before opening keys, including on receipt replay."""
+    try:
+        inventory = parse_document(private.read(root / "enrollment.json"))
+        folder = private.directory(root / "publisher")
+        control = parse_document(private.read(folder / "control.json"))
+        if (
+            inventory["qualification"] == control["qualification"] == "synthetic"
+            and inventory["grant"]["execution"] == control["route"] == "hosted"
+            and _hex(inventory["fixture_sha256"])
+            and control["enrollment_sha256"] == digest(inventory)
+        ):
+            return
+    except _ERRORS:
+        pass
+    refuse("wrong_execution_environment")
+
+
 def _load(root: Path, *, read_only: bool, now: int) -> _Registration:
     private.directory(root)
     folder = private.directory(root / "publisher")

@@ -469,6 +469,10 @@ When specifying `routing.code` or an autofix mode, set
 `integrations.autofix.enabled` explicitly. Use `false` to validate a dormant
 route without starting Code. A pinned default-branch policy that cannot be
 decoded as UTF-8 or parsed stops admission with `autofix_policy_parse_failed`.
+Both CLI and hosted admission require the pinned mode to equal the operator's
+enrolled mode. A mismatch in either direction returns `autofix_disabled`,
+as does a disabled policy. A change to the pinned bytes or commit returns
+`autofix_policy_changed` before parsing.
 
 Set `routing.code.profile` to a named provider or to an independently
 configured harness such as `codex` or `claude-code`. A profile override wins
@@ -488,6 +492,11 @@ adapter can share the common provider. A generic OpenAI-compatible endpoint
 does not select a native ChatGPT account. Unknown transports, ambiguous
 proxy destinations and unqualified combinations stay unavailable.
 Review, Decision and Code never exchange tokens.
+
+An incompatible capability document header or profile list type returns
+`autofix_code_runtime_incompatible` before any profile is examined. A malformed
+profile returns `autofix_code_capabilities_invalid`. Every profile must include
+`reason`. Set it to `null` for an available profile and a reason code otherwise.
 
 A null effort is valid in a capability listing. Selecting that profile stops
 with `autofix_code_effort_unsupported` before authorization. The `keyed` flag

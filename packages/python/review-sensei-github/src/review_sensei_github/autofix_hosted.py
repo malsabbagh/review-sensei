@@ -17,8 +17,8 @@ from review_sensei.errors import ReviewInputError
 from .autofix_enrollment import Enrollment, clock, load_enrollment
 from .autofix_host_runtime import HostRuntime
 from .autofix_intake import CommentSource
-from .v6_autofix_ingress import HostedAutofixCommand, HostedAutofixResult, reserved
-from .v6_workflow_event import plan_workflow, read_event_payload
+from .v6_autofix_ingress import HostedAutofixCommand, HostedAutofixResult, route_autofix
+from .v6_workflow_event import read_event_payload
 
 
 def controller(en: Enrollment) -> HostRuntime:
@@ -179,17 +179,20 @@ def handle(root: Path, command: HostedAutofixCommand) -> HostedAutofixResult:
         return HostedAutofixResult("held", reason="ownership_uncertain")
 
 
-def plan_hosted(root: Path) -> None:
-    # The ordinary workflow still supplies no callbacks. This isolated
-    # invocation has no authority to dispatch an unrelated review.
-    if not reserved(read_event_payload(Path(os.environ["GITHUB_EVENT_PATH"]))):
-        refuse("invalid_command")
+def plan_hosted(root: Path, *, fixture: bool = False) -> None:
+    if fixture is not True:
+        refuse("host_unqualified")
     from .autofix_apply import handle_apply
 
-    plan_workflow(
-        autofix_handler=partial(handle, root),
-        autofix_apply_handler=partial(handle_apply, root),
-    )
+    # Route a single snapshot. The fixture has no ordinary review fallback.
+    env = os.environ
+    if not env.get("GITHUB_EVENT_PATH") or not env.get("GITHUB_OUTPUT"):
+        refuse("invalid_command")
+    payload = read_event_payload(Path(env["GITHUB_EVENT_PATH"]))
+    if not route_autofix(
+        payload, env, propose=partial(handle, root), apply=partial(handle_apply, root)
+    ):
+        refuse("invalid_command")
 
 
 def main() -> int:
@@ -198,7 +201,7 @@ def main() -> int:
     parser.add_argument("--fixture", action="store_true", required=True)
     args = parser.parse_args()
     try:
-        plan_hosted(args.enrollment)
+        plan_hosted(args.enrollment, fixture=args.fixture)
     except (Exception, SystemExit):
         return 2
     return 0

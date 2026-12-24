@@ -12,9 +12,8 @@ from typing import NoReturn
 from review_sensei.autofix import private
 from review_sensei.autofix.admission import RepairScope, refuse
 from review_sensei.autofix.contract import Document
-from review_sensei.autofix.preview import preview
+from review_sensei.autofix.preview import preview, read_patch
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
-from review_sensei.patches import MAX_PATCH_BYTES
 
 from .autofix_enrollment import clock, load_enrollment
 
@@ -148,11 +147,7 @@ def _execute(args: argparse.Namespace) -> Document:
         result = preview(session, expected=args.proposal)
         if result.proposal is None:
             refuse("unverified_proposal")
-        patch = private.read(result.record / "proposal.patch", maximum=MAX_PATCH_BYTES)
-        from review_sensei.autofix.installed import sha
-
-        if sha(patch) != result.report["patch_sha256"]:
-            refuse("patch_changed")
+        patch = read_patch(result.record, result.report["patch_sha256"])
         private.create(output, patch)
         return result.report | {"private_copy": True}
 

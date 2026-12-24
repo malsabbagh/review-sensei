@@ -121,6 +121,7 @@ from .v6_transport import (
     on_github_wake_throttle,
 )
 from .v6_workflow_event import (
+    COMMENT_EVENTS,
     WorkflowOperation,
     analyze_mention,
     read_event_payload,
@@ -2415,6 +2416,23 @@ class V6PilotRunner:
                     allow_same_head_rescan=explicit_full_rescan,
                     allow_same_head_review_remaining=same_head_review_remaining,
                     token_cleared=token_cleared,
+                    read_drained_slot=(
+                        lambda: self.coordinator.status(
+                            pull_request=config.pull_request, slot_key=slot_key
+                        )
+                    )
+                    if slot_status.state in {"ACTIVE", "DRAINING"}
+                    or (
+                        slot_status.state == "RECONCILING"
+                        and not slot_status.token_cleared
+                    )
+                    else None,
+                    inventory_slot=slot_status
+                    if workflow_review
+                    and operation is not None
+                    and not operation.targeted_reassessment
+                    and config.effect_kind == "pr_review_publish"
+                    else None,
                     publication_context=publication_context
                     if same_head_review_remaining
                     else None,
@@ -2544,7 +2562,19 @@ class V6PilotRunner:
                 )
                 else None
             )
-            may_analyze_read_only = independent_head or rescan_comment_id is not None
+            # A failed inventory proof (including a refused Gate 2) is never a
+            # fresh budget, a read-only claim, or an instruction to retry.
+            inventory_recovery = takeover_recon.recovered_inventory_hold is not None
+            inventory_blocked = (
+                "inventory_hold_witness" in takeover_recon.missing_evidence
+                or any(
+                    h.reason_code == "v6_diff_inventory_incomplete"
+                    for h in takeover_recon.unresolved_holds
+                )
+            )
+            may_analyze_read_only = not (inventory_blocked or inventory_recovery) and (
+                independent_head or rescan_comment_id is not None
+            )
 
             def analyze_while_publication_held(diagnostic: str) -> V6PilotRunOutcome:
                 held = V6PilotRunOutcome(
@@ -2586,6 +2616,11 @@ class V6PilotRunner:
                 return self._analyze_read_only(config, held_publication=held)
 
             try:
+                if inventory_blocked:
+                    raise V6CoordinatorError(
+                        "Inventory evidence could not be proved.",
+                        diagnostic=takeover_recon.blocker or "unresolved_durable_hold",
+                    )
                 if may_analyze_read_only and takeover_recon.blocker is not None:
                     return analyze_while_publication_held(takeover_recon.blocker)
                 hold_cid = (
@@ -2849,10 +2884,21 @@ class V6PilotRunner:
                     anchor_comment_id=reconcile_anchor_comment_id,
                     head_sha=reconciled_head_sha,
                 )
+                if inventory_recovery and (
+                    comp.slot_key,
+                    comp.generation,
+                    comp.lease_epoch,
+                    comp.state,
+                ) != (slot_key, current_generation, current_epoch, "IDLE"):
+                    raise V6CoordinatorError(
+                        "Inventory reconciliation was not confirmed.",
+                        diagnostic="v6_lease_slot_continuity_unproved",
+                    )
             except (V6CoordinatorError, ReviewSenseiError) as exc:
                 diag = getattr(exc, "diagnostic", None) or "v6_lease_reconciling"
                 if (
                     isinstance(exc, V6CoordinatorError)
+                    and may_analyze_read_only
                     and diag == "v6_lease_reconciliation_evidence_invalid"
                     and (
                         rescan_comment_id is not None
@@ -3303,6 +3349,11 @@ class V6PilotRunner:
                     "policy_digest": resolved_policy_digest,
                     "configuration_digest": resolved_config_digest,
                 },
+                recovered_inventory_hold=(
+                    takeover_recon.recovered_inventory_hold
+                    if takeover_recon is not None
+                    else None
+                ),
                 recovered_publication_hold=(
                     takeover_recon.recovered_publication_hold
                     if takeover_recon is not None
@@ -3860,6 +3911,17 @@ class V6PilotRunner:
                 outcome_status = "hold"
             receipt_verified_before_release = False
         finally:
+            if isinstance(recovery_outcome, RecoveryHold) and (
+                recovery_outcome.missing_evidence == ("inventory_hold_witness",)
+                or (
+                    takeover_recon is not None
+                    and takeover_recon.recovered_inventory_hold is not None
+                    and recovery_outcome.blocker
+                    in {"unresolved_durable_hold", "corrupted_app_ledger_marker"}
+                )
+            ):
+                # A failed recheck grants no authority for a replacement status check.
+                skip_post_delivery = True
             if (
                 post_delivery_client is not None
                 and not skip_post_delivery
@@ -4275,19 +4337,30 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
     )
     options = parser.parse_args(list(argv))
 
-    if (
-        os.environ.get("GITHUB_ACTIONS") == "true"
-        and os.environ.get("GITHUB_EVENT_NAME")
-        in {"issue_comment", "pull_request_review_comment"}
-        and (actions_event := os.environ.get("GITHUB_EVENT_PATH"))
-        and Path(actions_event) != options.workflow_event_path
-    ):
-        raise ReviewInputError("v6_actions_context_mismatch")
-    if (
-        options.workflow_event_path is not None
-        and options.workflow_event_path.is_file()
-    ):
-        refuse_reserved(read_event_payload(options.workflow_event_path))
+    event_path = options.workflow_event_path
+    actions_name = os.environ.get("GITHUB_EVENT_NAME")
+    if actions_name in COMMENT_EVENTS or options.event in COMMENT_EVENTS:
+        actions = os.environ.get("GITHUB_ACTIONS") == "true"
+        actions_event = os.environ.get("GITHUB_EVENT_PATH")
+        if actions and (
+            not actions_event or event_path is None or Path(actions_event) != event_path
+        ):
+            raise ReviewInputError("v6_actions_context_mismatch")
+        # A missing or ambiguous comment cannot establish a non-autofix route.
+        try:
+            payload = read_event_payload(event_path) if event_path is not None else {}
+        except ReviewInputError:
+            payload = {}
+        comment = payload.get("comment")
+        if not isinstance(comment, dict) or not isinstance(comment.get("body"), str):
+            raise ReviewInputError(
+                "v6_autofix_reserved", diagnostic="v6_autofix_reserved"
+            )
+        refuse_reserved(payload)
+        if actions and actions_name != options.event:
+            raise ReviewInputError("v6_actions_context_mismatch")
+    elif event_path is not None and event_path.is_file():
+        refuse_reserved(read_event_payload(event_path))
 
     if _REPO_SLUG_RE.fullmatch(options.repository) is None:
         raise ReviewInputError("repository slug is invalid")

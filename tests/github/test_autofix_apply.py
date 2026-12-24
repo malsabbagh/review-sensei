@@ -4,6 +4,7 @@ import sys
 import zipfile
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -22,6 +23,7 @@ from test_autofix_publisher_control import (
     install_synthetic_publisher,
     install_synthetic_ready,
 )
+from test_v6_autofix_ingress import NoSecrets, hosted_event
 
 from review_sensei.autofix import private, publish
 from review_sensei.autofix.admission import CodeIdentity
@@ -296,6 +298,89 @@ def confirm(box, *, timestamp=NOW, edited=False):
         ),
     )
     return command
+
+
+def test_fixture_command_routes_one_apply_and_reads_the_receipt(
+    tmp_path, monkeypatch, capsys
+):
+    box = setup_case(tmp_path.resolve(), monkeypatch, capsys, remote=True)
+    command = confirm(box)
+    _, env = hosted_event(
+        tmp_path.resolve(),
+        repository=command.repository,
+        repository_id=command.repository_id,
+        pull_request=command.pull_request,
+        actor_login=command.actor_login,
+        actor_id=command.actor_id,
+        comment_id=command.comment_id,
+        created_at=command.created_at,
+        body=command.body,
+    )
+    monkeypatch.setattr(hosted, "os", SimpleNamespace(environ=NoSecrets(env)))
+    monkeypatch.setattr(
+        sys, "argv", ["hosted", "--fixture", "--enrollment", str(box.root)]
+    )
+    reads = []
+    original = hosted.read_event_payload
+
+    def read_once(path):
+        reads.append(path)
+        return original(path)
+
+    monkeypatch.setattr(hosted, "read_event_payload", read_once)
+    with pytest.raises(ReviewInputError, match="host_unqualified"):
+        hosted.plan_hosted(box.root)
+    assert not reads
+    assert hosted.main() == 0
+    output = Path(env["GITHUB_OUTPUT"])
+    assert "autofix_reason=publisher_not_ready" in output.read_text()
+    assert not box.calls
+    ready(box)
+    assert hosted.main() == 0
+    assert hosted.main() == 0
+    assert reads == [Path(env["GITHUB_EVENT_PATH"])] * 3
+    assert output.read_text().count("autofix_state=confirmed") == 2
+    assert output.read_text().count("enabled=false\ncredential=\n") == 3
+    assert peer.COMMIT in Path(env["GITHUB_STEP_SUMMARY"]).read_text()
+    assert box.calls == ["apply", "read"]
+    assert box.ledger.effects.count("propose") == 1
+
+
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("wrong_route", ["operator", "local", "local_publisher"])
+def test_fixture_apply_never_opens_operator_or_local_publisher_keys(
+    tmp_path, monkeypatch, capsys, replay, wrong_route
+):
+    box = setup_case(tmp_path.resolve(), monkeypatch, capsys, remote=True)
+    command = confirm(box)
+    if replay:
+        assert apply.handle_apply(box.root, command).reason == "publisher_not_ready"
+        ready(box)
+        assert apply.handle_apply(box.root, command).state == "confirmed"
+    control = box.root / "publisher" / "control.json"
+    doc = parse_document(private.read(control))
+    if wrong_route == "operator":
+        box.doc.update(qualification="operator", fixture_sha256=None)
+        doc["qualification"] = "live"
+    elif wrong_route == "local":
+        box.doc["grant"]["execution"] = "local"
+    else:
+        doc["route"] = "local"
+    box.save()
+    doc["enrollment_sha256"] = digest(box.doc)
+    box.write("publisher/control.json", canonical(doc))
+    read = private.read
+
+    def check_key(path, **kwargs):
+        if path.parent == control.parent and path.name.endswith(".key"):
+            pytest.fail("fixture opened publisher key on an ineligible route")
+        return read(path, **kwargs)
+
+    monkeypatch.setattr(private, "read", check_key)
+    with pytest.raises(ReviewInputError, match="wrong_execution_environment"):
+        apply.handle_apply(box.root, command)
+    assert box.calls == (["apply"] if replay else [])
+    assert box.ledger.effects.count("propose") == 1
 
 
 def test_new_maintainer_comment_and_competing_cli_share_one_subject(

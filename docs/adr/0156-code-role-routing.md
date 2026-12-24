@@ -25,6 +25,17 @@ in that order. An unavailable selection stops resolution. Never treat a
 parser default as proof of support. A model-only override constrains the
 selected profile and cannot reselect the provider.
 
+ReviewSensei trusts the qualified installation of CodeSensei to report
+its configuration digest. The public profile omits private settings, so
+ReviewSensei compares that digest with the operator's enrollment. It
+cannot reconstruct the digest or attest which model ran from this listing.
+
+The operator must enroll the advertised context exactly. For remote
+inference, both `native-only` and `include` also require permission to send
+source. Choosing `include` leaves the enrolled PR file list unchanged.
+The operator must verify how the installed harness handles its own context
+before qualifying the route.
+
 An operator outside the checkout binds each qualified runtime to its exact
 configuration digest, transport, execution and inference location, context,
 authentication mechanism, profile limits, source egress and expiry. The

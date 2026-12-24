@@ -13,6 +13,8 @@ from pathlib import Path
 from .admission import refuse
 from .contract import MAX_DOCUMENT, Document, canonical, parse_document
 
+_UNSAFE_PRIVATE_MODE = stat.S_IRWXG | stat.S_IRWXO | stat.S_ISUID | stat.S_ISGID
+
 
 def directory(path: Path, *, private: bool = True) -> Path:
     if (
@@ -24,7 +26,7 @@ def directory(path: Path, *, private: bool = True) -> Path:
         refuse("unsafe_directory")
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or (
-        private and (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077)
+        private and (info.st_uid != os.getuid() or info.st_mode & _UNSAFE_PRIVATE_MODE)
     ):
         refuse("unsafe_directory")
     return path
@@ -43,7 +45,10 @@ def _checked(info: os.stat_result, *, private: bool, maximum: int) -> None:
         or info.st_nlink != 1
         or info.st_size > maximum
         or private
-        and (info.st_uid != os.getuid() or info.st_mode & 0o077)
+        and (
+            info.st_uid != os.getuid()
+            or info.st_mode & (_UNSAFE_PRIVATE_MODE | stat.S_ISVTX)
+        )
     ):
         refuse("unsafe_file")
 

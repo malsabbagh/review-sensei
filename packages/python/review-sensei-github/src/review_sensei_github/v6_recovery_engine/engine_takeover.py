@@ -23,6 +23,7 @@ from ..errors import (
     GitHubHTTPTransientError,
     GitHubResponseTooLargeError,
 )
+from ..v6_coordinator_client import V6SlotStatus
 from ..v6_credential_matrix import (
     CredentialKind,
     GitHubEventKind,
@@ -2626,6 +2627,8 @@ class _V6TakeoverBase:
         allow_same_head_rescan: bool = False,
         allow_same_head_review_remaining: bool = False,
         token_cleared: bool = False,
+        inventory_slot: V6SlotStatus | None = None,
+        read_drained_slot: Callable[[], V6SlotStatus] | None = None,
         publication_context: Callable[[bool], V6FreshAnalysisContext | None]
         | None = None,
         current_scope: Mapping[str, str | None] | None = None,
@@ -2865,6 +2868,11 @@ class _V6TakeoverBase:
                     )
             return items
 
+        from .inventory_hold_recovery import (
+            INVENTORY_FAILURE,
+            prove_inventory_hold,
+            refresh_drained_slot,
+        )
         from .result_persistence_flow import recover_publication_candidate
         from .result_persistence_recovery import (
             settled_publication_recovery,
@@ -2872,6 +2880,7 @@ class _V6TakeoverBase:
         )
 
         recovered_publication_hold = None
+        recovered_inventory_hold = None
         unresolved_holds = []
         prior_analysis_hold_cid: int | None = None
         reconciled_zero_call_mention_hold = False
@@ -2885,7 +2894,55 @@ class _V6TakeoverBase:
             and o.generation == effective_old_gen
             and (old_lease_epoch is None or o.lease_epoch == old_lease_epoch)
         ]
+        if (
+            inventory_slot is not None
+            and read_drained_slot is not None
+            and token_cleared is True
+            and any(h.reason_code == INVENTORY_FAILURE for h in holds)
+        ):
+            inventory_slot = refresh_drained_slot(inventory_slot, read_drained_slot)
         for hold in holds:
+            if hold.reason_code == INVENTORY_FAILURE:
+                witness = None
+                if (
+                    inventory_slot is not None
+                    and token_cleared is True
+                    and scan_check_runs
+                    and scan_review_comments
+                    and lineage_login
+                    and old_generation == inventory_slot.generation
+                    and old_lease_epoch == inventory_slot.lease_epoch
+                    and current_head_sha is not None
+                    and _SHA1_40_RE.fullmatch(current_head_sha) is not None
+                ):
+                    witness = prove_inventory_hold(
+                        collected,
+                        hold,
+                        request=replace(
+                            req,
+                            slot_key=slot_key,
+                            ownership_proof=replace(
+                                dummy_proof, pr_head_sha=current_head_sha
+                            ),
+                            fresh_pull_request_review=fresh_pull_request_review,
+                            full_rescan=allow_same_head_rescan,
+                            review_remaining=allow_same_head_review_remaining,
+                        ),
+                        owners=validated_owners,
+                        comments=comment_res.records,
+                        reviews=(*review_res.records, *review_comments),
+                        client=self.client,
+                        now=self.now_fn(),
+                        slot=inventory_slot,
+                    )
+                if witness is None:
+                    unresolved_holds.append(hold)
+                elif hold.generation == effective_old_gen:
+                    recovered_inventory_hold = witness
+                    prior_analysis_hold_cid = collected.comment_ids_by_record_id[
+                        hold.record_id
+                    ]
+                continue
             if hold.resolved_by_record_id is not None:
                 continue
             if (
@@ -3108,10 +3165,34 @@ class _V6TakeoverBase:
                 collected.assessment_parts, prior_op
             )
             pending_deferred_intents.extend(unconfirmed_ids)
-        if unresolved_holds or pending_dispatches or pending_deferred_intents:
+        # Losing the hold itself must not convert a check-only automatic
+        # writer into an ordinary completed review.
+        missing_inventory_hold = (
+            inventory_slot is not None
+            and len(same_gen_owners) == 1
+            and not any(h.generation == effective_old_gen for h in holds)
+            and len(target_intents) == 1
+            and target_intents[0].effect_kind == "check_run"
+            and same_gen_owners[0].operation_id
+            == f"v6:{repository_id}:{pull_request}:{same_gen_owners[0].pr_head_sha[:12]}:pr_review_publish"
+            and not any(
+                p.operation_id == same_gen_owners[0].operation_id
+                for p in collected.batch_plans
+            )
+            and not any(
+                p.operation_id == same_gen_owners[0].operation_id
+                for p in collected.batch_plan_manifests
+            )
+        )
+        if (
+            missing_inventory_hold
+            or unresolved_holds
+            or pending_dispatches
+            or pending_deferred_intents
+        ):
             blocker = (
                 "unresolved_durable_hold"
-                if unresolved_holds
+                if unresolved_holds or missing_inventory_hold
                 else (
                     "ambiguous_deferred_decision_outcome"
                     if pending_deferred_intents and not pending_dispatches
@@ -3119,7 +3200,8 @@ class _V6TakeoverBase:
                 )
             )
             missing = (
-                tuple(h.record_id for h in unresolved_holds)
+                (("inventory_hold_witness",) if missing_inventory_hold else ())
+                + tuple(h.record_id for h in unresolved_holds)
                 + tuple(d.record_id for d in pending_dispatches)
                 + tuple(pending_deferred_intents)
             )
@@ -3227,7 +3309,9 @@ class _V6TakeoverBase:
             )
 
         check_runs_by_head: dict[str, tuple[PaginatedRecord, ...]] = {}
-        if scan_check_runs:
+        # The sole confirmed check for an inventory witness has already had
+        # the stricter bound NativeCheck.scan() readback above.
+        if scan_check_runs and recovered_inventory_hold is None:
             for intent in target_intents:
                 if intent.effect_kind in {
                     "check_run",
@@ -3611,4 +3695,5 @@ class _V6TakeoverBase:
             verified_lost_write_hold_comment_id=verified_lost_write_hold_cid,
             reconciled_zero_call_mention_hold=reconciled_zero_call_mention_hold,
             recovered_publication_hold=recovered_publication_hold,
+            recovered_inventory_hold=recovered_inventory_hold,
         )
