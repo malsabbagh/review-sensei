@@ -1,5 +1,6 @@
 """Operator controls and synthetic GitHub history. No network or real profiles."""
 
+import json
 import sys
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -215,14 +216,72 @@ def test_invalid_operator_declaration_never_calls_code(controls, change, reason)
             "fixture-missing": None,
             "fixture-hash": "a" * 64,
         }[change]
-    elif change == "code-build":
-        doc["code"]["build_sha256"] = digest("other wheel")
     elif change == "untrusted":
         doc["review_wheel"] = str(controls.code.repository / "wheel")
     else:
-        doc[change.split("-")[0] + "_build_sha256"] = digest("other wheel")
+        target, field = {
+            "code-build": (doc["code"], "build_sha256"),
+            "review-build": (doc, "review_build_sha256"),
+            "github-build": (doc, "github_build_sha256"),
+        }[change]
+        target[field] = digest("other wheel")
     controls.save()
     with pytest.raises(ReviewInputError, match=reason):
+        controls.load()
+    assert not controls.commands
+
+
+@pytest.mark.parametrize(
+    "section,field",
+    [("scope", "mode"), ("app", "login"), ("code", "home"), ("grant", "expires_at")],
+)
+@pytest.mark.parametrize("change", ["missing", "extra", "array"])
+def test_enrollment_sections_are_closed_before_construction(
+    controls, section, field, change
+):
+    value = controls.doc[section]
+    if change == "missing":
+        del value[field]
+    elif change == "extra":
+        value["unexpected"] = "unsupported"
+    else:
+        controls.doc[section] = [list(pair) for pair in value.items()]
+    controls.save()
+    with pytest.raises(ReviewInputError, match="^autofix_invalid_enrollment$"):
+        controls.load()
+    assert not controls.commands
+
+
+@pytest.mark.parametrize(
+    "section,field,value",
+    [("code", "version", 1), ("code", "home", False), ("scope", "reads", [[]])],
+)
+def test_invalid_nested_field_types_are_held_before_lookup(
+    controls, section, field, value
+):
+    controls.doc[section][field] = value
+    controls.save()
+    with pytest.raises(ReviewInputError, match="^autofix_invalid_enrollment$"):
+        controls.load()
+    assert not controls.commands
+
+
+@pytest.mark.parametrize("name", ["state", "repository", "executable", "wheel", "home"])
+@pytest.mark.parametrize("value", [1, []])
+@pytest.mark.parametrize("first", [False, True])
+def test_installation_types_checked_before_any_path_conversion(
+    controls, monkeypatch, name, value, first
+):
+    def unexpected(*args):
+        pytest.fail("path conversion before field validation")
+
+    monkeypatch.setattr(enrollment, "_path", unexpected)
+    code = controls.doc["code"]
+    del code[name]
+    field = {name: value}
+    controls.doc["code"] = field | code if first else code | field
+    controls.write("enrollment.json", json.dumps(controls.doc).encode())
+    with pytest.raises(ReviewInputError, match="^autofix_invalid_enrollment$"):
         controls.load()
     assert not controls.commands
 

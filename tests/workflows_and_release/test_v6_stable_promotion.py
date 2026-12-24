@@ -12,7 +12,8 @@ import unittest
 from contextlib import contextmanager, redirect_stderr
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
+from urllib.error import HTTPError
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -163,10 +164,12 @@ class StablePromotionTests(unittest.TestCase):
             "signed_release",
             side_effect=lambda tag: (CORE if tag == RELEASE else HOSTED, SOURCE),
         )
+        self.publication_run = marshal.publication.publication_run
+        self.distribution_metadata = marshal.publication.distribution_metadata
         self.mocked(
             marshal.publication,
             "publication_run",
-            side_effect=lambda source, tag, workflow, *_: {
+            side_effect=lambda source, tag, workflow, *_, **_options: {
                 "run_id": 1 if tag == RELEASE else 2,
                 "run_attempt": 1,
                 "workflow": workflow,
@@ -553,25 +556,438 @@ class StablePromotionTests(unittest.TestCase):
             self.command("promote", 1, ADMISSION="a" * 64)
         self.assertNotIn("do-not-print", message.getvalue())
 
-    def test_workflow_only_signs_on_explicit_fresh_main_dispatch(self):
+    def test_resolve_manual_explicit_runs_and_partial_rejection(self):
+        resolved = marshal.resolve_run(os.environ)
+        self.assertEqual(resolved["eligible"], "true")
+        self.assertEqual(resolved["drive_canary"], "false")
+        self.assertEqual(resolved["should_promote"], "true")
+        self.assertEqual(resolved["clean_run"], "31")
+        self.assertEqual(resolved["required_run"], "32")
+
+        with (
+            patch.dict(os.environ, {"REQUIRED_RUN": ""}),
+            self.assertRaises(marshal.Hold),
+        ):
+            marshal.resolve_run(os.environ)
+
+    def test_resolve_one_click_dispatch_and_workflow_run(self):
+        # Discover unique clean (3600) and required-fix (60) open PRs.
+        repo = {"id": marshal.canary.REPOSITORY_ID}
+        pulls = [
+            {
+                "number": 12,
+                "head": {"sha": "8" * 40, "repo": repo},
+                "base": {"repo": repo, "ref": "main", "sha": "c" * 40},
+                "draft": False,
+                "state": "open",
+            },
+            {
+                "number": 13,
+                "head": {"sha": "9" * 40, "repo": repo},
+                "base": {"repo": repo, "ref": "main", "sha": "c" * 40},
+                "draft": False,
+                "state": "open",
+            },
+        ]
+        self.data["pulls?state=open&base=main&per_page=100"] = pulls
+
+        one_click_env = {
+            **os.environ,
+            "RELEASE_TAG": "",
+            "RELEASE_SOURCE": "",
+            "OLD_STABLE_OBJECT": "",
+            "CLEAN_PR": "",
+            "REQUIRED_PR": "",
+            "CLEAN_RUN": "",
+            "REQUIRED_RUN": "",
+            "PROMOTE": "false",
+        }
+        resolved = marshal.resolve_run(one_click_env)
+        self.assertEqual(resolved["eligible"], "true")
+        self.assertEqual(resolved["drive_canary"], "true")
+        self.assertEqual(resolved["should_promote"], "false")
+        self.assertEqual(resolved["release_tag"], RELEASE)
+        self.assertEqual(resolved["source_sha"], SOURCE)
+        self.assertEqual(resolved["old_stable_object"], PREVIOUS)
+        self.assertEqual(resolved["clean_pr"], "12")
+        self.assertEqual(resolved["required_pr"], "13")
+
+        event_file = self.temp / "event.json"
+        event_payload = {
+            "action": "completed",
+            "repository": {
+                "full_name": marshal.docs.REPOSITORY,
+                "id": 1336322077,
+            },
+            "workflow_run": {
+                "repository": {
+                    "full_name": marshal.docs.REPOSITORY,
+                    "id": 1336322077,
+                },
+                "head_repository": {
+                    "full_name": marshal.docs.REPOSITORY,
+                    "id": 1336322077,
+                },
+                "event": "push",
+                "status": "completed",
+                "conclusion": "success",
+                "path": ".github/workflows/release.yml",
+                "workflow_id": 337032351,
+                "head_branch": RELEASE,
+                "head_sha": SOURCE,
+            },
+            "workflow": {
+                "id": 337032351,
+                "path": ".github/workflows/release.yml",
+            },
+        }
+        event_file.write_text(json.dumps(event_payload), encoding="utf-8")
+        auto_env = {
+            **one_click_env,
+            "GITHUB_EVENT_NAME": "workflow_run",
+            "GITHUB_EVENT_PATH": str(event_file),
+            "GITHUB_ACTOR": "other",
+            "GITHUB_TRIGGERING_ACTOR": "other",
+            "V6_STABLE_AUTO_PROMOTION": "true",
+        }
+        auto_resolved = marshal.resolve_run(auto_env)
+        self.assertEqual(auto_resolved["eligible"], "true")
+        self.assertEqual(auto_resolved["drive_canary"], "true")
+        self.assertEqual(auto_resolved["should_promote"], "true")
+
+        # Already-current stable tag exits ineligible cleanly.
+        self.previous = (PREVIOUS, SOURCE)
+        current = marshal.resolve_run(auto_env)
+        self.assertEqual(current["eligible"], "false")
+        self.assertEqual(current["reason"], "already-current")
+
+        # Older tag workflow_run exits ineligible cleanly.
+        self.previous = (PREVIOUS, PRIOR)
+        self.latest = MAIN
+        stale = marshal.resolve_run(auto_env)
+        self.assertEqual(stale["eligible"], "false")
+        self.assertEqual(stale["reason"], "not-latest-pair")
+
+        # Mismatched workflow_id fails closed even when display path matches.
+        self.latest = SOURCE
+        bad_event = json.loads(json.dumps(event_payload))
+        bad_event["workflow_run"]["workflow_id"] = 999999
+        event_file.write_text(json.dumps(bad_event), encoding="utf-8")
+        with self.assertRaises(marshal.Hold):
+            marshal.resolve_run(auto_env)
+
+    def resolve_pair(self):
+        env = dict(
+            os.environ,
+            GITHUB_EVENT_NAME="workflow_run",
+            V6_STABLE_AUTO_PROMOTION="true",
+        )
+        with (
+            patch.object(
+                marshal,
+                "validate_workflow_context",
+                return_value=(MAIN, (RELEASE, SOURCE)),
+            ),
+            patch.object(marshal, "discover_canary_prs", return_value=(12, 13)),
+        ):
+            return marshal.resolve_run(env, publication_attempts=3)
+
+    def test_workflow_run_waits_only_for_the_canonical_companion(self):
+        repo = {"full_name": marshal.docs.REPOSITORY}
+        running = dict(
+            id=2,
+            run_attempt=1,
+            status="in_progress",
+            conclusion=None,
+            event="push",
+            head_branch=PREPARED["github_tag"],
+            head_sha=SOURCE,
+            repository=repo,
+            head_repository=repo,
+            path=".github/workflows/release-github.yml",
+        )
+        original = marshal.publication.publication_run.side_effect
+
+        def observe(source, tag, *args, **kwargs):
+            if tag == RELEASE:
+                return original(source, tag, *args, **kwargs)
+            return self.publication_run(source, tag, *args, **kwargs)
+
+        with (
+            patch.object(marshal.publication, "publication_run", side_effect=observe),
+            patch.object(marshal.docs, "api_pages") as pages,
+            patch.object(marshal.time, "sleep") as sleep,
+        ):
+            for runs in ([], [running]):
+                with self.subTest(runs=runs):
+                    pages.return_value = runs
+                    sleep.reset_mock()
+                    waiting = self.resolve_pair()
+                    self.assertEqual(waiting["reason"], "awaiting-paired-publication")
+                    self.assertEqual(waiting["eligible"], "false")
+                    self.assertEqual(waiting["drive_canary"], "false")
+                    self.assertEqual(waiting["should_promote"], "false")
+                    self.assertEqual(waiting["clean_pr"], "")
+                    self.assertEqual(waiting["required_pr"], "")
+                    self.assertEqual(sleep.call_args_list, [call(15), call(15)])
+            for run in (
+                {},
+                running | {"head_branch": "github-v0.3.2"},
+                running | {"head_sha": MAIN},
+                running | {"run_attempt": 0},
+                running | {"status": "completed", "conclusion": "failure"},
+            ):
+                with self.subTest(run=run):
+                    pages.return_value = [run]
+                    sleep.reset_mock()
+                    with self.assertRaises(ValueError):
+                        self.resolve_pair()
+                    sleep.assert_not_called()
+
+        # The triggering workflow already completed. Its absence is inconsistent.
+        with (
+            patch.object(marshal.publication, "publication_run", self.publication_run),
+            patch.object(marshal.docs, "api_pages", return_value=[]),
+            patch.object(marshal.time, "sleep") as sleep,
+            self.assertRaisesRegex(ValueError, "no source-bound"),
+        ):
+            self.resolve_pair()
+        sleep.assert_not_called()
+
+    def test_automatic_resolution_retries_pypi_version_not_found_only(self):
+        url = "https://pypi.org/pypi/review-sensei/1.2.3/json"
+        read = marshal.publication.distribution_metadata.side_effect
+
+        def metadata(project, version):
+            if project == "review-sensei":
+                return self.distribution_metadata(project, version)
+            return read(project, version)
+
+        class Response(io.BytesIO):
+            status = 200
+            headers = {}
+
+        info = {"name": "review-sensei", "version": "1.2.3"}
+        urls = [
+            dict(
+                filename="review_sensei-1.2.3" + suffix,
+                packagetype=kind,
+                yanked=False,
+                size=1,
+                digests={"sha256": CORE_HASH},
+                url="https://files.pythonhosted.org/packages/fixture",
+            )
+            for suffix, kind in (
+                ("-py3-none-any.whl", "bdist_wheel"),
+                (".tar.gz", "sdist"),
+            )
+        ]
+        with (
+            patch.object(
+                marshal.publication, "distribution_metadata", side_effect=metadata
+            ),
+            patch.object(marshal.publication, "build_opener") as opener,
+            patch.object(marshal.time, "sleep") as sleep,
+        ):
+            request = opener.return_value.open
+            request.side_effect = [
+                HTTPError(url, 404, "not found", {}, None),
+                HTTPError(url, 404, "not found", {}, None),
+                Response(json.dumps(dict(info=info, urls=urls)).encode()),
+            ]
+            resolved = self.resolve_pair()
+            self.assertEqual(resolved["should_promote"], "true")
+            self.assertEqual(request.call_count, 3)
+            self.assertEqual(sleep.call_args_list, [call(15), call(15)])
+            for failure in (
+                HTTPError(url + "/other", 404, "not found", {}, None),
+                HTTPError(url, 403, "forbidden", {}, None),
+                HTTPError(url, 500, "unavailable", {}, None),
+                OSError("transport failure"),
+                Response(b"malformed"),
+                Response(json.dumps(dict(info=info, urls=[])).encode()),
+            ):
+                with self.subTest(failure=failure):
+                    request.side_effect = [failure]
+                    sleep.reset_mock()
+                    with self.assertRaises(ValueError):
+                        self.resolve_pair()
+                    sleep.assert_not_called()
+
+    def test_workflow_run_never_retries_unexpected_publication_errors(self):
+        for error in (
+            marshal.Hold("publisher attempt changed"),
+            ValueError("malformed receipt"),
+            KeyError("missing field"),
+            subprocess.CalledProcessError(1, "gh"),
+        ):
+            with (
+                self.subTest(error=error),
+                patch.object(
+                    marshal, "publication_identity", side_effect=error
+                ) as observe,
+                patch.object(marshal.time, "sleep") as sleep,
+            ):
+                with self.assertRaises(type(error)) as caught:
+                    self.resolve_pair()
+                self.assertIs(caught.exception, error)
+                observe.assert_called_once()
+                sleep.assert_not_called()
+        self.publish_status["run_attempt"] = 2
+        with (
+            patch.object(marshal.time, "sleep") as sleep,
+            self.assertRaises(marshal.Hold),
+        ):
+            self.resolve_pair()
+        sleep.assert_not_called()
+
+    def test_manual_resolution_does_not_wait_for_publication(self):
+        with (
+            patch.dict(os.environ, {"CLEAN_RUN": "", "REQUIRED_RUN": ""}),
+            patch.object(
+                marshal.publication,
+                "distribution_metadata",
+                side_effect=marshal.publication.PublicationPending("not visible"),
+            ) as metadata,
+            patch.object(marshal.time, "sleep") as sleep,
+            self.assertRaises(marshal.publication.PublicationPending),
+        ):
+            marshal.resolve_run(os.environ, publication_attempts=3)
+        metadata.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_current_main_allows_docs_only_advance_and_rejects_code_changes(self):
+        live = "f" * 40
+        compare = {
+            "status": "ahead",
+            "behind_by": 0,
+            "files": [{"filename": "docs/releases.md"}, {"filename": "CHANGELOG.md"}],
+        }
+
+        def docs_github(path):
+            if path == "branches/main":
+                return {"protected": True, "commit": {"sha": live}}
+            if path == f"compare/{MAIN}...{live}":
+                return compare
+            return self.github(path)
+
+        with patch.object(marshal.docs, "api", side_effect=docs_github):
+            marshal.current_main(self.plan)
+            compare["files"] = [{"filename": ".publication/release-preparation.json"}]
+            with self.assertRaises(marshal.Hold):
+                marshal.current_main(self.plan)
+            compare["files"] = [{"filename": "scripts/promote_v6_stable.py"}]
+            with self.assertRaises(marshal.Hold):
+                marshal.current_main(self.plan)
+            compare["files"] = [{"filename": f"docs/page-{i}.md"} for i in range(299)]
+            compare["truncated"] = True
+            with self.assertRaises(marshal.Hold):
+                marshal.current_main(self.plan)
+            compare.pop("truncated")
+            compare["files"] = [{"filename": f"docs/page-{i}.md"} for i in range(300)]
+            with self.assertRaises(marshal.Hold):
+                marshal.current_main(self.plan)
+
+    def test_discover_canary_prs_rejects_ambiguous_or_missing_fixtures(self):
+        repo = {"id": marshal.canary.REPOSITORY_ID}
+        self.data["pulls?state=open&base=main&per_page=100"] = [
+            {
+                "number": 12,
+                "head": {"sha": "8" * 40, "repo": repo},
+                "base": {"repo": repo, "ref": "main", "sha": "c" * 40},
+                "draft": False,
+                "state": "open",
+            }
+        ]
+        with self.assertRaises(marshal.Hold):
+            marshal.discover_canary_prs()
+
+    def test_current_case_accepts_paginated_reviews_over_100(self):
+        pr, run_id = self.plan.prs[0], self.plan.runs[0]
+        latest_review = self.data[f"pulls/{pr}/reviews?per_page=100"][0]
+        filler = [
+            {
+                "id": i,
+                "user": {"login": "other", "type": "User"},
+                "commit_id": "0" * 40,
+                "submitted_at": "2026-12-01T00:00:00Z",
+                "state": "COMMENTED",
+            }
+            for i in range(1, 101)
+        ]
+        self.data[f"pulls/{pr}/reviews?per_page=100"] = filler
+        self.data[f"pulls/{pr}/reviews?per_page=100&page=2"] = [latest_review]
+        with patch.object(
+            marshal.canary,
+            "list_pr_reviews",
+            wraps=marshal.canary.list_pr_reviews,
+        ) as list_reviews:
+            obs = marshal.current_case(
+                pr,
+                run_id,
+                "APPROVED",
+                SOURCE,
+                RELEASE,
+                CORE,
+            )
+        list_reviews.assert_called_once_with(pr)
+        self.assertEqual(obs["case"]["review_id"], latest_review["id"])
+
+    def test_current_case_refuses_incomplete_review_pages_despite_an_approval(self):
+        pr, run_id = self.plan.prs[0], self.plan.runs[0]
+        path = f"pulls/{pr}/reviews?per_page=100"
+        self.data[path] += [{"id": i} for i in range(1, 100)]
+        for page in range(2, marshal.canary.MAX_REVIEW_PAGES + 1):
+            self.data[f"{path}&page={page}"] = [
+                {"id": i} for i in range(100 * page, 100 * (page + 1))
+            ]
+        for case, last_page in (
+            ("exhausted", marshal.canary.MAX_REVIEW_PAGES),
+            ("malformed", 2),
+        ):
+            if case == "malformed":
+                self.data[f"{path}&page=2"] = {"unexpected": True}
+            marshal.canary.api.reset_mock()
+            with (
+                self.subTest(case=case),
+                self.assertRaisesRegex(ValueError, "evidence is incomplete"),
+            ):
+                marshal.current_case(pr, run_id, "APPROVED", SOURCE, RELEASE, CORE)
+            self.assertEqual(
+                marshal.canary.api.call_args, call(f"{path}&page={last_page}")
+            )
+
+    def test_workflow_isolates_canary_driver_and_signing_credentials(self):
         text = (ROOT / ".github/workflows/promote-v6-stable.yml").read_text()
-        before, rest = text.split("  sign:\n")
-        sign, after = rest.split("  smoke:\n")
+        resolve_part, rest = text.split("  canary-pre:\n")
+        canary_pre, rest = rest.split("  preflight:\n")
+        preflight, rest = rest.split("  sign:\n")
+        sign, rest = rest.split("  canary-post:\n")
+        canary_post, smoke = rest.split("  smoke:\n")
+
         self.assertIn("cache-mode: none", text)
-        self.assertNotIn("workflow_run:", text)
-        self.assertNotIn("secrets.", before + after)
-        self.assertIn("default: false", before)
-        self.assertIn("inputs.promote && needs.preflight.result == 'success'", sign)
-        self.assertIn("github.triggering_actor == 'malsabbagh'", sign)
+        self.assertIn("workflow_run:", resolve_part)
+        self.assertIn("workflow_dispatch:", resolve_part)
+        self.assertIn("default: false", resolve_part)
+        self.assertNotIn("secrets.", resolve_part + preflight + smoke)
+        self.assertNotIn("RELEASE_DOCS_", canary_pre + canary_post)
+        self.assertNotIn("RELEASE_SIGNING_", canary_pre + canary_post)
+        self.assertIn("environment: stable-canary-driver", canary_pre)
+        self.assertIn("environment: stable-canary-driver", canary_post)
+        self.assertIn("repositories: review-sensei-stable-canary", canary_pre)
+        self.assertIn("repositories: review-sensei-stable-canary", canary_post)
+        self.assertNotIn("STABLE_CANARY_", sign)
         self.assertIn("environment: release-docs-main", sign)
-        self.assertNotIn("ref: ${{ inputs.source_sha }}", text)
+        self.assertIn("vars.V6_STABLE_AUTO_PROMOTION == 'true'", sign)
+        self.assertIn("inputs.promote", sign)
+        self.assertIn("needs.preflight.result == 'success'", sign)
         self.assertEqual(sign.count("uses: actions/checkout@"), 1)
         self.assertIn("ref: ${{ github.sha }}", sign)
-        self.assertIn("--no-cache-dir", before)
+        self.assertIn("--no-cache-dir", preflight)
         self.assertNotIn("actions/cache", text)
         self.assertNotIn("download-artifact", sign)
         self.assertNotIn("pip install", sign)
-        self.assertIn("needs: [preflight, sign]", after)
+        self.assertNotIn("ref: ${{ inputs.source_sha }}", text)
         self.assertNotIn("actions: write", text)
         self.assertNotIn("V6_STABLE_ENABLED", text)
         self.assertNotIn("id-token: write", text)

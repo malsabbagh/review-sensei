@@ -10,6 +10,17 @@ from review_sensei.autofix.contract import canonical, digest, parse_document
 from review_sensei.autofix.installed import sha
 
 
+def _install_role(path: Path, expected: bytes) -> str:
+    """Pin the installed binary fixture, checking it against the intended bytes."""
+    if type(expected) is not bytes or not 32 <= len(expected) <= 64:
+        raise ValueError("invalid synthetic role")
+    private.create(path, expected)
+    installed = private.read(path, maximum=64)
+    if not hmac.compare_digest(installed, expected):
+        raise ValueError("synthetic role mismatch")
+    return sha(installed)
+
+
 def install_synthetic_publisher(
     root,
     *,
@@ -53,11 +64,11 @@ def install_synthetic_publisher(
         else expires_at,
         max_preflight_age_seconds=max_preflight_age_seconds,
         proposal_key_sha256=sha(private.read(root / "seal.key", maximum=32)),
-        authorization_key_sha256=sha(authorization_key),
-        receipt_key_sha256=sha(receipt_key),
+        authorization_key_sha256=_install_role(
+            folder / "authorization.key", authorization_key
+        ),
+        receipt_key_sha256=_install_role(folder / "receipt.key", receipt_key),
     )
-    private.create(folder / "authorization.key", authorization_key)
-    private.create(folder / "receipt.key", receipt_key)
     private.create(folder / "control.json", canonical(settings))
     return settings
 

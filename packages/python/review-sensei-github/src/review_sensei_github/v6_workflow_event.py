@@ -1183,11 +1183,22 @@ def read_event_payload(path: Path) -> dict[str, Any]:
             data = source.read(1024 * 1024 + 1)
         if len(data) > 1024 * 1024:
             raise OSError
-        return _object(json.loads(data, object_pairs_hook=unique_object))
+        payload = _object(json.loads(data, object_pairs_hook=unique_object))
     except OSError:
         raise refuse("v6_event_unavailable_or_oversized") from None
     except (ValueError, RecursionError):
         raise refuse("v6_event_binding_invalid") from None
+    # A PR edit can carry a prior description in the same changes field.
+    if "comment" not in payload:
+        return payload
+    # Bound both spellings before scanning an edited comment for commands.
+    changes = payload.get("changes")
+    previous = changes.get("body") if isinstance(changes, dict) else None
+    for item, name in ((payload.get("comment"), "body"), (previous, "from")):
+        text = item.get(name) if isinstance(item, dict) else None
+        if isinstance(text, str) and len(text) > 65_536:
+            raise refuse("v6_event_unavailable_or_oversized")
+    return payload
 
 
 def read_workflow_event(
@@ -1239,11 +1250,15 @@ def workflow_plan_digest(plan: HostedPlan) -> str:
 
 
 def _planning_environment() -> Mapping[str, str]:
-    # The workflow needs the selected key's name only. Its presence is checked
-    # by the selected runtime after the credential-free plan has been admitted.
+    """Expose only provider/model overrides, never provider credentials.
+
+    Ordinary workflow planning honors these two trusted overlays. Independent
+    route inspection rejects either nonempty override before reading policy.
+    The selected runtime alone checks the named credential's presence.
+    """
     return ProviderEnvironment(
         filtered_hosted_environ(),
-        frozenset({"REVIEWSENSEI_PROVIDER", "REVIEWSENSEI_MODEL"}),
+        allowed=frozenset({"REVIEWSENSEI_PROVIDER", "REVIEWSENSEI_MODEL"}),
     )
 
 

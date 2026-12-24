@@ -8,6 +8,7 @@
   - Intent precedes data. Unknown or incomplete writes hold without silent recreation or budget refund; unconfirmed writes require complete owned readback before recovery or retry.
   - Missing, malformed, foreign, conflicting, or future-version ledger records fail closed without resetting state or inventing approval.
 - **V6 coordinator & writer ownership:**
+  - Reserve autofix before discussion or credential reads. Keep the default handler disabled and recover uncertain operations by observation only (proposed ADR 0159).
   - Retain exclusive writer ownership fences; on definitive mint refusal, retain the last issued owner's fence and retry unissued generations with a fresh fence.
   - Revalidate live repository, numeric repository/actor id, PR base/head SHAs, and exact-head eligibility before every mutation; close/merge races write nothing.
 - **Coverage, baselines & finding lifecycle (ADR 0046, ADR 0048, ADR 0055):**

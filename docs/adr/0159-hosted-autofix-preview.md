@@ -20,8 +20,9 @@ runner, its response and any unsaved state.
 Reserve the namespace before discussion, reassessment, review and reaction.
 Validate a newly created human PR comment and the compatible caller. Keep
 the standard handler unset. A separately selected trusted synthetic job
-injects one handler into the same planner. It rechecks the PR, original
-comment, authority and policy using the common adapter and authenticates
+uses the planner's autofix router on one event with no review fallback.
+Its handler rechecks the PR, original comment, authority and policy
+using the common adapter and authenticates
 the installed Code controller with the enrolled service. Preserve the
 canonical source and signed phase records between jobs. Only an authorized
 private reader can export an inspected patch.

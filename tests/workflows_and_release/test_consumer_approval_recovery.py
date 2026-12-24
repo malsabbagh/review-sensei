@@ -609,12 +609,40 @@ class ConsumerApprovalTest(unittest.TestCase):
                         self.probe(verify=True)
 
     def cli(self, event, operation, *, attempt=2):
+        # The pilot checks the real Actions event before the mocked GitHub reads.
+        event_path = self.t / "event.json"
+        payload = {
+            "repository": {
+                "id": RID,
+                "full_name": SLUG,
+                "default_branch": "master",
+                "fork": False,
+            },
+            "sender": USER,
+        }
+        if event == "issue_comment":
+            payload.update(
+                action="created",
+                issue={"number": 7, "pull_request": {}},
+                comment={
+                    "id": operation.source_id,
+                    "body": operation.command_body,
+                    "user": USER,
+                    "author_association": "MEMBER",
+                    "created_at": TIME,
+                    "updated_at": TIME,
+                },
+            )
+        else:
+            payload.update(action="synchronize", pull_request=self.live)
+        event_path.write_text(json.dumps(payload), encoding="utf-8")
         nonce = dict(
             GITHUB_ACTIONS="true",
             GITHUB_TRIGGERING_ACTOR="maintainer",
             GITHUB_REPOSITORY=SLUG,
             GITHUB_REPOSITORY_ID=str(RID),
             GITHUB_EVENT_NAME=event,
+            GITHUB_EVENT_PATH=str(event_path),
             GITHUB_RUN_ID="21",
             GITHUB_RUN_ATTEMPT=str(attempt),
             GITHUB_TOKEN="fixture-only",
@@ -638,7 +666,7 @@ class ConsumerApprovalTest(unittest.TestCase):
                     "--event",
                     event,
                     "--workflow-event-path",
-                    str(self.t / "event"),
+                    nonce["GITHUB_EVENT_PATH"],
                     "--policy-root",
                     str(self.t),
                     "--workflow-sha",
@@ -707,6 +735,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             lambda: None,
             base_sha=BASE,
             source_id=99,
+            command_body="@reviewsensei verify",
             command_kind="issue",
         )
         result = runner.V6PilotRunOutcome(

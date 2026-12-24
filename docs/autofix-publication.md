@@ -5,6 +5,11 @@ It requires a compatible standalone CodeSensei publisher. A preview remains
 available for manual use when there is no enrolled writer. No existing
 ReviewSensei installation gains branch-write access.
 
+The installed hosted fixture reads each event once and accepts only
+synthetic hosted enrollments for both preview and publication. It checks
+the publisher route before opening publisher keys, including when reading
+an existing receipt. The ordinary review workflow has no enrolled writer.
+
 ## What the human confirms
 
 Inspect the private preview, including its repository, PR, branch, complete
@@ -65,11 +70,22 @@ live authority and deployment remain separate operator decisions.
 ## Publisher readiness and inspection
 
 Use the [private preview](autofix-preview.md) and [operator controls](autofix-publisher-control.md)
-with the same subject root. A fresh confirmation writes an authenticated
-claim and the original sealed proposal and authorization under
-`publication/`. A missing independent acknowledgement returns
+with the same subject root. A fresh confirmation prepares the original
+sealed proposal, authorization and authenticated claim in one private
+directory. After flushing the three files, the owner renames the directory
+to `.handoff` under the subject lock. This is the point at which the
+confirmation takes effect. The owner rechecks admission, records the same
+claim in `.confirmation` outside the directory and installs the complete
+directory as `publication/` before any dispatch. The store must support
+hard links on the same filesystem. The owner links the complete witness
+without replacing an existing file and checks that the temporary link is
+gone. A remaining second link puts recovery on hold.
+
+A missing independent acknowledgement returns
 `autofix_publisher_not_ready`. The operator must register the exact
 grant and verified postimages. Resume with the original command or delivery.
+The comment ID and original creation time are part of a hosted confirmation.
+A changed timestamp is a different confirmation, even on the same comment.
 No other confirmation may take over this proposal. Before sending, the
 controller rechecks the live source, permission, policy, enrollment and
 publisher readiness. It writes two durable dispatch markers. Either one
@@ -83,9 +99,23 @@ review-sensei autofix reconcile --enrollment "$CONTROL" \
   --proposal "$PROPOSAL_SHA256" --expect-head "$ORIGINAL_HEAD" --json
 ```
 
+For `apply` and `reconcile` with `--json`, check `schema` before reading
+publication fields. A `sensei.autofix-publication-observation/1` result
+includes the operation key even while waiting for the publisher grant.
+If the command cannot return a checked observation, it emits
+`sensei.autofix-observation/1` with only `schema`, `state` (`held` or
+`refused`), `reason` and `next_action`. A lost acknowledgement can produce
+this shorter response after a write. Use `reconcile` to check the original
+operation before taking further action. Both commands exit 0 for
+`confirmed` and 2 otherwise.
+
 A confirmed result records the commit and authenticated receipt in the
 private store. Review, CI, owner approval and merge remain independent.
 The command reports an advancing branch separately from the recorded commit.
+If the publisher first refused, held or reported a discrepancy, the private
+store retains that status and bounded reason separately. The CLI reports
+this history as `first_observation` alongside the current result. Only an
+authenticated confirmation can establish a commit.
 
 ## Installed synthetic check
 
@@ -99,17 +129,39 @@ commands after disablement must return the same receipt.
 
 ## Recovery and rollback
 
+- **Interrupted preparation.** Temporary files created before the rename to
+  `.handoff` have no authority. A read-only request with no recorded history
+  reports `autofix_publisher_history_missing`. A fresh human request and
+  current admission are required to prepare a confirmation.
+- **Interrupted installation.** A complete `.handoff` is the original
+  confirmation even if the external witness is still missing. Reconciliation
+  checks it in place and reports the publisher as not ready. Repeating the
+  original command rechecks admission before installation. It cannot replace
+  the confirmation, extend its lifetime or skip the independent grant.
+- **Damaged history.** Missing documents, a partial or contradictory witness,
+  simultaneous staging and installed directories, or dispatch evidence beside
+  a staged handoff stop recovery with `autofix_publisher_history_changed`.
+  The installed directory requires the external witness. Its inner claim
+  alone cannot prove that installation finished. Earlier complete records
+  with just the external claim still work. Preserve surviving evidence and
+  restore only the original bytes. Never delete a claim or reconstruct an
+  authorization from a new confirmation.
 - **Unavailable, stale or revoked before dispatch.** Retain the preview and
   existing evidence. Recheck the operator enrollment and current PR. Never
   generate another implementation from a rejected apply.
 - **Uncertain or missing acknowledgement.** Preserve the original authorization,
   operation key and publisher State. Use the publisher's read operation with
   the original authenticated inputs, even after expiration or disablement.
-  Keep an unresolved or discrepant operation on hold for the operator. A
-  second confirmation cannot authorize another attempt.
+  Even one dispatch marker requires this read. If the publisher has no
+  observation yet, preserve that first response and the original intent.
+  A discrepancy identifies a mismatch without a confirmed commit or receipt.
+  Compare the independently observed head and original evidence with the
+  operator. A second confirmation cannot authorize another attempt.
 - **Confirmed.** Show the original head, recorded commit, proposal digest,
-  receipt digest and separately observed current head. A recorded commit may
-  already have been superseded. Report fresh review, CI and any native approval
+  receipt digest and separately observed current head. The reader checks
+  the entire saved result against the original authorization, including the
+  recorded head and current flag at that time. A later observation may change
+  the current head, but it must return the same receipt. Report fresh review, CI and any native approval
   as pending until each is independently observed on the new head. Never
   dismiss reviews, resolve discussions, approve or merge here.
 

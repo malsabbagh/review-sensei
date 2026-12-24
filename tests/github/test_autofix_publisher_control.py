@@ -172,6 +172,23 @@ def change(path, value):
     path.chmod(0o400)
 
 
+@pytest.mark.parametrize("filename", ["authorization.key", "receipt.key"])
+def test_synthetic_registration_never_pins_substituted_bytes(
+    tmp_path, monkeypatch, filename
+):
+    create = private.create
+
+    def changed(path, data):
+        if path.parent.name == "publisher" and path.name == filename:
+            data = b"X" * len(data)
+        create(path, data)
+
+    monkeypatch.setattr(private, "create", changed)
+    with pytest.raises(ValueError, match="synthetic role mismatch"):
+        setup_control(tmp_path, monkeypatch)
+    assert not (tmp_path / "review/publisher/control.json").exists()
+
+
 def test_no_dispatch_until_independent_registration(tmp_path, monkeypatch):
     root, options, _ = setup_control(tmp_path, monkeypatch)
     original = private.read
@@ -246,9 +263,7 @@ def test_disabled_expired_and_policy_withdrawal_preserve_only_reader(
         parse_document(private.read(path)) | dict(enabled=False, expires_at=NOW - 10),
     )
     monkeypatch.setattr(control, "clock", lambda: NOW + 7200)
-    with pytest.raises(
-        ReviewInputError, match="^autofix_publisher_control_unavailable$"
-    ):
+    with pytest.raises(ReviewInputError, match="^autofix_publisher_control_disabled$"):
         load_publisher(root)
     reader = load_publisher(root, read_only=True)
     assert reader.enabled is False
@@ -269,7 +284,8 @@ def test_publisher_cannot_overlap_provider_credential_or_source_controls(
         dict(state_dir=str(tmp_path / "repository")),
         dict(qualification="live"),
         dict(publisher_id=True),
-        dict(coauthor_id=41),
+        dict(coauthor_id=initial["publisher_id"]),
+        dict(proposal_key_sha256=initial["receipt_key_sha256"]),
         dict(enabled=1),
         dict(receipt_key_sha256="a" * 64),
         dict(executable_sha256=digest("other")),
@@ -293,6 +309,53 @@ def test_publisher_cannot_overlap_provider_credential_or_source_controls(
         load_publisher(root, read_only=True)
 
 
+@pytest.mark.parametrize("role", ["launcher", "receipt", "proposal"])
+def test_changed_bytes_under_the_original_control_cannot_dispatch_or_read(
+    tmp_path, monkeypatch, role
+):
+    root, _, _ = setup_control(tmp_path, monkeypatch)
+    owner = load_publisher(root)
+    if role == "launcher":
+        owner.executable.write_bytes(b"#!/bin/sh\nexit 0\n")
+    else:
+        key = root / ("publisher/receipt.key" if role == "receipt" else "seal.key")
+        change(key, b"z" * 32)
+    for read_only in (True, False):
+        with pytest.raises(ReviewInputError, match="publisher_control_unavailable"):
+            load_publisher(root, read_only=read_only)
+
+
+def test_second_enrollment_read_blocks_inventory_drift(tmp_path, monkeypatch):
+    root, _, _ = setup_control(tmp_path, monkeypatch)
+    path = root / "enrollment.json"
+    inventory = parse_document(private.read(path))
+    original = control.load_enrollment
+
+    def refresh(*args, **kwargs):
+        inventory["app"]["app_id"] += 10
+        change(path, inventory)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(control, "load_enrollment", refresh)
+    with pytest.raises(ReviewInputError, match="publisher_control_unavailable"):
+        load_publisher(root)
+
+
+@pytest.mark.parametrize("offset", [-1, 1])
+def test_expiry_cannot_extend_the_other_authority(tmp_path, monkeypatch, offset):
+    root, _, initial = setup_control(tmp_path, monkeypatch)
+    scope_end = initial.scope.expires_at
+    path = root / "publisher/control.json"
+    change(
+        path, parse_document(private.read(path)) | {"expires_at": scope_end + offset}
+    )
+    assert load_publisher(root).enabled
+    monkeypatch.setattr(control, "clock", lambda: min(scope_end, scope_end + offset))
+    with pytest.raises(ReviewInputError, match="publisher_control_unavailable"):
+        load_publisher(root)
+    assert not load_publisher(root, read_only=True).enabled
+
+
 def test_changed_package_and_unsafe_marker_stop_at_readiness(tmp_path, monkeypatch):
     root, options, _ = setup_control(tmp_path, monkeypatch)
     owner = load_publisher(root)
@@ -310,7 +373,7 @@ def test_changed_package_and_unsafe_marker_stop_at_readiness(tmp_path, monkeypat
         load_publisher(root, read_only=True)
 
 
-def test_delegation_acknowledges_original_comment_only(tmp_path, monkeypatch):
+def test_unenrolled_delegation_cannot_authorize_publication(tmp_path, monkeypatch):
     root, options, initial = setup_control(
         tmp_path, monkeypatch, mode="apply", hosted=True
     )
@@ -329,8 +392,11 @@ def test_delegation_acknowledges_original_comment_only(tmp_path, monkeypatch):
         )
         return signed(body, b"d" * 32, b"reviewsensei:autofix-publish-delegated:v1\0")
 
-    for event in (initial.source_id, 22):
-        options["authorization"] = delegate(event)
+    original = delegate(initial.source_id)
+    # Even a new acknowledgement over the changed envelope cannot give
+    # explicit confirmation authority to a delegated publisher.
+    for envelope in (original | {"mac_sha256": "0" * 64}, original, delegate(22)):
+        options["authorization"] = envelope
         assert not publication_ready(owner, **options)
         register(root, options)
-        assert publication_ready(owner, **options) is (event == initial.source_id)
+        assert not publication_ready(owner, **options)
