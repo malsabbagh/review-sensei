@@ -160,7 +160,11 @@ class GitHubReader:
         return rows
 
     def _user(
-        self, path: str, source: CommentSource | None, scope: RepairScope
+        self,
+        path: str,
+        source: CommentSource | None,
+        scope: RepairScope,
+        proposal_digest: str | None,
     ) -> tuple[int, str]:
         if source is None:
             actor = self._read("/user")
@@ -172,7 +176,12 @@ class GitHubReader:
                     "repository": scope.repository_id,
                     "head": scope.head_sha,
                     "finding": scope.finding_id,
-                    "intent": "propose",
+                    "intent": "apply" if proposal_digest is not None else "propose",
+                    **(
+                        {"proposal_digest": proposal_digest, "push": True}
+                        if proposal_digest is not None
+                        else {}
+                    ),
                 }
             )
         else:
@@ -397,9 +406,13 @@ class GitHubReader:
         now: int,
         source: CommentSource | None = None,
         expected: Admission | None = None,
+        action: str = "propose",
+        proposal_digest: str | None = None,
     ) -> Admission:
         try:
-            result = self._admit(scope, app, expected_head, label, now, source)
+            result = self._admit(
+                scope, app, expected_head, label, now, source, action, proposal_digest
+            )
         except ReviewInputError as exc:
             if (exc.diagnostic or "").startswith("autofix_"):
                 raise
@@ -426,16 +439,27 @@ class GitHubReader:
         label: str,
         now: int,
         source: CommentSource | None,
+        action: str,
+        proposal_digest: str | None,
     ) -> Admission:
         scope.validate(now=now)
         app.validate()
         finding_prefix(label)
         if expected_head != scope.head_sha:
             refuse("head_changed")
-        if (
-            source is not None
-            and source.body != f"@reviewsensei autofix propose {label}"
-        ):
+        if action == "apply":
+            if (
+                scope.mode not in ("explicit", "apply")
+                or type(proposal_digest) is not str
+                or not re.fullmatch("[a-f0-9]{64}", proposal_digest)
+            ):
+                refuse("publisher_confirmation_mismatch")
+            expected_body = f"@reviewsensei autofix apply {proposal_digest}"
+        elif action == "propose" and proposal_digest is None:
+            expected_body = f"@reviewsensei autofix propose {label}"
+        else:
+            refuse("comment_command_invalid")
+        if source is not None and source.body != expected_body:
             refuse("comment_command_invalid")
         files = sorted((scope.path, *scope.reads))
         _validate_files(
@@ -464,7 +488,7 @@ class GitHubReader:
         _validate_ref(head["ref"])
         _validate_ref(base["ref"])
         base_sha = _sha(base["sha"])
-        actor, source_hash = self._user(path, source, scope)
+        actor, source_hash = self._user(path, source, scope, proposal_digest)
         default = self._policy(path, scope)
         if head["ref"] in {default, base["ref"]}:
             refuse("protected_target")

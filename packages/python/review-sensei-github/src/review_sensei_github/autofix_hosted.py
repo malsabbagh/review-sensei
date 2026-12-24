@@ -182,12 +182,16 @@ def handle(root: Path, command: HostedAutofixCommand) -> HostedAutofixResult:
 def plan_hosted(root: Path, *, fixture: bool = False) -> None:
     if fixture is not True:
         refuse("host_unqualified")
+    from .autofix_apply import handle_apply
+
     # Route a single snapshot. The fixture has no ordinary review fallback.
     env = os.environ
     if not env.get("GITHUB_EVENT_PATH") or not env.get("GITHUB_OUTPUT"):
         refuse("invalid_command")
     payload = read_event_payload(Path(env["GITHUB_EVENT_PATH"]))
-    if not route_autofix(payload, env, propose=partial(handle, root)):
+    if not route_autofix(
+        payload, env, propose=partial(handle, root), apply=partial(handle_apply, root)
+    ):
         refuse("invalid_command")
 
 

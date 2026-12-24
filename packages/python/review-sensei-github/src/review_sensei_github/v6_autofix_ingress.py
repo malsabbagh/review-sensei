@@ -31,6 +31,8 @@ _COMMAND = re.compile(
     r"|apply (?P<digest>[0-9a-f]{64}))"
 )
 _STATES = (
+    "confirmed",
+    "discrepant",
     "preview_ready",
     "disputed",
     "needs_planning",
@@ -39,6 +41,9 @@ _STATES = (
     "refused",
 )
 _REASONS = (
+    "publisher_not_ready",
+    "fresh_gates_pending",
+    "head_unconfirmed",
     "disabled",
     "invalid_command",
     "invalid_event",
@@ -85,6 +90,9 @@ class HostedAutofixResult:
     before: str | None = None
     after: str | None = None
     reason: str | None = None
+    commit_sha: str | None = None
+    receipt_digest: str | None = None
+    observed_head_sha: str | None = None
 
 
 AutofixHandler = Callable[[HostedAutofixCommand], HostedAutofixResult]
@@ -244,6 +252,9 @@ def _safe_result(result: HostedAutofixResult) -> HostedAutofixResult:
             and (type(value) is not str or not re.fullmatch(pattern, value))
             for value, pattern in (
                 (result.head_sha, r"[0-9a-f]{40}"),
+                (result.observed_head_sha, r"[0-9a-f]{40}"),
+                (result.commit_sha, r"[0-9a-f]{40}"),
+                (result.receipt_digest, r"[0-9a-f]{64}"),
                 (result.proposal_digest, r"[0-9a-f]{64}"),
                 (result.before, r"pass|fail|unknown"),
                 (result.after, r"pass|fail|unknown"),
@@ -251,6 +262,31 @@ def _safe_result(result: HostedAutofixResult) -> HostedAutofixResult:
         )
         or result.reason is not None
         and (type(result.reason) is not str or result.reason not in _REASONS)
+        or "0" * 40 in (result.head_sha, result.commit_sha, result.observed_head_sha)
+        or result.reason == "publisher_not_ready"
+        and (result.state != "held" or result.observed_head_sha is not None)
+        or result.state == "discrepant"
+        and (
+            not result.head_sha
+            or not result.proposal_digest
+            or result.reason != "ownership_uncertain"
+        )
+        or result.state == "confirmed"
+        and (
+            not result.commit_sha
+            or result.commit_sha == result.head_sha
+            or result.reason
+            != (
+                "fresh_gates_pending"
+                if result.commit_sha == result.observed_head_sha
+                else "head_unconfirmed"
+            )
+            or not result.receipt_digest
+            or not result.head_sha
+            or not result.proposal_digest
+        )
+        or result.state != "confirmed"
+        and (result.commit_sha is not None or result.receipt_digest is not None)
         or result.state == "preview_ready"
         and (
             not result.head_sha
@@ -289,7 +325,19 @@ def _dispatch(
     ):
         return HostedAutofixResult("refused", reason="incompatible_caller")
     try:
-        return _safe_result(handler(command))
+        result = _safe_result(handler(command))
+        if (
+            command.action == "propose"
+            and result.state in ("confirmed", "discrepant")
+            or command.action == "apply"
+            and (
+                result.state not in ("confirmed", "discrepant", "held", "refused")
+                or result.proposal_digest is not None
+                and result.proposal_digest != command.identifier
+            )
+        ):
+            return HostedAutofixResult("held", reason="unavailable")
+        return result
     except (Exception, SystemExit):
         # Errors may contain source, provider responses or paths. Do not echo,
         # retry, or hand off to an unrelated runner after an uncertain effect.
@@ -330,11 +378,37 @@ def route_autofix(
             print(f"**{result.state.replace('_', ' ')}**{reason}", file=output)
             if result.head_sha:
                 print(f"\nOriginal PR head `{result.head_sha}`", file=output)
-            if result.state == "preview_ready" and result.proposal_digest:
+            if (
+                result.state in ("preview_ready", "confirmed")
+                and result.proposal_digest
+            ):
                 print(f"\nProposal digest `{result.proposal_digest}`", file=output)
             if result.before is not None or result.after is not None:
                 print(
                     f"\nChecks before repair were `{result.before or 'unknown'}`. After repair they were `{result.after or 'unknown'}`.",
+                    file=output,
+                )
+            if result.state == "confirmed":
+                print(f"\nRecorded commit `{result.commit_sha}`", file=output)
+                print(f"\nPublisher receipt `{result.receipt_digest}`", file=output)
+                print(
+                    f"\nObserved head `{result.observed_head_sha or 'unavailable'}`",
+                    file=output,
+                )
+                print(
+                    "\nFresh review and CI are pending. Native approval is unobserved.",
+                    file=output,
+                )
+            if result.state == "discrepant":
+                print(
+                    f"\nObserved head `{result.observed_head_sha or 'unavailable'}`. "
+                    "Reconcile the original publication with the operator. "
+                    "No receipt is confirmed. Do not send a replacement.",
+                    file=output,
+                )
+            if result.reason == "publisher_not_ready":
+                print(
+                    "\nAwait independent publisher evidence for the same confirmation.",
                     file=output,
                 )
             if result.reason == "incompatible_caller":
