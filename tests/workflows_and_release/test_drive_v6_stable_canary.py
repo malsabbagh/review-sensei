@@ -304,9 +304,13 @@ class DriveCanaryTests(unittest.TestCase):
             "fork",
             "number",
             "malformed",
+            "uppercase",
+            "short",
             "moved",
             "wrong-ref",
             "late",
+            "slow",
+            "expired",
             "timeout",
         ):
             with self.subTest(change=change):
@@ -317,6 +321,7 @@ class DriveCanaryTests(unittest.TestCase):
         reads = []
         refs = []
         sleeps = []
+        timeouts = []
         branch = "smoke/clean"
         expected = "b" * 40
         ref = f"refs/heads/{branch}"
@@ -330,6 +335,11 @@ class DriveCanaryTests(unittest.TestCase):
             self.assertIn("ls-remote", args)
             self.assertEqual(args[-2:], (driver.CANARY_ORIGIN, ref))
             refs.append(args)
+            timeouts.append(kwargs["timeout"])
+            if change == "expired":
+                clock[0] += 30
+            elif change == "slow" and len(refs) == 1:
+                clock[0] += 24
             if change == "moved" and len(refs) == 2:
                 return f"{CLEAN_OLD}\t{ref}"
             if change == "wrong-ref":
@@ -339,6 +349,7 @@ class DriveCanaryTests(unittest.TestCase):
         def read(path, **kwargs):
             self.assertEqual(path, "pulls/4")
             reads.append(path)
+            timeouts.append(kwargs["timeout"])
             old = change == "timeout" or (
                 change in ("ready", "moved") and len(reads) == 1
             )
@@ -368,6 +379,12 @@ class DriveCanaryTests(unittest.TestCase):
                 pr["number"] = 5
             elif change == "malformed":
                 head["sha"] = "bogus"
+            elif change == "uppercase":
+                head["sha"] = expected.upper()
+            elif change == "short":
+                head["sha"] = expected[:12]
+            elif change == "slow":
+                clock[0] += 5
             elif change == "late":
                 clock[0] += 31
             return pr
@@ -383,13 +400,31 @@ class DriveCanaryTests(unittest.TestCase):
                 driver._wait_for_pushed_head(*args)
                 self.assertEqual(len(reads), 2)
                 self.assertEqual(len(sleeps), 1)
+            elif change == "slow":
+                driver._wait_for_pushed_head(*args)
+                self.assertEqual(timeouts, [30, 6, 1])
+            elif change == "expired":
+                with self.assertRaisesRegex(driver.CanaryDriveError, "timed out"):
+                    driver._wait_for_pushed_head(*args)
+                self.assertEqual(timeouts, [30])
+                self.assertEqual(reads, [])
             elif change == "timeout":
                 with self.assertRaisesRegex(driver.CanaryDriveError, "timed out"):
                     driver._wait_for_pushed_head(*args)
                 self.assertEqual(clock[0], 30)
                 self.assertEqual(len(reads), 30)
             else:
-                with self.assertRaises(ValueError):
+                if change in ("moved", "wrong-ref"):
+                    reason = "remote branch changed"
+                elif change in ("branch", "number"):
+                    reason = "PR identity changed"
+                elif change == "other":
+                    reason = "PR head changed"
+                elif change == "late":
+                    reason = "timed out"
+                else:
+                    reason = "invalid canary PR"
+                with self.assertRaisesRegex(driver.CanaryDriveError, reason):
                     driver._wait_for_pushed_head(*args)
                 self.assertLessEqual(len(reads), 1)
                 self.assertEqual(sleeps, [])
@@ -478,10 +513,13 @@ class DriveCanaryTests(unittest.TestCase):
                     if outcome == "stuck" or (outcome == "lag" and path not in seen):
                         seen.add(path)
                         return pr_data[path]
-                    if outcome != "changed" and not (
+                    if (outcome == "changed" and path == "pulls/4") or (
                         outcome == "required_changed" and path == "pulls/5"
                     ):
-                        pr_data[path]["head"]["sha"] = remote[branch]
+                        observed = "d" * 40
+                    else:
+                        observed = "b" * 40 if path == "pulls/4" else "c" * 40
+                    pr_data[path]["head"]["sha"] = observed
                     seen.add(path)
             return pr_data[path]
 
@@ -536,9 +574,6 @@ class DriveCanaryTests(unittest.TestCase):
                 if args[-1] == "HEAD:refs/heads/smoke/clean":
                     if outcome == "rejected":
                         raise subprocess.CalledProcessError(1, args)
-                    pr_data["pulls/4"]["head"]["sha"] = (
-                        "d" * 40 if outcome == "changed" else CLEAN_OLD
-                    )
                     # An approval can race the leased push on either commit.
                     reviews = pr_data["pulls/4/reviews?per_page=100"]
                     reviews.append(
@@ -577,6 +612,14 @@ class DriveCanaryTests(unittest.TestCase):
                 )
                 with self.assertRaises(expected) as raised:
                     driver.refresh_canary_repo(**kwargs)
+                if outcome in ("changed", "required_changed"):
+                    self.assertEqual(
+                        str(raised.exception), "canary PR head changed after push"
+                    )
+                    self.assertEqual(clock[0], 0)
+                if outcome == "stuck":
+                    self.assertIn("timed out", str(raised.exception))
+                    self.assertEqual(clock[0], 30)
                 if outcome.startswith("late_old"):
                     self.assertEqual(
                         str(raised.exception),

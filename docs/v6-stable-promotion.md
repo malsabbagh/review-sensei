@@ -75,6 +75,9 @@ Credential isolation is enforced across six jobs:
    After any dismissals the driver reads all pages once more. If an active
    App approval still has a prior ID or targets another commit, the driver
    stops without another dismissal. A rejected push leaves prior approvals intact.
+   The required-fix PR gets the same branch and head checks. The driver
+   never snapshots or dismisses approvals on that PR. Qualification checks
+   the native App verdict on the exact new head of each PR.
    The driver waits for both fresh `pull_request` runs
    to complete. Release Marshal credentials and signing keys are not present in this job.
 3. `preflight` (read-only, no secrets): runs `promote_v6_stable.py preflight`

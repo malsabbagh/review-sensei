@@ -413,13 +413,18 @@ def _wait_for_pushed_head(
     while True:
         verify_remote()
         pr = canary.api(f"pulls/{pr_number}", timeout=remaining())
-        current = canary.ready_pr_head(pr)
+        try:
+            current = canary.ready_pr_head(pr)
+            observed_branch = pr["head"]["ref"]
+        except (ValueError, LookupError, TypeError, AttributeError):
+            raise CanaryDriveError("invalid canary PR after push") from None
         if (
             type(pr.get("number")) is not int
             or pr["number"] != pr_number
-            or pr["head"]["ref"] != branch
-            or current not in (old_head, new_head)
+            or observed_branch != branch
         ):
+            raise CanaryDriveError("canary PR identity changed after push")
+        if current not in (old_head, new_head):
             raise CanaryDriveError("canary PR head changed after push")
         # A racing update can invalidate even a matching PR response.
         verify_remote()
