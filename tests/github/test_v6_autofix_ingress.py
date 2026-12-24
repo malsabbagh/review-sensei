@@ -228,7 +228,11 @@ class HostedAutofixIngressTest(unittest.TestCase):
                     self.plan(**{different: other})[0]["autofix_reason"], "disabled"
                 )
                 other.assert_not_called()
-                handler = Mock(return_value=READY)
+                waiting = HostedAutofixResult(
+                    "held", "a" * 40, "e" * 64, reason="publisher_not_ready"
+                )
+                expected = waiting if action == "apply" else READY
+                handler = Mock(return_value=expected)
                 fields, summary = self.plan(**{handler_name: handler})
                 handler.assert_called_once()
                 command = handler.call_args.args[0]
@@ -242,8 +246,11 @@ class HostedAutofixIngressTest(unittest.TestCase):
                 self.assertEqual((command.actor_id, command.comment_id), (772, 738))
                 self.assertNotIn(body, repr(command))
                 self.assertFalse(hasattr(command, "head_sha"))
-                self.assertEqual(fields["autofix_state"], "preview_ready")
-                self.assertIn(READY.head_sha, summary)
+                self.assertEqual(fields["autofix_state"], expected.state)
+                self.assertIn(expected.head_sha, summary)
+                if action == "apply":
+                    self.assertIn("Await independent publisher evidence", summary)
+                    continue
                 self.assertIn(READY.proposal_digest, summary)
                 self.assertIn("fail", summary)
                 self.assertIn("pass", summary)
@@ -405,6 +412,36 @@ class HostedAutofixIngressTest(unittest.TestCase):
                 "incompatible_caller",
             )
         handler.assert_not_called()
+
+    def test_discrepancy_never_claims_a_commit_or_receipt_and_gives_guidance(self):
+        self.event["comment"]["body"] = APPLY
+        outcome = HostedAutofixResult(
+            "discrepant", "a" * 40, "e" * 64, reason="ownership_uncertain"
+        )
+        for head in (None, "b" * 40):
+            handler = Mock(return_value=replace(outcome, observed_head_sha=head))
+            fields, summary = self.plan(autofix_apply_handler=handler)
+            self.assertEqual(fields["autofix_state"], "discrepant")
+            self.assertIn("Reconcile the original publication", summary)
+            self.assertIn(head or "unavailable", summary)
+            self.assertNotIn("Recorded commit", summary)
+            self.assertNotIn("Fresh review", summary)
+            handler.assert_called_once()
+        for bad in (
+            READY,
+            replace(outcome, proposal_digest="f" * 64),
+            replace(outcome, commit_sha="b" * 40),
+            replace(outcome, receipt_digest="f" * 64),
+            replace(outcome, head_sha=None),
+            replace(outcome, reason="publisher_not_ready"),
+            replace(outcome, observed_head_sha="0" * 40),
+        ):
+            fields, _ = self.plan(autofix_apply_handler=Mock(return_value=bad))
+            self.assertEqual(fields["autofix_state"], "held")
+            self.assertEqual(fields["autofix_reason"], "unavailable")
+        self.event["comment"]["body"] = PROPOSE
+        fields, _ = self.plan(autofix_handler=Mock(return_value=outcome))
+        self.assertEqual(fields["autofix_state"], "held")
 
     def test_untrusted_output_and_uncertain_dispatch_are_held_without_retry(self):
         for bad in (

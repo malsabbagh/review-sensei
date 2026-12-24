@@ -147,14 +147,14 @@ def setup_case(base, monkeypatch, capsys, *, remote=False):
     return box
 
 
-def ready(box):
+def ready(box, *, checked_at=NOW):
     auth = parse_document(private.read(box.root / "publication/authorization.json"))
     install_synthetic_ready(
         box.root,
         authorization=auth,
         grant={
             "body": {
-                "checked_at": NOW,
+                "checked_at": checked_at,
                 "expires_at": NOW + 40,
                 "authorization_sha256": digest(auth),
             }

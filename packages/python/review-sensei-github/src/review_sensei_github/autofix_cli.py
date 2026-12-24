@@ -147,6 +147,7 @@ def _execute(args: argparse.Namespace) -> Document:
         result = preview(session, expected=args.proposal)
         if result.proposal is None:
             refuse("unverified_proposal")
+        _check_preview(result.report, head=args.expect_head, proposal=args.proposal)
         patch = read_patch(result.record, result.report["patch_sha256"])
         private.create(output, patch)
         return result.report | {"private_copy": True}
@@ -214,11 +215,103 @@ def _render(report: Document, *, as_json: bool) -> str:
     return "\n".join(lines)
 
 
+def _text_list(value: object) -> bool:
+    return type(value) is list and all(type(item) is str and item for item in value)
+
+
+def _check_preview(report: Document, *, head: str, proposal: str | None = None) -> None:
+    """Check the public preview before exporting a patch or rendering either format."""
+    ready = report["state"] == "preview_ready"
+    if (
+        report["schema"] != "sensei.autofix-preview/1"
+        or report["state"]
+        not in (
+            "preview_ready",
+            "disputed",
+            "needs_planning",
+            "unverified",
+            "held",
+            "refused",
+        )
+        or report["head_sha"] != head
+        or not re.fullmatch(r"[0-9a-f]{40}", head)
+        or not report["repository"]
+        or not report["pull_request"]
+        or not report["review_id"]
+        or not report["finding_id"]
+        or not report["paths"]
+        or not _text_list(report["paths"])
+        or (
+            "head_ref" in report
+            and (type(report["head_ref"]) is not str or not report["head_ref"])
+        )
+        or (report["reason"] is not None and type(report["reason"]) is not str)
+        or not report["before"]["verdict"]
+        or report["github_writes"] != 0
+        or report["published"] is not False
+        or report["approved"] is not False
+        or (
+            proposal is not None
+            and (not ready or report["proposal_digest"] != proposal)
+        )
+    ):
+        refuse("evidence_unavailable")
+    if ready:
+        if (
+            report["before"]["verdict"] != "failure"
+            or report["after"]["verdict"] != "pass"
+            or not re.fullmatch(r"[0-9a-f]{64}", report["proposal_digest"])
+            or not re.fullmatch(r"[0-9a-f]{64}", report["patch_sha256"])
+        ):
+            refuse("evidence_unavailable")
+    elif report["proposal_digest"] is not None or report["patch_sha256"] is not None:
+        refuse("evidence_unavailable")
+
+
+def _output(args: argparse.Namespace, report: Document) -> tuple[str, int]:
+    """Treat rendering failures as holds, including when JSON skips the human view."""
+    if args.action == "doctor":
+        if (
+            report["schema"] != "sensei.autofix-preflight/1"
+            or report["state"] != "ready"
+            or report["role"]["role"] != "code"
+            or report["github_writes"] != 0
+        ):
+            refuse("evidence_unavailable")
+    elif args.action == "propose":
+        _check_preview(report, head=args.head)
+    elif args.action == "inspect":
+        _check_preview(report, head=args.expect_head, proposal=args.proposal)
+        if report["private_copy"] is not True:
+            refuse("evidence_unavailable")
+    elif report["schema"] != "sensei.autofix-publication-observation/1":
+        refuse("publisher_unresolved")
+    if args.action in ("doctor", "propose") and not _text_list(
+        report["workload"]["warnings"]
+    ):
+        refuse("evidence_unavailable")
+    ok = report["state"] in ("ready", "preview_ready", "confirmed")
+    if not ok:
+        report.setdefault(
+            "next_action",
+            {
+                "disputed": "The original check already passed. Reassess the finding before proposing any change.",
+                "needs_planning": "Review scope and expected behavior with the maintainer.",
+                "unverified": "Inspect the frozen check and regression evidence before proceeding.",
+                "refused": "Inspect the refusal reason and keep the original operation key.",
+            }.get(
+                report["state"],
+                "Reconcile the retained operation. Do not dispatch a replacement.",
+            ),
+        )
+    return _render(report, as_json=args.json), 0 if ok else 2
+
+
 def run_autofix(argv: list[str]) -> int:
     args = None
     try:
         args = _arguments(argv)
-        report = _execute(args)
+        output, status = _output(args, _execute(args))
     except (
         ReviewSenseiError,
         ValueError,
@@ -249,19 +342,10 @@ def run_autofix(argv: list[str]) -> int:
             "reason": reason,
             "next_action": "Check the original enrollment, current head and retained evidence. Preserve any existing operation.",
         }
-    if report["state"] not in ("ready", "preview_ready", "confirmed"):
-        report.setdefault(
-            "next_action",
-            {
-                "disputed": "The original check already passed. Reassess the finding before proposing any change.",
-                "needs_planning": "Review scope and expected behavior with the maintainer.",
-                "unverified": "Inspect the frozen check and regression evidence before proceeding.",
-                "refused": "Inspect the refusal reason and keep the original operation key.",
-            }.get(
-                report["state"],
-                "Reconcile the retained operation. Do not dispatch a replacement.",
-            ),
+        # Only malformed commands lack a parsed output mode.
+        output = _render(
+            report, as_json=args.json if args is not None else "--json" in argv
         )
-    # Only malformed commands lack a parsed output mode.
-    print(_render(report, as_json=args.json if args is not None else "--json" in argv))
-    return 0 if report["state"] in ("ready", "preview_ready", "confirmed") else 2
+        status = 2
+    print(output)
+    return status

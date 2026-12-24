@@ -172,6 +172,23 @@ def change(path, value):
     path.chmod(0o400)
 
 
+@pytest.mark.parametrize("filename", ["authorization.key", "receipt.key"])
+def test_synthetic_registration_never_pins_substituted_bytes(
+    tmp_path, monkeypatch, filename
+):
+    create = private.create
+
+    def changed(path, data):
+        if path.parent.name == "publisher" and path.name == filename:
+            data = b"X" * len(data)
+        create(path, data)
+
+    monkeypatch.setattr(private, "create", changed)
+    with pytest.raises(ValueError, match="synthetic role mismatch"):
+        setup_control(tmp_path, monkeypatch)
+    assert not (tmp_path / "review/publisher/control.json").exists()
+
+
 def test_no_dispatch_until_independent_registration(tmp_path, monkeypatch):
     root, options, _ = setup_control(tmp_path, monkeypatch)
     original = private.read
@@ -246,9 +263,7 @@ def test_disabled_expired_and_policy_withdrawal_preserve_only_reader(
         parse_document(private.read(path)) | dict(enabled=False, expires_at=NOW - 10),
     )
     monkeypatch.setattr(control, "clock", lambda: NOW + 7200)
-    with pytest.raises(
-        ReviewInputError, match="^autofix_publisher_control_unavailable$"
-    ):
+    with pytest.raises(ReviewInputError, match="^autofix_publisher_control_disabled$"):
         load_publisher(root)
     reader = load_publisher(root, read_only=True)
     assert reader.enabled is False

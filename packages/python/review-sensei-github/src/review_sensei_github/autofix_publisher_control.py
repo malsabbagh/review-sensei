@@ -30,7 +30,7 @@ from review_sensei.autofix.publish import (
     _target,
     _time_fields,
 )
-from review_sensei.errors import ReviewSenseiError
+from review_sensei.errors import ReviewInputError, ReviewSenseiError
 
 from .autofix_enrollment import clock, load_enrollment
 
@@ -181,10 +181,10 @@ def _load(root: Path, *, read_only: bool, now: int) -> _Registration:
             ("synthetic", "synthetic"),
             ("operator", "live"),
         )
-        or not read_only
-        and not control["enabled"]
     ):
         refuse("publisher_disabled")
+    if not read_only and not control["enabled"]:
+        refuse("publisher_control_disabled")
     tool, state = _check_layout(root, inventory, control)
     keys = {
         "proposal": private.read(root / "seal.key", maximum=32),
@@ -242,9 +242,15 @@ def load_publisher(root: Path, *, read_only: bool = False) -> PublisherEnrollmen
     """Resolve trusted Review-side pins only. A reader is always disabled for new effects."""
     try:
         return _load(root, read_only=read_only, now=clock())
-    except _ERRORS:
-        pass
-    refuse("publisher_control_unavailable")
+    except _ERRORS as exc:
+        # Return only this fixed local decision. Never forward exception text.
+        disabled = (
+            isinstance(exc, ReviewInputError)
+            and exc.diagnostic == "autofix_publisher_control_disabled"
+        )
+    refuse(
+        "publisher_control_disabled" if disabled else "publisher_control_unavailable"
+    )
 
 
 def _authorized(

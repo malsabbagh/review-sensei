@@ -141,20 +141,27 @@ commands after disablement must return the same receipt.
 - **Damaged history.** Missing documents, a partial or contradictory witness,
   simultaneous staging and installed directories, or dispatch evidence beside
   a staged handoff stop recovery with `autofix_publisher_history_changed`.
-  Earlier complete records with just the external claim still work. Preserve
-  surviving evidence and restore only the original bytes. Never delete a
-  claim or reconstruct an authorization from a new confirmation.
+  The installed directory requires the external witness. Its inner claim
+  alone cannot prove that installation finished. Earlier complete records
+  with just the external claim still work. Preserve surviving evidence and
+  restore only the original bytes. Never delete a claim or reconstruct an
+  authorization from a new confirmation.
 - **Unavailable, stale or revoked before dispatch.** Retain the preview and
   existing evidence. Recheck the operator enrollment and current PR. Never
   generate another implementation from a rejected apply.
 - **Uncertain or missing acknowledgement.** Preserve the original authorization,
   operation key and publisher State. Use the publisher's read operation with
   the original authenticated inputs, even after expiration or disablement.
-  Keep an unresolved or discrepant operation on hold for the operator. A
-  second confirmation cannot authorize another attempt.
+  Even one dispatch marker requires this read. If the publisher has no
+  observation yet, preserve that first response and the original intent.
+  A discrepancy identifies a mismatch without a confirmed commit or receipt.
+  Compare the independently observed head and original evidence with the
+  operator. A second confirmation cannot authorize another attempt.
 - **Confirmed.** Show the original head, recorded commit, proposal digest,
-  receipt digest and separately observed current head. A recorded commit may
-  already have been superseded. Report fresh review, CI and any native approval
+  receipt digest and separately observed current head. The reader checks
+  the entire saved result against the original authorization, including the
+  recorded head and current flag at that time. A later observation may change
+  the current head, but it must return the same receipt. Report fresh review, CI and any native approval
   as pending until each is independently observed on the new head. Never
   dismiss reviews, resolve discussions, approve or merge here.
 

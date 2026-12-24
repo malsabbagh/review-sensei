@@ -471,3 +471,75 @@ def test_missing_acknowledgement_reconciles_the_same_call_through_cli(controls, 
         "verify",
         "export",
     ]
+
+
+@pytest.mark.parametrize("action", ["doctor", "propose", "inspect"])
+@pytest.mark.parametrize("human", [False, True])
+def test_malformed_results_are_held_before_rendering(
+    controls, capsys, monkeypatch, action, human
+):
+    args = {
+        "doctor": ["doctor", "--enrollment", str(controls.root)],
+        "propose": propose(controls),
+        "inspect": inspect(controls, controls.root.parent / "export"),
+    }[action]
+    doc = {
+        "schema": "sensei.autofix-preflight/1"
+        if action == "doctor"
+        else "sensei.autofix-preview/1",
+        "state": "ready" if action == "doctor" else "preview_ready",
+        "head_sha": "1" * 40,
+        "expected_head_sha": "1" * 40,
+        "private_detail": "SENSITIVE_SENTINEL",
+    }
+    for mutation in (
+        dict(),
+        dict(state="confirmed"),
+        dict(schema="sensei.autofix-publication-observation/1"),
+    ):
+        monkeypatch.setattr(
+            autofix_cli, "_execute", lambda _args, change=mutation: doc | change
+        )
+        report = invoke(capsys, args, status=2, human=human)
+        if human:
+            assert report.startswith("Autofix held")
+        else:
+            assert report["state"] == "held" and "private_detail" not in report
+    assert not controls.ledger.effects
+
+
+def test_preview_schema_selects_rendering_even_with_an_expected_head(
+    controls, capsys, monkeypatch
+):
+    report = invoke(capsys, propose(controls))
+    report["expected_head_sha"] = report["head_sha"]
+    monkeypatch.setattr(autofix_cli, "_execute", lambda _args: report)
+    text = invoke(capsys, propose(controls), human=True)
+    assert "Target branch " + report["head_ref"] in text and "Receipt" not in text
+    report.pop("before")
+    for human in (False, True):
+        invoke(capsys, propose(controls), status=2, human=human)
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        dict(paths=[None]),
+        dict(paths="rules.json"),
+        dict(head_ref=None),
+        dict(workload={"warnings": [None]}),
+        dict(reason=[False]),
+    ],
+)
+def test_preview_render_fields_reject_malformed_values_in_both_formats(
+    controls, capsys, monkeypatch, malformed
+):
+    report = invoke(capsys, propose(controls)) | malformed
+    monkeypatch.setattr(autofix_cli, "_execute", lambda _args: report)
+    for human in (False, True):
+        held = invoke(capsys, propose(controls), status=2, human=human)
+        if human:
+            assert held.startswith("Autofix held")
+        else:
+            assert held["reason"] == "autofix_evidence_unavailable"
+    assert controls.ledger.effects == ["baseline", "propose", "verify"]

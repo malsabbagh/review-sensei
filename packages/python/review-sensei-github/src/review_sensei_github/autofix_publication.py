@@ -15,10 +15,21 @@ from review_sensei.autofix.publish import (
     PublisherEnrollment,
     invoke_publisher,
     valid_nonconfirmation,
+    validate_publication_result,
 )
+from review_sensei.errors import ReviewSenseiError
 
 from .autofix_enrollment import clock
 from .autofix_publisher_control import load_publisher, publication_ready
+
+_HISTORY_ERRORS = (OSError, ValueError, KeyError, TypeError, ReviewSenseiError)
+
+
+def _history(path: Path, owner: PublisherEnrollment) -> Document:
+    try:
+        return private.reopen(path, owner.proposal_key)
+    except _HISTORY_ERRORS:
+        refuse("publisher_history_changed")
 
 
 @dataclass(frozen=True, repr=False)
@@ -53,10 +64,7 @@ class Attempt:
 
     def check_dispatch(self, owner: PublisherEnrollment) -> None:
         for marker in self.witnesses:
-            if (
-                private.exists(marker)
-                and private.reopen(marker, owner.proposal_key) != self.claim()
-            ):
+            if private.exists(marker) and _history(marker, owner) != self.claim():
                 refuse("publisher_history_changed")
 
     def persist(self, owner: PublisherEnrollment) -> None:
@@ -103,9 +111,7 @@ class Attempt:
                     private.record(candidate, owner.proposal_key, self.claim())
                     os.link(candidate, witness, follow_symlinks=False)
                 private.sync_directory(self.root)
-            if canonical(private.reopen(witness, owner.proposal_key)) != canonical(
-                self.claim()
-            ):
+            if canonical(_history(witness, owner)) != canonical(self.claim()):
                 refuse("publisher_history_changed")
             staged.rename(self.folder)
             private.sync_directory(self.root)
@@ -117,7 +123,7 @@ class Attempt:
         path = self.folder / "first-observation.json"
         if not private.exists(path):
             return None
-        saved = private.reopen(path, owner.proposal_key)
+        saved = _history(path, owner)
         if (
             set(saved) != {"claim", "state", "reason"}
             or saved["claim"] != self.claim()
@@ -125,6 +131,21 @@ class Attempt:
         ):
             refuse("publisher_history_changed")
         return {"state": saved["state"], "reason": saved["reason"]}
+
+    def confirmed(self, owner: PublisherEnrollment) -> Document | None:
+        """A saved result binds the entire original observation, not today's PR head."""
+        path = self.folder / "result.json"
+        if not private.exists(path):
+            return None
+        try:
+            data = validate_publication_result(
+                _history(path, owner), owner, self.authorization, clock()
+            )
+            if data["status"] != "confirmed":
+                refuse("publisher_history_changed")
+            return data
+        except _HISTORY_ERRORS:
+            refuse("publisher_history_changed")
 
     def report(self, *, data: Document | None, recovered: bool) -> Document:
         auth = self.authorization["body"]
@@ -197,10 +218,18 @@ def _stored(root: Path, owner: PublisherEnrollment) -> Attempt:
             parse_document(private.read(folder / "authorization.json")),
             claim["trigger"],
         )
-        if canonical(claim) != canonical(attempt.claim()):
+        auth = attempt.authorization["body"]
+        if (
+            canonical(claim) != canonical(attempt.claim())
+            or type(auth) is not dict
+            or type(attempt.trigger) is not str
+            or auth["proposal_digest"] != attempt.proposal["proposal_digest"]
+            or auth["expected_head_sha"]
+            != attempt.proposal["body"]["request"]["head_sha"]
+        ):
             refuse("publisher_history_changed")
         return attempt
-    except (OSError, ValueError, KeyError, TypeError):
+    except _HISTORY_ERRORS:
         refuse("publisher_history_changed")
 
 
@@ -276,6 +305,7 @@ def publish(
         for marker in attempt.witnesses:
             private.record(marker, owner.proposal_key, attempt.claim())
     first = attempt.first_observation(owner)
+    previous = attempt.confirmed(owner)
     data = invoke(
         enrollment=owner,
         proposal=attempt.proposal,
@@ -284,11 +314,14 @@ def publish(
         now=clock(),
     )
     saved = attempt.folder / "result.json"
-    if private.exists(saved):
-        # The branch may advance after a commit. The receipt may never change.
-        old = private.reopen(saved, owner.proposal_key)
-        if canonical(old["receipt"]) != canonical(data["receipt"]):
+    if previous is not None:
+        # Recheck the private record after the read. Only the fresh head may move.
+        if canonical(_history(saved, owner)) != canonical(previous):
+            refuse("publisher_history_changed")
+        if canonical(previous["receipt"]) != canonical(data["receipt"]):
             refuse("publisher_receipt_mismatch")
+    elif private.exists(saved):
+        refuse("publisher_history_changed")
     elif data["status"] == "confirmed":
         private.record(saved, owner.proposal_key, data)
     elif first is None:

@@ -82,6 +82,12 @@ the exact authorization and ask the publisher operator to reconcile the
 registration. Never submit another proposal to replace a missing response.
 After a send might have occurred, use only the original readback operation.
 
+An explicitly disabled control reports `autofix_publisher_control_disabled`
+on admission. A failed control check reports `autofix_publisher_control_unavailable`
+without identifying a file or key. Check the inventory and installation with
+the independent owner. Neither result permits a new write. For an operation
+already sent, reconcile with the original reader.
+
 To stop new work, disable the publisher control and revoke the independent
 publisher grant. Preserve the original `enrollment.json`, launcher and Code
 wheel, role keys, private State and receipts. A read-only load always disables

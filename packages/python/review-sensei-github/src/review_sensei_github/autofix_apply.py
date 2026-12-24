@@ -79,6 +79,8 @@ def apply_locked(
             pr=f"{s.repository}#{s.pull_request}", head=s.head_sha, label=s.finding_id
         )
     )
+    # Supplying the exact digest selects inspection. A lost phase, patch or
+    # sealed preview must stop here, before a new authorization can be issued.
     result = preview(session, expected=expected)
     if result.proposal is None or result.previewed_at is None:
         refuse("unverified_proposal")
@@ -141,16 +143,30 @@ def publication_summary(
     from .v6_autofix_ingress import _safe_result
 
     status = report["state"]
+    reason = report["reason"]
+    observed = report["observed_head_sha"]
+    if status == "confirmed":
+        if reason is not None and (
+            reason != "autofix_head_unavailable" or observed is not None
+        ):
+            refuse("publisher_unresolved")
+    elif reason == "autofix_publisher_not_ready":
+        if status != "held" or observed is not None:
+            refuse("publisher_unresolved")
+    elif not valid_nonconfirmation(status, reason) or (
+        status == "refused" and observed is not None
+    ):
+        refuse("publisher_unresolved")
     result = HostedAutofixResult(
         state=status,
         head_sha=report["expected_head_sha"],
         proposal_digest=report["proposal_digest"],
         commit_sha=report["commit_sha"],
         receipt_digest=report["receipt_digest"],
-        observed_head_sha=report["observed_head_sha"],
+        observed_head_sha=observed,
         reason=(
             "publisher_not_ready"
-            if report["reason"] == "autofix_publisher_not_ready"
+            if reason == "autofix_publisher_not_ready"
             else "fresh_gates_pending"
             if status == "confirmed" and report["current"]
             else "head_unconfirmed"
@@ -179,22 +195,10 @@ def publication_view(report: Document, *, expected: str, head: str) -> Document:
     summary = publication_summary(report, expected=expected, head=head)
     confirmed = summary.state == "confirmed"
     current = confirmed and summary.commit_sha == summary.observed_head_sha
-    reason = report["reason"]
-    if confirmed:
-        if reason is not None and (
-            reason != "autofix_head_unavailable"
-            or summary.observed_head_sha is not None
-        ):
-            refuse("publisher_unresolved")
-    elif summary.reason == "publisher_not_ready":
-        if summary.state != "held" or summary.observed_head_sha is not None:
-            refuse("publisher_unresolved")
-    elif not valid_nonconfirmation(summary.state, reason):
-        refuse("publisher_unresolved")
     view = {
         "schema": "sensei.autofix-publication-observation/1",
         "state": summary.state,
-        "reason": reason,
+        "reason": report["reason"],
         "expected_head_sha": summary.head_sha,
         "observed_head_sha": summary.observed_head_sha,
         "proposal_digest": summary.proposal_digest,
