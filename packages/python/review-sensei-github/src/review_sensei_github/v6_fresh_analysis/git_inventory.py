@@ -1313,25 +1313,9 @@ def materialize_v6_reassessment_diffs(
         clock=clock,
         wanted_paths=wanted,
     )
-    for path in sorted(wanted):
-        if path in compare_diff_records_by_path:
-            continue
-        entry = compare_files_by_path.get(path)
-        if entry is None:
-            continue
-        raw_patch = entry.get("patch")
-        if not isinstance(raw_patch, str) or not raw_patch.strip():
-            continue
-        try:
-            parsed_entry = analyze_materialized_file_diff(
-                _format_compare_file_diff(entry)
-            )
-        except ReviewInputError:
-            continue
-        rec = parsed_entry.file_records[0]
-        key = rec.canonical_path or rec.old_path or ""
-        if key == path:
-            compare_diff_records_by_path[path] = rec
+    # Keep the same rendering selection as fresh review. A missing or unusable
+    # v3.diff record must use the shared authoritative blob fallback, not a
+    # reassessment-only JSON patch that can select different repeated-line anchors.
     diffs, _ = _build_authoritative_inventory_and_diffs(
         read_client=read_client,
         owner=owner,

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -51,46 +50,38 @@ _REAL_GIT_HUNK_ID = "orders.py#h1:1,4+1,4:37fdda6ebbdbb911"
 _DIFFLIB_HUNK_ID = "orders.py#h1:1,4+1,4:bce71da91ef795d8"
 
 
-def _real_git_diff(base_files: Mapping[str, str], head_files: Mapping[str, str]) -> str:
-    """Generate authentic unified diff text using the local git CLI."""
-
-    with TemporaryDirectory() as td:
-        root = Path(td)
-        subprocess.run(["git", "init", "-q", str(root)], check=True)
-        for rel, content in base_files.items():
-            target = root / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
-        subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
-        subprocess.run(
-            [
-                "git",
-                "-C",
-                str(root),
-                "-c",
-                "user.name=fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "commit",
-                "-q",
-                "-m",
-                "base",
-            ],
-            check=True,
-        )
-        for rel in set(base_files) - set(head_files):
-            (root / rel).unlink()
-        for rel, content in head_files.items():
-            target = root / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
-        proc = subprocess.run(
-            ["git", "-C", str(root), "diff", "--no-color"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        return proc.stdout
+# Captured from real Git diff output for the exact synthetic base/head texts
+# above (and unrelated.py: a = 1 -> a = 2). Keep the recorded Git rendering
+# as an independent anchor oracle even in compatibility lanes without git on PATH.
+_GIT_DIFF = """diff --git a/control.py b/control.py
+index f9b380a..eab52f7 100644
+--- a/control.py
++++ b/control.py
+@@ -1,4 +1,4 @@
+ def compute():
+     first_value = 1
+-    second_value = 2
++    second_value = 3
+     return first_value + second_value
+diff --git a/orders.py b/orders.py
+index e895969..24f7720 100644
+--- a/orders.py
++++ b/orders.py
+@@ -1,4 +1,4 @@
+ def process_order():
+-    record()
+     save()
+     record()
++    save()
+"""
+_UNRELATED_GIT_DIFF = """diff --git a/unrelated.py b/unrelated.py
+index 1337a53..e7cabca 100644
+--- a/unrelated.py
++++ b/unrelated.py
+@@ -1 +1 @@
+-a = 1
++a = 2
+"""
 
 
 def _compare_file_entries(full_diff: str) -> list[dict[str, Any]]:
@@ -209,7 +200,7 @@ class V6ReassessmentDiffAnchorTests(_EdgeEvidenceHarness):
             "orders.py": _ORDERS_HEAD,
             "control.py": _CONTROL_HEAD,
         }
-        full_diff = _real_git_diff(self.reassessment_base, self.reassessment_head)
+        full_diff = _GIT_DIFF
         self.files = _compare_file_entries(full_diff)
         compare_calls = self._configure_compare_diff(
             v3_diff_response=(200, {}, full_diff)
@@ -451,7 +442,24 @@ class V6ReassessmentDiffAnchorTests(_EdgeEvidenceHarness):
         self.assertEqual(len(receipts), 1)
         self.assertEqual(receipts[0]["assessments"][0]["disposition"], "addressed")
 
-    def test_compare_json_patch_fallback_matches_when_v3_diff_unavailable_or_incomplete(
+    def _fresh_records(self) -> dict[str, str]:
+        with TemporaryDirectory() as policy_dir:
+            fresh = prepare_v6_fresh_analysis_context(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                workflow_token_transport=self._build_transport(),
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                policy_root=Path(policy_dir),
+            )
+        return {
+            str(rec.canonical_path): rec.text
+            for batch in fresh.planned_batches
+            for rec in analyze_diff(batch.diff_text).file_records
+        }
+
+    def test_compare_fallback_matches_fresh_review_for_missing_v3_or_patch(
         self,
     ) -> None:
         self.reassessment_base = {
@@ -464,33 +472,45 @@ class V6ReassessmentDiffAnchorTests(_EdgeEvidenceHarness):
             "control.py": _CONTROL_HEAD,
             "unrelated.py": "a = 2\n",
         }
-        full_diff = _real_git_diff(self.reassessment_base, self.reassessment_head)
-        all_entries = _compare_file_entries(full_diff)
-
-        # Case A: v3.diff returns 406 (unavailable); Compare JSON files[].patch is complete.
-        self.files = all_entries
-        self._configure_compare_diff(
-            v3_diff_response=(406, {}, {"message": "Not Acceptable"})
+        all_entries = _compare_file_entries(_GIT_DIFF + _UNRELATED_GIT_DIFF)
+        cases = (
+            ("unavailable", None, (406, {}, {"message": "Not Acceptable"}), True),
+            ("missing_unrelated_patch", "unrelated.py", None, False),
+            ("missing_pending_patch", "orders.py", None, False),
+            # A successful partial v3.diff response omits the pending orders path.
+            (
+                "partial_v3",
+                None,
+                (200, {}, _GIT_DIFF.split("diff --git a/orders.py")[0]),
+                True,
+            ),
         )
-        diffs_a = self._materialize(("orders.py", "control.py"))
-        _assert_orders_git_anchors(self, diffs_a["orders.py"])
-        _assert_control_anchors(self, diffs_a["control.py"])
-
-        # Case B: unrelated file has patch=None (compare_files_complete=False),
-        # so v3.diff is NOT requested, yet pending orders.py still uses its Compare patch.
-        self.files = [
-            {**entry, "patch": None} if entry["filename"] == "unrelated.py" else entry
-            for entry in all_entries
-        ]
-        calls_b = self._configure_compare_diff(
-            v3_diff_response=(500, {}, {"message": "Should not be called"})
-        )
-        diffs_b = self._materialize(("orders.py", "control.py"))
-        self.assertFalse(
-            any(h.get("Accept") == "application/vnd.github.v3.diff" for _, h in calls_b)
-        )
-        _assert_orders_git_anchors(self, diffs_b["orders.py"])
-        _assert_control_anchors(self, diffs_b["control.py"])
+        for label, missing, response, expect_v3 in cases:
+            with self.subTest(case=label):
+                self.files = [
+                    {**entry, "patch": None} if entry["filename"] == missing else entry
+                    for entry in all_entries
+                ]
+                calls = self._configure_compare_diff(v3_diff_response=response)
+                fresh = self._fresh_records()
+                diffs = self._materialize(("orders.py", "control.py"))
+                self.assertEqual(
+                    diffs, {path: fresh[path] for path in ("orders.py", "control.py")}
+                )
+                self.assertEqual(
+                    self._materialize(("orders.py",)), {"orders.py": fresh["orders.py"]}
+                )
+                self.assertEqual(
+                    any(
+                        h.get("Accept") == "application/vnd.github.v3.diff"
+                        for _, h in calls
+                    ),
+                    expect_v3,
+                )
+                self.assertEqual(
+                    _hunk_id_for(diffs["orders.py"], "orders.py"), _DIFFLIB_HUNK_ID
+                )
+                _assert_control_anchors(self, diffs["control.py"])
 
     def test_tampered_or_truncated_compare_patch_falls_back_to_authoritative_blobs(
         self,
@@ -503,7 +523,7 @@ class V6ReassessmentDiffAnchorTests(_EdgeEvidenceHarness):
             "orders.py": _ORDERS_HEAD,
             "control.py": _CONTROL_HEAD,
         }
-        full_diff = _real_git_diff(self.reassessment_base, self.reassessment_head)
+        full_diff = _GIT_DIFF
         real_entries = _compare_file_entries(full_diff)
 
         cases = (
