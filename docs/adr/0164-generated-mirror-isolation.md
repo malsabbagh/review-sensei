@@ -19,8 +19,9 @@ attestation can be issued for pull-request data.
 
 The CLI reads mirror rules from the tracked configuration at the policy
 commit. The hosted planner transfers its resolved policy commit to the review
-job, which reads the mirror rules from that commit. A read-only mount contains
-the tracked policy tree, including the
+job, which reads the mirror rules from that commit. A policy tree matching the
+PR head tree is ineligible. A read-only mount contains the tracked policy tree,
+including the
 declared entrypoint and its repository dependencies. The pinned runtime starts
 the entrypoint from that mount with the snapshot's declared canonical inputs
 in a disposable working directory. The reviewer compares fresh output against

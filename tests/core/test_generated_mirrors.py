@@ -399,14 +399,16 @@ class GeneratedMirrorVerifierTests(unittest.TestCase):
     def setUp(self) -> None:
         _use_fixture_sandbox(self)
 
-    def _build_fixture_repo(self, root: Path) -> tuple[str, str, str]:
+    def _build_fixture_repo(
+        self, root: Path, *, generator: str = GENERATOR_SCRIPT
+    ) -> tuple[str, str, str]:
         _init_repo(root)
         initial_mirror = json.dumps({"entries": ["step 1"]}, sort_keys=True) + "\n"
         ancestor_sha = _commit_files(
             root,
             {
                 "docs/operations.md": "step 1\n",
-                "scripts/build_guides.py": GENERATOR_SCRIPT,
+                "scripts/build_guides.py": generator,
                 "resources/docs/guides.json": initial_mirror,
             },
             "initial",
@@ -893,6 +895,53 @@ class GeneratedMirrorVerifierTests(unittest.TestCase):
             sandbox.assert_not_called()
             self.assertFalse(attestation.verified)
             self.assertEqual(attestation.reason, "trusted-generator-unavailable")
+
+    def test_review_head_tree_cannot_supply_the_generator(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _, base_sha, head_sha = self._build_fixture_repo(repo)
+            _git(repo, "checkout", "--detach", head_sha)
+            _git(repo, "commit", "--allow-empty", "-m", "different commit, same tree")
+            matching_tree_commit = _git(repo, "rev-parse", "HEAD")
+            self.assertNotEqual(matching_tree_commit, head_sha)
+            for policy_commit in (head_sha, matching_tree_commit):
+                with (
+                    self.subTest(policy_commit=policy_commit),
+                    patch(
+                        "review_sensei.generated_mirrors.run_mirror_generator"
+                    ) as sandbox,
+                ):
+                    (attestation,) = verify_generated_mirrors(
+                        repo,
+                        rules=(_sample_rule(),),
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        policy_commit=policy_commit,
+                        changed_paths=("resources/docs/guides.json",),
+                    )
+                    sandbox.assert_not_called()
+                    self.assertFalse(attestation.verified)
+                    self.assertEqual(attestation.reason, "untrusted-policy-revision")
+
+    def test_matching_output_from_a_failed_generator_cannot_attest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            generator = GENERATOR_SCRIPT + "\nraise SystemExit(1)\n"
+            _, base_sha, head_sha = self._build_fixture_repo(repo, generator=generator)
+            (attestation,) = verify_generated_mirrors(
+                repo,
+                rules=(_sample_rule(),),
+                base_sha=base_sha,
+                head_sha=head_sha,
+                policy_commit=base_sha,
+                changed_paths=("resources/docs/guides.json",),
+            )
+            self.assertFalse(attestation.verified)
+            self.assertEqual(len(attestation.snapshots), 3)
+            for snapshot in attestation.snapshots:
+                self.assertFalse(snapshot.verified)
+                self.assertEqual(snapshot.reason, "generator-failed")
+                self.assertEqual(snapshot.mirror_digests, ())
 
     def test_missing_sandbox_holds_every_snapshot(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

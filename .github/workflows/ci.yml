@@ -476,7 +476,15 @@ jobs:
         if: matrix.target == 'linux-x64-gnu'
         env:
           REVIEWSENSEI_TEST_MIRROR_SANDBOX: "1"
-        run: python -m unittest tests.core.test_generated_mirrors
+        run: |
+          image="$(python -c 'from review_sensei.mirror_sandbox import MIRROR_SANDBOX_IMAGE; print(MIRROR_SANDBOX_IMAGE)')"
+          fallback="docker.io/library/${image#public.ecr.aws/docker/library/}"
+          if ! docker --host unix:///var/run/docker.sock image inspect "$image" >/dev/null 2>&1 &&
+             ! docker --host unix:///var/run/docker.sock image inspect "$fallback" >/dev/null 2>&1; then
+            echo '::error::The native build did not cache the pinned mirror sandbox image.'
+            exit 1
+          fi
+          python -m unittest tests.core.test_generated_mirrors
 
       - name: Archive exact Linux native candidate
         run: python scripts/qualify_candidate_artifacts.py archive --target "${{ matrix.target }}" --input "dist/standalone/${{ matrix.target }}/review-sensei" --output "dist/candidate-native/${{ matrix.target }}" --source-sha "${{ github.sha }}"

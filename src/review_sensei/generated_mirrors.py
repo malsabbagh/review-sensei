@@ -120,6 +120,7 @@ def _git_command(
     *,
     env: Mapping[str, str] | None = None,
     input_bytes: bytes | None = None,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     # Synthetic merge objects live in the disposable Git repository.
     run_env = os.environ.copy() if env is None else dict(env)
@@ -136,6 +137,7 @@ def _git_command(
         capture_output=True,
         env=run_env,
         input=input_bytes,
+        timeout=timeout,
         check=False,
     )
 
@@ -398,7 +400,7 @@ def _verify_snapshot(
     git_env: Mapping[str, str] | None = None,
 ) -> SnapshotMirrorVerification:
     # `git_env` must be `merge_env` when inspecting the synthetic `merge` tree
-    # so ls-tree, archive, and cat-file can read its ephemeral tree/blob OIDs.
+    # so ls-tree and cat-file can read its ephemeral tree/blob OIDs.
     entries, inspect_error = _inspect_tree_entries(repo_root, tree_oid, env=git_env)
     if inspect_error is not None or entries is None:
         return SnapshotMirrorVerification(
@@ -421,6 +423,8 @@ def _verify_snapshot(
         outer = Path(tmp_root)
         work_dir = outer / "work"
         work_dir.mkdir(parents=True, exist_ok=True)
+        # Each snapshot starts with canonical inputs only. Expected mirror
+        # files stay in Git until fresh outputs are ready for comparison.
         extract_error = _stage_tree_files(
             repo_root,
             work_dir,
@@ -588,7 +592,9 @@ def verify_generated_mirrors(
     head_tree = _resolve_tree_oid(root_path, head_sha)
     policy_tree = _trusted_policy_tree(root_path, policy_commit)
     policy_entries, _ = (
-        _inspect_tree_entries(root_path, policy_tree) if policy_tree else (None, None)
+        _inspect_tree_entries(root_path, policy_tree)
+        if policy_tree and policy_tree != head_tree
+        else (None, None)
     )
     objects_dir = _git_objects_directory(root_path)
 
@@ -607,6 +613,8 @@ def verify_generated_mirrors(
                 reason = "untrusted-generator-change"
             elif not base_tree or not head_tree or objects_dir is None:
                 reason = "snapshot-unavailable"
+            elif policy_tree == head_tree:
+                reason = "untrusted-policy-revision"
             elif policy_tree is None or policy_entries is None:
                 reason = "trusted-generator-unavailable"
             else:
@@ -616,22 +624,33 @@ def verify_generated_mirrors(
                     )
                     merge_tree = ""
                     if merge_env is not None:
-                        merge_proc = _git_command(
-                            root_path,
-                            ("merge-tree", "--write-tree", "--", base_sha, head_sha),
-                            env=merge_env,
-                        )
-                        candidate = merge_proc.stdout.split(b"\n", 1)[0].decode(
-                            "ascii", errors="replace"
-                        )
-                        if merge_proc.returncode == 0 and _GIT_OBJECT_ID.fullmatch(
-                            candidate
-                        ):
-                            merge_tree = candidate
-                        elif merge_proc.returncode == 1:
-                            merge_failure = "merge-conflict"
+                        try:
+                            merge_proc = _git_command(
+                                root_path,
+                                (
+                                    "merge-tree",
+                                    "--write-tree",
+                                    "--",
+                                    base_sha,
+                                    head_sha,
+                                ),
+                                env=merge_env,
+                                timeout=30,
+                            )
+                        except subprocess.TimeoutExpired:
+                            merge_failure = "merge-tree-timeout"
                         else:
-                            merge_failure = "merge-tree-unavailable"
+                            candidate = merge_proc.stdout.split(b"\n", 1)[0].decode(
+                                "ascii", errors="replace"
+                            )
+                            if merge_proc.returncode == 0 and _GIT_OBJECT_ID.fullmatch(
+                                candidate
+                            ):
+                                merge_tree = candidate
+                            elif merge_proc.returncode == 1:
+                                merge_failure = "merge-conflict"
+                            else:
+                                merge_failure = "merge-tree-unavailable"
                 if merge_tree and merge_env is not None:
                     snapshots, reason = _verify_rule(
                         root_path,
