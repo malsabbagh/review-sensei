@@ -389,11 +389,12 @@ def _wait_for_pushed_head(
     """Only PR metadata can lag. Never retry a push or accept a moved ref."""
     ref = f"refs/heads/{branch}"
     deadline = time.monotonic() + 30
+    timeout_message = "timed out waiting for the pushed canary PR head"
 
     def remaining() -> float:
         seconds = deadline - time.monotonic()
         if seconds <= 0:
-            raise CanaryDriveError("timed out waiting for the pushed canary PR head")
+            raise CanaryDriveError(timeout_message)
         return seconds
 
     def verify_remote() -> None:
@@ -410,8 +411,7 @@ def _wait_for_pushed_head(
         if advertised != f"{new_head}\t{ref}":
             raise CanaryDriveError("canary remote branch changed after push")
 
-    while True:
-        verify_remote()
+    def read_head() -> str:
         pr = canary.api(f"pulls/{pr_number}", timeout=remaining())
         try:
             current = canary.ready_pr_head(pr)
@@ -424,10 +424,18 @@ def _wait_for_pushed_head(
             or observed_branch != branch
         ):
             raise CanaryDriveError("canary PR identity changed after push")
-        if current not in (old_head, new_head):
-            raise CanaryDriveError("canary PR head changed after push")
-        # A racing update can invalidate even a matching PR response.
-        verify_remote()
+        return current
+
+    while True:
+        try:
+            verify_remote()
+            current = read_head()
+            if current not in (old_head, new_head):
+                raise CanaryDriveError("canary PR head changed after push")
+            # A racing update can invalidate even a matching PR response.
+            verify_remote()
+        except subprocess.TimeoutExpired:
+            raise CanaryDriveError(timeout_message) from None
         budget = remaining()
         if current == new_head:
             return

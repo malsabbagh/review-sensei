@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import call, patch
@@ -307,7 +308,11 @@ class DriveCanaryTests(unittest.TestCase):
             "uppercase",
             "short",
             "moved",
+            "advanced",
             "wrong-ref",
+            "git_timeout",
+            "api_timeout",
+            "final_timeout",
             "late",
             "slow",
             "expired",
@@ -342,6 +347,12 @@ class DriveCanaryTests(unittest.TestCase):
                 clock[0] += 24
             if change == "moved" and len(refs) == 2:
                 return f"{CLEAN_OLD}\t{ref}"
+            if change == "advanced" and len(refs) == 2:
+                return f"{'f' * 40}\t{ref}"
+            if change == "git_timeout" or (
+                change == "final_timeout" and len(refs) == 2
+            ):
+                raise subprocess.TimeoutExpired("git", kwargs["timeout"])
             if change == "wrong-ref":
                 return f"{expected}\t{ref}-other"
             return f"{expected}\t{ref}"
@@ -350,6 +361,8 @@ class DriveCanaryTests(unittest.TestCase):
             self.assertEqual(path, "pulls/4")
             reads.append(path)
             timeouts.append(kwargs["timeout"])
+            if change == "api_timeout":
+                raise subprocess.TimeoutExpired("gh", kwargs["timeout"])
             old = change == "timeout" or (
                 change in ("ready", "moved") and len(reads) == 1
             )
@@ -414,19 +427,24 @@ class DriveCanaryTests(unittest.TestCase):
                 self.assertEqual(clock[0], 30)
                 self.assertEqual(len(reads), 30)
             else:
-                if change in ("moved", "wrong-ref"):
-                    reason = "remote branch changed"
+                if change in ("moved", "advanced", "wrong-ref"):
+                    reason = "^canary remote branch changed after push$"
                 elif change in ("branch", "number"):
                     reason = "PR identity changed"
                 elif change == "other":
                     reason = "PR head changed"
-                elif change == "late":
-                    reason = "timed out"
+                elif change == "late" or change.endswith("_timeout"):
+                    reason = "^timed out waiting for the pushed canary PR head$"
                 else:
                     reason = "invalid canary PR"
                 with self.assertRaisesRegex(driver.CanaryDriveError, reason):
                     driver._wait_for_pushed_head(*args)
-                self.assertLessEqual(len(reads), 1)
+                if change in ("wrong-ref", "git_timeout"):
+                    self.assertEqual((len(refs), len(reads)), (1, 0))
+                elif change in ("moved", "advanced", "final_timeout"):
+                    self.assertEqual((len(refs), len(reads)), (2, 1))
+                else:
+                    self.assertEqual((len(refs), len(reads)), (1, 1))
                 self.assertEqual(sleeps, [])
 
     def test_lag_on_either_fixture_never_repeats_a_push(self):
@@ -505,23 +523,24 @@ class DriveCanaryTests(unittest.TestCase):
         remote = {}
         clock = [0.0]
         seen = set()
+        observations = []
 
         def read(path, **kwargs):
+            response = deepcopy(pr_data[path])
             if path in ("pulls/4", "pulls/5"):
-                branch = "refs/heads/" + pr_data[path]["head"]["ref"]
+                branch = "refs/heads/" + response["head"]["ref"]
                 if branch in remote:
-                    if outcome == "stuck" or (outcome == "lag" and path not in seen):
-                        seen.add(path)
-                        return pr_data[path]
                     if (outcome == "changed" and path == "pulls/4") or (
                         outcome == "required_changed" and path == "pulls/5"
                     ):
-                        observed = "d" * 40
-                    else:
-                        observed = "b" * 40 if path == "pulls/4" else "c" * 40
-                    pr_data[path]["head"]["sha"] = observed
+                        response["head"]["sha"] = "d" * 40
+                    elif outcome != "stuck" and (outcome != "lag" or path in seen):
+                        response["head"]["sha"] = (
+                            "b" * 40 if path == "pulls/4" else "c" * 40
+                        )
+                    observations.append((path, response["head"]["sha"]))
                     seen.add(path)
-            return pr_data[path]
+            return response
 
         def sleep(seconds):
             clock[0] += seconds
@@ -555,7 +574,7 @@ class DriveCanaryTests(unittest.TestCase):
                 value = CLEAN_OLD if outcome == "remote_moved" else remote[ref]
                 return subprocess.CompletedProcess(args, 0, f"{value}\t{ref}\n", "")
             if "PUT" in args:
-                self.assertEqual(pr_data["pulls/4"]["head"]["sha"], "b" * 40)
+                self.assertEqual(observations[-1], ("pulls/4", "b" * 40))
                 self.assertEqual(kwargs["env"]["GH_TOKEN"], "canary-tok")
                 dismissals.append(args)
                 events.append(f"dismiss:{args[args.index('PUT') + 1]}")
@@ -613,6 +632,8 @@ class DriveCanaryTests(unittest.TestCase):
                 with self.assertRaises(expected) as raised:
                     driver.refresh_canary_repo(**kwargs)
                 if outcome in ("changed", "required_changed"):
+                    changed = "pulls/5" if outcome == "required_changed" else "pulls/4"
+                    self.assertEqual(observations[-1], (changed, "d" * 40))
                     self.assertEqual(
                         str(raised.exception), "canary PR head changed after push"
                     )
@@ -661,6 +682,16 @@ class DriveCanaryTests(unittest.TestCase):
                 result = driver.refresh_canary_repo(**kwargs)
 
         self.assertEqual(seen, {"pulls/4", "pulls/5"})
+        if outcome == "lag":
+            self.assertEqual(
+                observations,
+                [
+                    ("pulls/4", CLEAN_OLD),
+                    ("pulls/4", "b" * 40),
+                    ("pulls/5", REQ_OLD),
+                    ("pulls/5", "c" * 40),
+                ],
+            )
         self.assertEqual(clock[0], 2 if outcome == "lag" else 0)
         self.assertEqual(result["main_sha"], "a" * 40)
         self.assertEqual(result["clean_head"], "b" * 40)
