@@ -293,6 +293,7 @@ def _build_initial_result_loader(
                 visibility=config.visibility,
                 granted_scopes=config.granted_scopes,
                 policy_root=config.policy_root,
+                policy_commit=config.policy_commit,
                 provider=config.provider,
                 model=config.model,
                 provider_base_url=config.provider_base_url,
@@ -355,6 +356,7 @@ def _build_fresh_analysis_context_loader(
             visibility=config.visibility,
             granted_scopes=config.granted_scopes,
             policy_root=config.policy_root,
+            policy_commit=config.policy_commit,
             provider=config.provider,
             model=config.model,
             provider_base_url=config.provider_base_url,
@@ -618,6 +620,7 @@ class V6PilotRunConfig:
     source_comment_id: int | None = None
     source_kind: str | None = None
     review_remaining: bool = False
+    policy_commit: str | None = None
 
 
 def _historical_remaining_dispositions(
@@ -4620,6 +4623,7 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
             and operation.operation == "review"
         ),
         policy_root=options.policy_root,
+        policy_commit=os.environ.get("V6_EXPECTED_POLICY_COMMIT"),
         provider=options.provider,
         model=options.model,
         provider_base_url=options.provider_base_url,

@@ -425,6 +425,12 @@ Reference: [ADR 0136](adr/0136-event-routing-convergence-and-queue-boundaries.md
 
 src/review_sensei/workflow.py owns portable manual GitHub Actions. Before git it validates untrusted base_ref/head_ref/head_repository/review_sensei_version/diff limits. It fetches explicit refs with list argv, resolves verified base/head commit OIDs, checks merge base and writes bounded triple-dot diffs without head checkout/execution. Installed `review-sensei prepare-diff` exposes it without consumer Code Sensei source.
 
+Generated-mirror verification pins the generator and its repository dependencies
+to the trusted policy commit. A local, digest-pinned Linux container receives
+declared canonical data and generates fresh scratch outputs for the base, head
+and synthetic merge. A missing prerequisite withholds the attestation and
+leaves the files in ordinary review. See [ADR 0164](adr/0164-generated-mirror-isolation.md).
+
 The generated caller is a read-only bootstrap, granting only `contents: read`, `pull-requests: read`, `issues: read` and `id-token: write`. It routes only on event shape and sends event context to the configured public reusable tag. Backend, model, endpoint, credential reference, runner and GitHub policy come only from its resolved trusted configuration commit, never caller inputs. The reusable workflow resolves one plan from the package, then runs the backend on the runner kind that plan requires: cloud backends on GitHub-hosted compute, local backends on the operator's self-hosted runner (labelled ollama in the example), which must have Ollama and the selected model provisioned before dispatch. Provider egress is explicit
 opt-in through the canonical `inference.backend` field (or the optional
 `REVIEWSENSEI_PROVIDER` Actions variable); the local backend uses

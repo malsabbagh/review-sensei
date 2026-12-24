@@ -317,6 +317,7 @@ class V6SetupContractTests(unittest.TestCase):
                 context.setdefault(f"${{{{ inputs.{name} }}}}", spec.get("default", ""))
             context["${{ job.workflow_sha }}"] = revision
             context["${{ needs.plan.outputs.head }}"] = plan["head_sha"]
+            context["${{ needs.plan.outputs.policy }}"] = revision
             args_env = {
                 **env,
                 **{
@@ -325,6 +326,7 @@ class V6SetupContractTests(unittest.TestCase):
                     if value in context
                 },
             }
+            self.assertEqual(args_env["V6_EXPECTED_POLICY_COMMIT"], revision)
             args = re.search(r"(?ms)^args=\(\n(.*?)^\)$", run["run"])
             self.assertIsNotNone(args)
             invocation = [

@@ -766,6 +766,7 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
 
         from ..generated_mirrors import (
             VerifiedMirrorAttestation,
+            load_pinned_mirror_rules,
             verify_generated_mirrors,
         )
 
@@ -802,28 +803,19 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                 check=False,
             )
             if top.returncode == 0 and top.stdout.strip():
-                hosted_policy_cfg = getattr(
-                    getattr(
-                        getattr(
-                            getattr(hosted_hooks, "ledger", None),
-                            "caller",
-                            None,
-                        ),
-                        "accounting",
-                        None,
-                    ),
-                    "configuration",
-                    None,
-                )
-                mirror_policy_commit = (
-                    getattr(hosted_policy_cfg, "commit", None) or resolved_base_sha
-                )
+                mirror_root = Path(top.stdout.strip())
                 verified_mirrors = verify_generated_mirrors(
-                    Path(top.stdout.strip()),
-                    rules=work_configuration.advanced.generated_mirrors,
+                    mirror_root,
+                    rules=load_pinned_mirror_rules(
+                        mirror_root,
+                        Path(work_configuration.source),
+                        resolved_base_sha,
+                    )
+                    if work_configuration.source is not None
+                    else (),
                     base_sha=resolved_base_sha,
                     head_sha=resolved_head_sha,
-                    policy_commit=mirror_policy_commit,
+                    policy_commit=resolved_base_sha,
                     changed_paths=changed_paths,
                 )
 

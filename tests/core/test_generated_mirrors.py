@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from typing import Sequence
 from unittest.mock import patch
 
 from review_sensei.budgets import ReviewWorkBudgets
@@ -26,10 +27,10 @@ from review_sensei.errors import ReviewInputError
 from review_sensei.generated_mirrors import (
     SnapshotMirrorVerification,
     VerifiedMirrorAttestation,
-    _generator_subprocess_env,
-    _resolve_generator_command,
+    run_mirror_generator,
     verify_generated_mirrors,
 )
+from review_sensei.mirror_sandbox import sandbox_generator_command
 from review_sensei.models import ProviderRequest, ProviderResponse, ReviewRequest
 from review_sensei.outcomes import ResourceBudget
 from review_sensei.providers.base import ReviewProvider
@@ -123,6 +124,44 @@ def _sample_rule(
         generator_command=command or (sys.executable, "scripts/build_guides.py"),
         timeout_seconds=timeout_seconds,
     )
+
+
+def _run_fixture_generator(
+    command: Sequence[str], *, policy_dir: Path, work_dir: Path, timeout: int
+) -> str | None:
+    # Cross-platform unit tests execute only the suites' trusted fixture scripts.
+    # The CI sandbox lane exercises the same cases with the real container.
+    script = policy_dir / command[3].removeprefix("/generator/")
+    env = {
+        "PYTHONPATH": os.pathsep.join((str(script.parent), str(policy_dir))),
+        "PYTHONSAFEPATH": "1",
+        "PYTHONHASHSEED": "0",
+        "TZ": "UTC",
+    }
+    if os.name == "nt":
+        env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+    try:
+        result = subprocess.run(
+            [sys.executable, "-B", "-s", str(script), *command[4:]],
+            cwd=work_dir,
+            env=env,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return "generator-timeout"
+    return None if result.returncode == 0 else "generator-failed"
+
+
+def _use_fixture_sandbox(test: unittest.TestCase) -> None:
+    if os.environ.get("REVIEWSENSEI_TEST_MIRROR_SANDBOX") != "1":
+        test.enterContext(
+            patch(
+                "review_sensei.generated_mirrors.run_mirror_generator",
+                side_effect=_run_fixture_generator,
+            )
+        )
 
 
 class GeneratedMirrorConfigurationTests(unittest.TestCase):
@@ -357,14 +396,19 @@ advanced:
 
 
 class GeneratedMirrorVerifierTests(unittest.TestCase):
-    def _build_fixture_repo(self, root: Path) -> tuple[str, str, str]:
+    def setUp(self) -> None:
+        _use_fixture_sandbox(self)
+
+    def _build_fixture_repo(
+        self, root: Path, *, generator: str = GENERATOR_SCRIPT
+    ) -> tuple[str, str, str]:
         _init_repo(root)
         initial_mirror = json.dumps({"entries": ["step 1"]}, sort_keys=True) + "\n"
         ancestor_sha = _commit_files(
             root,
             {
                 "docs/operations.md": "step 1\n",
-                "scripts/build_guides.py": GENERATOR_SCRIPT,
+                "scripts/build_guides.py": generator,
                 "resources/docs/guides.json": initial_mirror,
             },
             "initial",
@@ -456,6 +500,72 @@ class GeneratedMirrorVerifierTests(unittest.TestCase):
             self.assertEqual(len(attestations), 1)
             self.assertFalse(attestations[0].verified)
             self.assertEqual(attestations[0].reason, "mirror-content-mismatch")
+
+    def test_dependency_and_entrypoint_come_from_the_policy_revision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _init_repo(repo)
+            base_sha = _commit_files(
+                repo,
+                {
+                    ".gitattributes": "scripts/formatter.py export-ignore\n",
+                    "docs/operations.md": "step 1\n",
+                    "scripts/build_guides.py": "import formatter\n",
+                    "scripts/formatter.py": GENERATOR_SCRIPT,
+                    "resources/docs/guides.json": '{"entries": ["step 1"]}\n',
+                },
+                "trusted generator and helper",
+            )
+            head_sha = _commit_files(
+                repo,
+                {
+                    "docs/operations.md": "step 2\n",
+                    "scripts/formatter.py": "# Removed helper implementation\n",
+                    "resources/docs/guides.json": '{"entries": ["step 2"]}\n',
+                },
+                "update data and helper",
+            )
+            runner = (
+                run_mirror_generator
+                if os.environ.get("REVIEWSENSEI_TEST_MIRROR_SANDBOX") == "1"
+                else _run_fixture_generator
+            )
+
+            def check_inputs(
+                command: Sequence[str],
+                *,
+                policy_dir: Path,
+                work_dir: Path,
+                timeout: int,
+            ) -> str | None:
+                self.assertEqual(
+                    (policy_dir / "scripts/formatter.py").read_text(encoding="utf-8"),
+                    GENERATOR_SCRIPT,
+                )
+                self.assertEqual(tuple(work_dir.iterdir()), (work_dir / "docs",))
+                self.assertEqual(command[3], "/generator/scripts/build_guides.py")
+                return runner(
+                    command, policy_dir=policy_dir, work_dir=work_dir, timeout=timeout
+                )
+
+            with patch(
+                "review_sensei.generated_mirrors.run_mirror_generator",
+                side_effect=check_inputs,
+            ) as sandbox:
+                attestations = verify_generated_mirrors(
+                    repo,
+                    rules=(_sample_rule(),),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    policy_commit=base_sha,
+                    changed_paths=(
+                        "docs/operations.md",
+                        "scripts/formatter.py",
+                        "resources/docs/guides.json",
+                    ),
+                )
+            self.assertTrue(attestations[0].verified, attestations[0])
+            self.assertEqual(sandbox.call_count, 3)
 
     def test_merge_snapshot_mismatch_fails_verification(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -559,7 +669,12 @@ class GeneratedMirrorVerifierTests(unittest.TestCase):
             )
             attestations = verify_generated_mirrors(
                 repo,
-                rules=(_sample_rule(),),
+                rules=(
+                    replace(
+                        _sample_rule(),
+                        canonical_sources=("docs/operations.md", "docs/extra.txt"),
+                    ),
+                ),
                 base_sha=main_base,
                 head_sha=pr_head,
                 policy_commit=main_base,
@@ -686,15 +801,12 @@ class GeneratedMirrorVerifierTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
             _, base_sha, _ = self._build_fixture_repo(repo)
-            marker = Path(tmp) / "pwned.txt"
-            _git(repo, "checkout", "-b", "evil-gen", base_sha)
-            evil_head = _commit_files(
+            _git(repo, "checkout", "-b", "changed-generator", base_sha)
+            head_sha = _commit_files(
                 repo,
                 {
-                    "scripts/build_guides.py": (
-                        f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran')\n"
-                        + GENERATOR_SCRIPT
-                    ),
+                    "scripts/build_guides.py": "# updated generator\n"
+                    + GENERATOR_SCRIPT,
                     "docs/operations.md": "step 1\nstep 2\n",
                     "resources/docs/guides.json": json.dumps(
                         {"entries": ["step 1", "step 2"]}, sort_keys=True
@@ -703,19 +815,22 @@ class GeneratedMirrorVerifierTests(unittest.TestCase):
                 },
                 "modify generator",
             )
-            attestations = verify_generated_mirrors(
-                repo,
-                rules=(_sample_rule(),),
-                base_sha=base_sha,
-                head_sha=evil_head,
-                policy_commit=base_sha,
-                changed_paths=(
-                    "docs/operations.md",
-                    "scripts/build_guides.py",
-                    "resources/docs/guides.json",
-                ),
-            )
-            self.assertFalse(marker.exists())
+            with patch(
+                "review_sensei.generated_mirrors.run_mirror_generator"
+            ) as sandbox:
+                attestations = verify_generated_mirrors(
+                    repo,
+                    rules=(_sample_rule(),),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    policy_commit=base_sha,
+                    changed_paths=(
+                        "docs/operations.md",
+                        "scripts/build_guides.py",
+                        "resources/docs/guides.json",
+                    ),
+                )
+            sandbox.assert_not_called()
             self.assertEqual(len(attestations), 1)
             self.assertFalse(attestations[0].verified)
             self.assertEqual(attestations[0].reason, "untrusted-generator-change")
@@ -762,8 +877,232 @@ class GeneratedMirrorVerifierTests(unittest.TestCase):
             )
             self.assertEqual(attestations, ())
 
+    def test_a_mutable_policy_ref_cannot_launch_generators(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _, base_sha, head_sha = self._build_fixture_repo(repo)
+            with patch(
+                "review_sensei.generated_mirrors.run_mirror_generator"
+            ) as sandbox:
+                (attestation,) = verify_generated_mirrors(
+                    repo,
+                    rules=(_sample_rule(),),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    policy_commit="HEAD",
+                    changed_paths=("resources/docs/guides.json",),
+                )
+            sandbox.assert_not_called()
+            self.assertFalse(attestation.verified)
+            self.assertEqual(attestation.reason, "trusted-generator-unavailable")
+
+    def test_review_head_tree_cannot_supply_the_generator(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _, base_sha, head_sha = self._build_fixture_repo(repo)
+            _git(repo, "checkout", "--detach", head_sha)
+            _git(repo, "commit", "--allow-empty", "-m", "different commit, same tree")
+            matching_tree_commit = _git(repo, "rev-parse", "HEAD")
+            self.assertNotEqual(matching_tree_commit, head_sha)
+            for policy_commit in (head_sha, matching_tree_commit):
+                with (
+                    self.subTest(policy_commit=policy_commit),
+                    patch(
+                        "review_sensei.generated_mirrors.run_mirror_generator"
+                    ) as sandbox,
+                ):
+                    (attestation,) = verify_generated_mirrors(
+                        repo,
+                        rules=(_sample_rule(),),
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        policy_commit=policy_commit,
+                        changed_paths=("resources/docs/guides.json",),
+                    )
+                    sandbox.assert_not_called()
+                    self.assertFalse(attestation.verified)
+                    self.assertEqual(attestation.reason, "untrusted-policy-revision")
+
+    def test_matching_output_from_a_failed_generator_cannot_attest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            generator = GENERATOR_SCRIPT + "\nraise SystemExit(1)\n"
+            _, base_sha, head_sha = self._build_fixture_repo(repo, generator=generator)
+            (attestation,) = verify_generated_mirrors(
+                repo,
+                rules=(_sample_rule(),),
+                base_sha=base_sha,
+                head_sha=head_sha,
+                policy_commit=base_sha,
+                changed_paths=("resources/docs/guides.json",),
+            )
+            self.assertFalse(attestation.verified)
+            self.assertEqual(len(attestation.snapshots), 3)
+            for snapshot in attestation.snapshots:
+                self.assertFalse(snapshot.verified)
+                self.assertEqual(snapshot.reason, "generator-failed")
+                self.assertEqual(snapshot.mirror_digests, ())
+
+    def test_missing_sandbox_holds_every_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _, base_sha, head_sha = self._build_fixture_repo(repo)
+            with (
+                patch(
+                    "review_sensei.generated_mirrors.run_mirror_generator",
+                    wraps=run_mirror_generator,
+                ),
+                patch(
+                    "review_sensei.mirror_sandbox._docker_endpoint", return_value=None
+                ),
+            ):
+                (attestation,) = verify_generated_mirrors(
+                    repo,
+                    rules=(_sample_rule(),),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    policy_commit=base_sha,
+                    changed_paths=("resources/docs/guides.json",),
+                )
+            self.assertFalse(attestation.verified)
+            self.assertEqual(
+                {snap.reason for snap in attestation.snapshots},
+                {"generator-isolation-unavailable"},
+            )
+
+    def test_shallow_checkout_holds_when_snapshot_history_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _, base_sha, head_sha = self._build_fixture_repo(repo)
+            _git(repo, "branch", "policy", base_sha)
+            checkout = Path(tmp) / "checkout"
+            _git(
+                Path(tmp),
+                "clone",
+                "--no-local",
+                "--depth=1",
+                "--branch",
+                "policy",
+                str(repo),
+                str(checkout),
+            )
+
+            def verify() -> VerifiedMirrorAttestation:
+                (result,) = verify_generated_mirrors(
+                    checkout,
+                    rules=(_sample_rule(),),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    policy_commit=base_sha,
+                    changed_paths=("resources/docs/guides.json",),
+                )
+                return result
+
+            with patch(
+                "review_sensei.generated_mirrors.run_mirror_generator"
+            ) as sandbox:
+                self.assertEqual(verify().reason, "snapshot-unavailable")
+                _git(checkout, "fetch", "--depth=1", "origin", "refs/heads/feature")
+                attestation = verify()
+                self.assertFalse(attestation.verified)
+                self.assertEqual(attestation.reason, "merge-tree-unavailable")
+                sandbox.assert_not_called()
+
+
+@unittest.skipUnless(
+    os.environ.get("REVIEWSENSEI_TEST_MIRROR_SANDBOX") == "1",
+    "requires the preloaded container runtime",
+)
+class GeneratedMirrorSandboxTests(unittest.TestCase):
+    def test_host_inputs_and_network_are_absent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy_dir = root / "policy"
+            work_dir = root / "work"
+            policy_dir.mkdir()
+            work_dir.mkdir()
+            private_file = root / "private.txt"
+            private_file.write_text("fixture", encoding="utf-8")
+            test_script = (
+                "import errno, json, os, socket\n"
+                "from pathlib import Path\n"
+                "try:\n"
+                "    with socket.socket():\n"
+                "        socket_denied = False\n"
+                "except PermissionError as error:\n"
+                "    socket_denied = error.errno == errno.EPERM\n"
+                "interfaces = Path('/sys/class/net').iterdir()\n"
+                "active_nonloopback = sorted(\n"
+                "    path.name for path in interfaces\n"
+                "    if path.is_dir() and path.name != 'lo'\n"
+                "    and int((path / 'flags').read_text(), 16) & 1\n"
+                ")\n"
+                "result = {\n"
+                "    'host_env': 'REVIEWSENSEI_TEST_HOST_ONLY' in os.environ,\n"
+                f"    'host_file': Path({str(private_file)!r}).exists(),\n"
+                "    'active_nonloopback': active_nonloopback,\n"
+                "    'socket_denied': socket_denied,\n"
+                "}\n"
+                "Path('sandbox-result.txt').write_text(json.dumps(result), encoding='utf-8')\n"
+            )
+            (policy_dir / "check.py").write_text(test_script, encoding="utf-8")
+            command = sandbox_generator_command(("python3", "check.py"), {"check.py"})
+            assert command is not None
+            with patch.dict(os.environ, {"REVIEWSENSEI_TEST_HOST_ONLY": "fixture"}):
+                error = run_mirror_generator(
+                    command, policy_dir=policy_dir, work_dir=work_dir, timeout=15
+                )
+            self.assertIsNone(error)
+            self.assertEqual(
+                json.loads(
+                    (work_dir / "sandbox-result.txt").read_text(encoding="utf-8")
+                ),
+                {
+                    "host_env": False,
+                    "host_file": False,
+                    "active_nonloopback": [],
+                    "socket_denied": True,
+                },
+            )
+
+    def test_outside_work_write_holds_the_attestation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _init_repo(repo)
+            base_sha = _commit_files(
+                repo,
+                {
+                    "scripts/build_guides.py": (
+                        "from pathlib import Path\n"
+                        "Path(__file__).with_name('sandbox-check.txt').touch()\n"
+                    ),
+                    "resources/docs/guides.json": "{}\n",
+                },
+                "trusted isolation fixture",
+            )
+            head_sha = _commit_files(
+                repo,
+                {"resources/docs/guides.json": '{"fixture": true}\n'},
+                "update output",
+            )
+            (attestation,) = verify_generated_mirrors(
+                repo,
+                rules=(_sample_rule(),),
+                base_sha=base_sha,
+                head_sha=head_sha,
+                policy_commit=base_sha,
+                changed_paths=("resources/docs/guides.json",),
+            )
+            self.assertFalse(attestation.verified)
+            self.assertEqual(
+                {snap.reason for snap in attestation.snapshots}, {"generator-failed"}
+            )
+
 
 class GeneratedMirrorCoverageAndCliTests(unittest.TestCase):
+    def setUp(self) -> None:
+        _use_fixture_sandbox(self)
+
     DIFF_CANONICAL_AND_MIRROR = """diff --git a/docs/operations.md b/docs/operations.md
 index 1111111..2222222 100644
 --- a/docs/operations.md
@@ -843,31 +1182,24 @@ index 3333333..4444444 100644
                 verified_mirrors=(blank_att,),
             )
 
-    def test_windows_command_and_env_portability_helpers(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            work_dir = Path(tmp)
-            with (
-                patch("review_sensei.generated_mirrors.os.name", "nt"),
-                patch.dict(
-                    os.environ,
-                    {
-                        "SYSTEMROOT": "C:\\Windows",
-                        "COMSPEC": "C:\\Windows\\System32\\cmd.exe",
-                        "PATHEXT": ".COM;.EXE;.BAT",
-                        "GITHUB_TOKEN": "secret",
-                    },
-                    clear=True,
-                ),
-            ):
-                env = _generator_subprocess_env(work_dir)
-                self.assertEqual(env["SYSTEMROOT"], "C:\\Windows")
-                self.assertEqual(env["COMSPEC"], "C:\\Windows\\System32\\cmd.exe")
-                self.assertEqual(env["PATHEXT"], ".COM;.EXE;.BAT")
-                self.assertNotIn("GITHUB_TOKEN", env)
-                self.assertEqual(
-                    _resolve_generator_command(("python3", "scripts/build_guides.py")),
-                    [sys.executable, "scripts/build_guides.py"],
-                )
+    def test_generator_command_requires_a_declared_policy_entrypoint(self) -> None:
+        files = {"scripts/build_guides.py"}
+        self.assertEqual(
+            sandbox_generator_command(("python3", "scripts/build_guides.py"), files),
+            (
+                "/usr/local/bin/python3",
+                "-B",
+                "-s",
+                "/generator/scripts/build_guides.py",
+            ),
+        )
+        self.assertIsNone(
+            sandbox_generator_command(("python3", "docs/input.py"), files)
+        )
+        self.assertIsNone(
+            sandbox_generator_command(("python3", "-m", "build_guides"), files)
+        )
+        self.assertIsNone(sandbox_generator_command(("/usr/bin/make",), files))
 
     def test_verified_mirror_deferred_and_promoted_when_canonical_reviewed(
         self,
@@ -1035,13 +1367,16 @@ advanced:
             head_sha = _commit_files(
                 repo,
                 {
+                    ".reviewsensei.yml": cfg_text.replace(
+                        "scripts/build_guides.py", "scripts/alternate.py"
+                    ),
                     "docs/operations.md": "step 1\nstep 2\n",
                     "resources/docs/guides.json": json.dumps(
                         {"entries": ["step 1", "step 2"]}, sort_keys=True
                     )
                     + "\n",
                 },
-                "head",
+                "update canonical data and candidate configuration",
             )
             diff_text = subprocess.check_output(
                 ["git", "-C", str(repo), "diff", base_sha, head_sha],

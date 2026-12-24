@@ -4099,6 +4099,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             head_sha=HEAD_A,
             operation_id=op1,
             analyze_fresh_pr=True,
+            policy_commit=HEAD_B,
         )
         with self.assertRaises(ReviewInputError) as missing_tok:
             _build_initial_result_loader(
@@ -4119,6 +4120,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             assert loader is not None
             loader()
             fake_analyze.assert_called_once()
+            self.assertEqual(fake_analyze.call_args.kwargs["policy_commit"], HEAD_B)
 
         captured_configs: list[V6PilotRunConfig] = []
 
@@ -4132,7 +4134,13 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             policy_dir = Path(tmpdir) / "policy"
             policy_dir.mkdir()
             with (
-                mock.patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_test_token"}),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "GITHUB_TOKEN": "ghp_test_token",
+                        "V6_EXPECTED_POLICY_COMMIT": HEAD_B,
+                    },
+                ),
                 mock.patch(
                     "review_sensei_github.v6_pilot_runner.run_v6_pilot",
                     side_effect=_fake_run_v6_pilot,
@@ -4184,6 +4192,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         self.assertEqual(captured_configs[0].operation_id, op1)
         self.assertTrue(captured_configs[0].analyze_fresh_pr)
         self.assertEqual(captured_configs[0].policy_root, policy_dir)
+        self.assertEqual(captured_configs[0].policy_commit, HEAD_B)
         self.assertEqual(captured_configs[0].provider, "openai-compatible")
         self.assertEqual(captured_configs[0].model, "gpt-4o-mini")
         self.assertEqual(

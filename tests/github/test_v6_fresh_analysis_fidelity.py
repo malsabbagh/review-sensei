@@ -1838,10 +1838,13 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
                 + "\n",
                 encoding="utf-8",
             )
-            config = load_configuration(policy_root / ".reviewsensei.yml")
-
-            repo_dir = root / "repo"
-            repo_dir.mkdir()
+            policy_file = policy_root / ".reviewsensei.yml"
+            config = load_configuration(policy_file)
+            policy_text = policy_file.read_text(encoding="utf-8")
+            policy_file.write_text(
+                policy_text.split("  generated_mirrors:\n", 1)[0], encoding="utf-8"
+            )
+            repo_dir = policy_root
             _git(repo_dir, "init")
             (repo_dir / "src").mkdir()
             (repo_dir / "src" / "mod.py").write_text("v = 1\n", encoding="utf-8")
@@ -1853,6 +1856,18 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
             _git(repo_dir, "add", ".")
             _git(repo_dir, "commit", "-m", "head")
             head_sha = _git(repo_dir, "rev-parse", "HEAD")
+            _git(repo_dir, "checkout", "-b", "trusted-policy", base_sha)
+            policy_file.write_text(
+                policy_text.replace("dist/out.txt", "dist/trusted.txt"),
+                encoding="utf-8",
+            )
+            trusted_rules = load_configuration(policy_file).advanced.generated_mirrors
+            _git(repo_dir, "add", ".reviewsensei.yml")
+            _git(repo_dir, "commit", "-m", "trusted policy")
+            policy_sha = _git(repo_dir, "rev-parse", "HEAD")
+            _git(repo_dir, "checkout", "--detach", base_sha)
+            self.assertNotEqual(_git(repo_dir, "rev-parse", "HEAD"), policy_sha)
+            self.assertFalse(load_configuration(policy_file).advanced.generated_mirrors)
             transport = _export_repo_transport(
                 repo_dir, base_sha=base_sha, head_sha=head_sha
             )
@@ -1905,6 +1920,10 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
                     "review_sensei_github.v6_fresh_analysis.ReviewService",
                     _SpyService,
                 ),
+                mock.patch(
+                    "review_sensei_github.v6_fresh_analysis.batch_execution.verify_generated_mirrors",
+                    return_value=(),
+                ) as verify_mirrors,
             ):
                 prepare_v6_fresh_analysis_context(
                     owner=OWNER,
@@ -1914,13 +1933,20 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
                     workflow_token_transport=transport,
                     granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
                     policy_root=policy_root,
+                    policy_commit=policy_sha,
                 )
 
             fake_registry.create.assert_called_once_with(config.decision, os.environ)
             self.assertEqual(captured_init["decision_configuration"], config.decision)
             self.assertIs(captured_init["decision_provider"], fake_dp)
-            self.assertEqual(
-                captured_init["generated_mirrors"], config.advanced.generated_mirrors
+            self.assertEqual(captured_init["generated_mirrors"], trusted_rules)
+            verify_mirrors.assert_called_once_with(
+                policy_root.resolve(),
+                rules=trusted_rules,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                policy_commit=policy_sha,
+                changed_paths=("src/mod.py",),
             )
 
     def test_gap10_merge_and_envelope_preserve_decision_verdict_and_comment_metadata(

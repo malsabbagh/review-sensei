@@ -30,7 +30,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from zipfile import ZipFile
 
-WORKFLOW = "47a1b480dff2ae967c1cd7e7e99ecdf0429093bab52bb29cc977f376cfdc326d"
+WORKFLOW = "d3882a684130c1734baa7138d56708fc7679f45ea7012cab90640714059d1525"
 CALLER = "5a998a6413429999db474ef2c390a26ffbe6dc888d8ab93a20a8c081c3cda499"
 POLICY = "f" * 40
 HEAD = "a" * 40
