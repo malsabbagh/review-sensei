@@ -36,6 +36,10 @@ binds current admission to an [authenticated controller](autofix-host-runtime.md
 [human confirmation](autofix-publication.md) from the [independent publisher](autofix-publisher-control.md).
 CodeSensei owns the conditional update. ReviewSensei stores its receipt.
 
+[Proposed ADR 0160](adr/0160-autofix-status-observer.md) defines the
+[observer](autofix-status.md). It reads the signed publisher
+receipt, current PR, native reviews and required CI independently.
+
 ## Interrupted inventory reads
 
 [ADR 0163](adr/0163-interrupted-inventory-recovery.md) proposes a narrow way to
