@@ -7,10 +7,15 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
+from review_sensei_github import autofix_apply as apply
 from review_sensei_github import autofix_direct as direct
 from review_sensei_github import autofix_hosted as hosted
+from review_sensei_github import autofix_publication as publication
 from review_sensei_github.autofix_direct import handle_direct
-from review_sensei_github.autofix_publisher_control import publication_ready
+from review_sensei_github.autofix_publisher_control import (
+    load_publisher,
+    publication_ready,
+)
 from test_autofix_apply import ready, setup_case
 from test_autofix_cli import invoke
 from test_autofix_delegation_control import install_synthetic_delegation
@@ -49,6 +54,48 @@ def prepare(box):
     assert outcome.proposal_digest and not box.calls
     box.selected = box.observe[-1] = box.apply[-2] = outcome.proposal_digest
     return ready(box)
+
+
+def test_delegation_reuses_the_publisher_pins_and_review_seal(box):
+    prepare(box)
+    control = parse_document(private.read(box.root / "publisher/control.json"))
+    for read_only in (False, True):
+        owner = load_publisher(box.root, read_only=read_only)
+        assert owner.proposal_key == box.load().key
+        assert owner.authorization_key_sha256 == control["authorization_key_sha256"]
+        assert owner.receipt_key_sha256 == control["receipt_key_sha256"]
+        for name in ("delegation/control.json", "delegated.json"):
+            assert private.reopen(
+                box.root / name, owner.proposal_key
+            ) == private.reopen(box.root / name, box.load().key)
+    assert not box.calls
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_original_proof_allows_only_bound_reads_after_revocation(box, lost):
+    prepare(box)
+    box.lose = lost
+    if lost:
+        with pytest.raises(ReviewInputError):
+            handle_direct(box.root, box.command)
+    else:
+        assert handle_direct(box.root, box.command).commit_sha == peer.COMMIT
+    private.create(box.root / "delegation/disabled", b"")
+    proof = private.read(box.root / "delegated.json")
+    with private.exclusive(box.root):
+        with pytest.raises(ReviewInputError, match="publisher_confirmation_mismatch"):
+            publication.retained(box.root, expected=None, head=None, trigger=None)
+        report = apply.apply_locked(
+            box.root,
+            expected=box.selected,
+            head=box.history.head,
+            push=False,
+            reconcile=True,
+        )
+    assert report["commit_sha"] == peer.COMMIT
+    assert private.read(box.root / "delegated.json") == proof
+    assert box.calls == ["apply", "read"]
+    assert box.ledger.effects == ["baseline", "propose", "verify"]
 
 
 def test_delegated_readiness_authenticates_the_role_before_dispatch(box):

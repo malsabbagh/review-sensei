@@ -9,9 +9,14 @@ Live delegation remains disabled, including for an otherwise enrolled publisher.
 
 Use a separate private `delegation/` directory in the Review control root,
 outside the checkout and Code State. The Review seal authenticates
-`control.json`. It pins the dedicated `delegation.key` and the canonical bytes
-of three distinct records. The key must differ from the proposal, authorization
-and receipt keys. A command, a PR file and a successful check cannot enroll
+`control.json` and the saved instruction in `delegated.json`. The publisher
+loads this same Review seal as its proposal key. It verifies the authorization
+and receipt key fingerprints against its private controls on both active
+and historical reads. Delegation uses those verified fingerprints to preserve
+the original publisher identity. The authorization and receipt roles are separate
+from the Review seal. The delegation control pins the dedicated
+`delegation.key` and the canonical bytes of three distinct records. The
+key must differ from the proposal, authorization and receipt keys. A command, a PR file and a successful check cannot enroll
 themselves.
 
 | Record | Required evidence |
@@ -60,3 +65,7 @@ after disablement, expiry or removal of active scope policy. Its returned
 policy is always disabled. Reconcile the original operation without submitting
 another proposal or replaying a write. If the original keys or evidence cannot
 be verified, keep the hold.
+
+The loader reports `autofix_delegation_control_unavailable` for both ineligible
+and unreadable private controls. Inspect the original records locally. Do not
+expose their contents or treat an unavailable control as a reason to retry.

@@ -35,7 +35,7 @@ from review_sensei.autofix.publish import (
 from review_sensei.errors import ReviewSenseiError
 
 from .autofix_enrollment import clock
-from .autofix_publisher_control import load_publisher
+from .autofix_publisher_control import PinnedPublisher, load_publisher
 
 _PINS = {
     "owner_opt_in_sha256": "owner-opt-in.json",
@@ -76,6 +76,9 @@ def _pin(value: object) -> bool:
 def _publisher(owner: PublisherEnrollment) -> str:
     # Current enablement and expiry may change. Keep historical receipt
     # reconciliation tied to the original identities, keys and build pins.
+    # The publisher loader checked both pins against the installed roles.
+    if not isinstance(owner, PinnedPublisher):
+        refuse("delegation_ineligible")
     return digest(
         {
             "route": owner.route,
@@ -88,8 +91,8 @@ def _publisher(owner: PublisherEnrollment) -> str:
             "review_build_sha256": owner.review_build_sha256,
             "code_build_sha256": owner.code_build_sha256,
             "executable_sha256": owner.executable_sha256,
-            "authorization_key_sha256": sha(owner.authorization_key),
-            "receipt_key_sha256": sha(owner.receipt_key),
+            "authorization_key_sha256": owner.authorization_key_sha256,
+            "receipt_key_sha256": owner.receipt_key_sha256,
         }
     )
 
@@ -435,4 +438,6 @@ def load_delegation(
         ReviewSenseiError,
     ):
         pass
+    # Keep private operator failures behind one fixed diagnostic. A failed
+    # read never grants permission to replace an uncertain operation.
     refuse("delegation_control_unavailable")

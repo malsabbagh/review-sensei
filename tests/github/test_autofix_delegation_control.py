@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from review_sensei_github import autofix_delegation_control as control
+from review_sensei_github.autofix_publisher_control import PinnedPublisher
 
 from review_sensei.autofix import private
 from review_sensei.autofix.admission import RepairScope
@@ -21,7 +22,6 @@ from review_sensei.autofix.publish import (
     _AUTH_DOMAIN,
     _RECEIPT_DOMAIN,
     _RECEIPT_FIELDS,
-    PublisherEnrollment,
     _seal,
 )
 from review_sensei.errors import ReviewInputError
@@ -211,7 +211,14 @@ class DelegationControlTests(unittest.TestCase):
         root.mkdir(mode=0o700)
         (root / "publisher").mkdir(mode=0o700)
         self.folder = root / "delegation"
-        self.owner = PublisherEnrollment(
+        # Provision the fixture and its pins together, independently of the reader.
+        self.roles = {
+            "proposal": b"p" * 32,
+            "authorization": b"a" * 32,
+            "receipt": b"r" * 32,
+        }
+        self.pins = {name: sha(value) for name, value in self.roles.items()}
+        self.owner = PinnedPublisher(
             executable=tmp / "venv/bin/code-sensei",
             executable_sha256="1" * 64,
             state_dir=tmp / "publisher-state",
@@ -221,9 +228,11 @@ class DelegationControlTests(unittest.TestCase):
             code_build_sha256="3" * 64,
             publisher_id=41,
             committer_id=42,
-            proposal_key=b"p" * 32,
-            authorization_key=b"a" * 32,
-            receipt_key=b"r" * 32,
+            proposal_key=self.roles["proposal"],
+            authorization_key=self.roles["authorization"],
+            receipt_key=self.roles["receipt"],
+            authorization_key_sha256=self.pins["authorization"],
+            receipt_key_sha256=self.pins["receipt"],
             expires_at=self.now + 1000,
             signature_required=False,
             dco_required=False,
@@ -334,6 +343,18 @@ class DelegationControlTests(unittest.TestCase):
                 self.root, enrollment=owner or self.owner, read_only=read_only
             )
 
+    def test_original_publisher_identity_survives_disabled_readback(self):
+        # Original synthetic publisher identity from the v1 control fixture.
+        expected = "6370a5946825d0cdc7abe71c08d2cdaede6df12a0aa0ec0e203ea4d950ed054f"
+        self.assertEqual(control._publisher(self.owner), expected)
+        revoked = replace(self.owner, enabled=False, expires_at=self.now)
+        self.assertEqual(control._publisher(revoked), expected)
+        self.assertFalse(
+            control.load_delegation(
+                self.root, enrollment=revoked, read_only=True
+            ).enabled
+        )
+
     def test_policy_binds_actor_case_builds_and_three_operator_records(self):
         self.assertTrue(self.policy.enabled)
         self.assertEqual(self.policy.actor_id, 71)
@@ -437,6 +458,8 @@ class DelegationControlTests(unittest.TestCase):
             {"executable_sha256": "6" * 64},
             {"authorization_key": b"x" * 32},
             {"receipt_key": b"x" * 32},
+            {"authorization_key_sha256": self.pins["receipt"]},
+            {"receipt_key_sha256": self.pins["authorization"]},
             {"proposal_key": b"x" * 32},
             {"signature_required": True},
             {"dco_required": True},
@@ -586,17 +609,23 @@ class DelegationControlTests(unittest.TestCase):
         self._refused()
 
     def test_delegation_key_cannot_reuse_a_publication_role(self):
-        for key in (
-            self.owner.proposal_key,
-            self.owner.authorization_key,
-            self.owner.receipt_key,
-            b"x" * 31,
-        ):
-            path = self.folder / "delegation.key"
-            path.unlink()
-            private.create(path, key)
-            self._seal_settings(delegation_key_sha256=sha(key))
-            self._refused()
+        for role, key in self.roles.items():
+            with self.subTest(role=role):
+                self._replace_delegation_key(key, self.pins[role])
+                self._refused()
+                self._refused(read_only=True)
+
+    def test_short_delegation_key_with_matching_pin_is_invalid(self):
+        short = b"x" * 31
+        self._replace_delegation_key(short, sha(short))
+        self._refused()
+        self._refused(read_only=True)
+
+    def _replace_delegation_key(self, key, pin):
+        path = self.folder / "delegation.key"
+        path.unlink()
+        private.create(path, key)
+        self._seal_settings(delegation_key_sha256=pin)
 
     def test_changed_or_shared_evidence_and_aliases_are_rejected(self):
         path = self.folder / "accepted-design.json"

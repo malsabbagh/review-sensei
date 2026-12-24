@@ -70,7 +70,15 @@ _READY_DOMAIN = b"codesensei:autofix-publisher-ready:v1\0"
 
 
 @dataclass(frozen=True, repr=False, kw_only=True)
-class _Registration(PublisherEnrollment):
+class PinnedPublisher(PublisherEnrollment):
+    """Role fingerprints checked against the publisher enrollment at load time."""
+
+    authorization_key_sha256: str
+    receipt_key_sha256: str
+
+
+@dataclass(frozen=True, repr=False, kw_only=True)
+class _Registration(PinnedPublisher):
     root: Path
     control_sha256: str
     scope: RepairScope
@@ -214,6 +222,8 @@ def _load(root: Path, *, read_only: bool, now: int) -> _Registration:
         proposal_key=keys["proposal"],
         authorization_key=keys["authorization"],
         receipt_key=keys["receipt"],
+        authorization_key_sha256=control["authorization_key_sha256"],
+        receipt_key_sha256=control["receipt_key_sha256"],
         expires_at=control["expires_at"],
         signature_required=control["signature_required"],
         dco_required=control["dco_required"],
@@ -238,7 +248,7 @@ def _load(root: Path, *, read_only: bool, now: int) -> _Registration:
     return owner
 
 
-def load_publisher(root: Path, *, read_only: bool = False) -> PublisherEnrollment:
+def load_publisher(root: Path, *, read_only: bool = False) -> PinnedPublisher:
     """Resolve trusted Review-side pins only. A reader is always disabled for new effects."""
     try:
         return _load(root, read_only=read_only, now=clock())
