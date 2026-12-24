@@ -539,6 +539,7 @@ def prepare_v6_fresh_analysis_context(
                     "core.hooksPath=",
                     "rev-parse",
                     "--show-toplevel",
+                    "HEAD",
                 ],
                 capture_output=True,
                 text=True,
@@ -547,13 +548,16 @@ def prepare_v6_fresh_analysis_context(
             )
         except (OSError, subprocess.TimeoutExpired):
             top = None
-        if top is not None and top.returncode == 0 and top.stdout.strip():
+        policy_checkout = (
+            top.stdout.splitlines() if top is not None and top.returncode == 0 else []
+        )
+        if len(policy_checkout) == 2:
             verified_mirrors = verify_generated_mirrors(
-                Path(top.stdout.strip()),
+                Path(policy_checkout[0]),
                 rules=configuration.advanced.generated_mirrors,
                 base_sha=merge_base_sha,
                 head_sha=head_sha,
-                policy_commit=merge_base_sha,
+                policy_commit=policy_checkout[1],
                 changed_paths=changed_paths,
             )
 

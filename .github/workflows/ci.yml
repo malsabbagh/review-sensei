@@ -55,6 +55,14 @@ jobs:
           python -m pip install -e packages/python/review-sensei-github --no-deps
       - name: Compile sources
         run: python -m compileall -q src
+      - name: Verify the generated mirror sandbox
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11' && matrix.shard == 1
+        env:
+          REVIEWSENSEI_TEST_MIRROR_SANDBOX: "1"
+        run: |
+          image="$(python -c 'from review_sensei.mirror_sandbox import MIRROR_SANDBOX_IMAGE; print(MIRROR_SANDBOX_IMAGE)')"
+          docker --host unix:///var/run/docker.sock image pull "$image"
+          python -m unittest tests.core.test_generated_mirrors
       - name: Run checkout test shard
         run: python -m pytest -n auto --shard "${{ matrix.shard }}/${{ matrix.shards }}"
 

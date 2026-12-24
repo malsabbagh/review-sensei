@@ -568,7 +568,10 @@ def review_work_policy_digest(
         "capabilities": asdict(capabilities) if capabilities else None,
     }
     if generated_mirrors:
+        from .mirror_sandbox import MIRROR_SANDBOX_IMAGE
+
         payload["generated_mirrors"] = [asdict(rule) for rule in generated_mirrors]
+        payload["generated_mirror_isolation"] = MIRROR_SANDBOX_IMAGE
     return evidence_digest(payload)
 
 

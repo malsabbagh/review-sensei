@@ -11,6 +11,7 @@ Process: `docs/process/adr-process.md`
 
 | ADR | Status | Decision | Related issue | Notes |
 | --- | --- | --- | --- | --- |
+| [0164](0164-generated-mirror-isolation.md) | Proposed | Isolate deterministic generated-mirror verification | [#852](https://github.com/malsabbagh/review-sensei/issues/852) | Pin executable inputs to a trusted commit and verify outputs in a local container. |
 | [0163](0163-interrupted-inventory-recovery.md) | Proposed | Reconcile an interrupted blob fetch before a new-head review | [#818](https://github.com/malsabbagh/review-sensei/issues/818) | Require authenticated owner history, complete charges and a verified action-required check. |
 | [0162](0162-autofix-delegation.md) | Proposed | Bind a delegated repair to one human request and verified proposal | [#824](https://github.com/malsabbagh/review-sensei/issues/824) | Independent owner opt-in and prior explicit qualification. Synthetic hosted fixtures only. |
 | [0161](0161-explicit-autofix-publication.md) | Proposed | Bind explicit publication to one verified preview | [#822](https://github.com/malsabbagh/review-sensei/issues/822) | One independently provisioned publisher and read-only recovery |

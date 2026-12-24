@@ -1840,8 +1840,7 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
             )
             config = load_configuration(policy_root / ".reviewsensei.yml")
 
-            repo_dir = root / "repo"
-            repo_dir.mkdir()
+            repo_dir = policy_root
             _git(repo_dir, "init")
             (repo_dir / "src").mkdir()
             (repo_dir / "src" / "mod.py").write_text("v = 1\n", encoding="utf-8")
@@ -1853,6 +1852,11 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
             _git(repo_dir, "add", ".")
             _git(repo_dir, "commit", "-m", "head")
             head_sha = _git(repo_dir, "rev-parse", "HEAD")
+            _git(repo_dir, "checkout", "-b", "trusted-policy", base_sha)
+            (repo_dir / "policy-revision.txt").write_text("trusted\n", encoding="utf-8")
+            _git(repo_dir, "add", "policy-revision.txt")
+            _git(repo_dir, "commit", "-m", "trusted policy")
+            policy_sha = _git(repo_dir, "rev-parse", "HEAD")
             transport = _export_repo_transport(
                 repo_dir, base_sha=base_sha, head_sha=head_sha
             )
@@ -1905,6 +1909,10 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
                     "review_sensei_github.v6_fresh_analysis.ReviewService",
                     _SpyService,
                 ),
+                mock.patch(
+                    "review_sensei_github.v6_fresh_analysis.batch_execution.verify_generated_mirrors",
+                    return_value=(),
+                ) as verify_mirrors,
             ):
                 prepare_v6_fresh_analysis_context(
                     owner=OWNER,
@@ -1921,6 +1929,14 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
             self.assertIs(captured_init["decision_provider"], fake_dp)
             self.assertEqual(
                 captured_init["generated_mirrors"], config.advanced.generated_mirrors
+            )
+            verify_mirrors.assert_called_once_with(
+                policy_root.resolve(),
+                rules=config.advanced.generated_mirrors,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                policy_commit=policy_sha,
+                changed_paths=("src/mod.py",),
             )
 
     def test_gap10_merge_and_envelope_preserve_decision_verdict_and_comment_metadata(

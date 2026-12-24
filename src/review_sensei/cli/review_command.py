@@ -766,6 +766,7 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
 
         from ..generated_mirrors import (
             VerifiedMirrorAttestation,
+            load_pinned_mirror_rules,
             verify_generated_mirrors,
         )
 
@@ -818,9 +819,16 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                 mirror_policy_commit = (
                     getattr(hosted_policy_cfg, "commit", None) or resolved_base_sha
                 )
+                mirror_root = Path(top.stdout.strip())
                 verified_mirrors = verify_generated_mirrors(
-                    Path(top.stdout.strip()),
-                    rules=work_configuration.advanced.generated_mirrors,
+                    mirror_root,
+                    rules=load_pinned_mirror_rules(
+                        mirror_root,
+                        Path(work_configuration.source),
+                        mirror_policy_commit,
+                    )
+                    if work_configuration.source is not None
+                    else (),
                     base_sha=resolved_base_sha,
                     head_sha=resolved_head_sha,
                     policy_commit=mirror_policy_commit,
