@@ -339,16 +339,18 @@ def _dismiss_prior_app_approvals(
     clean_reason = "".join(ch for ch in reason if ch >= " " and ch != "\x7f").strip()
     if not clean_reason or len(clean_reason.encode("utf-8")) > 1024:
         raise CanaryDriveError("invalid canary review dismissal reason")
+    # Track external dismissals too, but return only our own confirmed writes.
+    retired: set[int] = set()
     dismissed: list[int] = []
     while True:
         # Revalidate every page before each PUT and after the last one.
         approvals = _app_approvals(pr_number, prior=prior)
-        if any(review_id not in approvals for review_id in dismissed):
+        if not retired.issubset(approvals):
             raise CanaryDriveError("missing canary review after dismissal")
         stale = []
         for review_id, current in approvals.items():
             old = prior.get(review_id)
-            if review_id in dismissed and not current.dismissed:
+            if review_id in retired and not current.dismissed:
                 raise CanaryDriveError("unexpected canary approval after dismissal")
             if old is None:
                 if current.rest_head != new_head or current.approved_head != new_head:
@@ -370,7 +372,9 @@ def _dismiss_prior_app_approvals(
                 or current.submitted_at != old.submitted_at
             ):
                 raise CanaryDriveError("canary approval identity changed")
-            if not current.dismissed:
+            if current.dismissed:
+                retired.add(review_id)
+            else:
                 stale.append(review_id)
         if not stale:
             return dismissed
@@ -408,6 +412,7 @@ def _dismiss_prior_app_approvals(
         ):
             raise CanaryDriveError("failed to dismiss prior canary approval")
         dismissed.append(review_id)
+        retired.add(review_id)
 
 
 def _push_branch_with_lease(

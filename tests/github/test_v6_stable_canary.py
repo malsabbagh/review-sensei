@@ -99,6 +99,26 @@ class StableCanaryTests(unittest.TestCase):
     def test_exact_case(self):
         self.assertEqual(self.check(documents())["review_id"], 57)
 
+    def test_published_approval_payload_and_wrong_event_digest(self):
+        # Fixed v6_post_delivery._approval_payload output. The standalone
+        # channel workflow runs without the hosted package installed.
+        digest = "91dc92ceeb6707b18459c1bafc34b894250d73ffa1a6dc6fa3cd7d71b2efd281"
+        body = (
+            "✅ **ReviewSensei approved** commit `bbbbbbbbbbbb`.\n\n"
+            "<!-- reviewsensei:v6:effect op=v6:1492927857:10:"
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:approval "
+            f"sha256={digest} -->"
+        )
+        data = documents()
+        row = data["pulls/10/reviews?per_page=100"][0]
+        row["body"] = body
+        self.assertEqual(self.check(data)["review_id"], 57)
+        # Same untagged payload with only event changed to REQUEST_CHANGES.
+        wrong = "233e791e99ea6347daec74d25951417178e851e9950556583b9193cf6ca7c622"
+        row["body"] = body.replace(digest, wrong)
+        with self.assertRaisesRegex(ValueError, "invalid canary approval marker"):
+            self.check(data)
+
     def test_exact_required_fix_case_keeps_the_same_app_verdict(self):
         data = documents()
         file = data["pulls/10/files?per_page=2"][0]

@@ -810,6 +810,64 @@ class DriveCanaryTests(unittest.TestCase):
             self._retire(old, [old], final=[])
         self.write.assert_called_once()
 
+    def test_observed_dismissal_cannot_disappear_or_become_a_write_target(self):
+        first = approval(301, CLEAN_OLD)
+        second = approval(302, CLEAN_OLD)
+        external = {**first, "state": "DISMISSED"}
+        retired = {**second, "state": "DISMISSED"}
+        reply = _http_raw(200, {"id": 302, "state": "DISMISSED"})
+        for final in ([retired, external], [retired], [retired, first]):
+            with (
+                self.subTest(final_ids=[(r["id"], r["state"]) for r in final]),
+                patch.object(
+                    driver.canary,
+                    "list_pr_reviews",
+                    side_effect=[
+                        [first, second],
+                        [external, second],
+                        final,
+                    ],
+                ),
+                patch.object(
+                    subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess([], 0, reply, ""),
+                ) as write,
+            ):
+                prior = driver._app_approvals(4)
+
+                def retire():
+                    return driver._dismiss_prior_app_approvals(
+                        4, "test", prior=prior, new_head="b" * 40, reason="refresh"
+                    )
+
+                if external in final:
+                    self.assertEqual(retire(), [302])
+                else:
+                    with self.assertRaisesRegex(
+                        driver.CanaryDriveError, "after dismissal"
+                    ):
+                        retire()
+                write.assert_called_once()
+                self.assertIn(
+                    "reviews/302/dismissals", " ".join(write.call_args.args[0])
+                )
+
+    def test_previous_refresh_rest_head_is_distinct_from_the_next_push(self):
+        # The previous refresh carried the original approval to the leased
+        # branch tip. The next commit is generated locally after that tip.
+        carried = {**approval(301, CLEAN_OLD), "commit_id": "a" * 40}
+        self.assertEqual(
+            self._retire(carried, [carried], final=[{**carried, "state": "DISMISSED"}]),
+            [301],
+        )
+        self.write.assert_called_once()
+        # An inventory already naming our unpushed commit contradicts the lease.
+        unexpected = {**carried, "commit_id": "b" * 40}
+        with self.assertRaisesRegex(driver.CanaryDriveError, "identity changed"):
+            self._retire(unexpected, [unexpected])
+        self.write.assert_not_called()
+
     def test_approval_provenance_must_survive_the_push(self):
         old = approval(301, CLEAN_OLD)
         new = "b" * 40
