@@ -64,8 +64,8 @@ def list_pr_reviews(pr_number: int, *, max_pages: int = MAX_REVIEW_PAGES) -> lis
     raise ValueError("canary review evidence is incomplete")
 
 
-def approved_head(pr_number: int, review: dict) -> str:
-    """Recover the exact v6 approval target independently of mutable REST commit_id."""
+def approval_marker_head(pr_number: int, review: dict) -> str:
+    """Verify the original approval payload, independently of its current verdict."""
     user = review.get("user")
     submitted = review.get("submitted_at")
     body = review.get("body")
@@ -77,7 +77,7 @@ def approved_head(pr_number: int, review: dict) -> str:
         or user["id"] != APP_USER_ID
         or type(review.get("id")) is not int
         or review["id"] < 1
-        or review.get("state") != "APPROVED"
+        or review.get("state") not in ("APPROVED", "DISMISSED")
         or not isinstance(submitted, str)
         or not re.fullmatch(
             r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", submitted
@@ -129,7 +129,7 @@ def validate_native_review(pr_number: int, sha, expected, started, completed):
     for candidate in candidates:
         if (
             candidate.get("state") == "APPROVED"
-            and approved_head(pr_number, candidate) != sha
+            and approval_marker_head(pr_number, candidate) != sha
         ):
             raise ValueError("canary approval targets another head")
     review = max(candidates, key=lambda item: (item["submitted_at"], item["id"]))

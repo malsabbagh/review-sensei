@@ -74,7 +74,10 @@ Credential isolation is enforced across six jobs:
    bot type and numeric user ID, the repository, PR, full approved commit and
    payload digest. Only the REST commit may change, and only to the pushed
    head. An approval bound to that new head is never a retirement target.
-   The driver rechecks all pages after each dismissal. A rejected push leaves
+   The driver rechecks all pages after each dismissal. It requires the dismissed
+   ID to remain visible with the original bot identity, submission time and
+   approval marker. Missing or changed evidence stops the run before any
+   further dismissal. A rejected push leaves
    prior approvals intact. A timeout stops the run without retrying the write.
    Qualification requires both the approval marker and REST commit to match
    the exact head, with a submission time inside the current workflow run.

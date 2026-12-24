@@ -733,7 +733,7 @@ class DriveCanaryTests(unittest.TestCase):
             ) as write,
         ):
             self.write = write
-            prior = driver._active_app_approvals(4)
+            prior = driver._app_approvals(4)
             return driver._dismiss_prior_app_approvals(
                 4, "test", prior=prior, new_head=new, reason="refresh"
             )
@@ -746,12 +746,69 @@ class DriveCanaryTests(unittest.TestCase):
                 old = {**approval(301, CLEAN_OLD), "commit_id": rest}
                 moved = {**old, "commit_id": new}
                 self.assertEqual(
-                    self._retire(old, [fresh, moved], final=[fresh]), [301]
+                    self._retire(
+                        old,
+                        [fresh, moved],
+                        final=[fresh, {**moved, "state": "DISMISSED"}],
+                    ),
+                    [301],
                 )
                 self.write.assert_called_once()
                 self.assertIn(
                     "reviews/301/dismissals", " ".join(self.write.call_args.args[0])
                 )
+
+    def test_reversed_rest_retarget_never_retires_a_new_head_approval(self):
+        fresh = approval(301, "b" * 40)
+        reversed_head = {**fresh, "commit_id": CLEAN_OLD}
+        for prior in (fresh, reversed_head):
+            with self.subTest(prior_rest=prior["commit_id"]):
+                with self.assertRaisesRegex(
+                    driver.CanaryDriveError, "identity changed"
+                ):
+                    self._retire(prior, [reversed_head])
+                self.write.assert_not_called()
+
+    def test_invalid_submission_time_is_rejected_before_any_write(self):
+        old = approval(301, CLEAN_OLD)
+        missing = {k: v for k, v in old.items() if k != "submitted_at"}
+        for row in (
+            missing,
+            {**old, "submitted_at": "not a time"},
+            {**old, "submitted_at": "2026-02-30T17:32:32Z"},
+        ):
+            with self.subTest(submitted=row.get("submitted_at")):
+                with self.assertRaisesRegex(
+                    driver.CanaryDriveError, "invalid canary approval evidence"
+                ):
+                    self._retire(old, [row])
+                self.write.assert_not_called()
+
+    def test_known_dismissal_requires_the_original_approval_evidence(self):
+        old = approval(301, CLEAN_OLD)
+        closed = {**old, "state": "DISMISSED", "commit_id": "b" * 40}
+        self.assertEqual(self._retire(old, [closed]), [])
+        self.write.assert_not_called()
+        for change in (
+            {"body": old["body"] + " edited"},
+            {"body": approval(301, "f" * 40)["body"]},
+            {"submitted_at": "2026-12-23T17:32:33Z"},
+            {"submitted_at": "2026-02-30T17:32:32Z"},
+            {"user": {**old["user"], "id": 1}},
+            {"commit_id": "a" * 40},
+        ):
+            bad = {**closed, **change}
+            with self.subTest(field=list(change), phase="before"):
+                with self.assertRaises(driver.CanaryDriveError):
+                    self._retire(old, [bad])
+                self.write.assert_not_called()
+            with self.subTest(field=list(change), phase="after"):
+                with self.assertRaises(driver.CanaryDriveError):
+                    self._retire(old, [old], final=[bad])
+                self.write.assert_called_once()
+        with self.assertRaisesRegex(driver.CanaryDriveError, "missing.*dismissal"):
+            self._retire(old, [old], final=[])
+        self.write.assert_called_once()
 
     def test_approval_provenance_must_survive_the_push(self):
         old = approval(301, CLEAN_OLD)
@@ -805,7 +862,10 @@ class DriveCanaryTests(unittest.TestCase):
                 side_effect=[
                     [first, second],
                     [first, second],
-                    [{**second, "submitted_at": "2026-12-23T17:32:33Z"}],
+                    [
+                        {**first, "state": "DISMISSED"},
+                        {**second, "submitted_at": "2026-12-23T17:32:33Z"},
+                    ],
                 ],
             ),
             patch.object(
@@ -814,7 +874,7 @@ class DriveCanaryTests(unittest.TestCase):
                 return_value=subprocess.CompletedProcess([], 0, reply, ""),
             ) as write,
         ):
-            prior = driver._active_app_approvals(4)
+            prior = driver._app_approvals(4)
             with self.assertRaisesRegex(driver.CanaryDriveError, "identity changed"):
                 driver._dismiss_prior_app_approvals(
                     4, "test", prior=prior, new_head="b" * 40, reason="refresh"
@@ -1095,7 +1155,9 @@ class DriveCanaryTests(unittest.TestCase):
         # Control characters and newlines are stripped from dismissal reason.
         with (
             patch.object(
-                driver.canary, "list_pr_reviews", side_effect=[valid_review, []]
+                driver.canary,
+                "list_pr_reviews",
+                side_effect=[valid_review, [{**valid_review[0], "state": "DISMISSED"}]],
             ),
             patch.object(
                 subprocess,

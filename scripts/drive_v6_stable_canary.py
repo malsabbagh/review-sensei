@@ -281,13 +281,14 @@ class Approval(NamedTuple):
     rest_head: str
     approved_head: str
     submitted_at: str
+    dismissed: bool = False
 
 
-def _active_app_approvals(
+def _app_approvals(
     pr_number: int, *, prior: dict[int, Approval] | None = None
 ) -> dict[int, Approval]:
-    """Validate the complete inventory before allowing any dismissal."""
-    active: dict[int, Approval] = {}
+    """Include dismissed rows only for IDs in the original active snapshot."""
+    approvals: dict[int, Approval] = {}
     seen: set[int] = set()
     for review in canary.list_pr_reviews(pr_number):
         if not isinstance(review, dict):
@@ -300,7 +301,7 @@ def _active_app_approvals(
         known = prior is not None and type(review_id) is int and review_id in prior
         if known and review.get("state") not in ("APPROVED", "DISMISSED"):
             raise CanaryDriveError("canary approval identity changed")
-        if review.get("state") != "APPROVED":
+        if not known and review.get("state") != "APPROVED":
             continue
         user = review.get("user")
         if not isinstance(user, dict) or user.get("login") != canary.APP:
@@ -317,11 +318,13 @@ def _active_app_approvals(
         if not isinstance(commit, str) or not canary.SHA.fullmatch(commit):
             raise CanaryDriveError("invalid canary approval commit")
         try:
-            approved = canary.approved_head(pr_number, review)
+            approved = canary.approval_marker_head(pr_number, review)
         except ValueError:
             raise CanaryDriveError("invalid canary approval evidence") from None
-        active[review_id] = Approval(commit, approved, review["submitted_at"])
-    return active
+        approvals[review_id] = Approval(
+            commit, approved, review["submitted_at"], review["state"] == "DISMISSED"
+        )
+    return approvals
 
 
 def _dismiss_prior_app_approvals(
@@ -339,11 +342,13 @@ def _dismiss_prior_app_approvals(
     dismissed: list[int] = []
     while True:
         # Revalidate every page before each PUT and after the last one.
-        active = _active_app_approvals(pr_number, prior=prior)
+        approvals = _app_approvals(pr_number, prior=prior)
+        if any(review_id not in approvals for review_id in dismissed):
+            raise CanaryDriveError("missing canary review after dismissal")
         stale = []
-        for review_id, current in active.items():
+        for review_id, current in approvals.items():
             old = prior.get(review_id)
-            if review_id in dismissed:
+            if review_id in dismissed and not current.dismissed:
                 raise CanaryDriveError("unexpected canary approval after dismissal")
             if old is None:
                 if current.rest_head != new_head or current.approved_head != new_head:
@@ -365,7 +370,8 @@ def _dismiss_prior_app_approvals(
                 or current.submitted_at != old.submitted_at
             ):
                 raise CanaryDriveError("canary approval identity changed")
-            stale.append(review_id)
+            if not current.dismissed:
+                stale.append(review_id)
         if not stale:
             return dismissed
         review_id = stale[0]
@@ -581,7 +587,7 @@ def refresh_canary_repo(
             new_head = sha(_git_run(repo, "rev-parse", "HEAD", env=env))
             if new_head == old_head:
                 raise CanaryDriveError("canary refresh did not change the head")
-            prior = _active_app_approvals(pr_number) if label == "clean" else {}
+            prior = _app_approvals(pr_number) if label == "clean" else {}
             latest_pr = canary.api(f"pulls/{pr_number}")
             if (
                 canary.ready_pr_head(latest_pr) != old_head
