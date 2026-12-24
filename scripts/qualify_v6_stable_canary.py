@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import subprocess
@@ -20,6 +21,7 @@ REPOSITORY_ID = 1492927857
 WORKFLOW = ".github/workflows/review-sensei-review.yml"
 CALLEE = "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml"
 APP = "reviewsensei[bot]"
+APP_USER_ID = 317764649
 STABLE_TAG = "v6-stable"
 MAX_REVIEW_PAGES = 20
 SHA = re.compile(r"[0-9a-f]{40}\Z")
@@ -62,6 +64,49 @@ def list_pr_reviews(pr_number: int, *, max_pages: int = MAX_REVIEW_PAGES) -> lis
     raise ValueError("canary review evidence is incomplete")
 
 
+def approved_head(pr_number: int, review: dict) -> str:
+    """Recover the exact v6 approval target independently of mutable REST commit_id."""
+    user = review.get("user")
+    submitted = review.get("submitted_at")
+    body = review.get("body")
+    if (
+        not isinstance(user, dict)
+        or user.get("login") != APP
+        or user.get("type") != "Bot"
+        or type(user.get("id")) is not int
+        or user["id"] != APP_USER_ID
+        or type(review.get("id")) is not int
+        or review["id"] < 1
+        or review.get("state") != "APPROVED"
+        or not isinstance(submitted, str)
+        or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", submitted
+        )
+        or not isinstance(body, str)
+    ):
+        raise ValueError("invalid canary approval identity")
+    github_time(submitted)
+    # Mirror v6_post_delivery._approval_payload. The untagged payload binds
+    # the full commit, while the operation binds the repository and PR.
+    marker = re.search(r":([0-9a-f]{40}):approval sha256=", body)
+    if not marker:
+        raise ValueError("missing canary approval marker")
+    head = marker[1]
+    text = f"✅ **ReviewSensei approved** commit `{head[:12]}`."
+    payload = {"commit_id": head, "event": "APPROVE", "body": text}
+    wire = json.dumps(
+        payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    )
+    digest = hashlib.sha256(wire.encode("utf-8")).hexdigest()
+    operation = f"v6:{REPOSITORY_ID}:{pr_number}:{head}:approval"
+    if (
+        body
+        != f"{text}\n\n<!-- reviewsensei:v6:effect op={operation} sha256={digest} -->"
+    ):
+        raise ValueError("invalid canary approval marker")
+    return head
+
+
 def validate_native_review(pr_number: int, sha, expected, started, completed):
     """Fetch all pages here so a caller cannot supply a truncated slice."""
     reviews = list_pr_reviews(pr_number)
@@ -81,6 +126,12 @@ def validate_native_review(pr_number: int, sha, expected, started, completed):
     ]
     if not candidates:
         raise ValueError("no exact-head App review in canary")
+    for candidate in candidates:
+        if (
+            candidate.get("state") == "APPROVED"
+            and approved_head(pr_number, candidate) != sha
+        ):
+            raise ValueError("canary approval targets another head")
     review = max(candidates, key=lambda item: (item["submitted_at"], item["id"]))
     if review["state"] != expected or not (
         github_time(started)

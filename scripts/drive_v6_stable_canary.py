@@ -13,6 +13,7 @@ import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 import qualify_v6_stable_canary as canary
 import release_docs as docs
@@ -276,49 +277,98 @@ def validate_canary_pr(pr_number: int, multiplier: int) -> tuple[str, str]:
     return head_ref, head_sha
 
 
-def _active_app_approvals(pr_number: int) -> dict[int, str]:
+class Approval(NamedTuple):
+    rest_head: str
+    approved_head: str
+    submitted_at: str
+
+
+def _active_app_approvals(
+    pr_number: int, *, prior: dict[int, Approval] | None = None
+) -> dict[int, Approval]:
     """Validate the complete inventory before allowing any dismissal."""
-    active: dict[int, str] = {}
+    active: dict[int, Approval] = {}
+    seen: set[int] = set()
     for review in canary.list_pr_reviews(pr_number):
         if not isinstance(review, dict):
             raise CanaryDriveError("unexpected canary review payload")
+        review_id = review.get("id")
+        if type(review_id) is int:
+            if review_id in seen:
+                raise CanaryDriveError("invalid canary review ID")
+            seen.add(review_id)
+        known = prior is not None and type(review_id) is int and review_id in prior
+        if known and review.get("state") not in ("APPROVED", "DISMISSED"):
+            raise CanaryDriveError("canary approval identity changed")
         if review.get("state") != "APPROVED":
             continue
         user = review.get("user")
         if not isinstance(user, dict) or user.get("login") != canary.APP:
+            if known or (
+                isinstance(user, dict) and user.get("id") == canary.APP_USER_ID
+            ):
+                raise CanaryDriveError("unexpected canary App identity")
             continue
         if user.get("type") != "Bot":
             raise CanaryDriveError("unexpected canary App identity")
-        review_id = review.get("id")
-        if type(review_id) is not int or review_id < 1 or review_id in active:
+        if type(review_id) is not int or review_id < 1:
             raise CanaryDriveError("invalid canary review ID")
         commit = review.get("commit_id")
         if not isinstance(commit, str) or not canary.SHA.fullmatch(commit):
             raise CanaryDriveError("invalid canary approval commit")
-        active[review_id] = commit
+        try:
+            approved = canary.approved_head(pr_number, review)
+        except ValueError:
+            raise CanaryDriveError("invalid canary approval evidence") from None
+        active[review_id] = Approval(commit, approved, review["submitted_at"])
     return active
 
 
 def _dismiss_prior_app_approvals(
-    pr_number: int, token: str, *, reason: str, prior: dict[int, str], new_head: str
+    pr_number: int,
+    token: str,
+    *,
+    reason: str,
+    prior: dict[int, Approval],
+    new_head: str,
 ) -> list[int]:
     """Dismiss only pre-push App approvals that survived the leased push."""
     clean_reason = "".join(ch for ch in reason if ch >= " " and ch != "\x7f").strip()
     if not clean_reason or len(clean_reason.encode("utf-8")) > 1024:
         raise CanaryDriveError("invalid canary review dismissal reason")
-    active = _active_app_approvals(pr_number)
-    # A review racing the push is safe to preserve only on the new commit.
-    # Check the entire snapshot before the first write, even if prior is empty.
-    for review_id, commit in active.items():
-        if review_id in prior:
-            if commit != prior[review_id] or commit == new_head:
-                raise CanaryDriveError("canary approval identity changed")
-        elif commit != new_head:
-            raise CanaryDriveError("unexpected prior canary approval after push")
     dismissed: list[int] = []
-    for review_id in active:
-        if review_id not in prior:
-            continue
+    while True:
+        # Revalidate every page before each PUT and after the last one.
+        active = _active_app_approvals(pr_number, prior=prior)
+        stale = []
+        for review_id, current in active.items():
+            old = prior.get(review_id)
+            if review_id in dismissed:
+                raise CanaryDriveError("unexpected canary approval after dismissal")
+            if old is None:
+                if current.rest_head != new_head or current.approved_head != new_head:
+                    if dismissed:
+                        raise CanaryDriveError(
+                            "unexpected canary approval after dismissal"
+                        )
+                    raise CanaryDriveError(
+                        "unexpected prior canary approval after push"
+                    )
+                continue
+            # GitHub can carry a review to the new REST head without changing
+            # the actual approval. Only that specific transition is allowed.
+            if (
+                old.rest_head == new_head
+                or old.approved_head == new_head
+                or current.rest_head not in (old.rest_head, new_head)
+                or current.approved_head != old.approved_head
+                or current.submitted_at != old.submitted_at
+            ):
+                raise CanaryDriveError("canary approval identity changed")
+            stale.append(review_id)
+        if not stale:
+            return dismissed
+        review_id = stale[0]
         resp = subprocess.run(
             [
                 "gh",
@@ -352,13 +402,6 @@ def _dismiss_prior_app_approvals(
         ):
             raise CanaryDriveError("failed to dismiss prior canary approval")
         dismissed.append(review_id)
-    if dismissed:
-        # A successful PUT covers only its own ID. Check once for stale
-        # approvals that raced the writes, without widening the dismissal set.
-        for review_id, commit in _active_app_approvals(pr_number).items():
-            if review_id in prior or commit != new_head:
-                raise CanaryDriveError("unexpected canary approval after dismissal")
-    return dismissed
 
 
 def _push_branch_with_lease(

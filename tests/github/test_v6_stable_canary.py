@@ -6,6 +6,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from tests.support.stable_canary import approval
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 try:
@@ -46,13 +48,7 @@ def run():
 
 
 def review():
-    return {
-        "id": 57,
-        "user": {"login": canary.APP, "type": "Bot"},
-        "commit_id": HEAD,
-        "submitted_at": "2026-12-11T10:01:00Z",
-        "state": "APPROVED",
-    }
+    return approval(57, HEAD, pr=10, submitted="2026-12-11T10:01:00Z")
 
 
 def documents():
@@ -151,6 +147,36 @@ class StableCanaryTests(unittest.TestCase):
                 bad["pulls/10/reviews?per_page=100"][0].update(change)
                 with self.assertRaisesRegex(ValueError, error):
                     self.check(bad)
+
+    def test_retargeted_review_is_not_fresh_even_with_matching_rest_head_and_time(self):
+        current = review()
+        for body in (
+            approval(57, SOURCE, pr=10)["body"],
+            approval(57, HEAD[:12] + "c" * 28, pr=10)["body"],
+            approval(57, HEAD, pr=11)["body"],
+            current["body"].replace("1492927857", "1492927858"),
+            current["body"].replace("sha256=", "sha256=0"),
+            current["body"].split("sha256=")[0] + "sha256=" + "0" * 64 + " -->",
+            current["body"] + current["body"],
+            "",
+        ):
+            with self.subTest(body=body):
+                data = documents()
+                data["pulls/10/reviews?per_page=100"][0]["body"] = body
+                with self.assertRaises(ValueError):
+                    self.check(data)
+
+    def test_native_approval_requires_the_exact_app_user_and_positive_review_id(self):
+        for change in (
+            {"user": {**review()["user"], "id": 42}},
+            {"id": True},
+            {"id": 0},
+        ):
+            with self.subTest(change=change):
+                data = documents()
+                data["pulls/10/reviews?per_page=100"][0].update(change)
+                with self.assertRaises(ValueError):
+                    self.check(data)
 
     def test_changed_receipt_or_wrong_case_rejected(self):
         changed = copy.deepcopy(RECEIPT)

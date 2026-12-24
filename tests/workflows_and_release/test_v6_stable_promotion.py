@@ -15,6 +15,8 @@ from pathlib import Path
 from unittest.mock import call, patch
 from urllib.error import HTTPError
 
+from tests.support.stable_canary import approval
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 try:
@@ -82,11 +84,8 @@ def fixtures(stable=False):
         ]
         records[f"pulls/{pr}/reviews?per_page=100"] = [
             {
-                "id": run + 100,
-                "user": {"type": "Bot", "login": marshal.canary.APP},
+                **approval(run + 100, head, pr=pr, submitted=prefix + "T09:02:00Z"),
                 "state": state,
-                "commit_id": head,
-                "submitted_at": prefix + "T09:02:00Z",
             }
         ]
         row = {
