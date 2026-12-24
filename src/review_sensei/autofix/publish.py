@@ -104,7 +104,10 @@ class PublisherEnrollment:
             )
             or self.coauthor_id is not None
             and (
-                not _positive(self.coauthor_id) or self.coauthor_id == self.publisher_id
+                not _positive(self.coauthor_id)
+                or self.coauthor_id == self.publisher_id
+                # Preserve historical receipt reads across an enrollment upgrade.
+                or (not read_only and self.coauthor_id == self.committer_id)
             )
             or not all(
                 type(flag) is bool
@@ -364,7 +367,9 @@ def _run(argv: list[str], directory: Path) -> bytes:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not selector.select(timeout=remaining):
                     break
-                part = os.read(child.stdout.fileno(), 65536)
+                part = os.read(
+                    child.stdout.fileno(), min(65536, MAX_DOCUMENT + 1 - len(raw))
+                )
                 if not part:
                     if child.wait(timeout=max(0.0, deadline - time.monotonic())) == 0:
                         return bytes(raw)
@@ -510,14 +515,53 @@ _REFUSED = {
 }
 
 
+def valid_nonconfirmation(status: object, reason: object) -> bool:
+    """The only non-confirmed observations safe to retain and render."""
+    return type(reason) is str and (
+        status == "held"
+        and reason in _HELD
+        or status == "refused"
+        and reason in _REFUSED
+        or status == "discrepant"
+        and reason == "autofix_commit_mismatch"
+    )
+
+
 def _result(
     envelope: Document,
     enrollment: PublisherEnrollment,
     authorization: Document,
     now: int,
 ) -> Document:
+    data = validate_publication_result(
+        envelope.get("data"), enrollment, authorization, now
+    )
+    expected = {
+        "kind": "command_result",
+        "schema_version": "1.0",
+        "command": "autofix-publish",
+        "operation_key": authorization["body"]["operation_key"],
+        "ok": True,
+        "disposition": "observed",
+        "run_id": None,
+        "run_revision": None,
+        "state": None,
+        "errors": [],
+        "warnings": [],
+        "next_actions": [],
+        "extensions": {},
+        "data": data,
+    }
+    if canonical(envelope) != canonical(expected):
+        refuse("publisher_unresolved")
+    return data
+
+
+def validate_publication_result(
+    data: object, enrollment: PublisherEnrollment, authorization: Document, now: int
+) -> Document:
+    """Check the same result and signed receipt on first observation and replay."""
     auth = authorization["body"]
-    data = envelope.get("data")
     if type(data) is not dict:
         refuse("publisher_unresolved")
     status, reason, head, receipt = (
@@ -537,45 +581,22 @@ def _result(
     else:
         if (
             receipt is not None
-            or type(reason) is not str
-            or not (
-                status == "held"
-                and reason in _HELD
-                or status == "refused"
-                and reason in _REFUSED
-                and head is None
-                or status == "discrepant"
-                and reason == "autofix_commit_mismatch"
-            )
+            or not valid_nonconfirmation(status, reason)
+            or (status == "refused" and head is not None)
         ):
             refuse("publisher_unresolved")
         current = False
     expected = {
-        "kind": "command_result",
-        "schema_version": "1.0",
-        "command": "autofix-publish",
+        "schema": "sensei.autofix-publish-result/1",
+        "status": status,
+        "reason": reason,
         "operation_key": auth["operation_key"],
-        "ok": True,
-        "disposition": "observed",
-        "run_id": None,
-        "run_revision": None,
-        "state": None,
-        "errors": [],
-        "warnings": [],
-        "next_actions": [],
-        "extensions": {},
-        "data": {
-            "schema": "sensei.autofix-publish-result/1",
-            "status": status,
-            "reason": reason,
-            "operation_key": auth["operation_key"],
-            "proposal_digest": auth["proposal_digest"],
-            "expected_head_sha": auth["expected_head_sha"],
-            "observed_head_sha": head,
-            "current": current,
-            "receipt": receipt,
-        },
+        "proposal_digest": auth["proposal_digest"],
+        "expected_head_sha": auth["expected_head_sha"],
+        "observed_head_sha": head,
+        "current": current,
+        "receipt": receipt,
     }
-    if canonical(envelope) != canonical(expected):
+    if canonical(data) != canonical(expected):
         refuse("publisher_unresolved")
     return data

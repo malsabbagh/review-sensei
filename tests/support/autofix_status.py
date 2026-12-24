@@ -28,6 +28,7 @@ PR = 42
 OLD, NEW, BASE, MERGE, QUEUE = (x * 40 for x in "2abce")
 KEY = bytes(range(32))
 DATE = "2026-12-22T12:00:00Z"
+REVIEW_DATE = "2026-12-22T12:00:05Z"
 NOW = int(datetime.fromisoformat(DATE).timestamp())
 TRAILER = "Signed-off-by: Synthetic Example <fixture@example.invalid>"
 
@@ -252,6 +253,7 @@ class History:
             "merge_commit_sha": MERGE,
         }
         self.peers = [deepcopy(self.pr)]
+        self.issue_events = []
         self.events = [
             {
                 "id": "2001",
@@ -314,7 +316,7 @@ class History:
                 "user": actor(REVIEWER),
                 "state": "APPROVED",
                 "commit_id": NEW,
-                "submitted_at": DATE,
+                "submitted_at": REVIEW_DATE,
                 "body": _approval_payload(NEW, op + ":approval")[1]["body"],
             },
             {
@@ -322,7 +324,7 @@ class History:
                 "user": actor(OWNER),
                 "state": "APPROVED",
                 "commit_id": NEW,
-                "submitted_at": DATE,
+                "submitted_at": REVIEW_DATE,
             },
         ]
         identity = {
@@ -404,6 +406,8 @@ class History:
             return self.peers
         if suffix == "/events":
             return self.events
+        if suffix == f"/issues/{PR}/events":
+            return self.issue_events
         if suffix == f"/pulls/{PR}/reviews":
             return self.reviews
         if suffix == "/actions/runs":

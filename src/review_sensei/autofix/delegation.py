@@ -208,7 +208,7 @@ def bind_delegation(
     return _seal(body, policy.key, _HANDOFF)
 
 
-def invoke_delegated(
+def validated_delegated_request(
     *,
     enrollment: PublisherEnrollment,
     policy: DelegationPolicy,
@@ -217,7 +217,7 @@ def invoke_delegated(
     read_only: bool,
     now: int,
 ) -> Document:
-    """A revoked policy stops new sends. Its original role key can still reconcile an old send."""
+    """Return the authenticated request without contacting the publisher."""
     request = _proposal(enrollment, proposal, now=now, read_only=read_only)
     policy.check_key(enrollment)
     auth = _authenticated(authorization, policy.key, _HANDOFF)
@@ -235,4 +235,25 @@ def invoke_delegated(
         _handoff(enrollment, proposal, times, delegation_hash, qualification)
     ):
         refuse("delegation_mismatch")
+    return request
+
+
+def invoke_delegated(
+    *,
+    enrollment: PublisherEnrollment,
+    policy: DelegationPolicy,
+    authorization: Document,
+    proposal: Document,
+    read_only: bool,
+    now: int,
+) -> Document:
+    """A revoked policy stops new sends. Its original role key can still reconcile an old send."""
+    validated_delegated_request(
+        enrollment=enrollment,
+        policy=policy,
+        authorization=authorization,
+        proposal=proposal,
+        read_only=read_only,
+        now=now,
+    )
     return _invoke_authenticated(enrollment, authorization, proposal, read_only, now)

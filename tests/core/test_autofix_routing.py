@@ -194,8 +194,18 @@ def test_unsupported_routes_stop_before_authorization(config, listing, reason):
         {"max_proposal_bytes": True},
     ],
 )
-def test_each_missing_or_stale_grant_holds_the_selected_role(change):
-    grant = CodeGrant(
+def test_each_missing_or_stale_grant_holds_the_selected_role(change, operator_grant):
+    reads = []
+    with pytest.raises(ReviewInputError):
+        choose(
+            SINGLE, caps(CODEX), grant=replace(operator_grant, **change), reads=reads
+        )
+    assert reads == ["codex"]
+
+
+@pytest.fixture
+def operator_grant():
+    return CodeGrant(
         "c" * 64,
         "linux",
         "local",
@@ -208,9 +218,27 @@ def test_each_missing_or_stale_grant_holds_the_selected_role(change):
         600,
         65536,
     )
+
+
+@pytest.mark.parametrize("context", ["native-only", "include"])
+@pytest.mark.parametrize("enrolled", ["native-only", "include"])
+@pytest.mark.parametrize("egress", [True, False])
+def test_remote_context_needs_exact_enrollment_and_separate_egress(
+    operator_grant, context, enrolled, egress
+):
+    listing = caps(CODEX | {"context": context})
+    grant = replace(operator_grant, context=enrolled, egress_allowed=egress)
     reads = []
-    with pytest.raises(ReviewInputError):
-        choose(SINGLE, caps(CODEX), grant=replace(grant, **change), reads=reads)
+    if context == enrolled and egress:
+        selected = choose(SINGLE, listing, grant=grant, reads=reads)
+        assert selected.grant.context == context
+    else:
+        reason = (
+            "check_code_qualification" if context != enrolled else "code_egress_denied"
+        )
+        with pytest.raises(ReviewInputError) as caught:
+            choose(SINGLE, listing, grant=grant, reads=reads)
+        assert caught.value.diagnostic == "autofix_" + reason
     assert reads == ["codex"]
 
 
@@ -231,6 +259,56 @@ def test_each_missing_or_stale_grant_holds_the_selected_role(change):
 def test_repository_policy_never_selects_a_secret_or_command(text):
     with pytest.raises(ReviewInputError):
         parse_configuration_text(text)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        False,
+        "profile",
+        [],
+        1.5,
+        2**53,
+        b"invalid",
+        caps(1.5) | {"extra": True},
+        {k: v for k, v in caps(1.5).items() if k != "version"},
+        caps(CODEX) | {"profiles": {"unexpected": 1.5}},
+        caps(1.5) | {"schema": "unsupported"},
+    ],
+)
+def test_wrong_capability_root_reports_runtime_error_before_authorization(value):
+    reads = []
+    with pytest.raises(ReviewInputError) as caught:
+        choose(SINGLE, value, reads=reads)
+    assert caught.value.diagnostic == "autofix_code_runtime_incompatible"
+    assert not reads
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        None,
+        "codex",
+        [],
+        *[{k: v for k, v in CODEX.items() if k != missing} for missing in CODEX],
+        *[CODEX | {key: []} for key in CODEX],
+        CODEX | {"model": {}},
+        CODEX | {"effort": 1.5},
+        CODEX | {"configuration_sha256": 2**53},
+        CODEX | {"keyed": 1},
+        CODEX | {"available": 0},
+        CODEX | {"reason": "missing"},
+        CODEX | {"available": False},
+        {k: v for k, v in (CODEX | {"available": False}).items() if k != "reason"},
+    ],
+)
+def test_malformed_rows_fail_validation_before_selection(row):
+    reads = []
+    with pytest.raises(ReviewInputError) as caught:
+        choose(SINGLE, caps(row), reads=reads)
+    assert caught.value.diagnostic == "autofix_code_capabilities_invalid"
+    assert not reads
 
 
 def test_code_disabled_is_lazy_and_legacy_review_remains_independent():
@@ -332,6 +410,25 @@ def test_keyed_golden_fixture_requires_separate_synthetic_enrollment(
     assert not reads
 
 
+@pytest.mark.parametrize("marker", [1, 0, None, "true", [], {}])
+def test_invalid_transport_marker_stops_before_capability_discovery(marker):
+    def unexpected(*args):
+        pytest.fail("invalid transport requested discovery or authorization")
+
+    with pytest.raises(ReviewInputError) as caught:
+        resolve_code(
+            parse_configuration_text(SINGLE).autofix,
+            capabilities=unexpected,
+            authorize=unexpected,
+            version="0.1.0a1",
+            platform="linux",
+            execution="local",
+            now=9,
+            synthetic=marker,
+        )
+    assert caught.value.diagnostic == "autofix_code_transport_unqualified"
+
+
 @pytest.mark.parametrize("marker", [1, 0, None, "true"])
 def test_synthetic_selection_requires_an_explicit_boolean(fixture_listing, marker):
     for listing in (fixture_listing, caps(CODEX)):
@@ -416,3 +513,10 @@ def test_disabled_configuration_can_retain_dormant_routing():
     assert not parse_configuration_text(text).autofix.enabled
     with pytest.raises(ReviewInputError, match="disabled"):
         choose(text, {}, reads=[])
+
+
+def test_disabled_integration_still_validates_the_shared_default():
+    text = SINGLE.replace("enabled: true", "enabled: false")
+    assert parse_configuration_text(text).autofix.enabled is False
+    with pytest.raises(ReviewInputError, match=r"routing\.default_profile"):
+        parse_configuration_text(text + "routing:\n  default_profile: unknown\n")

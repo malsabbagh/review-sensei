@@ -71,18 +71,21 @@ sys.stdout.buffer.write(canonical_bytes(grant))
 
 
 def _owner(code, temp, program, inputs):
-    proc = subprocess.run(
-        [code.with_name("python"), "-IB", "-c", program],
-        input=canonical(inputs),
-        capture_output=True,
-        cwd=temp,
-        timeout=45,
-        env={
-            "PATH": os.defpath,
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": os.devnull,
-        },
-    )
+    with tempfile.TemporaryDirectory(dir=temp) as empty:
+        proc = subprocess.run(
+            [code.with_name("python"), "-IB", "-c", program],
+            input=canonical(inputs),
+            capture_output=True,
+            cwd=empty,
+            timeout=45,
+            env={
+                "HOME": empty,
+                "PATH": os.defpath,
+                "PYTHONSAFEPATH": "1",
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+            },
+        )
     if proc.returncode or proc.stderr:
         raise ValueError(
             "Installed synthetic evidence export failed"

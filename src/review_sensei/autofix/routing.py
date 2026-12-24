@@ -87,10 +87,10 @@ class CodeSelection:
 
 
 def _profiles(caps: Document, *, version: str, platform: str) -> list[Document]:
-    canonical(caps)
+    # An incompatible envelope takes precedence over errors inside its profiles.
     if (
         type(caps) is not dict
-        or set(caps)
+        or caps.keys()
         != {"schema", "version", "platform", "default_provider", "profiles"}
         or caps["schema"] != "sensei.autofix-capabilities/1"
         or caps["version"] != version
@@ -101,6 +101,7 @@ def _profiles(caps: Document, *, version: str, platform: str) -> list[Document]:
     ):
         refuse("code_runtime_incompatible")
     try:
+        canonical(caps)
         validate_public_document(caps, "autofix-capabilities")
     except ReviewInputError:
         refuse("code_capabilities_invalid")
@@ -164,7 +165,7 @@ def _transport(row: Document, *, synthetic: bool) -> tuple[str, str]:
             refuse("expected_synthetic_profile")
         return ("synthetic", "local")
     transport = _TRANSPORTS.get((row["provider"], row["backend"]))
-    if synthetic is not False or transport is None:
+    if transport is None:
         refuse("code_transport_unqualified")
     return transport
 
@@ -183,6 +184,8 @@ def resolve_code(
     """Resolve one keyed owner. No retry, model substitution or ambient credential reads."""
     if cfg.enabled is not True:
         refuse("disabled")
+    if type(synthetic) is not bool:
+        refuse("code_transport_unqualified")
     caps = capabilities()
     origin, row = _select(
         cfg, caps, _profiles(caps, version=version, platform=platform)

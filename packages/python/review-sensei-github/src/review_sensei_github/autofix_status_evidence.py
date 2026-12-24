@@ -97,6 +97,11 @@ _STATUS = (
 class Hold(ReviewInputError):
     """Only closed reason codes may cross the output boundary."""
 
+    def __init__(self, reason: str) -> None:
+        if type(reason) is not str or not re.fullmatch(r"[a-z][a-z_]{1,63}", reason):
+            reason = "evidence_unverified"
+        super().__init__(reason)
+
 
 def require(condition: object, code: str = "evidence_unverified") -> None:
     if not condition:
@@ -112,21 +117,39 @@ def identity(value: object, size: int = 64) -> bool:
 
 
 def read_file(path: Path, *, private: bool = False) -> bytes:
-    require(path.is_file() and not path.is_symlink(), "evidence_unavailable")
+    if private:
+        require(os.name == "posix", "receipt_key_platform_unsupported")
+    require(path.is_file(), "evidence_unavailable")
+    original = path.lstat()
+    require(stat.S_ISREG(original.st_mode), "evidence_unavailable")
     maximum = 64 if private else MAX_DOCUMENT
-    with path.open("rb") as stream:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
         info = os.fstat(stream.fileno())
-        require(stat.S_ISREG(info.st_mode) and info.st_size <= maximum)
+        require(
+            stat.S_ISREG(info.st_mode) and os.path.samestat(original, info),
+            "evidence_unavailable",
+        )
+        require(
+            info.st_size <= maximum,
+            "receipt_key_unavailable" if private else "evidence_unverified",
+        )
         if private:
             require(
-                os.name == "posix"
-                and info.st_uid == os.getuid()
+                info.st_uid == os.getuid()
                 and info.st_nlink == 1
                 and not info.st_mode & 0o077,
                 "receipt_key_not_private",
             )
         raw = stream.read(maximum + 1)
-    require(len(raw) == info.st_size)
+        after = os.fstat(stream.fileno())
+        require(
+            len(raw) == info.st_size
+            and info.st_ctime_ns == after.st_ctime_ns
+            and info.st_mtime_ns == after.st_mtime_ns
+            and os.path.samestat(after, path.lstat()),
+            "evidence_unavailable",
+        )
     return raw
 
 

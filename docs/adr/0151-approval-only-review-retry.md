@@ -58,6 +58,28 @@ token can request a retry, GitHub reports the expected triggering actor,
 attempt two succeeds under the original run ID with provider steps skipped,
 and no third attempt starts. Keep the App check and normal CI authoritative.
 
+## Same-repository PR bases (2026-12-23)
+
+Stacked PRs can receive a valid approval while their parent is still open.
+Keep the Actions writer on trusted `main` and bind the PR's target branch
+by both name and commit. Compare those fields across the listener, review
+run, App check and live PR. The pinned runner also checks the original
+event's `GITHUB_BASE_REF`. Branch names are data only. Caller files at both
+commits must still match the trusted caller.
+
+Require one review run for that PR, head and base. Ignore a completed run
+on a different base of the same PR or a first-attempt caller proven to have
+skipped every step. Recheck before dispatch and on attempt two. Picking the
+latest failure could otherwise hide a competing review or a successful run.
+
+The v1 marker predates this support. For a non-main target, compare the
+verifier in the original verified tag's commit with the trusted verifier
+before requesting a rerun. This preserves the reusable workflow and consumer
+contracts. A verifier change can temporarily hold these retries until signed
+v6 catches up. Jobs pinned to a different verifier remain ineligible on
+non-main bases. Exercise stacked and release branches, same-commit retargets,
+old verifiers and competing runs offline. Use the signed rollout and rollback
+above, then observe the first eligible stacked retry.
 
 ## Downstream extension: approval-only execution, unchanged callers
 

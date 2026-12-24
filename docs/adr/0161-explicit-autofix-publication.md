@@ -24,6 +24,13 @@ the same publication operation. Only Code can perform the conditional update.
 Review checks the entire response and authenticates the receipt against the
 original authorization. It reports the current head separately.
 
+Under the exclusive subject lock, the owner stages the proposal, authorization
+and sealed claim together. A single directory rename makes that confirmation
+visible to recovery. The owner checks fresh authority again before installing
+it under `publication/` and retains a separate copy of the claim outside that
+directory. An interrupted installation may resume only with those same bytes.
+A read-only observation never installs a handoff or requests a new grant.
+
 ## Scope
 
 The [operator contract](../autofix-publication.md) covers explicit local

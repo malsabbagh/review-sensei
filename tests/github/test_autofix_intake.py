@@ -301,6 +301,8 @@ def test_held_review_has_no_work_and_scope_never_widens():
         b"schema: 1\nintegrations: [invalid\n",
         b"schema: 1\nschema: 1\n",
         b"schema: 1\nunknown_policy_field: private-value\n",
+        b"schema: 1\nrouting:\n  default_profile: invalid\n",
+        b"schema: 1\nintegrations:\n  autofix:\n    enabled: true\n    mode: invalid\n",
     ],
 )
 def test_malformed_pinned_policy_stops_before_tree_reads(policy, hosted):
@@ -308,8 +310,31 @@ def test_malformed_pinned_policy_stops_before_tree_reads(policy, hosted):
     with pytest.raises(ReviewInputError) as caught:
         gh.admit(hosted=hosted)
     assert str(caught.value) == caught.value.diagnostic == "autofix_policy_parse_failed"
-    assert caught.value.__context__ is None
+    assert caught.value.__context__ is caught.value.__cause__ is None
     assert not any("/git/" in path for _, path in gh.calls)
+
+
+@pytest.mark.parametrize("hosted", [True, False])
+@pytest.mark.parametrize("policy_mode", ["propose", "explicit", "apply"])
+@pytest.mark.parametrize("enrolled_mode", ["propose", "explicit", "apply"])
+def test_pinned_policy_must_match_the_enrolled_mode_exactly(
+    hosted, policy_mode, enrolled_mode
+):
+    policy = (
+        "schema: 1\nintegrations:\n  autofix:\n    enabled: true\n"
+        f"    mode: {policy_mode}\n"
+    )
+    gh = History(policy=policy.encode())
+    scope = replace(gh.scope, mode=enrolled_mode)
+    if policy_mode == enrolled_mode:
+        admitted = gh.admit(hosted=hosted, scope=scope)
+        assert admitted.scope == scope
+        assert admitted.request(ROUTE, now=1)["effects"] == ["propose"]
+    else:
+        with pytest.raises(ReviewInputError) as caught:
+            gh.admit(hosted=hosted, scope=scope)
+        assert caught.value.diagnostic == "autofix_disabled"
+        assert not any("/git/" in path for _, path in gh.calls)
 
 
 def test_pr_level_comment_collection_preserves_native_line_and_side():

@@ -22,6 +22,7 @@ from .autofix_status_evidence import (
     sha,
 )
 from .checks import REVIEW_CHECK_EXTERNAL_ID, REVIEW_CHECK_NAME, review_check_outcome
+from .errors import GitHubHTTPError
 from .http import GitHubHttp
 from .v6_post_delivery import _approval_payload
 from .v6_recovery_ledger import canonical_sha256, effect_tag
@@ -93,12 +94,11 @@ def _trailers(message: str, name: str, expected: str | None) -> None:
     if expected is None:
         require(not matches, "unexpected_attribution")
         return
+    boundary = max((i for i, row in enumerate(lines) if not row), default=-1)
+    require(len(matches) == 1 and boundary >= 0, "trailer_missing_or_ambiguous")
+    block = lines[boundary + 1 :]
     require(
-        len(matches) == 1 and "" in lines[: matches[0]], "trailer_missing_or_ambiguous"
-    )
-    block = lines[len(lines) - lines[::-1].index("") :]
-    require(
-        lines[matches[0]] in block
+        matches[0] > boundary
         and all(re.fullmatch(r"[A-Za-z0-9-]+: [^\r\n]+", row) for row in block)
         and lines[matches[0]].startswith(name + ": ")
         and sha(lines[matches[0]].encode()) == expected,
@@ -119,6 +119,7 @@ class _Reader:
         self.pr_path = f"{self.path}/pulls/{self.number}"
         self.http = http
         self.token = token
+        self.row_ids: dict[str, set[int | str]] = {}
 
     def get(self, path: str, *, variables: Document | None = None) -> Document:
         body: Document | None = (
@@ -135,33 +136,54 @@ class _Reader:
         return result
 
     def rows(self, path: str) -> list[Document]:
-        rows = self.http.paginate(path=path, token=self.token)
+        # These endpoints return bare arrays without total_count. Require a
+        # complete response on every page and the same IDs on both walks.
+        try:
+            rows = self.http.paginate(
+                path=path, token=self.token, require_http_200=True
+            )
+        except GitHubHTTPError as exc:
+            if exc.http_status is not None and 200 < exc.http_status < 300:
+                raise Hold("incomplete_inventory") from exc
+            raise
         require(all(type(row) is dict for row in rows))
-        ids = [row["id"] for row in rows]
-        require(len(ids) == len(set(ids)), "ambiguous_inventory")
+        ids = {row["id"] for row in rows}
+        require(len(rows) == len(ids), "ambiguous_inventory")
+        require(self.row_ids.setdefault(path, ids) == ids, "incomplete_inventory")
         return rows
 
     def inventory(self, path: str, name: str) -> list[Document]:
         rows: list[Document] = []
         total = None
-        for page in range(1, 11):
+        # At most ten pages of records. A full final page needs one more
+        # read to establish EOF, even when it exactly matches total_count.
+        for page in range(1, 12):
             data = self.get(f"{self.path}{path}&per_page=100&page={page}")
             count = data["total_count"]
             require(
-                type(count) is int and 0 <= count <= 1000 and total in (None, count)
+                type(count) is int and 0 <= count <= 1000 and total in (None, count),
+                "incomplete_inventory",
             )
             total = count
             batch = data[name]
-            require(type(batch) is list and len(batch) <= 100)
+            require(
+                type(batch) is list
+                and len(batch) <= 100
+                and len(rows) + len(batch) <= total,
+                "incomplete_inventory",
+            )
             rows.extend(batch)
-            if len(rows) == total:
-                ids = [row["id"] for row in rows]
-                require(all(map(positive, ids)) and len(set(ids)) == total)
+            if len(batch) < 100:
+                require(len(rows) == total, "incomplete_inventory")
+                ids = {row["id"] for row in rows}
+                require(all(map(positive, ids)) and len(ids) == total)
+                require(
+                    self.row_ids.setdefault(path, ids) == ids, "incomplete_inventory"
+                )
                 return rows
-            require(len(batch) == 100 and len(rows) < total)
         raise Hold("incomplete_inventory")
 
-    def pr(self) -> Document:
+    def pr(self) -> tuple[Document, str]:
         pr = self.get(self.pr_path)
         require(
             _same(pr["id"], self.policy["pull_request_id"])
@@ -181,8 +203,20 @@ class _Reader:
                 and _same(repo["owner"]["id"], OWNER[0]),
                 "branch_or_head_changed",
             )
-        _actor(pr["user"])
-        return pr
+        # Each read checks both branches and the PR against enrollment.
+        # Bind the observed author and tested merge too, excluding display
+        # fields such as title, comment counts and avatar URLs.
+        subject: Document = {
+            "id": pr["id"],
+            "head": pr["head"]["sha"],
+            "base": pr["base"]["sha"],
+            "author": _actor(pr["user"]),
+        }
+        if any(
+            item["target"] == "test_merge" for item in self.policy["required_checks"]
+        ):
+            subject["merge_commit_sha"] = pr["merge_commit_sha"]
+        return pr, canonical_sha256(subject)
 
     def peers(self) -> list[tuple[int, int, str]]:
         peers = self.rows(f"{self.path}/pulls?state=open&sort=created&direction=asc")
@@ -271,6 +305,22 @@ class _Reader:
             < self.confirmation["expires_at"],
             "push_event_mismatch",
         )
+        # The same commit can become current again. The return event might
+        # not have arrived yet, even when all three PR reads show this SHA.
+        for event in events:
+            if event is item:
+                continue
+            if event["type"] == "PushEvent":
+                same_ref = event["payload"]["ref"] == payload["ref"]
+            elif event["type"] in ("CreateEvent", "DeleteEvent"):
+                same_ref = (
+                    event["payload"]["ref_type"] == "branch"
+                    and event["payload"]["ref"] == self.original["head_ref"]
+                )
+            else:
+                continue
+            if same_ref:
+                require(_time(event["created_at"]) < pushed, "branch_or_head_changed")
         return _gate(
             "observed",
             "push_verified",
@@ -279,9 +329,37 @@ class _Reader:
             pushed_at=item["created_at"],
         )
 
-    def reviews(self, pr: Document, after: float) -> Document:
+    def native_approval(
+        self, review: Document, submitted: float, dismissed: dict[int, float]
+    ) -> Document:
+        op = f"v6:{self.policy['repository_id']}:{self.number}:{self.head}:approval"
+        require(
+            review["body"] == _approval_payload(self.head, op)[1]["body"],
+            "app_approval_unverified",
+        )
+        if dismissed:
+            # A DISMISSED review retains its original submission time. Only
+            # the PR's matching dismissal event establishes when it was revoked.
+            seen: set[int] = set()
+            for event in self.rows(f"{self.path}/issues/{self.number}/events"):
+                if event["event"] != "review_dismissed":
+                    continue
+                rid = event["dismissed_review"]["review_id"]
+                require(positive(rid) and rid != review["id"], "dismissal_unverified")
+                if rid in dismissed:
+                    when = _time(event["created_at"])
+                    require(
+                        rid not in seen and dismissed[rid] <= when < submitted,
+                        "dismissal_unverified",
+                    )
+                    seen.add(rid)
+            require(seen == dismissed.keys(), "dismissal_unverified")
+        return _gate("observed", "approved", review_id=review["id"])
+
+    def reviews(self, pr: Document, after: float | None) -> Document:
         reviews = self.rows(f"{self.pr_path}/reviews")
         latest: dict[int, tuple[float, Document]] = {}
+        dismissed: dict[int, float] = {}
         original = False
         app_approvals = 0
         for review in reviews:
@@ -301,36 +379,38 @@ class _Reader:
                 and identity(review["commit_id"], 40)
             )
             when = _time(review["submitted_at"])
-            if (
-                who == REVIEWER
-                and review["state"] == "APPROVED"
-                and review["commit_id"] == self.head
-            ):
-                app_approvals += 1
+            if who == REVIEWER and review["commit_id"] == self.head:
+                if review["state"] == "APPROVED":
+                    app_approvals += 1
+                elif review["state"] == "DISMISSED":
+                    dismissed[review["id"]] = when
             previous = latest.get(who[0])
             require(previous is None or previous[0] != when, "ambiguous_latest_review")
             if previous is None or previous[0] < when:
                 latest[who[0]] = when, review
         require(original, "original_review_missing")
         require(app_approvals <= 1, "ambiguous_app_approval")
+        # Choose each reviewer's latest verdict across the PR before filtering
+        # by head. A later verdict on another commit supersedes a head approval.
         valid: dict[int, int] = {}
         app = _gate("pending", "native_approval_missing")
         for uid, (submitted, review) in latest.items():
-            if review["commit_id"] != self.head or submitted < after:
+            if review["commit_id"] != self.head:
+                continue
+            if after is not None and submitted < after:
+                continue
+            # Neither a confirmation nor an equal-second timestamp proves
+            # that an approval was submitted after the observed push.
+            if review["state"] == "APPROVED" and (after is None or submitted == after):
                 continue
             if uid == REVIEWER[0]:
                 state = review["state"]
                 if state == "APPROVED":
-                    op = f"v6:{self.policy['repository_id']}:{self.number}:{self.head}:approval"
-                    require(
-                        review["body"] == _approval_payload(self.head, op)[1]["body"],
-                        "app_approval_unverified",
+                    app = _observe_gate(
+                        lambda: self.native_approval(review, submitted, dismissed)
                     )
-                app = _gate(
-                    "observed" if state == "APPROVED" else "failed",
-                    state.lower(),
-                    review_id=review["id"],
-                )
+                else:
+                    app = _gate("failed", state.lower(), review_id=review["id"])
             elif (
                 review["state"] == "APPROVED"
                 and review["user"]["type"] == "User"
@@ -562,6 +642,11 @@ class _Reader:
         result = _completion(check, "check", check_id=check["id"])
         if check["status"] == "completed":
             require(
+                check.get("started_at") is not None
+                and check.get("completed_at") is not None,
+                "check_time_missing",
+            )
+            require(
                 after <= _time(check["started_at"]) <= _time(check["completed_at"]),
                 "stale_check",
             )
@@ -577,13 +662,14 @@ class _Reader:
             )
         return result
 
-    def snapshot(self) -> tuple[Document, list[tuple[int, int, str]]]:
-        pr = self.pr()
+    def snapshot(self) -> tuple[Document, list[tuple[int, int, str]], str]:
+        pr, pr_digest = self.pr()
         peers = self.peers()
         gates = {"publication": self.publication(), "trigger": _observe_gate(self.push)}
         start = gates["trigger"].get("pushed_at")
-        after = _time(start) if start else self.confirmation["confirmed_at"]
-        gates.update(self.reviews(pr, after))
+        pushed = _time(start) if start else None
+        gates.update(self.reviews(pr, pushed))
+        after = pushed if pushed is not None else self.confirmation["confirmed_at"]
         graph, gates["threads"] = self.threads()
         gates["protections"] = (
             _gate("observed", "github_reports_clean")
@@ -650,7 +736,7 @@ class _Reader:
             gates[f"{item['kind']}_{index}"] = dict(
                 result, name=item["name"], target=item["target"]
             )
-        return gates, peers
+        return gates, peers, pr_digest
 
 
 def _completion(row: Document, label: str, **ids: int) -> Document:
@@ -712,9 +798,10 @@ def _observe(evidence: StatusEvidence, *, http: GitHubHttp, token: str) -> Docum
             "independent_reader_mismatch",
         )
         first = reader.snapshot()
-        gates, peers = reader.snapshot()
-        require(first == (gates, peers), "observation_changed")
-        reader.pr()
+        gates, peers, pr_digest = reader.snapshot()
+        require(first == (gates, peers, pr_digest), "observation_changed")
+        _, final_digest = reader.pr()
+        require(final_digest == pr_digest, "observation_changed")
         report["gates"] = gates
         for state in ("unknown", "failed", "pending"):
             blocked = [

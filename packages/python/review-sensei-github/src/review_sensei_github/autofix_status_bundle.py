@@ -116,7 +116,9 @@ def _fixture(responses: Document, repository: str) -> bytes:
             and (
                 row["method"] == "POST"
                 and row["path"] == "/graphql"
+                and row["body_sha256"] != sha(b"")
                 or row["method"] == "GET"
+                and row["body_sha256"] == sha(b"")
                 and (
                     row["path"] == "/user"
                     or row["path"].startswith(f"/repos/{repository}/")

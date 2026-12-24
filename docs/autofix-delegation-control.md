@@ -44,6 +44,12 @@ before publication. Recheck current permissions, finding, head and the retained
 delegation at the corresponding admission and publication boundaries. Any
 changed binding or missing record holds the operation.
 
+Before reserving a dispatch, the publisher readiness check loads the current
+delegation from the enrolled control root. It verifies the delegated
+authorization against the original instruction, proposal and active policy.
+The same role check runs again at invocation. The publisher acknowledgement
+alone cannot authorize a delegated send, even if it names that exact handoff.
+
 Create `delegation/disabled` and keep it in place to stop new effects.
 The handler checks at admission, before each initial record and at later
 effect boundaries. It cannot detect a marker created and removed between

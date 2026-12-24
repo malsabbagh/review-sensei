@@ -12,6 +12,7 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
 REPO = "malsabbagh/review-sensei"
 REPO_ID = 1336322077
@@ -73,15 +74,25 @@ def api(path, *, pages=False):
     )
 
 
+class Target(NamedTuple):
+    pr: int
+    head: str
+    base: str
+    base_ref: str
+
+
 def binding(pr):
     head, base = pr["head"], pr["base"]
+    ref = base["ref"]
     require(
         head["repo"]["id"] == base["repo"]["id"] == REPO_ID
-        and base["ref"] == "main"
+        and isinstance(ref, str)
+        and re.fullmatch(r"[^\x00-\x20\x7f]+", ref)
         and all(re.fullmatch(r"[0-9a-f]{40}", item["sha"]) for item in (head, base)),
         "Untrusted PR repositories, base or commits.",
     )
-    return number(pr["number"]), head["sha"], base["sha"]
+    # Only compare the branch name as opaque data. All file reads use full SHAs.
+    return Target(number(pr["number"]), head["sha"], base["sha"], ref)
 
 
 def run_binding(run, *, listener=False):
@@ -99,8 +110,50 @@ def run_binding(run, *, listener=False):
         "Unexpected workflow, repository or PR association.",
     )
     target = binding(run["pull_requests"][0])
-    require(run["head_sha"] == target[1], "Run SHA differs from PR.")
+    require(run["head_sha"] == target.head, "Run SHA differs from PR.")
     return target
+
+
+def confirm_skipped(run_id, head):
+    # A draft may have a skipped caller before its ready-for-review event.
+    data = api(f"actions/runs/{run_id}/attempts/1/jobs?per_page=100")
+    require(data["total_count"] == len(data["jobs"]) == 1, "Ambiguous skipped run.")
+    job = data["jobs"][0]
+    require(
+        job["run_id"] == run_id
+        and job["head_sha"] == head
+        and job["run_attempt"] == 1
+        and job["name"] == "review"
+        and job["status"] == "completed"
+        and job["conclusion"] == "skipped"
+        and job["steps"] == [],
+        "Could not confirm a skipped caller.",
+    )
+
+
+def unique_review_run(target):
+    data = api(
+        f"actions/workflows/357112209/runs?event=pull_request&head_sha={target.head}&per_page=100"
+    )
+    runs = data["workflow_runs"]
+    require(data["total_count"] == len(runs), "Incomplete review run list.")
+    matches = []
+    for run in runs:
+        other = run_binding(run)
+        require(
+            (other.pr, other.head) == (target.pr, target.head),
+            "Ambiguous review association.",
+        )
+        if other != target:
+            require(run["status"] == "completed", "Another base is still running.")
+            continue
+        if run["status"] == "completed" and run["conclusion"] == "skipped":
+            require(run["run_attempt"] == 1, "Unexpected skipped retry.")
+            confirm_skipped(number(run["id"]), target.head)
+            continue
+        matches.append(run)
+    require(len(matches) == 1, "No unique review run for this PR, head and base.")
+    return matches[0]
 
 
 def failed_job(run_id, head):
@@ -143,7 +196,7 @@ def failed_job(run_id, head):
 
 
 def current_approval(target, job):
-    pr, head, _ = target
+    pr, head = target.pr, target.head
     checks = api(
         f"commits/{head}/check-runs?app_id=4619866&check_name=ReviewSensei"
         "&filter=latest&per_page=100"
@@ -192,19 +245,24 @@ def current_approval(target, job):
     return number(latest["id"])
 
 
-def confirm_workflow(run, head, base):
+def confirm_file(path, revision):
+    file = api(f"contents/{path}?ref={revision}")
+    trusted = (Path(__file__).resolve().parents[2] / path).read_bytes()
+    require(
+        file["type"] == "file"
+        and file["encoding"] == "base64"
+        and base64.b64decode(file["content"].replace("\n", ""), validate=True)
+        == trusted,
+        "Workflow file does not match the trusted revision.",
+    )
+
+
+def confirm_workflow(run, target):
     # Reject PR edits to the caller (including extra jobs/dependents). Never
     # run its contents. The immutable signed reference, not today's moving tag,
     # identifies the reusable workflow selected for this job.
-    caller = (Path(__file__).resolve().parents[2] / CALLER).read_bytes()
-    for revision in (head, base):
-        file = api(f"contents/{CALLER}?ref={revision}")
-        require(
-            file["type"] == "file"
-            and file["encoding"] == "base64"
-            and base64.b64decode(file["content"]) == caller,
-            "Caller is not the trusted review-only workflow.",
-        )
+    for revision in (target.head, target.base):
+        confirm_file(CALLER, revision)
     refs = run["referenced_workflows"]
     require(
         len(refs) == 1
@@ -221,13 +279,19 @@ def confirm_workflow(run, head, base):
         and tag["verification"]["verified"] is True,
         "Not a verified v6 tag.",
     )
+    if target.base_ref != "main":
+        # The v1 route also shipped with a main-only verifier. A job retry
+        # reuses that signed snapshot, even if the channel has since moved.
+        revision = tag["object"]["sha"]
+        require(re.fullmatch(r"[0-9a-f]{40}", revision), "Invalid pinned commit.")
+        confirm_file("scripts/ci/retry_approved_review.py", revision)
 
 
 def request():
     listener_id = number(os.environ["APPROVAL_RUN_ID"])
     listener = api(f"actions/runs/{listener_id}")
     target = run_binding(listener, listener=True)
-    pr, head, base = target
+    pr, head = target.pr, target.head
     require(
         listener["id"] == listener_id
         and listener["run_attempt"] == 1
@@ -236,23 +300,15 @@ def request():
         and actor(listener["actor"]) == actor(listener["triggering_actor"]) == APP,
         "Not a first-attempt App approval verification.",
     )
-    runs = api(
-        f"actions/workflows/357112209/runs?event=pull_request&head_sha={head}&per_page=100"
-    )
+    run = unique_review_run(target)
     require(
-        runs["total_count"] == len(runs["workflow_runs"]) == 1,
-        "No unique review run for this head.",
-    )
-    run = runs["workflow_runs"][0]
-    require(
-        run_binding(run) == target
-        and run["run_attempt"] == 1
+        run["run_attempt"] == 1
         and run["status"] == "completed"
         and run["conclusion"] == "failure",
         "Review run is not a matching failed first attempt.",
     )
     run_id = number(run["id"])
-    confirm_workflow(run, head, base)
+    confirm_workflow(run, target)
     job = failed_job(run_id, head)
     approval = current_approval(target, job)
     require(
@@ -260,10 +316,12 @@ def request():
         "A different App approval is current.",
     )
     # Recheck after the other reads, inside the per-head concurrency group.
+    require(unique_review_run(target)["id"] == run_id, "Review run changed.")
     current = api(f"actions/runs/{run_id}")
     require(
         current["id"] == run_id
         and run_binding(current) == target
+        and current["referenced_workflows"] == run["referenced_workflows"]
         and current["run_attempt"] == 1
         and current["status"] == "completed"
         and current["conclusion"] == "failure",
@@ -309,12 +367,18 @@ def verify():
         return "review"
     require(actor(user) == ACTIONS and attempt == 2, "Unrecognized automated retry.")
     target = run_binding(run)
-    pr, head, base = target
+    pr, head = target.pr, target.head
     require(
-        (str(pr), head, base)
-        == (os.environ["PR_NUMBER"], os.environ["PR_HEAD"], os.environ["PR_BASE"]),
+        (str(pr), head, target.base, target.base_ref)
+        == (
+            os.environ["PR_NUMBER"],
+            os.environ["PR_HEAD"],
+            os.environ["PR_BASE"],
+            os.environ["GITHUB_BASE_REF"],
+        ),
         "Original event and run disagree.",
     )
+    require(unique_review_run(target)["id"] == run_id, "Review run changed.")
     job = failed_job(run_id, head)
     approval = current_approval(target, job)
     with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:

@@ -10,10 +10,12 @@ import pytest
 from review_sensei_github import autofix_direct as direct
 from review_sensei_github import autofix_hosted as hosted
 from review_sensei_github.autofix_direct import handle_direct
+from review_sensei_github.autofix_publisher_control import publication_ready
 from test_autofix_apply import ready, setup_case
 from test_autofix_cli import invoke
 from test_autofix_delegation_control import install_synthetic_delegation
 from test_autofix_preview import NOW, stop_at
+from test_autofix_publisher_control import register
 
 from review_sensei.autofix import private
 from review_sensei.autofix.contract import canonical, digest, parse_document
@@ -47,6 +49,55 @@ def prepare(box):
     assert outcome.proposal_digest and not box.calls
     box.selected = box.observe[-1] = box.apply[-2] = outcome.proposal_digest
     return ready(box)
+
+
+def test_delegated_readiness_authenticates_the_role_before_dispatch(box):
+    authorization = prepare(box)
+    proposal = parse_document(private.read(box.root / "publication/proposal.json"))
+    options = dict(proposal=proposal, authorization=authorization, now=NOW)
+    assert publication_ready(box.owner, **options)
+    bad = authorization | {"mac_sha256": digest("different delegated MAC")}
+    assert bad["mac_sha256"] != authorization["mac_sha256"]
+    changed = options | {"authorization": bad}
+    marker = register(box.root, changed, checked_at=NOW, expires_at=NOW + 40)
+    assert marker["body"]["authorization_sha256"] == digest(bad)
+    assert not publication_ready(box.owner, **changed)
+    policy = direct.load_delegation(box.root, enrollment=box.owner)
+    with pytest.raises(ReviewInputError):
+        direct.invoke_delegated(
+            enrollment=box.owner, policy=policy, read_only=False, **changed
+        )
+    private.create(box.root / "delegation/disabled", b"")
+    assert not publication_ready(box.owner, **options)
+    assert not box.calls
+    assert not (box.root / ".publication-attempt").exists()
+    assert not (box.root / "publication/dispatch.json").exists()
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_direct_fixture_checks_the_publisher_route_before_reading_keys(
+    box, monkeypatch, replay
+):
+    if replay:
+        prepare(box)
+        assert handle_direct(box.root, box.command).state == "confirmed"
+    else:
+        enroll(box)
+    control = box.root / "publisher" / "control.json"
+    doc = parse_document(private.read(control))
+    box.write("publisher/control.json", canonical(doc | {"route": "local"}))
+    read = private.read
+
+    def guarded(path, **kwargs):
+        if path.parent == control.parent and path.name.endswith(".key"):
+            pytest.fail("fixture opened a local publisher key")
+        return read(path, **kwargs)
+
+    monkeypatch.setattr(private, "read", guarded)
+    with pytest.raises(ReviewInputError, match="wrong_execution_environment"):
+        handle_direct(box.root, box.command)
+    assert box.calls == (["apply"] if replay else [])
+    assert box.ledger.effects.count("propose") == int(replay)
 
 
 def test_one_human_command_one_submission_one_publication_then_read_only(box, capsys):
@@ -214,8 +265,12 @@ def test_disable_during_generation_stops_the_next_effect(box, monkeypatch, phase
     "file", ["delegated.json", "delegation/owner-opt-in.json", "publisher/control.json"]
 )
 def test_lost_proof_cannot_create_a_new_delegation_or_dispatch(box, file):
-    prepare(box)
+    authorization = prepare(box)
+    proposal = parse_document(private.read(box.root / "publication/proposal.json"))
     (box.root / file).unlink()
+    assert not publication_ready(
+        box.owner, authorization=authorization, proposal=proposal, now=NOW
+    )
     with pytest.raises((OSError, ReviewInputError)):
         handle_direct(box.root, box.command)
     assert not box.calls and box.ledger.effects.count("propose") == 1

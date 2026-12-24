@@ -22,7 +22,7 @@ from .autofix_delegation_control import load_delegation
 from .autofix_enrollment import clock, load_enrollment
 from .autofix_hosted import _bind_source, _prepare_hosted, summary
 from .autofix_publication import Attempt, publish, retained
-from .autofix_publisher_control import load_publisher
+from .autofix_publisher_control import load_publisher, require_hosted_fixture
 from .v6_autofix_ingress import HostedAutofixCommand, HostedAutofixResult
 
 
@@ -30,10 +30,11 @@ def direct_locked(root: Path, command: HostedAutofixCommand) -> HostedAutofixRes
     """Require one original event and the same durable lock as explicit apply."""
     if command.action != "direct":
         refuse("invalid_command")
+    require_hosted_fixture(root)
     trigger = digest(asdict(command))
     prior = retained(root, expected=None, head=None, trigger=trigger)
     if prior and prior.dispatched():
-        return publication_summary(observe_attempt(prior))
+        return publication_summary(observe_attempt(prior, hosted_fixture=True))
 
     en = load_enrollment(root, now=clock())
     if not en.synthetic or en.grant.execution != "hosted" or en.scope.mode != "apply":

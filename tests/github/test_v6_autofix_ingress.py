@@ -14,12 +14,14 @@ from unittest.mock import Mock, patch
 
 import review_sensei_github
 from review_sensei_github import (
+    autofix_hosted,
     cli,
     consumer_approval,
     v6_pilot_runner,
     v6_workflow_event,
 )
 from review_sensei_github.v6_autofix_ingress import (
+    HostedAutofixCommand,
     HostedAutofixResult,
     caller_compatible,
     reserved,
@@ -207,6 +209,7 @@ class HostedAutofixIngressTest(unittest.TestCase):
     def test_exact_commands_have_independent_disabled_handlers(self):
         for body, action, identifier, handler_name in (
             (PROPOSE, "propose", "RS-12ABCD", "autofix_handler"),
+            (PROPOSE[:-6] + "aBcDeF", "propose", "RS-aBcDeF", "autofix_handler"),
             (DIRECT, "direct", "RS-12ABCD", "autofix_direct_handler"),
             (APPLY, "apply", "e" * 64, "autofix_apply_handler"),
             (PROPOSE[:-6] + "af" * 32, "propose", "RS-" + "af" * 32, "autofix_handler"),
@@ -225,7 +228,11 @@ class HostedAutofixIngressTest(unittest.TestCase):
                     self.plan(**{different: other})[0]["autofix_reason"], "disabled"
                 )
                 other.assert_not_called()
-                handler = Mock(return_value=READY)
+                waiting = HostedAutofixResult(
+                    "held", "a" * 40, "e" * 64, reason="publisher_not_ready"
+                )
+                expected = waiting if action == "apply" else READY
+                handler = Mock(return_value=expected)
                 fields, summary = self.plan(**{handler_name: handler})
                 handler.assert_called_once()
                 command = handler.call_args.args[0]
@@ -239,11 +246,21 @@ class HostedAutofixIngressTest(unittest.TestCase):
                 self.assertEqual((command.actor_id, command.comment_id), (772, 738))
                 self.assertNotIn(body, repr(command))
                 self.assertFalse(hasattr(command, "head_sha"))
-                self.assertEqual(fields["autofix_state"], "preview_ready")
-                self.assertIn(READY.head_sha, summary)
+                self.assertEqual(fields["autofix_state"], expected.state)
+                self.assertIn(expected.head_sha, summary)
+                if action == "apply":
+                    self.assertIn("Await independent publisher evidence", summary)
+                    continue
                 self.assertIn(READY.proposal_digest, summary)
                 self.assertIn("fail", summary)
                 self.assertIn("pass", summary)
+
+    def test_command_rendering_drift_cannot_change_the_authenticated_source(self):
+        handler = Mock(return_value=READY)
+        with patch.object(HostedAutofixCommand, "body", PROPOSE.lower()):
+            fields, _ = self.plan(autofix_handler=handler)
+        self.assertEqual(fields["autofix_reason"], "invalid_command")
+        handler.assert_not_called()
 
     def test_malformed_namespace_cannot_become_a_discussion_or_review(self):
         handler = Mock(return_value=READY)
@@ -255,6 +272,8 @@ class HostedAutofixIngressTest(unittest.TestCase):
             "@reviewsensei auto-fix RS-12ABCD",
             "@reviewsensei aut\u200bofix propose RS-12ABCD",
             PROPOSE.upper(),
+            PROPOSE.replace(" propose ", "\u2003propose\u2003"),
+            PROPOSE.replace(" propose ", "  propose "),
             PROPOSE.replace(" ", "\u2003"),
             PROPOSE.replace(" ", "\t"),
             PROPOSE.replace(" ", "\u200b"),
@@ -267,7 +286,7 @@ class HostedAutofixIngressTest(unittest.TestCase):
             "@sensei review remaining\n" + PROPOSE,
             "> " + PROPOSE,
             "```\n" + PROPOSE + "\n```",
-            "x" * 65500 + PROPOSE,
+            "x" * (65_536 - len(PROPOSE)) + PROPOSE,
             PROPOSE[:-1],
             PROPOSE[:-6] + "e" * 65,
             PROPOSE[:-6] + "１２ABCD",
@@ -394,6 +413,36 @@ class HostedAutofixIngressTest(unittest.TestCase):
             )
         handler.assert_not_called()
 
+    def test_discrepancy_never_claims_a_commit_or_receipt_and_gives_guidance(self):
+        self.event["comment"]["body"] = APPLY
+        outcome = HostedAutofixResult(
+            "discrepant", "a" * 40, "e" * 64, reason="ownership_uncertain"
+        )
+        for head in (None, "b" * 40):
+            handler = Mock(return_value=replace(outcome, observed_head_sha=head))
+            fields, summary = self.plan(autofix_apply_handler=handler)
+            self.assertEqual(fields["autofix_state"], "discrepant")
+            self.assertIn("Reconcile the original publication", summary)
+            self.assertIn(head or "unavailable", summary)
+            self.assertNotIn("Recorded commit", summary)
+            self.assertNotIn("Fresh review", summary)
+            handler.assert_called_once()
+        for bad in (
+            READY,
+            replace(outcome, proposal_digest="f" * 64),
+            replace(outcome, commit_sha="b" * 40),
+            replace(outcome, receipt_digest="f" * 64),
+            replace(outcome, head_sha=None),
+            replace(outcome, reason="publisher_not_ready"),
+            replace(outcome, observed_head_sha="0" * 40),
+        ):
+            fields, _ = self.plan(autofix_apply_handler=Mock(return_value=bad))
+            self.assertEqual(fields["autofix_state"], "held")
+            self.assertEqual(fields["autofix_reason"], "unavailable")
+        self.event["comment"]["body"] = PROPOSE
+        fields, _ = self.plan(autofix_handler=Mock(return_value=outcome))
+        self.assertEqual(fields["autofix_state"], "held")
+
     def test_untrusted_output_and_uncertain_dispatch_are_held_without_retry(self):
         for bad in (
             replace(READY, state=PRIVATE),
@@ -451,6 +500,176 @@ class HostedAutofixIngressTest(unittest.TestCase):
             ):
                 v6_pilot_runner.run_v6_pilot_cli(pilot_args(self.env)[:-2])
 
+    def test_direct_comment_cli_needs_a_readable_comment_before_token_access(self):
+        self.env.pop("GITHUB_ACTIONS")
+        self.env.pop("GITHUB_EVENT_NAME")
+        self.env["HEAD_SHA"] = "a" * 40
+        for event in ("issue_comment", "pull_request_review_comment"):
+            self.env["EVENT_KIND"] = event
+            args = pilot_args(self.env)
+            direct = args[: args.index("--analyze-fresh-pr")]
+            for alias in ("v6-run", "v6-pilot-run"):
+                for command in (direct, [*args[:-1], str(self.root / "missing")], args):
+                    with (
+                        self.subTest(alias=alias, event=event, command=command),
+                        self.blocked(),
+                    ):
+                        stream = io.StringIO()
+                        with redirect_stdout(stream), redirect_stderr(stream):
+                            self.assertEqual(cli.main([alias, *command]), 1)
+                        self.assertEqual(
+                            stream.getvalue(), "review-sensei: v6_autofix_reserved\n"
+                        )
+
+    def test_reserved_route_needs_writable_output_before_dispatch(self):
+        handler = Mock(return_value=READY)
+        for output in (None, "", str(self.root), str(self.root / "absent" / "file")):
+            with self.subTest(output=output), self.blocked(), patch.dict(self.env):
+                if output is None:
+                    self.env.pop("GITHUB_OUTPUT")
+                else:
+                    self.env["GITHUB_OUTPUT"] = output
+                with self.assertRaisesRegex(
+                    ReviewInputError, "autofix_invalid_command"
+                ):
+                    v6_workflow_event.plan_workflow(autofix_handler=handler)
+                handler.assert_not_called()
+                self.assertFalse(self.summary.exists())
+
+    def test_comment_limit_preserves_other_event_fields_and_exact_boundary(self):
+        for payload in (
+            {"comment": {"body": "x" * 65_536}},
+            {"comment": {"body": "ok"}, "changes": {"body": {"from": "x" * 65_536}}},
+            {
+                "pull_request": {"number": 12},
+                "changes": {"body": {"from": "x" * 65_537}},
+            },
+        ):
+            self.path.write_text(json.dumps(payload), encoding="utf-8")
+            self.assertEqual(v6_workflow_event.read_event_payload(self.path), payload)
+
+    def test_oversized_current_and_previous_comments_stop_before_scanning(self):
+        handler = Mock(return_value=READY)
+        for previous in (False, True):
+            with self.subTest(previous=previous), self.blocked():
+                large = "x" * 65_537
+                payload = {"comment": {"body": large}}
+                if previous:
+                    payload = {
+                        "comment": {"body": PROPOSE},
+                        "changes": {"body": {"from": large}},
+                    }
+                self.path.write_text(json.dumps(payload), encoding="utf-8")
+                with self.assertRaisesRegex(
+                    ReviewInputError, "v6_event_unavailable_or_oversized"
+                ):
+                    v6_workflow_event.plan_workflow(autofix_handler=handler)
+                with self.assertRaisesRegex(ReviewInputError, "v6_autofix_reserved"):
+                    v6_pilot_runner.run_v6_pilot_cli(pilot_args(self.env))
+                handler.assert_not_called()
+
+    def test_pilot_requires_the_bound_readable_actions_comment_before_tokens(self):
+        for name in ("issue_comment", "pull_request_review_comment"):
+            with self.subTest(name=name), self.blocked():
+                self.env["GITHUB_EVENT_NAME"] = name
+                args = pilot_args(self.env)
+                for file in (self.root / "missing", self.root):
+                    self.env["GITHUB_EVENT_PATH"] = str(file)
+                    with self.assertRaisesRegex(
+                        ReviewInputError, "v6_autofix_reserved"
+                    ):
+                        v6_pilot_runner.run_v6_pilot_cli([*args[:-1], str(file)])
+                del self.env["GITHUB_EVENT_PATH"]
+                with self.assertRaisesRegex(
+                    ReviewInputError, "v6_actions_context_mismatch"
+                ):
+                    v6_pilot_runner.run_v6_pilot_cli(args)
+                self.env["GITHUB_EVENT_PATH"] = str(self.path)
+                with self.assertRaisesRegex(
+                    ReviewInputError, "v6_actions_context_mismatch"
+                ):
+                    v6_pilot_runner.run_v6_pilot_cli(
+                        [*args[:-1], str(self.root / "other")]
+                    )
+
+    def test_declared_actions_comment_cannot_fall_back_to_direct_pilot(self):
+        self.env["HEAD_SHA"] = "a" * 40
+        for event in ("issue_comment", "pull_request_review_comment"):
+            self.env["EVENT_KIND"] = event
+            args = pilot_args(self.env)
+            direct = args[: args.index("--analyze-fresh-pr")]
+            for name in ("", "pull_request"):
+                with self.subTest(event=event, name=name), self.blocked():
+                    self.env["GITHUB_EVENT_NAME"] = name
+                    for command in (direct, [*args[:-1], str(self.root / "other")]):
+                        with self.assertRaisesRegex(
+                            ReviewInputError, "v6_actions_context_mismatch"
+                        ):
+                            v6_pilot_runner.run_v6_pilot_cli(command)
+                    with self.assertRaisesRegex(
+                        ReviewInputError, "v6_autofix_reserved"
+                    ):
+                        v6_pilot_runner.run_v6_pilot_cli(args)
+
+        self.env["EVENT_KIND"] = "issue_comment"
+        self.env["GITHUB_EVENT_NAME"] = "pull_request"
+        self.event["comment"]["body"] = "@reviewsensei verify"
+        self.path.write_text(json.dumps(self.event), encoding="utf-8")
+        with (
+            self.blocked(),
+            self.assertRaisesRegex(ReviewInputError, "v6_actions_context_mismatch"),
+        ):
+            v6_pilot_runner.run_v6_pilot_cli(pilot_args(self.env))
+
+    def test_fixture_must_be_explicit_and_cannot_dispatch_ordinary_review(self):
+        enrollment = ["--enrollment", str(self.root)]
+        with self.blocked(), patch.object(autofix_hosted, "handle") as handler:
+            with self.assertRaisesRegex(ReviewInputError, "autofix_host_unqualified"):
+                autofix_hosted.plan_hosted(self.root)
+            for flags in (enrollment, ["--fixture"]):
+                with (
+                    patch.object(sys, "argv", ["hosted", *flags]),
+                    redirect_stderr(io.StringIO()),
+                ):
+                    with self.assertRaises(SystemExit) as exc:
+                        autofix_hosted.main()
+                    self.assertEqual(exc.exception.code, 2)
+            for key in ("GITHUB_EVENT_PATH", "GITHUB_OUTPUT"):
+                with patch.dict(self.env):
+                    del self.env[key]
+                    with self.assertRaisesRegex(
+                        ReviewInputError, "autofix_invalid_command"
+                    ):
+                        autofix_hosted.plan_hosted(self.root, fixture=True)
+            self.event["comment"]["body"] = "@reviewsensei review"
+            self.path.write_text(json.dumps(self.event), encoding="utf-8")
+            with self.assertRaisesRegex(ReviewInputError, "autofix_invalid_command"):
+                autofix_hosted.plan_hosted(self.root, fixture=True)
+            handler.assert_not_called()
+
+    def test_fixture_only_routes_the_one_observed_comment(self):
+        def observe(path):
+            payload = v6_workflow_event.read_event_payload(path)
+            self.event["comment"]["body"] = "@reviewsensei review"
+            path.write_text(json.dumps(self.event), encoding="utf-8")
+            return payload
+
+        with (
+            self.blocked(),
+            patch.object(
+                sys, "argv", ["hosted", "--fixture", "--enrollment", str(self.root)]
+            ),
+            patch.object(
+                autofix_hosted, "read_event_payload", side_effect=observe
+            ) as reader,
+            patch.object(autofix_hosted, "handle", return_value=READY) as handler,
+        ):
+            self.assertEqual(autofix_hosted.main(), 0)
+            reader.assert_called_once_with(self.path)
+            handler.assert_called_once()
+            self.assertEqual(handler.call_args.args[1].body, PROPOSE)
+            self.assertIn("autofix_state=preview_ready", self.output.read_text())
+
     def test_ambiguous_or_unreadable_event_never_falls_back(self):
         for raw in (
             b"not-json",
@@ -462,6 +681,20 @@ class HostedAutofixIngressTest(unittest.TestCase):
             self.path.write_bytes(raw)
             with self.blocked(), self.assertRaises(ReviewInputError):
                 v6_workflow_event.plan_workflow()
+            with (
+                self.blocked(),
+                self.assertRaisesRegex(ReviewInputError, "v6_autofix_reserved"),
+            ):
+                v6_pilot_runner.run_v6_pilot_cli(pilot_args(self.env))
+
+    def test_pilot_requires_a_comment_body_to_exclude_autofix(self):
+        for raw in (b"{}", b'{"comment":{"body":false}}'):
+            self.path.write_bytes(raw)
+            with (
+                self.blocked(),
+                self.assertRaisesRegex(ReviewInputError, "v6_autofix_reserved"),
+            ):
+                v6_pilot_runner.run_v6_pilot_cli(pilot_args(self.env))
 
     def test_installed_entrypoint_refuses_by_default(self):
         env = dict(self.env)

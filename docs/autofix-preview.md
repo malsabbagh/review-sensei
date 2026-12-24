@@ -23,7 +23,8 @@ review-sensei autofix inspect --enrollment "$CONTROL" \
 
 Doctor reports the selected profile, authentication mechanism, context,
 execution and inference locations, limits and any scope warning. It
-inspects the installed capabilities without contacting a model. The
+checks the pinned wheels and inspects the installed capabilities without
+contacting a model. A grant at or past expiry holds the check. The
 operator must establish the current credential grant separately. The
 preview performs fresh reads. The original check must fail as expected
 before one submission. A fresh verification must pass on the complete
@@ -40,6 +41,19 @@ The normal result is `sensei.autofix-preview/1`. Exit zero means
 | `unverified` | Inspect failed or inconclusive evidence. Do not publish. |
 | `refused` | Check the subject, controls and output location. |
 | `held` | Preserve evidence and reconcile the original operation. Do not start a substitute. |
+
+An `autofix_invalid_enrollment` hold means the enrollment is malformed.
+Check for duplicate, missing or unexpected fields and incorrect value types.
+A relative path returns `autofix_invalid_enrollment_path`. Both the local
+copy of the policy and the live default-branch policy must match the enrolled
+digest. A mismatch returns `autofix_policy_changed` before parsing. Matching
+bytes with invalid UTF-8 or invalid settings return `autofix_policy_parse_failed`.
+
+An `autofix_request_changed` hold identifies different retained request
+bytes. An `autofix_intent_changed` hold identifies a phase marker that
+does not match the current operation. For `autofix_patch_missing`, recover
+the original private evidence before inspection. Never replace a marker,
+regenerate a patch or submit another repair to clear a hold.
 
 Repeat the exact command after interruption. Existing intents permit
 observation only for their recorded phase. A missing native receipt,
@@ -59,6 +73,12 @@ checkout, separate native State, and a dedicated account home for a
 qualified operator route. Keep these locations disjoint. Never put a
 publisher credential in these locations or in model inputs.
 
+Review starts its installed GitHub adapter with its own isolated Python
+interpreter. The adapter invokes the enrolled Code interpreter and launcher
+by absolute path. Neither step depends on an activated virtual environment.
+Child processes use the system default search path. Code receives only the
+enrolled account home when one is configured.
+
 Use one absolute, canonical, owner-only directory per enrolled subject on
 a local filesystem with reliable locking and durable sync. Provision the
 following from trusted operator data. The [synthetic builder](../tests/qualification/qualify_autofix_preview.py)
@@ -69,7 +89,9 @@ shows the full format. Never promote fixture data to a live enrollment.
   [Code installation](../src/review_sensei/autofix/installed.py) and
   [grant](../src/review_sensei/autofix/routing.py). Supply absolute
   `review_wheel`, `github_wheel` and their respective
-  `review_build_sha256` and `github_build_sha256` values.
+  `review_build_sha256` and `github_build_sha256` values. Each nested
+  record requires exactly its declared fields, including `scope.enabled`,
+  `scope.mode` and `code.home`. Use a null home for synthetic checks.
 - `policy.yml` matches the trusted default-branch policy bytes. Enable
   the [optional role](review-decisions.md#optional-code-routing) in
   `propose` mode. Pin the independent `oracle.json` before work.

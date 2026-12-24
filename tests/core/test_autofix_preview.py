@@ -263,6 +263,31 @@ def test_changed_admission_stops_before_the_next_effect(session, phase):
     assert not (session.record / "ready.json").exists()
 
 
+def test_admission_change_during_export_preflight_leaves_no_patch(session, monkeypatch):
+    code = session.runtime
+    exists = private.exists
+
+    def inspect(path):
+        found = exists(path)
+        if path == session.record / "ready.json" and code.calls[-1:] == ["verify"]:
+            code.live = replace(session.subject, actor_id=101)
+        return found
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(private, "exists", inspect)
+        with pytest.raises(ReviewInputError, match="admission_changed"):
+            run(session)
+    assert code.calls == ["baseline", "propose", "verify"]
+    for name in ("proposal.patch", "proposal.json", "ready.json"):
+        assert not (session.record / name).exists()
+    assert not (session.root / (session.record.name + ".sealed")).exists()
+
+    code.live = session.subject
+    assert run(session).report["state"] == "preview_ready"
+    assert code.calls[3:] == ["baseline-only", "read", "verify-only", "export"]
+    assert code.effects == ["baseline", "propose", "verify"]
+
+
 @pytest.mark.parametrize("expected", ["", True, "a" * 63, "a" * 64 + "\n", "A" * 64])
 def test_bad_inspection_cannot_finish_an_interrupted_preview(session, expected):
     code = session.runtime
@@ -366,6 +391,50 @@ def test_changed_request_cannot_claim_same_subject(session, field):
         run(alternate)
     assert session.runtime.calls == ["baseline", "propose", "verify", "export"]
     assert snapshot(session) == retained
+
+
+def test_mismatched_stored_request_is_held_before_any_observation(session):
+    first = run(session)
+    path = first.record / "request.json"
+    request = parse_document(private.read(path))
+    path.unlink()
+    private.create(path, canonical(request | {"schema": "sensei.autofix-request/2"}))
+    retained = snapshot(session)
+    for expected in (None, first.report["proposal_digest"]):
+        with pytest.raises(ReviewInputError, match="^autofix_request_changed$"):
+            run(session, expected)
+        assert session.runtime.calls == ["baseline", "propose", "verify", "export"]
+        assert snapshot(session) == retained
+
+
+@pytest.mark.parametrize("phase", ["baseline", "propose", "verify"])
+@pytest.mark.parametrize("field", ["phase", "request_sha256"])
+def test_authenticated_marker_still_requires_the_original_phase_and_request(
+    session, phase, field
+):
+    first = run(session)
+    marker = first.record / (phase + ".intent")
+    intent = private.reopen(marker, session.key)
+    intent[field] = (
+        digest("other request")
+        if field == "request_sha256"
+        else ("verify" if phase == "baseline" else "baseline")
+    )
+    marker.unlink()
+    private.record(marker, session.key, intent)
+    retained = snapshot(session)
+    prior = {
+        "baseline": [],
+        "propose": ["baseline-only"],
+        "verify": ["baseline-only", "read"],
+    }
+    for expected in (None, first.report["proposal_digest"]):
+        start = len(session.runtime.calls)
+        with pytest.raises(ReviewInputError, match="^autofix_intent_changed$"):
+            run(session, expected)
+        assert session.runtime.calls[start:] == prior[phase]
+        assert session.runtime.effects == ["baseline", "propose", "verify"]
+        assert snapshot(session) == retained
 
 
 def stop_at(code, phase, state):

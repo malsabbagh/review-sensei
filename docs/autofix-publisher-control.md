@@ -33,8 +33,8 @@ The control document has the following closed set of fields.
 | `executable`, `executable_sha256` | Absolute installed Code launcher and SHA-256 of its exact bytes. The publisher installation must match the Code wheel pinned by the Review inventory. |
 | `state_dir` | Existing absolute directory for the distinct publisher State. The readiness check validates directory isolation without opening its contents. |
 | `proposal_key_sha256`, `authorization_key_sha256`, `receipt_key_sha256` | SHA-256 of each role's raw key bytes. |
-| `publisher_id`, `committer_id` | Independently enrolled positive numeric account IDs. |
-| `signature_required`, `dco_required`, `coauthor_id` | Independent policy booleans and either null or a separately verified co-author account ID. No identity or certification is inferred. |
+| `publisher_id`, `committer_id` | Independently enrolled positive numeric account IDs. Historical receipt reads keep the original actor and committer. |
+| `signature_required`, `dco_required`, `coauthor_id` | Independent policy booleans and either null or a separately verified co-author account ID. For a new send, the co-author must differ from both publisher and committer. No identity or certification is inferred. |
 | `expires_at`, `max_preflight_age_seconds` | Positive Unix expiry and maximum age in seconds of the publisher's verified observations. |
 
 The operator must protect the entire runtime, interpreter and dependencies.
@@ -81,6 +81,16 @@ An absent, changed or stale marker leaves the dispatch unreserved. Retain
 the exact authorization and ask the publisher operator to reconcile the
 registration. Never submit another proposal to replace a missing response.
 After a send might have occurred, use only the original readback operation.
+
+Readiness for an explicit confirmation requires authorization under the
+explicit role key and the exact confirmation source. A publisher acknowledgement
+alone cannot authorize a delegated request or substitute another role.
+
+An explicitly disabled control reports `autofix_publisher_control_disabled`
+on admission. A failed control check reports `autofix_publisher_control_unavailable`
+without identifying a file or key. Check the inventory and installation with
+the independent owner. Neither result permits a new write. For an operation
+already sent, reconcile with the original reader.
 
 To stop new work, disable the publisher control and revoke the independent
 publisher grant. Preserve the original `enrollment.json`, launcher and Code

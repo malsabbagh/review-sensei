@@ -11,6 +11,7 @@ from pathlib import Path
 from review_sensei.autofix.admission import Admission, CodeIdentity, RepairScope
 from review_sensei.autofix.contract import canonical, digest, parse_document
 from review_sensei.autofix.publish import PublisherEnrollment
+from review_sensei.schemas import validate_public_document
 
 GOLDEN = (
     Path(__file__).resolve().parents[1]
@@ -41,7 +42,18 @@ def installer(directory, script):
 
 BRIDGE = """
 import json, os, pathlib, sys
-assert set(os.environ).isdisjoint({"GITHUB_TOKEN", "GH_TOKEN", "PYTHONPATH", "GIT_DIR", "HTTPS_PROXY"})
+env = dict(os.environ)
+# CoreFoundation can supply this after exec even with an empty parent environment.
+if sys.platform == "darwin":
+    env.pop("__CF_USER_TEXT_ENCODING", None)
+assert env == {
+    "HOME": str(pathlib.Path.cwd()),
+    "PATH": os.defpath,
+    "LC_ALL": "C",
+    "PYTHONNOUSERSITE": "1",
+    "PYTHONSAFEPATH": "1",
+    "PYTHONDONTWRITEBYTECODE": "1",
+}
 assert sys.argv[1] == "--state-dir"
 state = pathlib.Path(sys.argv[2])
 assert pathlib.Path.cwd() == pathlib.Path(os.environ['HOME'])
@@ -133,6 +145,7 @@ def scenario(tmp_path, *, mode="explicit", hosted=False, script=BRIDGE):
         b"reviewsensei:autofix-proposal:v1\0",
         "proposal_digest",
     )
+    validate_public_document(proposal, "autofix-proposal")
     confirmation = replace(
         initial,
         actor_id=71,

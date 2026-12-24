@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
@@ -18,6 +19,24 @@ from review_sensei.errors import ReviewInputError
 requires_posix_publisher = pytest.mark.skipif(
     os.name != "posix", reason="Publisher requires private POSIX files and execution"
 )
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+def test_coauthor_is_distinct_from_publisher_and_committer(tmp_path, read_only):
+    options, _, _ = scenario(tmp_path)
+    owner = options["enrollment"]
+    with pytest.raises(ReviewInputError, match="publisher_disabled"):
+        replace(owner, coauthor_id=owner.publisher_id).validate(
+            now=NOW, read_only=read_only
+        )
+    historical = replace(owner, coauthor_id=owner.committer_id)
+    if read_only:
+        historical.validate(now=NOW, read_only=True)
+    else:
+        with pytest.raises(ReviewInputError, match="publisher_disabled"):
+            historical.validate(now=NOW, read_only=False)
+    for identity in (None, 43):
+        replace(owner, coauthor_id=identity).validate(now=NOW, read_only=read_only)
 
 
 def handoff(options):
@@ -64,7 +83,32 @@ def test_exact_cli_and_historical_reconciliation(tmp_path, monkeypatch, hosted):
     )
     assert b"p" * 32 not in canonical(authorization)
     expected = install_response(owner, authorization, args["proposal"])
-    for name in ("GH_TOKEN", "GITHUB_TOKEN", "HTTPS_PROXY", "GIT_DIR", "PYTHONPATH"):
+    launch = publish.subprocess.Popen
+
+    def checked_launch(*args, **kwargs):
+        assert kwargs["env"] == {
+            "HOME": str(kwargs["cwd"]),
+            "PATH": os.defpath,
+            "LC_ALL": "C",
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONSAFEPATH": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(publish.subprocess, "Popen", checked_launch)
+    for name in (
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "HTTPS_PROXY",
+        "GIT_DIR",
+        "PYTHONPATH",
+        "ALL_PROXY",
+        "GIT_ASKPASS",
+        "GIT_CONFIG_GLOBAL",
+        "SSH_AUTH_SOCK",
+        "AUTOFIX_UNUSED_SETTING",
+    ):
         monkeypatch.setenv(name, "test-only-sentinel")
     assert invoke_publisher(**args) == expected
     closed = replace(owner, enabled=False)
@@ -285,3 +329,41 @@ def test_untrusted_diagnostics_never_escape_or_retry(tmp_path, script):
     with pytest.raises(ReviewInputError, match="^autofix_publisher_unresolved$") as exc:
         invoke_publisher(**args)
     assert exc.value.__context__ is None
+
+
+@requires_posix_publisher
+def test_publisher_output_limit_requires_eof_and_discards_stderr(tmp_path, monkeypatch):
+    monkeypatch.setattr(publish, "MAX_DOCUMENT", 128)
+    argv = [
+        sys.executable,
+        "-IB",
+        "-c",
+        "import sys; sys.stderr.write('x'*200000); sys.stdout.write('y'*int(sys.argv[1]))",
+    ]
+    assert publish._run([*argv, "128"], tmp_path) == b"y" * 128
+    with pytest.raises(ReviewInputError, match="^autofix_publisher_unresolved$"):
+        publish._run([*argv, "129"], tmp_path)
+
+
+def test_fixture_proposal_frame_matches_production_domain_and_encoding():
+    key = bytes(range(32))
+    body = {"model": "fixture", "paths": ["a", "b"]}
+    expected = signed(body, key, b"reviewsensei:autofix-proposal:v1\0")
+    assert publish._seal(body, key, publish._PROPOSAL_DOMAIN) == expected
+
+
+def test_cli_requires_a_distinct_confirmation_source_and_the_earlier_expiry(tmp_path):
+    options, initial, _ = scenario(tmp_path)
+    current = options["admission"]
+    assert initial.source_id is current.source_id is None
+    with pytest.raises(ReviewInputError, match="publisher_fresh_confirmation_required"):
+        authorize_apply(
+            **(
+                options
+                | {"admission": replace(current, source_sha256=initial.source_sha256)}
+            )
+        )
+    for end in (initial.scope.expires_at - 1, initial.scope.expires_at + 1):
+        owner = replace(options["enrollment"], expires_at=end)
+        auth = authorize_apply(**(options | {"enrollment": owner}))
+        assert auth["body"]["expires_at"] == min(end, initial.scope.expires_at)

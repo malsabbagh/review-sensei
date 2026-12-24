@@ -195,6 +195,37 @@ def test_interrupted_commit_never_consumed_or_repaired(tmp_path, monkeypatch):
     assert not (destination / "status.json").exists()
 
 
+def test_receipt_qualification_selects_exactly_one_evidence_source(tmp_path):
+    args = inputs(tmp_path)
+    destination = args["destination"]
+    receipt = args["result"]["receipt"]
+    assert receipt["body"]["qualification"] == "synthetic"
+    with pytest.raises(Hold, match="^fixture_mismatch$"):
+        write_status_bundle(**(args | {"responses": None}))
+    assert not destination.exists()
+
+    # Exercise the live file shape with a disposable fixture key only.
+    key = args["receipt_key_file"]
+    args["result"]["receipt"] = signed(
+        receipt["body"] | {"qualification": "live"},
+        key.read_bytes(),
+        b"codesensei:autofix-publication:v1\0",
+        "receipt_digest",
+    )
+    with pytest.raises(Hold, match="^fixture_mismatch$"):
+        write_status_bundle(**args)
+    assert not destination.exists()
+    args["responses"] = None
+    pinned = write_status_bundle(**args)
+    assert not (destination / "responses.json").exists()
+    evidence = load_status_evidence(
+        destination, expected_sha256=pinned, expected_head=COMMIT, receipt_key_file=key
+    )
+    assert evidence.policy["fixture_sha256"] is None
+    assert evidence.publication["qualification"] == "live"
+    assert write_status_bundle(**args) == pinned
+
+
 def test_reject_unconfirmed_or_mismatched_records_before_destination(tmp_path):
     original = inputs(tmp_path)
     for fields, key, value in [
@@ -210,7 +241,6 @@ def test_reject_unconfirmed_or_mismatched_records_before_destination(tmp_path):
         (("metadata",), "reader_id", 41),
         (("metadata",), "required_checks", []),
         (("metadata",), "repository", "other/repo"),
-        ((), "responses", None),
     ]:
         args = deepcopy(original)
         target = args
@@ -240,6 +270,8 @@ def test_refuse_private_or_unbounded_capture_fields_without_echo(tmp_path):
         dict(headers={}),
         dict(method="DELETE"),
         dict(path="https://private.invalid/"),
+        dict(body_sha256=hashlib.sha256(b"unexpected").hexdigest()),
+        dict(method="POST", path="/graphql"),
     ):
         args = deepcopy(original)
         args["responses"]["requests"][0].update(update)

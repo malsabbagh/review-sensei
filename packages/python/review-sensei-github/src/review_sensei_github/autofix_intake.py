@@ -6,6 +6,7 @@ import base64
 import hashlib
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
@@ -23,6 +24,7 @@ from review_sensei.autofix.contract import (
 )
 from review_sensei.configuration import parse_configuration_text
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
+from review_sensei.role_routing import AutofixConfiguration
 
 from .autofix_evidence import ReviewApp, prove_finding
 from .http import MAX_PAGINATION_ITEMS, MAX_PAGINATION_PAGES, GitHubHttp
@@ -31,6 +33,25 @@ from .v6_workflow_event import _NoRedirect
 
 _ORIGIN = "https://api.github.com"
 _MAX_TREE_READS = 64
+
+
+def checked_policy(
+    raw: bytes, scope: RepairScope, *, root: Path | None = None
+) -> AutofixConfiguration:
+    """Require the same policy bytes and mode for enrollment and live intake."""
+    if hashlib.sha256(raw).hexdigest() != scope.policy_file_sha256:
+        refuse("policy_changed")
+    try:
+        selected = parse_configuration_text(raw.decode("utf-8"), root=root).autofix
+    except (UnicodeDecodeError, ReviewInputError):
+        # ConfigurationError is a ReviewInputError. Refuse outside the handler
+        # to keep policy text and parser details out of the exception chain.
+        selected = None
+    if selected is None:
+        refuse("policy_parse_failed")
+    if selected.enabled is not True or selected.mode != scope.mode:
+        refuse("disabled")
+    return selected
 
 
 def _obj(value: Any) -> Document:
@@ -234,17 +255,7 @@ class GitHubReader:
         ):
             refuse("policy_changed")
         raw = base64.b64decode(config["content"].replace("\n", ""), validate=True)
-        if hashlib.sha256(raw).hexdigest() != scope.policy_file_sha256:
-            refuse("policy_changed")
-        try:
-            selected = parse_configuration_text(raw.decode("utf-8")).autofix
-        except (UnicodeDecodeError, ReviewInputError):
-            # Keep policy text and parser details out of the refusal chain.
-            selected = None
-        if selected is None:
-            refuse("policy_parse_failed")
-        if not selected.enabled or selected.mode != scope.mode:
-            refuse("disabled")
+        checked_policy(raw, scope)
         return default
 
     def _files(

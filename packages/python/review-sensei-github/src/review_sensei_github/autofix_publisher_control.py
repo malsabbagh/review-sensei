@@ -30,7 +30,7 @@ from review_sensei.autofix.publish import (
     _target,
     _time_fields,
 )
-from review_sensei.errors import ReviewSenseiError
+from review_sensei.errors import ReviewInputError, ReviewSenseiError
 
 from .autofix_enrollment import clock, load_enrollment
 
@@ -145,6 +145,24 @@ def _installed(owner: _Registration, code: Document) -> None:
     )
 
 
+def require_hosted_fixture(root: Path) -> None:
+    """Reject other routes before opening keys, including on receipt replay."""
+    try:
+        inventory = parse_document(private.read(root / "enrollment.json"))
+        folder = private.directory(root / "publisher")
+        control = parse_document(private.read(folder / "control.json"))
+        if (
+            inventory["qualification"] == control["qualification"] == "synthetic"
+            and inventory["grant"]["execution"] == control["route"] == "hosted"
+            and _hex(inventory["fixture_sha256"])
+            and control["enrollment_sha256"] == digest(inventory)
+        ):
+            return
+    except _ERRORS:
+        pass
+    refuse("wrong_execution_environment")
+
+
 def _load(root: Path, *, read_only: bool, now: int) -> _Registration:
     private.directory(root)
     folder = private.directory(root / "publisher")
@@ -163,10 +181,10 @@ def _load(root: Path, *, read_only: bool, now: int) -> _Registration:
             ("synthetic", "synthetic"),
             ("operator", "live"),
         )
-        or not read_only
-        and not control["enabled"]
     ):
         refuse("publisher_disabled")
+    if not read_only and not control["enabled"]:
+        refuse("publisher_control_disabled")
     tool, state = _check_layout(root, inventory, control)
     keys = {
         "proposal": private.read(root / "seal.key", maximum=32),
@@ -204,8 +222,8 @@ def _load(root: Path, *, read_only: bool, now: int) -> _Registration:
     owner.validate(now=now, read_only=read_only)
     _installed(owner, inventory["code"])
     if not read_only:
-        # Fresh effects require the full, enabled preview installation too.
-        # Loading this inventory performs no inference or external observation.
+        # Reopen the enabled enrollment after installation checks. A concurrent
+        # inventory change must hold even when the scope itself stayed the same.
         active = load_enrollment(root, now=now)
         if (
             active.scope.mode not in ("explicit", "apply")
@@ -224,50 +242,62 @@ def load_publisher(root: Path, *, read_only: bool = False) -> PublisherEnrollmen
     """Resolve trusted Review-side pins only. A reader is always disabled for new effects."""
     try:
         return _load(root, read_only=read_only, now=clock())
-    except _ERRORS:
-        pass
-    refuse("publisher_control_unavailable")
+    except _ERRORS as exc:
+        # Return only this fixed local decision. Never forward exception text.
+        disabled = (
+            isinstance(exc, ReviewInputError)
+            and exc.diagnostic == "autofix_publisher_control_disabled"
+        )
+    refuse(
+        "publisher_control_disabled" if disabled else "publisher_control_unavailable"
+    )
 
 
 def _authorized(
     owner: _Registration, authorization: Document, proposal: Document, now: int
 ) -> Document:
-    request = _proposal(owner, proposal, now=now, read_only=False)
+    auth = authorization["body"]
+    if auth["schema"] == _AUTH:
+        request = _proposal(owner, proposal, now=now, read_only=False)
+        _authenticated(authorization, owner.authorization_key, _AUTH_DOMAIN)
+        expected = (
+            _target(proposal, owner)
+            | _time_fields(auth, request, owner, now, False)
+            | _explicit_source(request, auth, owner.route)
+            | {"schema": _AUTH}
+        )
+        if canonical(auth) != canonical(expected):
+            refuse("publisher_confirmation_mismatch")
+    elif auth["schema"] == "sensei.autofix-publish-delegated/1":
+        if owner.route != "hosted" or owner.scope.mode != "apply":
+            refuse("delegation_mismatch")
+        # The delegation loader reopens this publisher's enrollment. Only
+        # this path needs the role-specific modules and independent policy.
+        try:
+            from review_sensei.autofix.delegation import validated_delegated_request
+
+            from .autofix_delegation_control import load_delegation
+        except ImportError:
+            refuse("delegation_control_unavailable")
+        request = validated_delegated_request(
+            enrollment=owner,
+            policy=load_delegation(owner.root, enrollment=owner),
+            authorization=authorization,
+            proposal=proposal,
+            read_only=False,
+            now=now,
+        )
+        proof = private.reopen(owner.root / "delegated.json", owner.proposal_key)
+        if digest(proof) != auth["delegation_sha256"]:
+            refuse("delegation_changed")
+    else:
+        refuse("publisher_confirmation_mismatch")
     if (
         request["policy_sha256"] != owner.scope.policy_digest()
         or request["expires_at"] != owner.scope.expires_at
         or request["configuration_sha256"] != owner.code_configuration_sha256
     ):
         refuse("publisher_admission_changed")
-    auth = authorization["body"]
-    expected = _target(proposal, owner) | _time_fields(auth, request, owner, now, False)
-    if auth["schema"] == _AUTH:
-        _authenticated(authorization, owner.authorization_key, _AUTH_DOMAIN)
-        expected.update(_explicit_source(request, auth, owner.route), schema=_AUTH)
-    else:
-        # The role-specific verifier binds this independently again at invocation.
-        # The publisher acknowledgement below covers the *whole* signed handoff.
-        if (
-            owner.route != "hosted"
-            or owner.scope.mode != "apply"
-            or request["source_kind"] != "issue_comment"
-            or set(authorization) != {"body", "mac_sha256"}
-            or not _hex(authorization["mac_sha256"])
-            or not _hex(auth["delegation_sha256"])
-            or not _hex(auth["qualification_sha256"])
-        ):
-            refuse("delegation_mismatch")
-        expected.update(
-            schema="sensei.autofix-publish-delegated/1",
-            source_kind="delegated_issue_comment",
-            actor_id=request["actor_id"],
-            source_id=request["source_id"],
-            source_sha256=request["source_sha256"],
-            delegation_sha256=auth["delegation_sha256"],
-            qualification_sha256=auth["qualification_sha256"],
-        )
-    if canonical(auth) != canonical(expected):
-        refuse("publisher_confirmation_mismatch")
     return auth
 
 
