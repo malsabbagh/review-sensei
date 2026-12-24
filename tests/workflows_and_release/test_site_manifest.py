@@ -146,7 +146,7 @@ class SiteManifestValidationTests(unittest.TestCase):
                         [f"{row['title']} · {row['role']}", *case["expected"]],
                     )
 
-        # All 10 routes are shipped in 0.9.3, so validate `Absent` rendering
+        # All 10 routes are shipped in 0.9.9, so validate `Absent` rendering
         # against a fresh per-case manifest copy and a lock copy lacking the adapter.
         proof_module = _load_module("site_claim_evidence")
         base_lock = json.loads(
