@@ -17,7 +17,7 @@ attestation can be issued for pull-request data.
 
 ## Decision
 
-The CLI reads mirror rules from the tracked configuration at the policy
+The CLI reads mirror rules from the tracked configuration at the resolved base
 commit. The hosted planner transfers its resolved policy commit to the review
 job, which reads the mirror rules from that commit. A policy tree matching the
 PR head tree is ineligible. A read-only mount contains the tracked policy tree,

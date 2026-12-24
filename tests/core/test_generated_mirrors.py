@@ -970,6 +970,44 @@ class GeneratedMirrorVerifierTests(unittest.TestCase):
                 {"generator-isolation-unavailable"},
             )
 
+    def test_shallow_checkout_holds_when_snapshot_history_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _, base_sha, head_sha = self._build_fixture_repo(repo)
+            _git(repo, "branch", "policy", base_sha)
+            checkout = Path(tmp) / "checkout"
+            _git(
+                Path(tmp),
+                "clone",
+                "--no-local",
+                "--depth=1",
+                "--branch",
+                "policy",
+                str(repo),
+                str(checkout),
+            )
+
+            def verify() -> VerifiedMirrorAttestation:
+                (result,) = verify_generated_mirrors(
+                    checkout,
+                    rules=(_sample_rule(),),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    policy_commit=base_sha,
+                    changed_paths=("resources/docs/guides.json",),
+                )
+                return result
+
+            with patch(
+                "review_sensei.generated_mirrors.run_mirror_generator"
+            ) as sandbox:
+                self.assertEqual(verify().reason, "snapshot-unavailable")
+                _git(checkout, "fetch", "--depth=1", "origin", "refs/heads/feature")
+                attestation = verify()
+                self.assertFalse(attestation.verified)
+                self.assertEqual(attestation.reason, "merge-tree-unavailable")
+                sandbox.assert_not_called()
+
 
 @unittest.skipUnless(
     os.environ.get("REVIEWSENSEI_TEST_MIRROR_SANDBOX") == "1",
