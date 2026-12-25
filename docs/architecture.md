@@ -60,7 +60,7 @@ Ambiguous replies and read-only summaries never authorize publication.
 
 ## v6 GitHub review inputs
 
-Proposed [ADR 0166](adr/0166-bounded-maintainer-state-records.md) describes
+Proposed [ADR 0167](adr/0167-bounded-maintainer-state-records.md) describes
 incremental maintainer command records under the PR marker ceiling. The
 authenticated reader folds them with older cumulative snapshots, including
 the full reasons. Decisions from absent historical records are unavailable.

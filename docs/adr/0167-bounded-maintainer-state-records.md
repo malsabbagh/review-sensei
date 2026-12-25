@@ -1,4 +1,4 @@
-# ADR 0166: Bound v6 maintainer state records
+# ADR 0167: Bound v6 maintainer state records
 
 Status: Proposed
 Date: 2026-12-25
