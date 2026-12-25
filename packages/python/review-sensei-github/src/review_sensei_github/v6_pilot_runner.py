@@ -2743,6 +2743,10 @@ class V6PilotRunner:
                         for owner_rec in takeover_recon.owner_lineage
                         if owner_rec.generation == current_generation - 1
                     ]
+                    # OwnerMarkerRecord has no comment ID. Its canonical digest
+                    # binds to the slot's retained owner ID; the coordinator
+                    # independently reads that exact comment. Older generations
+                    # remain part of the authenticated lineage.
                     ownerless_continuity_recovery = (
                         hold_cid is None
                         and verified_owner_anchor_cid is None
@@ -2755,6 +2759,7 @@ class V6PilotRunner:
                         and not gen_owners
                         and len(predecessor_owners) == 1
                         and predecessor_owners[0].slot_key == slot_key
+                        and predecessor_owners[0].lease_epoch < current_epoch
                         and canonical_sha256(record_to_dict(predecessor_owners[0]))
                         == slot_status.owner_record_sha256
                         and recon_evidence.get("old_generation") == current_generation

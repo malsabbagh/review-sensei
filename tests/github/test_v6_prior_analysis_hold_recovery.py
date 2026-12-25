@@ -431,6 +431,7 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         from review_sensei_github.v6_recovery_engine import RecoveryHold
 
         now = 1_764_200_000.0
+        live_head = "c" * 40
         slot_key = build_v6_slot_key(
             host="github.com",
             app_id=APP_ID,
@@ -438,7 +439,7 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             base_repo_id=REPO_ID,
             pr_number=PR_NUMBER,
         )
-        pr = _SimulatedPRSurface(head_sha=HEAD_B)
+        pr = _SimulatedPRSurface(head_sha=live_head)
         prior_owner = _make_owner_record(
             slot_key=slot_key,
             operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A[:12]}:pr_review_publish",
@@ -482,8 +483,8 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         store.last_reason_code = "v6_lease_slot_continuity_unproved"
         store.token_cleared = True
         store.generation = store.lease_epoch = 2
-        store.owner_head_sha = HEAD_A
-        store.live_head_sha = HEAD_B
+        store.owner_head_sha = HEAD_B
+        store.live_head_sha = live_head
         store.owner_comment_id = prior_cid
         store.owner_record_sha256 = canonical_sha256(record_to_dict(prior_owner))
         runner = V6PilotRunner(
@@ -502,15 +503,15 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             repo=REPO,
             repository_id=REPO_ID,
             pull_request=PR_NUMBER,
-            head_sha=HEAD_B,
-            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_B[:12]}:pr_review_publish",
+            head_sha=live_head,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:{live_head[:12]}:pr_review_publish",
             workflow_sha=WORKFLOW_SHA,
             expected_app_id=APP_ID,
             expected_bot_login=BOT_LOGIN,
             expected_bot_user_id=BOT_USER_ID,
             event=GitHubEventKind.PULL_REQUEST,
             analyze_fresh_pr=True,
-            workflow_operation=WorkflowOperation(HEAD_B, "review", lambda: None),
+            workflow_operation=WorkflowOperation(live_head, "review", lambda: None),
         )
         with patch.object(
             V6RecoveryEngine,
@@ -543,18 +544,20 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         self.assertNotIn("anchor_comment_id", complete[0])
 
         # Missing clearance, anchor, or matching owner hash stays held.
-        for token_cleared, owner_cid, owner_sha in [
-            (False, prior_cid, store.owner_record_sha256),
-            (True, None, store.owner_record_sha256),
-            (True, prior_cid, "a" * 64),
+        for token_cleared, owner_cid, owner_sha, lease_epoch in [
+            (False, prior_cid, store.owner_record_sha256, 2),
+            (True, None, store.owner_record_sha256, 2),
+            (True, prior_cid, "a" * 64, 2),
+            (True, prior_cid, store.owner_record_sha256, 1),
         ]:
             denied = _OwnerlessContinuityStore(clock=lambda: now, pr=pr)
             denied.state = "HOLD"
             denied.last_reason_code = "v6_lease_slot_continuity_unproved"
             denied.token_cleared = token_cleared
-            denied.generation = denied.lease_epoch = 2
-            denied.owner_head_sha = HEAD_A
-            denied.live_head_sha = HEAD_B
+            denied.generation = 2
+            denied.lease_epoch = lease_epoch
+            denied.owner_head_sha = HEAD_B
+            denied.live_head_sha = live_head
             denied.owner_comment_id = owner_cid
             denied.owner_record_sha256 = owner_sha
             denied_runner = V6PilotRunner(

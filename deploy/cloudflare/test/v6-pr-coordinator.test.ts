@@ -57,6 +57,7 @@ const SIGNING_KEY = "test-v6-signing-key-material-32-bytes";
 const WORKFLOW_SHA = "a".repeat(40);
 const HEAD_SHA_1 = "1".repeat(40);
 const HEAD_SHA_2 = "2".repeat(40);
+const HEAD_SHA_3 = "3".repeat(40);
 const PILOT_REPO = "acme/pilot-repo";
 const NON_PILOT_REPO = "acme/regular-repo";
 const WORKFLOW_REF =
@@ -8608,8 +8609,9 @@ describe("v6 resumable Gate 2 reconciliation", () => {
       anchor_comment_id: priorOwnerId, head_sha: HEAD_SHA_1,
     })).status).toBe(200);
 
+    provider.prBindings.set(42, { ...provider.prBindings.get(42)!, head_sha: HEAD_SHA_2 });
     const second = await engine.handleAcquire(env, {
-      oidc_token: "oidc-run-1", pull_request: 42, head_sha: HEAD_SHA_1,
+      oidc_token: "oidc-run-1", pull_request: 42, head_sha: HEAD_SHA_2,
       capabilities: ["review_publish"], operation_id: "op-continuity-ownerless",
       predecessor_anchor_comment_id: priorOwnerId,
     });
@@ -8625,7 +8627,10 @@ describe("v6 resumable Gate 2 reconciliation", () => {
     };
     expect(held.owner_comment_id).toBe(priorOwnerId);
     expect(held.owner_record_sha256).not.toBeNull();
-    provider.prBindings.set(42, { ...provider.prBindings.get(42)!, head_sha: HEAD_SHA_2 });
+    // The inherited owner reviewed generation 1 at HEAD_SHA_1. Generation 2
+    // acquired HEAD_SHA_2 but wrote no owner; the live PR has moved again.
+    expect(held.owner_head_sha).toBe(HEAD_SHA_2);
+    provider.prBindings.set(42, { ...provider.prBindings.get(42)!, head_sha: HEAD_SHA_3 });
     const resolve = (anchorCommentId = priorOwnerId) => engine.handleResolveHold(env, {
       oidc_token: "oidc-run-2", slot_key: slotKey42, generation: 2,
       resolution_kind: "enter_reconcile", anchor_comment_id: anchorCommentId,
@@ -8637,6 +8642,7 @@ describe("v6 resumable Gate 2 reconciliation", () => {
       { ...held, last_reason_code: "v6_lease_hold" as const },
       { ...held, owner_comment_id: priorOwnerId + 10 },
       { ...held, owner_record_sha256: "a".repeat(64) },
+      { ...held, lease_epoch: 1 },
       { ...held, owner_head_sha: null },
     ]) {
       await store.putSlot(invalid);
@@ -8675,7 +8681,7 @@ describe("v6 resumable Gate 2 reconciliation", () => {
       operation_id: "op-continuity-ownerless",
       run_id: "10001",
       run_attempt: 1,
-      pr_head_sha: HEAD_SHA_1,
+      pr_head_sha: HEAD_SHA_2,
       workflow_sha: WORKFLOW_SHA,
       acquired_at: new Date(clock.now).toISOString(),
       expires_at: new Date(clock.now + 3_600_000).toISOString(),
@@ -8720,9 +8726,13 @@ describe("v6 resumable Gate 2 reconciliation", () => {
     }
 
     await store.putSlot(held);
-    provider.prBindings.set(42, { ...provider.prBindings.get(42)!, head_sha: HEAD_SHA_1 });
+    const livePr = provider.prBindings.get(42)!;
+    provider.prBindings.set(42, { ...livePr, base_repo_id: 123 });
     expect((await resolve()).status).toBe(409);
-    provider.prBindings.set(42, { ...provider.prBindings.get(42)!, head_sha: HEAD_SHA_2 });
+    provider.prBindings.set(42, livePr);
+    provider.prBindings.set(42, { ...livePr, head_sha: HEAD_SHA_2 });
+    expect((await resolve()).status).toBe(409);
+    provider.prBindings.set(42, livePr);
 
     const entered = await resolve();
     expect(entered.status).toBe(200);
@@ -8736,7 +8746,7 @@ describe("v6 resumable Gate 2 reconciliation", () => {
       reconciliation_evidence: {
         old_generation: 2, old_owner_comment_id: null, intent_resolutions: [],
       },
-      head_sha: HEAD_SHA_1,
+      head_sha: HEAD_SHA_2,
     });
     expect(completed.status).toBe(200);
     expect(completed.body.state).toBe("IDLE");

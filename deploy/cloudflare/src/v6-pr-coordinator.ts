@@ -5653,6 +5653,7 @@ export class V6PrCoordinatorEngine {
     let verifiedInheritedPriorOwner: {
       commentId: number;
       generation: number;
+      leaseEpoch: number;
       slotGeneration: number;
     } | null = null;
     if (anchorCommentId !== undefined) {
@@ -5668,10 +5669,13 @@ export class V6PrCoordinatorEngine {
         const anchorSchema = verifiedAnchor.payload.schema;
         if (anchorSchema === "reviewsensei:v6:owner:v1") {
           // A token-cleared, ownerless continuity hold may retain the immediately
-          // preceding generation's owner. Gate 2 still verifies every current
-          // generation intent before the slot can return to IDLE.
+          // preceding generation's owner. The slot run/head fields belong to
+          // the ownerless current generation, so only its retained owner ID
+          // and digest bind the predecessor. Gate 2 still verifies every
+          // current-generation intent before IDLE.
           const slotSnap = await this.readSlot(slotKey);
           const priorGen = verifiedAnchor.payload.generation;
+          const priorEpoch = verifiedAnchor.payload.lease_epoch;
           if (
             holdCommentId === undefined &&
             slotSnap !== null &&
@@ -5686,11 +5690,14 @@ export class V6PrCoordinatorEngine {
             slotSnap.owner_record_sha256 === verifiedAnchor.sha256 &&
             isPositiveSafeInt(priorGen) &&
             priorGen === reqGeneration - 1 &&
+            isPositiveSafeInt(priorEpoch) &&
+            priorEpoch < slotSnap.lease_epoch &&
             verifiedAnchor.payload.slot_key === slotKey
           ) {
             verifiedInheritedPriorOwner = {
               commentId: anchorCommentId,
               generation: priorGen,
+              leaseEpoch: priorEpoch,
               slotGeneration: reqGeneration,
             };
           }
@@ -5719,6 +5726,7 @@ export class V6PrCoordinatorEngine {
             verifiedInheritedPriorOwner = {
               commentId: slotSnap.owner_comment_id,
               generation: priorGen,
+              leaseEpoch: Number(verifiedPrior.parsed.payload.lease_epoch),
               slotGeneration: slotSnap.generation,
             };
           }
@@ -5831,8 +5839,10 @@ export class V6PrCoordinatorEngine {
           slot.owner_record_sha256 === verifiedAnchor.sha256 &&
           verifiedInheritedPriorOwner.slotGeneration === slot.generation &&
           verifiedInheritedPriorOwner.generation === slot.generation - 1 &&
+          verifiedInheritedPriorOwner.leaseEpoch < slot.lease_epoch &&
           slot.owner_head_sha !== null &&
           staleHeadPrBinding?.state === "open" &&
+          staleHeadPrBinding.base_repo_id === edge.baseRepoId &&
           staleHeadPrBinding.head_sha !== slot.owner_head_sha;
 
         try {
@@ -5844,8 +5854,9 @@ export class V6PrCoordinatorEngine {
               owner_head_sha: slot.owner_head_sha,
             });
           } else if (isOwnerlessContinuityPriorOwner) {
-            // The inherited owner proves continuity, but is never presented as
-            // the current generation's writer or as its acquired timestamp.
+            // verifyLedgerComment proved the prior owner's shape and MAC; its
+            // stored digest/ID were checked above. The current generation's
+            // run/head fields may differ and must not be overwritten by it.
           } else if (isOwnerlessEvidenceInvalidIntentAnchor) {
             const inheritedPriorOk =
               slot.owner_comment_id === null ||
