@@ -15,6 +15,7 @@ import re
 import stat
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -74,8 +75,9 @@ def _normalize_lf(text: str) -> str:
 
 def _read_bounded_bytes(path: Path, *, maximum: int, label: str) -> bytes:
     _require(not path.is_symlink(), f"{label} must not be a symlink")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(path, flags)
     except OSError as exc:
         raise CaptureError(f"{label} could not be opened") from exc
     try:
@@ -122,26 +124,43 @@ def _prepare_output_dir(output_dir: Path) -> Path:
         output_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         os.chmod(output_dir, 0o700)
     _require(not output_dir.is_symlink(), "output directory must not be a symlink")
+    _require(
+        not _is_inside_git_checkout(output_dir.resolve()),
+        "output directory must be outside any repository checkout",
+    )
     return output_dir
 
 
 def _write_private_bytes(path: Path, data: bytes) -> str:
     _require(not path.is_symlink(), f"refusing to write symlink target {path.name}")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_TRUNC
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
         fd = os.open(path, flags, 0o600)
     except OSError as exc:
         raise CaptureError(f"failed to open {path.name} for writing") from exc
+    has_fchmod = hasattr(os, "fchmod")
     try:
         info = os.fstat(fd)
         _require(stat.S_ISREG(info.st_mode), f"{path.name} must be a regular file")
         with os.fdopen(fd, "wb", closefd=False) as stream:
             stream.write(data)
-        os.fchmod(fd, 0o600)
+        if has_fchmod:
+            os.fchmod(fd, 0o600)
     except OSError as exc:
         raise CaptureError(f"failed to write {path.name}") from exc
     finally:
         os.close(fd)
+    if not has_fchmod:
+        try:
+            os.chmod(path, 0o600)
+        except OSError as exc:
+            raise CaptureError(f"failed to set permissions on {path.name}") from exc
     return _sha256_bytes(data)
 
 
@@ -174,7 +193,13 @@ def _gh_api_get(
     return data
 
 
-def _fetch_pr_base_sha(repo: str, pr: int, head_sha: str) -> str:
+def _fetch_pr_base_sha(
+    repo: str,
+    pr: int,
+    head_sha: str,
+    *,
+    expected_base_sha: str | None = None,
+) -> str:
     raw = _gh_api_get(f"repos/{repo}/pulls/{pr}", maximum=_MAX_COMMENT_BYTES)
     try:
         payload = strict_json(raw.decode("utf-8", errors="strict"))
@@ -190,6 +215,11 @@ def _fetch_pr_base_sha(repo: str, pr: int, head_sha: str) -> str:
         isinstance(base_sha, str) and bool(_SHA1_RE.fullmatch(base_sha)),
         "PR base SHA is invalid",
     )
+    if expected_base_sha is not None:
+        _require(
+            base_sha == expected_base_sha,
+            "PR base SHA does not match pinned base_sha",
+        )
     return base_sha
 
 
@@ -308,6 +338,13 @@ def _verify_primary_binding(
     base_sha: str,
     head_sha: str,
 ) -> None:
+    """Verify pre-decision state and any transaction binding.
+
+    When all inputs are supplied offline, ``base_sha`` is operator-pinned and
+    cannot be cross-checked against GitHub without network access; any present
+    ``primary.transaction`` must still match ``base_sha``, ``head_sha``,
+    ``repository``, and ``pull_request``.
+    """
     _require(
         primary.decision_pass is None,
         "primary result must be pre-decision (decision_pass must be null)",
@@ -362,8 +399,14 @@ def _run_primary_review(
     base_sha: str,
     head_sha: str,
 ) -> ReviewResult:
+    # Strip the shadow decision block before resolving primary provider settings
+    # so neither decision routing nor decision credential lookup is performed.
+    primary_config = replace(
+        configuration,
+        decision=DecisionConfiguration(enabled=False),
+    )
     try:
-        _, review_settings = v6_provider_settings(configuration)
+        _, review_settings = v6_provider_settings(primary_config)
         provider = default_registry().create(review_settings)
     except Exception as exc:
         raise CaptureError("unable to initialize configured primary provider") from exc
@@ -479,10 +522,21 @@ def capture_snapshot(args: argparse.Namespace) -> dict[str, Any]:
 
     output_dir = _prepare_output_dir(args.output_dir)
 
+    uses_live_github = (
+        args.base_sha is None
+        or args.diff is None
+        or args.intent_comment is None
+        or args.receipt_comment is None
+    )
     base_sha = (
-        args.base_sha
-        if args.base_sha is not None
-        else _fetch_pr_base_sha(args.repo, args.pr, args.head_sha)
+        _fetch_pr_base_sha(
+            args.repo,
+            args.pr,
+            args.head_sha,
+            expected_base_sha=args.base_sha,
+        )
+        if uses_live_github
+        else args.base_sha
     )
 
     raw_diff = (
@@ -640,7 +694,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pr", required=True, type=int, help="Pull request number")
     parser.add_argument("--head-sha", required=True, help="Pinned 40-hex PR head SHA")
     parser.add_argument(
-        "--base-sha", help="Pinned 40-hex PR base SHA (fetched read-only if omitted)"
+        "--base-sha",
+        help=(
+            "Operator-pinned 40-hex PR base SHA (must match the PR's actual base "
+            "commit; verified against GitHub when live fetches run, or fetched "
+            "read-only if omitted)"
+        ),
     )
     parser.add_argument(
         "--config",

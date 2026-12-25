@@ -256,8 +256,9 @@ class CaptureClefShadowSnapshotTests(unittest.TestCase):
             self.assertNotIn("Private discovery", out)
             self.assertNotIn("threshold", out)
 
-            # Directory is 0700 and emitted files are 0600 with LF diff normalization.
-            self.assertEqual(stat.S_IMODE(out_dir.stat().st_mode), 0o700)
+            # Directory is 0700 and emitted files are 0600 on POSIX; diff is LF normalized.
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(out_dir.stat().st_mode), 0o700)
             for name in (
                 "diff.patch",
                 "config.yml",
@@ -267,7 +268,8 @@ class CaptureClefShadowSnapshotTests(unittest.TestCase):
             ):
                 file_path = out_dir / name
                 self.assertTrue(file_path.exists())
-                self.assertEqual(stat.S_IMODE(file_path.stat().st_mode), 0o600)
+                if os.name != "nt":
+                    self.assertEqual(stat.S_IMODE(file_path.stat().st_mode), 0o600)
 
             diff_bytes = (out_dir / "diff.patch").read_bytes()
             self.assertNotIn(b"\r", diff_bytes)
@@ -583,7 +585,11 @@ class CaptureClefShadowSnapshotTests(unittest.TestCase):
             sym_out = base / "sym-out"
             sym_out.symlink_to(real_out)
 
-            for bad_out in (ROOT / "tmp-shadow-bundle", sym_out):
+            for bad_out in (
+                ROOT / "tmp-shadow-bundle",
+                ROOT / "nonexistent" / "nested" / "shadow-bundle",
+                sym_out,
+            ):
                 with self.subTest(output_dir=str(bad_out)):
                     code, out, _ = _run_cli(
                         capture,
@@ -766,3 +772,144 @@ class CaptureClefShadowSnapshotTests(unittest.TestCase):
             self.assertEqual(len(calls), 3)
             for cmd in calls:
                 self.assertEqual(cmd[:4], ["gh", "api", "--method", "GET"])
+
+    def test_gh_fetch_rejects_mismatched_pinned_base_sha(self):
+        intent_marker, receipt_marker = _make_markers()
+
+        def fake_run(cmd, **kwargs):
+            endpoint = cmd[-1]
+            if endpoint == f"repos/{REPO}/pulls/{PR}" and "-H" in cmd:
+                stdout = _sample_diff().encode("utf-8")
+            elif endpoint == f"repos/{REPO}/pulls/{PR}":
+                stdout = json.dumps(
+                    {"base": {"sha": "d" * 40}, "head": {"sha": HEAD_SHA}}
+                ).encode("utf-8")
+            else:
+                stdout = json.dumps(
+                    [[{"body": f"{intent_marker}\n{receipt_marker}"}]]
+                ).encode("utf-8")
+
+            class _Proc:
+                returncode = 0
+
+            proc = _Proc()
+            proc.stdout = stdout
+            return proc
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(capture.subprocess, "run", side_effect=fake_run),
+        ):
+            base = Path(tmp)
+            cfg_path = _write(base / "trusted.yml", SHADOW_CONFIG)
+            primary_path = _write(
+                base / "primary.json", json.dumps(_pre_decision_primary().to_dict())
+            )
+            out_dir = base / "bundle"
+            code, out, err = _run_cli(
+                capture,
+                [
+                    "--repo",
+                    REPO,
+                    "--pr",
+                    str(PR),
+                    "--head-sha",
+                    HEAD_SHA,
+                    "--base-sha",
+                    BASE_SHA,
+                    "--config",
+                    str(cfg_path),
+                    "--primary-result",
+                    str(primary_path),
+                    "--output-dir",
+                    str(out_dir),
+                ],
+            )
+            self.assertEqual(code, 2)
+            self.assertEqual(out, "")
+            self.assertIn("base SHA", err)
+
+    def test_run_primary_strips_remote_shadow_decision_block(self):
+        remote_shadow_config = """schema: 1
+inference:
+  backend: cloud-ollama
+  model: fixture-cloud
+decision:
+  enabled: true
+  provider: cloud-ollama
+  model: clef
+  allow_remote: true
+  api_key_env: OLLAMA_API_KEY
+  verdict_mode: shadow
+"""
+        fake_primary = _FakePrimaryProvider()
+        fake_primary.model = "fixture-cloud"
+        seen_configs = []
+        real_v6_provider_settings = capture.v6_provider_settings
+
+        def spy_v6_provider_settings(cfg, **kwargs):
+            seen_configs.append(cfg)
+            return real_v6_provider_settings(cfg, **kwargs)
+
+        class _FakeRegistry:
+            def create(self, settings):
+                return fake_primary
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {"OLLAMA_API_KEY": "fake-primary-only"}, clear=True),
+            patch("socket.socket.connect", side_effect=AssertionError),
+            patch.object(
+                capture, "v6_provider_settings", side_effect=spy_v6_provider_settings
+            ),
+            patch.object(capture, "default_registry", return_value=_FakeRegistry()),
+            patch.object(
+                replay,
+                "default_decision_registry",
+                side_effect=AssertionError("decision registry must not be called"),
+            ),
+            patch(
+                "review_sensei.review_decision.run_decisions",
+                side_effect=AssertionError("decision stage must not run"),
+            ),
+        ):
+            base = Path(tmp)
+            inputs = self._stage_inputs(base)
+            cfg_path = _write(base / "remote-shadow.yml", remote_shadow_config)
+            out_dir = base / "bundle"
+            code, out, err = _run_cli(
+                capture,
+                [
+                    "--repo",
+                    REPO,
+                    "--pr",
+                    str(PR),
+                    "--head-sha",
+                    HEAD_SHA,
+                    "--base-sha",
+                    BASE_SHA,
+                    "--config",
+                    str(cfg_path),
+                    "--diff",
+                    str(inputs["diff"]),
+                    "--intent-comment",
+                    str(inputs["intent"]),
+                    "--receipt-comment",
+                    str(inputs["receipt"]),
+                    "--run-primary",
+                    "--output-dir",
+                    str(out_dir),
+                ],
+            )
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(fake_primary.calls, 1)
+            self.assertEqual(len(seen_configs), 1)
+            self.assertFalse(seen_configs[0].decision.enabled)
+            self.assertIsNone(seen_configs[0].decision.verdict_mode)
+            self.assertIsNone(seen_configs[0].decision.api_key_env)
+            raw_primary = json.loads((out_dir / "primary.json").read_text("utf-8"))
+            self.assertNotIn("decision_pass", raw_primary)
+            self.assertIsNone(replay.ReviewResult.from_dict(raw_primary).decision_pass)
+            manifest = json.loads(out)
+            self.assertEqual(manifest["github_writes"], 0)

@@ -262,9 +262,13 @@ python scripts/capture_clef_shadow_snapshot.py \
 
 All GitHub calls use read-only `gh api --method GET` requests, or operators may
 pass pre-captured offline files via `--base-sha`, `--diff`, `--intent-comment`,
-and `--receipt-comment`. The tool validates a supported hosted route with
-`decision.enabled: true` and `decision.verdict_mode: shadow`, requires exactly
-one matching `pr_review_publish` `WriteIntentRecord` and
+and `--receipt-comment`. When any live GitHub fetch runs, the tool verifies
+both `head.sha` and `base.sha` against the PR metadata; in fully offline mode,
+`--base-sha` is an operator-pinned input that must match the PR's actual base
+commit (and any `primary.transaction` present must match `base_sha`,
+`head_sha`, `repository`, and `pull_request`). The tool validates a supported
+hosted route with `decision.enabled: true` and `decision.verdict_mode: shadow`,
+requires exactly one matching `pr_review_publish` `WriteIntentRecord` and
 `CompletionReceiptRecord` pair for the pinned `head_sha`, normalizes the diff
 to LF, and never stores raw provider traffic or secrets.
 
