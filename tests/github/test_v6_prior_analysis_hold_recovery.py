@@ -194,6 +194,8 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         fresh_pull_request_review: bool = True,
         allow_same_head_rescan: bool = False,
         allow_same_head_review_remaining: bool = False,
+        expected_bot_login: str | None = BOT_LOGIN,
+        expected_bot_user_id: int | None = BOT_USER_ID,
     ) -> TakeoverReconciliationResult:
         ro_client = DualCredentialGitHubClient(
             workflow_token_transport=_ScriptedTransport(pr.handle_wf),
@@ -217,8 +219,8 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             old_generation=old_generation,
             old_lease_epoch=old_lease_epoch,
             expected_app_id=APP_ID,
-            expected_bot_login=BOT_LOGIN,
-            expected_bot_user_id=BOT_USER_ID,
+            expected_bot_login=expected_bot_login,
+            expected_bot_user_id=expected_bot_user_id,
             operation_id=operation_id,
             current_head_sha=current_head_sha,
             fresh_pull_request_review=fresh_pull_request_review,
@@ -429,6 +431,7 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         from review_sensei_github.v6_recovery_engine import (
             _CollectedLedger,
             _effect_tag,
+            _NativeReviewWriter,
         )
 
         slot_key = build_v6_slot_key(
@@ -499,7 +502,9 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             unresolved_results=(),
             hints=(),
             app_marker_comments=(),
-            review_writers={},
+            review_writers={
+                intent4: _NativeReviewWriter(APP_ID, BOT_USER_ID, BOT_LOGIN)
+            },
             anchor_comment_id=42,
             comment_ids_by_record_id={
                 hold_owner.record_id: 10,
@@ -526,6 +531,8 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             candidate: _CollectedLedger,
             generation: int = 5,
             native_reviews: tuple[PaginatedRecord, ...] = (native_review,),
+            expected_bot_login: str | None = BOT_LOGIN,
+            expected_bot_user_id: int | None = BOT_USER_ID,
         ) -> bool:
             return candidate.prior_analysis_hold(
                 hold,
@@ -536,14 +543,40 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
                 fresh_pull_request_review=False,
                 native_reviews=native_reviews,
                 expected_app_id=APP_ID,
-                expected_bot_login=BOT_LOGIN,
-                expected_bot_user_id=BOT_USER_ID,
+                expected_bot_login=expected_bot_login,
+                expected_bot_user_id=expected_bot_user_id,
             )
 
         # The generation-3 owner is absent, but generation 4 has an ordered,
         # authenticated review intent and completion receipt after re-entry.
         self.assertTrue(settled(ledger))
+        self.assertTrue(
+            settled(ledger, expected_bot_login=None, expected_bot_user_id=None)
+        )
+        self.assertFalse(
+            settled(
+                replace(ledger, review_writers={}),
+                expected_bot_login=None,
+                expected_bot_user_id=None,
+            )
+        )
+        self.assertFalse(settled(ledger, expected_bot_login="other[bot]"))
+        self.assertFalse(settled(ledger, expected_bot_user_id=BOT_USER_ID + 1))
         self.assertFalse(settled(ledger, native_reviews=()))
+        foreign_review_payload = copy.deepcopy(review_payload)
+        foreign_review_payload["user"]["id"] = BOT_USER_ID + 1
+        self.assertFalse(
+            settled(
+                ledger,
+                native_reviews=(
+                    PaginatedRecord(
+                        record_id=receipt4.github_effect_id,
+                        content_sha256=canonical_sha256(foreign_review_payload),
+                        payload=foreign_review_payload,
+                    ),
+                ),
+            )
+        )
         self.assertFalse(settled(replace(ledger, receipts=())))
         self.assertFalse(
             settled(replace(ledger, receipts=(replace(receipt4, writer_epoch=3),)))
@@ -590,10 +623,17 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             settled(replace(ledger, owners=(*ledger.owners, owner6)), generation=7)
         )
 
-        def takeover(*, native_review: bool) -> TakeoverReconciliationResult:
+        def takeover(
+            *,
+            native_review: bool,
+            intent_is_app: bool = True,
+            expected_bot_login: str | None = None,
+            expected_bot_user_id: int | None = None,
+        ) -> TakeoverReconciliationResult:
             pr = _SimulatedPRSurface(head_sha=HEAD_B)
-            for record in (hold_owner, hold, owner2, owner4, intent4):
+            for record in (hold_owner, hold, owner2, owner4):
                 pr.add_comment(format_v6_record_marker(record), is_app=True)
+            pr.add_comment(format_v6_record_marker(intent4), is_app=intent_is_app)
             if native_review:
                 pr.add_review(
                     f"Review body\n\n{_effect_tag(review_op, intent4.payload_sha256)}",
@@ -608,11 +648,54 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
                 old_generation=4,
                 old_lease_epoch=4,
                 fresh_pull_request_review=False,
+                expected_bot_login=expected_bot_login,
+                expected_bot_user_id=expected_bot_user_id,
             )
 
         self.assertIsNone(takeover(native_review=True).blocker)
         without_native_review = takeover(native_review=False)
         self.assertIsNotNone(without_native_review.blocker, without_native_review)
+        self.assertEqual(
+            takeover(native_review=True, intent_is_app=False).blocker,
+            "unresolved_durable_hold",
+        )
+        self.assertEqual(
+            takeover(native_review=True, expected_bot_login="other[bot]").blocker,
+            "corrupted_app_ledger_marker",
+        )
+        self.assertEqual(
+            takeover(native_review=True, expected_bot_user_id=BOT_USER_ID + 1).blocker,
+            "corrupted_app_ledger_marker",
+        )
+
+        # Even without an owner marker, a genuine App ledger record with the
+        # wrong configured actor cannot disappear from takeover evidence.
+        non_owner_pr = _SimulatedPRSurface(head_sha=HEAD_B)
+        non_owner_pr.add_comment(format_v6_record_marker(hold), is_app=True)
+        self.assertEqual(
+            self._reconcile_takeover(
+                non_owner_pr,
+                slot_key=slot_key,
+                old_generation=4,
+                old_lease_epoch=4,
+                expected_bot_login=None,
+                expected_bot_user_id=BOT_USER_ID + 1,
+            ).blocker,
+            "corrupted_app_ledger_marker",
+        )
+        spoofed_pr = _SimulatedPRSurface(head_sha=HEAD_B)
+        spoofed_pr.add_comment(format_v6_record_marker(hold), is_app=False)
+        self.assertNotEqual(
+            self._reconcile_takeover(
+                spoofed_pr,
+                slot_key=slot_key,
+                old_generation=4,
+                old_lease_epoch=4,
+                expected_bot_login=None,
+                expected_bot_user_id=BOT_USER_ID + 1,
+            ).blocker,
+            "corrupted_app_ledger_marker",
+        )
 
     def test_token_cleared_ownerless_holds_use_inherited_owner(
         self,

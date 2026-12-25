@@ -368,11 +368,7 @@ class _CollectedLedger:
     ) -> bool:
         """Prove one internal ownerless generation was followed by a native review."""
 
-        if (
-            expected_app_id is None
-            or expected_bot_login is None
-            or expected_bot_user_id is None
-        ):
+        if expected_app_id is None:
             return False
 
         ordered = sorted(successors, key=lambda owner: owner.generation)
@@ -422,12 +418,30 @@ class _CollectedLedger:
                 and 0 < owner_id < intent_id
             ):
                 continue
+            # The installed v6 caller does not configure a bot user ID or login.
+            # Bind both to the immutable GitHub actor on this exact App-authored
+            # write intent, as verified while collecting the ledger. A configured
+            # identity must still agree with that actor.
+            review_writer = self.review_writers.get(intent)
+            if (
+                review_writer is None
+                or review_writer.app_id != expected_app_id
+                or (
+                    expected_bot_login is not None
+                    and review_writer.login.casefold() != expected_bot_login.casefold()
+                )
+                or (
+                    expected_bot_user_id is not None
+                    and review_writer.user_id != expected_bot_user_id
+                )
+            ):
+                continue
             matched_ids, contradictory = _match_native_effects_for_intent(
                 intent,
                 expected_app_id=expected_app_id,
-                expected_bot_login=expected_bot_login,
-                expected_bot_user_id=expected_bot_user_id,
-                review_writer=self.review_writers.get(intent),
+                expected_bot_login=review_writer.login,
+                expected_bot_user_id=review_writer.user_id,
+                review_writer=review_writer,
                 reviews=native_reviews,
                 issue_comments=(),
                 review_comments=(),
