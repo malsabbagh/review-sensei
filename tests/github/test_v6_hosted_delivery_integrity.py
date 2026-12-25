@@ -10,6 +10,10 @@ from pathlib import Path
 from typing import Any
 
 from review_sensei_github.v6_coordinator_client import V6CoordinatorClient
+from review_sensei_github.v6_delivery_integrity import (
+    _native_review_receipt_from_result,
+    apply_v6_delivery_integrity_to_review,
+)
 from review_sensei_github.v6_fresh_analysis import (
     V6FreshAnalysisContext,
     V6PlannedBatch,
@@ -18,7 +22,7 @@ from review_sensei_github.v6_pilot_runner import (
     V6PilotRunConfig,
     V6PilotRunner,
 )
-from review_sensei_github.v6_recovery_engine import RecoveryCompleted
+from review_sensei_github.v6_recovery_engine import RecoveryCompleted, RecoveryHold
 from review_sensei_github.v6_recovery_ledger import canonical_sha256
 from review_sensei_github.v6_workflow_event import WorkflowOperation
 
@@ -29,7 +33,7 @@ from review_sensei.coverage import (
 )
 from review_sensei.delivery_integrity import build_git_diff_tree_inventory
 from review_sensei.diff import analyze_diff
-from review_sensei.models import ReviewResult
+from review_sensei.models import ReviewComment, ReviewResult
 from review_sensei.outcomes import RunOutcome
 from review_sensei.service import ReviewRun
 from tests.github.test_v6_one_writer_runner import (
@@ -454,6 +458,7 @@ class V6HostedDeliveryIntegrityTests(unittest.TestCase):
         self.assertEqual(replay.status, "completed")
         assert isinstance(replay.recovery_outcome, RecoveryCompleted)
         self.assertTrue(replay.recovery_outcome.reconciled_from_existing_effect)
+        self.assertEqual(replay.delivery_integrity, outcome.delivery_integrity)
         self.assertEqual(res["calls_total"], res["calls_first"])
         self.assertEqual(len(pr.reviews), res["reviews_first"])
         self.assertEqual(len(pr.check_runs), res["checks_first"])
@@ -535,6 +540,8 @@ class V6HostedDeliveryIntegrityTests(unittest.TestCase):
         pr = res["pr"]
         self.assertNotEqual(outcome.check_conclusion, "success")
         self.assertIsNone(outcome.approval_review_id)
+        self.assertIsNone(outcome.delivery_integrity)
+        self.assertEqual(pr.reviews, [])
         self.assertFalse(any(r["state"] == "APPROVED" for r in pr.reviews))
         self.assertEqual(outcome.status, "hold")
         self.assertFalse(outcome.lease_released)
@@ -543,6 +550,8 @@ class V6HostedDeliveryIntegrityTests(unittest.TestCase):
         res = self._run_hosted(pass_repo_path=False)
         outcome = res["outcome"]
         self.assertEqual(outcome.status, "hold")
+        self.assertIsInstance(outcome.recovery_outcome, RecoveryHold)
+        self.assertFalse(outcome.lease_released)
         self.assertEqual(outcome.diagnostic, "v6_delivery_integrity_inputs_missing")
         self.assertIsNone(outcome.approval_review_id)
 
@@ -551,6 +560,224 @@ class V6HostedDeliveryIntegrityTests(unittest.TestCase):
         outcome = res["outcome"]
         self.assertEqual(outcome.status, "completed")
         self.assertIsNone(outcome.delivery_integrity)
+
+    def test_10_deletion_only_out_of_scope_change_anchors_to_old_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "hosted-del-repo"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.name", "Test")
+            _git(repo, "config", "user.email", "test@example.com")
+            (repo / "src").mkdir()
+            (repo / "src/obsolete.py").write_text("VALUE = 1\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "base")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+
+            (repo / "src/obsolete.py").unlink()
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "delete obsolete")
+            head_sha = _git(repo, "rev-parse", "HEAD")
+            diff_text = subprocess.run(
+                ["git", "-C", str(repo), "diff", base_sha, head_sha],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            inv = build_git_diff_tree_inventory(
+                repo, base_sha=base_sha, head_sha=head_sha
+            )
+            policy_root = _auto_approve_config_root(root)
+            policy_sha = hashlib.sha256(
+                (policy_root / ".reviewsensei.yml").read_bytes()
+            ).hexdigest()
+            config_sha = canonical_sha256({"reviews": "auto-approve"})
+            diff_bytes_sha = hashlib.sha256(diff_text.encode("utf-8")).hexdigest()
+            analyzed = analyze_diff(diff_text)
+            batch_hunks = tuple(
+                f"{h.new_path or h.old_path}#h{h.index}" for h in analyzed.hunk_records
+            )
+            file_inventory = [
+                {
+                    "path": "src/obsolete.py",
+                    "status": "removed",
+                    "hunk_ids": list(batch_hunks),
+                }
+            ]
+            batch = V6PlannedBatch(
+                batch_id=f"batch-000-{diff_bytes_sha[:12]}",
+                diff_text=diff_text,
+                diff_sha256=diff_bytes_sha,
+                prompt_bytes=len(diff_text.encode("utf-8")),
+                paths=("src/obsolete.py",),
+                primary_hunk_ids=batch_hunks,
+                parent_hunk_ids=batch_hunks,
+            )
+            service = _CountingPrimaryService(
+                review_status="complete",
+                changed_paths=("src/obsolete.py",),
+                hunk_ids=batch_hunks,
+            )
+            context = V6FreshAnalysisContext(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                pr_title="Delete obsolete module",
+                base_sha=base_sha,
+                merge_base_sha=base_sha,
+                head_sha=head_sha,
+                inventory_sha256=canonical_sha256(file_inventory),
+                inventory=tuple(file_inventory),
+                non_text_changes=(),
+                policy_digest=policy_sha,
+                configuration_digest=config_sha,
+                max_provider_calls=8,
+                planned_batches=(batch,),
+                all_expected_hunk_ids=batch_hunks,
+                sub_hunks_by_parent={},
+                combined_diff_sha256=diff_bytes_sha,
+                provider_name="fake",
+                model_name="fake-primary",
+                service=service,
+                repository_id=REPO_ID,
+            )
+            now = 1_764_200_000.0
+            pr = _SimulatedPRSurface(
+                head_sha=head_sha,
+                enable_v6_post_delivery_graphql=True,
+            )
+            pr.base_sha = base_sha
+            pr.native_review_diff = diff_text
+            coord_store = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr)
+            coord_store.live_head_sha = head_sha
+            runner = V6PilotRunner(
+                coordinator=V6CoordinatorClient(
+                    base_url="https://coordinator.invalid",
+                    oidc_token_provider=lambda: "oidc-jwt-token",
+                    opener=coord_store.opener,
+                    clock=lambda: now,
+                ),
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
+                clock=lambda: now,
+                sleeper=lambda _s: None,
+                broker_fence_verifier=lambda _proof: {
+                    "repository_id": REPO_ID,
+                    "pull_request": PR_NUMBER,
+                    "pr_head_sha": head_sha,
+                    "pr_state": "open",
+                    "active_writer_epoch": coord_store.lease_epoch,
+                    "active_run_id": 7001,
+                    "active_run_attempt": 1,
+                    "run_status": "in_progress",
+                    "verified_by_broker": True,
+                },
+            )
+            outcome = runner.run(
+                V6PilotRunConfig(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    head_sha=head_sha,
+                    operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:{head_sha[:12]}:pr_review_publish",
+                    capabilities=("review_publish", "check_publish", "thread_resolve"),
+                    run_id=7001,
+                    run_attempt=1,
+                    workflow_sha=WORKFLOW_SHA,
+                    expected_app_id=APP_ID,
+                    expected_bot_login=BOT_LOGIN,
+                    expected_bot_user_id=BOT_USER_ID,
+                    analyze_fresh_pr=True,
+                    require_published_verdict=True,
+                    base_sha=base_sha,
+                    workflow_operation=WorkflowOperation(
+                        head_sha=head_sha,
+                        operation="review",
+                        verify=lambda: None,
+                        base_sha=base_sha,
+                        review_author={"login": "alice", "id": 9001, "type": "User"},
+                    ),
+                    policy_root=policy_root,
+                    policy_digest=policy_sha,
+                    configuration_digest=config_sha,
+                    fresh_analysis_context_loader=lambda: context,
+                    delivery_integrity_contract=_contract(inv),
+                    delivery_integrity_repo_path=repo,
+                    delivery_integrity_ci_receipts=[_ci_receipt(head_sha, base_sha)],
+                )
+            )
+            self.assertEqual(outcome.check_conclusion, "failure")
+            self.assertIsNone(outcome.approval_review_id)
+            self.assertEqual(pr.reviews[0]["state"], "CHANGES_REQUESTED")
+            assert outcome.delivery_integrity is not None
+            self.assertEqual(outcome.delivery_integrity["verdict"], "changes_requested")
+            self.assertFalse(outcome.delivery_integrity["approval_eligible"])
+
+    def test_11_native_receipt_blocks_on_primary_finding_and_corrupt_decision_pass(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base_sha, head_sha, _ = _make_git_repo(Path(tmp))
+            inv = build_git_diff_tree_inventory(
+                repo, base_sha=base_sha, head_sha=head_sha
+            )
+            blocked_result = ReviewResult(
+                summary="Found defect.",
+                comments=(
+                    ReviewComment(
+                        path="src/titles.py",
+                        line=2,
+                        body="Blocking defect.",
+                        blocking=True,
+                        severity="high",
+                        category="correctness",
+                        side="RIGHT",
+                        effective_blocking=True,
+                    ),
+                ),
+                model="fake-primary",
+                provider="fake",
+                review_status="complete",
+            )
+            receipt, cov_ok, blocking = _native_review_receipt_from_result(
+                blocked_result,
+                inventory=inv,
+                operation_id="op-blocked",
+            )
+            self.assertTrue(cov_ok)
+            self.assertEqual(blocking, 1)
+            self.assertEqual(receipt["verdict"], "changes_requested")
+            self.assertEqual(receipt["verification"]["status"], "failed")
+            _, summary = apply_v6_delivery_integrity_to_review(
+                blocked_result,
+                repository=REPOSITORY,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                repo_path=repo,
+                contract=_contract(inv),
+                operation_id="op-blocked",
+                ci_receipts=[_ci_receipt(head_sha, base_sha)],
+            )
+            self.assertFalse(summary["approval_eligible"])
+
+            corrupt_result = ReviewResult(
+                summary="Corrupt decision pass.",
+                comments=(),
+                model="fake-primary",
+                provider="fake",
+                review_status="complete",
+            )
+            object.__setattr__(corrupt_result, "decision_pass", "not-a-mapping")
+            corrupt_receipt, corrupt_cov_ok, _ = _native_review_receipt_from_result(
+                corrupt_result,
+                inventory=inv,
+                operation_id="op-corrupt",
+            )
+            self.assertFalse(corrupt_cov_ok)
+            self.assertEqual(corrupt_receipt["verification"]["status"], "incomplete")
+            self.assertIsNone(corrupt_receipt["verification"]["decisions_sha256"])
 
 
 if __name__ == "__main__":

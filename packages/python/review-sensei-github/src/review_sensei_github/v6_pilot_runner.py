@@ -3180,6 +3180,7 @@ class V6PilotRunner:
         post_approval_review_id: int | None = None
         post_resolved_thread_ids: tuple[str, ...] = ()
         post_delivery_diagnostics: tuple[str, ...] = ()
+        captured_delivery_integrity: list[dict[str, Any]] = []
         approval_writer: V6ApprovalWriter | None = None
         post_delivery_client: DualCredentialGitHubClient | None = None
         post_maintainer_state: V6MaintainerState | None = pre_loaded_maintainer_state
@@ -3300,7 +3301,6 @@ class V6PilotRunner:
                 run_id=config.run_id,
                 run_attempt=config.run_attempt,
             )
-            captured_delivery_integrity: list[dict[str, Any]] = []
             delivery_integrity_transform: Callable[[Any], Any] | None = None
             if config.delivery_integrity_contract is not None:
                 di_base_sha = config.base_sha or (
@@ -3309,6 +3309,8 @@ class V6PilotRunner:
                     else None
                 )
                 if di_base_sha is None or config.delivery_integrity_repo_path is None:
+                    # Caught by run()'s fail-closed (ReviewSenseiError, V6CoordinatorError)
+                    # handler, emitting a fenced RecoveryHold outcome without releasing lease.
                     raise ReviewInputError(
                         "hosted delivery integrity requires base_sha and "
                         "delivery_integrity_repo_path",
@@ -4302,6 +4304,55 @@ class V6PilotRunner:
             if published_verdict is None:
                 diag_code = diag_code or "v6_published_verdict_unverified"
                 outcome_status = "hold"
+        delivery_integrity_summary: dict[str, Any] | None = (
+            captured_delivery_integrity[-1] if captured_delivery_integrity else None
+        )
+        if delivery_integrity_summary is None and (
+            post_review_payloads
+            or (
+                config.delivery_integrity_contract is not None
+                and isinstance(recovery_outcome, RecoveryCompleted)
+                and recovery_outcome.reconciled_from_existing_effect
+            )
+        ):
+            from .v6_delivery_integrity import extract_v6_delivery_integrity_summary
+
+            if post_review_payloads:
+                delivery_integrity_summary = extract_v6_delivery_integrity_summary(
+                    post_review_payloads
+                )
+            if (
+                delivery_integrity_summary is None
+                and config.delivery_integrity_contract is not None
+                and isinstance(recovery_outcome, RecoveryCompleted)
+                and recovery_outcome.reconciled_from_existing_effect
+            ):
+                try:
+                    existing_reviews = self._paginate_workflow_get(
+                        dual_client,
+                        endpoint_id="pr_reviews",
+                        initial_path=(
+                            f"/repos/{config.owner}/{config.repo}/pulls/"
+                            f"{config.pull_request}/reviews?per_page=100"
+                        ),
+                        config=config,
+                    )
+                    matched_reviews = [
+                        rev
+                        for rev in existing_reviews
+                        if str(rev.get("id")) == str(recovery_outcome.github_effect_id)
+                        and verify_app_authored_record(
+                            rev,
+                            expected_app_id=effective_expected_app_id or grant.app_id,
+                            expected_bot_login=config.expected_bot_login,
+                            expected_bot_user_id=config.expected_bot_user_id,
+                        )
+                    ]
+                    delivery_integrity_summary = extract_v6_delivery_integrity_summary(
+                        matched_reviews
+                    )
+                except (ReviewSenseiError, V6CoordinatorError, OSError):
+                    delivery_integrity_summary = None
         return self._write_outcome(
             config,
             V6PilotRunOutcome(
@@ -4324,11 +4375,7 @@ class V6PilotRunner:
                 approval_review_id=post_approval_review_id,
                 resolved_thread_ids=post_resolved_thread_ids,
                 post_delivery_diagnostics=post_delivery_diagnostics,
-                delivery_integrity=(
-                    captured_delivery_integrity[-1]
-                    if captured_delivery_integrity
-                    else None
-                ),
+                delivery_integrity=delivery_integrity_summary,
             ),
         )
 

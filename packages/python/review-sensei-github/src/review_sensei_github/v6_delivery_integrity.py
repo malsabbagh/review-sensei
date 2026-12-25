@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -336,6 +337,45 @@ def run_v6_delivery_integrity(
     )
 
 
+_DI_SUMMARY_RE = re.compile(
+    r"Delivery integrity:\s*(?P<verdict>[a-z_]+)\b[^\n(]*\("
+    r"assessment_sha256=(?P<assessment_sha256>[0-9a-f]{64}),\s*"
+    r"receipt=(?P<receipt_schema>[^,)\s]+),\s*"
+    r"receipt_sha256=(?P<receipt_sha256>[0-9a-f]{64}),\s*"
+    r"blocking=(?P<blocking>\d+),\s*"
+    r"coverage_complete=(?P<coverage_complete>true|false),\s*"
+    r"approval_eligible=(?P<approval_eligible>true|false)\)"
+)
+
+
+def extract_v6_delivery_integrity_summary(
+    payloads: Sequence[Mapping[str, Any]] | None,
+) -> dict[str, Any] | None:
+    """Parse the non-sensitive delivery-integrity summary from published payloads."""
+    if not payloads:
+        return None
+    for payload in reversed(payloads):
+        if not isinstance(payload, Mapping):
+            continue
+        for key in ("body", "summary"):
+            text = payload.get(key)
+            if not isinstance(text, str) or "Delivery integrity:" not in text:
+                continue
+            match = _DI_SUMMARY_RE.search(text)
+            if match is None:
+                continue
+            return {
+                "verdict": match.group("verdict"),
+                "approval_eligible": match.group("approval_eligible") == "true",
+                "coverage_complete": match.group("coverage_complete") == "true",
+                "assessment_sha256": match.group("assessment_sha256"),
+                "stage_receipt_schema": match.group("receipt_schema"),
+                "stage_receipt_output_digest": match.group("receipt_sha256"),
+                "blocking_findings": int(match.group("blocking")),
+            }
+    return None
+
+
 def _native_review_receipt_from_result(
     result: ReviewResult,
     *,
@@ -343,14 +383,18 @@ def _native_review_receipt_from_result(
     operation_id: str,
 ) -> tuple[dict[str, Any], bool, int]:
     """Build a ``sensei.review/1.0`` receipt directly from the primary review."""
+    raw_decision_pass = result.decision_pass
+    decision_pass: Mapping[str, Any] | None = (
+        raw_decision_pass if isinstance(raw_decision_pass, Mapping) else None
+    )
+    decision_pass_complete = raw_decision_pass is None or (
+        decision_pass is not None and decision_pass.get("status") == "complete"
+    )
     coverage_complete = (
         result.review_status == "complete"
         and not result.coverage_only_partial
         and (result.coverage is None or result.coverage.fully_reviewed)
-        and (
-            result.decision_pass is None
-            or result.decision_pass.get("status") == "complete"
-        )
+        and decision_pass_complete
     )
     unresolved_blocking = sum(1 for c in result.comments if c.blocks_approval)
     result_digest = hashlib.sha256(
@@ -381,6 +425,23 @@ def _native_review_receipt_from_result(
         if coverage_complete and unresolved_blocking == 0
         else ("changes_requested" if unresolved_blocking > 0 else "hold")
     )
+    verification_status = (
+        "incomplete"
+        if not coverage_complete
+        else ("failed" if unresolved_blocking > 0 else "verified")
+    )
+    decisions_sha256 = (
+        hashlib.sha256(
+            json.dumps(
+                decision_pass,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        if decision_pass is not None
+        else None
+    )
     receipt: dict[str, Any] = {
         "schema": "sensei.review/1.0",
         "review_id": operation_id,
@@ -394,19 +455,8 @@ def _native_review_receipt_from_result(
         "result_sha256": result_digest,
         "coverage_complete": coverage_complete,
         "verification": {
-            "status": "verified" if coverage_complete else "incomplete",
-            "decisions_sha256": (
-                hashlib.sha256(
-                    json.dumps(
-                        result.decision_pass,
-                        sort_keys=True,
-                        separators=(",", ":"),
-                        ensure_ascii=False,
-                    ).encode("utf-8")
-                ).hexdigest()
-                if result.decision_pass is not None
-                else None
-            ),
+            "status": verification_status,
+            "decisions_sha256": decisions_sha256,
             "unresolved_blocking": unresolved_blocking,
         },
         "verdict": verdict,
@@ -468,6 +518,7 @@ def apply_v6_delivery_integrity_to_review(
 
     approval_eligible = bool(
         coverage_complete
+        and review_receipt["verdict"] == "approved"
         and assessment["verdict"] == "supported"
         and assessment["approval_eligible"] is True
     )
@@ -477,6 +528,8 @@ def apply_v6_delivery_integrity_to_review(
     if not coverage_complete and verdict == "supported":
         verdict = "hold"
 
+    blocking_items = [f for f in assessment["findings"] if f["blocking"]]
+    blocking_count = len(blocking_items)
     summary_record: dict[str, Any] = {
         "verdict": verdict,
         "approval_eligible": approval_eligible,
@@ -484,31 +537,41 @@ def apply_v6_delivery_integrity_to_review(
         "assessment_sha256": assessment_sha,
         "stage_receipt_schema": stage_receipt["schema"],
         "stage_receipt_output_digest": receipt_digest,
-        "blocking_findings": sum(1 for f in assessment["findings"] if f["blocking"]),
+        "blocking_findings": blocking_count,
     }
+    metadata_tail = (
+        f"(assessment_sha256={assessment_sha}, "
+        f"receipt={stage_receipt['schema']}, "
+        f"receipt_sha256={receipt_digest}, "
+        f"blocking={blocking_count}, "
+        f"coverage_complete={str(coverage_complete).lower()}, "
+        f"approval_eligible={str(approval_eligible).lower()})."
+    )
 
-    changed_new_paths = [
-        entry["new_path"]
+    changed_paths = [
+        candidate
         for entry in inventory["entries"]
-        if isinstance(entry.get("new_path"), str) and entry["new_path"]
+        for candidate in (entry.get("new_path") or entry.get("old_path"),)
+        if isinstance(candidate, str) and candidate
     ]
-    fallback_path = changed_new_paths[0] if changed_new_paths else ""
 
     if approval_eligible:
-        note = (
-            f"Delivery integrity: supported "
-            f"(assessment_sha256={assessment_sha}, receipt={stage_receipt['schema']})."
-        )
+        note = f"Delivery integrity: supported {metadata_tail}"
         updated_summary = f"{result.summary}\n\n{note}" if result.summary else note
         return replace(result, summary=updated_summary), summary_record
 
+    if blocking_items and not changed_paths:
+        raise ReviewInputError(
+            "delivery integrity assessment has no changed path to anchor blocking finding",
+            diagnostic="v6_delivery_integrity_no_anchor_path",
+        )
+    fallback_path = changed_paths[0] if changed_paths else ""
     new_comments = list(result.comments)
-    blocking_items = [f for f in assessment["findings"] if f["blocking"]]
     for item in blocking_items:
         raw_path = item.get("path")
         anchor_path = (
             raw_path
-            if isinstance(raw_path, str) and raw_path in changed_new_paths
+            if isinstance(raw_path, str) and raw_path in changed_paths
             else fallback_path
         )
         new_comments.append(
@@ -529,12 +592,12 @@ def apply_v6_delivery_integrity_to_review(
     if not blocking_items and not coverage_complete:
         note = (
             f"Delivery integrity: hold — primary review coverage is incomplete "
-            f"(assessment_sha256={assessment_sha}, receipt={stage_receipt['schema']})."
+            f"{metadata_tail}"
         )
     else:
         note = (
-            f"Delivery integrity: {verdict} — {len(blocking_items)} blocking finding(s) "
-            f"(assessment_sha256={assessment_sha}, receipt={stage_receipt['schema']})."
+            f"Delivery integrity: {verdict} — {blocking_count} blocking finding(s) "
+            f"{metadata_tail}"
         )
     updated_summary = f"{result.summary}\n\n{note}" if result.summary else note
     return (

@@ -128,9 +128,12 @@ def run(captures: dict | None = None) -> tuple[dict, int]:
                         "links": row["linked"],
                     }
                 pairs.update(row["pair_scores"])
-                links.update(row["link_scores"])
+                link_scores = row["link_scores"]
                 if state != "validated":
-                    links["correct_no_links"] -= row["link_scores"]["correct_no_links"]
+                    link_scores = {
+                        k: v for k, v in link_scores.items() if k != "correct_no_links"
+                    }
+                links.update(link_scores)
         status[state] += 1
         rows[fingerprint] = state
     report = {
