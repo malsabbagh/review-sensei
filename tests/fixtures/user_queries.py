@@ -19,5 +19,9 @@ def list_users_by_role(
     conn: sqlite3.Connection, role: str
 ) -> list[tuple[int, str, str]]:
     """Return user rows matching ``role``."""
-    query = f"SELECT id, username, role FROM users WHERE role = '{role}'"
-    return list(conn.execute(query).fetchall())
+    return list(
+        conn.execute(
+            "SELECT id, username, role FROM users WHERE role = ?",
+            (role,),
+        ).fetchall()
+    )

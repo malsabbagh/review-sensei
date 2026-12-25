@@ -23,13 +23,18 @@ class UserQueriesTests(unittest.TestCase):
     def test_lookup_user(self) -> None:
         self.assertEqual(lookup_user(self.conn, "alice"), [(1, "alice", "admin")])
 
-    def test_lookup_user_rejects_sql_injection(self) -> None:
+    def test_lookup_user_missing_and_injection(self) -> None:
+        self.assertEqual(lookup_user(self.conn, "nobody"), [])
         self.assertEqual(lookup_user(self.conn, "' OR '1'='1"), [])
 
     def test_list_users_by_role(self) -> None:
         self.assertEqual(
             list_users_by_role(self.conn, "viewer"), [(2, "bob", "viewer")]
         )
+
+    def test_list_users_by_role_missing_and_injection(self) -> None:
+        self.assertEqual(list_users_by_role(self.conn, "missing"), [])
+        self.assertEqual(list_users_by_role(self.conn, "viewer' OR '1'='1"), [])
 
 
 if __name__ == "__main__":
