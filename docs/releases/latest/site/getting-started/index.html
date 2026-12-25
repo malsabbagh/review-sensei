@@ -52,6 +52,7 @@ button,input{font:inherit}
 .nav-links{display:flex;align-items:center;gap:26px;color:#a5aaa7;font-size:14px}
 .nav-links a:hover{color:#fff}
 .nav-links a[aria-current="page"]{color:#fff;font-weight:700}
+.nav-links a:focus-visible,.footer-links a:focus-visible{outline:2px solid var(--red-soft);outline-offset:2px;border-radius:4px}
 .nav-cta{
   padding:10px 15px;border-radius:10px;border:1px solid rgba(225,90,66,.45);
   background:rgba(225,90,66,.08);color:#fff !important;font-weight:700;
@@ -135,7 +136,7 @@ ul.checks strong,ol.steps strong{color:#ece8de}
 .link-card h3{margin:0 0 8px;font-size:15px}
 .link-card p{margin:0;font-size:13px;color:#858a85;line-height:1.55}
 .link-card a{color:var(--red-soft);font-weight:700;font-size:13px}
-.footer{border-top:1px solid #24282d;padding:28px 0 40px;color:#70756f;font-size:12px}
+.footer{border-top:1px solid #24282d;padding:28px 0 40px;color:#8a8f89;font-size:12px}
 .footer-inner{display:flex;justify-content:space-between;gap:20px;align-items:center;flex-wrap:wrap}
 .footer-links{display:flex;gap:18px;flex-wrap:wrap}
 @media (max-width:980px){
@@ -164,7 +165,7 @@ ul.checks strong,ol.steps strong{color:#ece8de}
 <main id="main" tabindex="-1">
 <section class="hero">
   <div class="container">
-    <div class="eyebrow"><span class="dot"></span> <!-- release-installation:release-heading:start -->Release 0.9.9<!-- release-installation:release-heading:end --> · Read-only first</div>
+    <div class="eyebrow"><span class="dot"></span> <!-- release-installation:release-heading:start -->Release 0.9.10<!-- release-installation:release-heading:end --> · Read-only first</div>
     <h1>Get to your first review without guessing where code runs.</h1>
     <p class="lede">
       ReviewSensei separates <strong>analysis</strong> from <strong>publication</strong>. Start read-only in GitHub Actions summaries with the <code>@v6-stable</code> App, or run a zero-write local CLI review in 60 seconds.
@@ -201,7 +202,7 @@ ul.checks strong,ol.steps strong{color:#ece8de}
         <h4>Step 1: Install the GitHub App (Zero PR Noise)</h4>
         <ol class="steps">
           <li>Select your repository in the <a href="https://github.com/apps/reviewsensei">ReviewSensei GitHub App</a> to open an automated setup pull request.</li>
-          <li>Verify the generated caller uses <code>review-sensei-v6.yml@v6-stable</code> (or an existing <code>@v6</code> caller) and commits <code>.reviewsensei.yml</code> with writes disabled:</li>
+          <li>Verify the generated caller uses <code>review-sensei-v6.yml@v6-stable</code> (use <code>@v6</code> only if you specifically need unreleased dev fixes from <code>main</code> or keep an existing bare-<code>@v6</code> caller) and commits <code>.reviewsensei.yml</code> with writes disabled:</li>
         </ol>
         <div class="command-wrap">
           <pre class="command" id="cmd-app"># .reviewsensei.yml — Safe read-only default
@@ -264,7 +265,7 @@ github:
           </table>
         </div>
 
-        <p class="note"><strong>Migrations &amp; legacy setups:</strong> Standard <code>@v6-stable</code> and <code>@v6</code> installs require no enrollment receipt or waiting period. For receipt-gated <code>@v6</code> callers or legacy <code>@v5</code> manual Actions migration, see the <a href="https://github.com/malsabbagh/review-sensei/blob/939f67c8992dc2f012da64af8a330cfca27f3211/docs/operations-and-migration.md">Operator Runbook</a>.</p>
+        <p class="note"><strong>Migrations &amp; legacy setups:</strong> Standard <code>@v6-stable</code> installs require no enrollment receipt or waiting period. For receipt-gated V6 callers, the opt-in <code>@v6</code> dev channel, or legacy <code>@v5</code> manual Actions migration, see the <a href="https://github.com/malsabbagh/review-sensei/blob/cfd72f99d78e22a3176b4b7b002b4cf8fb29381d/docs/operations-and-migration.md">Operator Runbook</a>.</p>
         <p><a href="#first-review-help">Troubleshoot a first review</a></p>
         <h4 id="cleanup-app">Cleanup / disable / uninstall</h4>
         <p style="color:#a4a8a5">Run the generated <strong>Remove ReviewSensei setup</strong> workflow to open a cleanup PR, or remove the repository from the GitHub App settings. Learnings and repository secrets stay intact for explicit operator review.</p>
@@ -285,9 +286,9 @@ github:
 
         <h4>Quickstart with npx (Node.js 22+)</h4>
         <div class="command-wrap">
-          <pre class="command" id="cmd-cli-npm"><!--email_off--><!-- release-installation:cli-npm:start -->npx --yes @reviewsensei/cli@0.9.9 prepare-diff --repository . --base-ref main --head-ref HEAD --output pr.patch
-npx --yes @reviewsensei/cli@0.9.9 plan --diff pr.patch --json
-npx --yes @reviewsensei/cli@0.9.9 --diff pr.patch --format json --output review.json<!-- release-installation:cli-npm:end --><!--/email_off--></pre>
+          <pre class="command" id="cmd-cli-npm"><!--email_off--><!-- release-installation:cli-npm:start -->npx --yes @reviewsensei/cli@0.9.10 prepare-diff --repository . --base-ref main --head-ref HEAD --output pr.patch
+npx --yes @reviewsensei/cli@0.9.10 plan --diff pr.patch --json
+npx --yes @reviewsensei/cli@0.9.10 --diff pr.patch --format json --output review.json<!-- release-installation:cli-npm:end --><!--/email_off--></pre>
           <button class="copy" type="button" hidden data-copy="cmd-cli-npm" aria-label="Copy npm launcher commands">Copy</button>
         </div>
 
@@ -295,7 +296,7 @@ npx --yes @reviewsensei/cli@0.9.9 --diff pr.patch --format json --output review.
         <div class="command-wrap">
           <pre class="command" id="cmd-cli-pip">python3 -m venv .venv
 source .venv/bin/activate
-<!-- release-installation:cli-pip:start -->python -m pip install review-sensei==0.9.9<!-- release-installation:cli-pip:end -->
+<!-- release-installation:cli-pip:start -->python -m pip install review-sensei==0.9.10<!-- release-installation:cli-pip:end -->
 review-sensei --version</pre>
           <button class="copy" type="button" hidden data-copy="cmd-cli-pip" aria-label="Copy pip install commands">Copy</button>
         </div>
@@ -375,7 +376,7 @@ review-sensei plan --diff pr.patch --json</pre>
     <article class="card troubleshooting" id="first-review-help" aria-labelledby="help-title">
       <div class="kicker">Troubleshooting</div>
       <h3 id="help-title">Fast failure triage</h3>
-      <p>Check the original Actions run beside the PR first. For legacy <code>@v5</code> callers, receipt-gated drains, or coordinator holds, see the <a href="https://github.com/malsabbagh/review-sensei/blob/939f67c8992dc2f012da64af8a330cfca27f3211/docs/operations-and-migration.md">Operator Runbook</a>.</p>
+      <p>Check the original Actions run beside the PR first. For legacy <code>@v5</code> callers, receipt-gated drains, or coordinator holds, see the <a href="https://github.com/malsabbagh/review-sensei/blob/cfd72f99d78e22a3176b4b7b002b4cf8fb29381d/docs/operations-and-migration.md">Operator Runbook</a>.</p>
       <nav aria-label="First-review symptoms">
         <ul>
           <li><a href="#review-read-only">Green run, no PR comment</a> · <a href="#review-runner">Job stuck queued</a></li>
@@ -383,7 +384,7 @@ review-sensei plan --diff pr.patch --json</pre>
           <li><a href="#review-throttle">HTTP 429 rate limited</a> · <a href="#review-denied">HTTP 403 permission denied</a> · <a href="#review-cli">CLI or package not found</a></li>
         </ul>
       </nav>
-      <section id="review-read-only"><h4>Green <code>@v6</code> run, no PR comment</h4>
+      <section id="review-read-only"><h4>Green <code>@v6-stable</code> (or V6) run, no PR comment</h4>
         <p><code>github.writes</code> is <code>false</code> by default. Inspect <strong>ReviewSensei read-only review</strong> inside the <strong>Actions job summary</strong>, or set <code>github.writes: true</code> to publish to the PR. With <code>github.artifacts: none</code>, no workflow artifact is expected.</p>
       </section>
       <section id="review-runner"><h4>Job stuck queued</h4>
@@ -393,16 +394,16 @@ review-sensei plan --diff pr.patch --json</pre>
         <p>Check that the selected backend's Actions secret name is set (<code>OLLAMA_API_KEY</code>, <code>OPENROUTER_API_KEY</code>, or <code>OPENAI_API_KEY</code>) or that <code>qwen3.5:4b</code> is pulled on the Ollama runner. For an offline check with zero network egress, run <code>review-sensei doctor --json</code> and <code>review-sensei plan --diff pr.patch --json</code>.</p>
       </section>
       <section id="review-evidence"><h4>Approval withheld on a clean-looking diff</h4>
-        <p>Check whether <code>github.reviews</code> is <code>advisory</code> or <code>blocking</code>, or whether <code>coverage.fully_reviewed</code> is <code>false</code> (<code>coverage-partial</code> / <code>budget-exhausted</code>). Partial runs retain valid findings but never auto-approve. See <a href="https://github.com/malsabbagh/review-sensei/blob/939f67c8992dc2f012da64af8a330cfca27f3211/docs/approval-recovery.md">approval recovery</a>.</p>
+        <p>Check whether <code>github.reviews</code> is <code>advisory</code> or <code>blocking</code>, or whether <code>coverage.fully_reviewed</code> is <code>false</code> (<code>coverage-partial</code> / <code>budget-exhausted</code>). Partial runs retain valid findings but never auto-approve. See <a href="https://github.com/malsabbagh/review-sensei/blob/cfd72f99d78e22a3176b4b7b002b4cf8fb29381d/docs/approval-recovery.md">approval recovery</a>.</p>
       </section>
       <section id="review-throttle"><h4>HTTP 429 rate limited</h4>
         <p>HTTP 429 (or 403 with <code>Retry-After</code> or zero remaining quota) is GitHub rate throttling. Wait until the reported UTC retry timestamp, then rerun only the eligible downstream <code>v6</code> delivery job.</p>
       </section>
       <section id="review-denied"><h4>HTTP 403 permission denied</h4>
-        <p>HTTP 403 <code>FORBIDDEN</code> without quota signals is a permission boundary mismatch. Compare workflow reader vs. App writer installation scope against the <a href="https://github.com/malsabbagh/review-sensei/blob/939f67c8992dc2f012da64af8a330cfca27f3211/docs/installation.md">installation guide</a> without broadening fork permissions.</p>
+        <p>HTTP 403 <code>FORBIDDEN</code> without quota signals is a permission boundary mismatch. Compare workflow reader vs. App writer installation scope against the <a href="https://github.com/malsabbagh/review-sensei/blob/cfd72f99d78e22a3176b4b7b002b4cf8fb29381d/docs/installation.md">installation guide</a> without broadening fork permissions.</p>
       </section>
       <section id="review-cli"><h4>Local command or native platform package not found</h4>
-        <p>Check <code>review-sensei --version</code> in your active Python environment, or use the <a href="#cmd-cli-pip">pinned Python instructions</a>. For <code><!--email_off--><!-- release-installation:fallback-cli:start -->@reviewsensei/cli@0.9.9<!-- release-installation:fallback-cli:end --><!--/email_off--></code>, match the <a href="https://github.com/malsabbagh/review-sensei/blob/939f67c8992dc2f012da64af8a330cfca27f3211/docs/installation.md#from-npm-launcher">native platform, architecture, and launcher versions</a>.</p>
+        <p>Check <code>review-sensei --version</code> in your active Python environment, or use the <a href="#cmd-cli-pip">pinned Python instructions</a>. For <code><!--email_off--><!-- release-installation:fallback-cli:start -->@reviewsensei/cli@0.9.10<!-- release-installation:fallback-cli:end --><!--/email_off--></code>, match the <a href="https://github.com/malsabbagh/review-sensei/blob/cfd72f99d78e22a3176b4b7b002b4cf8fb29381d/docs/installation.md#from-npm-launcher">native platform, architecture, and launcher versions</a>.</p>
       </section>
       <p id="review-cleanup"><strong>Stopping after the test?</strong> Follow the cleanup for <a href="#cleanup-app">the App</a> or <a href="#cleanup-cli">the local CLI</a>. Removing an integration stops future runs; it does not erase earlier PR records, completed runs, or provider records.</p>
     </article>
@@ -418,14 +419,14 @@ review-sensei plan --diff pr.patch --json</pre>
     <div class="links-grid">
       <article class="link-card"><h3>Security &amp; guarantees</h3><p>Layered verification contracts and trust boundaries.</p><a href="/security/">Security &amp; data flow →</a></article>
       <article class="link-card"><h3>Providers</h3><p>Local/cloud Ollama, OpenRouter, Gemini (CLI), and OpenAI-compatible presets.</p><a href="/providers/">Provider matrix →</a></article>
-      <article class="link-card"><h3>Operator runbook</h3><p>Legacy <code>@v5</code>, receipt-gated <code>@v6</code> rollouts, and session diagnostics.</p><a href="https://github.com/malsabbagh/review-sensei/blob/939f67c8992dc2f012da64af8a330cfca27f3211/docs/operations-and-migration.md">Operations &amp; migration →</a></article>
-      <article class="link-card"><h3>Release info</h3><p><!-- release-installation:release-info:start -->Release 0.9.9<!-- release-installation:release-info:end --> release notes.</p><a href="https://github.com/malsabbagh/review-sensei/releases">Releases →</a></article>
-      <article class="link-card"><h3>Installation guide</h3><p>Full configuration, runner, and source build details.</p><a href="https://github.com/malsabbagh/review-sensei/blob/939f67c8992dc2f012da64af8a330cfca27f3211/docs/installation.md">Canonical install docs →</a></article>
-      <article class="link-card"><h3>Data handling</h3><p>What leaves your repository and retention limits.</p><a href="https://github.com/malsabbagh/review-sensei/blob/939f67c8992dc2f012da64af8a330cfca27f3211/docs/data-handling.md">Data handling →</a></article>
+      <article class="link-card"><h3>Operator runbook</h3><p>Legacy <code>@v5</code>, receipt-gated V6 rollouts, opt-in <code>@v6</code> dev fixes, and session diagnostics.</p><a href="https://github.com/malsabbagh/review-sensei/blob/cfd72f99d78e22a3176b4b7b002b4cf8fb29381d/docs/operations-and-migration.md">Operations &amp; migration →</a></article>
+      <article class="link-card"><h3>Release info</h3><p><!-- release-installation:release-info:start -->Release 0.9.10<!-- release-installation:release-info:end --> release notes.</p><a href="https://github.com/malsabbagh/review-sensei/releases">Releases →</a></article>
+      <article class="link-card"><h3>Installation guide</h3><p>Full configuration, runner, and source build details.</p><a href="https://github.com/malsabbagh/review-sensei/blob/cfd72f99d78e22a3176b4b7b002b4cf8fb29381d/docs/installation.md">Canonical install docs →</a></article>
+      <article class="link-card"><h3>Data handling</h3><p>What leaves your repository and retention limits.</p><a href="https://github.com/malsabbagh/review-sensei/blob/cfd72f99d78e22a3176b4b7b002b4cf8fb29381d/docs/data-handling.md">Data handling →</a></article>
     </div>
   </div>
 </section>
-<p class="release-provenance" style="padding:12px;text-align:center">Released docs: <a href="https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.9">v0.9.9</a> · <a href="https://github.com/malsabbagh/review-sensei/tree/939f67c8992dc2f012da64af8a330cfca27f3211">source 939f67c8992d</a> · <a href="/data/release-provenance.json">build provenance</a></p></main>
+<p class="release-provenance" style="padding:12px;text-align:center">Released docs: <a href="https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.10">v0.9.10</a> · <a href="https://github.com/malsabbagh/review-sensei/tree/cfd72f99d78e22a3176b4b7b002b4cf8fb29381d">source cfd72f99d78e</a> · <a href="/data/release-provenance.json">build provenance</a></p></main>
 
 <footer class="footer">
   <div class="container footer-inner">
