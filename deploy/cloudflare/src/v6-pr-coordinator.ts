@@ -5667,7 +5667,31 @@ export class V6PrCoordinatorEngine {
         verifiedAnchor = verified.parsed;
         const anchorSchema = verifiedAnchor.payload.schema;
         if (anchorSchema === "reviewsensei:v6:owner:v1") {
-          // Owner attestations are verified by verifyLedgerComment(..., "any").
+          // A token-cleared, ownerless continuity hold may retain the immediately
+          // preceding generation's owner. Gate 2 still verifies every current
+          // generation intent before the slot can return to IDLE.
+          const slotSnap = await this.readSlot(slotKey);
+          const priorGen = verifiedAnchor.payload.generation;
+          if (
+            holdCommentId === undefined &&
+            slotSnap !== null &&
+            slotSnap.state === "HOLD" &&
+            slotSnap.last_reason_code === "v6_lease_slot_continuity_unproved" &&
+            slotSnap.generation === reqGeneration &&
+            slotSnap.token_cleared &&
+            slotSnap.encrypted_escrow === null &&
+            slotSnap.reservation_id === null &&
+            slotSnap.owner_comment_id === anchorCommentId &&
+            isPositiveSafeInt(priorGen) &&
+            priorGen === reqGeneration - 1 &&
+            verifiedAnchor.payload.slot_key === slotKey
+          ) {
+            verifiedInheritedPriorOwner = {
+              commentId: anchorCommentId,
+              generation: priorGen,
+              slotGeneration: reqGeneration,
+            };
+          }
         } else if (
           holdCommentId === undefined &&
           anchorSchema === "reviewsensei:v6:intent:v1" &&
@@ -5707,7 +5731,8 @@ export class V6PrCoordinatorEngine {
         }
         if (
           verifiedAnchor.payload.generation !== undefined &&
-          verifiedAnchor.payload.generation !== reqGeneration
+          verifiedAnchor.payload.generation !== reqGeneration &&
+          verifiedInheritedPriorOwner?.commentId !== anchorCommentId
         ) {
           throw new Error("v6_lease_slot_continuity_unproved");
         }
@@ -5790,6 +5815,21 @@ export class V6PrCoordinatorEngine {
           slot.last_reason_code === "v6_lease_reconciliation_evidence_invalid" &&
           verifiedAnchor !== null &&
           verifiedAnchor.payload.schema === "reviewsensei:v6:intent:v1";
+        const isOwnerlessContinuityPriorOwner =
+          holdRecord === null &&
+          resolutionKind === "enter_reconcile" &&
+          slot.token_cleared &&
+          slot.encrypted_escrow === null &&
+          slot.reservation_id === null &&
+          slot.last_reason_code === "v6_lease_slot_continuity_unproved" &&
+          verifiedAnchor?.payload.schema === "reviewsensei:v6:owner:v1" &&
+          verifiedInheritedPriorOwner !== null &&
+          verifiedInheritedPriorOwner.commentId === slot.owner_comment_id &&
+          verifiedInheritedPriorOwner.slotGeneration === slot.generation &&
+          verifiedInheritedPriorOwner.generation === slot.generation - 1 &&
+          slot.owner_head_sha !== null &&
+          staleHeadPrBinding?.state === "open" &&
+          staleHeadPrBinding.head_sha !== slot.owner_head_sha;
 
         try {
           if (holdRecord !== null) {
@@ -5799,6 +5839,9 @@ export class V6PrCoordinatorEngine {
               lease_epoch: slot.lease_epoch,
               owner_head_sha: slot.owner_head_sha,
             });
+          } else if (isOwnerlessContinuityPriorOwner) {
+            // The inherited owner proves continuity, but is never presented as
+            // the current generation's writer or as its acquired timestamp.
           } else if (isOwnerlessEvidenceInvalidIntentAnchor) {
             const inheritedPriorOk =
               slot.owner_comment_id === null ||
@@ -5831,7 +5874,11 @@ export class V6PrCoordinatorEngine {
               throw new Error("v6_lease_slot_continuity_unproved");
             }
           }
-          if (verifiedAnchor !== null && !isOwnerlessEvidenceInvalidIntentAnchor) {
+          if (
+            verifiedAnchor !== null &&
+            !isOwnerlessEvidenceInvalidIntentAnchor &&
+            !isOwnerlessContinuityPriorOwner
+          ) {
             assertRecordMatchesSlot(verifiedAnchor.payload, {
               slot_key: slotKey,
               generation: slot.generation,
@@ -5876,7 +5923,9 @@ export class V6PrCoordinatorEngine {
         }
 
         const nextState: CoordinatorState = "RECONCILING";
-        const resolvedOwnerAnchor = verifiedAnchor?.payload.schema === "reviewsensei:v6:owner:v1";
+        const resolvedOwnerAnchor =
+          verifiedAnchor?.payload.schema === "reviewsensei:v6:owner:v1" &&
+          !isOwnerlessContinuityPriorOwner;
         const resolvedAcquiredAtMs =
           slot.acquired_at_ms ??
           (resolvedOwnerAnchor

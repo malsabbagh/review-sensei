@@ -268,6 +268,11 @@ follows its most recent verified outcome. A failed full rescan of a previously c
 that batch incomplete until a later review completes it. A missing remaining-work plan or a
 spent call budget also leaves the next push eligible for a full review. Ambiguous writes,
 unknown accounting and an existing coordinator `HOLD` follow writer recovery.
+A token-cleared ownerless continuity hold can re-enter write reconciliation only
+when the coordinator authenticates the immediately preceding owner retained in
+its slot, the PR has moved to a new head, and the current generation has no
+unresolved intents. A missing anchor, an uncleared token, an active reservation
+or ambiguous writes keep the hold. The historical call ledger is preserved.
 A legacy partial marker records call counts but cannot prove that a response
 was accounted for. A maintainer pause continues until a maintainer resumes the PR.
 
