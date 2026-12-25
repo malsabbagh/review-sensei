@@ -35,6 +35,11 @@ from .request_gateway import (
     DEFAULT_REQUEST_GATEWAY,
     ChannelLimits,
 )
+from .sanitization import (
+    SanitizationUnavailableError,
+    sanitize_decision_request,
+    sanitize_primary_request,
+)
 
 PRIMARY_WIRE_ADMISSION_POLICY = "primary-wire-admission-v1"
 PACKING_POLICY = "serialized-review-request-v1"
@@ -205,6 +210,10 @@ def pack(
     """Measure one indivisible group with the bound adapter's encoder."""
     try:
         wire = render()
+    except SanitizationUnavailableError:
+        if preserve_provider_error:
+            raise
+        raise RequestHeld("sanitization_unavailable") from None
     except ProviderError:
         if preserve_provider_error:
             raise
@@ -232,11 +241,42 @@ def route_input_ceiling(provider: object, application_ceiling: int) -> int:
     return min(application_ceiling, ceiling)
 
 
-def encode_primary(
+def _encode_primary_sanitized(
     provider: ReviewProvider, request: ProviderRequest
 ) -> EncodedRequest | None:
     encoder = getattr(provider, "encode_request", None)
     return encoder(request) if callable(encoder) else None
+
+
+def encode_primary(
+    provider: ReviewProvider, request: ProviderRequest
+) -> EncodedRequest | None:
+    sanitized, _ = sanitize_primary_request(request)
+    return _encode_primary_sanitized(provider, sanitized)
+
+
+def _pack_primary_sanitized(
+    provider: ReviewProvider,
+    request: ProviderRequest,
+    *,
+    window: int | None = None,
+    evidence_ids: tuple[str, ...] = (),
+    require_wire: bool = False,
+    preserve_provider_error: bool = False,
+) -> PlannedRequest:
+    return pack(
+        lambda: _encode_primary_sanitized(provider, request),
+        source_bytes=utf8_size(request.prompt, label="review prompt"),
+        window=route_input_ceiling(
+            provider,
+            min(window, request.max_prompt_bytes)
+            if window is not None
+            else request.max_prompt_bytes,
+        ),
+        evidence_ids=evidence_ids,
+        require_wire=require_wire,
+        preserve_provider_error=preserve_provider_error,
+    )
 
 
 def pack_primary(
@@ -248,15 +288,16 @@ def pack_primary(
     require_wire: bool = False,
     preserve_provider_error: bool = False,
 ) -> PlannedRequest:
-    return pack(
-        lambda: encode_primary(provider, request),
-        source_bytes=utf8_size(request.prompt, label="review prompt"),
-        window=route_input_ceiling(
-            provider,
-            min(window, request.max_prompt_bytes)
-            if window is not None
-            else request.max_prompt_bytes,
-        ),
+    try:
+        sanitized, _ = sanitize_primary_request(request)
+    except SanitizationUnavailableError:
+        if preserve_provider_error:
+            raise
+        raise RequestHeld("sanitization_unavailable") from None
+    return _pack_primary_sanitized(
+        provider,
+        sanitized,
+        window=window,
         evidence_ids=evidence_ids,
         require_wire=require_wire,
         preserve_provider_error=preserve_provider_error,
@@ -338,7 +379,7 @@ def dispatch(
         _attempt.reset(token)
 
 
-def complete_primary(
+def _complete_primary_sanitized(
     provider: ReviewProvider,
     request: ProviderRequest,
     plan: PlannedRequest,
@@ -358,6 +399,19 @@ def complete_primary(
     )
 
 
+def complete_primary(
+    provider: ReviewProvider,
+    request: ProviderRequest,
+    plan: PlannedRequest,
+    remaining_seconds: Callable[[], float],
+) -> ProviderResponse:
+    try:
+        sanitized, _ = sanitize_primary_request(request)
+    except SanitizationUnavailableError:
+        raise RequestHeld("sanitization_unavailable") from None
+    return _complete_primary_sanitized(provider, sanitized, plan, remaining_seconds)
+
+
 def primary_adapter(
     complete: Callable[[ReviewAdapter, ProviderRequest], ProviderResponse],
 ) -> Callable[[ReviewAdapter, ProviderRequest], ProviderResponse]:
@@ -369,14 +423,17 @@ def primary_adapter(
             return complete(provider, request)
         # Direct callers retain the adapter error contract; orchestration uses
         # the shared, sanitized hold diagnosis.
-        plan = pack_primary(
-            provider, request, require_wire=True, preserve_provider_error=True
+        sanitized, _ = sanitize_primary_request(request)
+        plan = _pack_primary_sanitized(
+            provider, sanitized, require_wire=True, preserve_provider_error=True
         )
         # Direct adapter callers supply their own request timeout. The network
         # adapter still validates and intersects its configured transport cap.
-        deadline = monotonic() + (request.timeout_seconds or 3600)
+        deadline = monotonic() + (sanitized.timeout_seconds or 3600)
         return dispatch(
-            plan, lambda: deadline - monotonic(), lambda _: complete(provider, request)
+            plan,
+            lambda: deadline - monotonic(),
+            lambda _: complete(provider, sanitized),
         )
 
     return primary_wire_adapter(guarded)
@@ -585,9 +642,13 @@ def dispatch_primary(
 ) -> ProviderResponse:
     """Meter a completed inline response or conservatively retain unknown usage."""
     window = tracker.input_window(request.max_prompt_bytes)
-    plan = plan or pack_primary(
+    try:
+        sanitized, _ = sanitize_primary_request(request)
+    except SanitizationUnavailableError:
+        raise RequestHeld("sanitization_unavailable") from None
+    plan = plan or _pack_primary_sanitized(
         provider,
-        request,
+        sanitized,
         window=window,
         require_wire=require_wire,
     )
@@ -596,7 +657,7 @@ def dispatch_primary(
     route_ceiling = route_input_ceiling(provider, window)
     if plan.input_bytes > route_ceiling:
         raise RequestHeld("prompt_budget")
-    if plan.source_bytes != utf8_size(request.prompt, label="review prompt"):
+    if plan.source_bytes != utf8_size(sanitized.prompt, label="review prompt"):
         raise RequestHeld("request_admission_mismatch")
 
     provider_name = (
@@ -607,26 +668,26 @@ def dispatch_primary(
     model_name = (
         plan.wire.model
         if plan.wire is not None
-        else (request.model or getattr(provider, "model", None) or "")
+        else (sanitized.model or getattr(provider, "model", None) or "")
     )
     endpoint = (
         plan.wire.endpoint
         if plan.wire is not None
         else (getattr(provider, "endpoint", "") or "")
     )
-    payload_sha = _primary_payload_digest(request, plan)
+    payload_sha = _primary_payload_digest(sanitized, plan)
     channel_limits = ChannelLimits(
         channel="primary_llm",
         max_input_bytes=max(1, route_ceiling),
         max_output_bytes=max(
-            1, min(tracker.budget.max_output_bytes, request.max_response_bytes)
+            1, min(tracker.budget.max_output_bytes, sanitized.max_response_bytes)
         ),
-        timeout_seconds=request.timeout_seconds,
+        timeout_seconds=sanitized.timeout_seconds,
     )
 
     def _admit_and_send() -> ProviderResponse:
         with tracker.dispatch_lock:
-            reason = tracker.admit_call(request.prompt)
+            reason = tracker.admit_call(sanitized.prompt)
             if reason is not None:
                 raise RequestHeld(reason)
             if (
@@ -638,7 +699,7 @@ def dispatch_primary(
             if max_total_output_bytes is not None and (
                 tracker.response_bytes
                 + tracker.response_bytes_reserved
-                + request.max_response_bytes
+                + sanitized.max_response_bytes
                 > max_total_output_bytes
             ):
                 raise RequestHeld("output_budget")
@@ -649,10 +710,10 @@ def dispatch_primary(
             )
             if structural_retry:
                 tracker.structural_retries += 1
-            tracker.response_bytes_reserved += request.max_response_bytes
+            tracker.response_bytes_reserved += sanitized.max_response_bytes
         try:
-            response = complete_primary(
-                provider, request, plan, tracker.remaining_seconds
+            response = _complete_primary_sanitized(
+                provider, sanitized, plan, tracker.remaining_seconds
             )
         except RequestHeld:
             raise
@@ -672,11 +733,11 @@ def dispatch_primary(
             )
             if rejected_http or callback_no_text:
                 with tracker.dispatch_lock:
-                    tracker.response_bytes_reserved -= request.max_response_bytes
+                    tracker.response_bytes_reserved -= sanitized.max_response_bytes
             raise
         text = getattr(response, "text", None)
         with tracker.dispatch_lock:
-            tracker.response_bytes_reserved -= request.max_response_bytes
+            tracker.response_bytes_reserved -= sanitized.max_response_bytes
             if isinstance(text, str):
                 try:
                     tracker.record_response(text)
@@ -698,13 +759,13 @@ def dispatch_primary(
         admit_and_send=_admit_and_send,
         allow_cache=not legacy_callback and not structural_retry,
         validate_cached=lambda payload: _validate_cached_primary_response(
-            payload, expected_provider=str(provider_name), request=request
+            payload, expected_provider=str(provider_name), request=sanitized
         ),
         serialize_for_cache=_serialize_primary_response,
     )
 
 
-def encode_decision(
+def _encode_decision_sanitized(
     provider: ReviewDecisionProvider, request: ReviewDecisionRequest
 ) -> EncodedRequest | None:
     encoder = getattr(provider, "encode_request", None)
@@ -722,7 +783,14 @@ def encode_decision(
     return None
 
 
-def pack_decision(
+def encode_decision(
+    provider: ReviewDecisionProvider, request: ReviewDecisionRequest
+) -> EncodedRequest | None:
+    sanitized, _ = sanitize_decision_request(request)
+    return _encode_decision_sanitized(provider, sanitized)
+
+
+def _pack_decision_sanitized(
     provider: ReviewDecisionProvider,
     request: ReviewDecisionRequest,
     *,
@@ -731,11 +799,32 @@ def pack_decision(
     evidence_ids: tuple[str, ...] = (),
 ) -> PlannedRequest:
     return pack(
-        lambda: encode_decision(provider, request),
+        lambda: _encode_decision_sanitized(provider, request),
         source_bytes=utf8_size(request.state, label="decision state"),
         window=route_input_ceiling(provider, window),
         evidence_ids=evidence_ids,
         require_wire=require_wire,
+    )
+
+
+def pack_decision(
+    provider: ReviewDecisionProvider,
+    request: ReviewDecisionRequest,
+    *,
+    window: int,
+    require_wire: bool = False,
+    evidence_ids: tuple[str, ...] = (),
+) -> PlannedRequest:
+    try:
+        sanitized, _ = sanitize_decision_request(request)
+    except SanitizationUnavailableError:
+        raise RequestHeld("sanitization_unavailable") from None
+    return _pack_decision_sanitized(
+        provider,
+        sanitized,
+        window=window,
+        require_wire=require_wire,
+        evidence_ids=evidence_ids,
     )
 
 
@@ -755,8 +844,14 @@ def dispatch_decision(
     try:
         if work.remaining_seconds() <= 0:
             raise RequestHeld("deadline_exceeded")
-        plan = plan or pack_decision(
-            provider, request, window=window, require_wire=require_wire
+        try:
+            sanitized, _ = sanitize_decision_request(request)
+        except SanitizationUnavailableError:
+            raise DecisionUnavailable(
+                DecisionReason.UNKNOWN, "decision sanitization unavailable"
+            ) from None
+        plan = plan or _pack_decision_sanitized(
+            provider, sanitized, window=window, require_wire=require_wire
         )
         if require_wire and plan.wire is None:
             raise RequestHeld("request_encoding_unavailable")
@@ -769,7 +864,7 @@ def dispatch_decision(
             if plan.wire is not None
             else (getattr(provider, "endpoint", "") or "")
         )
-        payload_sha = plan.wire.digest if plan.wire is not None else request.digest()
+        payload_sha = plan.wire.digest if plan.wire is not None else sanitized.digest()
         channel_limits = ChannelLimits(
             channel="decision_api",
             max_input_bytes=max(1, route_ceiling),
@@ -783,18 +878,21 @@ def dispatch_decision(
             # extension that has no wire encoder to enforce one admission.
             before = work.calls
             result = dispatch(
-                plan, work.remaining_seconds, lambda _: provider.evaluate(request, work)
+                plan,
+                work.remaining_seconds,
+                lambda _: provider.evaluate(sanitized, work),
             )
             if work.calls != before + 1:
                 raise ReviewInputError(
                     "decision adapter did not use one admitted dispatch"
                 )
+            result.validate(sanitized)
             return result
 
-        return DEFAULT_REQUEST_GATEWAY.execute(
+        response = DEFAULT_REQUEST_GATEWAY.execute(
             channel_limits=channel_limits,
-            provider=request.provider,
-            model=request.model,
+            provider=sanitized.provider,
+            model=sanitized.model,
             endpoint=str(endpoint),
             payload_sha256=payload_sha,
             input_bytes=plan.input_bytes,
@@ -802,12 +900,15 @@ def dispatch_decision(
             admit_and_send=_admit_and_send,
             allow_cache=allow_cache,
             validate_cached=lambda payload: _validate_cached_decision_response(
-                payload, request=request
+                payload, request=sanitized
             ),
             serialize_for_cache=lambda resp: _serialize_decision_response(
-                resp, request=request
+                resp, request=sanitized
             ),
         )
+        if sanitized != request:
+            return replace(response, request_sha256=request.digest())
+        return response
     except RequestHeld as exc:
         reason = {
             "deadline_exceeded": DecisionReason.DEADLINE,
@@ -856,9 +957,13 @@ def verify_primary(
     requiring one provider call per verification must never opt in.
     """
     window = work.tracker.input_window()
-    plan = plan or pack_primary(provider, request, window=window)
+    try:
+        sanitized, _ = sanitize_primary_request(request, surface="evidence_followup")
+    except SanitizationUnavailableError:
+        raise RequestHeld("sanitization_unavailable") from None
+    plan = plan or _pack_primary_sanitized(provider, sanitized, window=window)
     payload = (
-        plan.wire.body.decode("utf-8") if plan.wire is not None else request.prompt
+        plan.wire.body.decode("utf-8") if plan.wire is not None else sanitized.prompt
     )
     provider_name = (
         plan.wire.provider
@@ -868,22 +973,22 @@ def verify_primary(
     model_name = (
         plan.wire.model
         if plan.wire is not None
-        else (request.model or getattr(provider, "model", None) or "")
+        else (sanitized.model or getattr(provider, "model", None) or "")
     )
     endpoint = (
         plan.wire.endpoint
         if plan.wire is not None
         else (getattr(provider, "endpoint", "") or "")
     )
-    payload_sha = _primary_payload_digest(request, plan)
+    payload_sha = _primary_payload_digest(sanitized, plan)
     # Use the same remaining reservation as DecisionExecution._reserve, not
     # the configured ceiling before earlier calls consumed part of it.
-    max_output = min(work.remaining_response_bytes(), request.max_response_bytes)
+    max_output = min(work.remaining_response_bytes(), sanitized.max_response_bytes)
     channel_limits = ChannelLimits(
         channel="decision_verify_llm",
         max_input_bytes=max(1, route_input_ceiling(provider, window)),
         max_output_bytes=max(1, max_output),
-        timeout_seconds=request.timeout_seconds
+        timeout_seconds=sanitized.timeout_seconds
         or max(0.001, work.settings.timeout_ms / 1000.0),
     )
 
@@ -915,12 +1020,12 @@ def verify_primary(
         admit_and_send=lambda: work.execute_primary(
             payload,
             lambda timeout, maximum: (
-                complete_primary(
+                _complete_primary_sanitized(
                     provider,
                     replace(
-                        request,
+                        sanitized,
                         timeout_seconds=timeout,
-                        max_response_bytes=min(request.max_response_bytes, maximum),
+                        max_response_bytes=min(sanitized.max_response_bytes, maximum),
                     ),
                     plan,
                     work.remaining_seconds,

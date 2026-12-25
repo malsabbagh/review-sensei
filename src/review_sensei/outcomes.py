@@ -121,6 +121,7 @@ PUBLIC_DIAGNOSTICS = frozenset(
         "required_fixes_open",
         "review_incomplete",
         "review_threads_incomplete",
+        "sanitization_unavailable",
         "secret_redacted",
         "skipped_pr_state",
         "skipped_repository_mismatch",

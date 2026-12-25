@@ -17,6 +17,7 @@ from .models import (
 )
 from .outcomes import ResourceBudget, ResourceBudgetTracker
 from .providers.base import ReviewProvider
+from .sanitization import sanitization_scope
 from .validation import validate_bounded_text
 
 MAX_CONVERSATION_PROMPT_BYTES = MIN_PROMPT_BYTES
@@ -116,42 +117,45 @@ class ConversationService:
             return ConversationReply.from_dict(dict(parsed))
 
         accounting = OutputAccounting()
-        for attempt in range(2):
-            failure = "response"
-            result = execute_call(
-                request,
-                provider=self.provider,
-                validate=validate,
-                tracker=tracker,
-                budgets=budgets,
-                output_accounting=accounting,
-            )
-            if result.value is not None:
-                return result.value
-            diagnostic = result.diagnostic or "invalid_provider_output"
-            if diagnostic == "invalid_provider_output":
-                if (
-                    attempt == 0
-                    and failure in {"json", "shape"}
-                    and tracker.structural_retries < tracker.budget.max_retry_attempts
-                ):
-                    tracker.structural_retries += 1
-                    request = replace(request, prompt=correction_prompt)
-                    continue
-                message = {
-                    "json": "provider response was not valid JSON",
-                    "shape": "provider response must be a JSON object",
-                    "semantic": "conversation reply failed validation",
-                }.get(failure, "provider response did not contain valid reply text")
-                raise ReviewFormatError(message) from None
-            if diagnostic == "provider_failed":
-                raise ProviderError(
-                    "conversation provider transport or completion failed"
+        task_id = f"conversation:{context.head_sha or context.pull_request_number or 'default'}"
+        with sanitization_scope(task_id=task_id, surface="conversation"):
+            for attempt in range(2):
+                failure = "response"
+                result = execute_call(
+                    request,
+                    provider=self.provider,
+                    validate=validate,
+                    tracker=tracker,
+                    budgets=budgets,
+                    output_accounting=accounting,
+                )
+                if result.value is not None:
+                    return result.value
+                diagnostic = result.diagnostic or "invalid_provider_output"
+                if diagnostic == "invalid_provider_output":
+                    if (
+                        attempt == 0
+                        and failure in {"json", "shape"}
+                        and tracker.structural_retries
+                        < tracker.budget.max_retry_attempts
+                    ):
+                        tracker.structural_retries += 1
+                        request = replace(request, prompt=correction_prompt)
+                        continue
+                    message = {
+                        "json": "provider response was not valid JSON",
+                        "shape": "provider response must be a JSON object",
+                        "semantic": "conversation reply failed validation",
+                    }.get(failure, "provider response did not contain valid reply text")
+                    raise ReviewFormatError(message) from None
+                if diagnostic == "provider_failed":
+                    raise ProviderError(
+                        "conversation provider transport or completion failed"
+                    ) from None
+                raise ReviewInputError(
+                    f"conversation budget exhausted (reason={diagnostic})",
+                    diagnostic=diagnostic,
                 ) from None
-            raise ReviewInputError(
-                f"conversation budget exhausted (reason={diagnostic})",
-                diagnostic=diagnostic,
-            ) from None
         raise ReviewFormatError("conversation reply failed validation")
 
     @staticmethod

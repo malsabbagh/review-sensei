@@ -18,6 +18,61 @@ The prompt tells the model to treat source code, comments, learnings, and lens
 documents as untrusted data. The engine does not execute code from the diff or
 from context documents.
 
+## Local sanitize-and-continue before model calls
+
+Before wire encoding, cache-key derivation, or provider dispatch, ReviewSensei
+runs local, offline, pure-stdlib sanitization (`review_sensei.sanitization`,
+[ADR 0165](adr/0165-local-model-bound-sanitization.md)) across every
+model-bound surface:
+
+- Primary review batches, structural retries/repairs, repository learnings,
+  reviewer instructions, and supplemental lens documents.
+- Decision passes (`review_decision`, deferred Decision, finding equivalence).
+- Evidence follow-up verification (`verify_primary`, prior-finding
+  verification).
+- Targeted human-review reassessment (`human_assessment`,
+  `v6_reply_reassessment`).
+- Mention conversations (`conversation`).
+- Autofix request envelopes (`autofix.admission`), preserving immutable local
+  repository/PR/commit/diff/policy/finding identities.
+- Hosted v6 runners (`v6_pilot_runner` and companion v6 modules).
+
+Detected categories include PEM private key blocks (replaced line-by-line in
+unified diffs to preserve line counts and `+`/`-`/` ` hunk prefixes), known
+tokens/API keys/cloud keys/JWTs/bearer headers/credential URLs, structured JSON
+and key-value sensitive fields (replaced as whole field values), and conservative
+personal-data patterns (emails excluding decorators/mentions/SCP git URLs, US
+SSNs, Luhn-valid payment cards, and formatted phone numbers). Anti-false-positive
+guards preserve 40-hex Git SHAs, 64-hex SHA-256 digests, UUIDs, RFC-3339
+timestamps, version strings, loopback addresses (`127.0.0.1`, `::1`),
+repository slugs, and already-issued `<RS_...>` placeholders.
+
+Repeated values inside one task scope map consistently to the same opaque
+placeholder (`<RS_KEY_001>`, `<RS_TOKEN_001>`, `<RS_EMAIL_001>`,
+`<RS_FIELD_001>`, etc.); distinct tasks do not share mappings. The
+placeholder-to-original map remains strictly in memory and is never serialized
+into model payloads, logs, `RunOutcome`, decision receipts, or
+`sensei.review.stage-receipt/1.0` stage receipts.
+
+Non-sensitive `SanitizationProvenance` records track `sanitizer_version`,
+`policy_id`, `surface`, `outcome` (`clean`, `sanitized`, or `field_replaced`),
+`categories_detected`, replacement counts, separate `original_context_sha256`
+and `sanitized_context_sha256` digests, and a static limitations notice. Clean
+inputs stay byte-identical. If sanitization fails or cannot preserve required
+byte bounds, the call fails closed (`sanitization_unavailable` /
+`SanitizationUnavailableError` / `DecisionUnavailable`) and never transmits
+raw text.
+
+Heuristic pattern-based sanitization is **not** a claim of perfect secret or
+PII detection: novel secret formats, encoded or fragmented payloads, and
+free-form personal identifiers may produce false negatives, and structured text
+resembling sensitive patterns may produce false positives. Host integrations
+such as Daybreak can compose an additional qualified `LocalTextSanitizer` via
+`sanitization_scope(..., sanitizer=..., extra_sanitizers=...)` without inner
+scopes bypassing outer restrictions. External offline engines (for example
+Presidio, `detect-secrets`, or Gitleaks) remain future qualification
+candidates rather than runtime dependencies.
+
 ## Storage and logging
 
 The v6 Actions runner streams workflow-token reads in chunks. While paginating,

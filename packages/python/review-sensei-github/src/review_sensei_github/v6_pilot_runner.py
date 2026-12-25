@@ -23,6 +23,7 @@ from urllib.request import Request, urlopen
 from review_sensei.configuration import ProductConfiguration, default_configuration
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
 from review_sensei.hosted import plan_hosted_execution
+from review_sensei.sanitization import sanitization_scope
 
 from . import consumer_approval
 from .errors import (
@@ -4301,36 +4302,44 @@ def run_v6_pilot(
         is_ghec=is_ghec,
         github_api_url=github_api_url,
     )
-    outcome = runner.run(config)
-    paused = outcome.recovery_outcome
-    if isinstance(paused, RecoveryPaused) and paused.workflow_checkpoint is not None:
-        ticket = paused.workflow_checkpoint
-        wait = workflow_wait_seconds(ticket, clock())
-        if wait is not None:
-            if wait:
-                sleeper(wait)
-            if clock() >= ticket.eligible_at:
-                resumed = runner.run(config, resume=ticket)
-                before, after = outcome.model_calls_started, resumed.model_calls_started
-                calls: int | Literal["unknown"] = (
-                    before + after
-                    if isinstance(before, int) and isinstance(after, int)
-                    else "unknown"
-                )
-                operation_total = resumed.operation_model_calls_total
-                if isinstance(operation_total, int) and isinstance(
-                    outcome.operation_model_calls_total, int
-                ):
-                    operation_total = max(
-                        operation_total, outcome.operation_model_calls_total
+    task_id = f"{config.owner}/{config.repo}#{config.pull_request}:{config.head_sha}:{config.operation_id}"
+    with sanitization_scope(task_id=task_id, surface="primary_review"):
+        outcome = runner.run(config)
+        paused = outcome.recovery_outcome
+        if (
+            isinstance(paused, RecoveryPaused)
+            and paused.workflow_checkpoint is not None
+        ):
+            ticket = paused.workflow_checkpoint
+            wait = workflow_wait_seconds(ticket, clock())
+            if wait is not None:
+                if wait:
+                    sleeper(wait)
+                if clock() >= ticket.eligible_at:
+                    resumed = runner.run(config, resume=ticket)
+                    before, after = (
+                        outcome.model_calls_started,
+                        resumed.model_calls_started,
                     )
-                outcome = replace(
-                    resumed,
-                    workflow_resume_attempted=True,
-                    model_calls_started=calls,
-                    operation_model_calls_total=operation_total,
-                )
-                outcome.write(config.outcome_path)
+                    calls: int | Literal["unknown"] = (
+                        before + after
+                        if isinstance(before, int) and isinstance(after, int)
+                        else "unknown"
+                    )
+                    operation_total = resumed.operation_model_calls_total
+                    if isinstance(operation_total, int) and isinstance(
+                        outcome.operation_model_calls_total, int
+                    ):
+                        operation_total = max(
+                            operation_total, outcome.operation_model_calls_total
+                        )
+                    outcome = replace(
+                        resumed,
+                        workflow_resume_attempted=True,
+                        model_calls_started=calls,
+                        operation_model_calls_total=operation_total,
+                    )
+                    outcome.write(config.outcome_path)
     return outcome
 
 

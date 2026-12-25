@@ -37,6 +37,7 @@ from review_sensei.request_packing import (
     plan_atomic_batches,
 )
 from review_sensei.review_decision_contract import strict_json
+from review_sensei.sanitization import sanitization_scope
 from review_sensei.validation import (
     DEFAULT_REVIEW_LIMITS,
 )
@@ -708,12 +709,16 @@ def verify_carried_forward_prior_findings(
                 )
             )
 
-    if exact_partial_thread_fixes and merged_result.review_status == "partial":
-        _run_pass(candidates, exact_current)
-    else:
-        _run_pass(candidates, None)
-        if exact_candidates and not exhausted():
-            _run_pass(exact_candidates, exact_current)
+    with sanitization_scope(
+        task_id=f"v6-prior-verify:{head_sha}",
+        surface="evidence_followup",
+    ):
+        if exact_partial_thread_fixes and merged_result.review_status == "partial":
+            _run_pass(candidates, exact_current)
+        else:
+            _run_pass(candidates, None)
+            if exact_candidates and not exhausted():
+                _run_pass(exact_candidates, exact_current)
     return assessments, tracker.provider_calls - calls_before
 
 

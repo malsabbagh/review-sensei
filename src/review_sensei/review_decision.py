@@ -60,6 +60,7 @@ from .review_verification import (
     execute_verification,
     plan_verification_batches,
 )
+from .sanitization import sanitization_surface
 from .validation import DEFAULT_REVIEW_LIMITS, utf8_size
 
 if TYPE_CHECKING:
@@ -635,9 +636,10 @@ def dispatch_exception_batch(
             raise ReviewInputError("decision candidate is not eligible for redispatch")
     refused = None
     try:
-        response = dispatch_decision(
-            provider, decision_request, work, plan=plan, allow_cache=False
-        )
+        with sanitization_surface("decision"):
+            response = dispatch_decision(
+                provider, decision_request, work, plan=plan, allow_cache=False
+            )
         response.validate(decision_request)
     except (DecisionAnswerError, DecisionUnavailable) as exc:
         reason = exc.reason.value
@@ -751,7 +753,10 @@ def _verify_exception_once(
             request=request,
             output_tokens=512,
         )
-        raw = verify_primary(review_provider, verify_request, work, allow_cache=False)
+        with sanitization_surface("evidence_followup"):
+            raw = verify_primary(
+                review_provider, verify_request, work, allow_cache=False
+            )
         answer = strict_json(raw)
         proof = verify_claim_answer(
             answer,
@@ -1154,9 +1159,10 @@ def run_decisions(
         for packet in batch:
             candidate_provenance[packet["candidate_id"]]["dispatched"] = True
         try:
-            response = dispatch_decision(
-                provider, decision_request, work, plan=packed, allow_cache=True
-            )
+            with sanitization_surface("decision"):
+                response = dispatch_decision(
+                    provider, decision_request, work, plan=packed, allow_cache=True
+                )
             response.validate(decision_request)
         except (DecisionAnswerError, DecisionUnavailable) as exc:
             reasons[exc.reason.value] += len(batch)

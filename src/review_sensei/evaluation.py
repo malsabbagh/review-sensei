@@ -38,6 +38,7 @@ from .providers.base import ReviewProvider
 from .providers.openrouter import is_allowlisted_openrouter_endpoint
 from .providers.profiles import ProviderProfile, get_provider_profile
 from .request_packing import EncodedRequest, encode_primary
+from .sanitization import sanitize_primary_request
 from .schemas import validate_public_document
 from .service import ReviewService
 from .stages import ReviewCategory, Stage
@@ -1043,11 +1044,12 @@ class MeasuredProvider:
     def complete(self, request: ProviderRequest) -> ProviderResponse:
         if self._provider is None:
             raise RuntimeError("aggregate metrics provider cannot complete requests")
+        sanitized, _ = sanitize_primary_request(request)
         started = time.perf_counter()
         self.calls += 1
-        self.prompt_bytes += len(request.prompt.encode("utf-8"))
+        self.prompt_bytes += len(sanitized.prompt.encode("utf-8"))
         try:
-            response = self._provider.complete(request)
+            response = self._provider.complete(sanitized)
             self.response_bytes += len(response.text.encode("utf-8"))
             usage = response.token_usage
             if usage is not None:

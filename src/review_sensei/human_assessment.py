@@ -23,6 +23,7 @@ from .models import (
 from .outcomes import ResourceBudget, ResourceBudgetTracker
 from .providers.base import ReviewProvider
 from .request_packing import RequestHeld, dispatch_primary
+from .sanitization import sanitization_scope
 from .scope import CONTEXT_REQUEST_INSTRUCTION, ContextRequest, parse_context_requests
 from .validation import (
     DEFAULT_REVIEW_LIMITS,
@@ -823,13 +824,17 @@ class HumanAssessmentService:
             )
             corrected_dispatched = attempt > 0
             try:
-                response = dispatch_primary(
-                    self.provider,
-                    bounded,
-                    tracker,
-                    max_total_input_bytes=tracker.budget.max_prompt_bytes,
-                    max_total_output_bytes=tracker.budget.max_output_bytes,
-                )
+                with sanitization_scope(
+                    task_id=f"reassessment:{context.head_sha}",
+                    surface="reassessment",
+                ):
+                    response = dispatch_primary(
+                        self.provider,
+                        bounded,
+                        tracker,
+                        max_total_input_bytes=tracker.budget.max_prompt_bytes,
+                        max_total_output_bytes=tracker.budget.max_output_bytes,
+                    )
             except RequestHeld as exc:
                 if syntax_error is not None:
                     raise self._syntax_failure(

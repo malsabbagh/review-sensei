@@ -73,6 +73,14 @@ separate evidence contracts. `primary_diff_planner` partitions the PR diff,
 `planning.plan_work` schedules intra-batch work, and `review_decision` groups
 candidates. All use the selected adapter's encoder to measure requests.
 `review_sensei.request_packing` binds the body and route before transport.
+`review_sensei.sanitization` enforces local, offline, fail-closed
+sanitize-and-continue pseudonymization (`sanitize_primary_request`,
+`sanitize_decision_request`, `sanitize_autofix_context`), allowlisted
+stage-input projection (`project_stage_input`), and closed
+`sensei.review.stage-receipt/1.0` receipts (`build_stage_receipt`) before wire
+encoding, cache-key calculation, and provider dispatch. Outer hosts (such as
+Daybreak) may compose additional `LocalTextSanitizer` implementations via
+`sanitization_scope`. See [ADR 0165](adr/0165-local-model-bound-sanitization.md).
 `review-sensei-github` owns PR verification, trusted policy and inventory,
 final host instructions, single-writer fencing, ledger persistence, restart
 accounting and approval eligibility. [ADR 0147](adr/0147-serialized-review-request-admission.md)
