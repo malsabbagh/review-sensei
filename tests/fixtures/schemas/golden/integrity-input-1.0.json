@@ -1,0 +1,56 @@
+{
+  "schema": "sensei.review.integrity-input/1.0",
+  "contract_id": "contract-titles-1",
+  "revision": 1,
+  "subject": {
+    "repository": "acme/titles",
+    "base_sha": "1111111111111111111111111111111111111111",
+    "merge_base_sha": "1111111111111111111111111111111111111111",
+    "head_sha": "2222222222222222222222222222222222222222"
+  },
+  "requirements": [
+    {
+      "requirement_id": "REQ-1",
+      "description": "Trim blank titles to empty string.",
+      "required_paths": ["src/titles.py", "tests/test_titles.py"],
+      "required_checks": ["ci-unit", "qa-verify"],
+      "evidence_required": ["native_ci", "qa_verify_export"]
+    }
+  ],
+  "non_goals": [
+    {
+      "non_goal_id": "NG-1",
+      "description": "Do not modify docs or configuration.",
+      "forbidden_paths": ["docs/", "config/"]
+    }
+  ],
+  "allowed_paths": ["src/titles.py", "tests/test_titles.py"],
+  "allowed_change_kinds": ["M", "A"],
+  "allow_mode_changes": false,
+  "allow_type_changes": false,
+  "mandatory_checks": [
+    {
+      "check_id": "ci-unit",
+      "source": "native_ci",
+      "required_conclusion": "success"
+    },
+    {
+      "check_id": "qa-verify",
+      "source": "qa_verify_export",
+      "criterion_id": "AC-1",
+      "required_conclusion": "passed"
+    },
+    {
+      "check_id": "review-native",
+      "source": "review_native",
+      "required_conclusion": "approved"
+    }
+  ],
+  "allowed_effects": ["review_comment"],
+  "method_pin": {
+    "tool": "pstack",
+    "skill": "prove-it-works",
+    "version": "1.0.0",
+    "role": "review"
+  }
+}

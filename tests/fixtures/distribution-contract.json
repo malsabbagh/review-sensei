@@ -32,7 +32,11 @@
       "src/review_sensei/schemas/eligibility-v8.schema.json",
       "src/review_sensei/schemas/publication-selection.schema.json",
       "src/review_sensei/schemas/review-verdict.schema.json",
-      "src/review_sensei/schemas/decision-response.schema.json"
+      "src/review_sensei/schemas/decision-response.schema.json",
+      "src/review_sensei/schemas/diff-tree-inventory-1.0.schema.json",
+      "src/review_sensei/schemas/integrity-input-1.0.schema.json",
+      "src/review_sensei/schemas/delivery-assessment-1.0.schema.json",
+      "src/review_sensei/schemas/stage-receipt-1.0.schema.json"
     ],
     "forbidden_prefixes": [
       "docs/",

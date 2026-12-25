@@ -87,4 +87,9 @@ def test_installed_wheel_sanitizes_before_dispatch_and_projects_receipts() -> No
         limitations=(),
     )
     assert receipt["schema"] == STAGE_RECEIPT_SCHEMA
+    assert receipt["requested_route"] == "wheel-capture:wheel-model"
     assert receipt["observed_route"] == "unknown"
+    assert receipt["usage"] is None
+    from review_sensei.schemas import validate_public_document
+
+    validate_public_document(receipt, "stage-receipt-1.0")
