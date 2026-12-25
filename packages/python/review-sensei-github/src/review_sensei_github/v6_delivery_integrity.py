@@ -129,26 +129,20 @@ class V6DeliveryIntegrityCoordinator:
                 "calls": 0,
             }
 
-        if inventory is None:
-            if repo_path is None:
-                raise ReviewInputError(
-                    "repo_path or inventory is required for v6 delivery integrity"
-                )
-            resolved_inventory: Mapping[str, Any] = build_git_diff_tree_inventory(
-                repo_path,
-                base_sha=base_sha,
-                head_sha=head_sha,
-                include_working_tree=include_working_tree,
+        if repo_path is None:
+            raise ReviewInputError(
+                "hosted v6 delivery integrity requires repo_path to verify inventory against Git"
             )
-        elif repo_path is not None:
-            recomputed = build_git_diff_tree_inventory(
-                repo_path,
-                base_sha=base_sha,
-                head_sha=head_sha,
-                include_working_tree=bool(
-                    include_working_tree or inventory.get("working_tree_observed")
-                ),
-            )
+        recomputed = build_git_diff_tree_inventory(
+            repo_path,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            include_working_tree=bool(
+                include_working_tree
+                or (inventory is not None and inventory.get("working_tree_observed"))
+            ),
+        )
+        if inventory is not None:
             for field in (
                 "base_sha",
                 "merge_base_sha",
@@ -164,9 +158,7 @@ class V6DeliveryIntegrityCoordinator:
                     raise ReviewInputError(
                         f"supplied inventory field {field!r} does not match recomputed Git diff-tree inventory"
                     )
-            resolved_inventory = recomputed
-        else:
-            resolved_inventory = inventory
+        resolved_inventory: Mapping[str, Any] = recomputed
 
         if resolved_inventory["base_sha"] != base_sha:
             raise ReviewInputError(

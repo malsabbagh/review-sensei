@@ -761,6 +761,13 @@ def _run_assess_delivery_command(arguments: list[str]) -> int:
         return parsed
 
     try:
+        inventory = build_git_diff_tree_inventory(
+            args.repo,
+            base_sha=args.base,
+            head_sha=args.head,
+            include_working_tree=bool(args.include_working_tree),
+        )
+
         contract = _load_json(args.contract, label="contract")
         if not isinstance(contract, dict):
             raise ReviewInputError("contract must be a JSON object")
@@ -817,12 +824,6 @@ def _run_assess_delivery_command(arguments: list[str]) -> int:
             for path in (args.pstack_receipts or [])
         ]
 
-        inventory = build_git_diff_tree_inventory(
-            args.repo,
-            base_sha=args.base,
-            head_sha=args.head,
-            include_working_tree=bool(args.include_working_tree),
-        )
         assessment = assess_delivery_integrity(
             contract=contract,
             inventory=inventory,

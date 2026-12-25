@@ -210,6 +210,7 @@ class V6DeliveryIntegrityTests(unittest.TestCase):
                 pr_number=8,
                 base_sha=base_sha,
                 head_sha=head_sha,
+                repo_path=repo,
                 inventory=inv,
                 contract=contract,
                 ci_receipts=[
@@ -232,6 +233,7 @@ class V6DeliveryIntegrityTests(unittest.TestCase):
                     pr_number=8,
                     base_sha=base_sha,
                     head_sha="9" * 40,
+                    repo_path=repo,
                     inventory=inv,
                     contract=contract,
                 )
@@ -275,6 +277,7 @@ class V6DeliveryIntegrityTests(unittest.TestCase):
                     pr_number=9,
                     base_sha=base_sha,
                     head_sha=head_sha,
+                    repo_path=repo,
                     inventory=inv,
                     contract=contract,
                     ci_receipts=ci,
@@ -286,6 +289,7 @@ class V6DeliveryIntegrityTests(unittest.TestCase):
                     pr_number=9,
                     base_sha=base_sha,
                     head_sha=head_sha,
+                    repo_path=repo,
                     inventory=inv,
                     contract=contract,
                     ci_receipts=ci,
@@ -297,6 +301,7 @@ class V6DeliveryIntegrityTests(unittest.TestCase):
                     pr_number=9,
                     base_sha=base_sha,
                     head_sha=head_sha,
+                    repo_path=repo,
                     inventory=inv,
                     contract=contract,
                     ci_receipts=ci,
@@ -308,6 +313,7 @@ class V6DeliveryIntegrityTests(unittest.TestCase):
                     pr_number=9,
                     base_sha=base_sha,
                     head_sha=head_sha,
+                    repo_path=repo,
                     inventory=inv,
                     contract=contract,
                     ci_receipts=ci,
@@ -336,9 +342,7 @@ class V6DeliveryIntegrityTests(unittest.TestCase):
             )
             contract = _contract_for(inv)
 
-            # Tampered inventory_sha256 rejected even without repo_path.
-            tampered_sha = dict(inv)
-            tampered_sha["diff_sha256"] = "0" * 64
+            # Even a self-consistent inventory without repo_path MUST fail closed.
             with self.assertRaises(ReviewInputError):
                 run_v6_delivery_integrity(
                     repository="acme/titles",
@@ -346,33 +350,38 @@ class V6DeliveryIntegrityTests(unittest.TestCase):
                     base_sha=base_sha,
                     head_sha=head_sha,
                     repo_path=None,
-                    inventory=tampered_sha,
+                    inventory=inv,
                     contract=contract,
                 )
 
-            # Forged inventory with recomputed self-consistent digest rejected when repo_path is given.
-            import hashlib
+            # Forged inventory fields (even with recomputed digest) rejected when repo_path is given.
             import json
 
-            forged = dict(inv)
-            forged["head_tree_sha"] = "e" * 40
-            body = {k: v for k, v in forged.items() if k != "inventory_sha256"}
-            forged["inventory_sha256"] = hashlib.sha256(
-                json.dumps(
-                    body,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                    ensure_ascii=False,
-                    allow_nan=False,
-                ).encode("utf-8")
-            ).hexdigest()
-            with self.assertRaises(ReviewInputError):
-                run_v6_delivery_integrity(
-                    repository="acme/titles",
-                    pr_number=10,
-                    base_sha=base_sha,
-                    head_sha=head_sha,
-                    repo_path=repo,
-                    inventory=forged,
-                    contract=contract,
-                )
+            for field, bad_value in (
+                ("head_tree_sha", "e" * 40),
+                ("diff_sha256", "d" * 64),
+                ("entries", []),
+            ):
+                with self.subTest(field=field):
+                    forged = dict(inv)
+                    forged[field] = bad_value
+                    body = {k: v for k, v in forged.items() if k != "inventory_sha256"}
+                    forged["inventory_sha256"] = hashlib.sha256(
+                        json.dumps(
+                            body,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                            ensure_ascii=False,
+                            allow_nan=False,
+                        ).encode("utf-8")
+                    ).hexdigest()
+                    with self.assertRaises(ReviewInputError):
+                        run_v6_delivery_integrity(
+                            repository="acme/titles",
+                            pr_number=10,
+                            base_sha=base_sha,
+                            head_sha=head_sha,
+                            repo_path=repo,
+                            inventory=forged,
+                            contract=contract,
+                        )

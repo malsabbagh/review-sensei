@@ -275,6 +275,7 @@
             ]
           },
           "change_kind": {
+            "description": "Assessment classification label (A, M, D, R, C, T, mode_change, type_change, uncommitted); distinct from the contract allowed_change_kinds enum.",
             "oneOf": [
               {"type": "string", "minLength": 1, "maxLength": 32},
               {"type": "null"}

@@ -63,14 +63,46 @@
     "usage": {
       "oneOf": [
         {"type": "null"},
-        {"type": "object"}
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "input_tokens": {
+              "oneOf": [
+                {"type": "integer", "minimum": 0},
+                {"type": "null"}
+              ]
+            },
+            "output_tokens": {
+              "oneOf": [
+                {"type": "integer", "minimum": 0},
+                {"type": "null"}
+              ]
+            },
+            "total_tokens": {
+              "oneOf": [
+                {"type": "integer", "minimum": 0},
+                {"type": "null"}
+              ]
+            }
+          }
+        }
       ]
     },
     "cost": {
       "oneOf": [
         {"type": "null"},
         {"type": "number", "minimum": 0},
-        {"type": "object"}
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["amount", "currency"],
+          "properties": {
+            "amount": {"type": "number", "minimum": 0},
+            "currency": {"type": "string", "minLength": 3, "maxLength": 8}
+          }
+        }
       ]
     },
     "status": {

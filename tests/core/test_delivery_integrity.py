@@ -1114,3 +1114,59 @@ class DeliveryIntegrityControlsTests(unittest.TestCase):
                         "check_run_id": 555,
                     },
                 )
+
+    def test_22_stage_receipt_schema_rejects_invalid_fields(self) -> None:
+        base = {
+            "schema": "sensei.review.stage-receipt/1.0",
+            "stage": "delivery_integrity",
+            "operation_id": "op-22",
+            "attempt_id": "attempt-1",
+            "requested_route": "deterministic-local",
+            "observed_route": "deterministic-local",
+            "method_version": "delivery-integrity-v1",
+            "prompt_version": None,
+            "input_digest": "a" * 64,
+            "output_digest": "b" * 64,
+            "predecessor_digests": [],
+            "sanitizer": {
+                "mode": "strict",
+                "redacted_count": 0,
+                "policy_version": "v1",
+            },
+            "calls": 0,
+            "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            "cost": {"amount": 0.0, "currency": "USD"},
+            "status": "supported",
+            "limitations": ["Deterministic check only."],
+        }
+        validate_public_document(base, "stage-receipt-1.0")
+
+        cases: list[tuple[str, dict[str, Any]]] = [
+            (
+                "sanitizer_extra",
+                {
+                    **base,
+                    "sanitizer": {
+                        "mode": "strict",
+                        "redacted_count": 0,
+                        "policy_version": "v1",
+                        "extra": True,
+                    },
+                },
+            ),
+            ("short_input_digest", {**base, "input_digest": "abcd"}),
+            ("non_hex_input_digest", {**base, "input_digest": "z" * 64}),
+            ("unsupported_status", {**base, "status": "approved"}),
+            (
+                "usage_extra",
+                {**base, "usage": {"input_tokens": 0, "unexpected": 1}},
+            ),
+            (
+                "cost_extra",
+                {**base, "cost": {"amount": 0.0, "currency": "USD", "note": "x"}},
+            ),
+        ]
+        for label, payload in cases:
+            with self.subTest(case=label):
+                with self.assertRaises(ReviewInputError):
+                    validate_public_document(payload, "stage-receipt-1.0")
