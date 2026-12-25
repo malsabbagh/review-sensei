@@ -246,6 +246,48 @@ not an excluded head. No merge, actual write, or real native approval is
 attempted. Without these optional facts the whole-PR verdict is null.
 Do not retry ambiguous submissions or combine multiple replays as one run.
 
+### Optional: capture a pre-decision shadow snapshot bundle
+
+To assemble the checksummed inputs expected by `scripts/replay_clef_shadow.py`
+without writing to GitHub, run `scripts/capture_clef_shadow_snapshot.py` against
+a private output directory **outside** any repository checkout (created with
+mode `0700`; symlinks are refused):
+
+```sh
+python scripts/capture_clef_shadow_snapshot.py \
+  --repo OWNER/REPO --pr 123 --head-sha "$HEAD_SHA" \
+  --config trusted-shadow.yml --output-dir /private/path/shadow-pr-123 \
+  --primary-result pre-decision-primary.json
+```
+
+All GitHub calls use read-only `gh api --method GET` requests, or operators may
+pass pre-captured offline files via `--base-sha`, `--diff`, `--intent-comment`,
+and `--receipt-comment`. When any live GitHub fetch runs, the tool verifies
+both `head.sha` and `base.sha` against the PR metadata; in fully offline mode,
+`--base-sha` is an operator-pinned input that must match the PR's actual base
+commit (and any `primary.transaction` present must match `base_sha`,
+`head_sha`, `repository`, and `pull_request`). The tool validates a supported
+hosted route with `decision.enabled: true` and `decision.verdict_mode: shadow`,
+requires exactly one matching `pr_review_publish` `WriteIntentRecord` and
+`CompletionReceiptRecord` pair for the pinned `head_sha`, normalizes the diff
+to LF, and never stores raw provider traffic or secrets.
+
+Only true pre-decision primary outputs are accepted: `--primary-result` fails
+closed whenever `decision_pass` is non-null rather than stripping a
+post-decision ledger record, and when `--primary-result` has no
+`transaction` binding the caller must explicitly pass
+`--attest-offline-coordinates` to attest it belongs to the pinned PR
+coordinates. Alternatively, `--run-primary` runs an isolated
+read-only primary review with `decision.enabled=False` on the pinned diff so
+`primary.decision_pass` is genuinely `None` (serialized with `decision_pass`
+omitted per `review-result.schema.json`). `finding_classification` and
+`unresolved_carried_blockers` stay `null` unless explicitly attested; they are
+never fabricated. Before exiting `0`, the tool emits `diff.patch`, `config.yml`,
+`primary.json`, `snapshot.json`, and digest-only `bundle-manifest.json` (mode
+`0600`) and immediately self-verifies the bundle with
+`replay_clef_shadow.inputs(...)` (and `frozen_gates(...)` when `--native-gates`
+is supplied).
+
 ### Enablement is a separate decision
 
 Do not switch any repo to enforce until deterministic and installed-wheel
