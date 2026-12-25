@@ -8,8 +8,8 @@ import subprocess
 
 def lookup_user(conn: sqlite3.Connection, username: str) -> list[tuple[object, ...]]:
     """Return matching rows for a username."""
-    query = f"SELECT id, username FROM users WHERE username = '{username}'"
-    return list(conn.execute(query).fetchall())
+    query = "SELECT id, username FROM users WHERE username = ?"
+    return list(conn.execute(query, (username,)).fetchall())
 
 
 def export_report(report_path: str) -> str:
