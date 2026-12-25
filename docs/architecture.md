@@ -60,6 +60,12 @@ Ambiguous replies and read-only summaries never authorize publication.
 
 ## v6 GitHub review inputs
 
+Proposed [ADR 0166](adr/0166-bounded-maintainer-state-records.md) keeps
+maintainer command records below the PR marker ceiling by recording only each
+command's changes. The authenticated reader folds these records together with
+older cumulative snapshots and retains the full reasons. A missing historical
+record supplies no decision.
+
 The batch plan partitions reviewable hunks and fragments into provider batches.
 It identifies unsupported text ranges separately on the PR. Each completed
 batch records the primary IDs it reviewed. Approval uses the overall review

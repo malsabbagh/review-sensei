@@ -438,6 +438,9 @@ def _fold_maintainer_state(
     reassessed_by_head: dict[str, list[str]] = {}
     latest_record: MaintainerStateRecord | None = None
 
+    # Legacy records contain cumulative snapshots; newer records contain only
+    # the command's additions. Folding by identity accepts both without
+    # discarding the full reason or granting authority to a missing record.
     for _, _, _, rec in state_entries:
         latest_record = rec
         paused = rec.paused
@@ -1908,21 +1911,31 @@ def _build_next_state_record(
     actor: str,
     updated_at: str,
 ) -> tuple[MaintainerStateRecord, V6MaintainerState]:
+    # Keep the in-memory state cumulative, but persist only this command's
+    # changes. Repeating every prior reason eventually exceeds GitHub's marker
+    # limit even though each individual command fits.
     merged_dispositions: dict[tuple[str, str], V6MaintainerDisposition] = {
         (d.fingerprint, d.head_sha): d for d in previous_state.dispositions
     }
+    new_dispositions: dict[tuple[str, str], V6MaintainerDisposition] = {}
     for disp in extra_dispositions:
         merged_dispositions[(disp.fingerprint, disp.head_sha)] = disp
+        new_dispositions[(disp.fingerprint, disp.head_sha)] = disp
 
     cov_list = list(previous_state.accepted_coverage)
+    new_coverage: tuple[str, ...] = ()
     if extra_coverage_token is not None and extra_coverage_token not in cov_list:
         cov_list.append(extra_coverage_token)
+        new_coverage = (extra_coverage_token,)
 
     media_list = list(previous_state.accepted_media)
+    new_media: tuple[str, ...] = ()
     if extra_media_token is not None and extra_media_token not in media_list:
         media_list.append(extra_media_token)
+        new_media = (extra_media_token,)
 
     reassessed_list = list(previous_state.reassessed_fingerprints_for_head(head_sha))
+    new_reassessed: list[str] = []
     for fp in extra_reassessed_fingerprints:
         if isinstance(fp, str):
             normalized = fp.strip().lower()
@@ -1931,15 +1944,16 @@ def _build_next_state_record(
                 and normalized not in reassessed_list
             ):
                 reassessed_list.append(normalized)
+                new_reassessed.append(normalized)
     reassessed_for_head = tuple(reassessed_list)
     record_seed = {
         "operation_id": operation_id,
         "pr_head_sha": head_sha,
         "paused": paused,
-        "dispositions": [d.to_dict() for d in merged_dispositions.values()],
-        "accepted_coverage_heads": cov_list,
-        "accepted_media_heads": media_list,
-        "reassessed_human_fingerprints": list(reassessed_for_head),
+        "dispositions": [d.to_dict() for d in new_dispositions.values()],
+        "accepted_coverage_heads": new_coverage,
+        "accepted_media_heads": new_media,
+        "reassessed_human_fingerprints": new_reassessed,
         "actor": actor,
         "updated_at": updated_at,
     }
@@ -1950,10 +1964,10 @@ def _build_next_state_record(
         operation_id=operation_id,
         pr_head_sha=head_sha,
         paused=paused,
-        dispositions=tuple(d.to_dict() for d in merged_dispositions.values()),
-        accepted_coverage_heads=tuple(cov_list),
-        accepted_media_heads=tuple(media_list),
-        reassessed_human_fingerprints=reassessed_for_head,
+        dispositions=tuple(d.to_dict() for d in new_dispositions.values()),
+        accepted_coverage_heads=new_coverage,
+        accepted_media_heads=new_media,
+        reassessed_human_fingerprints=tuple(new_reassessed),
         actor=actor,
         updated_at=updated_at,
     )
