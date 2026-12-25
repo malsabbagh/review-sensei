@@ -29,7 +29,11 @@ from review_sensei.review_decision_contract import (
 )
 
 from .v6_exception_policy import verified_open_link_claims
-from .v6_finding_history import PriorFinding, PriorFindingResolution
+from .v6_finding_history import (
+    PriorFinding,
+    PriorFindingResolution,
+    exact_prior_thread_key,
+)
 
 if TYPE_CHECKING:
     from .v6_fresh_analysis import V6FreshAnalysisContext, V6PlannedBatch
@@ -169,6 +173,15 @@ def assess_associations(
     prior = context.prior_findings
     if not prior or not result.comments:
         return dict(verified), 0
+    exact_verified = {
+        key: verified[key]
+        for pf in prior
+        if (key := exact_prior_thread_key(pf, context.head_sha)) is not None
+        and key in verified
+    }
+    exact_fixed_keys = {
+        key for key, res in exact_verified.items() if res.status == "fixed"
+    }
     # An unresolved comparison can contradict a proposed fix. It never hides
     # either original obligation or a new finding from the review.
     retained = {
@@ -180,6 +193,7 @@ def assess_associations(
         )
         for pf in prior
     }
+    retained.update(exact_verified)
     # Exhaustive matching still compares competitors; link-only mode cannot
     # settle old findings or use a partial-primary/legacy/unknown receipt.
     partial_claims = (
@@ -260,6 +274,7 @@ def assess_associations(
     assessed_publications = Counter[str]()
     links: dict[str, list[PriorFindingResolution]] = defaultdict(list)
     claimed = Counter[str]()
+    contradicted_exact: set[str] = set()
     for comment in result.comments:
         if work.calls >= settings.max_calls or work.call_limit_reached(
             decision_api=True
@@ -314,6 +329,10 @@ def assess_associations(
                 assessed_publications[new_id] += 1
                 if answer.choice != "distinct_operations":
                     claimed[new_id] += 1
+                    exact_key = exact_prior_thread_key(pf, context.head_sha)
+                    if exact_key is not None and exact_key in exact_fixed_keys:
+                        contradicted_exact.add(exact_key)
+                        retained.pop(exact_key, None)
                 if old_counts[pf.fingerprint] != 1:
                     continue
                 assessed_old[pf.fingerprint].add(new_id)
@@ -333,6 +352,9 @@ def assess_associations(
                     )
     for pf in targets:
         fp = pf.fingerprint
+        exact_key = exact_prior_thread_key(pf, context.head_sha)
+        if exact_key in exact_fixed_keys and exact_key not in contradicted_exact:
+            continue
         # A distinct comparison cannot settle a retained obligation on a partial review.
         if (
             not partial_claims

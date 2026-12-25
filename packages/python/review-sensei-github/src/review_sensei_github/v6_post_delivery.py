@@ -883,30 +883,38 @@ def _resolve_threads(
                     and item["root_id"] > 0
                 ):
                     target_root_id = item["root_id"]
-        elif (
-            fps
-            and item.get("_v6_review_envelope") == V6_REVIEW_ENVELOPE_VERSION
-            and item.get("review_status") == "complete"
-        ):
-            try:
-                require_classified_review_findings(item)
-            except ReviewInputError:
-                diagnostics.append("thread_resolution_classification_unverified")
-            else:
-                fixed = (
-                    fixed_prior_rows(item, evidence.head_sha)
-                    if prior_fixes_confirmed
-                    else {}
-                )
-                if fps - fixed.keys():
+        else:
+            if (
+                fps
+                and item.get("_v6_review_envelope") == V6_REVIEW_ENVELOPE_VERSION
+                and item.get("review_status") == "complete"
+            ):
+                try:
+                    require_classified_review_findings(item)
+                except ReviewInputError:
+                    diagnostics.append("thread_resolution_classification_unverified")
+                else:
+                    fixed = (
+                        fixed_prior_rows(item, evidence.head_sha)
+                        if prior_fixes_confirmed
+                        else {}
+                    )
+                    if fps - fixed.keys():
+                        diagnostics.append("prior_finding_verification_unconfirmed")
+                    review_resolved_fps.update(
+                        fp for fp, row in fixed.items() if row.get("thread_id")
+                    )
+            if (
+                not _is_reply_effect(effect_kind, effect_endpoint_id)
+                and exact_prior_base is not None
+                and "verified_prior_thread_fixes" in item
+            ):
+                exact_fixed = exact_fixed_prior_threads(item, evidence.head_sha)
+                if (
+                    not exact_fixed
+                    and "prior_finding_verification_unconfirmed" not in diagnostics
+                ):
                     diagnostics.append("prior_finding_verification_unconfirmed")
-                review_resolved_fps.update(
-                    fp for fp, row in fixed.items() if row.get("thread_id")
-                )
-        elif exact_prior_base is not None and "verified_prior_thread_fixes" in item:
-            exact_fixed = exact_fixed_prior_threads(item, evidence.head_sha)
-            if not exact_fixed:
-                diagnostics.append("prior_finding_verification_unconfirmed")
 
     command_instances = targets.cleared_instances(command_fps)
     reply_instances = targets.cleared_instances(reply_human_fps)
