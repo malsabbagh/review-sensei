@@ -860,6 +860,108 @@ class V6HostedDeliveryIntegrityTests(unittest.TestCase):
             )
         )
 
+    def test_13_v6_pilot_cli_wires_delivery_integrity_flags_and_rejects_bad_json(
+        self,
+    ) -> None:
+        import json
+        import os
+        from unittest.mock import patch
+
+        from review_sensei_github.v6_pilot_runner import run_v6_pilot_cli
+
+        from review_sensei.errors import ReviewInputError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, base_sha, head_sha, _ = _make_git_repo(root)
+            inv = build_git_diff_tree_inventory(
+                repo, base_sha=base_sha, head_sha=head_sha
+            )
+            contract_path = root / "contract.json"
+            contract_path.write_text(json.dumps(_contract(inv)), encoding="utf-8")
+            claims_path = root / "claims.json"
+            claims_path.write_text("[]", encoding="utf-8")
+            ci_path = root / "ci.json"
+            ci_path.write_text(
+                json.dumps([_ci_receipt(head_sha, base_sha)]), encoding="utf-8"
+            )
+            captured: dict[str, Any] = {}
+
+            def _fake_run(config: Any, **_kwargs: Any) -> Any:
+                captured["config"] = config
+                from review_sensei_github.v6_pilot_runner import V6PilotRunOutcome
+
+                return V6PilotRunOutcome(
+                    status="completed",
+                    slot_key="slot",
+                    coordinator_state="IDLE",
+                    generation=1,
+                    lease_epoch=1,
+                    recovery_outcome=None,
+                    takeover_reconciliation=None,
+                    diagnostic=None,
+                    lease_released=True,
+                )
+
+            argv = [
+                "--repository",
+                REPOSITORY,
+                "--repository-id",
+                str(REPO_ID),
+                "--pull-request",
+                str(PR_NUMBER),
+                "--head-sha",
+                head_sha,
+                "--delivery-integrity-contract",
+                str(contract_path),
+                "--delivery-integrity-repo-path",
+                str(repo),
+                "--delivery-integrity-claims",
+                str(claims_path),
+                "--delivery-integrity-ci-receipts",
+                str(ci_path),
+            ]
+            with (
+                patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=False),
+                patch(
+                    "review_sensei_github.v6_pilot_runner.run_v6_pilot",
+                    side_effect=_fake_run,
+                ),
+            ):
+                rc = run_v6_pilot_cli(argv)
+            self.assertEqual(rc, 0)
+            cfg = captured["config"]
+            self.assertEqual(
+                cfg.delivery_integrity_contract["contract_id"], "hosted-v6-contract-1"
+            )
+            self.assertEqual(cfg.delivery_integrity_repo_path, repo)
+            self.assertEqual(len(cfg.delivery_integrity_ci_receipts), 1)
+            self.assertEqual(cfg.delivery_integrity_claims, ())
+
+            bad_contract = root / "bad.json"
+            bad_contract.write_text('["not-an-object"]', encoding="utf-8")
+            with (
+                patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=False),
+                self.assertRaises(ReviewInputError) as ctx,
+            ):
+                run_v6_pilot_cli(
+                    [
+                        "--repository",
+                        REPOSITORY,
+                        "--repository-id",
+                        str(REPO_ID),
+                        "--pull-request",
+                        str(PR_NUMBER),
+                        "--head-sha",
+                        head_sha,
+                        "--delivery-integrity-contract",
+                        str(bad_contract),
+                    ]
+                )
+            self.assertEqual(
+                ctx.exception.diagnostic, "v6_delivery_integrity_invalid_cli_input"
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

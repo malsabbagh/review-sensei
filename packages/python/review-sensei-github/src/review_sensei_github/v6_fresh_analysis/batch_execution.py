@@ -66,6 +66,7 @@ from review_sensei.remaining_progress import (
     matches_remaining_coverage,
 )
 from review_sensei.request_packing import has_primary_wire_encoder
+from review_sensei.review_decision_receipt import LEGACY_COMPLETENESS_SCHEMA
 from review_sensei.review_verdict import (
     bind_review_verdict,
 )
@@ -1847,6 +1848,13 @@ def _has_exact_prior_thread_fix_scope(
     result: ReviewResult,
     batch_results: Sequence[ReviewResult],
 ) -> bool:
+    decision_pass = result.decision_pass or {}
+    schema_version = decision_pass.get("schema_version")
+    decision_schema_ok = schema_version in ("1.0", "1.1") or (
+        schema_version == LEGACY_COMPLETENESS_SCHEMA
+        and decision_pass.get("primary_complete") is True
+        and decision_pass.get("head_sha") == context.head_sha
+    )
     if (
         context.has_unsupported
         or not context.planned_batches
@@ -1854,7 +1862,7 @@ def _has_exact_prior_thread_fix_scope(
         or any(item.get("disposition") != "text" for item in context.inventory)
         or result.coverage_only_partial
         or not is_decision_only_partial_result(result)
-        or (result.decision_pass or {}).get("schema_version") not in ("1.0", "1.1")
+        or not decision_schema_ok
         or len(batch_results) != len(context.planned_batches)
         or any(
             r.coverage_only_partial or not batch_has_complete_analysis_coverage(r)
