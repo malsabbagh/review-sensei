@@ -127,7 +127,7 @@ def _association_batches(
                     ReviewDecisionQuestion(
                         key,
                         key,
-                        f"Do new_finding and {key} concern the same operation, failure condition and consequence? Select its code witness from new_finding.witnesses only if it demonstrates that shared failure. Select distinct_operations for different defects or uncertain otherwise.",
+                        f"Do new_finding and {key} share the same operation, failure, and consequence (not just path/line)? Select its witness from new_finding.witnesses if shown, distinct_operations if clearly different, or uncertain if unshown code/callee leaves it unclear.",
                         (*witnesses, "distinct_operations", "uncertain"),
                     )
                     for key in subjects

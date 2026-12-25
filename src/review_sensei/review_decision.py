@@ -80,7 +80,7 @@ _QUESTIONS = (
     ),
     (
         "evidence",
-        "Assess supplied evidence, abstaining when missing. Assessment is not proof.",
+        "Does supplied evidence show the claimed defect? Pick supported if excerpts show it, contradicted if they disprove it, or insufficient_evidence if needed code/context is missing.",
         ("supported", "contradicted", "insufficient_evidence"),
     ),
     (

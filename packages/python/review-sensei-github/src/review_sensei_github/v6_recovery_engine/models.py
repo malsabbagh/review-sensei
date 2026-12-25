@@ -374,6 +374,7 @@ class RecoveryRequest:
         Callable[[UnresolvedResultRecord, BatchPlanRecord | None], bool] | None
     ) = None
     review_plan: BatchPlanRecord | None = None
+    post_analysis_transform: Callable[[Any], Any] | None = None
 
 
 @dataclass(frozen=True)

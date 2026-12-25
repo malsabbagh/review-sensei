@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ from review_sensei.delivery_integrity import (
     replay_delivery_integrity_assessment,
 )
 from review_sensei.errors import ReviewInputError
+from review_sensei.models import ReviewComment, ReviewResult
 
 PublicationKey = tuple[str, int, str, str]
 
@@ -331,4 +333,211 @@ def run_v6_delivery_integrity(
         pstack_receipts=pstack_receipts,
         publish_fn=publish_fn,
         include_working_tree=include_working_tree,
+    )
+
+
+def _native_review_receipt_from_result(
+    result: ReviewResult,
+    *,
+    inventory: Mapping[str, Any],
+    operation_id: str,
+) -> tuple[dict[str, Any], bool, int]:
+    """Build a ``sensei.review/1.0`` receipt directly from the primary review."""
+    coverage_complete = (
+        result.review_status == "complete"
+        and not result.coverage_only_partial
+        and (result.coverage is None or result.coverage.fully_reviewed)
+        and (
+            result.decision_pass is None
+            or result.decision_pass.get("status") == "complete"
+        )
+    )
+    unresolved_blocking = sum(1 for c in result.comments if c.blocks_approval)
+    result_digest = hashlib.sha256(
+        json.dumps(
+            {
+                "review_status": result.review_status,
+                "coverage_complete": coverage_complete,
+                "summary": result.summary,
+                "comments": [
+                    {
+                        "path": c.path,
+                        "line": c.line,
+                        "blocking": c.blocks_approval,
+                        "severity": c.severity,
+                        "category": c.category,
+                        "body": c.body,
+                    }
+                    for c in result.comments
+                ],
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+    ).hexdigest()
+    verdict = (
+        "approved"
+        if coverage_complete and unresolved_blocking == 0
+        else ("changes_requested" if unresolved_blocking > 0 else "hold")
+    )
+    receipt: dict[str, Any] = {
+        "schema": "sensei.review/1.0",
+        "review_id": operation_id,
+        "check_run_id": None,
+        "candidate": {
+            "base_sha": inventory["base_sha"],
+            "merge_base_sha": inventory["merge_base_sha"],
+            "head_sha": inventory["head_sha"],
+            "diff_sha256": inventory["diff_sha256"],
+        },
+        "result_sha256": result_digest,
+        "coverage_complete": coverage_complete,
+        "verification": {
+            "status": "verified" if coverage_complete else "incomplete",
+            "decisions_sha256": (
+                hashlib.sha256(
+                    json.dumps(
+                        result.decision_pass,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                ).hexdigest()
+                if result.decision_pass is not None
+                else None
+            ),
+            "unresolved_blocking": unresolved_blocking,
+        },
+        "verdict": verdict,
+    }
+    return receipt, coverage_complete, unresolved_blocking
+
+
+def apply_v6_delivery_integrity_to_review(
+    result: ReviewResult,
+    *,
+    repository: str,
+    base_sha: str,
+    head_sha: str,
+    repo_path: Path,
+    contract: Mapping[str, Any],
+    operation_id: str,
+    claims: Sequence[Mapping[str, Any]] = (),
+    ci_receipts: Sequence[Mapping[str, Any]] = (),
+    qa_receipts: Sequence[Mapping[str, Any]] = (),
+    pstack_receipts: Sequence[Mapping[str, Any]] = (),
+    include_working_tree: bool = False,
+) -> tuple[ReviewResult, dict[str, Any]]:
+    """Evaluate delivery integrity inside the hosted v6 fresh-review pipeline.
+
+    Runs before ``UnresolvedResultRecord`` persistence and native review
+    publication so the existing v6 lease fence and ledger receipts provide
+    durable idempotent replay with zero second journal.
+    """
+    inventory = build_git_diff_tree_inventory(
+        repo_path,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        include_working_tree=include_working_tree,
+    )
+    if contract.get("subject", {}).get("repository") != repository:
+        raise ReviewInputError(
+            f"v6 repository {repository!r} does not match contract repository",
+            diagnostic="v6_delivery_integrity_subject_mismatch",
+        )
+    review_receipt, coverage_complete, _ = _native_review_receipt_from_result(
+        result,
+        inventory=inventory,
+        operation_id=operation_id,
+    )
+    assessment = assess_delivery_integrity(
+        contract=contract,
+        inventory=inventory,
+        claims=claims,
+        ci_receipts=ci_receipts,
+        qa_receipts=qa_receipts,
+        review_receipt=review_receipt,
+        pstack_receipts=pstack_receipts,
+    )
+    stage_receipt = build_delivery_integrity_receipt(
+        assessment,
+        operation_id=operation_id,
+        attempt_id="attempt-1",
+    )
+
+    approval_eligible = bool(
+        coverage_complete
+        and assessment["verdict"] == "supported"
+        and assessment["approval_eligible"] is True
+    )
+    assessment_sha = assessment["subject"]["assessment_sha256"]
+    receipt_digest = stage_receipt["output_digest"]
+    verdict = assessment["verdict"]
+    if not coverage_complete and verdict == "supported":
+        verdict = "hold"
+
+    summary_record: dict[str, Any] = {
+        "verdict": verdict,
+        "approval_eligible": approval_eligible,
+        "coverage_complete": coverage_complete,
+        "assessment_sha256": assessment_sha,
+        "stage_receipt_schema": stage_receipt["schema"],
+        "stage_receipt_output_digest": receipt_digest,
+        "blocking_findings": sum(1 for f in assessment["findings"] if f["blocking"]),
+    }
+
+    changed_new_paths = [
+        entry["new_path"]
+        for entry in inventory["entries"]
+        if isinstance(entry.get("new_path"), str) and entry["new_path"]
+    ]
+    fallback_path = changed_new_paths[0] if changed_new_paths else ""
+
+    if approval_eligible:
+        note = (
+            f"Delivery integrity: supported "
+            f"(assessment_sha256={assessment_sha}, receipt={stage_receipt['schema']})."
+        )
+        updated_summary = f"{result.summary}\n\n{note}" if result.summary else note
+        return replace(result, summary=updated_summary), summary_record
+
+    new_comments = list(result.comments)
+    blocking_items = [f for f in assessment["findings"] if f["blocking"]]
+    for item in blocking_items:
+        raw_path = item.get("path")
+        anchor_path = (
+            raw_path
+            if isinstance(raw_path, str) and raw_path in changed_new_paths
+            else fallback_path
+        )
+        new_comments.append(
+            ReviewComment(
+                path=anchor_path,
+                line=None,
+                body=(
+                    f"Delivery integrity [{item['classification']}] "
+                    f"({item['category']}): {item['summary']}"
+                ),
+                blocking=True,
+                severity="high",
+                category="delivery_integrity",
+                side="FILE",
+                effective_blocking=True,
+            )
+        )
+    if not blocking_items and not coverage_complete:
+        note = (
+            f"Delivery integrity: hold — primary review coverage is incomplete "
+            f"(assessment_sha256={assessment_sha}, receipt={stage_receipt['schema']})."
+        )
+    else:
+        note = (
+            f"Delivery integrity: {verdict} — {len(blocking_items)} blocking finding(s) "
+            f"(assessment_sha256={assessment_sha}, receipt={stage_receipt['schema']})."
+        )
+    updated_summary = f"{result.summary}\n\n{note}" if result.summary else note
+    return (
+        replace(result, summary=updated_summary, comments=tuple(new_comments)),
+        summary_record,
     )

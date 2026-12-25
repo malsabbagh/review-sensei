@@ -1,0 +1,60 @@
+{
+  "moved_same_and_sibling": {
+    "expected_link": "p0",
+    "prior": {
+      "p0": {
+        "label": "same",
+        "witness": "per_day = monthly_cents / billing_days"
+      },
+      "p1": {
+        "label": "distinct"
+      }
+    }
+  },
+  "same_location_distinct": {
+    "expected_link": null,
+    "prior": {
+      "p0": {
+        "label": "distinct"
+      }
+    }
+  },
+  "unseen_callee_ambiguous": {
+    "expected_link": null,
+    "prior": {
+      "p0": {
+        "label": "uncertain"
+      }
+    }
+  },
+  "duplicate_matching_priors": {
+    "expected_link": null,
+    "prior": {
+      "p0": {
+        "label": "same",
+        "witness": "return f'sid={token}; Path=/; Secure'"
+      },
+      "p1": {
+        "label": "same",
+        "witness": "return f'sid={token}; Path=/; Secure'"
+      }
+    }
+  },
+  "triage": {
+    "kind": [
+      "behavioral_defect"
+    ],
+    "evidence": [
+      "supported"
+    ],
+    "next": [
+      "continue",
+      "verify_further",
+      "human_review"
+    ],
+    "duplicate": [
+      "different_concern",
+      "uncertain"
+    ]
+  }
+}

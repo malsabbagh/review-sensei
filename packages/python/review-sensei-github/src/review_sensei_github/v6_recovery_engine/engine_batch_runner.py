@@ -3480,6 +3480,8 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                 pause_accounting["run_calls"] = calls_started_this_run
                 pause_accounting["op_calls_total"] = known_op_calls
                 pause_accounting["op_calls_unknown"] = op_calls_unknown
+        if scoped_request.post_analysis_transform is not None:
+            merged_result = scoped_request.post_analysis_transform(merged_result)
         raw_findings, raw_digests = finalize_v6_fresh_analysis_result(
             context,
             ordered_batch_results,
