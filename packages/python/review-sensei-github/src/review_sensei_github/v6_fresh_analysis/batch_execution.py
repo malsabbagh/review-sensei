@@ -79,10 +79,6 @@ from review_sensei.validation import (
     ReviewLimits,
 )
 
-from ..errors import (
-    GitHubHTTPError,
-    GitHubResponseTooLargeError,
-)
 from ..v6_batch_progress import (
     BatchProgressError,
     BatchWindow,
@@ -92,7 +88,6 @@ from ..v6_batch_progress import (
 )
 from ..v6_coverage_evidence import build_authenticated_coverage_manifest
 from ..v6_credential_matrix import (
-    CredentialKind,
     GitHubEventKind,
     RepositoryVisibility,
 )
@@ -141,13 +136,14 @@ from .decision_scoping import (
 from .git_inventory import (
     _build_authoritative_inventory_and_diffs,
     _compute_hunk_id,
+    _extract_compare_files_summary,
     _fetch_compare_and_merge_base,
+    _fetch_compare_diff_records,
     _resolve_trusted_v6_stages,
     compute_trusted_policy_and_config_digests,
     verify_live_pr_head,
 )
 from .models import (
-    _COMPARE_MAX_FILES_THRESHOLD,
     _LOGGER,
     _MIN_BATCH_INVENTORY_BYTES,
     _PROBE_DIFF_TEXT,
@@ -252,64 +248,23 @@ def prepare_v6_fresh_analysis_context(
         clock=clock,
     )
 
-    compare_files_by_path: dict[str, Mapping[str, Any]] = {}
-    compare_files_complete = False
-    compare_files_truncated = False
-    if not compare_too_large and compare_json is not None:
-        raw_files = compare_json.get("files")
-        if (
-            isinstance(raw_files, list)
-            and len(raw_files) < _COMPARE_MAX_FILES_THRESHOLD
-        ):
-            all_have_patch = True
-            for entry in raw_files:
-                if not isinstance(entry, Mapping):
-                    all_have_patch = False
-                    continue
-                fname = entry.get("filename")
-                if isinstance(fname, str) and fname.strip():
-                    compare_files_by_path[fname] = entry
-                patch = entry.get("patch")
-                if not isinstance(patch, str) or not patch.strip():
-                    all_have_patch = False
-            compare_files_complete = all_have_patch
-        elif isinstance(raw_files, list):
-            compare_files_truncated = True
-            for entry in raw_files:
-                if (
-                    isinstance(entry, Mapping)
-                    and str(entry.get("status") or "") == "renamed"
-                    and isinstance(fname := entry.get("filename"), str)
-                    and fname.strip()
-                ):
-                    compare_files_by_path[fname] = entry
-
-    compare_diff_records_by_path: dict[str, DiffFileRecord] = {}
-    if compare_files_complete:
-        try:
-            diff_resp = read_client.execute(
-                "pr_compare",
-                method="GET",
-                path=f"/repos/{owner}/{repo}/compare/{base_sha}...{head_sha}",
-                headers={"Accept": "application/vnd.github.v3.diff"},
-                event=event,
-                visibility=visibility,
-                granted_scopes=granted_scopes,
-                credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
-                now_epoch=clock(),
-            )
-            if (
-                diff_resp.status == 200
-                and isinstance(diff_resp.body, str)
-                and diff_resp.body.strip()
-            ):
-                parsed_fast = _facade().analyze_diff(diff_resp.body)
-                for rec in parsed_fast.file_records:
-                    key = rec.canonical_path or rec.old_path or ""
-                    if key:
-                        compare_diff_records_by_path[key] = rec
-        except (GitHubResponseTooLargeError, GitHubHTTPError, ReviewInputError):
-            compare_diff_records_by_path = {}
+    compare_files_by_path, compare_files_complete, compare_files_truncated = (
+        _extract_compare_files_summary(
+            compare_json, compare_too_large=compare_too_large
+        )
+    )
+    compare_diff_records_by_path = _fetch_compare_diff_records(
+        read_client=read_client,
+        owner=owner,
+        repo=repo,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        compare_files_complete=compare_files_complete,
+        event=event,
+        visibility=visibility,
+        granted_scopes=granted_scopes,
+        clock=clock,
+    )
 
     record_stage("diff_inventory")
     try:

@@ -103,6 +103,7 @@ from .models import (
     _SPECIAL_GIT_MODES,
     V6FreshAnalysisError,
     V6PlannedBatch,
+    _facade,
     _is_40_hex,
     _ReadOnlyAppTransport,
     _TreeEntry,
@@ -1175,6 +1176,91 @@ def _build_authoritative_inventory_and_diffs(
     return text_diffs, inventory
 
 
+def _extract_compare_files_summary(
+    compare_json: Mapping[str, Any] | None, *, compare_too_large: bool
+) -> tuple[dict[str, Mapping[str, Any]], bool, bool]:
+    """Summarize Compare JSON file metadata using fresh-review completeness rules."""
+
+    compare_files_by_path: dict[str, Mapping[str, Any]] = {}
+    compare_files_complete = False
+    compare_files_truncated = False
+    if not compare_too_large and compare_json is not None:
+        raw_files = compare_json.get("files")
+        if (
+            isinstance(raw_files, list)
+            and len(raw_files) < _COMPARE_MAX_FILES_THRESHOLD
+        ):
+            all_have_patch = True
+            for entry in raw_files:
+                if not isinstance(entry, Mapping):
+                    all_have_patch = False
+                    continue
+                fname = entry.get("filename")
+                if isinstance(fname, str) and fname.strip():
+                    compare_files_by_path[fname] = entry
+                patch = entry.get("patch")
+                if not isinstance(patch, str) or not patch.strip():
+                    all_have_patch = False
+            compare_files_complete = all_have_patch
+        elif isinstance(raw_files, list):
+            compare_files_truncated = True
+            for entry in raw_files:
+                if (
+                    isinstance(entry, Mapping)
+                    and str(entry.get("status") or "") == "renamed"
+                    and isinstance(fname := entry.get("filename"), str)
+                    and fname.strip()
+                ):
+                    compare_files_by_path[fname] = entry
+    return compare_files_by_path, compare_files_complete, compare_files_truncated
+
+
+def _fetch_compare_diff_records(
+    *,
+    read_client: DualCredentialGitHubClient,
+    owner: str,
+    repo: str,
+    base_sha: str,
+    head_sha: str,
+    compare_files_complete: bool,
+    event: GitHubEventKind,
+    visibility: RepositoryVisibility,
+    granted_scopes: Collection[str],
+    clock: Callable[[], float],
+    wanted_paths: Collection[str] | None = None,
+) -> dict[str, DiffFileRecord]:
+    """Fetch Compare v3.diff fast-path records when Compare JSON is complete."""
+
+    compare_diff_records_by_path: dict[str, DiffFileRecord] = {}
+    if not compare_files_complete:
+        return compare_diff_records_by_path
+    try:
+        diff_resp = read_client.execute(
+            "pr_compare",
+            method="GET",
+            path=f"/repos/{owner}/{repo}/compare/{base_sha}...{head_sha}",
+            headers={"Accept": "application/vnd.github.v3.diff"},
+            event=event,
+            visibility=visibility,
+            granted_scopes=granted_scopes,
+            credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
+            now_epoch=clock(),
+        )
+        if (
+            diff_resp.status == 200
+            and isinstance(diff_resp.body, str)
+            and diff_resp.body.strip()
+        ):
+            parsed_fast = _facade().analyze_diff(diff_resp.body)
+            for rec in parsed_fast.file_records:
+                key = rec.canonical_path or rec.old_path or ""
+                if key and (wanted_paths is None or key in wanted_paths):
+                    compare_diff_records_by_path[key] = rec
+    except (GitHubResponseTooLargeError, GitHubHTTPError, ReviewInputError):
+        return {}
+    return compare_diff_records_by_path
+
+
 def materialize_v6_reassessment_diffs(
     *,
     workflow_token_transport: DualCredentialTransport,
@@ -1208,24 +1294,36 @@ def materialize_v6_reassessment_diffs(
         granted_scopes=granted_scopes,
         clock=clock,
     )
-    # Compare metadata can identify an edited rename. Compare patch bodies
-    # cannot establish completeness; the exact text comes from both Git blobs.
-    rename_hints: dict[str, Mapping[str, Any]] = {}
-    files = compare.get("files") if compare is not None and not oversized else None
-    if isinstance(files, list):
-        for entry in files:
-            if isinstance(entry, Mapping) and isinstance(
-                path := entry.get("filename"), str
-            ):
-                rename_hints[path] = entry
+    compare_files_by_path, compare_files_complete, compare_files_truncated = (
+        _extract_compare_files_summary(compare, compare_too_large=oversized)
+    )
+    # Reconcile Git's Compare diff rendering for pending paths against both
+    # authoritative Git blobs. Compare patch bodies can never establish
+    # completeness on their own; BlobLineEvidence.matches() must still pass.
+    compare_diff_records_by_path = _fetch_compare_diff_records(
+        read_client=read_client,
+        owner=owner,
+        repo=repo,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        compare_files_complete=compare_files_complete,
+        event=event,
+        visibility=visibility,
+        granted_scopes=granted_scopes,
+        clock=clock,
+        wanted_paths=wanted,
+    )
+    # Keep the same rendering selection as fresh review. A missing or unusable
+    # v3.diff record must use the shared authoritative blob fallback, not a
+    # reassessment-only JSON patch that can select different repeated-line anchors.
     diffs, _ = _build_authoritative_inventory_and_diffs(
         read_client=read_client,
         owner=owner,
         repo=repo,
         merge_base_sha=merge_base_sha,
         head_sha=head_sha,
-        compare_files_by_path=rename_hints,
-        compare_diff_records_by_path={},
+        compare_files_by_path=compare_files_by_path,
+        compare_diff_records_by_path=compare_diff_records_by_path,
         event=event,
         visibility=visibility,
         granted_scopes=granted_scopes,
@@ -1234,21 +1332,19 @@ def materialize_v6_reassessment_diffs(
         pull_request=pull_request,
         expected_base_sha=base_sha,
         allow_pr_files_rename_fallback=(
-            oversized
-            or compare is None
-            or (isinstance(files, list) and len(files) >= _COMPARE_MAX_FILES_THRESHOLD)
+            oversized or compare is None or compare_files_truncated
         ),
         fail_closed_on_pr_files_error=True,
     )
     result: dict[str, str] = {}
     for text in diffs:
-        path = analyze_materialized_file_diff(text).file_records[0].canonical_path
-        if path is None or path not in wanted or path in result:
+        diff_path = analyze_materialized_file_diff(text).file_records[0].canonical_path
+        if diff_path is None or diff_path not in wanted or diff_path in result:
             raise ReviewInputError(
                 "v6 reassessment file evidence did not match the pending paths",
                 diagnostic="v6_reassessment_diff_unverified",
             )
-        result[path] = text
+        result[diff_path] = text
     return result
 
 
