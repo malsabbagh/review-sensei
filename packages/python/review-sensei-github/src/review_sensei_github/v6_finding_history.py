@@ -537,6 +537,30 @@ def exact_fixed_prior_threads(
             envelope.get("carried_forward_findings")
         )
     }
+    disp_rows = envelope.get("prior_finding_dispositions")
+    if is_complete and not isinstance(disp_rows, (list, tuple)):
+        return {}
+    disp_keys: set[tuple[str, str, str, str]] = (
+        {
+            (
+                r["thread_id"],
+                r["instance"],
+                r["fingerprint"],
+                r["prior_head_sha"],
+            )
+            for r in disp_rows
+            if isinstance(r, Mapping)
+            and r.get("head_sha") == head_sha
+            and r.get("status") == "fixed"
+            and r.get("new_finding_id") is None
+            and isinstance(r.get("thread_id"), str)
+            and isinstance(r.get("instance"), str)
+            and isinstance(r.get("fingerprint"), str)
+            and isinstance(r.get("prior_head_sha"), str)
+        }
+        if is_complete and isinstance(disp_rows, (list, tuple))
+        else set()
+    )
     paths = {row["path"] for row in inventory}
     result: dict[str, Mapping[str, Any]] = {}
     seen_instances: set[str] = set()
@@ -558,6 +582,11 @@ def exact_fixed_prior_threads(
             or (
                 is_exact_partial
                 and row["prior_head_sha"] != envelope.get("prior_head_sha")
+            )
+            or (
+                is_complete
+                and (thread, instance, fingerprint, row["prior_head_sha"])
+                not in disp_keys
             )
             or row["prior_head_sha"] == head_sha
             or row.get("status") != "fixed"

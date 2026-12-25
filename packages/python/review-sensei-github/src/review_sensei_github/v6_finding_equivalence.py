@@ -332,6 +332,7 @@ def assess_associations(
                     exact_key = exact_prior_thread_key(pf, context.head_sha)
                     if exact_key is not None and exact_key in exact_fixed_keys:
                         contradicted_exact.add(exact_key)
+                        retained.pop(exact_key, None)
                 if old_counts[pf.fingerprint] != 1:
                     continue
                 assessed_old[pf.fingerprint].add(new_id)
@@ -349,8 +350,6 @@ def assess_associations(
                             new_id,
                         )
                     )
-    for exact_key in contradicted_exact:
-        retained.pop(exact_key, None)
     for pf in targets:
         fp = pf.fingerprint
         exact_key = exact_prior_thread_key(pf, context.head_sha)

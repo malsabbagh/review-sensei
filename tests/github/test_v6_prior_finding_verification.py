@@ -3228,13 +3228,15 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
         def _make_ctx(
             priors: tuple[PriorFinding, ...],
             decision_provider: _StubDecisionProvider | None,
+            *,
+            decision_max_calls: int = 4,
         ) -> V6FreshAnalysisContext:
             cfg = (
                 DecisionConfiguration(
                     enabled=True,
                     provider="ollama",
                     model="decision-model",
-                    max_calls=4,
+                    max_calls=decision_max_calls,
                 )
                 if decision_provider is not None
                 else None
@@ -3340,3 +3342,25 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
             timeout_seconds=10.0,
         )
         self.assertNotIn(exact_key, res_same)
+
+        # Early budget break after a contradicting answer still removes the key.
+        c3 = ReviewComment(
+            path="src/mod.py",
+            line=42,
+            body="export_report also skips validate_export_report for batch exports.",
+            blocking=True,
+        )
+        two_comments = replace(merged, comments=(c2, c3))
+        dp_early = _StubDecisionProvider(
+            lambda q, req: next(opt for opt in q.choices if opt.startswith("same_at_"))
+        )
+        res_early, calls_early = assess_associations(
+            _make_ctx((pf1,), dp_early, decision_max_calls=1),
+            two_comments,
+            {exact_key: exact_fix},
+            remaining_calls=1,
+            timeout_seconds=10.0,
+        )
+        self.assertEqual(calls_early, 1)
+        self.assertEqual(dp_early.calls, 1)
+        self.assertNotIn(exact_key, res_early)
