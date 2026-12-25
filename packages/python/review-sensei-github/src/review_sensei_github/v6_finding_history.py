@@ -36,6 +36,7 @@ from review_sensei.presentation import (
     finding_identifier,
     humanize_lens,
 )
+from review_sensei.review_decision_receipt import LEGACY_COMPLETENESS_SCHEMA
 from review_sensei.validation import DEFAULT_REVIEW_LIMITS, validate_repository_path
 
 from .errors import GitHubHTTPError, GitHubResponseTooLargeError
@@ -466,6 +467,14 @@ def exact_prior_thread_key(prior: PriorFinding, head_sha: str) -> str | None:
     )
 
 
+def _is_valid_legacy_completeness(decision: Mapping[str, Any], head_sha: str) -> bool:
+    return (
+        decision.get("schema_version") == LEGACY_COMPLETENESS_SCHEMA
+        and decision.get("primary_complete") is True
+        and decision.get("head_sha") == head_sha
+    )
+
+
 def exact_fixed_prior_threads(
     envelope: Mapping[str, Any], head_sha: str
 ) -> dict[str, Mapping[str, Any]]:
@@ -479,14 +488,20 @@ def exact_fixed_prior_threads(
         decision is None
         or (
             isinstance(decision, Mapping)
-            and decision.get("schema_version") in ("1.0", "1.1", "2.0")
+            and (
+                decision.get("schema_version") in ("1.0", "1.1", "2.0")
+                or _is_valid_legacy_completeness(decision, head_sha)
+            )
             and decision.get("status") == "complete"
         )
     )
     is_exact_partial = (
         status == "partial"
         and isinstance(decision, Mapping)
-        and decision.get("schema_version") in ("1.0", "1.1")
+        and (
+            decision.get("schema_version") in ("1.0", "1.1")
+            or _is_valid_legacy_completeness(decision, head_sha)
+        )
         and decision.get("status") == "incomplete"
     )
     if (

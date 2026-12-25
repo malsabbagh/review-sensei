@@ -4488,6 +4488,17 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
     parser.add_argument(
         "--affirmative-non-submission", action="store_true", default=False
     )
+    parser.add_argument("--delivery-integrity-contract", type=Path, default=None)
+    parser.add_argument("--delivery-integrity-repo-path", type=Path, default=None)
+    parser.add_argument("--delivery-integrity-claims", type=Path, default=None)
+    parser.add_argument("--delivery-integrity-ci-receipts", type=Path, default=None)
+    parser.add_argument("--delivery-integrity-qa-receipts", type=Path, default=None)
+    parser.add_argument("--delivery-integrity-pstack-receipts", type=Path, default=None)
+    parser.add_argument(
+        "--delivery-integrity-include-working-tree",
+        action="store_true",
+        default=False,
+    )
     options = parser.parse_args(list(argv))
 
     event_path = options.workflow_event_path
@@ -4746,6 +4757,71 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         else:
             cli_capabilities = ("review_publish", "check_publish", "thread_resolve")
 
+    di_contract: Mapping[str, Any] | None = None
+    di_claims: tuple[Mapping[str, Any], ...] = ()
+    di_ci_receipts: tuple[Mapping[str, Any], ...] = ()
+    di_qa_receipts: tuple[Mapping[str, Any], ...] = ()
+    di_pstack_receipts: tuple[Mapping[str, Any], ...] = ()
+
+    def _load_di_json(path: Path, *, expect_list: bool, flag: str) -> Any:
+        from review_sensei.review_decision_contract import strict_json
+        from review_sensei.validation import read_bounded_utf8
+
+        try:
+            raw_text = read_bounded_utf8(path, maximum=1_048_576)
+            parsed = strict_json(raw_text)
+        except (OSError, ValueError, ReviewInputError) as exc:
+            raise ReviewInputError(
+                f"invalid JSON for {flag}: {exc}",
+                diagnostic="v6_delivery_integrity_invalid_cli_input",
+            ) from exc
+        if expect_list:
+            if not isinstance(parsed, list) or not all(
+                isinstance(item, Mapping) for item in parsed
+            ):
+                raise ReviewInputError(
+                    f"{flag} must be a JSON array of objects",
+                    diagnostic="v6_delivery_integrity_invalid_cli_input",
+                )
+            return tuple(dict(item) for item in parsed)
+        if not isinstance(parsed, Mapping):
+            raise ReviewInputError(
+                f"{flag} must be a JSON object",
+                diagnostic="v6_delivery_integrity_invalid_cli_input",
+            )
+        return dict(parsed)
+
+    if options.delivery_integrity_contract is not None:
+        di_contract = _load_di_json(
+            options.delivery_integrity_contract,
+            expect_list=False,
+            flag="--delivery-integrity-contract",
+        )
+    if options.delivery_integrity_claims is not None:
+        di_claims = _load_di_json(
+            options.delivery_integrity_claims,
+            expect_list=True,
+            flag="--delivery-integrity-claims",
+        )
+    if options.delivery_integrity_ci_receipts is not None:
+        di_ci_receipts = _load_di_json(
+            options.delivery_integrity_ci_receipts,
+            expect_list=True,
+            flag="--delivery-integrity-ci-receipts",
+        )
+    if options.delivery_integrity_qa_receipts is not None:
+        di_qa_receipts = _load_di_json(
+            options.delivery_integrity_qa_receipts,
+            expect_list=True,
+            flag="--delivery-integrity-qa-receipts",
+        )
+    if options.delivery_integrity_pstack_receipts is not None:
+        di_pstack_receipts = _load_di_json(
+            options.delivery_integrity_pstack_receipts,
+            expect_list=True,
+            flag="--delivery-integrity-pstack-receipts",
+        )
+
     config = V6PilotRunConfig(
         owner=owner,
         repo=repo,
@@ -4778,6 +4854,13 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         model=options.model,
         provider_base_url=options.provider_base_url,
         allow_custom_endpoint=options.allow_custom_endpoint,
+        delivery_integrity_contract=di_contract,
+        delivery_integrity_repo_path=options.delivery_integrity_repo_path,
+        delivery_integrity_claims=di_claims,
+        delivery_integrity_ci_receipts=di_ci_receipts,
+        delivery_integrity_qa_receipts=di_qa_receipts,
+        delivery_integrity_pstack_receipts=di_pstack_receipts,
+        delivery_integrity_include_working_tree=options.delivery_integrity_include_working_tree,
     )
     if operation is not None:
         config = replace(

@@ -1349,3 +1349,198 @@ class CompleteReviewSharedFingerprintTests(unittest.TestCase):
             list(exact_fixed_prior_threads(valid_with_decision, _HEAD_B)),
             ["THREAD-EAD1DD"],
         )
+
+    def test_exact_fixed_prior_threads_accepts_bound_v12_and_rejects_unbound(
+        self,
+    ) -> None:
+        from unittest.mock import patch
+
+        from review_sensei_github.v6_fresh_analysis.batch_execution import (
+            _has_exact_prior_thread_fix_scope,
+        )
+
+        from review_sensei.coverage import CoverageManifest, FileCoverage, HunkCoverage
+        from review_sensei.models import ReviewResult
+
+        c1, c2 = _pr857_comments()
+        pf1 = _as_prior(c1, "THREAD-EAD1DD", head=OLD)
+        pf2 = _as_prior(c2, "THREAD-7E84B7", head=OLD)
+        ctx, result = _complete_case(
+            head_sha=_HEAD_B,
+            prior_head_sha=OLD,
+            priors=(pf1, pf2),
+            current_comments=(),
+            diff_text=_SHARED_DIFF,
+            changed_paths=(_USERS_PATH,),
+        )
+        ctx.service.provider = mock.Mock(
+            spec=["complete"],
+            complete=mock.Mock(
+                return_value=ProviderResponse(
+                    text=json.dumps(
+                        {
+                            "head_sha": _HEAD_B,
+                            "assessments": [
+                                {
+                                    "fingerprint": pf1.instance,
+                                    "status": "fixed",
+                                    "evidence_path": _USERS_PATH,
+                                    "evidence_excerpt": f" def lookup_user(user_id):\n{_LOOKUP_ADDED}",
+                                    "rationale": "Added validate_lookup_user authorization check in lookup_user.",
+                                    "current_claims": {},
+                                }
+                            ],
+                        }
+                    ),
+                    provider="test",
+                    model="reviewer",
+                )
+            ),
+        )
+        assessments, _ = verify_context_carried_forward_fixes(
+            ctx,
+            merged_result=result,
+            batch_results=(result,),
+            remaining_provider_calls=2,
+        )
+        payloads, _ = finalize_v6_fresh_analysis_result(
+            ctx, (result,), assessments, merged_result=result
+        )
+        base_env = payloads[0]
+        v12_complete = {
+            **base_env,
+            "coverage": {"fully_reviewed": True, "enumeration_complete": True},
+            "decision_pass": {
+                "schema_version": "1.2",
+                "status": "complete",
+                "primary_complete": True,
+                "head_sha": _HEAD_B,
+            },
+        }
+        self.assertEqual(
+            list(exact_fixed_prior_threads(v12_complete, _HEAD_B)),
+            ["THREAD-EAD1DD"],
+        )
+        v12_partial = {
+            **base_env,
+            "review_status": "partial",
+            "coverage": {"fully_reviewed": True, "enumeration_complete": True},
+            "decision_pass": {
+                "schema_version": "1.2",
+                "status": "incomplete",
+                "primary_complete": True,
+                "head_sha": _HEAD_B,
+            },
+        }
+        self.assertEqual(
+            list(exact_fixed_prior_threads(v12_partial, _HEAD_B)),
+            ["THREAD-EAD1DD"],
+        )
+        for label, bad_dp in (
+            (
+                "primary_incomplete",
+                {
+                    "schema_version": "1.2",
+                    "status": "incomplete",
+                    "primary_complete": False,
+                    "head_sha": _HEAD_B,
+                },
+            ),
+            (
+                "head_mismatch",
+                {
+                    "schema_version": "1.2",
+                    "status": "incomplete",
+                    "primary_complete": True,
+                    "head_sha": OLD,
+                },
+            ),
+            (
+                "complete_primary_incomplete",
+                {
+                    "schema_version": "1.2",
+                    "status": "complete",
+                    "primary_complete": False,
+                    "head_sha": _HEAD_B,
+                },
+            ),
+        ):
+            with self.subTest(case=label):
+                env = {
+                    **base_env,
+                    "review_status": (
+                        "complete" if bad_dp["status"] == "complete" else "partial"
+                    ),
+                    "coverage": {"fully_reviewed": True, "enumeration_complete": True},
+                    "decision_pass": bad_dp,
+                }
+                self.assertEqual(exact_fixed_prior_threads(env, _HEAD_B), {})
+
+        # Verify _has_exact_prior_thread_fix_scope accepts bound v1.2 partial.
+        cov = CoverageManifest(
+            files=(FileCoverage(path="app.py", outcome="reviewed"),),
+            hunks=(HunkCoverage(index=1, path="app.py", outcome="reviewed"),),
+            enumeration_complete=True,
+            enumerated_paths=("app.py",),
+        )
+        batch_ok = ReviewResult(
+            summary="ok",
+            comments=(),
+            model="m",
+            provider="p",
+            review_status="complete",
+            coverage=cov,
+        )
+        batch_obj = SimpleNamespace(primary_hunk_ids=("app.py#h1",))
+        scope_ctx = SimpleNamespace(
+            has_unsupported=False,
+            planned_batches=(batch_obj,),
+            inventory=({"path": "app.py", "disposition": "text"},),
+            all_expected_hunk_ids=("app.py#h1",),
+            sub_hunks_by_parent={},
+            head_sha=_HEAD_B,
+        )
+        for expect, dp in (
+            (
+                True,
+                {
+                    "schema_version": "1.2",
+                    "status": "incomplete",
+                    "primary_complete": True,
+                    "head_sha": _HEAD_B,
+                },
+            ),
+            (
+                False,
+                {
+                    "schema_version": "1.2",
+                    "status": "incomplete",
+                    "primary_complete": False,
+                    "head_sha": _HEAD_B,
+                },
+            ),
+            (
+                False,
+                {
+                    "schema_version": "1.2",
+                    "status": "incomplete",
+                    "primary_complete": True,
+                    "head_sha": OLD,
+                },
+            ),
+        ):
+            res = SimpleNamespace(
+                review_status="partial",
+                persistence_status=None,
+                coverage_only_partial=False,
+                coverage=cov,
+                decision_pass=dp,
+            )
+            with patch(
+                "review_sensei_github.v6_fresh_analysis.batch_execution.verify_expected_hunks_reviewed",
+                return_value=None,
+            ):
+                self.assertEqual(
+                    _has_exact_prior_thread_fix_scope(scope_ctx, res, (batch_ok,)),
+                    expect,
+                )
