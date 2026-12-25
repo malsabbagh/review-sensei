@@ -8625,21 +8625,98 @@ describe("v6 resumable Gate 2 reconciliation", () => {
     };
     expect(held.owner_comment_id).toBe(priorOwnerId);
     provider.prBindings.set(42, { ...provider.prBindings.get(42)!, head_sha: HEAD_SHA_2 });
-    const resolve = () => engine.handleResolveHold(env, {
+    const resolve = (anchorCommentId = priorOwnerId) => engine.handleResolveHold(env, {
       oidc_token: "oidc-run-2", slot_key: slotKey42, generation: 2,
-      resolution_kind: "enter_reconcile", anchor_comment_id: priorOwnerId,
+      resolution_kind: "enter_reconcile", anchor_comment_id: anchorCommentId,
     });
 
     for (const invalid of [
       { ...held, token_cleared: false },
       { ...held, reservation_id: second.body.reservation_id },
       { ...held, last_reason_code: "v6_lease_hold" as const },
+      { ...held, owner_comment_id: priorOwnerId + 10 },
+      { ...held, owner_head_sha: null },
     ]) {
       await store.putSlot(invalid);
       const refused = await resolve();
       expect(refused.status).toBe(409);
       expect((await store.getSlot(slotKey42))?.state).toBe("HOLD");
     }
+
+    const priorOwnerComment = provider.comments.get(priorOwnerId)!;
+    provider.comments.set(priorOwnerId, await buildLedgerComment(crypto, {
+      schema: "reviewsensei:v6:hold:v1",
+      record_id: "hold:instead-of-prior-owner",
+      slot_key: slotKey42,
+      generation: 1,
+      lease_epoch: 1,
+      operation_id: "op-continuity-prior",
+      pr_head_sha: HEAD_SHA_1,
+      reason_code: "v6_lease_slot_continuity_unproved",
+      missing_evidence: ["owner_marker"],
+      held_at: new Date(clock.now).toISOString(),
+      resolved_by_record_id: null,
+    }));
+    await store.putSlot(held);
+    expect((await resolve()).status).toBe(409);
+    expect((await store.getSlot(slotKey42))?.state).toBe("HOLD");
+    provider.comments.set(priorOwnerId, priorOwnerComment);
+
+    const currentOwnerId = 9942;
+    provider.comments.set(currentOwnerId, await buildLedgerComment(crypto, {
+      schema: "reviewsensei:v6:owner:v1",
+      record_id: "owner:op-continuity-ownerless:2:2",
+      slot_key: slotKey42,
+      generation: 2,
+      lease_epoch: 2,
+      reservation_id: second.body.reservation_id,
+      operation_id: "op-continuity-ownerless",
+      run_id: "10001",
+      run_attempt: 1,
+      pr_head_sha: HEAD_SHA_1,
+      workflow_sha: WORKFLOW_SHA,
+      acquired_at: new Date(clock.now).toISOString(),
+      expires_at: new Date(clock.now + 3_600_000).toISOString(),
+      coordinator_attestation_mac: second.body.coordinator_attestation_mac,
+    }));
+    const otherSlotKey = buildCanonicalSlotKey({
+      host: "github.com", appId: 12345, installationId: 67890,
+      baseRepoId: 987654321, pullRequest: 43,
+    });
+    const otherSlotOwnerId = 9943;
+    provider.comments.set(otherSlotOwnerId, await buildLedgerComment(crypto, {
+      schema: "reviewsensei:v6:owner:v1",
+      record_id: "owner:op-continuity-prior:1:other-slot",
+      slot_key: otherSlotKey,
+      generation: 1,
+      lease_epoch: 1,
+      reservation_id: first.body.reservation_id,
+      operation_id: "op-continuity-prior",
+      run_id: "10001",
+      run_attempt: 1,
+      pr_head_sha: HEAD_SHA_1,
+      workflow_sha: WORKFLOW_SHA,
+      acquired_at: new Date(clock.now).toISOString(),
+      expires_at: new Date(clock.now + 3_600_000).toISOString(),
+      coordinator_attestation_mac: await crypto.signOwnerAttestation({
+        version: 1,
+        slot_key: otherSlotKey,
+        generation: 1,
+        lease_epoch: 1,
+        reservation_id: first.body.reservation_id,
+        operation_id: "op-continuity-prior",
+        run_id: "10001",
+        run_attempt: 1,
+        pr_head_sha: HEAD_SHA_1,
+        workflow_sha: WORKFLOW_SHA,
+      }),
+    }));
+    for (const invalidOwnerId of [currentOwnerId, otherSlotOwnerId]) {
+      await store.putSlot({ ...held, owner_comment_id: invalidOwnerId });
+      expect((await resolve(invalidOwnerId)).status).toBe(409);
+      expect((await store.getSlot(slotKey42))?.state).toBe("HOLD");
+    }
+
     await store.putSlot(held);
     provider.prBindings.set(42, { ...provider.prBindings.get(42)!, head_sha: HEAD_SHA_1 });
     expect((await resolve()).status).toBe(409);
