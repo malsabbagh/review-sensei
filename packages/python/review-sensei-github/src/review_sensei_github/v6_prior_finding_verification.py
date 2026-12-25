@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from review_sensei.budgets import MAX_TOTAL_OUTPUT_BYTES, MIN_PROMPT_BYTES
+from review_sensei.context import finding_lifecycle_for_comment
 from review_sensei.diff import analyze_diff
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
 from review_sensei.human_assessment import finding_instance_fingerprint
@@ -514,6 +515,7 @@ def verify_carried_forward_prior_findings(
     if incremental_diff_covered_paths is not None:
         changed_paths_set.intersection_update(incremental_diff_covered_paths)
     exact_current: dict[str, Sequence[ReviewComment]] | None = None
+    exact_candidates: list[PriorFinding] = []
     if exact_partial_thread_fixes and merged_result.review_status == "partial":
         if incremental_diff_covered_paths is None or not _is_40_hex(prior_head_sha):
             return {}, 0
@@ -547,10 +549,15 @@ def verify_carried_forward_prior_findings(
             candidates.append(pf)
     else:
         counts = Counter(pf.fingerprint for pf in prior_findings)
+        current_fps = {
+            finding_lifecycle_for_comment(comment).fingerprint
+            for comment in merged_result.comments
+        }
         candidates = [
             pf
             for pf in prior_findings
             if counts[pf.fingerprint] == 1
+            and pf.fingerprint not in current_fps
             and not pf.needs_human
             and pf.path not in unsupported_paths
             and len(pf.body) <= _MAX_CANDIDATE_BODY_CHARS
@@ -559,6 +566,37 @@ def verify_carried_forward_prior_findings(
                 pf.path not in incremental_changed_paths or pf.path in changed_paths_set
             )
         ]
+        native_threads = Counter(pf.thread_id for pf in prior_findings)
+        instances = Counter(pf.instance for pf in prior_findings)
+        exact_map: dict[str, Sequence[ReviewComment]] = {}
+        for pf in prior_findings:
+            if counts[pf.fingerprint] == 1 and pf.fingerprint not in current_fps:
+                continue
+            if (
+                exact_prior_thread_key(pf, head_sha) is None
+                or native_threads[pf.thread_id] != 1
+                or instances[pf.instance] != 1
+                or pf.prior_head_sha == head_sha
+                or pf.path not in changed_paths_set
+                or len(pf.body.encode()) > _MAX_EXACT_CLAIM_BYTES
+            ):
+                continue
+            related = tuple(c for c in merged_result.comments if c.path == pf.path)
+            competing = {finding_instance_fingerprint(c): c for c in related}
+            if (
+                pf.instance in competing
+                or len(competing) != len(related)
+                or len(competing) > _MAX_EXACT_CURRENT_CLAIMS
+                or any(
+                    len(c.body.encode()) > _MAX_EXACT_CLAIM_BYTES
+                    for c in competing.values()
+                )
+            ):
+                continue
+            exact_map[pf.instance] = tuple(competing.values())
+            exact_candidates.append(pf)
+        if exact_candidates:
+            exact_current = exact_map
     deadline = (
         time.monotonic() + timeout_seconds if timeout_seconds is not None else None
     )
@@ -588,76 +626,94 @@ def verify_carried_forward_prior_findings(
             or (deadline is not None and time.monotonic() >= deadline)
         )
 
-    def admit(group: tuple[PriorFinding, ...]) -> tuple[_PriorBatch | None, str | None]:
-        if exhausted() or len(group) > MAX_VERIFICATION_CANDIDATES:
-            return None, "verification_budget"
-        batch = _plan_prior_batch(
-            head_sha=head_sha,
-            prior_head_sha=prior_head_sha,
-            candidates=group,
-            changed_paths_set=changed_paths_set,
-            incremental_diff_text=incremental_diff_text,
-            provider=provider,
-            model=model,
-            max_prompt_bytes=max_prompt_bytes,
-            max_response_bytes=max_response_bytes,
-            timeout_seconds=timeout_seconds,
-            exact_current=exact_current,
-            tracker=tracker,
-            total_input_limit=total_input_limit,
-            total_output_limit=total_output_limit,
-        )
-        return (
-            (batch, None) if batch is not None else (None, "verification_unavailable")
-        )
+    def _run_pass(
+        pass_candidates: Sequence[PriorFinding],
+        pass_exact_current: Mapping[str, Sequence[ReviewComment]] | None,
+    ) -> None:
+        if not pass_candidates:
+            return
 
-    for group, batch, _ in plan_atomic_batches(candidates, admit):
-        if exhausted():
-            break
-        if batch is None:
-            continue
-        request = batch.request
-        if deadline is not None:
-            timeout = deadline - time.monotonic()
-            if timeout <= 0:
-                break
-            request = replace(request, timeout_seconds=min(timeout, 3600.0))
-        try:
-            response = dispatch_primary(
-                provider,
-                request,
-                tracker,
-                plan=batch.plan,
-                max_total_input_bytes=total_input_limit,
-                max_total_output_bytes=total_output_limit,
-                require_wire=tracker.request_window_bytes is not None,
-            )
-        except (ReviewSenseiError, OSError, TimeoutError) as exc:
-            _LOGGER.warning(
-                "v6 carried-forward verification provider call failed (%s)",
-                type(exc).__name__,
-            )
-            continue
-        if deadline is not None and time.monotonic() >= deadline:
-            break
-        if not isinstance(response, ProviderResponse):
-            continue
-        assessments.update(
-            _validate_assessments(
-                response.text,
+        def admit(
+            group: tuple[PriorFinding, ...],
+        ) -> tuple[_PriorBatch | None, str | None]:
+            if exhausted() or len(group) > MAX_VERIFICATION_CANDIDATES:
+                return None, "verification_budget"
+            batch = _plan_prior_batch(
                 head_sha=head_sha,
-                candidates=[
-                    pf
-                    for pf in group
-                    if pf.path not in changed_paths_set or pf.path in batch.paths
-                ],
-                changed_paths=batch.paths,
-                normalized_file_diffs=batch.diffs,
-                max_response_bytes=request.max_response_bytes,
-                exact_current=exact_current,
-                added_rows=batch.added_rows,
+                prior_head_sha=prior_head_sha,
+                candidates=group,
+                changed_paths_set=changed_paths_set,
+                incremental_diff_text=incremental_diff_text,
+                provider=provider,
+                model=model,
+                max_prompt_bytes=max_prompt_bytes,
+                max_response_bytes=max_response_bytes,
+                timeout_seconds=timeout_seconds,
+                exact_current=pass_exact_current,
+                tracker=tracker,
+                total_input_limit=total_input_limit,
+                total_output_limit=total_output_limit,
             )
-        )
+            return (
+                (batch, None)
+                if batch is not None
+                else (None, "verification_unavailable")
+            )
+
+        for group, batch, _ in plan_atomic_batches(pass_candidates, admit):
+            if exhausted():
+                break
+            if batch is None:
+                continue
+            request = batch.request
+            if deadline is not None:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    break
+                request = replace(request, timeout_seconds=min(timeout, 3600.0))
+            try:
+                response = dispatch_primary(
+                    provider,
+                    request,
+                    tracker,
+                    plan=batch.plan,
+                    max_total_input_bytes=total_input_limit,
+                    max_total_output_bytes=total_output_limit,
+                    require_wire=tracker.request_window_bytes is not None,
+                )
+            except (ReviewSenseiError, OSError, TimeoutError) as exc:
+                _LOGGER.warning(
+                    "v6 carried-forward verification provider call failed (%s)",
+                    type(exc).__name__,
+                )
+                continue
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            if not isinstance(response, ProviderResponse):
+                continue
+            assessments.update(
+                _validate_assessments(
+                    response.text,
+                    head_sha=head_sha,
+                    candidates=[
+                        pf
+                        for pf in group
+                        if pf.path not in changed_paths_set or pf.path in batch.paths
+                    ],
+                    changed_paths=batch.paths,
+                    normalized_file_diffs=batch.diffs,
+                    max_response_bytes=request.max_response_bytes,
+                    exact_current=pass_exact_current,
+                    added_rows=batch.added_rows,
+                )
+            )
+
+    if exact_partial_thread_fixes and merged_result.review_status == "partial":
+        _run_pass(candidates, exact_current)
+    else:
+        _run_pass(candidates, None)
+        if exact_candidates and not exhausted():
+            _run_pass(exact_candidates, exact_current)
     return assessments, tracker.provider_calls - calls_before
 
 

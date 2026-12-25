@@ -32,6 +32,7 @@ from review_sensei_github.v6_finding_history import (
     PriorFindingResolution,
     _bound_incremental_diff_with_paths,
     _format_fallback_unified_diff,
+    exact_prior_thread_key,
     load_prior_finding_history,
     reconcile_prior_findings,
 )
@@ -42,6 +43,7 @@ from review_sensei_github.v6_fresh_analysis import (
     compute_trusted_policy_and_config_digests,
     finalize_v6_fresh_analysis_result,
     prepare_v6_fresh_analysis_context,
+    serialize_v6_finding,
 )
 from review_sensei_github.v6_prior_finding_verification import (
     MAX_VERIFICATION_RESPONSE_BYTES,
@@ -3169,3 +3171,172 @@ class V6PriorFindingVerificationTests(unittest.TestCase):
         self.assertEqual(calls_zero, 0)
         self.assertEqual(dp_zero.calls, 0)
         self.assertEqual(res_zero[prior_unique.fingerprint].status, "uncertain")
+
+    def test_assess_associations_preserves_and_contradicts_exact_thread_keys(
+        self,
+    ) -> None:
+        c1 = ReviewComment(
+            path="src/mod.py",
+            line=11,
+            body="lookup_user missing validate_lookup_user authorization check.",
+            blocking=True,
+        )
+        c2 = ReviewComment(
+            path="src/mod.py",
+            line=42,
+            body="export_report missing validate_export_report authorization check.",
+            blocking=True,
+        )
+        pf1 = replace(
+            PriorFinding.from_mapping(
+                serialize_v6_finding(c1), prior_head_sha=PRIOR_HEAD_SHA
+            ),
+            thread_id="PRRT_EAD1DD",
+        )
+        pf2 = replace(
+            PriorFinding.from_mapping(
+                serialize_v6_finding(c2), prior_head_sha=PRIOR_HEAD_SHA
+            ),
+            thread_id="PRRT_7E84B7",
+        )
+        self.assertEqual(pf1.fingerprint, pf2.fingerprint)
+        exact_key = exact_prior_thread_key(pf1, HEAD_A)
+        assert exact_key is not None
+        exact_fix = PriorFindingResolution(
+            pf1.fingerprint,
+            HEAD_A,
+            "fixed",
+            "Added validate_lookup_user before load_user in lookup_user.",
+            "src/mod.py",
+            "+    validate_lookup_user(user_id)",
+        )
+        current_diff = (
+            "diff --git a/src/mod.py b/src/mod.py\n"
+            "index 1..2 100644\n--- a/src/mod.py\n+++ b/src/mod.py\n"
+            "@@ -41,1 +41,2 @@\n"
+            " def export_report(report_id):\n"
+            "+    return build_report_unchecked(report_id)\n"
+        )
+        merged = ReviewResult(
+            summary="One remaining",
+            comments=(c2,),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="complete",
+        )
+
+        def _make_ctx(
+            priors: tuple[PriorFinding, ...],
+            decision_provider: _StubDecisionProvider | None,
+        ) -> V6FreshAnalysisContext:
+            cfg = (
+                DecisionConfiguration(
+                    enabled=True,
+                    provider="ollama",
+                    model="decision-model",
+                    max_calls=4,
+                )
+                if decision_provider is not None
+                else None
+            )
+            svc = SimpleNamespace(
+                provider=None,
+                decision_configuration=cfg,
+                decision_provider=decision_provider,
+                budget=ResourceBudget(max_provider_calls=4, timeout_ms=30_000),
+            )
+            return V6FreshAnalysisContext(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                pr_title=None,
+                base_sha=BASE_SHA,
+                merge_base_sha=BASE_SHA,
+                head_sha=HEAD_A,
+                inventory_sha256=canonical_sha256(["src/mod.py"]),
+                inventory=({"path": "src/mod.py", "disposition": "text"},),
+                non_text_changes=(),
+                policy_digest="a" * 64,
+                configuration_digest="b" * 64,
+                max_provider_calls=4,
+                planned_batches=(
+                    V6PlannedBatch(
+                        "b0",
+                        current_diff,
+                        "c" * 64,
+                        100,
+                        ("src/mod.py",),
+                        ("h0",),
+                        ("h0",),
+                    ),
+                ),
+                all_expected_hunk_ids=("h0",),
+                sub_hunks_by_parent={"h0": ("h0",)},
+                combined_diff_sha256="d" * 64,
+                provider_name="openai-compatible",
+                model_name="gpt-4o-mini",
+                service=svc,
+                repository_id=OW_REPO_ID,
+                prior_head_sha=PRIOR_HEAD_SHA,
+                prior_findings=priors,
+            )
+
+        class _StubDecisionProvider:
+            name = "ollama"
+            model = "decision-model"
+
+            def __init__(self, choice_fn: Any) -> None:
+                self._choice_fn = choice_fn
+                self.calls = 0
+
+            def evaluate(
+                self, request: ReviewDecisionRequest, execution: Any
+            ) -> ReviewDecisionResponse:
+                self.calls += 1
+                execution.calls += 1
+                answers = tuple(
+                    ReviewDecisionAnswer(q.name, self._choice_fn(q, request))
+                    for q in request.questions
+                )
+                return ReviewDecisionResponse(
+                    request_sha256=request.digest(),
+                    provider=request.provider,
+                    requested_model=request.model,
+                    actual_model=request.model,
+                    answers=answers,
+                )
+
+        # Disabled Decision API still preserves exact verified thread entries.
+        res_off, calls_off = assess_associations(
+            _make_ctx((pf1, pf2), None),
+            merged,
+            {exact_key: exact_fix},
+            remaining_calls=4,
+            timeout_seconds=10.0,
+        )
+        self.assertEqual(calls_off, 0)
+        self.assertEqual(res_off[exact_key], exact_fix)
+
+        # Unique prior colliding with current coarse fp: distinct preserves exact fix.
+        dp_distinct = _StubDecisionProvider(lambda q, req: "distinct_operations")
+        res_distinct, _ = assess_associations(
+            _make_ctx((pf1,), dp_distinct),
+            merged,
+            {exact_key: exact_fix},
+            remaining_calls=4,
+            timeout_seconds=10.0,
+        )
+        self.assertEqual(res_distinct[exact_key], exact_fix)
+
+        # Contradicting Decision API answer drops the exact fix (fail-closed).
+        dp_same = _StubDecisionProvider(
+            lambda q, req: next(opt for opt in q.choices if opt.startswith("same_at_"))
+        )
+        res_same, _ = assess_associations(
+            _make_ctx((pf1,), dp_same),
+            merged,
+            {exact_key: exact_fix},
+            remaining_calls=4,
+            timeout_seconds=10.0,
+        )
+        self.assertNotIn(exact_key, res_same)

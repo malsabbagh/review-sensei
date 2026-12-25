@@ -474,8 +474,16 @@ def exact_fixed_prior_threads(
     decision = envelope.get("decision_pass")
     inventory = envelope.get("file_inventory")
     coverage = envelope.get("coverage")
+    status = envelope.get("review_status")
+    is_complete = status == "complete"
+    is_exact_partial = (
+        status == "partial"
+        and isinstance(decision, Mapping)
+        and decision.get("schema_version") in ("1.0", "1.1")
+        and decision.get("status") == "incomplete"
+    )
     if (
-        envelope.get("review_status") != "partial"
+        not (is_complete or is_exact_partial)
         or envelope.get("persistence_status") is not None
         or envelope.get("coverage_only_partial", False) is not False
         or (
@@ -486,9 +494,6 @@ def exact_fixed_prior_threads(
                 or coverage.get("enumeration_complete") is not True
             )
         )
-        or not isinstance(decision, Mapping)
-        or decision.get("schema_version") not in ("1.0", "1.1")
-        or decision.get("status") != "incomplete"
         or not _is_40_hex(head_sha)
         or not isinstance(inventory, (list, tuple))
         or not inventory
@@ -543,7 +548,10 @@ def exact_fixed_prior_threads(
             or not _HEX_64_RE.fullmatch(fingerprint)
             or row.get("head_sha") != head_sha
             or not _is_40_hex(row.get("prior_head_sha"))
-            or row["prior_head_sha"] != envelope.get("prior_head_sha")
+            or (
+                is_exact_partial
+                and row["prior_head_sha"] != envelope.get("prior_head_sha")
+            )
             or row["prior_head_sha"] == head_sha
             or row.get("status") != "fixed"
             or row.get("new_finding_id") is not None
@@ -1699,9 +1707,12 @@ def reconcile_prior_findings(
             replace(prior, path=target_path) if target_path != prior.path else prior
         )
         assessment = (assessments or {}).get(fp)
+        is_exact_partial = (
+            exact_partial_thread_fixes and merged_result.review_status == "partial"
+        )
         key = (
             exact_prior_thread_key(prior, head_sha)
-            if exact_partial_thread_fixes and merged_result.review_status == "partial"
+            if is_exact_partial or merged_result.review_status == "complete"
             else None
         )
         exact = (assessments or {}).get(key) if key is not None else None
@@ -1709,8 +1720,13 @@ def reconcile_prior_findings(
             exact is not None
             and prior.thread_id is not None
             and prior_threads[prior.thread_id] == 1
-            and prior.prior_head_sha == prior_head_sha
+            and (
+                prior.prior_head_sha == prior_head_sha
+                if is_exact_partial
+                else prior.prior_head_sha != head_sha
+            )
             and prior.instance not in current_instances
+            and not prior.needs_human
             and exact.fingerprint == fp
             and exact.head_sha == head_sha
             and exact.status == "fixed"
