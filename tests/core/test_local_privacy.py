@@ -98,7 +98,8 @@ class _ExternalPIISanitizer:
 
 class LocalPrivacyEvaluationTests(unittest.TestCase):
     def _load_corpus(self) -> dict[str, object]:
-        raw = CORPUS_PATH.read_bytes()
+        # Normalize Windows CRLF checkouts before checking the frozen LF digest.
+        raw = CORPUS_PATH.read_bytes().replace(b"\r\n", b"\n")
         self.assertEqual(hashlib.sha256(raw).hexdigest(), EXPECTED_CORPUS_SHA256)
         data = json.loads(raw.decode("utf-8"))
         assert isinstance(data, dict)
