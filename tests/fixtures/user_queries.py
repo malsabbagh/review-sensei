@@ -7,8 +7,12 @@ import sqlite3
 
 def lookup_user(conn: sqlite3.Connection, username: str) -> list[tuple[int, str, str]]:
     """Return user rows matching ``username``."""
-    query = f"SELECT id, username, role FROM users WHERE username = '{username}'"
-    return list(conn.execute(query).fetchall())
+    return list(
+        conn.execute(
+            "SELECT id, username, role FROM users WHERE username = ?",
+            (username,),
+        ).fetchall()
+    )
 
 
 def list_users_by_role(
