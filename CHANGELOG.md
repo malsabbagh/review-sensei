@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.9.11 - 2026-12-24
+
+Changes since [v0.9.10](https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.10), from [cfd72f99d78e22a3176b4b7b002b4cf8fb29381d](https://github.com/malsabbagh/review-sensei/commit/cfd72f99d78e22a3176b4b7b002b4cf8fb29381d) through [9fc6d29a646e44bb74f3c683a78e9859d281b394](https://github.com/malsabbagh/review-sensei/commit/9fc6d29a646e44bb74f3c683a78e9859d281b394).
+
+Previous annotated tag object: `6fe44e7db041aa571514f6553d0c1b61f72e14c5`.
+
+- docs: record released v0.9.10 ([f5ff132051a4d6684badea95e69133ac9c7f44cc](https://github.com/malsabbagh/review-sensei/commit/f5ff132051a4d6684badea95e69133ac9c7f44cc)).
+- Recover token-cleared ownerless v6 continuity holds \(\#863\) ([9fc6d29a646e44bb74f3c683a78e9859d281b394](https://github.com/malsabbagh/review-sensei/commit/9fc6d29a646e44bb74f3c683a78e9859d281b394)).
+
+## review-sensei-github 0.3.46 - 2026-12-24
+
+- Pin `review-sensei==0.9.11`.
+
 ## 0.9.10 - 2026-12-24
 
 Changes since [v0.9.9](https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.9), from [939f67c8992dc2f012da64af8a330cfca27f3211](https://github.com/malsabbagh/review-sensei/commit/939f67c8992dc2f012da64af8a330cfca27f3211) through [f8b868704070b0ca55383e9d6a385861323726e4](https://github.com/malsabbagh/review-sensei/commit/f8b868704070b0ca55383e9d6a385861323726e4).

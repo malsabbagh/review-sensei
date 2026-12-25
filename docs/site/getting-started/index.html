@@ -165,7 +165,7 @@ ul.checks strong,ol.steps strong{color:#ece8de}
 <main id="main" tabindex="-1">
 <section class="hero">
   <div class="container">
-    <div class="eyebrow"><span class="dot"></span> <!-- release-installation:release-heading:start -->Release 0.9.10<!-- release-installation:release-heading:end --> · Read-only first</div>
+    <div class="eyebrow"><span class="dot"></span> <!-- release-installation:release-heading:start -->Release 0.9.11<!-- release-installation:release-heading:end --> · Read-only first</div>
     <h1>Get to your first review without guessing where code runs.</h1>
     <p class="lede">
       ReviewSensei separates <strong>analysis</strong> from <strong>publication</strong>. Start read-only in GitHub Actions summaries with the <code>@v6-stable</code> App, or run a zero-write local CLI review in 60 seconds.
@@ -286,9 +286,9 @@ github:
 
         <h4>Quickstart with npx (Node.js 22+)</h4>
         <div class="command-wrap">
-          <pre class="command" id="cmd-cli-npm"><!--email_off--><!-- release-installation:cli-npm:start -->npx --yes @reviewsensei/cli@0.9.10 prepare-diff --repository . --base-ref main --head-ref HEAD --output pr.patch
-npx --yes @reviewsensei/cli@0.9.10 plan --diff pr.patch --json
-npx --yes @reviewsensei/cli@0.9.10 --diff pr.patch --format json --output review.json<!-- release-installation:cli-npm:end --><!--/email_off--></pre>
+          <pre class="command" id="cmd-cli-npm"><!--email_off--><!-- release-installation:cli-npm:start -->npx --yes @reviewsensei/cli@0.9.11 prepare-diff --repository . --base-ref main --head-ref HEAD --output pr.patch
+npx --yes @reviewsensei/cli@0.9.11 plan --diff pr.patch --json
+npx --yes @reviewsensei/cli@0.9.11 --diff pr.patch --format json --output review.json<!-- release-installation:cli-npm:end --><!--/email_off--></pre>
           <button class="copy" type="button" hidden data-copy="cmd-cli-npm" aria-label="Copy npm launcher commands">Copy</button>
         </div>
 
@@ -296,7 +296,7 @@ npx --yes @reviewsensei/cli@0.9.10 --diff pr.patch --format json --output review
         <div class="command-wrap">
           <pre class="command" id="cmd-cli-pip">python3 -m venv .venv
 source .venv/bin/activate
-<!-- release-installation:cli-pip:start -->python -m pip install review-sensei==0.9.10<!-- release-installation:cli-pip:end -->
+<!-- release-installation:cli-pip:start -->python -m pip install review-sensei==0.9.11<!-- release-installation:cli-pip:end -->
 review-sensei --version</pre>
           <button class="copy" type="button" hidden data-copy="cmd-cli-pip" aria-label="Copy pip install commands">Copy</button>
         </div>
@@ -403,7 +403,7 @@ review-sensei plan --diff pr.patch --json</pre>
         <p>HTTP 403 <code>FORBIDDEN</code> without quota signals is a permission boundary mismatch. Compare workflow reader vs. App writer installation scope against the <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/installation.md">installation guide</a> without broadening fork permissions.</p>
       </section>
       <section id="review-cli"><h4>Local command or native platform package not found</h4>
-        <p>Check <code>review-sensei --version</code> in your active Python environment, or use the <a href="#cmd-cli-pip">pinned Python instructions</a>. For <code><!--email_off--><!-- release-installation:fallback-cli:start -->@reviewsensei/cli@0.9.10<!-- release-installation:fallback-cli:end --><!--/email_off--></code>, match the <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/installation.md#from-npm-launcher">native platform, architecture, and launcher versions</a>.</p>
+        <p>Check <code>review-sensei --version</code> in your active Python environment, or use the <a href="#cmd-cli-pip">pinned Python instructions</a>. For <code><!--email_off--><!-- release-installation:fallback-cli:start -->@reviewsensei/cli@0.9.11<!-- release-installation:fallback-cli:end --><!--/email_off--></code>, match the <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/installation.md#from-npm-launcher">native platform, architecture, and launcher versions</a>.</p>
       </section>
       <p id="review-cleanup"><strong>Stopping after the test?</strong> Follow the cleanup for <a href="#cleanup-app">the App</a> or <a href="#cleanup-cli">the local CLI</a>. Removing an integration stops future runs; it does not erase earlier PR records, completed runs, or provider records.</p>
     </article>
@@ -420,7 +420,7 @@ review-sensei plan --diff pr.patch --json</pre>
       <article class="link-card"><h3>Security &amp; guarantees</h3><p>Layered verification contracts and trust boundaries.</p><a href="/security/">Security &amp; data flow →</a></article>
       <article class="link-card"><h3>Providers</h3><p>Local/cloud Ollama, OpenRouter, Gemini (CLI), and OpenAI-compatible presets.</p><a href="/providers/">Provider matrix →</a></article>
       <article class="link-card"><h3>Operator runbook</h3><p>Legacy <code>@v5</code>, receipt-gated V6 rollouts, opt-in <code>@v6</code> dev fixes, and session diagnostics.</p><a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/operations-and-migration.md">Operations &amp; migration →</a></article>
-      <article class="link-card"><h3>Release info</h3><p><!-- release-installation:release-info:start -->Release 0.9.10<!-- release-installation:release-info:end --> release notes.</p><a href="https://github.com/malsabbagh/review-sensei/releases">Releases →</a></article>
+      <article class="link-card"><h3>Release info</h3><p><!-- release-installation:release-info:start -->Release 0.9.11<!-- release-installation:release-info:end --> release notes.</p><a href="https://github.com/malsabbagh/review-sensei/releases">Releases →</a></article>
       <article class="link-card"><h3>Installation guide</h3><p>Full configuration, runner, and source build details.</p><a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/installation.md">Canonical install docs →</a></article>
       <article class="link-card"><h3>Data handling</h3><p>What leaves your repository and retention limits.</p><a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/data-handling.md">Data handling →</a></article>
     </div>
