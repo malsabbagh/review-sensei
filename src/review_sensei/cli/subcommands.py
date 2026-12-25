@@ -868,7 +868,18 @@ def _run_assess_delivery_command(arguments: list[str]) -> int:
             return 1
         return 2
     except (OSError, ValueError, TypeError, ReviewSenseiError) as exc:
-        _print_offline_error(exc)
+        if args.format == "json":
+            from ..delivery_integrity import _safe_token
+
+            sys.stderr.write(
+                json.dumps(
+                    {"ok": False, "error": _safe_token(str(exc), max_len=256)},
+                    sort_keys=True,
+                )
+                + "\n"
+            )
+        else:
+            _print_offline_error(exc)
         return 2
 
 

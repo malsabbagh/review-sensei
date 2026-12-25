@@ -261,7 +261,7 @@ class V6DeliveryIntegrityTests(unittest.TestCase):
             def _publish(_assessment: dict[str, Any]) -> dict[str, Any]:
                 nonlocal pub_calls
                 pub_calls += 1
-                return {"review_id": "v6-rev-once", "check_run_id": 4242}
+                return {"review_id": "v6-rev-1", "check_run_id": 9001}
 
             with patch(
                 "review_sensei_github.v6_delivery_integrity.assess_delivery_integrity",
@@ -326,4 +326,53 @@ class V6DeliveryIntegrityTests(unittest.TestCase):
             self.assertTrue(after_pub["replayed"])
             self.assertFalse(after_pub["published"])
             self.assertEqual(pub_calls, 1)
-            self.assertEqual(after_pub["publication"]["review_id"], "v6-rev-once")
+            self.assertEqual(after_pub["publication"]["review_id"], "v6-rev-1")
+
+    def test_forged_inventory_rejected_with_and_without_repo_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base_sha, head_sha = _make_repo(Path(tmp))
+            inv = build_git_diff_tree_inventory(
+                repo, base_sha=base_sha, head_sha=head_sha
+            )
+            contract = _contract_for(inv)
+
+            # Tampered inventory_sha256 rejected even without repo_path.
+            tampered_sha = dict(inv)
+            tampered_sha["diff_sha256"] = "0" * 64
+            with self.assertRaises(ReviewInputError):
+                run_v6_delivery_integrity(
+                    repository="acme/titles",
+                    pr_number=10,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    repo_path=None,
+                    inventory=tampered_sha,
+                    contract=contract,
+                )
+
+            # Forged inventory with recomputed self-consistent digest rejected when repo_path is given.
+            import hashlib
+            import json
+
+            forged = dict(inv)
+            forged["head_tree_sha"] = "e" * 40
+            body = {k: v for k, v in forged.items() if k != "inventory_sha256"}
+            forged["inventory_sha256"] = hashlib.sha256(
+                json.dumps(
+                    body,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                ).encode("utf-8")
+            ).hexdigest()
+            with self.assertRaises(ReviewInputError):
+                run_v6_delivery_integrity(
+                    repository="acme/titles",
+                    pr_number=10,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    repo_path=repo,
+                    inventory=forged,
+                    contract=contract,
+                )

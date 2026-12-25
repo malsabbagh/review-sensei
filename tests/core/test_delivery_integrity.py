@@ -882,10 +882,11 @@ class DeliveryIntegrityControlsTests(unittest.TestCase):
             )
             bundle = _make_qa_bundle(inv)
             export_doc = dict(bundle["export_doc"])
-            # Inject a fake self-reported export_sha256 matching wrong expectation.
+            # Without raw_export_sha256, expected_export_sha256 must hold as unknown
+            # (never fall back to self-reported field or re-serialized canonical JSON).
             fake_sha = "f" * 64
             export_doc["export_sha256"] = fake_sha
-            rejected_self_reported = verify_qa_verify_export_receipt(
+            unknown_without_raw = verify_qa_verify_export_receipt(
                 export_doc,
                 report_doc=bundle["report_doc"],
                 build_receipt=bundle["build_receipt"],
@@ -895,20 +896,35 @@ class DeliveryIntegrityControlsTests(unittest.TestCase):
                 expected_tree_sha=inv["head_tree_sha"],
                 expected_diff_sha256=inv["diff_sha256"],
             )
-            self.assertEqual(rejected_self_reported["status"], "contradicted")
+            self.assertEqual(unknown_without_raw["status"], "unknown")
 
-            canonical_sha = _canonical_sha256(bundle["export_doc"])
-            accepted_canonical = verify_qa_verify_export_receipt(
-                bundle["export_doc"],
+            raw_bytes = json.dumps(export_doc).encode("utf-8")
+            raw_sha = hashlib.sha256(raw_bytes).hexdigest()
+            rejected_self_reported = verify_qa_verify_export_receipt(
+                export_doc,
                 report_doc=bundle["report_doc"],
                 build_receipt=bundle["build_receipt"],
-                expected_export_sha256=canonical_sha,
+                expected_export_sha256=fake_sha,
+                raw_export_sha256=raw_sha,
                 expected_head_sha=inv["head_sha"],
                 expected_base_sha=inv["base_sha"],
                 expected_tree_sha=inv["head_tree_sha"],
                 expected_diff_sha256=inv["diff_sha256"],
             )
-            self.assertEqual(accepted_canonical["status"], "supported")
+            self.assertEqual(rejected_self_reported["status"], "contradicted")
+
+            accepted_raw = verify_qa_verify_export_receipt(
+                export_doc,
+                report_doc=bundle["report_doc"],
+                build_receipt=bundle["build_receipt"],
+                expected_export_sha256=raw_sha,
+                raw_export_sha256=raw_sha,
+                expected_head_sha=inv["head_sha"],
+                expected_base_sha=inv["base_sha"],
+                expected_tree_sha=inv["head_tree_sha"],
+                expected_diff_sha256=inv["diff_sha256"],
+            )
+            self.assertEqual(accepted_raw["status"], "supported")
 
             review_doc = _make_review_receipt(inv)
             expected_dec = review_doc["verification"]["decisions_sha256"]
@@ -1034,3 +1050,67 @@ class DeliveryIntegrityControlsTests(unittest.TestCase):
                 ]
             )
             self.assertEqual(rc_oversized, 2)
+
+    def test_21_tampered_inventory_rejected_and_replay_requires_pub_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base_sha, head_sha = _init_title_repo(Path(tmp))
+            inv = build_git_diff_tree_inventory(
+                repo, base_sha=base_sha, head_sha=head_sha
+            )
+            contract = _make_contract(inv)
+
+            for field, bad_value in (
+                ("merge_base_sha", "f" * 40),
+                ("head_tree_sha", "e" * 40),
+                ("diff_sha256", "d" * 64),
+                ("entries", []),
+            ):
+                with self.subTest(field=field):
+                    tampered = dict(inv)
+                    tampered[field] = bad_value
+                    with self.assertRaises(ReviewInputError):
+                        assess_delivery_integrity(
+                            contract=contract,
+                            inventory=tampered,
+                            ci_receipts=[_make_ci(inv)],
+                            qa_receipts=[_make_qa_bundle(inv)],
+                            review_receipt=_make_review_receipt(inv),
+                        )
+
+            # Even with recomputed inventory_sha256, mismatched merge_base_sha fails closed.
+            forged = dict(inv)
+            forged["merge_base_sha"] = "f" * 40
+            body = {k: v for k, v in forged.items() if k != "inventory_sha256"}
+            forged["inventory_sha256"] = _canonical_sha256(body)
+            with self.assertRaises(ReviewInputError):
+                assess_delivery_integrity(
+                    contract=contract,
+                    inventory=forged,
+                    ci_receipts=[_make_ci(inv)],
+                    qa_receipts=[_make_qa_bundle(inv)],
+                    review_receipt=_make_review_receipt(inv),
+                )
+
+            # Replay must reject missing/null publication IDs instead of falling back.
+            assessment = assess_delivery_integrity(
+                contract=contract,
+                inventory=inv,
+                ci_receipts=[_make_ci(inv)],
+                qa_receipts=[_make_qa_bundle(inv)],
+                review_receipt=_make_review_receipt(inv),
+            )
+            receipt = build_delivery_integrity_receipt(
+                assessment, operation_id="op-21", attempt_id="attempt-1"
+            )
+            with self.assertRaises(ReviewInputError):
+                replay_delivery_integrity_assessment(
+                    assessment,
+                    receipt,
+                    expected_head_sha=head_sha,
+                    prior_publication={
+                        "head_sha": head_sha,
+                        "assessment_sha256": assessment["subject"]["assessment_sha256"],
+                        "review_id": None,
+                        "check_run_id": 555,
+                    },
+                )

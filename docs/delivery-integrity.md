@@ -112,6 +112,11 @@ execution code.
 
 ## Honest Limitations
 
+> **Authentication prerequisite:** `approval_eligible: true` is contingent on
+> out-of-band authentication of caller-supplied `review_receipt`, `qa_export`,
+> `build_receipt`, and `ci_receipt` inputs (consistent with ADR 0152).
+> Caller-supplied inventories without Git recomputation are not Git-reverified.
+
 Delivery-integrity assessment verifies declared contract scope, exact Git
 diff-tree transitions, explicit claim consistency, and exact-subject receipt
 bindings. It cannot claim total detection of semantic defects, undeclared

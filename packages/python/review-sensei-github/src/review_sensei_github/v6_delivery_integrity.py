@@ -140,6 +140,31 @@ class V6DeliveryIntegrityCoordinator:
                 head_sha=head_sha,
                 include_working_tree=include_working_tree,
             )
+        elif repo_path is not None:
+            recomputed = build_git_diff_tree_inventory(
+                repo_path,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                include_working_tree=bool(
+                    include_working_tree or inventory.get("working_tree_observed")
+                ),
+            )
+            for field in (
+                "base_sha",
+                "merge_base_sha",
+                "head_sha",
+                "head_tree_sha",
+                "diff_sha256",
+                "entries",
+                "uncommitted_entries",
+                "working_tree_observed",
+                "inventory_sha256",
+            ):
+                if inventory.get(field) != recomputed.get(field):
+                    raise ReviewInputError(
+                        f"supplied inventory field {field!r} does not match recomputed Git diff-tree inventory"
+                    )
+            resolved_inventory = recomputed
         else:
             resolved_inventory = inventory
 
@@ -216,6 +241,10 @@ class V6DeliveryIntegrityCoordinator:
         existing_pub = self._publications.get(key)
         existing_receipt = self._receipts[key]
         if existing_pub is not None:
+            if existing_pub.get("head_sha") != head_sha:
+                raise ReviewInputError(
+                    "cached publication head_sha does not match requested head_sha"
+                )
             replay_info = replay_delivery_integrity_assessment(
                 assessment,
                 existing_receipt,

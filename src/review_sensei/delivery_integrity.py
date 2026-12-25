@@ -15,6 +15,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
+import os
 import re
 import subprocess
 from collections.abc import Iterable, Mapping, Sequence
@@ -75,7 +76,7 @@ _CI_PENDING_STATUSES = frozenset(
 DEFAULT_LIMITATIONS: tuple[str, ...] = (
     "Deterministic delivery-integrity assessment verifies declared contract scope, exact Git diff-tree transitions, explicit claim consistency, and exact-subject receipt bindings.",
     "It cannot prove total detection of semantic bugs, undeclared requirements, or external effects outside the declared contract and observed receipts.",
-    "Caller-supplied sensei.review/1.0, sensei.qa/2.0, and sensei.code.build-receipt/1.0 JSON documents must be authenticated out of band by the caller (consistent with ADR 0152).",
+    "approval_eligible is contingent on out-of-band authentication of caller-supplied review_receipt, qa_export, build_receipt, and ci_receipt inputs (consistent with ADR 0152). Caller-supplied inventories without Git recomputation are not Git-reverified.",
 )
 
 
@@ -138,16 +139,25 @@ def _worst_status(statuses: Iterable[str]) -> str:
 
 def _run_git(repo_path: Path, args: Sequence[str], *, label: str) -> bytes:
     command = ["git", "-C", str(repo_path), *args]
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_ASKPASS"] = ""
+    env.pop("GIT_EXTERNAL_DIFF", None)
     try:
         completed = subprocess.run(
             command,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             check=False,
+            env=env,
         )
     except OSError as exc:
-        raise ReviewInputError(f"git command failed for {label}: {exc}") from exc
+        raise ReviewInputError(
+            f"git command failed for {label}: {_safe_token(str(exc), max_len=256)}"
+        ) from exc
     if completed.returncode != 0:
-        detail = completed.stderr.decode("utf-8", errors="replace").strip()
+        raw_detail = completed.stderr.decode("utf-8", errors="replace").strip()
+        detail = _safe_token(raw_detail, max_len=256)
         raise ReviewInputError(
             f"git command failed for {label} (exit {completed.returncode}): {detail}"
         )
@@ -666,13 +676,19 @@ def verify_qa_verify_export_receipt(
                 "contradicted",
                 "Expected QA export sha256 is not a valid 64-char hex digest.",
             )
-        # Never trust a self-reported export_sha256 field inside export_doc.
-        observed_export_digest = (
-            raw_export_sha256
-            if raw_export_sha256 is not None
-            else _canonical_sha256(export_doc)
-        )
-        if observed_export_digest != expected_export_sha256:
+        # Never trust a self-reported export_sha256 field or re-serialized JSON
+        # digest when raw export file bytes were not supplied.
+        if raw_export_sha256 is None:
+            return _result(
+                "unknown",
+                "Raw QA export byte digest is required to verify expected_export_sha256.",
+            )
+        if not _is_hex64(raw_export_sha256):
+            return _result(
+                "contradicted",
+                "Observed raw QA export sha256 is not a valid 64-char hex digest.",
+            )
+        if raw_export_sha256 != expected_export_sha256:
             return _result(
                 "contradicted",
                 "QA export digest does not match expected_export_sha256.",
@@ -1124,6 +1140,13 @@ def assess_delivery_integrity(
     validate_public_document(dict(contract), INTEGRITY_INPUT_SCHEMA_NAME)
     validate_public_document(dict(inventory), DIFF_TREE_INVENTORY_SCHEMA_NAME)
 
+    inventory_body = {k: v for k, v in inventory.items() if k != "inventory_sha256"}
+    expected_inventory_sha = _canonical_sha256(inventory_body)
+    if inventory["inventory_sha256"] != expected_inventory_sha:
+        raise ReviewInputError(
+            "inventory_sha256 does not match canonical inventory body digest"
+        )
+
     for id_list_key, id_field, label in (
         ("requirements", "requirement_id", "requirement_id"),
         ("non_goals", "non_goal_id", "non_goal_id"),
@@ -1167,6 +1190,7 @@ def assess_delivery_integrity(
         evidence_refs: Sequence[str],
         summary: str,
     ) -> None:
+        dedup_refs = list(dict.fromkeys(evidence_refs))
         fid_digest = _canonical_sha256(
             {
                 "category": category,
@@ -1174,6 +1198,7 @@ def assess_delivery_integrity(
                 "path": path,
                 "change_kind": change_kind,
                 "requirement_id": requirement_id,
+                "evidence_refs": sorted(dedup_refs),
                 "summary": summary,
             }
         )[:16]
@@ -1187,7 +1212,7 @@ def assess_delivery_integrity(
                 "path": path,
                 "change_kind": change_kind,
                 "requirement_id": requirement_id,
-                "evidence_refs": list(dict.fromkeys(evidence_refs)),
+                "evidence_refs": dedup_refs,
                 "summary": summary,
             }
         )
@@ -1595,7 +1620,6 @@ def assess_delivery_integrity(
     # 4. Requirements evaluation.
     evaluated_requirements: list[dict[str, Any]] = []
     req_by_id: dict[str, dict[str, Any]] = {}
-    allow_delete_only = allowed_kinds == {"D"}
 
     for req in contract["requirements"]:
         req_id = req["requirement_id"]
@@ -1608,12 +1632,7 @@ def assess_delivery_integrity(
         reasons: list[str] = []
 
         for pattern in req_paths:
-            pool = (
-                [p for e in inventory["entries"] for p in _entry_paths(e)]
-                if allow_delete_only
-                else active_changed_paths
-            )
-            hits = [p for p in pool if _path_matches(p, pattern)]
+            hits = [p for p in in_scope_paths if _path_matches(p, pattern)]
             if hits:
                 for h in hits:
                     if h not in matched_diff_paths:
@@ -1815,9 +1834,9 @@ def assess_delivery_integrity(
     )
     has_changes_requested = any(
         f["classification"] in {"contradicted", "missing", "out_of_scope"}
-        for f in blocking_findings
+        for f in findings
     )
-    has_unknown = any(f["classification"] == "unknown" for f in blocking_findings)
+    has_unknown = any(f["classification"] == "unknown" for f in findings)
 
     if has_changes_requested:
         verdict = "changes_requested"
@@ -1984,8 +2003,22 @@ def replay_delivery_integrity_assessment(
             raise ReviewInputError(
                 "replay publication assessment_sha256 does not match assessment"
             )
-        review_id = prior_publication.get("review_id", review_id)
-        check_run_id = prior_publication.get("check_run_id", check_run_id)
+        pub_review_id = prior_publication.get("review_id")
+        pub_check_run_id = prior_publication.get("check_run_id")
+        if pub_review_id is None or pub_check_run_id is None:
+            raise ReviewInputError(
+                "replay publication must include non-null review_id and check_run_id"
+            )
+        if review_id is not None and pub_review_id != review_id:
+            raise ReviewInputError(
+                "replay publication review_id does not match native_review.review_id"
+            )
+        if check_run_id is not None and pub_check_run_id != check_run_id:
+            raise ReviewInputError(
+                "replay publication check_run_id does not match native_review.check_run_id"
+            )
+        review_id = pub_review_id
+        check_run_id = pub_check_run_id
 
     return {
         "replayed": True,
