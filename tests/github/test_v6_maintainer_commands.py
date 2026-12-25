@@ -15,6 +15,7 @@ from review_sensei_github.v6_credential_matrix import (
 )
 from review_sensei_github.v6_maintainer_commands import (
     V6MaintainerDisposition,
+    _apply_maintainer_state_record,
     _build_next_state_record,
     _extract_verified_records,
     _fold_maintainer_state,
@@ -214,7 +215,7 @@ class V6MaintainerLedgerRecordTests(unittest.TestCase):
                 )
             )
         self.assertEqual(oversized.exception.diagnostic, "v6_marker_too_large")
-        delta, updated = _build_next_state_record(
+        delta = _build_next_state_record(
             previous_state=previous,
             operation_id="new",
             head_sha=HEAD_A,
@@ -226,6 +227,7 @@ class V6MaintainerLedgerRecordTests(unittest.TestCase):
             actor="alice",
             updated_at="2026-12-25T00:01:00Z",
         )
+        updated = _apply_maintainer_state_record(previous, delta)
         self.assertEqual(len(delta.dispositions), 1)
         self.assertEqual(len(updated.dispositions), 96)
         new_body = format_maintainer_state_comment(delta)
@@ -238,6 +240,7 @@ class V6MaintainerLedgerRecordTests(unittest.TestCase):
             expected_bot_user_id=BOT_USER_ID,
         )
         cold = _fold_maintainer_state([*old_entries, *new_entries], head_sha=HEAD_A)
+        self.assertEqual(updated, cold)
         self.assertTrue(cold.paused)
         self.assertEqual(len(cold.dispositions), 96)
         self.assertEqual(cold.dispositions[0].reason, "reviewed " + "x" * 450)
@@ -250,6 +253,17 @@ class V6MaintainerLedgerRecordTests(unittest.TestCase):
             len(_fold_maintainer_state(new_entries, head_sha=HEAD_A).dispositions),
             1,
         )
+        with self.assertRaises(ReviewInputError):
+            _apply_maintainer_state_record(replace(previous, head_sha=HEAD_B), delta)
+        with self.assertRaises(ReviewInputError):
+            _build_next_state_record(
+                previous_state=replace(previous, head_sha=HEAD_B),
+                operation_id="wrong-head",
+                head_sha=HEAD_A,
+                paused=False,
+                actor="alice",
+                updated_at="2026-12-25T00:02:00Z",
+            )
 
     def test_maintainer_state_record_roundtrip_and_reconciliation(self) -> None:
         self.assertIn(MAINTAINER_STATE_SCHEMA, VALID_V6_RECORD_SCHEMAS)

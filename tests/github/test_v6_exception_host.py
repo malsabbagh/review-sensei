@@ -481,7 +481,7 @@ class HostedExceptionTests(unittest.TestCase):
         if prior_reassessments:
             # Incremental records require the earlier authenticated command;
             # the current verify record does not repeat its reassessments.
-            previous_record, _ = _build_next_state_record(
+            previous_record = _build_next_state_record(
                 previous_state=host.V6MaintainerState(head_sha=head),
                 operation_id="prior-human-reassessment",
                 head_sha=head,
@@ -497,7 +497,7 @@ class HostedExceptionTests(unittest.TestCase):
                     **host._app_meta(),
                 }
             )
-        record, _ = _build_next_state_record(
+        record = _build_next_state_record(
             previous_state=state,
             operation_id="current-dispositions",
             head_sha=head,

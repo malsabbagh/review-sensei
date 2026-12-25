@@ -25,6 +25,10 @@ current pause value. The reader folds both older cumulative snapshots and new
 incremental records in authenticated comment order. A later disposition for
 the same fingerprint and head replaces the earlier one. No reason is shortened
 or removed, and no missing record is inferred from a later incremental record.
+The builder returns a durable record without a paired state snapshot. One
+application function computes the cumulative in-memory view and is also used
+by the cold reader. The persisted `paused` field remains the current pause
+value on every record.
 
 ## Scope
 

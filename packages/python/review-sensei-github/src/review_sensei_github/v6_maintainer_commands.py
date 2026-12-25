@@ -409,6 +409,110 @@ def _extract_verified_records(
     return extracted
 
 
+def _accumulate_maintainer_record(
+    record: MaintainerStateRecord,
+    by_key: dict[tuple[str, str], V6MaintainerDisposition],
+    coverage: list[str],
+    media: list[str],
+    reassessed: dict[str, list[str]],
+) -> None:
+    """Merge a legacy snapshot or incremental record into authenticated state."""
+
+    for raw in record.dispositions:
+        disposition = V6MaintainerDisposition.from_mapping(
+            raw,
+            fallback_head_sha=record.pr_head_sha,
+            fallback_actor=record.actor,
+            fallback_recorded_at=record.updated_at,
+        )
+        if disposition is not None:
+            by_key[(disposition.fingerprint, disposition.head_sha)] = disposition
+    for token in record.accepted_coverage_heads:
+        if token not in coverage:
+            coverage.append(token)
+    for token in record.accepted_media_heads:
+        if token not in media:
+            media.append(token)
+    if record.reassessed_human_fingerprints:
+        bucket = reassessed.setdefault(record.pr_head_sha, [])
+        for fingerprint in record.reassessed_human_fingerprints:
+            if fingerprint not in bucket:
+                bucket.append(fingerprint)
+
+
+def _freeze_maintainer_state(
+    *,
+    by_key: Mapping[tuple[str, str], V6MaintainerDisposition],
+    coverage: Sequence[str],
+    media: Sequence[str],
+    reassessed: Mapping[str, Sequence[str]],
+    scope: str | None,
+    paused: bool,
+    latest_record: MaintainerStateRecord,
+    finding_targets_by_head: Mapping[str, tuple[FindingTarget, ...]] | None = None,
+) -> V6MaintainerState:
+    if scope is not None:
+        dispositions = tuple(d for d in by_key.values() if d.head_sha == scope)
+        coverage = tuple(
+            token for token in coverage if _token_belongs_to_head(token, scope)
+        )
+        media = tuple(token for token in media if _token_belongs_to_head(token, scope))
+        active_reassessed = tuple(reassessed.get(scope, ()))
+    else:
+        dispositions = tuple(by_key.values())
+        coverage = tuple(coverage)
+        media = tuple(media)
+        active_reassessed = ()
+    return V6MaintainerState(
+        head_sha=scope,
+        paused=paused,
+        dispositions=dispositions,
+        accepted_coverage=coverage,
+        accepted_media=media,
+        reassessed_human_fingerprints=active_reassessed,
+        reassessed_human_by_head=MappingProxyType(
+            {head: tuple(fingerprints) for head, fingerprints in reassessed.items()}
+        ),
+        latest_record=latest_record,
+        finding_targets_by_head=finding_targets_by_head or MappingProxyType({}),
+    )
+
+
+def _apply_maintainer_state_record(
+    previous: V6MaintainerState, record: MaintainerStateRecord
+) -> V6MaintainerState:
+    """Apply one durable record to an already folded in-memory state."""
+
+    if previous.head_sha is not None and previous.head_sha != record.pr_head_sha:
+        raise ReviewInputError(
+            "maintainer state record belongs to a different head",
+            diagnostic="v6_invalid_head_sha",
+        )
+    by_key = {(d.fingerprint, d.head_sha): d for d in previous.dispositions}
+    coverage = list(previous.accepted_coverage)
+    media = list(previous.accepted_media)
+    reassessed = {
+        head: list(fingerprints)
+        for head, fingerprints in previous.reassessed_human_by_head.items()
+    }
+    if previous.head_sha is not None and previous.reassessed_human_fingerprints:
+        bucket = reassessed.setdefault(previous.head_sha, [])
+        for fingerprint in previous.reassessed_human_fingerprints:
+            if fingerprint not in bucket:
+                bucket.append(fingerprint)
+    _accumulate_maintainer_record(record, by_key, coverage, media, reassessed)
+    return _freeze_maintainer_state(
+        by_key=by_key,
+        coverage=coverage,
+        media=media,
+        reassessed=reassessed,
+        scope=previous.head_sha,
+        paused=record.paused,
+        latest_record=record,
+        finding_targets_by_head=previous.finding_targets_by_head,
+    )
+
+
 def _fold_maintainer_state(
     records_with_meta: Sequence[tuple[int, int | None, V6LedgerRecord]],
     *,
@@ -429,76 +533,22 @@ def _fold_maintainer_state(
         return V6MaintainerState(head_sha=head_sha)
 
     state_entries.sort(key=lambda item: (item[0], item[1], item[2]))
-    paused = False
-    dispositions_by_key: dict[tuple[str, str], V6MaintainerDisposition] = {}
-    accepted_coverage: list[str] = []
-    accepted_coverage_seen: set[str] = set()
-    accepted_media: list[str] = []
-    accepted_media_seen: set[str] = set()
-    reassessed_by_head: dict[str, list[str]] = {}
-    latest_record: MaintainerStateRecord | None = None
-
-    # Legacy records contain cumulative snapshots; newer records contain only
-    # the command's additions. Folding by identity accepts both without
-    # discarding the full reason or granting authority to a missing record.
+    # Fold all authenticated records once. A new delta never stands in for an
+    # absent historical decision. Scan each comment once before freezing state.
+    by_key: dict[tuple[str, str], V6MaintainerDisposition] = {}
+    coverage: list[str] = []
+    media: list[str] = []
+    reassessed: dict[str, list[str]] = {}
     for _, _, _, rec in state_entries:
-        latest_record = rec
-        paused = rec.paused
-        for raw_disp in rec.dispositions:
-            disp = V6MaintainerDisposition.from_mapping(
-                raw_disp,
-                fallback_head_sha=rec.pr_head_sha,
-                fallback_actor=rec.actor,
-                fallback_recorded_at=rec.updated_at,
-            )
-            if disp is None:
-                continue
-            dispositions_by_key[(disp.fingerprint, disp.head_sha)] = disp
-        for token in rec.accepted_coverage_heads:
-            if token not in accepted_coverage_seen:
-                accepted_coverage_seen.add(token)
-                accepted_coverage.append(token)
-        for token in rec.accepted_media_heads:
-            if token not in accepted_media_seen:
-                accepted_media_seen.add(token)
-                accepted_media.append(token)
-        if rec.reassessed_human_fingerprints:
-            bucket = reassessed_by_head.setdefault(rec.pr_head_sha, [])
-            for fp in rec.reassessed_human_fingerprints:
-                if fp not in bucket:
-                    bucket.append(fp)
-
-    all_dispositions = tuple(dispositions_by_key.values())
-    if head_sha is not None:
-        active_dispositions = tuple(
-            d for d in all_dispositions if d.head_sha == head_sha
-        )
-        filtered_coverage = tuple(
-            token
-            for token in accepted_coverage
-            if _token_belongs_to_head(token, head_sha)
-        )
-        filtered_media = tuple(
-            token for token in accepted_media if _token_belongs_to_head(token, head_sha)
-        )
-        active_reassessed = tuple(reassessed_by_head.get(head_sha, ()))
-    else:
-        active_dispositions = all_dispositions
-        filtered_coverage = tuple(accepted_coverage)
-        filtered_media = tuple(accepted_media)
-        active_reassessed = ()
-
-    frozen_reassessed_by_head = MappingProxyType(
-        {h: tuple(fps) for h, fps in reassessed_by_head.items()}
-    )
-    return V6MaintainerState(
-        head_sha=head_sha,
-        paused=paused,
-        dispositions=active_dispositions,
-        accepted_coverage=filtered_coverage,
-        accepted_media=filtered_media,
-        reassessed_human_fingerprints=active_reassessed,
-        reassessed_human_by_head=frozen_reassessed_by_head,
+        _accumulate_maintainer_record(rec, by_key, coverage, media, reassessed)
+    latest_record = state_entries[-1][3]
+    return _freeze_maintainer_state(
+        by_key=by_key,
+        coverage=coverage,
+        media=media,
+        reassessed=reassessed,
+        scope=head_sha,
+        paused=latest_record.paused,
         latest_record=latest_record,
     )
 
@@ -1910,42 +1960,48 @@ def _build_next_state_record(
     extra_reassessed_fingerprints: Sequence[str] = (),
     actor: str,
     updated_at: str,
-) -> tuple[MaintainerStateRecord, V6MaintainerState]:
-    # Keep the in-memory state cumulative, but persist only this command's
-    # changes. Repeating every prior reason eventually exceeds GitHub's marker
-    # limit even though each individual command fits.
-    merged_dispositions: dict[tuple[str, str], V6MaintainerDisposition] = {
-        (d.fingerprint, d.head_sha): d for d in previous_state.dispositions
-    }
+) -> MaintainerStateRecord:
+    # This builder returns only the durable delta. The caller must apply it
+    # through _apply_maintainer_state_record for its cumulative in-memory view.
+    if previous_state.head_sha not in (None, head_sha):
+        raise ReviewInputError(
+            "previous maintainer state belongs to a different head",
+            diagnostic="v6_invalid_head_sha",
+        )
     new_dispositions: dict[tuple[str, str], V6MaintainerDisposition] = {}
     for disp in extra_dispositions:
-        merged_dispositions[(disp.fingerprint, disp.head_sha)] = disp
+        if disp.head_sha != head_sha:
+            raise ReviewInputError(
+                "maintainer disposition belongs to a different head",
+                diagnostic="v6_invalid_head_sha",
+            )
         new_dispositions[(disp.fingerprint, disp.head_sha)] = disp
 
-    cov_list = list(previous_state.accepted_coverage)
     new_coverage: tuple[str, ...] = ()
-    if extra_coverage_token is not None and extra_coverage_token not in cov_list:
-        cov_list.append(extra_coverage_token)
+    if (
+        extra_coverage_token is not None
+        and extra_coverage_token not in previous_state.accepted_coverage
+    ):
         new_coverage = (extra_coverage_token,)
 
-    media_list = list(previous_state.accepted_media)
     new_media: tuple[str, ...] = ()
-    if extra_media_token is not None and extra_media_token not in media_list:
-        media_list.append(extra_media_token)
+    if (
+        extra_media_token is not None
+        and extra_media_token not in previous_state.accepted_media
+    ):
         new_media = (extra_media_token,)
 
-    reassessed_list = list(previous_state.reassessed_fingerprints_for_head(head_sha))
+    reassessed_seen = set(previous_state.reassessed_fingerprints_for_head(head_sha))
     new_reassessed: list[str] = []
     for fp in extra_reassessed_fingerprints:
         if isinstance(fp, str):
             normalized = fp.strip().lower()
             if (
                 _HEX_16_64_RE.fullmatch(normalized) is not None
-                and normalized not in reassessed_list
+                and normalized not in reassessed_seen
             ):
-                reassessed_list.append(normalized)
+                reassessed_seen.add(normalized)
                 new_reassessed.append(normalized)
-    reassessed_for_head = tuple(reassessed_list)
     record_seed = {
         "operation_id": operation_id,
         "pr_head_sha": head_sha,
@@ -1972,27 +2028,7 @@ def _build_next_state_record(
         updated_at=updated_at,
     )
 
-    reassessed_map = dict(previous_state.reassessed_human_by_head)
-    if reassessed_for_head:
-        reassessed_map[head_sha] = reassessed_for_head
-    updated_state = V6MaintainerState(
-        head_sha=head_sha,
-        paused=paused,
-        dispositions=tuple(
-            d for d in merged_dispositions.values() if d.head_sha == head_sha
-        ),
-        accepted_coverage=tuple(
-            t for t in cov_list if _token_belongs_to_head(t, head_sha)
-        ),
-        accepted_media=tuple(
-            t for t in media_list if _token_belongs_to_head(t, head_sha)
-        ),
-        reassessed_human_fingerprints=reassessed_for_head,
-        reassessed_human_by_head=MappingProxyType(reassessed_map),
-        latest_record=record,
-        finding_targets_by_head=previous_state.finding_targets_by_head,
-    )
-    return record, updated_state
+    return record
 
 
 def execute_v6_maintainer_command(
@@ -2186,7 +2222,7 @@ def execute_v6_maintainer_command(
             f"Automated ReviewSensei reviews are now **paused** (head `{head_sha[:12]}`). "
             "Comment `@reviewsensei review continue` to resume."
         )
-        record, next_state = _build_next_state_record(
+        record = _build_next_state_record(
             previous_state=current_state,
             operation_id=effective_op_id,
             head_sha=head_sha,
@@ -2194,6 +2230,7 @@ def execute_v6_maintainer_command(
             actor=actor,
             updated_at=now_iso,
         )
+        next_state = _apply_maintainer_state_record(current_state, record)
         return V6MaintainerCommandResult(
             action="pause",
             applied=True,
@@ -2214,7 +2251,7 @@ def execute_v6_maintainer_command(
                 else "the current head already has a complete review."
             )
         )
-        record, next_state = _build_next_state_record(
+        record = _build_next_state_record(
             previous_state=current_state,
             operation_id=effective_op_id,
             head_sha=head_sha,
@@ -2222,6 +2259,7 @@ def execute_v6_maintainer_command(
             actor=actor,
             updated_at=now_iso,
         )
+        next_state = _apply_maintainer_state_record(current_state, record)
         return V6MaintainerCommandResult(
             action="continue",
             applied=True,
@@ -2280,7 +2318,7 @@ def execute_v6_maintainer_command(
             f"Re-enrolled `{head_sha[:12]}` cleanly (v6 sessions have no round-count cap)"
             + ("; triggering review." if trigger_review else ".")
         )
-        record, next_state = _build_next_state_record(
+        record = _build_next_state_record(
             previous_state=current_state,
             operation_id=effective_op_id,
             head_sha=head_sha,
@@ -2288,6 +2326,7 @@ def execute_v6_maintainer_command(
             actor=actor,
             updated_at=now_iso,
         )
+        next_state = _apply_maintainer_state_record(current_state, record)
         return V6MaintainerCommandResult(
             action="reenroll",
             applied=True,
@@ -2375,7 +2414,7 @@ def execute_v6_maintainer_command(
             f"on head `{head_sha[:12]}` (human decision; not an independently verified fix). "
             "Refreshing check run and approval eligibility."
         )
-        record, next_state = _build_next_state_record(
+        record = _build_next_state_record(
             previous_state=current_state,
             operation_id=effective_op_id,
             head_sha=head_sha,
@@ -2384,6 +2423,7 @@ def execute_v6_maintainer_command(
             actor=actor,
             updated_at=now_iso,
         )
+        next_state = _apply_maintainer_state_record(current_state, record)
         return V6MaintainerCommandResult(
             action=command.action,
             applied=True,
@@ -2422,7 +2462,7 @@ def execute_v6_maintainer_command(
             f"Accepted partial coverage uncertainty for head `{head_sha[:12]}`{inv_note}. "
             "Refreshing check run and approval eligibility."
         )
-        record, next_state = _build_next_state_record(
+        record = _build_next_state_record(
             previous_state=current_state,
             operation_id=effective_op_id,
             head_sha=head_sha,
@@ -2432,6 +2472,7 @@ def execute_v6_maintainer_command(
             actor=actor,
             updated_at=now_iso,
         )
+        next_state = _apply_maintainer_state_record(current_state, record)
         return V6MaintainerCommandResult(
             action="accept-coverage-uncertainty",
             applied=True,
@@ -2469,7 +2510,7 @@ def execute_v6_maintainer_command(
             f"Recorded media/binary file approval for head `{head_sha[:12]}`{inv_note}. "
             "Refreshing check run and approval eligibility."
         )
-        record, next_state = _build_next_state_record(
+        record = _build_next_state_record(
             previous_state=current_state,
             operation_id=effective_op_id,
             head_sha=head_sha,
@@ -2479,6 +2520,7 @@ def execute_v6_maintainer_command(
             actor=actor,
             updated_at=now_iso,
         )
+        next_state = _apply_maintainer_state_record(current_state, record)
         return V6MaintainerCommandResult(
             action="approve-media",
             applied=True,
@@ -2529,7 +2571,7 @@ def record_reassessed_human_fingerprints(
             new_fps.append(normalized)
     if not new_fps:
         return None, previous_state
-    return _build_next_state_record(
+    record = _build_next_state_record(
         previous_state=previous_state,
         operation_id=operation_id,
         head_sha=head_sha,
@@ -2538,6 +2580,7 @@ def record_reassessed_human_fingerprints(
         actor=actor,
         updated_at=updated_at or _utc_iso(),
     )
+    return record, _apply_maintainer_state_record(previous_state, record)
 
 
 __all__ = [
