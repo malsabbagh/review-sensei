@@ -338,7 +338,7 @@ def run_v6_delivery_integrity(
 
 
 _DI_SUMMARY_RE = re.compile(
-    r"Delivery integrity:\s*(?P<verdict>[a-z_]+)\b[^\n(]*\("
+    r"Delivery integrity:\s*(?P<verdict>supported|changes_requested|hold|unknown)\b[^\n]*?\("
     r"assessment_sha256=(?P<assessment_sha256>[0-9a-f]{64}),\s*"
     r"receipt=(?P<receipt_schema>[^,)\s]+),\s*"
     r"receipt_sha256=(?P<receipt_sha256>[0-9a-f]{64}),\s*"
@@ -350,30 +350,61 @@ _DI_SUMMARY_RE = re.compile(
 
 def extract_v6_delivery_integrity_summary(
     payloads: Sequence[Mapping[str, Any]] | None,
+    *,
+    expected_operation_id: str | None = None,
+    expected_head_sha: str | None = None,
 ) -> dict[str, Any] | None:
-    """Parse the non-sensitive delivery-integrity summary from published payloads."""
+    """Parse one bound, non-sensitive delivery-integrity summary from review payloads.
+
+    Requires matching ``commit_id`` when ``expected_head_sha`` is provided and
+    a matching ``<!-- reviewsensei:v6:effect op=<operation_id> ... -->`` trailer
+    when ``expected_operation_id`` is provided. Fails closed (returns ``None``)
+    if zero matches or multiple conflicting matches appear.
+    """
     if not payloads:
         return None
-    for payload in reversed(payloads):
+    effect_marker = (
+        f"<!-- reviewsensei:v6:effect op={expected_operation_id} "
+        if expected_operation_id is not None
+        else None
+    )
+    matched: list[dict[str, Any]] = []
+    for payload in payloads:
         if not isinstance(payload, Mapping):
             continue
-        for key in ("body", "summary"):
-            text = payload.get(key)
-            if not isinstance(text, str) or "Delivery integrity:" not in text:
-                continue
-            match = _DI_SUMMARY_RE.search(text)
-            if match is None:
-                continue
-            return {
-                "verdict": match.group("verdict"),
-                "approval_eligible": match.group("approval_eligible") == "true",
-                "coverage_complete": match.group("coverage_complete") == "true",
-                "assessment_sha256": match.group("assessment_sha256"),
-                "stage_receipt_schema": match.group("receipt_schema"),
-                "stage_receipt_output_digest": match.group("receipt_sha256"),
-                "blocking_findings": int(match.group("blocking")),
-            }
-    return None
+        if (
+            expected_head_sha is not None
+            and payload.get("commit_id") != expected_head_sha
+        ):
+            continue
+        body = payload.get("body")
+        if effect_marker is not None and (
+            not isinstance(body, str) or effect_marker not in body
+        ):
+            continue
+        if not isinstance(body, str) or "Delivery integrity:" not in body:
+            continue
+        body_matches = list(_DI_SUMMARY_RE.finditer(body))
+        if len(body_matches) > 1:
+            return None
+        for match in body_matches:
+            matched.append(
+                {
+                    "verdict": match.group("verdict"),
+                    "approval_eligible": match.group("approval_eligible") == "true",
+                    "coverage_complete": match.group("coverage_complete") == "true",
+                    "assessment_sha256": match.group("assessment_sha256"),
+                    "stage_receipt_schema": match.group("receipt_schema"),
+                    "stage_receipt_output_digest": match.group("receipt_sha256"),
+                    "blocking_findings": int(match.group("blocking")),
+                }
+            )
+    if not matched:
+        return None
+    first = matched[0]
+    if any(item != first for item in matched[1:]):
+        return None
+    return first
 
 
 def _native_review_receipt_from_result(

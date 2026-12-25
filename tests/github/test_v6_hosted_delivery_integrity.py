@@ -13,6 +13,7 @@ from review_sensei_github.v6_coordinator_client import V6CoordinatorClient
 from review_sensei_github.v6_delivery_integrity import (
     _native_review_receipt_from_result,
     apply_v6_delivery_integrity_to_review,
+    extract_v6_delivery_integrity_summary,
 )
 from review_sensei_github.v6_fresh_analysis import (
     V6FreshAnalysisContext,
@@ -471,6 +472,8 @@ class V6HostedDeliveryIntegrityTests(unittest.TestCase):
         self.assertIsNone(outcome.approval_review_id)
         self.assertFalse(any(r["state"] == "APPROVED" for r in pr.reviews))
         self.assertEqual(pr.reviews[0]["state"], "CHANGES_REQUESTED")
+        self.assertIn(r"Delivery integrity \[missing\]", pr.reviews[0]["body"])
+        self.assertIn("lens: Delivery Integrity", pr.reviews[0]["body"])
         assert outcome.delivery_integrity is not None
         self.assertEqual(outcome.delivery_integrity["verdict"], "changes_requested")
         self.assertFalse(outcome.delivery_integrity["approval_eligible"])
@@ -778,6 +781,84 @@ class V6HostedDeliveryIntegrityTests(unittest.TestCase):
             self.assertFalse(corrupt_cov_ok)
             self.assertEqual(corrupt_receipt["verification"]["status"], "incomplete")
             self.assertIsNone(corrupt_receipt["verification"]["decisions_sha256"])
+
+    def test_12_replay_extraction_rejects_unanchored_mismatched_and_conflicting_bodies(
+        self,
+    ) -> None:
+        sha_a = "a" * 64
+        sha_b = "b" * 64
+        head = "1" * 40
+        op = "v6:101:12:111111111111:pr_review_publish"
+        line = (
+            f"Delivery integrity: supported "
+            f"(assessment_sha256={sha_a}, receipt=sensei.review.stage-receipt/1.0, "
+            f"receipt_sha256={sha_a}, blocking=0, coverage_complete=true, approval_eligible=true)."
+        )
+        trailer = f"\n\n<!-- reviewsensei:v6:effect op={op} sha256={sha_a} -->"
+        valid = {"commit_id": head, "body": line + trailer}
+
+        parsed = extract_v6_delivery_integrity_summary(
+            [valid], expected_operation_id=op, expected_head_sha=head
+        )
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["verdict"], "supported")
+        self.assertTrue(parsed["approval_eligible"])
+
+        # Missing effect trailer (e.g., human-crafted text) -> rejected.
+        self.assertIsNone(
+            extract_v6_delivery_integrity_summary(
+                [{"commit_id": head, "body": line}],
+                expected_operation_id=op,
+                expected_head_sha=head,
+            )
+        )
+        # Mismatched commit_id -> rejected.
+        self.assertIsNone(
+            extract_v6_delivery_integrity_summary(
+                [{"commit_id": "2" * 40, "body": line + trailer}],
+                expected_operation_id=op,
+                expected_head_sha=head,
+            )
+        )
+        # Mismatched operation_id -> rejected.
+        self.assertIsNone(
+            extract_v6_delivery_integrity_summary(
+                [valid],
+                expected_operation_id="v6:101:12:other:pr_review_publish",
+                expected_head_sha=head,
+            )
+        )
+        # Unknown verdict token -> rejected.
+        bad_verdict = line.replace("supported", "fabricated")
+        self.assertIsNone(
+            extract_v6_delivery_integrity_summary(
+                [{"commit_id": head, "body": bad_verdict + trailer}],
+                expected_operation_id=op,
+                expected_head_sha=head,
+            )
+        )
+        # Multiple conflicting lines in one body -> rejected.
+        alt_line = (
+            f"Delivery integrity: changes_requested — 1 blocking finding(s) "
+            f"(assessment_sha256={sha_b}, receipt=sensei.review.stage-receipt/1.0, "
+            f"receipt_sha256={sha_b}, blocking=1, coverage_complete=true, approval_eligible=false)."
+        )
+        self.assertIsNone(
+            extract_v6_delivery_integrity_summary(
+                [{"commit_id": head, "body": line + "\n" + alt_line + trailer}],
+                expected_operation_id=op,
+                expected_head_sha=head,
+            )
+        )
+        # Conflicting payloads -> rejected.
+        self.assertIsNone(
+            extract_v6_delivery_integrity_summary(
+                [valid, {"commit_id": head, "body": alt_line + trailer}],
+                expected_operation_id=op,
+                expected_head_sha=head,
+            )
+        )
 
 
 if __name__ == "__main__":

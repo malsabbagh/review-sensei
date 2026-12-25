@@ -15,13 +15,15 @@ from review_sensei.validation import read_bounded_utf8
 
 HELPER = Path(__file__).with_name("evaluate_clef_equivalence.py").resolve()
 _spec = spec_from_file_location("clef_equivalence_evaluation", HELPER)
-assert _spec is not None and _spec.loader is not None
+if _spec is None or _spec.loader is None:
+    raise RuntimeError(f"Unable to load helper module: {HELPER}")
 v1 = module_from_spec(_spec)
 _spec.loader.exec_module(v1)
 
 BLIND_HELPER = Path(__file__).with_name("evaluate_clef_blind.py").resolve()
 _bspec = spec_from_file_location("clef_blind_evaluation", BLIND_HELPER)
-assert _bspec is not None and _bspec.loader is not None
+if _bspec is None or _bspec.loader is None:
+    raise RuntimeError(f"Unable to load helper module: {BLIND_HELPER}")
 blind = module_from_spec(_bspec)
 _bspec.loader.exec_module(blind)
 

@@ -13,6 +13,7 @@ from typing import Any, Literal, TypeAlias
 
 from review_sensei.configuration import default_configuration
 from review_sensei.errors import ReviewInputError
+from review_sensei.models import ReviewResult
 
 from ..v6_credential_matrix import (
     GitHubEventKind,
@@ -374,7 +375,7 @@ class RecoveryRequest:
         Callable[[UnresolvedResultRecord, BatchPlanRecord | None], bool] | None
     ) = None
     review_plan: BatchPlanRecord | None = None
-    post_analysis_transform: Callable[[Any], Any] | None = None
+    post_analysis_transform: Callable[[ReviewResult], ReviewResult] | None = None
 
 
 @dataclass(frozen=True)

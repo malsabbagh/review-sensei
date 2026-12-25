@@ -4304,29 +4304,17 @@ class V6PilotRunner:
             if published_verdict is None:
                 diag_code = diag_code or "v6_published_verdict_unverified"
                 outcome_status = "hold"
-        delivery_integrity_summary: dict[str, Any] | None = (
-            captured_delivery_integrity[-1] if captured_delivery_integrity else None
-        )
-        if delivery_integrity_summary is None and (
-            post_review_payloads
-            or (
+        delivery_integrity_summary: dict[str, Any] | None = None
+        if outcome_status == "completed":
+            if captured_delivery_integrity:
+                delivery_integrity_summary = captured_delivery_integrity[-1]
+            elif (
                 config.delivery_integrity_contract is not None
                 and isinstance(recovery_outcome, RecoveryCompleted)
                 and recovery_outcome.reconciled_from_existing_effect
-            )
-        ):
-            from .v6_delivery_integrity import extract_v6_delivery_integrity_summary
-
-            if post_review_payloads:
-                delivery_integrity_summary = extract_v6_delivery_integrity_summary(
-                    post_review_payloads
-                )
-            if (
-                delivery_integrity_summary is None
-                and config.delivery_integrity_contract is not None
-                and isinstance(recovery_outcome, RecoveryCompleted)
-                and recovery_outcome.reconciled_from_existing_effect
             ):
+                from .v6_delivery_integrity import extract_v6_delivery_integrity_summary
+
                 try:
                     existing_reviews = self._paginate_workflow_get(
                         dual_client,
@@ -4341,6 +4329,7 @@ class V6PilotRunner:
                         rev
                         for rev in existing_reviews
                         if str(rev.get("id")) == str(recovery_outcome.github_effect_id)
+                        and rev.get("commit_id") == config.head_sha
                         and verify_app_authored_record(
                             rev,
                             expected_app_id=effective_expected_app_id or grant.app_id,
@@ -4349,7 +4338,9 @@ class V6PilotRunner:
                         )
                     ]
                     delivery_integrity_summary = extract_v6_delivery_integrity_summary(
-                        matched_reviews
+                        matched_reviews,
+                        expected_operation_id=config.operation_id,
+                        expected_head_sha=config.head_sha,
                     )
                 except (ReviewSenseiError, V6CoordinatorError, OSError):
                     delivery_integrity_summary = None
