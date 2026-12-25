@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://reviewsensei.dev/schemas/v1/stage-receipt-1.0.schema.json",
+  "title": "ReviewSensei Stage Receipt v1.0",
+  "description": "Common closed stage provenance receipt capturing routing, version pins, exact input/output/predecessor digests, sanitizer summary, usage/cost accounting, status, and honest limitations.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "stage",
+    "operation_id",
+    "attempt_id",
+    "requested_route",
+    "observed_route",
+    "method_version",
+    "prompt_version",
+    "input_digest",
+    "output_digest",
+    "predecessor_digests",
+    "sanitizer",
+    "calls",
+    "usage",
+    "cost",
+    "status",
+    "limitations"
+  ],
+  "properties": {
+    "schema": {"const": "sensei.review.stage-receipt/1.0"},
+    "stage": {"type": "string", "minLength": 1, "maxLength": 128},
+    "operation_id": {"type": "string", "minLength": 1, "maxLength": 256},
+    "attempt_id": {"type": "string", "minLength": 1, "maxLength": 256},
+    "requested_route": {"type": "string", "minLength": 1, "maxLength": 256},
+    "observed_route": {"type": "string", "minLength": 1, "maxLength": 256},
+    "method_version": {"type": "string", "minLength": 1, "maxLength": 128},
+    "prompt_version": {
+      "oneOf": [
+        {"type": "string", "minLength": 1, "maxLength": 128},
+        {"type": "null"}
+      ]
+    },
+    "input_digest": {"$ref": "#/$defs/sha256"},
+    "output_digest": {"$ref": "#/$defs/sha256"},
+    "predecessor_digests": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/sha256"}
+    },
+    "sanitizer": {
+      "oneOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode", "redacted_count", "policy_version"],
+          "properties": {
+            "mode": {"type": "string", "minLength": 1, "maxLength": 64},
+            "redacted_count": {"type": "integer", "minimum": 0},
+            "policy_version": {"type": "string", "minLength": 1, "maxLength": 64}
+          }
+        }
+      ]
+    },
+    "calls": {"type": "integer", "minimum": 0},
+    "usage": {
+      "oneOf": [
+        {"type": "null"},
+        {"type": "object"}
+      ]
+    },
+    "cost": {
+      "oneOf": [
+        {"type": "null"},
+        {"type": "number", "minimum": 0},
+        {"type": "object"}
+      ]
+    },
+    "status": {
+      "enum": ["supported", "changes_requested", "hold", "failed", "replayed"]
+    },
+    "limitations": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"type": "string", "minLength": 1, "maxLength": 1024}
+    }
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  }
+}

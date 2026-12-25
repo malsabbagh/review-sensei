@@ -399,6 +399,9 @@ from .parsers import (
     _add_work_recovery_arguments as _add_work_recovery_arguments,
 )
 from .parsers import (
+    _assess_delivery_parser as _assess_delivery_parser,
+)
+from .parsers import (
     _config_parser as _config_parser,
 )
 from .parsers import (
@@ -532,6 +535,9 @@ from .subcommands import (
 )
 from .subcommands import (
     _report_broker_failure as _report_broker_failure,
+)
+from .subcommands import (
+    _run_assess_delivery_command as _run_assess_delivery_command,
 )
 from .subcommands import (
     _run_config_command as _run_config_command,

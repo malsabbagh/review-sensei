@@ -1,0 +1,342 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://reviewsensei.dev/schemas/v1/delivery-assessment-1.0.schema.json",
+  "title": "ReviewSensei Delivery Assessment v1.0",
+  "description": "Closed delivery-integrity assessment binding exact Git diff-tree subject, distinct native ReviewSensei review receipt, CI/QA/P-Stack receipts, requirement/claim/check evaluations, scope analysis, evidence-linked findings, and honest limitations.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "subject",
+    "native_review",
+    "ci_receipts",
+    "qa_receipts",
+    "pstack_receipts",
+    "requirements",
+    "claims",
+    "mandatory_checks",
+    "scope",
+    "findings",
+    "verdict",
+    "approval_eligible",
+    "limitations"
+  ],
+  "properties": {
+    "schema": {"const": "sensei.review.delivery-assessment/1.0"},
+    "subject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repository",
+        "base_sha",
+        "merge_base_sha",
+        "head_sha",
+        "head_tree_sha",
+        "diff_sha256",
+        "inventory_sha256",
+        "contract_sha256",
+        "assessment_sha256"
+      ],
+      "properties": {
+        "repository": {"type": "string", "minLength": 1, "maxLength": 256},
+        "base_sha": {"$ref": "#/$defs/git_sha"},
+        "merge_base_sha": {"$ref": "#/$defs/git_sha"},
+        "head_sha": {"$ref": "#/$defs/git_sha"},
+        "head_tree_sha": {"$ref": "#/$defs/git_sha"},
+        "diff_sha256": {"$ref": "#/$defs/sha256"},
+        "inventory_sha256": {"$ref": "#/$defs/sha256"},
+        "contract_sha256": {"$ref": "#/$defs/sha256"},
+        "assessment_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "native_review": {
+      "oneOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "review_id",
+            "check_run_id",
+            "verdict",
+            "coverage_complete",
+            "result_sha256"
+          ],
+          "properties": {
+            "review_id": {
+              "oneOf": [
+                {"type": "string", "minLength": 1, "maxLength": 128},
+                {"type": "integer", "minimum": 1},
+                {"type": "null"}
+              ]
+            },
+            "check_run_id": {
+              "oneOf": [
+                {"type": "string", "minLength": 1, "maxLength": 128},
+                {"type": "integer", "minimum": 1},
+                {"type": "null"}
+              ]
+            },
+            "verdict": {"type": "string", "minLength": 1, "maxLength": 64},
+            "coverage_complete": {"type": "boolean"},
+            "result_sha256": {"$ref": "#/$defs/sha256"}
+          }
+        }
+      ]
+    },
+    "ci_receipts": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/verified_receipt"}
+    },
+    "qa_receipts": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/verified_receipt"}
+    },
+    "pstack_receipts": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/verified_receipt"}
+    },
+    "requirements": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "requirement_id",
+          "status",
+          "diff_paths",
+          "evidence_refs",
+          "reason"
+        ],
+        "properties": {
+          "requirement_id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "status": {"$ref": "#/$defs/status"},
+          "diff_paths": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1, "maxLength": 4096}
+          },
+          "evidence_refs": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1, "maxLength": 512}
+          },
+          "reason": {"type": "string", "minLength": 1, "maxLength": 4096}
+        }
+      }
+    },
+    "claims": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "claim_id",
+          "source",
+          "requirement_id",
+          "status",
+          "evidence_refs",
+          "reason"
+        ],
+        "properties": {
+          "claim_id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "source": {"type": "string", "minLength": 1, "maxLength": 64},
+          "requirement_id": {
+            "oneOf": [
+              {"type": "string", "minLength": 1, "maxLength": 128},
+              {"type": "null"}
+            ]
+          },
+          "status": {"$ref": "#/$defs/status"},
+          "evidence_refs": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1, "maxLength": 512}
+          },
+          "reason": {"type": "string", "minLength": 1, "maxLength": 4096}
+        }
+      }
+    },
+    "mandatory_checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["check_id", "source", "status", "receipt_ref", "reason"],
+        "properties": {
+          "check_id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "source": {
+            "enum": [
+              "native_ci",
+              "qa_verify_export",
+              "pstack_prove_it_works",
+              "review_native"
+            ]
+          },
+          "status": {"$ref": "#/$defs/status"},
+          "receipt_ref": {
+            "oneOf": [
+              {"type": "string", "minLength": 1, "maxLength": 512},
+              {"type": "null"}
+            ]
+          },
+          "reason": {"type": "string", "minLength": 1, "maxLength": 4096}
+        }
+      }
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "in_scope_paths",
+        "out_of_scope_entries",
+        "non_goal_violations",
+        "uncommitted_entries"
+      ],
+      "properties": {
+        "status": {"$ref": "#/$defs/status"},
+        "in_scope_paths": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1, "maxLength": 4096}
+        },
+        "out_of_scope_entries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "change_kind", "reason"],
+            "properties": {
+              "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+              "change_kind": {"type": "string", "minLength": 1, "maxLength": 32},
+              "reason": {"type": "string", "minLength": 1, "maxLength": 1024}
+            }
+          }
+        },
+        "non_goal_violations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["non_goal_id", "path", "change_kind", "reason"],
+            "properties": {
+              "non_goal_id": {"type": "string", "minLength": 1, "maxLength": 128},
+              "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+              "change_kind": {"type": "string", "minLength": 1, "maxLength": 32},
+              "reason": {"type": "string", "minLength": 1, "maxLength": 1024}
+            }
+          }
+        },
+        "uncommitted_entries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status", "path", "staged", "unstaged", "untracked"],
+            "properties": {
+              "status": {"type": "string", "minLength": 1, "maxLength": 8},
+              "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+              "staged": {"type": "boolean"},
+              "unstaged": {"type": "boolean"},
+              "untracked": {"type": "boolean"}
+            }
+          }
+        }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "finding_id",
+          "category",
+          "severity",
+          "blocking",
+          "classification",
+          "path",
+          "change_kind",
+          "requirement_id",
+          "evidence_refs",
+          "summary"
+        ],
+        "properties": {
+          "finding_id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "category": {"type": "string", "minLength": 1, "maxLength": 64},
+          "severity": {"enum": ["info", "low", "medium", "high", "critical"]},
+          "blocking": {"type": "boolean"},
+          "classification": {
+            "enum": ["missing", "contradicted", "out_of_scope", "unknown"]
+          },
+          "path": {
+            "oneOf": [
+              {"type": "string", "minLength": 1, "maxLength": 4096},
+              {"type": "null"}
+            ]
+          },
+          "change_kind": {
+            "oneOf": [
+              {"type": "string", "minLength": 1, "maxLength": 32},
+              {"type": "null"}
+            ]
+          },
+          "requirement_id": {
+            "oneOf": [
+              {"type": "string", "minLength": 1, "maxLength": 128},
+              {"type": "null"}
+            ]
+          },
+          "evidence_refs": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1, "maxLength": 512}
+          },
+          "summary": {"type": "string", "minLength": 1, "maxLength": 4096}
+        }
+      }
+    },
+    "verdict": {"enum": ["supported", "changes_requested", "hold"]},
+    "approval_eligible": {"type": "boolean"},
+    "limitations": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"type": "string", "minLength": 1, "maxLength": 1024}
+    }
+  },
+  "$defs": {
+    "git_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "status": {"enum": ["supported", "missing", "contradicted", "unknown"]},
+    "verified_receipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "receipt_id",
+        "source",
+        "status",
+        "head_sha",
+        "conclusion",
+        "evidence_ref",
+        "reason"
+      ],
+      "properties": {
+        "receipt_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "source": {
+          "enum": ["native_ci", "qa_verify_export", "pstack_prove_it_works"]
+        },
+        "status": {"$ref": "#/$defs/status"},
+        "head_sha": {
+          "oneOf": [
+            {"$ref": "#/$defs/git_sha"},
+            {"type": "null"}
+          ]
+        },
+        "conclusion": {
+          "oneOf": [
+            {"type": "string", "minLength": 1, "maxLength": 64},
+            {"type": "null"}
+          ]
+        },
+        "evidence_ref": {"type": "string", "minLength": 1, "maxLength": 512},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 4096}
+      }
+    }
+  }
+}
