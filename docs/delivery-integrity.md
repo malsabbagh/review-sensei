@@ -90,18 +90,42 @@ Exit codes:
 - `1` — `changes_requested` (`missing`, `contradicted`, or `out_of_scope`)
 - `2` — `hold` (`unknown` / missing native review) or invalid input / replay mismatch
 
-## Hosted v6 Seam
+## Hosted v6 Integration
 
-`review_sensei_github.v6_delivery_integrity.V6DeliveryIntegrityCoordinator`
-binds `(repository, pr_number, head_sha, assessment_sha256)` for keyed
-idempotent publication. Exact replay returns the existing `(review_id,
-check_run_id)` with `calls: 0` and `duplicate_publications: 0`. When no
-delivery contract is supplied, default v6 reviews are completely unchanged.
+`V6PilotRunConfig` accepts optional, disabled-by-default delivery-integrity
+inputs (`delivery_integrity_contract`, `delivery_integrity_repo_path`,
+`delivery_integrity_claims`, `delivery_integrity_ci_receipts`,
+`delivery_integrity_qa_receipts`, `delivery_integrity_pstack_receipts`, and
+`delivery_integrity_include_working_tree`). When `delivery_integrity_contract`
+is `None`, default v6 reviews are completely unchanged.
 
-> **Durability boundary:** `V6DeliveryIntegrityCoordinator`'s in-memory cache is
-> a single-process reference seam only (not durable across process restarts or
-> concurrent workers). Production callers **must** supply durable ledger
-> reconciliation and writer fencing before enabling automated writes.
+When supplied during a fresh PR review, `V6PilotRunner` runs
+`apply_v6_delivery_integrity_to_review` via `RecoveryRequest.post_analysis_transform`
+right before `finalize_v6_fresh_analysis_result` and `UnresolvedResultRecord`
+persistence:
+
+- Recomputes the exact base/head-pinned Git diff-tree inventory (failing closed
+  if `base_sha` or `delivery_integrity_repo_path` is missing or the contract
+  repository mismatches).
+- Builds a native `sensei.review/1.0` receipt directly from the current run's
+  primary `ReviewResult` (explicitly distinct from CI).
+- Preserves incomplete primary coverage fail-closed (`hold` / `action_required`,
+  never `APPROVED`).
+- Appends blocking `delivery_integrity` findings to the published review
+  envelope whenever the assessment is `missing`, `contradicted`, `out_of_scope`,
+  or `hold`, yielding native `CHANGES_REQUESTED` and a non-passing
+  `ReviewSensei` check without overriding any finding.
+- Includes the non-sensitive `assessment_sha256` and `stage-receipt/1.0` digest
+  in the review summary and `V6PilotRunOutcome.delivery_integrity` when
+  `verdict == "supported"` and `approval_eligible is True`.
+- Reuses `V6PilotRunner`'s existing lease fencing and v6 ledger intent/receipt
+  reconciliation so exact-head replay produces zero duplicate model calls and
+  zero duplicate GitHub writes with **no second journal**.
+
+The standalone `V6DeliveryIntegrityCoordinator` remains available as an
+in-memory single-process reference seam. Cross-worker persistence of externally
+authenticated CI/QA receipts across separate checkpoint workspaces remains
+deferred to [#867](https://github.com/malsabbagh/review-sensei/issues/867).
 
 ## Cross-Repository Coordination
 

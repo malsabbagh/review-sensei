@@ -1,0 +1,865 @@
+"""Hosted V6PilotRunner qualification for opt-in delivery integrity (#864)."""
+
+from __future__ import annotations
+
+import hashlib
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+from review_sensei_github.v6_coordinator_client import V6CoordinatorClient
+from review_sensei_github.v6_delivery_integrity import (
+    _native_review_receipt_from_result,
+    apply_v6_delivery_integrity_to_review,
+    extract_v6_delivery_integrity_summary,
+)
+from review_sensei_github.v6_fresh_analysis import (
+    V6FreshAnalysisContext,
+    V6PlannedBatch,
+)
+from review_sensei_github.v6_pilot_runner import (
+    V6PilotRunConfig,
+    V6PilotRunner,
+)
+from review_sensei_github.v6_recovery_engine import RecoveryCompleted, RecoveryHold
+from review_sensei_github.v6_recovery_ledger import canonical_sha256
+from review_sensei_github.v6_workflow_event import WorkflowOperation
+
+from review_sensei.coverage import (
+    CoverageManifest,
+    FileCoverage,
+    HunkCoverage,
+)
+from review_sensei.delivery_integrity import build_git_diff_tree_inventory
+from review_sensei.diff import analyze_diff
+from review_sensei.models import ReviewComment, ReviewResult
+from review_sensei.outcomes import RunOutcome
+from review_sensei.service import ReviewRun
+from tests.github.test_v6_one_writer_runner import (
+    APP_ID,
+    BOT_LOGIN,
+    BOT_USER_ID,
+    OWNER,
+    PR_NUMBER,
+    REPO,
+    REPO_ID,
+    WORKFLOW_SHA,
+    _ScriptedTransport,
+    _SimulatedCoordinatorStore,
+    _SimulatedPRSurface,
+)
+
+REPOSITORY = f"{OWNER}/{REPO}"
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+def _make_git_repo(
+    root: Path,
+    *,
+    extra_out_of_scope: bool = False,
+    omit_requirement: bool = False,
+) -> tuple[Path, str, str, str]:
+    repo = root / "hosted-repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / "src").mkdir()
+    (repo / "src/titles.py").write_text(
+        "def normalize_title(s: str) -> str:\n    return s\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    if not omit_requirement:
+        (repo / "src/titles.py").write_text(
+            "def normalize_title(s: str) -> str:\n    return s.strip()\n",
+            encoding="utf-8",
+        )
+    if extra_out_of_scope:
+        (repo / "docs").mkdir(exist_ok=True)
+        (repo / "docs/notes.md").write_text("unrelated note\n", encoding="utf-8")
+    if omit_requirement and not extra_out_of_scope:
+        (repo / "README.md").write_text("touched only readme\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "head")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+    diff_text = subprocess.run(
+        ["git", "-C", str(repo), "diff", base_sha, head_sha],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    return repo, base_sha, head_sha, diff_text
+
+
+def _contract(
+    inv: dict[str, Any],
+    *,
+    repository: str = REPOSITORY,
+) -> dict[str, Any]:
+    return {
+        "schema": "sensei.review.integrity-input/1.0",
+        "contract_id": "hosted-v6-contract-1",
+        "revision": 1,
+        "subject": {
+            "repository": repository,
+            "base_sha": inv["base_sha"],
+            "merge_base_sha": inv["merge_base_sha"],
+            "head_sha": inv["head_sha"],
+        },
+        "requirements": [
+            {
+                "requirement_id": "REQ-1",
+                "description": "Trim leading/trailing whitespace from titles.",
+                "required_paths": ["src/titles.py"],
+                "required_checks": ["ci-unit"],
+            }
+        ],
+        "non_goals": [],
+        "allowed_paths": ["src/titles.py"],
+        "allowed_change_kinds": ["M"],
+        "allow_mode_changes": False,
+        "allow_type_changes": False,
+        "mandatory_checks": [
+            {
+                "check_id": "ci-unit",
+                "source": "native_ci",
+                "required_conclusion": "success",
+            },
+            {
+                "check_id": "review-native",
+                "source": "review_native",
+                "required_conclusion": "approved",
+            },
+        ],
+        "allowed_effects": ["review_comment"],
+    }
+
+
+def _ci_receipt(
+    head_sha: str,
+    base_sha: str,
+    *,
+    conclusion: str = "success",
+    repository: str = REPOSITORY,
+) -> dict[str, Any]:
+    return {
+        "check_id": "ci-unit",
+        "name": "ci-unit",
+        "repository": repository,
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "status": "completed",
+        "conclusion": conclusion,
+        "receipt_ref": f"ci:unit:{head_sha[:8]}",
+    }
+
+
+class _CountingPrimaryService:
+    def __init__(
+        self,
+        *,
+        review_status: str = "complete",
+        changed_paths: tuple[str, ...] = (),
+        hunk_ids: tuple[str, ...] = (),
+    ) -> None:
+        self.calls = 0
+        self.review_status = review_status
+        self.changed_paths = changed_paths
+        self.hunk_ids = hunk_ids
+        self.budget = None
+        self.decision_configuration = None
+        self.decision_provider = None
+
+    def run(self, _request: Any, **_kwargs: Any) -> Any:
+        self.calls += 1
+        fully_reviewed = self.review_status == "complete"
+        cov = CoverageManifest(
+            files=tuple(
+                FileCoverage(
+                    path=p,
+                    outcome="reviewed" if fully_reviewed else "partial",
+                    reason=None if fully_reviewed else "incomplete",
+                )
+                for p in self.changed_paths
+            ),
+            hunks=tuple(
+                HunkCoverage(
+                    index=idx,
+                    path=hid.split("#", 1)[0],
+                    outcome="reviewed" if fully_reviewed else "partial",
+                )
+                for idx, hid in enumerate(self.hunk_ids, start=1)
+            ),
+            enumeration_complete=fully_reviewed,
+            enumerated_paths=self.changed_paths,
+        )
+        result = ReviewResult(
+            summary="Primary review complete.",
+            comments=(),
+            model="fake-primary",
+            provider="fake",
+            review_status=self.review_status,
+            coverage=cov,
+        )
+        return ReviewRun(
+            result=result,
+            outcome=RunOutcome(
+                status="reviewed" if fully_reviewed else "incomplete",
+                stage_summary={},
+                provider_calls=1,
+            ),
+        )
+
+
+def _auto_approve_config_root(root: Path) -> Path:
+    cfg = root / "policy"
+    cfg.mkdir(exist_ok=True)
+    (cfg / ".reviewsensei.yml").write_text(
+        "schema: 1\n"
+        "inference:\n"
+        "  backend: cloud-ollama\n"
+        "  model: deepseek-v4.1-flash:cloud\n"
+        "github:\n"
+        "  automatic_reviews: true\n"
+        "  writes: true\n"
+        "  reviews: auto-approve\n"
+        "  mentions: false\n"
+        "  learning: disabled\n"
+        "  artifacts: none\n",
+        encoding="utf-8",
+    )
+    return cfg
+
+
+class V6HostedDeliveryIntegrityTests(unittest.TestCase):
+    def _run_hosted(
+        self,
+        *,
+        omit_requirement: bool = False,
+        extra_out_of_scope: bool = False,
+        claims: tuple[dict[str, Any], ...] = (),
+        ci_override: list[dict[str, Any]] | None = None,
+        review_status: str = "complete",
+        include_contract: bool = True,
+        replay: bool = False,
+        pass_base_sha: bool = True,
+        pass_repo_path: bool = True,
+    ) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, base_sha, head_sha, diff_text = _make_git_repo(
+                root,
+                extra_out_of_scope=extra_out_of_scope,
+                omit_requirement=omit_requirement,
+            )
+            inv = build_git_diff_tree_inventory(
+                repo, base_sha=base_sha, head_sha=head_sha
+            )
+            policy_root = _auto_approve_config_root(root)
+            policy_sha = hashlib.sha256(
+                (policy_root / ".reviewsensei.yml").read_bytes()
+            ).hexdigest()
+            config_sha = canonical_sha256({"reviews": "auto-approve"})
+
+            diff_bytes_sha = hashlib.sha256(diff_text.encode("utf-8")).hexdigest()
+            changed_paths = tuple(
+                sorted(
+                    {
+                        entry["new_path"]
+                        for entry in inv["entries"]
+                        if isinstance(entry.get("new_path"), str)
+                    }
+                )
+            )
+            analyzed = analyze_diff(diff_text)
+            batch_hunks = tuple(
+                f"{h.new_path or h.old_path}#h{h.index}" for h in analyzed.hunk_records
+            )
+            batch = V6PlannedBatch(
+                batch_id=f"batch-000-{diff_bytes_sha[:12]}",
+                diff_text=diff_text,
+                diff_sha256=diff_bytes_sha,
+                prompt_bytes=len(diff_text.encode("utf-8")),
+                paths=changed_paths,
+                primary_hunk_ids=batch_hunks,
+                parent_hunk_ids=batch_hunks,
+            )
+            service = _CountingPrimaryService(
+                review_status=review_status,
+                changed_paths=changed_paths,
+                hunk_ids=batch_hunks,
+            )
+            file_inventory = [
+                {
+                    "path": p,
+                    "status": "modified",
+                    "hunk_ids": [h for h in batch_hunks if h.startswith(f"{p}#")],
+                }
+                for p in changed_paths
+            ]
+            context = V6FreshAnalysisContext(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                pr_title="Normalize titles",
+                base_sha=base_sha,
+                merge_base_sha=base_sha,
+                head_sha=head_sha,
+                inventory_sha256=canonical_sha256(file_inventory),
+                inventory=tuple(file_inventory),
+                non_text_changes=(),
+                policy_digest=policy_sha,
+                configuration_digest=config_sha,
+                max_provider_calls=8,
+                planned_batches=(batch,),
+                all_expected_hunk_ids=batch_hunks,
+                sub_hunks_by_parent={},
+                combined_diff_sha256=diff_bytes_sha,
+                provider_name="fake",
+                model_name="fake-primary",
+                service=service,
+                repository_id=REPO_ID,
+            )
+
+            now = 1_764_200_000.0
+            pr = _SimulatedPRSurface(
+                head_sha=head_sha,
+                enable_v6_post_delivery_graphql=True,
+            )
+            pr.base_sha = base_sha
+            pr.native_review_diff = diff_text
+            coord_store = _SimulatedCoordinatorStore(
+                clock=lambda: now,
+                pr=pr,
+            )
+            coord_store.live_head_sha = head_sha
+            coord_client = V6CoordinatorClient(
+                base_url="https://coordinator.invalid",
+                oidc_token_provider=lambda: "oidc-jwt-token",
+                opener=coord_store.opener,
+                clock=lambda: now,
+            )
+            runner = V6PilotRunner(
+                coordinator=coord_client,
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
+                clock=lambda: now,
+                sleeper=lambda _s: None,
+                broker_fence_verifier=lambda _proof: {
+                    "repository_id": REPO_ID,
+                    "pull_request": PR_NUMBER,
+                    "pr_head_sha": head_sha,
+                    "pr_state": "open",
+                    "active_writer_epoch": coord_store.lease_epoch,
+                    "active_run_id": 7001,
+                    "active_run_attempt": 1,
+                    "run_status": "in_progress",
+                    "verified_by_broker": True,
+                },
+            )
+            ci_receipts = (
+                ci_override
+                if ci_override is not None
+                else [_ci_receipt(head_sha, base_sha)]
+            )
+            op_id = f"v6:{REPO_ID}:{PR_NUMBER}:{head_sha[:12]}:pr_review_publish"
+            run_cfg = V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=head_sha,
+                operation_id=op_id,
+                capabilities=("review_publish", "check_publish", "thread_resolve"),
+                run_id=7001,
+                run_attempt=1,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+                analyze_fresh_pr=True,
+                require_published_verdict=True,
+                base_sha=base_sha if pass_base_sha else None,
+                workflow_operation=WorkflowOperation(
+                    head_sha=head_sha,
+                    operation="review",
+                    verify=lambda: None,
+                    base_sha=base_sha if pass_base_sha else None,
+                    review_author={"login": "alice", "id": 9001, "type": "User"},
+                ),
+                policy_root=policy_root,
+                policy_digest=policy_sha,
+                configuration_digest=config_sha,
+                fresh_analysis_context_loader=lambda: context,
+                delivery_integrity_contract=(
+                    _contract(inv) if include_contract else None
+                ),
+                delivery_integrity_repo_path=repo if pass_repo_path else None,
+                delivery_integrity_claims=claims,
+                delivery_integrity_ci_receipts=ci_receipts,
+            )
+            outcome = runner.run(run_cfg)
+            reviews_after_first = len(pr.reviews)
+            checks_after_first = len(pr.check_runs)
+            calls_after_first = service.calls
+
+            replay_outcome = None
+            if replay:
+                replay_cfg = V6PilotRunConfig(
+                    **{
+                        **run_cfg.__dict__,
+                        "run_id": 7002,
+                    }
+                )
+                replay_outcome = runner.run(replay_cfg)
+            return {
+                "outcome": outcome,
+                "replay_outcome": replay_outcome,
+                "pr": pr,
+                "calls_first": calls_after_first,
+                "calls_total": service.calls,
+                "reviews_first": reviews_after_first,
+                "checks_first": checks_after_first,
+                "head_sha": head_sha,
+                "base_sha": base_sha,
+            }
+
+    def test_01_clean_candidate_approves_and_replays_without_duplicates(self) -> None:
+        res = self._run_hosted(replay=True)
+        outcome = res["outcome"]
+        replay = res["replay_outcome"]
+        pr = res["pr"]
+        self.assertEqual(outcome.status, "completed")
+        self.assertEqual(outcome.check_conclusion, "success")
+        self.assertIsNotNone(outcome.approval_review_id)
+        self.assertIsNotNone(outcome.delivery_integrity)
+        assert outcome.delivery_integrity is not None
+        self.assertEqual(outcome.delivery_integrity["verdict"], "supported")
+        self.assertTrue(outcome.delivery_integrity["approval_eligible"])
+        self.assertIn(
+            outcome.delivery_integrity["assessment_sha256"],
+            pr.reviews[0]["body"],
+        )
+        self.assertTrue(any(r["state"] == "APPROVED" for r in pr.reviews))
+        # Replay produces zero duplicate model calls and zero duplicate GitHub writes.
+        self.assertEqual(replay.status, "completed")
+        assert isinstance(replay.recovery_outcome, RecoveryCompleted)
+        self.assertTrue(replay.recovery_outcome.reconciled_from_existing_effect)
+        self.assertEqual(replay.delivery_integrity, outcome.delivery_integrity)
+        self.assertEqual(res["calls_total"], res["calls_first"])
+        self.assertEqual(len(pr.reviews), res["reviews_first"])
+        self.assertEqual(len(pr.check_runs), res["checks_first"])
+
+    def test_02_missing_criterion_requests_changes_without_approval(self) -> None:
+        res = self._run_hosted(omit_requirement=True)
+        outcome = res["outcome"]
+        pr = res["pr"]
+        self.assertEqual(outcome.check_conclusion, "failure")
+        self.assertIsNone(outcome.approval_review_id)
+        self.assertFalse(any(r["state"] == "APPROVED" for r in pr.reviews))
+        self.assertEqual(pr.reviews[0]["state"], "CHANGES_REQUESTED")
+        self.assertIn(r"Delivery integrity \[missing\]", pr.reviews[0]["body"])
+        self.assertIn("lens: Delivery Integrity", pr.reviews[0]["body"])
+        assert outcome.delivery_integrity is not None
+        self.assertEqual(outcome.delivery_integrity["verdict"], "changes_requested")
+        self.assertFalse(outcome.delivery_integrity["approval_eligible"])
+
+    def test_03_out_of_scope_change_requests_changes_without_approval(self) -> None:
+        res = self._run_hosted(extra_out_of_scope=True)
+        outcome = res["outcome"]
+        pr = res["pr"]
+        self.assertEqual(outcome.check_conclusion, "failure")
+        self.assertIsNone(outcome.approval_review_id)
+        self.assertEqual(pr.reviews[0]["state"], "CHANGES_REQUESTED")
+        assert outcome.delivery_integrity is not None
+        self.assertEqual(outcome.delivery_integrity["verdict"], "changes_requested")
+
+    def test_04_false_completion_claim_requests_changes(self) -> None:
+        res = self._run_hosted(
+            omit_requirement=True,
+            claims=(
+                {
+                    "claim_id": "CLM-1",
+                    "source": "pr_body",
+                    "requirement_id": "REQ-1",
+                    "text": "Implemented title trimming and verified tests pass.",
+                    "asserted_status": "implemented",
+                },
+            ),
+        )
+        outcome = res["outcome"]
+        pr = res["pr"]
+        self.assertEqual(outcome.check_conclusion, "failure")
+        self.assertIsNone(outcome.approval_review_id)
+        self.assertEqual(pr.reviews[0]["state"], "CHANGES_REQUESTED")
+        self.assertIn("CLM-1", pr.reviews[0]["body"])
+
+    def test_05_wrong_subject_swapped_receipt_requests_changes(self) -> None:
+        res = self._run_hosted(
+            ci_override=[_ci_receipt("deadbeef" * 5, "0" * 40)],
+        )
+        outcome = res["outcome"]
+        pr = res["pr"]
+        self.assertEqual(outcome.check_conclusion, "failure")
+        self.assertIsNone(outcome.approval_review_id)
+        self.assertEqual(pr.reviews[0]["state"], "CHANGES_REQUESTED")
+
+    def test_06_skipped_mandatory_check_requests_changes(self) -> None:
+        res = self._run_hosted(
+            ci_override=[
+                {
+                    "check_id": "ci-unit",
+                    "name": "ci-unit",
+                    "repository": REPOSITORY,
+                    "status": "completed",
+                    "conclusion": "skipped",
+                    "receipt_ref": "ci:unit:skipped",
+                }
+            ],
+        )
+        outcome = res["outcome"]
+        pr = res["pr"]
+        self.assertEqual(outcome.check_conclusion, "failure")
+        self.assertIsNone(outcome.approval_review_id)
+        self.assertEqual(pr.reviews[0]["state"], "CHANGES_REQUESTED")
+
+    def test_07_incomplete_primary_coverage_fails_closed(self) -> None:
+        res = self._run_hosted(review_status="partial")
+        outcome = res["outcome"]
+        pr = res["pr"]
+        self.assertNotEqual(outcome.check_conclusion, "success")
+        self.assertIsNone(outcome.approval_review_id)
+        self.assertIsNone(outcome.delivery_integrity)
+        self.assertEqual(pr.reviews, [])
+        self.assertFalse(any(r["state"] == "APPROVED" for r in pr.reviews))
+        self.assertEqual(outcome.status, "hold")
+        self.assertFalse(outcome.lease_released)
+
+    def test_08_missing_repo_path_fails_closed(self) -> None:
+        res = self._run_hosted(pass_repo_path=False)
+        outcome = res["outcome"]
+        self.assertEqual(outcome.status, "hold")
+        self.assertIsInstance(outcome.recovery_outcome, RecoveryHold)
+        self.assertFalse(outcome.lease_released)
+        self.assertEqual(outcome.diagnostic, "v6_delivery_integrity_inputs_missing")
+        self.assertIsNone(outcome.approval_review_id)
+
+    def test_09_disabled_without_contract_leaves_default_unchanged(self) -> None:
+        res = self._run_hosted(include_contract=False)
+        outcome = res["outcome"]
+        self.assertEqual(outcome.status, "completed")
+        self.assertIsNone(outcome.delivery_integrity)
+
+    def test_10_deletion_only_out_of_scope_change_anchors_to_old_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "hosted-del-repo"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.name", "Test")
+            _git(repo, "config", "user.email", "test@example.com")
+            (repo / "src").mkdir()
+            (repo / "src/obsolete.py").write_text("VALUE = 1\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "base")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+
+            (repo / "src/obsolete.py").unlink()
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "delete obsolete")
+            head_sha = _git(repo, "rev-parse", "HEAD")
+            diff_text = subprocess.run(
+                ["git", "-C", str(repo), "diff", base_sha, head_sha],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            inv = build_git_diff_tree_inventory(
+                repo, base_sha=base_sha, head_sha=head_sha
+            )
+            policy_root = _auto_approve_config_root(root)
+            policy_sha = hashlib.sha256(
+                (policy_root / ".reviewsensei.yml").read_bytes()
+            ).hexdigest()
+            config_sha = canonical_sha256({"reviews": "auto-approve"})
+            diff_bytes_sha = hashlib.sha256(diff_text.encode("utf-8")).hexdigest()
+            analyzed = analyze_diff(diff_text)
+            batch_hunks = tuple(
+                f"{h.new_path or h.old_path}#h{h.index}" for h in analyzed.hunk_records
+            )
+            file_inventory = [
+                {
+                    "path": "src/obsolete.py",
+                    "status": "removed",
+                    "hunk_ids": list(batch_hunks),
+                }
+            ]
+            batch = V6PlannedBatch(
+                batch_id=f"batch-000-{diff_bytes_sha[:12]}",
+                diff_text=diff_text,
+                diff_sha256=diff_bytes_sha,
+                prompt_bytes=len(diff_text.encode("utf-8")),
+                paths=("src/obsolete.py",),
+                primary_hunk_ids=batch_hunks,
+                parent_hunk_ids=batch_hunks,
+            )
+            service = _CountingPrimaryService(
+                review_status="complete",
+                changed_paths=("src/obsolete.py",),
+                hunk_ids=batch_hunks,
+            )
+            context = V6FreshAnalysisContext(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                pr_title="Delete obsolete module",
+                base_sha=base_sha,
+                merge_base_sha=base_sha,
+                head_sha=head_sha,
+                inventory_sha256=canonical_sha256(file_inventory),
+                inventory=tuple(file_inventory),
+                non_text_changes=(),
+                policy_digest=policy_sha,
+                configuration_digest=config_sha,
+                max_provider_calls=8,
+                planned_batches=(batch,),
+                all_expected_hunk_ids=batch_hunks,
+                sub_hunks_by_parent={},
+                combined_diff_sha256=diff_bytes_sha,
+                provider_name="fake",
+                model_name="fake-primary",
+                service=service,
+                repository_id=REPO_ID,
+            )
+            now = 1_764_200_000.0
+            pr = _SimulatedPRSurface(
+                head_sha=head_sha,
+                enable_v6_post_delivery_graphql=True,
+            )
+            pr.base_sha = base_sha
+            pr.native_review_diff = diff_text
+            coord_store = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr)
+            coord_store.live_head_sha = head_sha
+            runner = V6PilotRunner(
+                coordinator=V6CoordinatorClient(
+                    base_url="https://coordinator.invalid",
+                    oidc_token_provider=lambda: "oidc-jwt-token",
+                    opener=coord_store.opener,
+                    clock=lambda: now,
+                ),
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
+                clock=lambda: now,
+                sleeper=lambda _s: None,
+                broker_fence_verifier=lambda _proof: {
+                    "repository_id": REPO_ID,
+                    "pull_request": PR_NUMBER,
+                    "pr_head_sha": head_sha,
+                    "pr_state": "open",
+                    "active_writer_epoch": coord_store.lease_epoch,
+                    "active_run_id": 7001,
+                    "active_run_attempt": 1,
+                    "run_status": "in_progress",
+                    "verified_by_broker": True,
+                },
+            )
+            outcome = runner.run(
+                V6PilotRunConfig(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    head_sha=head_sha,
+                    operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:{head_sha[:12]}:pr_review_publish",
+                    capabilities=("review_publish", "check_publish", "thread_resolve"),
+                    run_id=7001,
+                    run_attempt=1,
+                    workflow_sha=WORKFLOW_SHA,
+                    expected_app_id=APP_ID,
+                    expected_bot_login=BOT_LOGIN,
+                    expected_bot_user_id=BOT_USER_ID,
+                    analyze_fresh_pr=True,
+                    require_published_verdict=True,
+                    base_sha=base_sha,
+                    workflow_operation=WorkflowOperation(
+                        head_sha=head_sha,
+                        operation="review",
+                        verify=lambda: None,
+                        base_sha=base_sha,
+                        review_author={"login": "alice", "id": 9001, "type": "User"},
+                    ),
+                    policy_root=policy_root,
+                    policy_digest=policy_sha,
+                    configuration_digest=config_sha,
+                    fresh_analysis_context_loader=lambda: context,
+                    delivery_integrity_contract=_contract(inv),
+                    delivery_integrity_repo_path=repo,
+                    delivery_integrity_ci_receipts=[_ci_receipt(head_sha, base_sha)],
+                )
+            )
+            self.assertEqual(outcome.check_conclusion, "failure")
+            self.assertIsNone(outcome.approval_review_id)
+            self.assertEqual(pr.reviews[0]["state"], "CHANGES_REQUESTED")
+            assert outcome.delivery_integrity is not None
+            self.assertEqual(outcome.delivery_integrity["verdict"], "changes_requested")
+            self.assertFalse(outcome.delivery_integrity["approval_eligible"])
+
+    def test_11_native_receipt_blocks_on_primary_finding_and_corrupt_decision_pass(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base_sha, head_sha, _ = _make_git_repo(Path(tmp))
+            inv = build_git_diff_tree_inventory(
+                repo, base_sha=base_sha, head_sha=head_sha
+            )
+            blocked_result = ReviewResult(
+                summary="Found defect.",
+                comments=(
+                    ReviewComment(
+                        path="src/titles.py",
+                        line=2,
+                        body="Blocking defect.",
+                        blocking=True,
+                        severity="high",
+                        category="correctness",
+                        side="RIGHT",
+                        effective_blocking=True,
+                    ),
+                ),
+                model="fake-primary",
+                provider="fake",
+                review_status="complete",
+            )
+            receipt, cov_ok, blocking = _native_review_receipt_from_result(
+                blocked_result,
+                inventory=inv,
+                operation_id="op-blocked",
+            )
+            self.assertTrue(cov_ok)
+            self.assertEqual(blocking, 1)
+            self.assertEqual(receipt["verdict"], "changes_requested")
+            self.assertEqual(receipt["verification"]["status"], "failed")
+            _, summary = apply_v6_delivery_integrity_to_review(
+                blocked_result,
+                repository=REPOSITORY,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                repo_path=repo,
+                contract=_contract(inv),
+                operation_id="op-blocked",
+                ci_receipts=[_ci_receipt(head_sha, base_sha)],
+            )
+            self.assertFalse(summary["approval_eligible"])
+
+            corrupt_result = ReviewResult(
+                summary="Corrupt decision pass.",
+                comments=(),
+                model="fake-primary",
+                provider="fake",
+                review_status="complete",
+            )
+            object.__setattr__(corrupt_result, "decision_pass", "not-a-mapping")
+            corrupt_receipt, corrupt_cov_ok, _ = _native_review_receipt_from_result(
+                corrupt_result,
+                inventory=inv,
+                operation_id="op-corrupt",
+            )
+            self.assertFalse(corrupt_cov_ok)
+            self.assertEqual(corrupt_receipt["verification"]["status"], "incomplete")
+            self.assertIsNone(corrupt_receipt["verification"]["decisions_sha256"])
+
+    def test_12_replay_extraction_rejects_unanchored_mismatched_and_conflicting_bodies(
+        self,
+    ) -> None:
+        sha_a = "a" * 64
+        sha_b = "b" * 64
+        head = "1" * 40
+        op = "v6:101:12:111111111111:pr_review_publish"
+        line = (
+            f"Delivery integrity: supported "
+            f"(assessment_sha256={sha_a}, receipt=sensei.review.stage-receipt/1.0, "
+            f"receipt_sha256={sha_a}, blocking=0, coverage_complete=true, approval_eligible=true)."
+        )
+        trailer = f"\n\n<!-- reviewsensei:v6:effect op={op} sha256={sha_a} -->"
+        valid = {"commit_id": head, "body": line + trailer}
+
+        parsed = extract_v6_delivery_integrity_summary(
+            [valid], expected_operation_id=op, expected_head_sha=head
+        )
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["verdict"], "supported")
+        self.assertTrue(parsed["approval_eligible"])
+
+        # Missing effect trailer (e.g., human-crafted text) -> rejected.
+        self.assertIsNone(
+            extract_v6_delivery_integrity_summary(
+                [{"commit_id": head, "body": line}],
+                expected_operation_id=op,
+                expected_head_sha=head,
+            )
+        )
+        # Mismatched commit_id -> rejected.
+        self.assertIsNone(
+            extract_v6_delivery_integrity_summary(
+                [{"commit_id": "2" * 40, "body": line + trailer}],
+                expected_operation_id=op,
+                expected_head_sha=head,
+            )
+        )
+        # Mismatched operation_id -> rejected.
+        self.assertIsNone(
+            extract_v6_delivery_integrity_summary(
+                [valid],
+                expected_operation_id="v6:101:12:other:pr_review_publish",
+                expected_head_sha=head,
+            )
+        )
+        # Unknown verdict token -> rejected.
+        bad_verdict = line.replace("supported", "fabricated")
+        self.assertIsNone(
+            extract_v6_delivery_integrity_summary(
+                [{"commit_id": head, "body": bad_verdict + trailer}],
+                expected_operation_id=op,
+                expected_head_sha=head,
+            )
+        )
+        # Multiple conflicting lines in one body -> rejected.
+        alt_line = (
+            f"Delivery integrity: changes_requested — 1 blocking finding(s) "
+            f"(assessment_sha256={sha_b}, receipt=sensei.review.stage-receipt/1.0, "
+            f"receipt_sha256={sha_b}, blocking=1, coverage_complete=true, approval_eligible=false)."
+        )
+        self.assertIsNone(
+            extract_v6_delivery_integrity_summary(
+                [{"commit_id": head, "body": line + "\n" + alt_line + trailer}],
+                expected_operation_id=op,
+                expected_head_sha=head,
+            )
+        )
+        # Conflicting payloads -> rejected.
+        self.assertIsNone(
+            extract_v6_delivery_integrity_summary(
+                [valid, {"commit_id": head, "body": alt_line + trailer}],
+                expected_operation_id=op,
+                expected_head_sha=head,
+            )
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3480,6 +3480,12 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                 pause_accounting["run_calls"] = calls_started_this_run
                 pause_accounting["op_calls_total"] = known_op_calls
                 pause_accounting["op_calls_unknown"] = op_calls_unknown
+        if scoped_request.post_analysis_transform is not None:
+            merged_result = scoped_request.post_analysis_transform(merged_result)
+        has_di_blockers = scoped_request.post_analysis_transform is not None and any(
+            c.category == "delivery_integrity" and c.blocks_approval
+            for c in merged_result.comments
+        )
         raw_findings, raw_digests = finalize_v6_fresh_analysis_result(
             context,
             ordered_batch_results,
@@ -3493,6 +3499,18 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                 else {}
             ),
         )
+        if has_di_blockers and not any(
+            isinstance(item, Mapping)
+            and item.get("category") == "delivery_integrity"
+            and bool(item.get("effective_blocking", item.get("blocking")))
+            for env in raw_findings
+            if isinstance(env, Mapping)
+            for item in (env.get("findings") or ())
+        ):
+            raise ReviewInputError(
+                "delivery integrity blocking findings dropped during finalization",
+                diagnostic="v6_delivery_integrity_findings_dropped",
+            )
         # Reuse the existing checksummed inline/manifest result: no second
         # charge, API write, client-side cache or ledger schema on restart.
         raw_digests = (

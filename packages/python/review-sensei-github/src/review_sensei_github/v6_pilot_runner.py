@@ -623,6 +623,13 @@ class V6PilotRunConfig:
     source_kind: str | None = None
     review_remaining: bool = False
     policy_commit: str | None = None
+    delivery_integrity_contract: Mapping[str, Any] | None = None
+    delivery_integrity_repo_path: Path | None = None
+    delivery_integrity_claims: Sequence[Mapping[str, Any]] = ()
+    delivery_integrity_ci_receipts: Sequence[Mapping[str, Any]] = ()
+    delivery_integrity_qa_receipts: Sequence[Mapping[str, Any]] = ()
+    delivery_integrity_pstack_receipts: Sequence[Mapping[str, Any]] = ()
+    delivery_integrity_include_working_tree: bool = False
 
 
 def _historical_remaining_dispositions(
@@ -776,6 +783,7 @@ class V6PilotRunOutcome:
     published_review_verdict: int | None = None
     workflow_resume_attempted: bool = False
     throttle_rerun: ThrottleRerunTarget | None = None
+    delivery_integrity: Mapping[str, Any] | None = None
     _details: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
@@ -857,6 +865,8 @@ class V6PilotRunOutcome:
             payload["post_delivery_diagnostics"] = list(self.post_delivery_diagnostics)
         if self.analyzed_head_sha is not None:
             payload["analyzed_head_sha"] = self.analyzed_head_sha
+        if self.delivery_integrity is not None:
+            payload["delivery_integrity"] = dict(self.delivery_integrity)
         return payload
 
     def write(self, path: Path | None) -> None:
@@ -3170,6 +3180,7 @@ class V6PilotRunner:
         post_approval_review_id: int | None = None
         post_resolved_thread_ids: tuple[str, ...] = ()
         post_delivery_diagnostics: tuple[str, ...] = ()
+        captured_delivery_integrity: list[dict[str, Any]] = []
         approval_writer: V6ApprovalWriter | None = None
         post_delivery_client: DualCredentialGitHubClient | None = None
         post_maintainer_state: V6MaintainerState | None = pre_loaded_maintainer_state
@@ -3290,6 +3301,48 @@ class V6PilotRunner:
                 run_id=config.run_id,
                 run_attempt=config.run_attempt,
             )
+            delivery_integrity_transform: Callable[[Any], Any] | None = None
+            if config.delivery_integrity_contract is not None:
+                di_base_sha = config.base_sha or (
+                    config.workflow_operation.base_sha
+                    if config.workflow_operation is not None
+                    else None
+                )
+                if di_base_sha is None or config.delivery_integrity_repo_path is None:
+                    # Caught by run()'s fail-closed (ReviewSenseiError, V6CoordinatorError)
+                    # handler, emitting a fenced RecoveryHold outcome without releasing lease.
+                    raise ReviewInputError(
+                        "hosted delivery integrity requires base_sha and "
+                        "delivery_integrity_repo_path",
+                        diagnostic="v6_delivery_integrity_inputs_missing",
+                    )
+                from .v6_delivery_integrity import (
+                    apply_v6_delivery_integrity_to_review,
+                )
+
+                di_contract = config.delivery_integrity_contract
+                di_repo_path = config.delivery_integrity_repo_path
+
+                def _apply_di(review_result: Any) -> Any:
+                    updated, di_summary = apply_v6_delivery_integrity_to_review(
+                        review_result,
+                        repository=f"{config.owner}/{config.repo}",
+                        base_sha=di_base_sha,
+                        head_sha=config.head_sha,
+                        repo_path=di_repo_path,
+                        contract=di_contract,
+                        operation_id=config.operation_id,
+                        claims=config.delivery_integrity_claims,
+                        ci_receipts=config.delivery_integrity_ci_receipts,
+                        qa_receipts=config.delivery_integrity_qa_receipts,
+                        pstack_receipts=config.delivery_integrity_pstack_receipts,
+                        include_working_tree=config.delivery_integrity_include_working_tree,
+                    )
+                    captured_delivery_integrity.append(di_summary)
+                    return updated
+
+                delivery_integrity_transform = _apply_di
+
             request = RecoveryRequest(
                 owner=config.owner,
                 repo=config.repo,
@@ -3428,6 +3481,7 @@ class V6PilotRunner:
                     config.workflow_operation is not None
                     and config.workflow_operation.full_rescan
                 ),
+                post_analysis_transform=delivery_integrity_transform,
             )
 
             checkpoint_fence = (
@@ -4250,6 +4304,46 @@ class V6PilotRunner:
             if published_verdict is None:
                 diag_code = diag_code or "v6_published_verdict_unverified"
                 outcome_status = "hold"
+        delivery_integrity_summary: dict[str, Any] | None = None
+        if outcome_status == "completed":
+            if captured_delivery_integrity:
+                delivery_integrity_summary = captured_delivery_integrity[-1]
+            elif (
+                config.delivery_integrity_contract is not None
+                and isinstance(recovery_outcome, RecoveryCompleted)
+                and recovery_outcome.reconciled_from_existing_effect
+            ):
+                from .v6_delivery_integrity import extract_v6_delivery_integrity_summary
+
+                try:
+                    existing_reviews = self._paginate_workflow_get(
+                        dual_client,
+                        endpoint_id="pr_reviews",
+                        initial_path=(
+                            f"/repos/{config.owner}/{config.repo}/pulls/"
+                            f"{config.pull_request}/reviews?per_page=100"
+                        ),
+                        config=config,
+                    )
+                    matched_reviews = [
+                        rev
+                        for rev in existing_reviews
+                        if str(rev.get("id")) == str(recovery_outcome.github_effect_id)
+                        and rev.get("commit_id") == config.head_sha
+                        and verify_app_authored_record(
+                            rev,
+                            expected_app_id=effective_expected_app_id or grant.app_id,
+                            expected_bot_login=config.expected_bot_login,
+                            expected_bot_user_id=config.expected_bot_user_id,
+                        )
+                    ]
+                    delivery_integrity_summary = extract_v6_delivery_integrity_summary(
+                        matched_reviews,
+                        expected_operation_id=config.operation_id,
+                        expected_head_sha=config.head_sha,
+                    )
+                except (ReviewSenseiError, V6CoordinatorError, OSError):
+                    delivery_integrity_summary = None
         return self._write_outcome(
             config,
             V6PilotRunOutcome(
@@ -4272,6 +4366,7 @@ class V6PilotRunner:
                 approval_review_id=post_approval_review_id,
                 resolved_thread_ids=post_resolved_thread_ids,
                 post_delivery_diagnostics=post_delivery_diagnostics,
+                delivery_integrity=delivery_integrity_summary,
             ),
         )
 
