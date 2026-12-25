@@ -475,7 +475,14 @@ def exact_fixed_prior_threads(
     inventory = envelope.get("file_inventory")
     coverage = envelope.get("coverage")
     status = envelope.get("review_status")
-    is_complete = status == "complete"
+    is_complete = status == "complete" and (
+        decision is None
+        or (
+            isinstance(decision, Mapping)
+            and decision.get("schema_version") in ("1.0", "1.1", "2.0")
+            and decision.get("status") == "complete"
+        )
+    )
     is_exact_partial = (
         status == "partial"
         and isinstance(decision, Mapping)

@@ -1244,3 +1244,108 @@ class CompleteReviewSharedFingerprintTests(unittest.TestCase):
                 self.assertNotIn("verified_prior_thread_fixes", envelope)
                 self.assertEqual(len(envelope["carried_forward_findings"]), 2)
                 self.assertEqual(exact_fixed_prior_threads(envelope, _HEAD_B), {})
+
+    def test_exact_fixed_prior_threads_rejects_inconsistent_complete_envelopes(self):
+        c1, c2 = _pr857_comments()
+        pf1 = _as_prior(c1, "THREAD-EAD1DD", head=OLD)
+        pf2 = _as_prior(c2, "THREAD-7E84B7", head=OLD)
+        ctx, result = _complete_case(
+            head_sha=_HEAD_B,
+            prior_head_sha=OLD,
+            priors=(pf1, pf2),
+            current_comments=(),
+            diff_text=_SHARED_DIFF,
+            changed_paths=(_USERS_PATH,),
+        )
+        ctx.service.provider = mock.Mock(
+            spec=["complete"],
+            complete=mock.Mock(
+                return_value=ProviderResponse(
+                    text=json.dumps(
+                        {
+                            "head_sha": _HEAD_B,
+                            "assessments": [
+                                {
+                                    "fingerprint": pf1.instance,
+                                    "status": "fixed",
+                                    "evidence_path": _USERS_PATH,
+                                    "evidence_excerpt": f" def lookup_user(user_id):\n{_LOOKUP_ADDED}",
+                                    "rationale": "Added validate_lookup_user authorization check in lookup_user.",
+                                    "current_claims": {},
+                                }
+                            ],
+                        }
+                    ),
+                    provider="test",
+                    model="reviewer",
+                )
+            ),
+        )
+        assessments, _ = verify_context_carried_forward_fixes(
+            ctx,
+            merged_result=result,
+            batch_results=(result,),
+            remaining_provider_calls=2,
+        )
+        payloads, _ = finalize_v6_fresh_analysis_result(
+            ctx, (result,), assessments, merged_result=result
+        )
+        base_env = payloads[0]
+        self.assertEqual(
+            list(exact_fixed_prior_threads(base_env, _HEAD_B)), ["THREAD-EAD1DD"]
+        )
+        for label, bad_env in (
+            ("coverage_only_partial", {**base_env, "coverage_only_partial": True}),
+            (
+                "not_fully_reviewed",
+                {
+                    **base_env,
+                    "coverage": {
+                        "fully_reviewed": False,
+                        "enumeration_complete": True,
+                    },
+                },
+            ),
+            (
+                "not_enumerated",
+                {
+                    **base_env,
+                    "coverage": {
+                        "fully_reviewed": True,
+                        "enumeration_complete": False,
+                    },
+                },
+            ),
+            (
+                "incomplete_decision_pass",
+                {
+                    **base_env,
+                    "decision_pass": {
+                        "schema_version": "1.0",
+                        "status": "incomplete",
+                    },
+                },
+            ),
+            ("malformed_decision_pass", {**base_env, "decision_pass": "complete"}),
+            (
+                "unknown_decision_schema",
+                {
+                    **base_env,
+                    "decision_pass": {
+                        "schema_version": "9.9",
+                        "status": "complete",
+                    },
+                },
+            ),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(exact_fixed_prior_threads(bad_env, _HEAD_B), {})
+        valid_with_decision = {
+            **base_env,
+            "coverage": {"fully_reviewed": True, "enumeration_complete": True},
+            "decision_pass": {"schema_version": "1.0", "status": "complete"},
+        }
+        self.assertEqual(
+            list(exact_fixed_prior_threads(valid_with_decision, _HEAD_B)),
+            ["THREAD-EAD1DD"],
+        )

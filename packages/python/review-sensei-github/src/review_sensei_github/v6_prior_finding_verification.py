@@ -630,7 +630,7 @@ def verify_carried_forward_prior_findings(
         pass_candidates: Sequence[PriorFinding],
         pass_exact_current: Mapping[str, Sequence[ReviewComment]] | None,
     ) -> None:
-        if not pass_candidates:
+        if not pass_candidates or exhausted():
             return
 
         def admit(
