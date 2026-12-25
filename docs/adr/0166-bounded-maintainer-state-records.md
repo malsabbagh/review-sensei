@@ -4,7 +4,7 @@ Status: Proposed
 Date: 2026-12-25
 Decision owner and reviewers: ReviewSensei maintainers
 Related issue: [#872](https://github.com/malsabbagh/review-sensei/issues/872)
-Related PR: to be added when opened
+Related PR: [#873](https://github.com/malsabbagh/review-sensei/pull/873)
 
 ## Context
 
