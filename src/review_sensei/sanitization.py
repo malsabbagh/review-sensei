@@ -1136,15 +1136,41 @@ def project_stage_input(
     return body, provenance
 
 
+def _format_route(route: Mapping[str, Any] | str | None) -> str:
+    if route is None:
+        return "unknown"
+    if isinstance(route, str):
+        return route or "unknown"
+    provider = route.get("provider")
+    model = route.get("model")
+    if isinstance(provider, str) and provider:
+        if isinstance(model, str) and model:
+            return f"{provider}:{model}"
+        return provider
+    return "unknown"
+
+
+def _normalize_usage(usage: Mapping[str, Any] | None) -> dict[str, int | None] | None:
+    if usage is None:
+        return None
+    normalized: dict[str, int | None] = {}
+    for key in ("input_tokens", "output_tokens", "total_tokens"):
+        if key in usage:
+            val = usage[key]
+            if val is None or (type(val) is int and val >= 0):
+                normalized[key] = val
+    return normalized or None
+
+
 def build_stage_receipt(
     *,
     stage: str,
     operation_id: str,
     attempt_id: str,
-    requested_route: Mapping[str, Any],
-    observed_route: Mapping[str, Any] | None,
+    requested_route: Mapping[str, Any] | str,
+    observed_route: Mapping[str, Any] | str | None,
     method_version: str,
-    prompt_version: str,
+    prompt_version: str | None,
     input_digest: str,
     output_digest: str | None,
     predecessor_digests: Sequence[str],
@@ -1164,18 +1190,22 @@ def build_stage_receipt(
         "stage": stage,
         "operation_id": operation_id,
         "attempt_id": attempt_id,
-        "requested_route": dict(requested_route),
-        "observed_route": dict(observed_route)
-        if observed_route is not None
-        else "unknown",
+        "requested_route": _format_route(requested_route),
+        "observed_route": _format_route(observed_route),
         "method_version": method_version,
         "prompt_version": prompt_version,
         "input_digest": input_digest,
         "output_digest": output_digest,
         "predecessor_digests": list(predecessor_digests),
-        "sanitization": provenance.to_dict(),
+        "sanitizer": {
+            "mode": provenance.outcome,
+            "redacted_count": (
+                provenance.replacement_count + provenance.field_replacement_count
+            ),
+            "policy_version": provenance.sanitizer_version,
+        },
         "calls": calls,
-        "usage": dict(usage) if usage is not None else "unknown",
+        "usage": _normalize_usage(usage),
         "cost": cost,
         "status": status,
         "limitations": merged_limitations,

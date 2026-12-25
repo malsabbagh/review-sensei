@@ -39,7 +39,12 @@
       ]
     },
     "input_digest": {"$ref": "#/$defs/sha256"},
-    "output_digest": {"$ref": "#/$defs/sha256"},
+    "output_digest": {
+      "oneOf": [
+        {"$ref": "#/$defs/sha256"},
+        {"type": "null"}
+      ]
+    },
     "predecessor_digests": {
       "type": "array",
       "items": {"$ref": "#/$defs/sha256"}
@@ -106,7 +111,14 @@
       ]
     },
     "status": {
-      "enum": ["supported", "changes_requested", "hold", "failed", "replayed"]
+      "enum": [
+        "supported",
+        "changes_requested",
+        "hold",
+        "failed",
+        "replayed",
+        "completed"
+      ]
     },
     "limitations": {
       "type": "array",
