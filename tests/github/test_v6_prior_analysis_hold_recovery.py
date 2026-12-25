@@ -561,6 +561,7 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             )
         )
         self.assertFalse(settled(ledger, expected_bot_login="other[bot]"))
+        self.assertFalse(settled(ledger, expected_bot_login=BOT_LOGIN.swapcase()))
         self.assertFalse(settled(ledger, expected_bot_user_id=BOT_USER_ID + 1))
         self.assertFalse(settled(ledger, native_reviews=()))
         foreign_review_payload = copy.deepcopy(review_payload)
@@ -661,6 +662,12 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         )
         self.assertEqual(
             takeover(native_review=True, expected_bot_login="other[bot]").blocker,
+            "corrupted_app_ledger_marker",
+        )
+        self.assertEqual(
+            takeover(
+                native_review=True, expected_bot_login=BOT_LOGIN.swapcase()
+            ).blocker,
             "corrupted_app_ledger_marker",
         )
         self.assertEqual(

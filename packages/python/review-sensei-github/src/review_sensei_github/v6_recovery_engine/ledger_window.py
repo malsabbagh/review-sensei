@@ -428,7 +428,7 @@ class _CollectedLedger:
                 or review_writer.app_id != expected_app_id
                 or (
                     expected_bot_login is not None
-                    and review_writer.login.casefold() != expected_bot_login.casefold()
+                    and review_writer.login != expected_bot_login
                 )
                 or (
                     expected_bot_user_id is not None
