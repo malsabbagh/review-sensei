@@ -196,7 +196,7 @@ _KV_SENSITIVE_RE = re.compile(
     r"(?i)(?P<head>\b(?:[A-Z0-9_]+_)?(?:PRIVATE_KEY|API_KEY|API_SECRET|CLIENT_SECRET|"
     r"ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|SECRET_KEY|DB_PASSWORD|PASSWORD|PASSWD|"
     r"PASS_PHRASE|PASSPHRASE|DATABASE_URL|CONNECTION_STRING|DSN|RAW_CREDENTIAL|"
-    r"SECRET_BLOB|SECRET)\b[ \t]*[=:][ \t]*)"
+    r"SECRET_BLOB|SECRET)\b['\"]?[ \t]*[=:][ \t]*)"
     r"(?P<quote>['\"]?)(?P<val>[^'\"\r\n,;}{]+)(?P=quote)"
 )
 

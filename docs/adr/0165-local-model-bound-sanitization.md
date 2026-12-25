@@ -106,4 +106,8 @@ external model provider or retained in request caches.
 - **Future qualification candidates:** Dedicated offline scanners such as
   Microsoft Presidio, `detect-secrets`, or Gitleaks may be evaluated in the
   future behind the `LocalTextSanitizer` protocol once dependency, packaging,
-  performance, and false-positive budgets are independently qualified.
+  performance, and false-positive budgets are independently qualified. See the
+  frozen synthetic comparison in
+  [`docs/privacy-library-evaluation.md`](../privacy-library-evaluation.md)
+  (`evaluation/privacy/corpus.json`, SHA-256:
+  `97eb508f3e8583f185bda1fccab9ddcbc16b911999a57b36052e1c1c5e994dc2`).

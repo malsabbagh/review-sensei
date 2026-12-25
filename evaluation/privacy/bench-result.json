@@ -1,0 +1,473 @@
+{
+  "presidio_startup_seconds": 0.2684,
+  "cases": 15,
+  "detectors": {
+    "presidio": {
+      "seconds": 0.4544,
+      "matched_expected": 4,
+      "expected": 13,
+      "clean_false_positives": 2,
+      "rows": [
+        {
+          "id": "email",
+          "matched_expected": 0,
+          "expected": 1,
+          "detections": 2,
+          "clean_false_positive": false
+        },
+        {
+          "id": "phone",
+          "matched_expected": 1,
+          "expected": 1,
+          "detections": 1,
+          "clean_false_positive": false
+        },
+        {
+          "id": "ip",
+          "matched_expected": 1,
+          "expected": 1,
+          "detections": 1,
+          "clean_false_positive": false
+        },
+        {
+          "id": "card",
+          "matched_expected": 1,
+          "expected": 1,
+          "detections": 1,
+          "clean_false_positive": false
+        },
+        {
+          "id": "person",
+          "matched_expected": 1,
+          "expected": 1,
+          "detections": 1,
+          "clean_false_positive": false
+        },
+        {
+          "id": "address",
+          "matched_expected": 0,
+          "expected": 1,
+          "detections": 2,
+          "clean_false_positive": false
+        },
+        {
+          "id": "password",
+          "matched_expected": 0,
+          "expected": 1,
+          "detections": 1,
+          "clean_false_positive": false
+        },
+        {
+          "id": "aws_example",
+          "matched_expected": 0,
+          "expected": 1,
+          "detections": 0,
+          "clean_false_positive": false
+        },
+        {
+          "id": "jwt",
+          "matched_expected": 0,
+          "expected": 1,
+          "detections": 1,
+          "clean_false_positive": false
+        },
+        {
+          "id": "private_key",
+          "matched_expected": 0,
+          "expected": 1,
+          "detections": 0,
+          "clean_false_positive": false
+        },
+        {
+          "id": "mixed",
+          "matched_expected": 0,
+          "expected": 2,
+          "detections": 2,
+          "clean_false_positive": false
+        },
+        {
+          "id": "repeated",
+          "matched_expected": 0,
+          "expected": 1,
+          "detections": 4,
+          "clean_false_positive": false
+        },
+        {
+          "id": "clean_build",
+          "matched_expected": 0,
+          "expected": 0,
+          "detections": 1,
+          "clean_false_positive": true
+        },
+        {
+          "id": "clean_source",
+          "matched_expected": 0,
+          "expected": 0,
+          "detections": 0,
+          "clean_false_positive": false
+        },
+        {
+          "id": "public_contact",
+          "matched_expected": 0,
+          "expected": 0,
+          "detections": 2,
+          "clean_false_positive": true
+        }
+      ]
+    },
+    "detect_secrets": {
+      "seconds": 0.031,
+      "matched_expected": 3,
+      "expected": 13,
+      "clean_false_positives": 3,
+      "rows": [
+        {
+          "id": "email",
+          "matched_expected": 0,
+          "expected": 1,
+          "detections": 9,
+          "clean_false_positive": false
+        },
+        {
+          "id": "phone",
+          "matched_expected": 0,
+          "expected": 1,
+          "detections": 6,
+          "clean_false_positive": false
+        },
+        {
+          "id": "ip",
+          "matched_expected": 0,
+          "expected": 1,
+          "detections": 7,
+          "clean_false_positive": false
+        },
+        {
+          "id": "card",
+          "matched_expected": 0,
+          "expected": 1,
+          "detections": 8,
+          "clean_false_positive": false
+        },
+        {
+          "id": "person",
+          "matched_expected": 0,
+          "expected": 1,
+          "detections": 7,
+          "clean_false_positive": false
+        },
+        {
+          "id": "address",
+          "matched_expected": 0,
+          "expected": 1,
+          "detections": 9,
+          "clean_false_positive": false
+        },
+        {
+          "id": "password",
+          "matched_expected": 1,
+          "expected": 1,
+          "detections": 2,
+          "clean_false_positive": false
+        },
+        {
+          "id": "aws_example",
+          "matched_expected": 1,
+          "expected": 1,
+          "detections": 3,
+          "clean_false_positive": false
+        },
+        {
+          "id": "jwt",
+          "matched_expected": 0,
+          "expected": 1,
+          "detections": 11,
+          "clean_false_positive": false
+        },
+        {
+          "id": "private_key",
+          "matched_expected": 1,
+          "expected": 1,
+          "detections": 11,
+          "clean_false_positive": false
+        },
+        {
+          "id": "mixed",
+          "matched_expected": 0,
+          "expected": 2,
+          "detections": 12,
+          "clean_false_positive": false
+        },
+        {
+          "id": "repeated",
+          "matched_expected": 0,
+          "expected": 1,
+          "detections": 9,
+          "clean_false_positive": false
+        },
+        {
+          "id": "clean_build",
+          "matched_expected": 0,
+          "expected": 0,
+          "detections": 8,
+          "clean_false_positive": true
+        },
+        {
+          "id": "clean_source",
+          "matched_expected": 0,
+          "expected": 0,
+          "detections": 6,
+          "clean_false_positive": true
+        },
+        {
+          "id": "public_contact",
+          "matched_expected": 0,
+          "expected": 0,
+          "detections": 10,
+          "clean_false_positive": true
+        }
+      ]
+    },
+    "gitleaks": {
+      "seconds": 4.8486,
+      "matched_expected": 1,
+      "expected": 13,
+      "clean_false_positives": 0,
+      "rows": [
+        {
+          "id": "email",
+          "matched_expected": 0,
+          "expected": 1,
+          "detections": 0,
+          "clean_false_positive": false
+        },
+        {
+          "id": "phone",
+          "matched_expected": 0,
+          "expected": 1,
+          "detections": 0,
+          "clean_false_positive": false
+        },
+        {
+          "id": "ip",
+          "matched_expected": 0,
+          "expected": 1,
+          "detections": 0,
+          "clean_false_positive": false
+        },
+        {
+          "id": "card",
+          "matched_expected": 0,
+          "expected": 1,
+          "detections": 0,
+          "clean_false_positive": false
+        },
+        {
+          "id": "person",
+          "matched_expected": 0,
+          "expected": 1,
+          "detections": 0,
+          "clean_false_positive": false
+        },
+        {
+          "id": "address",
+          "matched_expected": 0,
+          "expected": 1,
+          "detections": 0,
+          "clean_false_positive": false
+        },
+        {
+          "id": "password",
+          "matched_expected": 0,
+          "expected": 1,
+          "detections": 0,
+          "clean_false_positive": false
+        },
+        {
+          "id": "aws_example",
+          "matched_expected": 0,
+          "expected": 1,
+          "detections": 0,
+          "clean_false_positive": false
+        },
+        {
+          "id": "jwt",
+          "matched_expected": 1,
+          "expected": 1,
+          "detections": 1,
+          "clean_false_positive": false
+        },
+        {
+          "id": "private_key",
+          "matched_expected": 0,
+          "expected": 1,
+          "detections": 0,
+          "clean_false_positive": false
+        },
+        {
+          "id": "mixed",
+          "matched_expected": 0,
+          "expected": 2,
+          "detections": 0,
+          "clean_false_positive": false
+        },
+        {
+          "id": "repeated",
+          "matched_expected": 0,
+          "expected": 1,
+          "detections": 0,
+          "clean_false_positive": false
+        },
+        {
+          "id": "clean_build",
+          "matched_expected": 0,
+          "expected": 0,
+          "detections": 0,
+          "clean_false_positive": false
+        },
+        {
+          "id": "clean_source",
+          "matched_expected": 0,
+          "expected": 0,
+          "detections": 0,
+          "clean_false_positive": false
+        },
+        {
+          "id": "public_contact",
+          "matched_expected": 0,
+          "expected": 0,
+          "detections": 0,
+          "clean_false_positive": false
+        }
+      ]
+    },
+    "local_sanitizer": {
+      "seconds": 0.000598,
+      "matched_expected": 13,
+      "expected": 13,
+      "clean_false_positives": 1,
+      "rows": [
+        {
+          "id": "email",
+          "matched_expected": 1,
+          "expected": 1,
+          "detections": 1,
+          "clean_false_positive": false,
+          "removed_fields": 0
+        },
+        {
+          "id": "phone",
+          "matched_expected": 1,
+          "expected": 1,
+          "detections": 1,
+          "clean_false_positive": false,
+          "removed_fields": 0
+        },
+        {
+          "id": "ip",
+          "matched_expected": 1,
+          "expected": 1,
+          "detections": 1,
+          "clean_false_positive": false,
+          "removed_fields": 0
+        },
+        {
+          "id": "card",
+          "matched_expected": 1,
+          "expected": 1,
+          "detections": 1,
+          "clean_false_positive": false,
+          "removed_fields": 0
+        },
+        {
+          "id": "person",
+          "matched_expected": 1,
+          "expected": 1,
+          "detections": 1,
+          "clean_false_positive": false,
+          "removed_fields": 0
+        },
+        {
+          "id": "address",
+          "matched_expected": 1,
+          "expected": 1,
+          "detections": 1,
+          "clean_false_positive": false,
+          "removed_fields": 0
+        },
+        {
+          "id": "password",
+          "matched_expected": 1,
+          "expected": 1,
+          "detections": 1,
+          "clean_false_positive": false,
+          "removed_fields": 0
+        },
+        {
+          "id": "aws_example",
+          "matched_expected": 1,
+          "expected": 1,
+          "detections": 1,
+          "clean_false_positive": false,
+          "removed_fields": 0
+        },
+        {
+          "id": "jwt",
+          "matched_expected": 1,
+          "expected": 1,
+          "detections": 1,
+          "clean_false_positive": false,
+          "removed_fields": 0
+        },
+        {
+          "id": "private_key",
+          "matched_expected": 1,
+          "expected": 1,
+          "detections": 1,
+          "clean_false_positive": false,
+          "removed_fields": 0
+        },
+        {
+          "id": "mixed",
+          "matched_expected": 2,
+          "expected": 2,
+          "detections": 0,
+          "clean_false_positive": false,
+          "removed_fields": 1
+        },
+        {
+          "id": "repeated",
+          "matched_expected": 1,
+          "expected": 1,
+          "detections": 2,
+          "clean_false_positive": false,
+          "removed_fields": 0
+        },
+        {
+          "id": "clean_build",
+          "matched_expected": 0,
+          "expected": 0,
+          "detections": 0,
+          "clean_false_positive": false,
+          "removed_fields": 0
+        },
+        {
+          "id": "clean_source",
+          "matched_expected": 0,
+          "expected": 0,
+          "detections": 0,
+          "clean_false_positive": false,
+          "removed_fields": 0
+        },
+        {
+          "id": "public_contact",
+          "matched_expected": 0,
+          "expected": 0,
+          "detections": 1,
+          "clean_false_positive": true,
+          "removed_fields": 0
+        }
+      ]
+    }
+  }
+}

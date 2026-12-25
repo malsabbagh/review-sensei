@@ -71,7 +71,12 @@ such as Daybreak can compose an additional qualified `LocalTextSanitizer` via
 `sanitization_scope(..., sanitizer=..., extra_sanitizers=...)` without inner
 scopes bypassing outer restrictions. External offline engines (for example
 Presidio, `detect-secrets`, or Gitleaks) remain future qualification
-candidates rather than runtime dependencies.
+candidates rather than runtime dependencies; see
+[the local detector evaluation](privacy-library-evaluation.md). Both the
+`review-sensei` and `review-sensei-github` CLI `main()` entrypoints open a
+fresh per-invocation `sanitization_scope` (without overriding inner stage
+surfaces) so placeholder mappings stay isolated per invocation while composing
+any outer Daybreak sanitizer.
 
 ## Storage and logging
 
