@@ -3459,11 +3459,30 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
                 "status": "incomplete",
                 "primary_complete": True,
                 "partial_reasons": ["budget_exhausted"],
+                "candidates": [{"status": "unprocessed"}],
             },
         )
         reply = _format_status_reply(snapshot=snap, state=V6MaintainerState())
         self.assertIn("Decision triage**: incomplete (`primary_complete=true`", reply)
         self.assertIn(f"@reviewsensei review remaining commit {HEAD_A}", reply)
+        self.assertIn("@reviewsensei accept-coverage-uncertainty --reason", reply)
+
+        # Human-reviewed candidates have no Decision work for review remaining.
+        assessed = replace(
+            snap,
+            latest_decision_pass={
+                "status": "incomplete",
+                "primary_complete": True,
+                "partial_reasons": ["human_review_required"],
+                "candidates": [
+                    {"status": "assessed", "verification": "insufficient_evidence"},
+                    {"status": "assessed", "verification": "not_requested"},
+                ],
+            },
+        )
+        reply = _format_status_reply(snapshot=assessed, state=V6MaintainerState())
+        self.assertIn("Decision triage**: incomplete (`primary_complete=true`", reply)
+        self.assertNotIn("@reviewsensei review remaining", reply)
         self.assertIn("@reviewsensei accept-coverage-uncertainty --reason", reply)
 
 
