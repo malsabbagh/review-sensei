@@ -1550,6 +1550,48 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         self.assertTrue(res_dup.should_refresh_check)
         self.assertTrue(res_dup.should_recheck_approval)
 
+        # A later command reads the App history, changes one decision, and
+        # persists a delta. A cold status read still has both decisions.
+        res_change = execute_v6_maintainer_command(
+            body=f"@sensei dismiss {fp1} --reason independently checked",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=comments_after_override,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            now_epoch=1_764_200_200.0,
+        )
+        self.assertTrue(res_change.applied, res_change)
+        self.assertIsNotNone(res_change.state_record)
+        self.assertEqual(len(res_change.state_record.dispositions), 1)
+        status_after_change = execute_v6_maintainer_command(
+            body="@reviewsensei review status",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=[
+                *comments_after_override,
+                _app_comment(res_change.state_comment_body or "", comment_id=3),
+            ],
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(
+            {
+                d.fingerprint: d.action
+                for d in status_after_change.updated_state.dispositions
+            },
+            {
+                res_override.resolved_fingerprints[0]: "dismiss",
+                res_override.resolved_fingerprints[1]: "accept-risk",
+            },
+        )
+
         # 2. `dismiss <fp> --reason ...`, `defer <fp> --reason ...`, `accept-risk <fp> --reason ...`
         for cmd_text, expected_action in (
             (f"@sensei dismiss {fp1} --reason false positive", "dismiss"),
