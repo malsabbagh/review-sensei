@@ -48,6 +48,7 @@ from .inference_config import (
     _resolve_api_key,
 )
 from .parsers import (
+    _assess_delivery_parser,
     _config_parser,
     _doctor_parser,
     _evaluate_convergence_parser,
@@ -715,12 +716,181 @@ def _run_envelope_command(arguments: list[str]) -> int:
         return 2
 
 
+def _run_assess_delivery_command(arguments: list[str]) -> int:
+    import hashlib
+
+    from ..delivery_integrity import (
+        assess_delivery_integrity,
+        build_delivery_integrity_receipt,
+        build_git_diff_tree_inventory,
+        render_delivery_assessment,
+        replay_delivery_integrity_assessment,
+    )
+
+    max_json_bytes = 4 * 1024 * 1024
+    parser = _assess_delivery_parser()
+    args = parser.parse_args(arguments)
+
+    def _read_bounded_bytes(path: Path, *, label: str) -> bytes:
+        try:
+            with path.open("rb") as handle:
+                raw = handle.read(max_json_bytes + 1)
+        except OSError as exc:
+            raise ReviewInputError(
+                f"failed to read {label} ({type(exc).__name__})"
+            ) from exc
+        if len(raw) > max_json_bytes:
+            raise ReviewInputError(
+                f"{label} exceeds maximum JSON input size ({max_json_bytes} bytes)"
+            )
+        return raw
+
+    def _load_json_with_bytes(path: Path, *, label: str) -> tuple[Any, bytes]:
+        raw = _read_bounded_bytes(path, label=label)
+        try:
+            text = raw.decode("utf-8")
+            parsed = json.loads(text)
+        except (UnicodeError, json.JSONDecodeError) as exc:
+            raise ReviewInputError(
+                f"failed to parse {label} as UTF-8 JSON ({type(exc).__name__})"
+            ) from exc
+        return parsed, raw
+
+    def _load_json(path: Path, *, label: str) -> Any:
+        parsed, _ = _load_json_with_bytes(path, label=label)
+        return parsed
+
+    try:
+        inventory = build_git_diff_tree_inventory(
+            args.repo,
+            base_sha=args.base,
+            head_sha=args.head,
+            include_working_tree=bool(args.include_working_tree),
+        )
+
+        contract = _load_json(args.contract, label="contract")
+        if not isinstance(contract, dict):
+            raise ReviewInputError("contract must be a JSON object")
+
+        claims_list: list[Mapping[str, Any]] = []
+        if args.claims is not None:
+            raw_claims = _load_json(args.claims, label="claims")
+            if isinstance(raw_claims, list):
+                claims_list = raw_claims
+            elif isinstance(raw_claims, dict) and isinstance(
+                raw_claims.get("claims"), list
+            ):
+                claims_list = raw_claims["claims"]
+            else:
+                raise ReviewInputError(
+                    "claims must be a JSON array or an object with a 'claims' array"
+                )
+
+        ci_list = [
+            _load_json(path, label="ci-receipt") for path in (args.ci_receipts or [])
+        ]
+        qa_list: list[Mapping[str, Any]] = []
+        if args.qa_export is not None:
+            export_doc, export_raw = _load_json_with_bytes(
+                args.qa_export, label="qa-export"
+            )
+            export_raw_sha256 = hashlib.sha256(export_raw).hexdigest()
+            report_doc = (
+                _load_json(args.qa_report, label="qa-report")
+                if args.qa_report is not None
+                else None
+            )
+            build_receipt = (
+                _load_json(args.build_receipt, label="build-receipt")
+                if args.build_receipt is not None
+                else None
+            )
+            qa_list.append(
+                {
+                    "export_doc": export_doc,
+                    "report_doc": report_doc,
+                    "build_receipt": build_receipt,
+                    "raw_export_sha256": export_raw_sha256,
+                    "expected_export_sha256": args.qa_export_sha256,
+                }
+            )
+        review_doc = (
+            _load_json(args.review_receipt, label="review-receipt")
+            if args.review_receipt is not None
+            else None
+        )
+        pstack_list = [
+            _load_json(path, label="pstack-receipt")
+            for path in (args.pstack_receipts or [])
+        ]
+
+        assessment = assess_delivery_integrity(
+            contract=contract,
+            inventory=inventory,
+            claims=claims_list,
+            ci_receipts=ci_list,
+            qa_receipts=qa_list,
+            review_receipt=review_doc,
+            pstack_receipts=pstack_list,
+        )
+
+        if args.prior_receipt is not None:
+            prior = _load_json(args.prior_receipt, label="prior-receipt")
+            replay_delivery_integrity_assessment(
+                assessment,
+                prior,
+                expected_head_sha=inventory["head_sha"],
+            )
+
+        receipt = build_delivery_integrity_receipt(
+            assessment,
+            operation_id=f"assess-delivery:{inventory['head_sha']}",
+            attempt_id="replayed" if args.prior_receipt is not None else "attempt-1",
+        )
+        if args.prior_receipt is not None:
+            receipt["status"] = "replayed"
+        if args.receipt_output is not None:
+            args.receipt_output.parent.mkdir(parents=True, exist_ok=True)
+            args.receipt_output.write_text(
+                json.dumps(receipt, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+
+        rendered = render_delivery_assessment(assessment, fmt=args.format)
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(rendered, encoding="utf-8")
+        else:
+            sys.stdout.write(rendered)
+
+        if assessment["verdict"] == "supported" and assessment["approval_eligible"]:
+            return 0
+        if assessment["verdict"] == "changes_requested":
+            return 1
+        return 2
+    except (OSError, ValueError, TypeError, ReviewSenseiError) as exc:
+        if args.format == "json":
+            from ..delivery_integrity import _safe_token
+
+            sys.stderr.write(
+                json.dumps(
+                    {"ok": False, "error": _safe_token(str(exc), max_len=256)},
+                    sort_keys=True,
+                )
+                + "\n"
+            )
+        else:
+            _print_offline_error(exc)
+        return 2
+
+
 _OFFLINE_COMMANDS = {
     "doctor": _run_doctor_command,
     "plan": _run_plan_command,
     "learnings": _run_learnings_command,
     "evaluate-convergence": _run_evaluate_convergence_command,
     "envelope": _run_envelope_command,
+    "assess-delivery": _run_assess_delivery_command,
 }
 
 

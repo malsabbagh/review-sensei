@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://reviewsensei.dev/schemas/v1/diff-tree-inventory-1.0.schema.json",
+  "title": "ReviewSensei Git diff-tree inventory v1.0",
+  "description": "Exact base/head-pinned Git diff-tree inventory capturing A/M/D/R/C/T entries, mode/type/content transitions, and optional uncommitted working-tree observations.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "base_sha",
+    "merge_base_sha",
+    "head_sha",
+    "head_tree_sha",
+    "diff_sha256",
+    "inventory_sha256",
+    "entries",
+    "working_tree_observed",
+    "uncommitted_entries"
+  ],
+  "properties": {
+    "schema": {"const": "sensei.review.diff-tree-inventory/1.0"},
+    "base_sha": {"$ref": "#/$defs/git_sha"},
+    "merge_base_sha": {"$ref": "#/$defs/git_sha"},
+    "head_sha": {"$ref": "#/$defs/git_sha"},
+    "head_tree_sha": {"$ref": "#/$defs/git_sha"},
+    "diff_sha256": {"$ref": "#/$defs/sha256"},
+    "inventory_sha256": {"$ref": "#/$defs/sha256"},
+    "entries": {
+      "type": "array",
+      "maxItems": 10000,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "old_mode",
+          "new_mode",
+          "old_oid",
+          "new_oid",
+          "old_path",
+          "new_path",
+          "mode_changed",
+          "type_changed",
+          "content_changed"
+        ],
+        "properties": {
+          "status": {"enum": ["A", "M", "D", "R", "C", "T"]},
+          "old_mode": {"type": "string", "pattern": "^[0-7]{6}$"},
+          "new_mode": {"type": "string", "pattern": "^[0-7]{6}$"},
+          "old_oid": {"$ref": "#/$defs/git_sha"},
+          "new_oid": {"$ref": "#/$defs/git_sha"},
+          "old_path": {"oneOf": [{"$ref": "#/$defs/path"}, {"type": "null"}]},
+          "new_path": {"oneOf": [{"$ref": "#/$defs/path"}, {"type": "null"}]},
+          "similarity": {
+            "oneOf": [
+              {"type": "integer", "minimum": 0, "maximum": 100},
+              {"type": "null"}
+            ]
+          },
+          "mode_changed": {"type": "boolean"},
+          "type_changed": {"type": "boolean"},
+          "content_changed": {"type": "boolean"}
+        }
+      }
+    },
+    "working_tree_observed": {"type": "boolean"},
+    "uncommitted_entries": {
+      "type": "array",
+      "maxItems": 10000,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["status", "path", "staged", "unstaged", "untracked"],
+        "properties": {
+          "status": {"type": "string", "minLength": 1, "maxLength": 8},
+          "path": {"$ref": "#/$defs/path"},
+          "staged": {"type": "boolean"},
+          "unstaged": {"type": "boolean"},
+          "untracked": {"type": "boolean"}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "git_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "path": {"type": "string", "minLength": 1, "maxLength": 4096}
+  }
+}

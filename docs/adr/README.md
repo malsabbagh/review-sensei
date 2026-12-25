@@ -11,6 +11,7 @@ Process: `docs/process/adr-process.md`
 
 | ADR | Status | Decision | Related issue | Notes |
 | --- | --- | --- | --- | --- |
+| [0166](0166-delivery-integrity-assessment.md) | Proposed | Explicit delivery-integrity assessment | [#864](https://github.com/malsabbagh/review-sensei/issues/864) | Closed `IntegrityInput/v1` -> `DeliveryAssessment/v1`, exact Git diff-tree inventory, `stage-receipt/1.0`, offline CLI, and opt-in hosted v6 seam. |
 | [0165](0165-local-model-bound-sanitization.md) | Proposed | Sanitize all model-bound payloads locally before admission and transport | [#866](https://github.com/malsabbagh/review-sensei/issues/866) | Pure-stdlib task-scoped pseudonymizer, whole-field fallback, fail-closed chokepoints, and Daybreak hook. |
 | [0164](0164-generated-mirror-isolation.md) | Proposed | Isolate deterministic generated-mirror verification | [#852](https://github.com/malsabbagh/review-sensei/issues/852) | Pin executable inputs to a trusted commit and verify outputs in a local container. |
 | [0163](0163-interrupted-inventory-recovery.md) | Proposed | Reconcile an interrupted blob fetch before a new-head review | [#818](https://github.com/malsabbagh/review-sensei/issues/818) | Require authenticated owner history, complete charges and a verified action-required check. |

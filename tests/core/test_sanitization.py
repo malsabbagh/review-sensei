@@ -593,8 +593,14 @@ def test_project_stage_input_strips_unlisted_fields_and_builds_receipt() -> None
         limitations=("heuristic-only",),
     )
     assert receipt["schema"] == STAGE_RECEIPT_SCHEMA
+    assert receipt["requested_route"] == "fake:fake-m"
     assert receipt["observed_route"] == "unknown"
-    assert receipt["usage"] == "unknown"
+    assert receipt["usage"] is None
+    assert receipt["sanitizer"]["mode"] == "field_replaced"
+    assert receipt["sanitizer"]["policy_version"] == SANITIZER_VERSION
+    from review_sensei.schemas import validate_public_document
+
+    validate_public_document(receipt, "stage-receipt-1.0")
     assert receipt["cost"] is None
     _assert_no_sensitive(json.dumps(receipt))
 

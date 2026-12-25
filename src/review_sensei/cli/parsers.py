@@ -38,8 +38,9 @@ def _parser(*, include_hosted: bool = False) -> argparse.ArgumentParser:
         epilog=(
             "Additional commands use the same first-token dispatch as "
             "prepare-diff, evaluate, github, and promotion: config, doctor, "
-            "plan, learnings, evaluate-convergence, prepare-diff, evaluate, "
-            "github, promotion, resolve-hosted-openrouter, autofix."
+            "plan, learnings, evaluate-convergence, assess-delivery, "
+            "prepare-diff, evaluate, github, promotion, "
+            "resolve-hosted-openrouter, autofix."
         ),
     )
     parser.add_argument(
@@ -395,6 +396,50 @@ def _prepare_diff_parser() -> argparse.ArgumentParser:
         "--version",
         action="store_true",
         help="Print the installed ReviewSensei version and exit",
+    )
+    return parser
+
+
+def _assess_delivery_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="review-sensei assess-delivery",
+        description=(
+            "Run deterministic, read-only delivery-integrity assessment against "
+            "an exact Git diff-tree inventory and explicit receipt bindings."
+        ),
+    )
+    parser.add_argument("--repo", type=Path, required=True)
+    parser.add_argument("--base", required=True)
+    parser.add_argument("--head", required=True)
+    parser.add_argument("--contract", type=Path, required=True)
+    parser.add_argument("--claims", type=Path, default=None)
+    parser.add_argument(
+        "--ci-receipt",
+        dest="ci_receipts",
+        type=Path,
+        action="append",
+        default=[],
+    )
+    parser.add_argument("--qa-export", type=Path, default=None)
+    parser.add_argument("--qa-export-sha256", default=None)
+    parser.add_argument("--qa-report", type=Path, default=None)
+    parser.add_argument("--build-receipt", type=Path, default=None)
+    parser.add_argument("--review-receipt", type=Path, default=None)
+    parser.add_argument(
+        "--pstack-receipt",
+        dest="pstack_receipts",
+        type=Path,
+        action="append",
+        default=[],
+    )
+    parser.add_argument("--include-working-tree", action="store_true")
+    parser.add_argument("--prior-receipt", type=Path, default=None)
+    parser.add_argument("--receipt-output", type=Path, default=None)
+    parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument(
+        "--format",
+        choices=("json", "markdown", "text"),
+        default="json",
     )
     return parser
 
