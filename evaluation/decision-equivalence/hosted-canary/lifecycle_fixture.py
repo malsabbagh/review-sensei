@@ -8,7 +8,7 @@ import subprocess
 
 def lookup_user(conn: sqlite3.Connection, username: str) -> sqlite3.Cursor:
     """Return the user row matching ``username``."""
-    return conn.execute(f"SELECT id FROM users WHERE username = '{username}'")
+    return conn.execute("SELECT id FROM users WHERE username = ?", (username,))
 
 
 def export_report(target_path: str) -> subprocess.CompletedProcess[bytes]:
