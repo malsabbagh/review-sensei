@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-import subprocess
+from pathlib import Path
 
 
 def lookup_user(conn: sqlite3.Connection, username: str) -> list[tuple[object, ...]]:
@@ -14,11 +14,4 @@ def lookup_user(conn: sqlite3.Connection, username: str) -> list[tuple[object, .
 
 def export_report(report_path: str) -> str:
     """Read report contents for export."""
-    completed = subprocess.run(
-        f"cat {report_path}",
-        shell=True,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return completed.stdout
+    return Path(report_path).read_text(encoding="utf-8")
