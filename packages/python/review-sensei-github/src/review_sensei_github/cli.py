@@ -229,8 +229,15 @@ def _setup(arguments: list[str]) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    import secrets
+
+    from review_sensei.sanitization import sanitization_scope
+
     try:
-        with _sigterm_as_keyboard_interrupt():
+        with (
+            sanitization_scope(task_id=f"github-cli:{secrets.token_hex(8)}"),
+            _sigterm_as_keyboard_interrupt(),
+        ):
             return _main(argv)
     except KeyboardInterrupt:
         print("review-sensei: cancelled", file=sys.stderr)

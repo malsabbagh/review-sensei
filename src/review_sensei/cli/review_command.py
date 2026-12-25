@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import sys
 from collections.abc import Callable
 from dataclasses import replace
@@ -59,6 +60,7 @@ from ..outcomes import (
 from ..planning import DEFAULT_TOTAL_WORK_BUDGET, related_paths_for_change
 from ..presentation import render_review
 from ..providers.profiles import get_provider_profile
+from ..sanitization import sanitization_scope
 from ..service import ReviewRun, same_admitted_primary
 from ..session import (
     SessionRecord,
@@ -103,7 +105,10 @@ from .subcommands import (
 def main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) -> int:
     """Normalize cancellation after command-specific cleanup has unwound."""
     try:
-        with _sigterm_as_keyboard_interrupt():
+        with (
+            sanitization_scope(task_id=f"cli:{secrets.token_hex(8)}"),
+            _sigterm_as_keyboard_interrupt(),
+        ):
             return _facade()._main(argv, hosted_hooks=hosted_hooks)
     except KeyboardInterrupt:
         _print_cli_error("review-sensei: cancelled")
