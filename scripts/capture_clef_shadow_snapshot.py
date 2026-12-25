@@ -366,6 +366,7 @@ def _load_pre_decision_primary(
     pr: int,
     base_sha: str,
     head_sha: str,
+    attest_offline_coordinates: bool = False,
 ) -> ReviewResult:
     text = _read_bounded_utf8_no_symlink(
         path, maximum=_MAX_PRIMARY_BYTES, label="primary result"
@@ -384,6 +385,11 @@ def _load_pre_decision_primary(
         primary = ReviewResult.from_dict(raw)
     except Exception as exc:
         raise CaptureError("primary result failed ReviewResult validation") from exc
+    if primary.transaction is None:
+        _require(
+            attest_offline_coordinates,
+            "primary result lacks transaction binding; pass --attest-offline-coordinates to attest coordinates",
+        )
     _verify_primary_binding(
         primary, repo=repo, pr=pr, base_sha=base_sha, head_sha=head_sha
     )
@@ -602,6 +608,7 @@ def capture_snapshot(args: argparse.Namespace) -> dict[str, Any]:
             pr=args.pr,
             base_sha=base_sha,
             head_sha=args.head_sha,
+            attest_offline_coordinates=bool(args.attest_offline_coordinates),
         )
     else:
         primary = _run_primary_review(
@@ -638,54 +645,73 @@ def capture_snapshot(args: argparse.Namespace) -> dict[str, Any]:
     snapshot_path = output_dir / "snapshot.json"
     manifest_path = output_dir / "bundle-manifest.json"
 
-    diff_sha256 = _write_private_bytes(diff_path, diff_bytes)
-    config_sha256 = _write_private_bytes(config_path, config_bytes)
-    primary_sha256 = _write_private_bytes(primary_path, primary_bytes)
+    created_paths: list[Path] = []
+    try:
+        for path in (
+            diff_path,
+            config_path,
+            primary_path,
+            snapshot_path,
+            manifest_path,
+        ):
+            if not path.exists() and not path.is_symlink():
+                created_paths.append(path)
 
-    snapshot: dict[str, Any] = {
-        "base_sha": base_sha,
-        "head_sha": args.head_sha,
-        "repository": args.repo,
-        "pull_request": args.pr,
-        "diff_sha256": diff_sha256,
-        "primary_sha256": primary_sha256,
-        "config_sha256": config_sha256,
-        "publication_intent": format_v6_record_marker(intent),
-        "publication_receipt": format_v6_record_marker(receipt),
-        "finding_classification": finding_classification,
-        "unresolved_carried_blockers": unresolved_carried_blockers,
-    }
-    if native_gates is not None:
-        snapshot["native_gates"] = native_gates
+        diff_sha256 = _write_private_bytes(diff_path, diff_bytes)
+        config_sha256 = _write_private_bytes(config_path, config_bytes)
+        primary_sha256 = _write_private_bytes(primary_path, primary_bytes)
 
-    snapshot_bytes = canonical(snapshot).encode("utf-8")
-    snapshot_sha256 = _write_private_bytes(snapshot_path, snapshot_bytes)
+        snapshot: dict[str, Any] = {
+            "base_sha": base_sha,
+            "head_sha": args.head_sha,
+            "repository": args.repo,
+            "pull_request": args.pr,
+            "diff_sha256": diff_sha256,
+            "primary_sha256": primary_sha256,
+            "config_sha256": config_sha256,
+            "publication_intent": format_v6_record_marker(intent),
+            "publication_receipt": format_v6_record_marker(receipt),
+            "finding_classification": finding_classification,
+            "unresolved_carried_blockers": unresolved_carried_blockers,
+        }
+        if native_gates is not None:
+            snapshot["native_gates"] = native_gates
 
-    _self_verify_bundle(
-        snapshot_path=snapshot_path,
-        diff_path=diff_path,
-        primary_path=primary_path,
-        config_path=config_path,
-        snapshot_sha256=snapshot_sha256,
-    )
+        snapshot_bytes = canonical(snapshot).encode("utf-8")
+        snapshot_sha256 = _write_private_bytes(snapshot_path, snapshot_bytes)
 
-    manifest: dict[str, Any] = {
-        "schema_version": "1.0",
-        "repository": args.repo,
-        "pull_request": args.pr,
-        "base_sha": base_sha,
-        "head_sha": args.head_sha,
-        "snapshot_sha256": snapshot_sha256,
-        "diff_sha256": diff_sha256,
-        "primary_sha256": primary_sha256,
-        "config_sha256": config_sha256,
-        "finding_classification": finding_classification,
-        "unresolved_carried_blockers": unresolved_carried_blockers,
-        "has_native_gates": native_gates is not None,
-        "github_writes": 0,
-    }
-    _write_private_bytes(manifest_path, canonical(manifest).encode("utf-8"))
-    return manifest
+        _self_verify_bundle(
+            snapshot_path=snapshot_path,
+            diff_path=diff_path,
+            primary_path=primary_path,
+            config_path=config_path,
+            snapshot_sha256=snapshot_sha256,
+        )
+
+        manifest: dict[str, Any] = {
+            "schema_version": "1.0",
+            "repository": args.repo,
+            "pull_request": args.pr,
+            "base_sha": base_sha,
+            "head_sha": args.head_sha,
+            "snapshot_sha256": snapshot_sha256,
+            "diff_sha256": diff_sha256,
+            "primary_sha256": primary_sha256,
+            "config_sha256": config_sha256,
+            "finding_classification": finding_classification,
+            "unresolved_carried_blockers": unresolved_carried_blockers,
+            "has_native_gates": native_gates is not None,
+            "github_writes": 0,
+        }
+        _write_private_bytes(manifest_path, canonical(manifest).encode("utf-8"))
+        return manifest
+    except BaseException:
+        for path in created_paths:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -736,6 +762,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--run-primary",
         action="store_true",
         help="Run an isolated primary review with decision.enabled=False on the pinned diff",
+    )
+    parser.add_argument(
+        "--attest-offline-coordinates",
+        action="store_true",
+        help=(
+            "Explicitly attest that an externally supplied --primary-result "
+            "without a transaction binding matches the pinned repository, PR, "
+            "base SHA, and head SHA"
+        ),
     )
     parser.add_argument(
         "--finding-classification",

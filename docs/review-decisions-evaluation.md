@@ -274,7 +274,10 @@ to LF, and never stores raw provider traffic or secrets.
 
 Only true pre-decision primary outputs are accepted: `--primary-result` fails
 closed whenever `decision_pass` is non-null rather than stripping a
-post-decision ledger record. Alternatively, `--run-primary` runs an isolated
+post-decision ledger record, and when `--primary-result` has no
+`transaction` binding the caller must explicitly pass
+`--attest-offline-coordinates` to attest it belongs to the pinned PR
+coordinates. Alternatively, `--run-primary` runs an isolated
 read-only primary review with `decision.enabled=False` on the pinned diff so
 `primary.decision_pass` is genuinely `None` (serialized with `decision_pass`
 omitted per `review-result.schema.json`). `finding_classification` and

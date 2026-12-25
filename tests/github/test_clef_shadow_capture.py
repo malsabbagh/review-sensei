@@ -241,6 +241,7 @@ class CaptureClefShadowSnapshotTests(unittest.TestCase):
                     str(inputs["receipt"]),
                     "--primary-result",
                     str(inputs["primary"]),
+                    "--attest-offline-coordinates",
                     "--native-gates",
                     str(gates_path),
                     "--output-dir",
@@ -684,6 +685,7 @@ class CaptureClefShadowSnapshotTests(unittest.TestCase):
                     str(inputs["receipt"]),
                     "--primary-result",
                     str(primary_path),
+                    "--attest-offline-coordinates",
                     "--output-dir",
                     str(out_dir),
                 ],
@@ -763,6 +765,7 @@ class CaptureClefShadowSnapshotTests(unittest.TestCase):
                     str(cfg_path),
                     "--primary-result",
                     str(primary_path),
+                    "--attest-offline-coordinates",
                     "--output-dir",
                     str(out_dir),
                 ],
@@ -772,6 +775,95 @@ class CaptureClefShadowSnapshotTests(unittest.TestCase):
             self.assertEqual(len(calls), 3)
             for cmd in calls:
                 self.assertEqual(cmd[:4], ["gh", "api", "--method", "GET"])
+
+    def test_rejects_primary_without_transaction_unless_attested(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {}, clear=True),
+        ):
+            base = Path(tmp)
+            inputs = self._stage_inputs(base)
+            out_dir = base / "bundle"
+            code, out, err = _run_cli(
+                capture,
+                [
+                    "--repo",
+                    REPO,
+                    "--pr",
+                    str(PR),
+                    "--head-sha",
+                    HEAD_SHA,
+                    "--base-sha",
+                    BASE_SHA,
+                    "--config",
+                    str(inputs["config"]),
+                    "--diff",
+                    str(inputs["diff"]),
+                    "--intent-comment",
+                    str(inputs["intent"]),
+                    "--receipt-comment",
+                    str(inputs["receipt"]),
+                    "--primary-result",
+                    str(inputs["primary"]),
+                    "--output-dir",
+                    str(out_dir),
+                ],
+            )
+            self.assertEqual(code, 2)
+            self.assertEqual(out, "")
+            self.assertIn("attest-offline-coordinates", err)
+            self.assertFalse((out_dir / "snapshot.json").exists())
+
+    def test_self_verify_failure_removes_partial_bundle_files(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(
+                capture,
+                "_self_verify_bundle",
+                side_effect=capture.CaptureError("synthetic self-verify failure"),
+            ),
+        ):
+            base = Path(tmp)
+            inputs = self._stage_inputs(base)
+            out_dir = base / "bundle"
+            code, out, err = _run_cli(
+                capture,
+                [
+                    "--repo",
+                    REPO,
+                    "--pr",
+                    str(PR),
+                    "--head-sha",
+                    HEAD_SHA,
+                    "--base-sha",
+                    BASE_SHA,
+                    "--config",
+                    str(inputs["config"]),
+                    "--diff",
+                    str(inputs["diff"]),
+                    "--intent-comment",
+                    str(inputs["intent"]),
+                    "--receipt-comment",
+                    str(inputs["receipt"]),
+                    "--primary-result",
+                    str(inputs["primary"]),
+                    "--attest-offline-coordinates",
+                    "--output-dir",
+                    str(out_dir),
+                ],
+            )
+            self.assertEqual(code, 2)
+            self.assertEqual(out, "")
+            self.assertIn("self-verify failure", err)
+            for name in (
+                "diff.patch",
+                "config.yml",
+                "primary.json",
+                "snapshot.json",
+                "bundle-manifest.json",
+            ):
+                self.assertFalse((out_dir / name).exists())
 
     def test_gh_fetch_rejects_mismatched_pinned_base_sha(self):
         intent_marker, receipt_marker = _make_markers()
