@@ -987,18 +987,32 @@ class _V6TakeoverBase:
             body = payload.get("body")
             if not isinstance(body, str) or "<!-- reviewsensei:v6:" not in body:
                 continue
+            raw_cid = payload.get("id", item.record_id)
+            cid: int | None = raw_cid if type(raw_cid) is int and raw_cid > 0 else None
             if not verify_app_authored_record(
                 payload,
                 expected_app_id=expected_app_id,
                 expected_bot_login=expected_bot_login,
                 expected_bot_user_id=expected_bot_user_id,
             ):
+                app = payload.get("performed_via_github_app")
+                if (
+                    expected_app_id is not None
+                    and isinstance(app, Mapping)
+                    and type(app.get("id")) is int
+                    and app.get("id") == expected_app_id
+                    and "<!-- reviewsensei:v6:record " in body
+                ):
+                    # GitHub attributes this ledger marker to the expected App,
+                    # but its actor disagrees with the configured bot identity.
+                    # Treat it as a conflict instead of hiding the old writer.
+                    malformed_app_markers.append(
+                        (cid, "v6_untrusted_app_ledger_author")
+                    )
                 if "reviewsensei:v6:owner" in body:
                     # Preserve spoofed owner comments so validate_owner_lineage fails closed.
                     app_marker_comments.append(item)
                 continue
-            raw_cid = payload.get("id", item.record_id)
-            cid: int | None = raw_cid if type(raw_cid) is int and raw_cid > 0 else None
             parsed_records: list[V6LedgerRecord] = []
             for raw_line in iter_v6_ledger_lines(body):
                 stripped = raw_line.strip()
