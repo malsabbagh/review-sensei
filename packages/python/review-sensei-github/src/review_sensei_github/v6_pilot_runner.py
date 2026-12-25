@@ -2631,11 +2631,14 @@ class V6PilotRunner:
                     takeover_recon.prior_analysis_hold_comment_id
                     or takeover_recon.verified_lost_write_hold_comment_id
                 )
+                # Ownerless holds use the inherited, digest-bound owner route below.
+                # This route retains the current generation's owner anchor.
                 stale_head_orphaned_recovery = (
                     inspect_held_predecessor
                     and hold_cid is None
                     and token_cleared
                     and slot_status.last_reason_code == "v6_lease_hold"
+                    and len(gen_owners) == 1
                     and anchor_comment_id is not None
                     and reconciled_head_sha == slot_status.owner_head_sha
                     and config.head_sha != slot_status.owner_head_sha
@@ -2747,11 +2750,11 @@ class V6PilotRunner:
                     # binds to the slot's retained owner ID; the coordinator
                     # independently reads that exact comment. Older generations
                     # remain part of the authenticated lineage.
-                    ownerless_continuity_recovery = (
+                    ownerless_prior_owner_recovery = (
                         hold_cid is None
                         and verified_owner_anchor_cid is None
                         and slot_status.last_reason_code
-                        == "v6_lease_slot_continuity_unproved"
+                        in {"v6_lease_slot_continuity_unproved", "v6_lease_hold"}
                         and token_cleared
                         and slot_status.reservation_id is None
                         and slot_status.owner_comment_id is not None
@@ -2784,7 +2787,7 @@ class V6PilotRunner:
                                 require_durable_hold_cid
                                 or stale_head_orphaned_recovery
                                 or ownerless_evidence_invalid_recovery
-                                or ownerless_continuity_recovery
+                                or ownerless_prior_owner_recovery
                             )
                             else (
                                 verified_owner_anchor_cid
@@ -2797,12 +2800,12 @@ class V6PilotRunner:
                     resolve_anchor_cid = (
                         (
                             slot_status.owner_comment_id
-                            if ownerless_continuity_recovery
+                            if ownerless_prior_owner_recovery
                             else current_gen_intent_anchor_cid
                         )
                         if (
                             ownerless_evidence_invalid_recovery
-                            or ownerless_continuity_recovery
+                            or ownerless_prior_owner_recovery
                         )
                         else (
                             reconcile_anchor_comment_id
@@ -2855,7 +2858,7 @@ class V6PilotRunner:
                             resolve_cid is None
                             and not stale_head_orphaned_recovery
                             and not ownerless_evidence_invalid_recovery
-                            and not ownerless_continuity_recovery
+                            and not ownerless_prior_owner_recovery
                         )
                         or (
                             not token_cleared and not continuity_hold_revokes_on_resolve
@@ -2865,7 +2868,7 @@ class V6PilotRunner:
                             == "v6_lease_slot_continuity_unproved"
                             and hold_cid is None
                             and not continuity_hold_owner_anchored
-                            and not ownerless_continuity_recovery
+                            and not ownerless_prior_owner_recovery
                         )
                         or not reconcilable_hold_reason
                         or (hold_cid is None and resolve_anchor_cid is None)

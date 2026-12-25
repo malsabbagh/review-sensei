@@ -268,9 +268,10 @@ follows its most recent verified outcome. A failed full rescan of a previously c
 that batch incomplete until a later review completes it. A missing remaining-work plan or a
 spent call budget also leaves the next push eligible for a full review. Ambiguous writes,
 unknown accounting and an existing coordinator `HOLD` follow writer recovery.
-A token-cleared ownerless continuity hold can re-enter write reconciliation only
+A token-cleared ownerless `v6_lease_hold` or continuity hold can re-enter write reconciliation only
 when the coordinator authenticates the immediately preceding owner retained in
-its slot and matches its stored owner digest, the PR has moved to a new head,
+its slot and matches its stored owner digest, there is no reservation or escrow,
+the PR has moved to a new head,
 the base repository is unchanged, and the current generation has no unresolved
 intents. The slot's run and head fields describe the ownerless current
 generation, which may differ from the inherited owner's. A missing anchor, an
