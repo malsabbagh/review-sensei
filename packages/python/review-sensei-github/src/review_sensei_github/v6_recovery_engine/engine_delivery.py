@@ -1126,6 +1126,10 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                             fresh_pull_request_review=request.fresh_pull_request_review,
                             allow_same_head_rescan=request.full_rescan,
                             allow_same_head_review_remaining=request.review_remaining,
+                            native_reviews=review_records,
+                            expected_app_id=request.expected_app_id,
+                            expected_bot_login=request.expected_bot_login,
+                            expected_bot_user_id=request.expected_bot_user_id,
                         )
                         or _lost_write_hold_settled_by_ledger(
                             h,
