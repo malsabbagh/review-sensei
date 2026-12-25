@@ -356,6 +356,97 @@ class _CollectedLedger:
             return None
         return adopted_by_batch
 
+    def _receipted_zero_call_successor_gap(
+        self,
+        hold: DurableHoldRecord,
+        successors: tuple[OwnerMarkerRecord, ...],
+        *,
+        native_reviews: Sequence[PaginatedRecord],
+        expected_app_id: int | None,
+        expected_bot_login: str | None,
+        expected_bot_user_id: int | None,
+    ) -> bool:
+        """Prove one internal ownerless generation was followed by a native review."""
+
+        if (
+            expected_app_id is None
+            or expected_bot_login is None
+            or expected_bot_user_id is None
+        ):
+            return False
+
+        ordered = sorted(successors, key=lambda owner: owner.generation)
+        previous = hold.generation
+        gaps: list[tuple[int, OwnerMarkerRecord]] = []
+        for owner in ordered:
+            distance = owner.generation - previous
+            if distance == 2:
+                gaps.append((previous + 1, owner))
+            elif distance != 1:
+                return False
+            previous = owner.generation
+        if len(gaps) != 1:
+            return False
+
+        missing_generation, reentry = gaps[0]
+        if (
+            any(
+                intent.generation == missing_generation
+                or intent.writer_epoch == missing_generation
+                for intent in self.intents
+            )
+            or any(
+                receipt.writer_epoch == missing_generation for receipt in self.receipts
+            )
+            or any(
+                proof.generation == missing_generation for proof in self.non_submissions
+            )
+            or any(item.generation == missing_generation for item in self.holds)
+            or any(
+                item.generation == missing_generation for item in self.batch_dispatches
+            )
+        ):
+            return False
+
+        from .effects_and_fencing import _match_native_effects_for_intent
+
+        owner_id = self.comment_ids_by_record_id.get(reentry.record_id, 0)
+        for intent in self.intents:
+            intent_id = self.comment_ids_by_record_id.get(intent.record_id, 0)
+            if not (
+                intent.operation_id == reentry.operation_id
+                and intent.generation == reentry.generation
+                and intent.writer_epoch == reentry.lease_epoch
+                and intent.pr_head_sha == reentry.pr_head_sha
+                and intent.effect_kind == "pr_review_publish"
+                and 0 < owner_id < intent_id
+            ):
+                continue
+            matched_ids, contradictory = _match_native_effects_for_intent(
+                intent,
+                expected_app_id=expected_app_id,
+                expected_bot_login=expected_bot_login,
+                expected_bot_user_id=expected_bot_user_id,
+                review_writer=self.review_writers.get(intent),
+                reviews=native_reviews,
+                issue_comments=(),
+                review_comments=(),
+                check_runs=(),
+                review_threads=(),
+            )
+            if contradictory or len(matched_ids) != 1:
+                continue
+            if any(
+                receipt.operation_id == intent.operation_id
+                and receipt.writer_epoch == intent.writer_epoch
+                and receipt.payload_sha256 == intent.payload_sha256
+                and receipt.github_effect_id == matched_ids[0]
+                and intent_id < self.comment_ids_by_record_id.get(receipt.record_id, 0)
+                for receipt in self.receipts
+            ):
+                return True
+        return False
+
     def prior_analysis_hold(
         self,
         hold: DurableHoldRecord,
@@ -367,8 +458,12 @@ class _CollectedLedger:
         fresh_pull_request_review: bool,
         allow_same_head_rescan: bool = False,
         allow_same_head_review_remaining: bool = False,
+        native_reviews: Sequence[PaginatedRecord] = (),
+        expected_app_id: int | None = None,
+        expected_bot_login: str | None = None,
+        expected_bot_user_id: int | None = None,
     ) -> bool:
-        """Scope an old analysis stop to its own plan. Native writes reconcile separately.
+        """Scope an old analysis stop to its own plan and bound native proof.
 
         ``generation`` must be bounded strictly below any newly admitted generation
         (for example ``effective_old_gen`` during takeover or ``request.generation - 1``
@@ -396,9 +491,11 @@ class _CollectedLedger:
             and owner.operation_id not in {hold.operation_id, operation_id}
             for owner in self.owners
         )
-        # Every generation through the latest successor must have exactly one
-        # owner on this slot. Only a terminal ownerless generation may follow;
-        # it cannot make an already-passed zero-call mention hold active again.
+        # Every generation through the latest successor normally has one owner.
+        # A single internal ownerless generation can also be passed when the
+        # immediately following owner has an ordered, receipted native review.
+        # That later write proves re-entry; the old zero-call mention still has
+        # no analysis or native effect of its own. Other gap evidence stays held.
         successor_owners = tuple(
             owner
             for owner in self.owners
@@ -409,12 +506,28 @@ class _CollectedLedger:
             default=hold.generation,
         )
         successor_generations = {owner.generation for owner in successor_owners}
+        continuous_successors = (
+            len(successor_owners) == len(successor_generations)
+            and len(successor_generations)
+            == latest_successor_generation - hold.generation
+        )
+        receipted_gap = (
+            hold.reason_code in ZERO_CALL_MENTION_HOLD_REASON_CODES
+            and not continuous_successors
+            and self._receipted_zero_call_successor_gap(
+                hold,
+                successor_owners,
+                native_reviews=native_reviews,
+                expected_app_id=expected_app_id,
+                expected_bot_login=expected_bot_login,
+                expected_bot_user_id=expected_bot_user_id,
+            )
+        )
         superseded_zero_call_mention_hold = (
             hold.reason_code in ZERO_CALL_MENTION_HOLD_REASON_CODES
             and bool(successor_owners)
             and len(successor_owners) == len(successor_generations)
-            and len(successor_generations)
-            == latest_successor_generation - hold.generation
+            and (continuous_successors or receipted_gap)
             and all(
                 owner.slot_key == slot_key
                 and owner.operation_id not in {hold.operation_id, operation_id}

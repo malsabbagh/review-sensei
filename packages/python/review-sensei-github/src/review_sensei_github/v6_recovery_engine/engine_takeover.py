@@ -3025,6 +3025,10 @@ class _V6TakeoverBase:
                     fresh_pull_request_review=fresh_pull_request_review,
                     allow_same_head_rescan=allow_same_head_rescan,
                     allow_same_head_review_remaining=allow_same_head_review_remaining,
+                    native_reviews=review_res.records,
+                    expected_app_id=expected_app_id,
+                    expected_bot_login=expected_bot_login,
+                    expected_bot_user_id=expected_bot_user_id,
                 )
             ):
                 if same_generation:

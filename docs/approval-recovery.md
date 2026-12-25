@@ -277,6 +277,14 @@ intents. The slot's run and head fields describe the ownerless current
 generation, which may differ from the inherited owner's. A missing anchor, an
 uncleared token, an active reservation, or ambiguous writes keep the hold.
 The historical call ledger is preserved.
+A historical zero-call mention or reassessment hold can also remain after an
+internal ownerless generation. Read-only takeover may treat that old hold as
+superseded only when exactly one owner generation is missing, the immediately
+following authenticated owner has an ordered native review intent and completion
+receipt bound to the same App-authored review visible in GitHub readback, and the
+missing generation has no PR-resident write, hold or provider dispatch record.
+The old hold is retained; any other gap or unmatched native effect still blocks.
+This does not approve findings or restore missing coverage.
 A legacy partial marker records call counts but cannot prove that a response
 was accounted for. A maintainer pause continues until a maintainer resumes the PR.
 
