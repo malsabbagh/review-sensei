@@ -68,6 +68,7 @@ from .v6_recovery_ledger import (
 )
 from .v6_remaining_review import (
     compute_plan_content_sha256,
+    decision_pass_has_resumable_rows,
     reconstruct_split_batch_plan,
 )
 from .v6_transport import DualCredentialGitHubClient, DualCredentialResponse
@@ -1803,12 +1804,21 @@ def _format_status_reply(
         else:
             lines.append("- **Decision triage**: incomplete")
         if not coverage_acc:
-            lines.append(
-                f"- **Next steps**: Comment `@reviewsensei review remaining commit {snapshot.head_sha}` "
-                "to resume remaining decision checks, or resolve/override open findings "
-                '(`@reviewsensei override <id> --reason "..."`) and '
-                '`@reviewsensei accept-coverage-uncertainty --reason "..."`.'
-            )
+            if not result_decision_incomplete or (
+                isinstance(dp, Mapping) and decision_pass_has_resumable_rows(dp)
+            ):
+                lines.append(
+                    f"- **Next steps**: Comment `@reviewsensei review remaining commit {snapshot.head_sha}` "
+                    "to resume remaining decision checks, or resolve/override open findings "
+                    '(`@reviewsensei override <id> --reason "..."`) and '
+                    '`@reviewsensei accept-coverage-uncertainty --reason "..."`.'
+                )
+            else:
+                lines.append(
+                    "- **Next steps**: Resolve/override open findings "
+                    '(`@reviewsensei override <id> --reason "..."`) and '
+                    '`@reviewsensei accept-coverage-uncertainty --reason "..."`.'
+                )
     if latest_hint is not None:
         lines.append(
             f"- **Recovery phase**: `{escape_markdown_text(phase_text)}` "

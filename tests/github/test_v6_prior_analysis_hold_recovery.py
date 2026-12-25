@@ -425,6 +425,157 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         )
         self.assertEqual(blocked_gap.blocker, "unresolved_durable_hold")
 
+    def test_token_cleared_ownerless_continuity_hold_uses_inherited_owner(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_recovery_engine import RecoveryHold
+
+        now = 1_764_200_000.0
+        live_head = "c" * 40
+        slot_key = build_v6_slot_key(
+            host="github.com",
+            app_id=APP_ID,
+            installation_id=INSTALLATION_ID,
+            base_repo_id=REPO_ID,
+            pr_number=PR_NUMBER,
+        )
+        pr = _SimulatedPRSurface(head_sha=live_head)
+        prior_owner = _make_owner_record(
+            slot_key=slot_key,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A[:12]}:pr_review_publish",
+            generation=1,
+            lease_epoch=1,
+            pr_head_sha=HEAD_A,
+        )
+        prior_cid = pr.add_comment(format_v6_record_marker(prior_owner), is_app=True)[
+            "id"
+        ]
+
+        class _OwnerlessContinuityStore(_SimulatedCoordinatorStore):
+            owner_record_sha256: str | None = None
+
+            def opener(self, request: Any, timeout: float | None = None) -> Any:
+                import json
+                from urllib.parse import urlsplit
+
+                if urlsplit(request.full_url).path == "/github/v6/lease/status":
+                    response = super().opener(request, timeout=timeout)
+                    body = json.loads(response.read())
+                    body["owner_record_sha256"] = self.owner_record_sha256
+                    return self._json(response.status, body)
+                if urlsplit(request.full_url).path == "/github/v6/lease/resolve-hold":
+                    payload = json.loads(request.data.decode("utf-8"))
+                    self.calls.append(("/github/v6/lease/resolve-hold", payload))
+                    self.state = "RECONCILING"
+                    return self._json(
+                        200,
+                        {
+                            "slot_key": self.slot_key,
+                            "state": self.state,
+                            "generation": self.generation,
+                            "lease_epoch": self.lease_epoch,
+                        },
+                    )
+                return super().opener(request, timeout=timeout)
+
+        store = _OwnerlessContinuityStore(clock=lambda: now, pr=pr)
+        store.state = "HOLD"
+        store.last_reason_code = "v6_lease_slot_continuity_unproved"
+        store.token_cleared = True
+        store.generation = store.lease_epoch = 2
+        store.owner_head_sha = HEAD_B
+        store.live_head_sha = live_head
+        store.owner_comment_id = prior_cid
+        store.owner_record_sha256 = canonical_sha256(record_to_dict(prior_owner))
+        runner = V6PilotRunner(
+            coordinator=V6CoordinatorClient(
+                base_url="https://coordinator.invalid",
+                oidc_token_provider=lambda: "fixture",
+                opener=store.opener,
+                clock=lambda: now,
+            ),
+            workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+            app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
+            clock=lambda: now,
+        )
+        config = V6PilotRunConfig(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=live_head,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:{live_head[:12]}:pr_review_publish",
+            workflow_sha=WORKFLOW_SHA,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            event=GitHubEventKind.PULL_REQUEST,
+            analyze_fresh_pr=True,
+            workflow_operation=WorkflowOperation(live_head, "review", lambda: None),
+        )
+        with patch.object(
+            V6RecoveryEngine,
+            "recover_and_publish",
+            return_value=RecoveryHold(
+                operation_id=config.operation_id,
+                blocker="stop_after_takeover",
+                missing_evidence=("fixture",),
+            ),
+        ):
+            result = runner.run(config)
+        self.assertEqual(result.status, "hold")
+        resolve = [
+            payload
+            for path, payload in store.calls
+            if path == "/github/v6/lease/resolve-hold"
+        ]
+        self.assertEqual(len(resolve), 1)
+        self.assertNotIn("hold_record_comment_id", resolve[0])
+        self.assertEqual(resolve[0]["anchor_comment_id"], prior_cid)
+        complete = [
+            payload
+            for path, payload in store.calls
+            if path == "/github/v6/lease/complete-reconcile"
+        ]
+        self.assertTrue(complete)
+        self.assertIsNone(
+            complete[0]["reconciliation_evidence"].get("old_owner_comment_id")
+        )
+        self.assertNotIn("anchor_comment_id", complete[0])
+
+        # Missing clearance, anchor, or matching owner hash stays held.
+        for token_cleared, owner_cid, owner_sha, lease_epoch in [
+            (False, prior_cid, store.owner_record_sha256, 2),
+            (True, None, store.owner_record_sha256, 2),
+            (True, prior_cid, "a" * 64, 2),
+            (True, prior_cid, store.owner_record_sha256, 1),
+        ]:
+            denied = _OwnerlessContinuityStore(clock=lambda: now, pr=pr)
+            denied.state = "HOLD"
+            denied.last_reason_code = "v6_lease_slot_continuity_unproved"
+            denied.token_cleared = token_cleared
+            denied.generation = 2
+            denied.lease_epoch = lease_epoch
+            denied.owner_head_sha = HEAD_B
+            denied.live_head_sha = live_head
+            denied.owner_comment_id = owner_cid
+            denied.owner_record_sha256 = owner_sha
+            denied_runner = V6PilotRunner(
+                coordinator=V6CoordinatorClient(
+                    base_url="https://coordinator.invalid",
+                    oidc_token_provider=lambda: "fixture",
+                    opener=denied.opener,
+                    clock=lambda: now,
+                ),
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
+                clock=lambda: now,
+            )
+            denied_runner.run(config)
+            self.assertFalse(
+                any(path == "/github/v6/lease/resolve-hold" for path, _ in denied.calls)
+            )
+
     def test_v6_batch_continuation_unverified_zero_call_hold_clears_on_new_head(
         self,
     ) -> None:

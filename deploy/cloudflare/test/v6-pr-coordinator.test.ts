@@ -57,6 +57,7 @@ const SIGNING_KEY = "test-v6-signing-key-material-32-bytes";
 const WORKFLOW_SHA = "a".repeat(40);
 const HEAD_SHA_1 = "1".repeat(40);
 const HEAD_SHA_2 = "2".repeat(40);
+const HEAD_SHA_3 = "3".repeat(40);
 const PILOT_REPO = "acme/pilot-repo";
 const NON_PILOT_REPO = "acme/regular-repo";
 const WORKFLOW_REF =
@@ -8565,6 +8566,190 @@ describe("v6 resumable Gate 2 reconciliation", () => {
       expect(attempts).toBe(3);
       expect((await store.getSlot(slotKey42))?.owner_comment_id).toBe(ownerId);
     }
+  });
+
+  it("reconciles a cleared ownerless continuity HOLD through its inherited owner", async () => {
+    const { env, clock, engine, provider, store, slotKey42 } = createHarness();
+    const crypto = new V6EscrowCrypto(SIGNING_KEY);
+    const first = await engine.handleAcquire(env, {
+      oidc_token: "oidc-run-1",
+      pull_request: 42,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+      operation_id: "op-continuity-prior",
+    });
+    expect(first.status).toBe(200);
+    const priorOwnerId = 9941;
+    provider.comments.set(priorOwnerId, await buildLedgerComment(crypto, {
+      schema: "reviewsensei:v6:owner:v1",
+      record_id: "owner:op-continuity-prior:1:1",
+      slot_key: slotKey42,
+      generation: 1,
+      lease_epoch: 1,
+      reservation_id: first.body.reservation_id,
+      operation_id: "op-continuity-prior",
+      run_id: "10001",
+      run_attempt: 1,
+      pr_head_sha: HEAD_SHA_1,
+      workflow_sha: WORKFLOW_SHA,
+      acquired_at: new Date(clock.now).toISOString(),
+      expires_at: new Date(clock.now + 3_600_000).toISOString(),
+      coordinator_attestation_mac: first.body.coordinator_attestation_mac,
+    }));
+    expect((await engine.handleRelease(env, {
+      oidc_token: "oidc-run-1", slot_key: slotKey42,
+      generation: 1, lease_epoch: 1, reservation_id: first.body.reservation_id,
+    })).status).toBe(200);
+    expect((await engine.handleCompleteReconcile(env, {
+      oidc_token: "oidc-run-1", slot_key: slotKey42, generation: 1,
+      reconciliation_outcome: "clean_receipts",
+      reconciliation_evidence: {
+        old_generation: 1, old_owner_comment_id: priorOwnerId, intent_resolutions: [],
+      },
+      anchor_comment_id: priorOwnerId, head_sha: HEAD_SHA_1,
+    })).status).toBe(200);
+
+    provider.prBindings.set(42, { ...provider.prBindings.get(42)!, head_sha: HEAD_SHA_2 });
+    const second = await engine.handleAcquire(env, {
+      oidc_token: "oidc-run-1", pull_request: 42, head_sha: HEAD_SHA_2,
+      capabilities: ["review_publish"], operation_id: "op-continuity-ownerless",
+      predecessor_anchor_comment_id: priorOwnerId,
+    });
+    expect(second.status).toBe(200);
+    const held = {
+      ...(await store.getSlot(slotKey42))!,
+      state: "HOLD" as const,
+      reservation_id: null,
+      token_cleared: true,
+      encrypted_escrow: null,
+      token_expires_at_ms: null,
+      last_reason_code: "v6_lease_slot_continuity_unproved" as const,
+    };
+    expect(held.owner_comment_id).toBe(priorOwnerId);
+    expect(held.owner_record_sha256).not.toBeNull();
+    // The inherited owner reviewed generation 1 at HEAD_SHA_1. Generation 2
+    // acquired HEAD_SHA_2 but wrote no owner; the live PR has moved again.
+    expect(held.owner_head_sha).toBe(HEAD_SHA_2);
+    provider.prBindings.set(42, { ...provider.prBindings.get(42)!, head_sha: HEAD_SHA_3 });
+    const resolve = (anchorCommentId = priorOwnerId) => engine.handleResolveHold(env, {
+      oidc_token: "oidc-run-2", slot_key: slotKey42, generation: 2,
+      resolution_kind: "enter_reconcile", anchor_comment_id: anchorCommentId,
+    });
+
+    for (const invalid of [
+      { ...held, token_cleared: false },
+      { ...held, reservation_id: second.body.reservation_id },
+      { ...held, last_reason_code: "v6_lease_hold" as const },
+      { ...held, owner_comment_id: priorOwnerId + 10 },
+      { ...held, owner_record_sha256: "a".repeat(64) },
+      { ...held, lease_epoch: 1 },
+      { ...held, owner_head_sha: null },
+    ]) {
+      await store.putSlot(invalid);
+      const refused = await resolve();
+      expect(refused.status).toBe(409);
+      expect((await store.getSlot(slotKey42))?.state).toBe("HOLD");
+    }
+
+    const priorOwnerComment = provider.comments.get(priorOwnerId)!;
+    provider.comments.set(priorOwnerId, await buildLedgerComment(crypto, {
+      schema: "reviewsensei:v6:hold:v1",
+      record_id: "hold:instead-of-prior-owner",
+      slot_key: slotKey42,
+      generation: 1,
+      lease_epoch: 1,
+      operation_id: "op-continuity-prior",
+      pr_head_sha: HEAD_SHA_1,
+      reason_code: "v6_lease_slot_continuity_unproved",
+      missing_evidence: ["owner_marker"],
+      held_at: new Date(clock.now).toISOString(),
+      resolved_by_record_id: null,
+    }));
+    await store.putSlot(held);
+    expect((await resolve()).status).toBe(409);
+    expect((await store.getSlot(slotKey42))?.state).toBe("HOLD");
+    provider.comments.set(priorOwnerId, priorOwnerComment);
+
+    const currentOwnerId = 9942;
+    provider.comments.set(currentOwnerId, await buildLedgerComment(crypto, {
+      schema: "reviewsensei:v6:owner:v1",
+      record_id: "owner:op-continuity-ownerless:2:2",
+      slot_key: slotKey42,
+      generation: 2,
+      lease_epoch: 2,
+      reservation_id: second.body.reservation_id,
+      operation_id: "op-continuity-ownerless",
+      run_id: "10001",
+      run_attempt: 1,
+      pr_head_sha: HEAD_SHA_2,
+      workflow_sha: WORKFLOW_SHA,
+      acquired_at: new Date(clock.now).toISOString(),
+      expires_at: new Date(clock.now + 3_600_000).toISOString(),
+      coordinator_attestation_mac: second.body.coordinator_attestation_mac,
+    }));
+    const otherSlotKey = buildCanonicalSlotKey({
+      host: "github.com", appId: 12345, installationId: 67890,
+      baseRepoId: 987654321, pullRequest: 43,
+    });
+    const otherSlotOwnerId = 9943;
+    provider.comments.set(otherSlotOwnerId, await buildLedgerComment(crypto, {
+      schema: "reviewsensei:v6:owner:v1",
+      record_id: "owner:op-continuity-prior:1:other-slot",
+      slot_key: otherSlotKey,
+      generation: 1,
+      lease_epoch: 1,
+      reservation_id: first.body.reservation_id,
+      operation_id: "op-continuity-prior",
+      run_id: "10001",
+      run_attempt: 1,
+      pr_head_sha: HEAD_SHA_1,
+      workflow_sha: WORKFLOW_SHA,
+      acquired_at: new Date(clock.now).toISOString(),
+      expires_at: new Date(clock.now + 3_600_000).toISOString(),
+      coordinator_attestation_mac: await crypto.signOwnerAttestation({
+        version: 1,
+        slot_key: otherSlotKey,
+        generation: 1,
+        lease_epoch: 1,
+        reservation_id: first.body.reservation_id,
+        operation_id: "op-continuity-prior",
+        run_id: "10001",
+        run_attempt: 1,
+        pr_head_sha: HEAD_SHA_1,
+        workflow_sha: WORKFLOW_SHA,
+      }),
+    }));
+    for (const invalidOwnerId of [currentOwnerId, otherSlotOwnerId]) {
+      await store.putSlot({ ...held, owner_comment_id: invalidOwnerId });
+      expect((await resolve(invalidOwnerId)).status).toBe(409);
+      expect((await store.getSlot(slotKey42))?.state).toBe("HOLD");
+    }
+
+    await store.putSlot(held);
+    const livePr = provider.prBindings.get(42)!;
+    provider.prBindings.set(42, { ...livePr, base_repo_id: 123 });
+    expect((await resolve()).status).toBe(409);
+    provider.prBindings.set(42, livePr);
+    provider.prBindings.set(42, { ...livePr, head_sha: HEAD_SHA_2 });
+    expect((await resolve()).status).toBe(409);
+    provider.prBindings.set(42, livePr);
+
+    const entered = await resolve();
+    expect(entered.status).toBe(200);
+    expect(entered.body.state).toBe("RECONCILING");
+    const reconciling = (await store.getSlot(slotKey42))!;
+    expect(reconciling.owner_comment_id).toBe(priorOwnerId);
+    expect(reconciling.acquired_at_ms).toBe(held.acquired_at_ms);
+    const completed = await engine.handleCompleteReconcile(env, {
+      oidc_token: "oidc-run-2", slot_key: slotKey42, generation: 2,
+      reconciliation_outcome: "clean_receipts",
+      reconciliation_evidence: {
+        old_generation: 2, old_owner_comment_id: null, intent_resolutions: [],
+      },
+      head_sha: HEAD_SHA_2,
+    });
+    expect(completed.status).toBe(200);
+    expect(completed.body.state).toBe("IDLE");
   });
 
   it("recovers ownerless v6_lease_reconciliation_evidence_invalid HOLD via intent-anchored enter_reconcile and rejects invalid cases", async () => {

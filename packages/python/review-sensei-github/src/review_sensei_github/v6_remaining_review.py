@@ -347,6 +347,25 @@ def _plan_matches_inputs(
     return True, record_plan_sha, content_plan_sha
 
 
+def decision_pass_has_resumable_rows(decision_pass: Mapping[str, Any]) -> bool:
+    """Whether a partial Decision pass has work that review remaining can resume."""
+
+    candidates = decision_pass.get("candidates")
+    if not isinstance(candidates, list):
+        return False
+    return any(
+        isinstance(candidate, Mapping)
+        and (
+            candidate.get("status") == "unprocessed"
+            or (
+                candidate.get("status") == "assessed"
+                and candidate.get("verification") == "unavailable"
+            )
+        )
+        for candidate in candidates
+    )
+
+
 def _receipted_result_has_resumable_decision_incomplete(
     receipt: CompletionReceiptRecord,
     *,
@@ -374,19 +393,7 @@ def _receipted_result_has_resumable_decision_incomplete(
         or dp.get("primary_complete") is not True
     ):
         return False
-    cands = dp.get("candidates")
-    if not isinstance(cands, list):
-        return False
-    return any(
-        isinstance(c, Mapping)
-        and (
-            c.get("status") == "unprocessed"
-            or (
-                c.get("status") == "assessed" and c.get("verification") == "unavailable"
-            )
-        )
-        for c in cands
-    )
+    return decision_pass_has_resumable_rows(dp)
 
 
 def inspect_retained_batch_coverage(

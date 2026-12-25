@@ -5653,6 +5653,7 @@ export class V6PrCoordinatorEngine {
     let verifiedInheritedPriorOwner: {
       commentId: number;
       generation: number;
+      leaseEpoch: number;
       slotGeneration: number;
     } | null = null;
     if (anchorCommentId !== undefined) {
@@ -5667,7 +5668,39 @@ export class V6PrCoordinatorEngine {
         verifiedAnchor = verified.parsed;
         const anchorSchema = verifiedAnchor.payload.schema;
         if (anchorSchema === "reviewsensei:v6:owner:v1") {
-          // Owner attestations are verified by verifyLedgerComment(..., "any").
+          // A token-cleared, ownerless continuity hold may retain the immediately
+          // preceding generation's owner. The slot run/head fields belong to
+          // the ownerless current generation, so only its retained owner ID
+          // and digest bind the predecessor. Gate 2 still verifies every
+          // current-generation intent before IDLE.
+          const slotSnap = await this.readSlot(slotKey);
+          const priorGen = verifiedAnchor.payload.generation;
+          const priorEpoch = verifiedAnchor.payload.lease_epoch;
+          if (
+            holdCommentId === undefined &&
+            slotSnap !== null &&
+            slotSnap.state === "HOLD" &&
+            slotSnap.last_reason_code === "v6_lease_slot_continuity_unproved" &&
+            slotSnap.generation === reqGeneration &&
+            slotSnap.token_cleared &&
+            slotSnap.encrypted_escrow === null &&
+            slotSnap.reservation_id === null &&
+            slotSnap.owner_comment_id === anchorCommentId &&
+            slotSnap.owner_record_sha256 !== null &&
+            slotSnap.owner_record_sha256 === verifiedAnchor.sha256 &&
+            isPositiveSafeInt(priorGen) &&
+            priorGen === reqGeneration - 1 &&
+            isPositiveSafeInt(priorEpoch) &&
+            priorEpoch < slotSnap.lease_epoch &&
+            verifiedAnchor.payload.slot_key === slotKey
+          ) {
+            verifiedInheritedPriorOwner = {
+              commentId: anchorCommentId,
+              generation: priorGen,
+              leaseEpoch: priorEpoch,
+              slotGeneration: reqGeneration,
+            };
+          }
         } else if (
           holdCommentId === undefined &&
           anchorSchema === "reviewsensei:v6:intent:v1" &&
@@ -5693,6 +5726,7 @@ export class V6PrCoordinatorEngine {
             verifiedInheritedPriorOwner = {
               commentId: slotSnap.owner_comment_id,
               generation: priorGen,
+              leaseEpoch: Number(verifiedPrior.parsed.payload.lease_epoch),
               slotGeneration: slotSnap.generation,
             };
           }
@@ -5707,7 +5741,8 @@ export class V6PrCoordinatorEngine {
         }
         if (
           verifiedAnchor.payload.generation !== undefined &&
-          verifiedAnchor.payload.generation !== reqGeneration
+          verifiedAnchor.payload.generation !== reqGeneration &&
+          verifiedInheritedPriorOwner?.commentId !== anchorCommentId
         ) {
           throw new Error("v6_lease_slot_continuity_unproved");
         }
@@ -5790,6 +5825,25 @@ export class V6PrCoordinatorEngine {
           slot.last_reason_code === "v6_lease_reconciliation_evidence_invalid" &&
           verifiedAnchor !== null &&
           verifiedAnchor.payload.schema === "reviewsensei:v6:intent:v1";
+        const isOwnerlessContinuityPriorOwner =
+          holdRecord === null &&
+          resolutionKind === "enter_reconcile" &&
+          slot.token_cleared &&
+          slot.encrypted_escrow === null &&
+          slot.reservation_id === null &&
+          slot.last_reason_code === "v6_lease_slot_continuity_unproved" &&
+          verifiedAnchor?.payload.schema === "reviewsensei:v6:owner:v1" &&
+          verifiedInheritedPriorOwner !== null &&
+          verifiedInheritedPriorOwner.commentId === slot.owner_comment_id &&
+          slot.owner_record_sha256 !== null &&
+          slot.owner_record_sha256 === verifiedAnchor.sha256 &&
+          verifiedInheritedPriorOwner.slotGeneration === slot.generation &&
+          verifiedInheritedPriorOwner.generation === slot.generation - 1 &&
+          verifiedInheritedPriorOwner.leaseEpoch < slot.lease_epoch &&
+          slot.owner_head_sha !== null &&
+          staleHeadPrBinding?.state === "open" &&
+          staleHeadPrBinding.base_repo_id === edge.baseRepoId &&
+          staleHeadPrBinding.head_sha !== slot.owner_head_sha;
 
         try {
           if (holdRecord !== null) {
@@ -5799,6 +5853,10 @@ export class V6PrCoordinatorEngine {
               lease_epoch: slot.lease_epoch,
               owner_head_sha: slot.owner_head_sha,
             });
+          } else if (isOwnerlessContinuityPriorOwner) {
+            // verifyLedgerComment proved the prior owner's shape and MAC; its
+            // stored digest/ID were checked above. The current generation's
+            // run/head fields may differ and must not be overwritten by it.
           } else if (isOwnerlessEvidenceInvalidIntentAnchor) {
             const inheritedPriorOk =
               slot.owner_comment_id === null ||
@@ -5831,7 +5889,11 @@ export class V6PrCoordinatorEngine {
               throw new Error("v6_lease_slot_continuity_unproved");
             }
           }
-          if (verifiedAnchor !== null && !isOwnerlessEvidenceInvalidIntentAnchor) {
+          if (
+            verifiedAnchor !== null &&
+            !isOwnerlessEvidenceInvalidIntentAnchor &&
+            !isOwnerlessContinuityPriorOwner
+          ) {
             assertRecordMatchesSlot(verifiedAnchor.payload, {
               slot_key: slotKey,
               generation: slot.generation,
@@ -5876,7 +5938,9 @@ export class V6PrCoordinatorEngine {
         }
 
         const nextState: CoordinatorState = "RECONCILING";
-        const resolvedOwnerAnchor = verifiedAnchor?.payload.schema === "reviewsensei:v6:owner:v1";
+        const resolvedOwnerAnchor =
+          verifiedAnchor?.payload.schema === "reviewsensei:v6:owner:v1" &&
+          !isOwnerlessContinuityPriorOwner;
         const resolvedAcquiredAtMs =
           slot.acquired_at_ms ??
           (resolvedOwnerAnchor

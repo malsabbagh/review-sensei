@@ -102,6 +102,7 @@ from .v6_recovery_ledger import (
     WriterOwnershipProof,
     canonical_sha256,
     extract_v6_record_markers,
+    record_to_dict,
     redact_secrets,
     verify_app_authored_record,
 )
@@ -2737,6 +2738,38 @@ class V6PilotRunner:
                         and reconciled_head_sha == slot_status.owner_head_sha
                         and current_gen_intent_anchor_cid is not None
                     )
+                    predecessor_owners = [
+                        owner_rec
+                        for owner_rec in takeover_recon.owner_lineage
+                        if owner_rec.generation == current_generation - 1
+                    ]
+                    # OwnerMarkerRecord has no comment ID. Its canonical digest
+                    # binds to the slot's retained owner ID; the coordinator
+                    # independently reads that exact comment. Older generations
+                    # remain part of the authenticated lineage.
+                    ownerless_continuity_recovery = (
+                        hold_cid is None
+                        and verified_owner_anchor_cid is None
+                        and slot_status.last_reason_code
+                        == "v6_lease_slot_continuity_unproved"
+                        and token_cleared
+                        and slot_status.reservation_id is None
+                        and slot_status.owner_comment_id is not None
+                        and slot_status.owner_record_sha256 is not None
+                        and not gen_owners
+                        and len(predecessor_owners) == 1
+                        and predecessor_owners[0].slot_key == slot_key
+                        and predecessor_owners[0].lease_epoch < current_epoch
+                        and canonical_sha256(record_to_dict(predecessor_owners[0]))
+                        == slot_status.owner_record_sha256
+                        and recon_evidence.get("old_generation") == current_generation
+                        and raw_resolutions == []
+                        and not takeover_recon.unresolved_holds
+                        and takeover_recon.blocker is None
+                        and reconcilable_hold_reason
+                        and reconciled_head_sha == slot_status.owner_head_sha
+                        and config.head_sha != slot_status.owner_head_sha
+                    )
                     require_durable_hold_cid = (
                         slot_status.last_reason_code
                         in ZERO_CALL_MENTION_HOLD_REASON_CODES
@@ -2751,6 +2784,7 @@ class V6PilotRunner:
                                 require_durable_hold_cid
                                 or stale_head_orphaned_recovery
                                 or ownerless_evidence_invalid_recovery
+                                or ownerless_continuity_recovery
                             )
                             else (
                                 verified_owner_anchor_cid
@@ -2761,8 +2795,15 @@ class V6PilotRunner:
                         )
                     )
                     resolve_anchor_cid = (
-                        current_gen_intent_anchor_cid
-                        if ownerless_evidence_invalid_recovery
+                        (
+                            slot_status.owner_comment_id
+                            if ownerless_continuity_recovery
+                            else current_gen_intent_anchor_cid
+                        )
+                        if (
+                            ownerless_evidence_invalid_recovery
+                            or ownerless_continuity_recovery
+                        )
                         else (
                             reconcile_anchor_comment_id
                             if hold_cid is not None
@@ -2814,6 +2855,7 @@ class V6PilotRunner:
                             resolve_cid is None
                             and not stale_head_orphaned_recovery
                             and not ownerless_evidence_invalid_recovery
+                            and not ownerless_continuity_recovery
                         )
                         or (
                             not token_cleared and not continuity_hold_revokes_on_resolve
@@ -2823,6 +2865,7 @@ class V6PilotRunner:
                             == "v6_lease_slot_continuity_unproved"
                             and hold_cid is None
                             and not continuity_hold_owner_anchored
+                            and not ownerless_continuity_recovery
                         )
                         or not reconcilable_hold_reason
                         or (hold_cid is None and resolve_anchor_cid is None)
