@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+## 0.9.10 - 2026-12-24
+
+Changes since [v0.9.9](https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.9), from [939f67c8992dc2f012da64af8a330cfca27f3211](https://github.com/malsabbagh/review-sensei/commit/939f67c8992dc2f012da64af8a330cfca27f3211) through [f8b868704070b0ca55383e9d6a385861323726e4](https://github.com/malsabbagh/review-sensei/commit/f8b868704070b0ca55383e9d6a385861323726e4).
+
+Previous annotated tag object: `f54b8ac8414852b0e639c28395c915bccc7e91c4`.
+
+- Verify the original canary approval when GitHub retargets a review \(\#849\) ([22ebf0acd9bb9f3468b8fcd4b65e6998502f9013](https://github.com/malsabbagh/review-sensei/commit/22ebf0acd9bb9f3468b8fcd4b65e6998502f9013)).
+- docs: default user-facing guides to @v6-stable and clarify @v6 dev channel \(\#850\) ([1e824e51c2581ba5431a7f66cf77c6ecd2cae28b](https://github.com/malsabbagh/review-sensei/commit/1e824e51c2581ba5431a7f66cf77c6ecd2cae28b)).
+- docs: record released v0.9.9 ([304c26f7fa2a474d7babe5f17259465cdb89336b](https://github.com/malsabbagh/review-sensei/commit/304c26f7fa2a474d7babe5f17259465cdb89336b)).
+- Isolate generated-mirror verification \(\#853\) ([3e05c3377ce16b76e2673e2852942d2055e248a2](https://github.com/malsabbagh/review-sensei/commit/3e05c3377ce16b76e2673e2852942d2055e248a2)).
+- docs\(site\): refresh provider matrix and retained evidence for v0.9.9 \(\#126\) \(\#854\) ([f4dd6ee4965375c12419acc311141ee70f9c000b](https://github.com/malsabbagh/review-sensei/commit/f4dd6ee4965375c12419acc311141ee70f9c000b)).
+- Align reassessment diff anchors with fresh review Compare reconciliation \(\#855\) ([af65cde7c76b3e5787301b78069d90970164de9b](https://github.com/malsabbagh/review-sensei/commit/af65cde7c76b3e5787301b78069d90970164de9b)).
+- fix\(site\): address WCAG contrast, heading order, focus styles, and noscript CLI fallback \(\#856\) ([5e8104002d12a3938c53ec5e286db49d06d8185d](https://github.com/malsabbagh/review-sensei/commit/5e8104002d12a3938c53ec5e286db49d06d8185d)).
+- Recover historical zero-call mention holds after ownerless runs \(\#860\) ([63ed82e3292a85fc75cadf222e813f09619fed79](https://github.com/malsabbagh/review-sensei/commit/63ed82e3292a85fc75cadf222e813f09619fed79)).
+- feat\(shadow\): add read-only pre-decision snapshot capture tool \(\#861\) ([0a89c791a0a2df666f2191eafb19ce3d5bf7bd5a](https://github.com/malsabbagh/review-sensei/commit/0a89c791a0a2df666f2191eafb19ce3d5bf7bd5a)).
+- fix\(v6\): exact-instance prior-thread resolution on complete reviews \(\#862\) ([f8b868704070b0ca55383e9d6a385861323726e4](https://github.com/malsabbagh/review-sensei/commit/f8b868704070b0ca55383e9d6a385861323726e4)).
+
+## review-sensei-github 0.3.45 - 2026-12-24
+
+- Pin `review-sensei==0.9.10`.
+
 ## 0.9.9 - 2026-12-24
 
 Changes since [v0.9.8](https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.8), from [c54f131d691653de8f9049fdb1bc327ab362a9fb](https://github.com/malsabbagh/review-sensei/commit/c54f131d691653de8f9049fdb1bc327ab362a9fb) through [31b33c2971959630b13fed2833c87ac73acb1891](https://github.com/malsabbagh/review-sensei/commit/31b33c2971959630b13fed2833c87ac73acb1891).
