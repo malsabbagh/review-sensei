@@ -396,16 +396,17 @@ class _CollectedLedger:
             and owner.operation_id not in {hold.operation_id, operation_id}
             for owner in self.owners
         )
-        # A historical zero-call mention hold is safe to clear only when the
-        # immediately-preceding generation ``generation`` already wrote an
-        # attested owner marker on the same slot (proving takeover progressed
-        # cleanly past the hold) and the hold itself had zero calls/intents.
+        # A historical zero-call mention hold is safe to clear when a later
+        # generation, within the already-admitted window, wrote an attested
+        # owner on this slot. The latest generation can lack a marker if it
+        # stopped before writing one; an earlier successor still proves that
+        # takeover progressed past this zero-call, zero-intent hold.
         superseded_zero_call_mention_hold = (
             hold.reason_code in ZERO_CALL_MENTION_HOLD_REASON_CODES
             and hold.generation < generation
             and any(
                 owner.slot_key == slot_key
-                and owner.generation == generation
+                and hold.generation < owner.generation <= generation
                 and owner.operation_id not in {hold.operation_id, operation_id}
                 for owner in self.owners
             )

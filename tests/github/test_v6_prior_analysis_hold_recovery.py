@@ -3460,6 +3460,173 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
                 any(path == "/github/v6/lease/resolve-hold" for path, _ in store.calls)
             )
 
+    def test_historical_zero_call_mention_hold_survives_an_orphaned_generation(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_recovery_engine import _CollectedLedger
+
+        slot_key = build_v6_slot_key(
+            host="github.com",
+            app_id=APP_ID,
+            installation_id=INSTALLATION_ID,
+            base_repo_id=REPO_ID,
+            pr_number=PR_NUMBER,
+        )
+        mention_op = f"v6:{REPO_ID}:{PR_NUMBER}:issue_reply:501"
+        hold_owner = _make_owner_record(
+            slot_key=slot_key,
+            operation_id=mention_op,
+            generation=1,
+            lease_epoch=1,
+            pr_head_sha=HEAD_A,
+        )
+        hold = DurableHoldRecord(
+            record_id=f"hold:{mention_op}:1:1",
+            slot_key=slot_key,
+            generation=1,
+            lease_epoch=1,
+            operation_id=mention_op,
+            pr_head_sha=HEAD_A,
+            reason_code="v6_reassessment_target_not_pending",
+            missing_evidence=("retained_mention_result",),
+            held_at="2026-10-09T00:00:01Z",
+            resolved_by_record_id=None,
+        )
+        later_owner = _make_owner_record(
+            slot_key=slot_key,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_B[:12]}:pr_review_publish",
+            generation=2,
+            lease_epoch=2,
+            pr_head_sha=HEAD_B,
+        )
+        ledger = _CollectedLedger(
+            owners=(hold_owner, later_owner),
+            intents=(),
+            receipts=(),
+            non_submissions=(),
+            holds=(hold,),
+            unresolved_results=(),
+            hints=(),
+            app_marker_comments=(),
+            review_writers={},
+            anchor_comment_id=12,
+            comment_ids_by_record_id={
+                hold_owner.record_id: 10,
+                hold.record_id: 11,
+                later_owner.record_id: 12,
+            },
+            owner_comment_ids_by_generation={1: 10, 2: 12},
+        )
+        current_op = f"v6:{REPO_ID}:{PR_NUMBER}:command:503"
+
+        def settled(
+            candidate: _CollectedLedger, candidate_hold: DurableHoldRecord
+        ) -> bool:
+            return candidate.prior_analysis_hold(
+                candidate_hold,
+                slot_key=slot_key,
+                generation=3,
+                head_sha=HEAD_B,
+                operation_id=current_op,
+                fresh_pull_request_review=False,
+            )
+
+        # Generation 3 was reserved but never wrote an owner marker. The
+        # generation 2 owner still proves that the zero-call hold was passed.
+        self.assertTrue(settled(ledger, hold))
+        self.assertFalse(settled(replace(ledger, owners=(hold_owner,)), hold))
+        self.assertFalse(
+            settled(
+                replace(
+                    ledger, owners=(hold_owner, replace(later_owner, generation=4))
+                ),
+                hold,
+            )
+        )
+        self.assertFalse(
+            settled(
+                replace(
+                    ledger,
+                    owners=(
+                        hold_owner,
+                        replace(
+                            later_owner,
+                            slot_key=build_v6_slot_key(
+                                host="github.com",
+                                app_id=APP_ID,
+                                installation_id=INSTALLATION_ID,
+                                base_repo_id=REPO_ID,
+                                pr_number=PR_NUMBER + 1,
+                            ),
+                        ),
+                    ),
+                ),
+                hold,
+            )
+        )
+        self.assertFalse(
+            settled(
+                replace(
+                    ledger,
+                    owners=(hold_owner, replace(later_owner, operation_id=current_op)),
+                ),
+                hold,
+            )
+        )
+        self.assertFalse(
+            settled(
+                replace(
+                    ledger,
+                    intents=(
+                        WriteIntentRecord(
+                            record_id=f"intent:{mention_op}:1",
+                            operation_id=mention_op,
+                            effect_kind="issue_reply",
+                            payload_sha256="a" * 64,
+                            pr_head_sha=HEAD_A,
+                            writer_epoch=1,
+                            generation=1,
+                            target_location=f"/repos/acme/widgets/issues/{PR_NUMBER}/comments",
+                            target_digest="b" * 64,
+                        ),
+                    ),
+                ),
+                hold,
+            )
+        )
+        unknown = replace(
+            hold,
+            missing_evidence=("retained_mention_result:after_provider_calls:unknown",),
+        )
+        self.assertFalse(settled(replace(ledger, holds=(unknown,)), unknown))
+
+        pr = _SimulatedPRSurface(head_sha=HEAD_B)
+        for record in (hold_owner, hold, later_owner):
+            pr.add_comment(format_v6_record_marker(record), is_app=True)
+        recon = PriorAnalysisHoldRecoveryTests()._reconcile_takeover(
+            pr,
+            slot_key=slot_key,
+            operation_id=current_op,
+            old_generation=3,
+            old_lease_epoch=3,
+            fresh_pull_request_review=False,
+        )
+        self.assertIsNone(recon.blocker)
+        pr_without_successor = _SimulatedPRSurface(head_sha=HEAD_B)
+        for record in (hold_owner, hold):
+            pr_without_successor.add_comment(
+                format_v6_record_marker(record), is_app=True
+            )
+        blocked = PriorAnalysisHoldRecoveryTests()._reconcile_takeover(
+            pr_without_successor,
+            slot_key=slot_key,
+            operation_id=current_op,
+            old_generation=3,
+            old_lease_epoch=3,
+            fresh_pull_request_review=False,
+        )
+        self.assertEqual(blocked.blocker, "unresolved_durable_hold")
+
     def test_pre_plan_ambiguous_batch_hold_clears_on_rescan_and_new_head_only(
         self,
     ) -> None:

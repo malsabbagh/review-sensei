@@ -131,6 +131,15 @@ For v6, mentions and commands are authorized by the authenticated GitHub user
 identity (`User`, non-bot) and repository permissions, regardless of whether
 GitHub sets `performed_via_github_app` on a user-authorized comment.
 
+A historical mention hold with exactly `retained_mention_result` can be scoped
+past only when its authenticated owner matches, it has no provider-call
+uncertainty or analysis writes or intents, and a later authenticated owner on
+the same PR slot already passed that generation. The later owner may be earlier
+than the coordinator's current generation if the current run stopped before
+writing its owner marker. Unknown charges, missing owners and native write
+obligations still hold. This reconciliation preserves the old marker and
+accounting; it does not establish a current-head review or approval.
+
 ## Read a v6 GitHub review
 
 The analysis review opens with its status (such as **Action needed**,
