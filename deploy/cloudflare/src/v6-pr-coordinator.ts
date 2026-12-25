@@ -5668,10 +5668,10 @@ export class V6PrCoordinatorEngine {
         verifiedAnchor = verified.parsed;
         const anchorSchema = verifiedAnchor.payload.schema;
         if (anchorSchema === "reviewsensei:v6:owner:v1") {
-          // A token-cleared, ownerless continuity hold may retain the immediately
-          // preceding generation's owner. The slot run/head fields belong to
-          // the ownerless current generation, so only its retained owner ID
-          // and digest bind the predecessor. Gate 2 still verifies every
+          // A token-cleared ownerless hold may retain the immediately preceding
+          // generation's owner after a nonterminal reconcile or continuity refusal.
+          // The slot run/head fields belong to the ownerless current generation;
+          // its retained owner ID and digest bind the predecessor. Gate 2 verifies every
           // current-generation intent before IDLE.
           const slotSnap = await this.readSlot(slotKey);
           const priorGen = verifiedAnchor.payload.generation;
@@ -5680,7 +5680,8 @@ export class V6PrCoordinatorEngine {
             holdCommentId === undefined &&
             slotSnap !== null &&
             slotSnap.state === "HOLD" &&
-            slotSnap.last_reason_code === "v6_lease_slot_continuity_unproved" &&
+            (slotSnap.last_reason_code === "v6_lease_slot_continuity_unproved" ||
+              slotSnap.last_reason_code === "v6_lease_hold") &&
             slotSnap.generation === reqGeneration &&
             slotSnap.token_cleared &&
             slotSnap.encrypted_escrow === null &&
@@ -5825,13 +5826,14 @@ export class V6PrCoordinatorEngine {
           slot.last_reason_code === "v6_lease_reconciliation_evidence_invalid" &&
           verifiedAnchor !== null &&
           verifiedAnchor.payload.schema === "reviewsensei:v6:intent:v1";
-        const isOwnerlessContinuityPriorOwner =
+        const isOwnerlessClearedPriorOwner =
           holdRecord === null &&
           resolutionKind === "enter_reconcile" &&
           slot.token_cleared &&
           slot.encrypted_escrow === null &&
           slot.reservation_id === null &&
-          slot.last_reason_code === "v6_lease_slot_continuity_unproved" &&
+          (slot.last_reason_code === "v6_lease_slot_continuity_unproved" ||
+            slot.last_reason_code === "v6_lease_hold") &&
           verifiedAnchor?.payload.schema === "reviewsensei:v6:owner:v1" &&
           verifiedInheritedPriorOwner !== null &&
           verifiedInheritedPriorOwner.commentId === slot.owner_comment_id &&
@@ -5853,7 +5855,7 @@ export class V6PrCoordinatorEngine {
               lease_epoch: slot.lease_epoch,
               owner_head_sha: slot.owner_head_sha,
             });
-          } else if (isOwnerlessContinuityPriorOwner) {
+          } else if (isOwnerlessClearedPriorOwner) {
             // verifyLedgerComment proved the prior owner's shape and MAC; its
             // stored digest/ID were checked above. The current generation's
             // run/head fields may differ and must not be overwritten by it.
@@ -5892,7 +5894,7 @@ export class V6PrCoordinatorEngine {
           if (
             verifiedAnchor !== null &&
             !isOwnerlessEvidenceInvalidIntentAnchor &&
-            !isOwnerlessContinuityPriorOwner
+            !isOwnerlessClearedPriorOwner
           ) {
             assertRecordMatchesSlot(verifiedAnchor.payload, {
               slot_key: slotKey,
@@ -5940,7 +5942,7 @@ export class V6PrCoordinatorEngine {
         const nextState: CoordinatorState = "RECONCILING";
         const resolvedOwnerAnchor =
           verifiedAnchor?.payload.schema === "reviewsensei:v6:owner:v1" &&
-          !isOwnerlessContinuityPriorOwner;
+          !isOwnerlessClearedPriorOwner;
         const resolvedAcquiredAtMs =
           slot.acquired_at_ms ??
           (resolvedOwnerAnchor

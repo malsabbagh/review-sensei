@@ -8636,20 +8636,29 @@ describe("v6 resumable Gate 2 reconciliation", () => {
       resolution_kind: "enter_reconcile", anchor_comment_id: anchorCommentId,
     });
 
-    for (const invalid of [
-      { ...held, token_cleared: false },
-      { ...held, reservation_id: second.body.reservation_id },
-      { ...held, last_reason_code: "v6_lease_hold" as const },
-      { ...held, owner_comment_id: priorOwnerId + 10 },
-      { ...held, owner_record_sha256: "a".repeat(64) },
-      { ...held, lease_epoch: 1 },
-      { ...held, owner_head_sha: null },
-    ]) {
-      await store.putSlot(invalid);
-      const refused = await resolve();
-      expect(refused.status).toBe(409);
-      expect((await store.getSlot(slotKey42))?.state).toBe("HOLD");
+    const ownerlessHoldReasons = [
+      "v6_lease_slot_continuity_unproved",
+      "v6_lease_hold",
+    ] as const;
+    for (const lastReason of ownerlessHoldReasons) {
+      for (const invalid of [
+        { ...held, last_reason_code: lastReason, token_cleared: false },
+        { ...held, last_reason_code: lastReason, reservation_id: second.body.reservation_id },
+        { ...held, last_reason_code: lastReason, encrypted_escrow: "unverified-escrow" },
+        { ...held, last_reason_code: lastReason, owner_comment_id: priorOwnerId + 10 },
+        { ...held, last_reason_code: lastReason, owner_record_sha256: "a".repeat(64) },
+        { ...held, last_reason_code: lastReason, lease_epoch: 1 },
+        { ...held, last_reason_code: lastReason, owner_head_sha: null },
+      ]) {
+        await store.putSlot(invalid);
+        const refused = await resolve();
+        expect(refused.status).toBe(409);
+        expect((await store.getSlot(slotKey42))?.state).toBe("HOLD");
+      }
     }
+
+    await store.putSlot({ ...held, last_reason_code: "v6_lease_reconciliation_evidence_invalid" });
+    expect((await resolve()).status).toBe(409);
 
     const priorOwnerComment = provider.comments.get(priorOwnerId)!;
     provider.comments.set(priorOwnerId, await buildLedgerComment(crypto, {
@@ -8734,22 +8743,28 @@ describe("v6 resumable Gate 2 reconciliation", () => {
     expect((await resolve()).status).toBe(409);
     provider.prBindings.set(42, livePr);
 
-    const entered = await resolve();
-    expect(entered.status).toBe(200);
-    expect(entered.body.state).toBe("RECONCILING");
-    const reconciling = (await store.getSlot(slotKey42))!;
-    expect(reconciling.owner_comment_id).toBe(priorOwnerId);
-    expect(reconciling.acquired_at_ms).toBe(held.acquired_at_ms);
-    const completed = await engine.handleCompleteReconcile(env, {
-      oidc_token: "oidc-run-2", slot_key: slotKey42, generation: 2,
-      reconciliation_outcome: "clean_receipts",
-      reconciliation_evidence: {
-        old_generation: 2, old_owner_comment_id: null, intent_resolutions: [],
-      },
-      head_sha: HEAD_SHA_2,
-    });
-    expect(completed.status).toBe(200);
-    expect(completed.body.state).toBe("IDLE");
+    for (const lastReason of ownerlessHoldReasons) {
+      await store.putSlot({ ...held, last_reason_code: lastReason });
+      provider.prBindings.set(42, { ...livePr, head_sha: HEAD_SHA_2 });
+      expect((await resolve()).status).toBe(409);
+      provider.prBindings.set(42, livePr);
+      const entered = await resolve();
+      expect(entered.status).toBe(200);
+      expect(entered.body.state).toBe("RECONCILING");
+      const reconciling = (await store.getSlot(slotKey42))!;
+      expect(reconciling.owner_comment_id).toBe(priorOwnerId);
+      expect(reconciling.acquired_at_ms).toBe(held.acquired_at_ms);
+      const completed = await engine.handleCompleteReconcile(env, {
+        oidc_token: "oidc-run-2", slot_key: slotKey42, generation: 2,
+        reconciliation_outcome: "clean_receipts",
+        reconciliation_evidence: {
+          old_generation: 2, old_owner_comment_id: null, intent_resolutions: [],
+        },
+        head_sha: HEAD_SHA_2,
+      });
+      expect(completed.status).toBe(200);
+      expect(completed.body.state).toBe("IDLE");
+    }
   });
 
   it("recovers ownerless v6_lease_reconciliation_evidence_invalid HOLD via intent-anchored enter_reconcile and rejects invalid cases", async () => {

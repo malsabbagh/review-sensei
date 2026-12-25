@@ -425,7 +425,7 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         )
         self.assertEqual(blocked_gap.blocker, "unresolved_durable_hold")
 
-    def test_token_cleared_ownerless_continuity_hold_uses_inherited_owner(
+    def test_token_cleared_ownerless_holds_use_inherited_owner(
         self,
     ) -> None:
         from review_sensei_github.v6_recovery_engine import RecoveryHold
@@ -478,26 +478,39 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
                     )
                 return super().opener(request, timeout=timeout)
 
-        store = _OwnerlessContinuityStore(clock=lambda: now, pr=pr)
-        store.state = "HOLD"
-        store.last_reason_code = "v6_lease_slot_continuity_unproved"
-        store.token_cleared = True
-        store.generation = store.lease_epoch = 2
-        store.owner_head_sha = HEAD_B
-        store.live_head_sha = live_head
-        store.owner_comment_id = prior_cid
-        store.owner_record_sha256 = canonical_sha256(record_to_dict(prior_owner))
-        runner = V6PilotRunner(
-            coordinator=V6CoordinatorClient(
-                base_url="https://coordinator.invalid",
-                oidc_token_provider=lambda: "fixture",
-                opener=store.opener,
+        prior_sha = canonical_sha256(record_to_dict(prior_owner))
+
+        def make_store_and_runner(
+            reason: str,
+            *,
+            token_cleared: bool = True,
+            owner_cid: int | None = prior_cid,
+            owner_sha: str | None = prior_sha,
+            lease_epoch: int = 2,
+        ) -> tuple[_OwnerlessContinuityStore, V6PilotRunner]:
+            store = _OwnerlessContinuityStore(clock=lambda: now, pr=pr)
+            store.state = "HOLD"
+            store.last_reason_code = reason
+            store.token_cleared = token_cleared
+            store.generation = 2
+            store.lease_epoch = lease_epoch
+            store.owner_head_sha = HEAD_B
+            store.live_head_sha = live_head
+            store.owner_comment_id = owner_cid
+            store.owner_record_sha256 = owner_sha
+            runner = V6PilotRunner(
+                coordinator=V6CoordinatorClient(
+                    base_url="https://coordinator.invalid",
+                    oidc_token_provider=lambda: "fixture",
+                    opener=store.opener,
+                    clock=lambda: now,
+                ),
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
                 clock=lambda: now,
-            ),
-            workflow_token_transport=_ScriptedTransport(pr.handle_wf),
-            app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
-            clock=lambda: now,
-        )
+            )
+            return store, runner
+
         config = V6PilotRunConfig(
             owner=OWNER,
             repo=REPO,
@@ -513,68 +526,73 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             analyze_fresh_pr=True,
             workflow_operation=WorkflowOperation(live_head, "review", lambda: None),
         )
-        with patch.object(
-            V6RecoveryEngine,
-            "recover_and_publish",
-            return_value=RecoveryHold(
-                operation_id=config.operation_id,
-                blocker="stop_after_takeover",
-                missing_evidence=("fixture",),
-            ),
+        for reason in (
+            "v6_lease_slot_continuity_unproved",
+            "v6_lease_hold",
         ):
-            result = runner.run(config)
-        self.assertEqual(result.status, "hold")
-        resolve = [
-            payload
-            for path, payload in store.calls
-            if path == "/github/v6/lease/resolve-hold"
-        ]
-        self.assertEqual(len(resolve), 1)
-        self.assertNotIn("hold_record_comment_id", resolve[0])
-        self.assertEqual(resolve[0]["anchor_comment_id"], prior_cid)
-        complete = [
-            payload
-            for path, payload in store.calls
-            if path == "/github/v6/lease/complete-reconcile"
-        ]
-        self.assertTrue(complete)
-        self.assertIsNone(
-            complete[0]["reconciliation_evidence"].get("old_owner_comment_id")
-        )
-        self.assertNotIn("anchor_comment_id", complete[0])
+            with self.subTest(reason=reason):
+                store, runner = make_store_and_runner(reason)
+                with patch.object(
+                    V6RecoveryEngine,
+                    "recover_and_publish",
+                    return_value=RecoveryHold(
+                        operation_id=config.operation_id,
+                        blocker="stop_after_takeover",
+                        missing_evidence=("fixture",),
+                    ),
+                ):
+                    result = runner.run(config)
+                self.assertEqual(result.status, "hold")
+                resolve = [
+                    payload
+                    for path, payload in store.calls
+                    if path == "/github/v6/lease/resolve-hold"
+                ]
+                self.assertEqual(len(resolve), 1)
+                self.assertNotIn("hold_record_comment_id", resolve[0])
+                self.assertEqual(resolve[0]["anchor_comment_id"], prior_cid)
+                complete = [
+                    payload
+                    for path, payload in store.calls
+                    if path == "/github/v6/lease/complete-reconcile"
+                ]
+                self.assertTrue(complete)
+                self.assertIsNone(
+                    complete[0]["reconciliation_evidence"].get("old_owner_comment_id")
+                )
+                self.assertNotIn("anchor_comment_id", complete[0])
 
         # Missing clearance, anchor, or matching owner hash stays held.
-        for token_cleared, owner_cid, owner_sha, lease_epoch in [
-            (False, prior_cid, store.owner_record_sha256, 2),
-            (True, None, store.owner_record_sha256, 2),
-            (True, prior_cid, "a" * 64, 2),
-            (True, prior_cid, store.owner_record_sha256, 1),
-        ]:
-            denied = _OwnerlessContinuityStore(clock=lambda: now, pr=pr)
-            denied.state = "HOLD"
-            denied.last_reason_code = "v6_lease_slot_continuity_unproved"
-            denied.token_cleared = token_cleared
-            denied.generation = 2
-            denied.lease_epoch = lease_epoch
-            denied.owner_head_sha = HEAD_B
-            denied.live_head_sha = live_head
-            denied.owner_comment_id = owner_cid
-            denied.owner_record_sha256 = owner_sha
-            denied_runner = V6PilotRunner(
-                coordinator=V6CoordinatorClient(
-                    base_url="https://coordinator.invalid",
-                    oidc_token_provider=lambda: "fixture",
-                    opener=denied.opener,
-                    clock=lambda: now,
-                ),
-                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
-                app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
-                clock=lambda: now,
-            )
-            denied_runner.run(config)
-            self.assertFalse(
-                any(path == "/github/v6/lease/resolve-hold" for path, _ in denied.calls)
-            )
+        for reason in (
+            "v6_lease_slot_continuity_unproved",
+            "v6_lease_hold",
+        ):
+            for token_cleared, owner_cid, owner_sha, lease_epoch in [
+                (False, prior_cid, prior_sha, 2),
+                (True, None, prior_sha, 2),
+                (True, prior_cid, "a" * 64, 2),
+                (True, prior_cid, prior_sha, 1),
+            ]:
+                with self.subTest(
+                    reason=reason,
+                    owner_cid=owner_cid,
+                    owner_sha=owner_sha,
+                    lease_epoch=lease_epoch,
+                ):
+                    denied, denied_runner = make_store_and_runner(
+                        reason,
+                        token_cleared=token_cleared,
+                        owner_cid=owner_cid,
+                        owner_sha=owner_sha,
+                        lease_epoch=lease_epoch,
+                    )
+                    denied_runner.run(config)
+                    self.assertFalse(
+                        any(
+                            path == "/github/v6/lease/resolve-hold"
+                            for path, _ in denied.calls
+                        )
+                    )
 
     def test_v6_batch_continuation_unverified_zero_call_hold_clears_on_new_head(
         self,
