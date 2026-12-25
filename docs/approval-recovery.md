@@ -224,6 +224,12 @@ than choosing one. A hold is never a decision or permission to resume inference.
 
 ## Read v6 batch checkpoints
 
+Proposed [ADR 0167](adr/0167-bounded-maintainer-state-records.md) makes new
+maintainer-state comments incremental. Read the complete authenticated comment
+history to reconstruct decisions; the latest comment alone may contain only
+the most recent command. Older cumulative records remain valid. A missing
+historical record cannot be replaced by a new command or a copied reason.
+
 A push starts a review of the full merge-base-to-head diff. Checkpoint comments
 show the batch plan, saved coverage and incomplete attempts. The hidden marker
 keeps the exact machine-readable record. Its digest also validates older

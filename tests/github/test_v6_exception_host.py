@@ -475,7 +475,29 @@ class HostedExceptionTests(unittest.TestCase):
 
         head = kwargs["head_sha"]
         state = kwargs.get("maintainer_state") or host.V6MaintainerState(head_sha=head)
-        record, _ = _build_next_state_record(
+        prior_reassessments = tuple(
+            sorted(state.reassessed_fingerprints_for_head(head))
+        )
+        if prior_reassessments:
+            # Incremental records require the earlier authenticated command;
+            # the current verify record does not repeat its reassessments.
+            previous_record = _build_next_state_record(
+                previous_state=host.V6MaintainerState(head_sha=head),
+                operation_id="prior-human-reassessment",
+                head_sha=head,
+                paused=False,
+                extra_reassessed_fingerprints=prior_reassessments,
+                actor="maintainer",
+                updated_at="2026-12-11T00:00:00Z",
+            )
+            gh.comments.append(
+                {
+                    "id": 98,
+                    "body": format_maintainer_state_comment(previous_record),
+                    **host._app_meta(),
+                }
+            )
+        record = _build_next_state_record(
             previous_state=state,
             operation_id="current-dispositions",
             head_sha=head,
