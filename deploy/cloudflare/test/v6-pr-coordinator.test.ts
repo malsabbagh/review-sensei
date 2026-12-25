@@ -8624,6 +8624,7 @@ describe("v6 resumable Gate 2 reconciliation", () => {
       last_reason_code: "v6_lease_slot_continuity_unproved" as const,
     };
     expect(held.owner_comment_id).toBe(priorOwnerId);
+    expect(held.owner_record_sha256).not.toBeNull();
     provider.prBindings.set(42, { ...provider.prBindings.get(42)!, head_sha: HEAD_SHA_2 });
     const resolve = (anchorCommentId = priorOwnerId) => engine.handleResolveHold(env, {
       oidc_token: "oidc-run-2", slot_key: slotKey42, generation: 2,
@@ -8635,6 +8636,7 @@ describe("v6 resumable Gate 2 reconciliation", () => {
       { ...held, reservation_id: second.body.reservation_id },
       { ...held, last_reason_code: "v6_lease_hold" as const },
       { ...held, owner_comment_id: priorOwnerId + 10 },
+      { ...held, owner_record_sha256: "a".repeat(64) },
       { ...held, owner_head_sha: null },
     ]) {
       await store.putSlot(invalid);

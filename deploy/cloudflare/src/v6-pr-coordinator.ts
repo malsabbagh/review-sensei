@@ -5682,6 +5682,8 @@ export class V6PrCoordinatorEngine {
             slotSnap.encrypted_escrow === null &&
             slotSnap.reservation_id === null &&
             slotSnap.owner_comment_id === anchorCommentId &&
+            slotSnap.owner_record_sha256 !== null &&
+            slotSnap.owner_record_sha256 === verifiedAnchor.sha256 &&
             isPositiveSafeInt(priorGen) &&
             priorGen === reqGeneration - 1 &&
             verifiedAnchor.payload.slot_key === slotKey
@@ -5825,6 +5827,8 @@ export class V6PrCoordinatorEngine {
           verifiedAnchor?.payload.schema === "reviewsensei:v6:owner:v1" &&
           verifiedInheritedPriorOwner !== null &&
           verifiedInheritedPriorOwner.commentId === slot.owner_comment_id &&
+          slot.owner_record_sha256 !== null &&
+          slot.owner_record_sha256 === verifiedAnchor.sha256 &&
           verifiedInheritedPriorOwner.slotGeneration === slot.generation &&
           verifiedInheritedPriorOwner.generation === slot.generation - 1 &&
           slot.owner_head_sha !== null &&

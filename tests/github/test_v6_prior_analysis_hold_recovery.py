@@ -451,10 +451,17 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         ]
 
         class _OwnerlessContinuityStore(_SimulatedCoordinatorStore):
+            owner_record_sha256: str | None = None
+
             def opener(self, request: Any, timeout: float | None = None) -> Any:
                 import json
                 from urllib.parse import urlsplit
 
+                if urlsplit(request.full_url).path == "/github/v6/lease/status":
+                    response = super().opener(request, timeout=timeout)
+                    body = json.loads(response.read())
+                    body["owner_record_sha256"] = self.owner_record_sha256
+                    return self._json(response.status, body)
                 if urlsplit(request.full_url).path == "/github/v6/lease/resolve-hold":
                     payload = json.loads(request.data.decode("utf-8"))
                     self.calls.append(("/github/v6/lease/resolve-hold", payload))
@@ -478,6 +485,7 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         store.owner_head_sha = HEAD_A
         store.live_head_sha = HEAD_B
         store.owner_comment_id = prior_cid
+        store.owner_record_sha256 = canonical_sha256(record_to_dict(prior_owner))
         runner = V6PilotRunner(
             coordinator=V6CoordinatorClient(
                 base_url="https://coordinator.invalid",
@@ -534,8 +542,12 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         )
         self.assertNotIn("anchor_comment_id", complete[0])
 
-        # Missing credential clearance or a retained prior-owner anchor stays held.
-        for token_cleared, owner_cid in [(False, prior_cid), (True, None)]:
+        # Missing clearance, anchor, or matching owner hash stays held.
+        for token_cleared, owner_cid, owner_sha in [
+            (False, prior_cid, store.owner_record_sha256),
+            (True, None, store.owner_record_sha256),
+            (True, prior_cid, "a" * 64),
+        ]:
             denied = _OwnerlessContinuityStore(clock=lambda: now, pr=pr)
             denied.state = "HOLD"
             denied.last_reason_code = "v6_lease_slot_continuity_unproved"
@@ -544,6 +556,7 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             denied.owner_head_sha = HEAD_A
             denied.live_head_sha = HEAD_B
             denied.owner_comment_id = owner_cid
+            denied.owner_record_sha256 = owner_sha
             denied_runner = V6PilotRunner(
                 coordinator=V6CoordinatorClient(
                     base_url="https://coordinator.invalid",

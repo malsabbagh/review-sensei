@@ -102,6 +102,7 @@ from .v6_recovery_ledger import (
     WriterOwnershipProof,
     canonical_sha256,
     extract_v6_record_markers,
+    record_to_dict,
     redact_secrets,
     verify_app_authored_record,
 )
@@ -2750,9 +2751,12 @@ class V6PilotRunner:
                         and token_cleared
                         and slot_status.reservation_id is None
                         and slot_status.owner_comment_id is not None
+                        and slot_status.owner_record_sha256 is not None
                         and not gen_owners
                         and len(predecessor_owners) == 1
                         and predecessor_owners[0].slot_key == slot_key
+                        and canonical_sha256(record_to_dict(predecessor_owners[0]))
+                        == slot_status.owner_record_sha256
                         and recon_evidence.get("old_generation") == current_generation
                         and raw_resolutions == []
                         and not takeover_recon.unresolved_holds
