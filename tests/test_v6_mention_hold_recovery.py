@@ -2025,8 +2025,8 @@ class ZeroCallMentionHoldRunnerIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(recon_paid.blocker, "unresolved_durable_hold")
 
-        # Negative 1b: intervening gen-2 owner without a gen-3 owner fails closed for gen-3 takeover
-        # even when the gen-1 hold itself was zero-call.
+        # A gen-3 run without an owner cannot make the historical gen-1
+        # zero-call hold active again after the attested gen-2 owner passed it.
         pr_gap = _SimulatedPRSurface(head_sha=HEAD_A)
         pr_gap.add_comment(
             format_v6_record_marker(
@@ -2084,7 +2084,8 @@ class ZeroCallMentionHoldRunnerIntegrationTests(unittest.TestCase):
             current_head_sha=HEAD_A,
             fresh_pull_request_review=False,
         )
-        self.assertEqual(recon_gap.blocker, "unresolved_durable_hold")
+        self.assertIsNone(recon_gap.blocker)
+        self.assertEqual(recon_gap.unresolved_holds, ())
 
         # Negative 2: gen 2 crashed into HOLD (v6_lease_hold) with NO gen-2 DurableHoldRecord;
         # historical gen-1 zero-call hold must NOT clear the gen-2 HOLD in V6PilotRunner.
