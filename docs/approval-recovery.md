@@ -133,10 +133,11 @@ GitHub sets `performed_via_github_app` on a user-authorized comment.
 
 A historical mention hold with exactly `retained_mention_result` can be scoped
 past only when its authenticated owner matches, it has no provider-call
-uncertainty or analysis writes or intents, and a later authenticated owner on
-the same PR slot already passed that generation. The later owner may be earlier
-than the coordinator's current generation if the current run stopped before
-writing its owner marker. Unknown charges, missing owners and native write
+uncertainty or analysis writes or intents, and every generation through a later
+authenticated owner has exactly one owner on the same PR slot. That last owner
+may be earlier than the coordinator's current generation if the current run
+stopped before writing its owner marker. A missing intermediate owner, unknown
+charges, mismatched owners and native write
 obligations still hold. This reconciliation preserves the old marker and
 accounting; it does not establish a current-head review or approval.
 
