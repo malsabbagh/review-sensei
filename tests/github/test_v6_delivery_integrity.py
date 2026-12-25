@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from review_sensei_github.v6_delivery_integrity import (
     V6DeliveryIntegrityCoordinator,
@@ -234,3 +235,95 @@ class V6DeliveryIntegrityTests(unittest.TestCase):
                     inventory=inv,
                     contract=contract,
                 )
+
+    def test_unpublished_replay_caches_without_recomputation_and_publishes_once(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base_sha, head_sha = _make_repo(Path(tmp))
+            inv = build_git_diff_tree_inventory(
+                repo, base_sha=base_sha, head_sha=head_sha
+            )
+            contract = _contract_for(inv)
+            coordinator = V6DeliveryIntegrityCoordinator()
+            ci = [
+                {
+                    "check_id": "ci-unit",
+                    "repository": "acme/titles",
+                    "head_sha": head_sha,
+                    "status": "completed",
+                    "conclusion": "success",
+                }
+            ]
+            review = _review_receipt(inv)
+            pub_calls = 0
+
+            def _publish(_assessment: dict[str, Any]) -> dict[str, Any]:
+                nonlocal pub_calls
+                pub_calls += 1
+                return {"review_id": "v6-rev-once", "check_run_id": 4242}
+
+            with patch(
+                "review_sensei_github.v6_delivery_integrity.assess_delivery_integrity",
+                wraps=__import__(
+                    "review_sensei.delivery_integrity",
+                    fromlist=["assess_delivery_integrity"],
+                ).assess_delivery_integrity,
+            ) as mock_assess:
+                first = coordinator.assess_and_publish(
+                    repository="acme/titles",
+                    pr_number=9,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    inventory=inv,
+                    contract=contract,
+                    ci_receipts=ci,
+                    review_receipt=review,
+                    publish_fn=None,
+                )
+                second = coordinator.assess_and_publish(
+                    repository="acme/titles",
+                    pr_number=9,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    inventory=inv,
+                    contract=contract,
+                    ci_receipts=ci,
+                    review_receipt=review,
+                    publish_fn=None,
+                )
+                published = coordinator.assess_and_publish(
+                    repository="acme/titles",
+                    pr_number=9,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    inventory=inv,
+                    contract=contract,
+                    ci_receipts=ci,
+                    review_receipt=review,
+                    publish_fn=_publish,
+                )
+                after_pub = coordinator.assess_and_publish(
+                    repository="acme/titles",
+                    pr_number=9,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    inventory=inv,
+                    contract=contract,
+                    ci_receipts=ci,
+                    review_receipt=review,
+                    publish_fn=_publish,
+                )
+
+            self.assertEqual(mock_assess.call_count, 1)
+            self.assertFalse(first["replayed"])
+            self.assertFalse(first["published"])
+            self.assertTrue(second["replayed"])
+            self.assertEqual(second["calls"], 0)
+            self.assertFalse(second["published"])
+            self.assertTrue(published["published"])
+            self.assertFalse(published["replayed"])
+            self.assertTrue(after_pub["replayed"])
+            self.assertFalse(after_pub["published"])
+            self.assertEqual(pub_calls, 1)
+            self.assertEqual(after_pub["publication"]["review_id"], "v6-rev-once")

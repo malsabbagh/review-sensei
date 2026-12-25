@@ -717,6 +717,8 @@ def _run_envelope_command(arguments: list[str]) -> int:
 
 
 def _run_assess_delivery_command(arguments: list[str]) -> int:
+    import hashlib
+
     from ..delivery_integrity import (
         assess_delivery_integrity,
         build_delivery_integrity_receipt,
@@ -725,14 +727,38 @@ def _run_assess_delivery_command(arguments: list[str]) -> int:
         replay_delivery_integrity_assessment,
     )
 
+    max_json_bytes = 4 * 1024 * 1024
     parser = _assess_delivery_parser()
     args = parser.parse_args(arguments)
 
-    def _load_json(path: Path, *, label: str) -> Any:
+    def _read_bounded_bytes(path: Path, *, label: str) -> bytes:
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-            raise ReviewInputError(f"failed to read {label} ({path}): {exc}") from exc
+            with path.open("rb") as handle:
+                raw = handle.read(max_json_bytes + 1)
+        except OSError as exc:
+            raise ReviewInputError(
+                f"failed to read {label} ({type(exc).__name__})"
+            ) from exc
+        if len(raw) > max_json_bytes:
+            raise ReviewInputError(
+                f"{label} exceeds maximum JSON input size ({max_json_bytes} bytes)"
+            )
+        return raw
+
+    def _load_json_with_bytes(path: Path, *, label: str) -> tuple[Any, bytes]:
+        raw = _read_bounded_bytes(path, label=label)
+        try:
+            text = raw.decode("utf-8")
+            parsed = json.loads(text)
+        except (UnicodeError, json.JSONDecodeError) as exc:
+            raise ReviewInputError(
+                f"failed to parse {label} as UTF-8 JSON ({type(exc).__name__})"
+            ) from exc
+        return parsed, raw
+
+    def _load_json(path: Path, *, label: str) -> Any:
+        parsed, _ = _load_json_with_bytes(path, label=label)
+        return parsed
 
     try:
         contract = _load_json(args.contract, label="contract")
@@ -758,7 +784,10 @@ def _run_assess_delivery_command(arguments: list[str]) -> int:
         ]
         qa_list: list[Mapping[str, Any]] = []
         if args.qa_export is not None:
-            export_doc = _load_json(args.qa_export, label="qa-export")
+            export_doc, export_raw = _load_json_with_bytes(
+                args.qa_export, label="qa-export"
+            )
+            export_raw_sha256 = hashlib.sha256(export_raw).hexdigest()
             report_doc = (
                 _load_json(args.qa_report, label="qa-report")
                 if args.qa_report is not None
@@ -774,6 +803,8 @@ def _run_assess_delivery_command(arguments: list[str]) -> int:
                     "export_doc": export_doc,
                     "report_doc": report_doc,
                     "build_receipt": build_receipt,
+                    "raw_export_sha256": export_raw_sha256,
+                    "expected_export_sha256": args.qa_export_sha256,
                 }
             )
         review_doc = (

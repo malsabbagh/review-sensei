@@ -6,10 +6,17 @@ CI checks), and an optional trusted delivery contract into
 ``assess_delivery_integrity``.
 
 Default v6 reviews without a delivery contract remain completely unchanged.
+
+NOTE: ``V6DeliveryIntegrityCoordinator`` maintains an **in-memory single-process
+reference cache only**. It is not durable across process restarts or concurrent
+workers. Production callers MUST supply durable ledger reconciliation and
+writer fencing before enabling automated writes.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -25,12 +32,56 @@ from review_sensei.errors import ReviewInputError
 PublicationKey = tuple[str, int, str, str]
 
 
+def _input_fingerprint(
+    *,
+    repository: str,
+    pr_number: int,
+    base_sha: str,
+    head_sha: str,
+    inventory: Mapping[str, Any],
+    contract: Mapping[str, Any],
+    claims: Sequence[Mapping[str, Any]],
+    ci_receipts: Sequence[Mapping[str, Any]],
+    qa_receipts: Sequence[Mapping[str, Any]],
+    review_receipt: Mapping[str, Any] | None,
+    pstack_receipts: Sequence[Mapping[str, Any]],
+) -> str:
+    payload = {
+        "repository": repository,
+        "pr_number": pr_number,
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "inventory": dict(inventory),
+        "contract": dict(contract),
+        "claims": list(claims),
+        "ci_receipts": list(ci_receipts),
+        "qa_receipts": list(qa_receipts),
+        "review_receipt": dict(review_receipt) if review_receipt is not None else None,
+        "pstack_receipts": list(pstack_receipts),
+    }
+    raw = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
 class V6DeliveryIntegrityCoordinator:
-    """Exact-head, idempotent wrapper around ``assess_delivery_integrity``."""
+    """Single-process reference coordinator around ``assess_delivery_integrity``.
+
+    Caches computed assessments, stage receipts, and publication records in
+    memory only. Production hosted deployments must back idempotency and writer
+    ownership with durable ledger reconciliation and fencing.
+    """
 
     def __init__(self) -> None:
         self._publications: dict[PublicationKey, dict[str, Any]] = {}
         self._receipts: dict[PublicationKey, dict[str, Any]] = {}
+        self._assessments: dict[PublicationKey, dict[str, Any]] = {}
+        self._input_keys: dict[str, PublicationKey] = {}
 
     def publication_key(
         self,
@@ -107,26 +158,64 @@ class V6DeliveryIntegrityCoordinator:
                 f"v6 repository {repository!r} does not match contract repository"
             )
 
-        assessment = assess_delivery_integrity(
-            contract=contract,
+        fingerprint = _input_fingerprint(
+            repository=repository,
+            pr_number=pr_number,
+            base_sha=base_sha,
+            head_sha=head_sha,
             inventory=resolved_inventory,
+            contract=contract,
             claims=claims,
             ci_receipts=ci_receipts,
             qa_receipts=qa_receipts,
             review_receipt=review_receipt,
             pstack_receipts=pstack_receipts,
         )
-        assessment_sha = assessment["subject"]["assessment_sha256"]
-        key = self.publication_key(
-            repository=repository,
-            pr_number=pr_number,
-            head_sha=head_sha,
-            assessment_sha256=assessment_sha,
-        )
+        cached_key = self._input_keys.get(fingerprint)
+        if cached_key is not None and cached_key in self._assessments:
+            key = cached_key
+            assessment = self._assessments[key]
+            receipt = self._receipts[key]
+        else:
+            assessment = assess_delivery_integrity(
+                contract=contract,
+                inventory=resolved_inventory,
+                claims=claims,
+                ci_receipts=ci_receipts,
+                qa_receipts=qa_receipts,
+                review_receipt=review_receipt,
+                pstack_receipts=pstack_receipts,
+            )
+            assessment_sha = assessment["subject"]["assessment_sha256"]
+            key = self.publication_key(
+                repository=repository,
+                pr_number=pr_number,
+                head_sha=head_sha,
+                assessment_sha256=assessment_sha,
+            )
+            receipt = build_delivery_integrity_receipt(
+                assessment,
+                operation_id=f"v6:{repository}:{pr_number}:{head_sha}:delivery-integrity",
+                attempt_id="attempt-1",
+            )
+            self._assessments[key] = assessment
+            self._receipts[key] = dict(receipt)
+            self._input_keys[fingerprint] = key
+            if publish_fn is None:
+                return {
+                    "enabled": True,
+                    "assessment": assessment,
+                    "stage_receipt": dict(receipt),
+                    "publication": None,
+                    "replayed": False,
+                    "published": False,
+                    "duplicate_publications": 0,
+                    "calls": 0,
+                }
 
         existing_pub = self._publications.get(key)
-        existing_receipt = self._receipts.get(key)
-        if existing_pub is not None and existing_receipt is not None:
+        existing_receipt = self._receipts[key]
+        if existing_pub is not None:
             replay_info = replay_delivery_integrity_assessment(
                 assessment,
                 existing_receipt,
@@ -144,34 +233,41 @@ class V6DeliveryIntegrityCoordinator:
                 "calls": replay_info["calls"],
             }
 
-        receipt = build_delivery_integrity_receipt(
-            assessment,
-            operation_id=f"v6:{repository}:{pr_number}:{head_sha}:delivery-integrity",
-            attempt_id="attempt-1",
-        )
-        publication: dict[str, Any] | None = None
-        published = False
-        if publish_fn is not None:
-            raw_pub = publish_fn(assessment)
-            publication = {
-                "repository": repository,
-                "pr_number": pr_number,
-                "head_sha": head_sha,
-                "assessment_sha256": assessment_sha,
-                "review_id": raw_pub.get("review_id"),
-                "check_run_id": raw_pub.get("check_run_id"),
+        if publish_fn is None:
+            replay_info = replay_delivery_integrity_assessment(
+                assessment,
+                existing_receipt,
+                expected_head_sha=head_sha,
+            )
+            return {
+                "enabled": True,
+                "assessment": assessment,
+                "stage_receipt": dict(existing_receipt),
+                "publication": None,
+                "replayed": True,
+                "published": False,
+                "duplicate_publications": replay_info["duplicate_publications"],
+                "calls": replay_info["calls"],
             }
-            self._publications[key] = dict(publication)
-            self._receipts[key] = dict(receipt)
-            published = True
+
+        raw_pub = publish_fn(assessment)
+        publication = {
+            "repository": repository,
+            "pr_number": pr_number,
+            "head_sha": head_sha,
+            "assessment_sha256": assessment["subject"]["assessment_sha256"],
+            "review_id": raw_pub.get("review_id"),
+            "check_run_id": raw_pub.get("check_run_id"),
+        }
+        self._publications[key] = dict(publication)
 
         return {
             "enabled": True,
             "assessment": assessment,
-            "stage_receipt": receipt,
+            "stage_receipt": dict(existing_receipt),
             "publication": publication,
             "replayed": False,
-            "published": published,
+            "published": True,
             "duplicate_publications": 0,
             "calls": 0,
         }

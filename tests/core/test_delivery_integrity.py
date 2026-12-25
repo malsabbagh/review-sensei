@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import subprocess
 import tempfile
 import unittest
@@ -11,10 +10,14 @@ from typing import Any
 
 from review_sensei.cli import main as cli_main
 from review_sensei.delivery_integrity import (
+    _canonical_sha256,
+    _parse_diff_tree_raw_z,
     assess_delivery_integrity,
     build_delivery_integrity_receipt,
     build_git_diff_tree_inventory,
     replay_delivery_integrity_assessment,
+    verify_native_review_receipt,
+    verify_qa_verify_export_receipt,
 )
 from review_sensei.errors import ReviewInputError
 from review_sensei.schemas import validate_public_document
@@ -409,8 +412,7 @@ class DeliveryIntegrityControlsTests(unittest.TestCase):
     def test_06_mode_only_change_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo, base_sha, _ = _init_title_repo(Path(tmp))
-            os.chmod(repo / "src/titles.py", 0o755)
-            _git(repo, "add", "src/titles.py")
+            _git(repo, "update-index", "--chmod=+x", "src/titles.py")
             _git(repo, "commit", "-m", "chmod +x titles.py")
             head2 = _git(repo, "rev-parse", "HEAD")
 
@@ -809,3 +811,226 @@ class DeliveryIntegrityControlsTests(unittest.TestCase):
                 ]
             )
             self.assertEqual(rc_hold, 2)
+
+    def test_16_duplicate_ids_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base_sha, head_sha = _init_title_repo(Path(tmp))
+            inv = build_git_diff_tree_inventory(
+                repo, base_sha=base_sha, head_sha=head_sha
+            )
+            contract = _make_contract(inv)
+            contract["requirements"].append(dict(contract["requirements"][0]))
+            with self.assertRaises(ReviewInputError):
+                assess_delivery_integrity(
+                    contract=contract,
+                    inventory=inv,
+                    ci_receipts=[_make_ci(inv)],
+                    qa_receipts=[_make_qa_bundle(inv)],
+                    review_receipt=_make_review_receipt(inv),
+                )
+
+    def test_17_evidence_required_without_checks_cannot_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base_sha, head_sha = _init_title_repo(Path(tmp))
+            inv = build_git_diff_tree_inventory(
+                repo, base_sha=base_sha, head_sha=head_sha
+            )
+            contract = _make_contract(inv)
+            contract["requirements"] = [
+                {
+                    "requirement_id": "REQ-1",
+                    "description": "Trim blank titles with check evidence.",
+                    "required_paths": ["src/titles.py"],
+                    "evidence_required": ["native_ci"],
+                }
+            ]
+            assessment = assess_delivery_integrity(
+                contract=contract,
+                inventory=inv,
+                ci_receipts=[_make_ci(inv)],
+                qa_receipts=[_make_qa_bundle(inv)],
+                review_receipt=_make_review_receipt(inv),
+            )
+            self.assertEqual(assessment["requirements"][0]["status"], "missing")
+            self.assertEqual(assessment["verdict"], "changes_requested")
+            self.assertFalse(assessment["approval_eligible"])
+
+    def test_18_diff_tree_rejects_glob_chars_and_misaligned_rename(self) -> None:
+        oid_a = "1" * 40
+        oid_b = "2" * 40
+        glob_stream = f":100644 100644 {oid_a} {oid_b} M\x00src/*.py\x00".encode()
+        with self.assertRaises(ReviewInputError):
+            _parse_diff_tree_raw_z(glob_stream)
+
+        misaligned_rename = (
+            f":100644 100644 {oid_a} {oid_b} R100\x00src/a.py\x00src/b.py\x00extra\x00"
+        ).encode()
+        with self.assertRaises(ReviewInputError):
+            _parse_diff_tree_raw_z(misaligned_rename)
+
+        truncated_rename = (
+            f":100644 100644 {oid_a} {oid_b} R100\x00src/a.py\x00"
+        ).encode()
+        with self.assertRaises(ReviewInputError):
+            _parse_diff_tree_raw_z(truncated_rename)
+
+    def test_19_qa_export_digest_and_review_decisions_digest_binding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base_sha, head_sha = _init_title_repo(Path(tmp))
+            inv = build_git_diff_tree_inventory(
+                repo, base_sha=base_sha, head_sha=head_sha
+            )
+            bundle = _make_qa_bundle(inv)
+            export_doc = dict(bundle["export_doc"])
+            # Inject a fake self-reported export_sha256 matching wrong expectation.
+            fake_sha = "f" * 64
+            export_doc["export_sha256"] = fake_sha
+            rejected_self_reported = verify_qa_verify_export_receipt(
+                export_doc,
+                report_doc=bundle["report_doc"],
+                build_receipt=bundle["build_receipt"],
+                expected_export_sha256=fake_sha,
+                expected_head_sha=inv["head_sha"],
+                expected_base_sha=inv["base_sha"],
+                expected_tree_sha=inv["head_tree_sha"],
+                expected_diff_sha256=inv["diff_sha256"],
+            )
+            self.assertEqual(rejected_self_reported["status"], "contradicted")
+
+            canonical_sha = _canonical_sha256(bundle["export_doc"])
+            accepted_canonical = verify_qa_verify_export_receipt(
+                bundle["export_doc"],
+                report_doc=bundle["report_doc"],
+                build_receipt=bundle["build_receipt"],
+                expected_export_sha256=canonical_sha,
+                expected_head_sha=inv["head_sha"],
+                expected_base_sha=inv["base_sha"],
+                expected_tree_sha=inv["head_tree_sha"],
+                expected_diff_sha256=inv["diff_sha256"],
+            )
+            self.assertEqual(accepted_canonical["status"], "supported")
+
+            review_doc = _make_review_receipt(inv)
+            expected_dec = review_doc["verification"]["decisions_sha256"]
+            ok_review = verify_native_review_receipt(
+                review_doc,
+                expected_base_sha=inv["base_sha"],
+                expected_merge_base_sha=inv["merge_base_sha"],
+                expected_head_sha=inv["head_sha"],
+                expected_diff_sha256=inv["diff_sha256"],
+                expected_decisions_sha256=expected_dec,
+            )
+            self.assertEqual(ok_review["status"], "supported")
+
+            bad_review = verify_native_review_receipt(
+                review_doc,
+                expected_base_sha=inv["base_sha"],
+                expected_merge_base_sha=inv["merge_base_sha"],
+                expected_head_sha=inv["head_sha"],
+                expected_diff_sha256=inv["diff_sha256"],
+                expected_decisions_sha256="0" * 64,
+            )
+            self.assertEqual(bad_review["status"], "contradicted")
+
+    def test_20_cli_qa_export_sha256_and_bounded_json_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, base_sha, head_sha = _init_title_repo(root)
+            inv = build_git_diff_tree_inventory(
+                repo, base_sha=base_sha, head_sha=head_sha
+            )
+            bundle = _make_qa_bundle(inv)
+            contract_p = root / "contract.json"
+            ci_p = root / "ci.json"
+            qa_exp_p = root / "qa-export.json"
+            qa_rep_p = root / "qa-report.json"
+            build_p = root / "build.json"
+            review_p = root / "review.json"
+            out_p = root / "out.json"
+            oversized_p = root / "oversized.json"
+
+            contract_p.write_text(json.dumps(_make_contract(inv)), encoding="utf-8")
+            ci_p.write_text(json.dumps(_make_ci(inv)), encoding="utf-8")
+            qa_bytes = json.dumps(bundle["export_doc"], indent=2).encode("utf-8")
+            qa_exp_p.write_bytes(qa_bytes)
+            qa_sha = hashlib.sha256(qa_bytes).hexdigest()
+            qa_rep_p.write_text(json.dumps(bundle["report_doc"]), encoding="utf-8")
+            build_p.write_text(json.dumps(bundle["build_receipt"]), encoding="utf-8")
+            review_p.write_text(json.dumps(_make_review_receipt(inv)), encoding="utf-8")
+
+            rc_ok = cli_main(
+                [
+                    "assess-delivery",
+                    "--repo",
+                    str(repo),
+                    "--base",
+                    base_sha,
+                    "--head",
+                    head_sha,
+                    "--contract",
+                    str(contract_p),
+                    "--ci-receipt",
+                    str(ci_p),
+                    "--qa-export",
+                    str(qa_exp_p),
+                    "--qa-export-sha256",
+                    qa_sha,
+                    "--qa-report",
+                    str(qa_rep_p),
+                    "--build-receipt",
+                    str(build_p),
+                    "--review-receipt",
+                    str(review_p),
+                    "--output",
+                    str(out_p),
+                ]
+            )
+            self.assertEqual(rc_ok, 0)
+
+            rc_bad_sha = cli_main(
+                [
+                    "assess-delivery",
+                    "--repo",
+                    str(repo),
+                    "--base",
+                    base_sha,
+                    "--head",
+                    head_sha,
+                    "--contract",
+                    str(contract_p),
+                    "--ci-receipt",
+                    str(ci_p),
+                    "--qa-export",
+                    str(qa_exp_p),
+                    "--qa-export-sha256",
+                    "1" * 64,
+                    "--qa-report",
+                    str(qa_rep_p),
+                    "--build-receipt",
+                    str(build_p),
+                    "--review-receipt",
+                    str(review_p),
+                    "--output",
+                    str(out_p),
+                ]
+            )
+            self.assertEqual(rc_bad_sha, 1)
+
+            # Oversized JSON input rejected cleanly without parsing full file.
+            oversized_p.write_bytes(b" " * (4 * 1024 * 1024 + 10))
+            rc_oversized = cli_main(
+                [
+                    "assess-delivery",
+                    "--repo",
+                    str(repo),
+                    "--base",
+                    base_sha,
+                    "--head",
+                    head_sha,
+                    "--contract",
+                    str(oversized_p),
+                    "--output",
+                    str(out_p),
+                ]
+            )
+            self.assertEqual(rc_oversized, 2)

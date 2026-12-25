@@ -75,7 +75,31 @@ _CI_PENDING_STATUSES = frozenset(
 DEFAULT_LIMITATIONS: tuple[str, ...] = (
     "Deterministic delivery-integrity assessment verifies declared contract scope, exact Git diff-tree transitions, explicit claim consistency, and exact-subject receipt bindings.",
     "It cannot prove total detection of semantic bugs, undeclared requirements, or external effects outside the declared contract and observed receipts.",
+    "Caller-supplied sensei.review/1.0, sensei.qa/2.0, and sensei.code.build-receipt/1.0 JSON documents must be authenticated out of band by the caller (consistent with ADR 0152).",
 )
+
+
+def _safe_token(value: object, *, max_len: int = 64) -> str:
+    """Sanitize and bound untrusted receipt values before echoing in messages."""
+    if value is None:
+        return "none"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if not isinstance(value, str):
+        return "<non-string>"
+    cleaned = "".join(ch if 32 <= ord(ch) <= 126 else "?" for ch in value).strip()
+    if not cleaned:
+        return "<empty>"
+    if len(cleaned) > max_len:
+        return cleaned[:max_len] + "..."
+    return cleaned
+
+
+def _is_blocking(finding: Mapping[str, Any]) -> bool:
+    """Return True iff a finding record is explicitly marked blocking."""
+    return finding.get("blocking") is True
 
 
 def _canonical_sha256(value: object) -> str:
@@ -173,28 +197,47 @@ def _parse_diff_tree_raw_z(raw: bytes) -> list[dict[str, Any]]:
                     similarity = int(score_text)
                 except ValueError as exc:
                     raise ReviewInputError(
-                        f"malformed git diff-tree similarity score: {status_token!r}"
+                        f"malformed git diff-tree similarity score: {_safe_token(status_token)!r}"
                     ) from exc
             if idx + 1 >= len(tokens):
                 raise ReviewInputError(
                     "truncated git diff-tree raw output for rename/copy"
                 )
-            old_path_raw = tokens[idx].decode("utf-8", errors="strict")
-            new_path_raw = tokens[idx + 1].decode("utf-8", errors="strict")
+            old_path_bytes = tokens[idx]
+            new_path_bytes = tokens[idx + 1]
+            if not old_path_bytes or not new_path_bytes:
+                raise ReviewInputError(
+                    "malformed git diff-tree raw output: empty rename/copy path token"
+                )
             idx += 2
+            if idx < len(tokens) and tokens[idx] and not tokens[idx].startswith(b":"):
+                raise ReviewInputError(
+                    "misaligned git diff-tree raw output after rename/copy entry"
+                )
+            old_path_raw = old_path_bytes.decode("utf-8", errors="strict")
+            new_path_raw = new_path_bytes.decode("utf-8", errors="strict")
             old_path: str | None = validate_repository_path(
-                old_path_raw, allow_glob_chars=True, label="diff-tree old_path"
+                old_path_raw, allow_glob_chars=False, label="diff-tree old_path"
             )
             new_path: str | None = validate_repository_path(
-                new_path_raw, allow_glob_chars=True, label="diff-tree new_path"
+                new_path_raw, allow_glob_chars=False, label="diff-tree new_path"
             )
         else:
             if idx >= len(tokens):
                 raise ReviewInputError("truncated git diff-tree raw output for path")
-            path_raw = tokens[idx].decode("utf-8", errors="strict")
+            path_bytes = tokens[idx]
+            if not path_bytes:
+                raise ReviewInputError(
+                    "malformed git diff-tree raw output: empty path token"
+                )
             idx += 1
+            if idx < len(tokens) and tokens[idx] and not tokens[idx].startswith(b":"):
+                raise ReviewInputError(
+                    "misaligned git diff-tree raw output after entry"
+                )
+            path_raw = path_bytes.decode("utf-8", errors="strict")
             validated = validate_repository_path(
-                path_raw, allow_glob_chars=True, label="diff-tree path"
+                path_raw, allow_glob_chars=False, label="diff-tree path"
             )
             if status == "A":
                 old_path, new_path = None, validated
@@ -315,6 +358,8 @@ def build_git_diff_tree_inventory(
     raw_diff_tree = _run_git(
         repo,
         [
+            "-c",
+            "core.quotepath=false",
             "diff-tree",
             "-r",
             "--no-commit-id",
@@ -332,7 +377,20 @@ def build_git_diff_tree_inventory(
 
     raw_diff = _run_git(
         repo,
-        ["diff", "--binary", resolved_base, resolved_head],
+        [
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.safecrlf=false",
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--binary",
+            "--no-textconv",
+            "--no-ext-diff",
+            resolved_base,
+            resolved_head,
+        ],
         label="diff",
     )
     diff_sha256 = _bytes_sha256(raw_diff)
@@ -467,7 +525,7 @@ def verify_native_ci_receipt(
             "head_sha": head_sha,
             "conclusion": conclusion,
             "evidence_ref": evidence_ref,
-            "reason": f"Native CI check is not completed (status={run_status!r}).",
+            "reason": f"Native CI check is not completed (status={_safe_token(run_status)!r}).",
         }
     if run_status != "completed":
         return {
@@ -477,7 +535,7 @@ def verify_native_ci_receipt(
             "head_sha": head_sha,
             "conclusion": conclusion,
             "evidence_ref": evidence_ref,
-            "reason": f"Native CI check has unreadable/incomplete status ({run_status!r}).",
+            "reason": f"Native CI check has unreadable/incomplete status ({_safe_token(run_status)!r}).",
         }
     if conclusion == "success":
         return {
@@ -497,7 +555,7 @@ def verify_native_ci_receipt(
             "head_sha": head_sha,
             "conclusion": conclusion,
             "evidence_ref": evidence_ref,
-            "reason": f"Native CI check did not execute required proof (conclusion={conclusion!r}).",
+            "reason": f"Native CI check did not execute required proof (conclusion={_safe_token(conclusion)!r}).",
         }
     if conclusion in _CI_FAILED_CONCLUSIONS:
         return {
@@ -507,7 +565,7 @@ def verify_native_ci_receipt(
             "head_sha": head_sha,
             "conclusion": conclusion,
             "evidence_ref": evidence_ref,
-            "reason": f"Native CI check failed at exact head (conclusion={conclusion!r}).",
+            "reason": f"Native CI check failed at exact head (conclusion={_safe_token(conclusion)!r}).",
         }
     return {
         "receipt_id": receipt_id,
@@ -516,7 +574,7 @@ def verify_native_ci_receipt(
         "head_sha": head_sha,
         "conclusion": conclusion,
         "evidence_ref": evidence_ref,
-        "reason": f"Native CI check has unrecognized conclusion ({conclusion!r}).",
+        "reason": f"Native CI check has unrecognized conclusion ({_safe_token(conclusion)!r}).",
     }
 
 
@@ -552,6 +610,7 @@ def verify_qa_verify_export_receipt(
     report_doc: Mapping[str, Any] | None = None,
     build_receipt: Mapping[str, Any] | None = None,
     expected_export_sha256: str | None = None,
+    raw_export_sha256: str | None = None,
     expected_head_sha: str,
     expected_base_sha: str,
     expected_tree_sha: str,
@@ -598,21 +657,25 @@ def verify_qa_verify_export_receipt(
     if export_doc.get("schema") != QA_EXPORT_SCHEMA:
         return _result(
             "contradicted",
-            f"QA export schema {export_doc.get('schema')!r} != {QA_EXPORT_SCHEMA!r}.",
+            f"QA export schema {_safe_token(export_doc.get('schema'))!r} != {QA_EXPORT_SCHEMA!r}.",
         )
 
     if expected_export_sha256 is not None:
-        observed_export_sha = export_doc.get("export_sha256")
-        if observed_export_sha is not None:
-            if observed_export_sha != expected_export_sha256:
-                return _result(
-                    "contradicted",
-                    "QA export_sha256 does not match expected_export_sha256.",
-                )
-        elif _canonical_sha256(export_doc) != expected_export_sha256:
+        if not _is_hex64(expected_export_sha256):
             return _result(
                 "contradicted",
-                "Canonical QA export digest does not match expected_export_sha256.",
+                "Expected QA export sha256 is not a valid 64-char hex digest.",
+            )
+        # Never trust a self-reported export_sha256 field inside export_doc.
+        observed_export_digest = (
+            raw_export_sha256
+            if raw_export_sha256 is not None
+            else _canonical_sha256(export_doc)
+        )
+        if observed_export_digest != expected_export_sha256:
+            return _result(
+                "contradicted",
+                "QA export digest does not match expected_export_sha256.",
             )
 
     # Check direct subject hints on export_doc if present.
@@ -626,7 +689,7 @@ def verify_qa_verify_export_receipt(
         if observed is not None and observed != expected:
             return _result(
                 "contradicted",
-                f"QA export {field} {observed!r} does not match expected {expected!r}.",
+                f"QA export {field} {_safe_token(observed)!r} does not match expected {expected!r}.",
             )
 
     # Check optional QA report envelope if provided.
@@ -649,7 +712,7 @@ def verify_qa_verify_export_receipt(
             if observed is not None and observed != expected:
                 return _result(
                     "contradicted",
-                    f"QA report {field} {observed!r} does not match expected {expected!r}.",
+                    f"QA report {field} {_safe_token(observed)!r} does not match expected {expected!r}.",
                 )
 
     # Build-receipt exact subject binding is mandatory to establish freshness.
@@ -691,7 +754,7 @@ def verify_qa_verify_export_receipt(
         if observed != expected:
             return _result(
                 "contradicted",
-                f"Build receipt {field} {observed!r} does not match expected {expected!r}.",
+                f"Build receipt {field} {_safe_token(observed)!r} does not match expected {expected!r}.",
             )
 
     observed_artifact = export_doc.get("observed_artifact_sha256")
@@ -716,21 +779,21 @@ def verify_qa_verify_export_receipt(
     if evidence_integrity != "passed":
         return _result(
             "unknown",
-            f"QA export evidence_integrity is not passed ({evidence_integrity!r}).",
+            f"QA export evidence_integrity is not passed ({_safe_token(evidence_integrity)!r}).",
         )
 
     execution_status = export_doc.get("execution_status")
     if execution_status in {"skipped", "cancelled"}:
         return _result(
             "missing",
-            f"QA execution did not complete ({execution_status!r}).",
+            f"QA execution did not complete ({_safe_token(execution_status)!r}).",
         )
     if execution_status == "failed":
         return _result("contradicted", "QA execution failed.")
     if execution_status != "completed":
         return _result(
             "unknown",
-            f"QA execution status is incomplete ({execution_status!r}).",
+            f"QA execution status is incomplete ({_safe_token(execution_status)!r}).",
         )
 
     if export_doc.get("lineage_verified") is False:
@@ -741,11 +804,13 @@ def verify_qa_verify_export_receipt(
     lineage_status = export_doc.get("lineage_status")
     if lineage_status in {"failed", "mismatch", "stale"}:
         return _result(
-            "contradicted", f"QA export lineage_status is {lineage_status!r}."
+            "contradicted",
+            f"QA export lineage_status is {_safe_token(lineage_status)!r}.",
         )
     if lineage_status != "verified":
         return _result(
-            "unknown", f"QA export lineage_status is not verified ({lineage_status!r})."
+            "unknown",
+            f"QA export lineage_status is not verified ({_safe_token(lineage_status)!r}).",
         )
 
     if export_doc.get("artifact_match") is False:
@@ -759,10 +824,10 @@ def verify_qa_verify_export_receipt(
             "QA verify-export and build receipt verified for exact candidate subject.",
         )
     if verdict in {"skipped", "cancelled"}:
-        return _result("missing", f"QA verdict is {verdict!r}.")
+        return _result("missing", f"QA verdict is {_safe_token(verdict)!r}.")
     if verdict in {"failed", "contradicted", "changes_requested"}:
-        return _result("contradicted", f"QA verdict is {verdict!r}.")
-    return _result("unknown", f"QA verdict is unverified ({verdict!r}).")
+        return _result("contradicted", f"QA verdict is {_safe_token(verdict)!r}.")
+    return _result("unknown", f"QA verdict is unverified ({_safe_token(verdict)!r}).")
 
 
 def verify_native_review_receipt(
@@ -772,6 +837,7 @@ def verify_native_review_receipt(
     expected_merge_base_sha: str,
     expected_head_sha: str,
     expected_diff_sha256: str,
+    expected_decisions_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Verify a native ``sensei.review/1.0`` review receipt distinctly from CI."""
     if not isinstance(review_receipt, Mapping):
@@ -820,7 +886,7 @@ def verify_native_review_receipt(
     if review_receipt.get("schema") != REVIEW_RESULT_SCHEMA:
         return _result(
             "contradicted",
-            f"Native review schema {review_receipt.get('schema')!r} != {REVIEW_RESULT_SCHEMA!r}.",
+            f"Native review schema {_safe_token(review_receipt.get('schema'))!r} != {REVIEW_RESULT_SCHEMA!r}.",
         )
     candidate = review_receipt.get("candidate")
     if not isinstance(candidate, Mapping):
@@ -837,12 +903,24 @@ def verify_native_review_receipt(
         if observed != expected:
             return _result(
                 "contradicted",
-                f"Native review candidate.{field} {observed!r} != expected {expected!r}.",
+                f"Native review candidate.{field} {_safe_token(observed)!r} != expected {expected!r}.",
             )
 
     verification = review_receipt.get("verification")
     if not isinstance(verification, Mapping):
         return _result("unknown", "Native review receipt missing verification object.")
+    if expected_decisions_sha256 is not None:
+        if not _is_hex64(expected_decisions_sha256):
+            return _result(
+                "contradicted",
+                "Expected decisions_sha256 is not a valid 64-char hex digest.",
+            )
+        observed_decisions_sha = verification.get("decisions_sha256")
+        if observed_decisions_sha != expected_decisions_sha256:
+            return _result(
+                "contradicted",
+                "Native review verification.decisions_sha256 does not match expected digest.",
+            )
     ver_status = verification.get("status")
     unresolved_blocking = verification.get("unresolved_blocking")
 
@@ -863,12 +941,12 @@ def verify_native_review_receipt(
     if ver_status in {"incomplete", "held"} or verdict in {"incomplete", "held"}:
         return _result(
             "unknown",
-            f"Native ReviewSensei verification is incomplete/held (status={ver_status!r}, verdict={verdict!r}).",
+            f"Native ReviewSensei verification is incomplete/held (status={_safe_token(ver_status)!r}, verdict={_safe_token(verdict)!r}).",
         )
     if ver_status == "failed" or verdict in {"failed", "changes_requested"}:
         return _result(
             "contradicted",
-            f"Native ReviewSensei did not approve (status={ver_status!r}, verdict={verdict!r}).",
+            f"Native ReviewSensei did not approve (status={_safe_token(ver_status)!r}, verdict={_safe_token(verdict)!r}).",
         )
     if ver_status == "verified" and verdict == "approved" and _is_hex64(raw_result_sha):
         return _result(
@@ -877,7 +955,7 @@ def verify_native_review_receipt(
         )
     return _result(
         "unknown",
-        f"Native ReviewSensei receipt is not verified approved (status={ver_status!r}, verdict={verdict!r}).",
+        f"Native ReviewSensei receipt is not verified approved (status={_safe_token(ver_status)!r}, verdict={_safe_token(verdict)!r}).",
     )
 
 
@@ -929,14 +1007,14 @@ def verify_pstack_receipt(
     if receipt.get("role") != "review":
         return _result(
             "contradicted",
-            f"P-Stack receipt role must be 'review', got {receipt.get('role')!r}.",
+            f"P-Stack receipt role must be 'review', got {_safe_token(receipt.get('role'))!r}.",
         )
     if expected_method_pin is not None:
         for field in ("tool", "skill", "version"):
             if receipt.get(field) != expected_method_pin.get(field):
                 return _result(
                     "contradicted",
-                    f"P-Stack receipt {field} {receipt.get(field)!r} does not match method_pin {expected_method_pin.get(field)!r}.",
+                    f"P-Stack receipt {field} {_safe_token(receipt.get(field))!r} does not match method_pin {_safe_token(expected_method_pin.get(field))!r}.",
                 )
     if head_sha is None:
         return _result("unknown", "P-Stack receipt missing valid head_sha.")
@@ -1012,6 +1090,7 @@ def _normalize_qa_bundle(
             report_doc=item.get("report_doc"),
             build_receipt=item.get("build_receipt"),
             expected_export_sha256=item.get("expected_export_sha256"),
+            raw_export_sha256=item.get("raw_export_sha256"),
             expected_head_sha=expected_head_sha,
             expected_base_sha=expected_base_sha,
             expected_tree_sha=expected_tree_sha,
@@ -1044,6 +1123,20 @@ def assess_delivery_integrity(
     del prior_assessment  # Reserved for future lineage notes; no hidden carry-over.
     validate_public_document(dict(contract), INTEGRITY_INPUT_SCHEMA_NAME)
     validate_public_document(dict(inventory), DIFF_TREE_INVENTORY_SCHEMA_NAME)
+
+    for id_list_key, id_field, label in (
+        ("requirements", "requirement_id", "requirement_id"),
+        ("non_goals", "non_goal_id", "non_goal_id"),
+        ("mandatory_checks", "check_id", "check_id"),
+    ):
+        seen_ids: set[str] = set()
+        for entry in contract[id_list_key]:
+            ident = entry[id_field]
+            if ident in seen_ids:
+                raise ReviewInputError(
+                    f"duplicate {label} in contract.{id_list_key}: {_safe_token(ident)!r}"
+                )
+            seen_ids.add(ident)
 
     subject = contract["subject"]
     for field in ("base_sha", "merge_base_sha", "head_sha"):
@@ -1556,6 +1649,11 @@ def assess_delivery_integrity(
                 reasons.append(
                     f"Requirement {req_id!r} has no verifiable required_paths or required_checks."
                 )
+        elif evidence_required and not req_checks:
+            statuses.append("missing")
+            reasons.append(
+                f"Requirement {req_id!r} requires evidence {evidence_required!r} but declares no required_checks."
+            )
 
         req_status = _worst_status(statuses)
         req_reason = (
@@ -1711,7 +1809,10 @@ def assess_delivery_integrity(
             )
 
     # 6. Verdict and approval eligibility.
-    blocking_findings = [f for f in findings if f["blocking"]]
+    blocking_findings = [f for f in findings if _is_blocking(f)]
+    has_severe_blocking = any(
+        f["severity"] in {"high", "critical"} for f in blocking_findings
+    )
     has_changes_requested = any(
         f["classification"] in {"contradicted", "missing", "out_of_scope"}
         for f in blocking_findings
@@ -1727,8 +1828,10 @@ def assess_delivery_integrity(
 
     approval_eligible = (
         verdict == "supported"
+        and scope_status == "supported"
         and native_review_verified
-        and len(blocking_findings) == 0
+        and not blocking_findings
+        and not has_severe_blocking
     )
 
     limitations = list(DEFAULT_LIMITATIONS)

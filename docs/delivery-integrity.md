@@ -98,6 +98,11 @@ idempotent publication. Exact replay returns the existing `(review_id,
 check_run_id)` with `calls: 0` and `duplicate_publications: 0`. When no
 delivery contract is supplied, default v6 reviews are completely unchanged.
 
+> **Durability boundary:** `V6DeliveryIntegrityCoordinator`'s in-memory cache is
+> a single-process reference seam only (not durable across process restarts or
+> concurrent workers). Production callers **must** supply durable ledger
+> reconciliation and writer fencing before enabling automated writes.
+
 ## Cross-Repository Coordination
 
 This contract is aligned with Manager #120 (contract issuance), Code #135

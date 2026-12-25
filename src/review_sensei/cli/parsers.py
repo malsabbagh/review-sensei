@@ -421,6 +421,7 @@ def _assess_delivery_parser() -> argparse.ArgumentParser:
         default=[],
     )
     parser.add_argument("--qa-export", type=Path, default=None)
+    parser.add_argument("--qa-export-sha256", default=None)
     parser.add_argument("--qa-report", type=Path, default=None)
     parser.add_argument("--build-receipt", type=Path, default=None)
     parser.add_argument("--review-receipt", type=Path, default=None)

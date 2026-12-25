@@ -73,6 +73,12 @@ Default v6 reviews without a delivery contract remain unchanged, and
   helpers or runtime dependencies.
 - Honest limitation statements are mandatory on every assessment and stage
   receipt; the engine never claims total defect detection.
+- `V6DeliveryIntegrityCoordinator`'s in-memory cache is a single-process
+  reference seam only; production hosted callers must add durable ledger
+  reconciliation and writer fencing before enabling automated writes.
+- Caller-supplied `sensei.review/1.0`, `sensei.qa/2.0`, and
+  `sensei.code.build-receipt/1.0` JSON documents must be authenticated out of
+  band by the caller (consistent with ADR 0152).
 
 ## Alternatives considered
 
