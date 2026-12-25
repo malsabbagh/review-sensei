@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass
 from typing import NoReturn
 
 from ..errors import ReviewInputError
+from ..sanitization import sanitize_autofix_context
 from .contract import REQUEST, Document, digest, operation_key, validate_request
 
 
@@ -178,5 +179,9 @@ class Admission:
             "expires_at": selected.expires_at,
         }
         request["operation_key"] = operation_key(request)
+        sanitized, provenance = sanitize_autofix_context(request)
+        if provenance.outcome != "clean":
+            sanitized["operation_key"] = operation_key(sanitized)
+            request = sanitized
         validate_request(request, now=now)
         return request

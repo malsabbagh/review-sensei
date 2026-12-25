@@ -60,6 +60,7 @@ from review_sensei.review_verification import (
     execute_verification,
     plan_verification_batches,
 )
+from review_sensei.sanitization import sanitization_scope
 from review_sensei.scale_profile import resolve_scale_policy
 from review_sensei.validation import DEFAULT_REVIEW_LIMITS
 
@@ -727,7 +728,13 @@ def run_deferred_decision_pass(
         if scale_policy.enable_scoped_request_cache and not replay_only
         else nullcontext()
     )
-    with cache_cm:
+    with (
+        cache_cm,
+        sanitization_scope(
+            task_id=f"v6-deferred-decision:{operation_id}",
+            surface="decision",
+        ),
+    ):
         return _run_deferred_decision_pass_impl(
             context=context,
             plan_sha256=plan_sha256,

@@ -72,6 +72,7 @@ from .request_packing import (
     route_input_ceiling,
 )
 from .review_decision_contract import ReviewDecisionProvider
+from .sanitization import sanitization_scope
 from .stages import (
     ReviewCategory,
     Stage,
@@ -491,6 +492,8 @@ class ReviewRun:
     pending_reasons: tuple[str, ...] = ()
     analysis_accounted: bool = False
     analysis_complete: bool | None = None
+    # Non-sensitive local sanitization provenance recorded during this run.
+    sanitization_provenance: tuple[dict[str, object], ...] = ()
     # Ephemeral primary snapshot only for an explicit post-finalization shadow
     # replay. It is not serialized into real output, checkpoints or publication.
     shadow_primary: ReviewResult | None = None
@@ -1355,88 +1358,103 @@ class ReviewService:
         )
         collect_shadow = kwargs.pop("collect_shadow_snapshot", False)
         admit_primary = kwargs.pop("decision_admit_primary", None)
-        if not self.decision_configuration.enabled:
-            return self._run_analysis(request, **kwargs)
-        from .review_decision import run_decisions
+        task_id = (
+            f"{request.repository}#{request.pull_request_number}:{request.head_sha}"
+        )
+        with sanitization_scope(task_id=task_id, surface="primary_review") as session:
+            if not self.decision_configuration.enabled:
+                run = self._run_analysis(request, **kwargs)
+                return replace(
+                    run, sanitization_provenance=session.snapshot_provenance()
+                )
+            from .review_decision import run_decisions
 
-        tracker = kwargs.get("tracker")
-        if tracker is None:
-            tracker = ResourceBudgetTracker(
-                kwargs.get("budget") or self.budget,
-                monotonic=kwargs.get("monotonic") or time.monotonic,
-                sleeper=kwargs.get("sleeper") or time.sleep,
+            tracker = kwargs.get("tracker")
+            if tracker is None:
+                tracker = ResourceBudgetTracker(
+                    kwargs.get("budget") or self.budget,
+                    monotonic=kwargs.get("monotonic") or time.monotonic,
+                    sleeper=kwargs.get("sleeper") or time.sleep,
+                )
+                kwargs["tracker"] = tracker
+            run = self._run_analysis(request, **kwargs)
+            if run.result is None:
+                return replace(
+                    run, sanitization_provenance=session.snapshot_provenance()
+                )
+            assert self.decision_provider is not None
+            snapshot_request = replace(
+                request,
+                base_sha=kwargs.get("trusted_base_sha") or request.base_sha,
+                head_sha=kwargs.get("trusted_head_sha") or request.head_sha,
             )
-            kwargs["tracker"] = tracker
-        run = self._run_analysis(request, **kwargs)
-        if run.result is None:
-            return run
-        assert self.decision_provider is not None
-        snapshot_request = replace(
-            request,
-            base_sha=kwargs.get("trusted_base_sha") or request.base_sha,
-            head_sha=kwargs.get("trusted_head_sha") or request.head_sha,
-        )
-        analysis_complete = (
-            run.outcome.status == "reviewed" and run.result.review_status == "complete"
-        )
-        # A trusted host may run its existing deterministic admission over this
-        # exact primary inventory. Do not turn reordered/selected/carried
-        # comments into original candidates, or infer class from model labels.
-        primary = run.result
-        if self.decision_configuration.verdict_mode == "enforce":
-            snapshot_request = replace(snapshot_request, head_sha=verified_snapshot_sha)
-            if admit_primary is not None:
-                classified = admit_primary(primary)
-                if same_admitted_primary(primary, classified):
-                    primary = classified
-                    decision_kwargs["finding_classification"] = "validated-inputs-v1"
-                else:
-                    decision_kwargs.pop("finding_classification", None)
-        result = run_decisions(
-            snapshot_request,
-            primary,
-            provider=self.decision_provider,
-            review_provider=kwargs.get("provider_override") or self.provider,
-            settings=self.decision_configuration,
-            tracker=tracker,
-            incremental=kwargs.get("incremental"),
-            total_output_limit=self.work_budgets.max_total_output_bytes,
-            analysis_complete=analysis_complete,
-            wall_clock_ms=wall_clock_ms,
-            outer_deadline_ms=outer_deadline_ms,
-            **decision_kwargs,
-        )
-        status, diagnostic = self._run_outcome_for_result(result)
-        decision_status = (
-            result.decision_pass["status"]
-            if result.decision_pass is not None
-            else "incomplete"
-        )
-        return replace(
-            run,
-            result=result,
-            shadow_primary=(
-                run.result
-                if collect_shadow
-                and self.decision_configuration.verdict_mode == "shadow"
-                else None
-            ),
-            bounded_stop_execution=None,
-            analysis_complete=analysis_complete,
-            outcome=replace(
-                run.outcome,
-                status=status,
-                diagnostic=diagnostic,
-                provider_calls=tracker.provider_calls,
-                prompt_bytes=tracker.prompt_bytes,
-                response_bytes=tracker.response_bytes,
-                elapsed_ms=tracker.elapsed_ms(),
-                stage_summary={
-                    **run.outcome.stage_summary,
-                    "decision": str(decision_status),
-                },
-            ),
-        )
+            analysis_complete = (
+                run.outcome.status == "reviewed"
+                and run.result.review_status == "complete"
+            )
+            # A trusted host may run its existing deterministic admission over this
+            # exact primary inventory. Do not turn reordered/selected/carried
+            # comments into original candidates, or infer class from model labels.
+            primary = run.result
+            if self.decision_configuration.verdict_mode == "enforce":
+                snapshot_request = replace(
+                    snapshot_request, head_sha=verified_snapshot_sha
+                )
+                if admit_primary is not None:
+                    classified = admit_primary(primary)
+                    if same_admitted_primary(primary, classified):
+                        primary = classified
+                        decision_kwargs["finding_classification"] = (
+                            "validated-inputs-v1"
+                        )
+                    else:
+                        decision_kwargs.pop("finding_classification", None)
+            result = run_decisions(
+                snapshot_request,
+                primary,
+                provider=self.decision_provider,
+                review_provider=kwargs.get("provider_override") or self.provider,
+                settings=self.decision_configuration,
+                tracker=tracker,
+                incremental=kwargs.get("incremental"),
+                total_output_limit=self.work_budgets.max_total_output_bytes,
+                analysis_complete=analysis_complete,
+                wall_clock_ms=wall_clock_ms,
+                outer_deadline_ms=outer_deadline_ms,
+                **decision_kwargs,
+            )
+            status, diagnostic = self._run_outcome_for_result(result)
+            decision_status = (
+                result.decision_pass["status"]
+                if result.decision_pass is not None
+                else "incomplete"
+            )
+            return replace(
+                run,
+                result=result,
+                shadow_primary=(
+                    run.result
+                    if collect_shadow
+                    and self.decision_configuration.verdict_mode == "shadow"
+                    else None
+                ),
+                bounded_stop_execution=None,
+                analysis_complete=analysis_complete,
+                sanitization_provenance=session.snapshot_provenance(),
+                outcome=replace(
+                    run.outcome,
+                    status=status,
+                    diagnostic=diagnostic,
+                    provider_calls=tracker.provider_calls,
+                    prompt_bytes=tracker.prompt_bytes,
+                    response_bytes=tracker.response_bytes,
+                    elapsed_ms=tracker.elapsed_ms(),
+                    stage_summary={
+                        **run.outcome.stage_summary,
+                        "decision": str(decision_status),
+                    },
+                ),
+            )
 
     def _run_analysis(
         self,
