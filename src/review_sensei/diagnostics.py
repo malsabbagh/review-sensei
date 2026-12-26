@@ -912,20 +912,21 @@ def run_doctor(
             )
         elif stage_overlays_dir.is_symlink() or not stage_overlays_dir.is_dir():
             overlay_error = "configured directory is unavailable"
-        elif not any(
-            path.is_file() and not path.is_symlink()
-            for path in stage_overlays_dir.iterdir()
-        ):
-            overlay_error = "configured directory is empty"
         else:
             try:
-                from .stages import load_stages_with_overlays
+                if not any(
+                    path.is_file() and not path.is_symlink()
+                    for path in stage_overlays_dir.iterdir()
+                ):
+                    overlay_error = "configured directory is empty"
+                else:
+                    from .stages import load_stages_with_overlays
 
-                load_stages_with_overlays(
-                    stages_dir=None,
-                    stage_overlays_dir=stage_overlays_dir,
-                    categories_dir=categories_dir,
-                )
+                    load_stages_with_overlays(
+                        stages_dir=None,
+                        stage_overlays_dir=stage_overlays_dir,
+                        categories_dir=categories_dir,
+                    )
             except (OSError, ReviewSenseiError) as exc:
                 overlay_error = str(exc)
         checks.append(

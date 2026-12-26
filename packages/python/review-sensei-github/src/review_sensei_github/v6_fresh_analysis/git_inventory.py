@@ -201,20 +201,14 @@ def _resolve_trusted_v6_stages(
             if custom.categories is not None
             else None
         )
-        from review_sensei.service import DEFAULT_CATEGORY_CATALOG
-        from review_sensei.stages import (
-            apply_stage_overlays,
-            load_stage_overlays_from_dir,
-            merged_category_catalog,
-        )
+        from review_sensei.stages import load_stages_with_overlays
 
-        overlays = load_stage_overlays_from_dir(overlays_dir)
-        catalog = merged_category_catalog(
-            categories_dir, default_catalog=DEFAULT_CATEGORY_CATALOG
+        loaded_list = load_stages_with_overlays(
+            stages_dir=None,
+            stage_overlays_dir=overlays_dir,
+            categories_dir=categories_dir,
         )
-        loaded = apply_stage_overlays(
-            DEFAULT_STAGES, overlays, category_catalog=catalog
-        )
+        loaded = tuple(loaded_list) if loaded_list is not None else ()
         if not loaded:
             raise ReviewInputError("review must contain at least one configured stage")
         return loaded

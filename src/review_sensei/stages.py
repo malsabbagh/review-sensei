@@ -312,9 +312,8 @@ def _slugify_stage_id(name: str) -> str:
     if name in _DEFAULT_STAGE_IDS:
         return _DEFAULT_STAGE_IDS[name]
     slug = re.sub(r"[^a-z0-9._-]+", "-", name.strip().lower()).strip("-._")
-    if not slug:
-        slug = "stage"
-    return slug[:64]
+    slug = slug[:64].rstrip("-._")
+    return slug or "stage"
 
 
 @dataclass(frozen=True)
@@ -841,10 +840,18 @@ def apply_stage_overlays(
                     f"duplicate override overlay targeting stage '{overlay.target}'"
                 )
             overridden_targets.add(overlay.target)
+            new_name = overlay.name if overlay.name is not None else target_stage.name
+            if any(
+                idx != target_idx and stage.name == new_name
+                for idx, stage in enumerate(result)
+            ):
+                raise ReviewInputError(
+                    f"stage overlay '{overlay.id}' name '{new_name}' duplicates an existing stage name"
+                )
             # Always stamp the stable id on overridden stages so provenance
             # hashes include id and prompt_sha256 even when base id was None.
             updated = Stage(
-                name=overlay.name if overlay.name is not None else target_stage.name,
+                name=new_name,
                 prompt_template=(
                     overlay.prompt_template
                     if overlay.prompt_template is not None
@@ -877,6 +884,10 @@ def apply_stage_overlays(
             assert overlay.name is not None
             assert overlay.prompt_template is not None
             assert overlay.outputs is not None
+            if any(stage.name == overlay.name for stage in result):
+                raise ReviewInputError(
+                    f"stage overlay '{overlay.id}' name '{overlay.name}' duplicates an existing stage name"
+                )
             inserted = Stage(
                 name=overlay.name,
                 prompt_template=overlay.prompt_template,
