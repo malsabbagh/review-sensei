@@ -237,6 +237,7 @@ def project_local_session_run(
         "base_sha": base_sha,
         "head_sha": head_sha,
         "transaction_head_sha": tx_head,
+        "ledger_status": loaded.status,
         "ledger_file_present": inode is not None,
         "generation": generation,
         "completed_initial_reviews": completed_initial,
@@ -543,6 +544,30 @@ def reconcile_local_session_workspace(
             "reason": "changed_head_old_artifacts_inspect_only",
         }
 
+    tx_head = record.transaction.head_sha if record.transaction is not None else None
+    if tx_head is not None and tx_head != target_head_sha:
+        return {
+            "run_namespace": ns,
+            "native_operation_id": record.last_committed_reservation_id,
+            "acknowledgment_state": "superseded",
+            "effect_certainty": "confirmed",
+            "next_safe_action": "inspect",
+            "authoritative_approval": False,
+            "duplicate_provider_calls": 0,
+            "reason": "transaction_head_mismatch_old_artifacts_inspect_only",
+        }
+    if record.last_committed_reservation_id is not None and tx_head is None:
+        return {
+            "run_namespace": ns,
+            "native_operation_id": record.last_committed_reservation_id,
+            "acknowledgment_state": "unknown",
+            "effect_certainty": "unknown",
+            "next_safe_action": "hold",
+            "authoritative_approval": False,
+            "duplicate_provider_calls": 0,
+            "reason": "committed_reservation_missing_transaction_head",
+        }
+
     ckpt_dir = rdir / "checkpoints"
     if ckpt_dir.exists() and not ckpt_dir.is_symlink() and ckpt_dir.is_dir():
         for cfile in sorted(ckpt_dir.iterdir(), key=lambda p: p.name):
@@ -575,30 +600,6 @@ def reconcile_local_session_workspace(
                     "duplicate_provider_calls": 0,
                     "reason": exc.code,
                 }
-
-    tx_head = record.transaction.head_sha if record.transaction is not None else None
-    if tx_head is not None and tx_head != target_head_sha:
-        return {
-            "run_namespace": ns,
-            "native_operation_id": record.last_committed_reservation_id,
-            "acknowledgment_state": "superseded",
-            "effect_certainty": "confirmed",
-            "next_safe_action": "inspect",
-            "authoritative_approval": False,
-            "duplicate_provider_calls": 0,
-            "reason": "transaction_head_mismatch_old_artifacts_inspect_only",
-        }
-    if record.last_committed_reservation_id is not None and tx_head is None:
-        return {
-            "run_namespace": ns,
-            "native_operation_id": record.last_committed_reservation_id,
-            "acknowledgment_state": "unknown",
-            "effect_certainty": "unknown",
-            "next_safe_action": "hold",
-            "authoritative_approval": False,
-            "duplicate_provider_calls": 0,
-            "reason": "committed_reservation_missing_transaction_head",
-        }
 
     if record.last_committed_reservation_id is not None:
         return {
@@ -714,6 +715,44 @@ def inspect_workspace_run(
     }
 
 
+def _compute_export_digest(root: Path) -> str:
+    """Compute a deterministic digest over all immutable files in a portable export."""
+    entries: list[dict[str, str]] = []
+    root_file = root / WORKSPACE_ROOT_FILENAME
+    _require_regular_non_symlink(root_file, allow_missing=False, expect_dir=False)
+    entries.append(
+        {
+            "path": WORKSPACE_ROOT_FILENAME,
+            "sha256": sha256_hex(root_file.read_bytes()),
+        }
+    )
+    runs_dir = root / PRODUCT_NAME / f"v{WORKSPACE_LAYOUT_VERSION}" / "runs"
+    if runs_dir.exists() and not runs_dir.is_symlink() and runs_dir.is_dir():
+        for rdir in sorted(runs_dir.iterdir(), key=lambda p: p.name):
+            if not rdir.is_dir() or rdir.is_symlink() or rdir.name.startswith("."):
+                continue
+            rel_files: list[Path] = []
+            mf = rdir / RUN_MANIFEST_FILENAME
+            if mf.exists() and not mf.is_symlink():
+                rel_files.append(mf)
+            for subdir in ("artifacts/sha256", "checkpoints", "events"):
+                sdir = rdir / subdir
+                if sdir.exists() and not sdir.is_symlink() and sdir.is_dir():
+                    for fpath in sorted(sdir.iterdir(), key=lambda p: p.name):
+                        if fpath.is_file() and not fpath.is_symlink():
+                            rel_files.append(fpath)
+            for fpath in sorted(
+                rel_files, key=lambda p: p.relative_to(root).as_posix()
+            ):
+                entries.append(
+                    {
+                        "path": fpath.relative_to(root).as_posix(),
+                        "sha256": sha256_hex(fpath.read_bytes()),
+                    }
+                )
+    return sha256_hex(canonical_json_bytes({"files": entries}))
+
+
 def export_read_only_bundle(
     sensei_root: str | Path,
     run_namespace: str,
@@ -805,6 +844,7 @@ def export_read_only_bundle(
         append_event_jsonl(dst_rdir, ev)
 
     derived = write_derived_status_views(dst_root, run_dir=dst_rdir)
+    export_digest = _compute_export_digest(dst_root)
     return {
         "bundle_root": str(dst_root),
         "run_namespace": ns,
@@ -814,11 +854,16 @@ def export_read_only_bundle(
         "event_count": len(src_events),
         "writer_eligibility": "inspect_only",
         "authority_mode": "read_only_replica",
+        "export_digest_sha256": export_digest,
         "derived_status": derived,
     }
 
 
-def verify_read_only_export(bundle_root: str | Path) -> dict[str, Any]:
+def verify_read_only_export(
+    bundle_root: str | Path,
+    *,
+    expected_export_sha256: str | None = None,
+) -> dict[str, Any]:
     """Independently verify a portable read-only export bundle with zero writer authority."""
     root = Path(bundle_root)
     _require_regular_non_symlink(root, allow_missing=False, expect_dir=True)
@@ -881,11 +926,20 @@ def verify_read_only_export(bundle_root: str | Path) -> dict[str, Any]:
                         "Portable export checkpoint must not declare next_safe_action='resume'.",
                     )
         verified_runs.append(rdir.name)
+    export_digest = _compute_export_digest(root)
+    if expected_export_sha256 is not None:
+        _require(
+            isinstance(expected_export_sha256, str)
+            and export_digest == expected_export_sha256,
+            "artifact_digest_mismatch",
+            "Portable export digest does not match expected_export_sha256.",
+        )
     return {
         "verified": True,
         "workspace_id": root_manifest["workspace_id"],
         "verified_runs": verified_runs,
         "authoritative_writer_eligible": False,
+        "export_digest_sha256": export_digest,
         "causal_order_status": derived["causal_order_status"],
         "timeline_event_count": len(derived["timeline"]),
     }

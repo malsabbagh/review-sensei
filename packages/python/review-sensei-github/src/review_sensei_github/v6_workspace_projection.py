@@ -539,10 +539,8 @@ def _extract_authorizations_and_findings(
             disp_ref = disp.get("finding_reference") or disp.get("finding_instance_id")
             fp = str(disp.get("fingerprint") or "")
             head_matches = disp_head == current_head_sha
-            policy_matches = (
-                current_policy_digest is None
-                or disp_policy is None
-                or disp_policy == current_policy_digest
+            policy_matches = current_policy_digest is None or (
+                isinstance(disp_policy, str) and disp_policy == current_policy_digest
             )
             active = head_matches and policy_matches
             auth_entry: dict[str, Any] = {
@@ -585,8 +583,18 @@ def _extract_authorizations_and_findings(
         thread_str = str(thread_id) if thread_id is not None else None
         finding_fp = str(row.get("fingerprint") or "unknown")
         matched_auth = dispositions_by_instance.get(inst_id)
-        if (
+        auth_active = (
             matched_auth is not None
+            and matched_auth.get("active_for_head") is True
+            and matched_auth.get("head_sha") == f_head
+            and (
+                current_policy_digest is None
+                or matched_auth.get("policy_digest") == current_policy_digest
+            )
+        )
+        if (
+            auth_active
+            and matched_auth is not None
             and isinstance(matched_auth.get("fingerprint"), str)
             and matched_auth["fingerprint"]
             and matched_auth["fingerprint"] == finding_fp
@@ -1360,9 +1368,24 @@ def project_v6_pilot_outcome(
     out_dict = outcome.to_dict()
     status = str(out_dict.get("status") or "unknown")
     raw_effect_id = out_dict.get("github_effect_id")
-    has_confirmed_effect = (type(raw_effect_id) is int and raw_effect_id > 0) or (
+    raw_receipt_id = out_dict.get("receipt_record_id")
+    has_effect_id = (type(raw_effect_id) is int and raw_effect_id > 0) or (
         isinstance(raw_effect_id, str) and bool(raw_effect_id.strip())
     )
+    has_receipt_id = isinstance(raw_receipt_id, str) and bool(raw_receipt_id.strip())
+    receipt_matches_op = has_receipt_id and (
+        not raw_receipt_id.startswith("receipt:v6:")
+        or f":{operation_id}:" in raw_receipt_id
+    )
+    recovery = getattr(outcome, "recovery_outcome", None)
+    recovery_bound = True
+    if recovery is not None:
+        rec_op = getattr(recovery, "operation_id", None)
+        rec_head = getattr(recovery, "pr_head_sha", None)
+        recovery_bound = (rec_op is None or rec_op == operation_id) and (
+            rec_head is None or rec_head == head_sha
+        )
+    has_confirmed_effect = has_effect_id and receipt_matches_op and recovery_bound
     if status == "completed" and has_confirmed_effect:
         ack_state = "acknowledged"
         effect_cert = "confirmed"

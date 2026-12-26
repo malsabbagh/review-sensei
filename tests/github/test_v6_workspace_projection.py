@@ -898,7 +898,7 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
                 empty_fp["export_payload"]["finding_instances"][0]["status"], "open"
             )
 
-            # RS-9BBBA7: completed pilot outcome without confirmed github_effect_id holds.
+            # RS-9BBBA7 / RS-74FF45: completed pilot outcome without confirmed receipt/effect holds.
             unconfirmed_out = project_v6_pilot_outcome(
                 base / "ws-rs-9bbba7",
                 repository=REPO,
@@ -913,6 +913,86 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
                 unconfirmed_out["checkpoint"]["acknowledgment_state"], "unknown"
             )
             self.assertEqual(unconfirmed_out["checkpoint"]["next_safe_action"], "hold")
+
+            # RS-74FF45: effect_id bound to wrong operation/head must hold.
+            wrong_head_receipt = CompletionReceiptRecord(
+                record_id=f"receipt:v6:1:{PR_NUM}:wrong:1",
+                operation_id="other-op-id",
+                writer_epoch=1,
+                github_effect_id=77999,
+                payload_sha256=PAYLOAD_SHA,
+                completed_at=NOW_ISO,
+            )
+            wrong_head_out = project_v6_pilot_outcome(
+                base / "ws-rs-74ff45",
+                repository=REPO,
+                pull_request=PR_NUM,
+                operation_id=OP_ID,
+                head_sha=HEAD_1,
+                base_sha=BASE_SHA,
+                outcome=V6PilotRunOutcome(
+                    status="completed",
+                    recovery_outcome=RecoveryCompleted(
+                        operation_id="other-op-id",
+                        pr_head_sha=HEAD_2,
+                        receipt=wrong_head_receipt,
+                        github_effect_id=77999,
+                        reconciled_from_existing_effect=False,
+                        used_pr_resident_result=False,
+                        model_calls_started=1,
+                        operation_model_calls_total=1,
+                    ),
+                ),
+                recorded_at=NOW_ISO,
+            )
+            self.assertEqual(
+                wrong_head_out["checkpoint"]["acknowledgment_state"], "unknown"
+            )
+            self.assertEqual(wrong_head_out["checkpoint"]["next_safe_action"], "hold")
+
+            # RS-A26626: active disposition for HEAD_1 must not dispose finding from HEAD_2.
+            stale_finding_rows, _ = _extract_authorizations_and_findings(
+                [
+                    UnresolvedResultRecord(
+                        record_id="res-stale-head",
+                        operation_id=OP_ID,
+                        pr_head_sha=HEAD_2,
+                        payload_sha256=PAYLOAD_SHA,
+                        findings_payload=(
+                            {
+                                "finding_instance_id": "inst-a26",
+                                "fingerprint": fp_finding,
+                                "path": "app.py",
+                                "line": 12,
+                                "thread_id": "PRRT_A26",
+                            },
+                        ),
+                        required_evidence_digests=(),
+                    ),
+                    MaintainerStateRecord(
+                        record_id="ms-a26",
+                        operation_id=OP_ID,
+                        pr_head_sha=HEAD_1,
+                        dispositions=(
+                            {
+                                "fingerprint": fp_finding,
+                                "finding_reference": "inst-a26",
+                                "action": "dismiss",
+                                "reason": "head1 only",
+                                "actor": "maintainer",
+                                "head_sha": HEAD_1,
+                                "policy_digest": POLICY_SHA,
+                                "recorded_at": NOW_ISO,
+                            },
+                        ),
+                    ),
+                ],
+                operation_id=OP_ID,
+                current_head_sha=HEAD_1,
+                current_policy_digest=POLICY_SHA,
+                resolved_thread_ids=(),
+            )
+            self.assertEqual(stale_finding_rows[0]["status"], "open")
 
             # Finding 7: projection error must not fail an already-completed authoritative outcome.
             receipt = CompletionReceiptRecord(

@@ -367,6 +367,64 @@ class WorkspaceCheckpointTests(unittest.TestCase):
                 no_tx_rec["reason"], "committed_reservation_missing_transaction_head"
             )
 
+            # RS-E69ADE / RS-56C7B3: transaction head mismatching target_head_sha when
+            # manifest subject_ref matches target_head_sha must return superseded/inspect.
+            mismatch_root = base / "ledger-tx-mismatch"
+            mismatch_ledger, mismatch_id, _ = _seed_local_ledger(mismatch_root)
+            mismatch_proj = project_local_session_run(
+                base / "ws-tx-mismatch",
+                ledger=mismatch_ledger,
+                identity=mismatch_id,
+                base_sha=BASE_SHA,
+                head_sha=HEAD_B,
+                recorded_at=NOW_ISO,
+            )
+            mismatch_rec = reconcile_local_session_workspace(
+                base / "ws-tx-mismatch",
+                run_namespace=mismatch_proj["run_namespace"],
+                ledger=mismatch_ledger,
+                identity=mismatch_id,
+                target_head_sha=HEAD_B,
+                target_base_sha=BASE_SHA,
+            )
+            self.assertEqual(mismatch_rec["acknowledgment_state"], "superseded")
+            self.assertEqual(mismatch_rec["next_safe_action"], "inspect")
+            self.assertEqual(
+                mismatch_rec["reason"],
+                "transaction_head_mismatch_old_artifacts_inspect_only",
+            )
+
+            # RS-E69ADE / RS-3FBB43: corrupt ledger fails closed in both project & reconcile.
+            corrupt_root = base / "ledger-corrupt"
+            corrupt_ledger, corrupt_id, corrupt_file = _seed_local_ledger(corrupt_root)
+            corrupt_file.write_text("{not-valid-json", encoding="utf-8")
+            corrupt_proj = project_local_session_run(
+                base / "ws-corrupt",
+                ledger=corrupt_ledger,
+                identity=corrupt_id,
+                base_sha=BASE_SHA,
+                head_sha=HEAD_A,
+                recorded_at=NOW_ISO,
+            )
+            self.assertEqual(
+                corrupt_proj["checkpoint"]["acknowledgment_state"], "unknown"
+            )
+            self.assertEqual(corrupt_proj["checkpoint"]["next_safe_action"], "hold")
+            self.assertEqual(
+                corrupt_proj["checkpoint"]["writer_eligibility"],
+                "held_requires_reconcile",
+            )
+            corrupt_rec = reconcile_local_session_workspace(
+                base / "ws-corrupt",
+                run_namespace=corrupt_proj["run_namespace"],
+                ledger=corrupt_ledger,
+                identity=corrupt_id,
+                target_head_sha=HEAD_A,
+                target_base_sha=BASE_SHA,
+            )
+            self.assertEqual(corrupt_rec["acknowledgment_state"], "unknown")
+            self.assertEqual(corrupt_rec["next_safe_action"], "hold")
+
     def test_causal_timeline_rebuild_and_missing_peers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -476,9 +534,40 @@ class WorkspaceCheckpointTests(unittest.TestCase):
             )
             self.assertEqual(exported["authority_mode"], "read_only_replica")
             self.assertEqual(exported["writer_eligibility"], "inspect_only")
-            verified = verify_read_only_export(bundle_dir)
+            verified = verify_read_only_export(
+                bundle_dir,
+                expected_export_sha256=exported["export_digest_sha256"],
+            )
             self.assertTrue(verified["verified"])
             self.assertFalse(verified["authoritative_writer_eligible"])
+            self.assertEqual(
+                verified["export_digest_sha256"], exported["export_digest_sha256"]
+            )
+
+            # RS-0D9461 / RS-E69ADE: rewriting BOTH an artifact blob and its checkpoint
+            # digest must fail verification when expected_export_sha256 is supplied.
+            tamper_bundle = base / "tamper-bundle"
+            tamper_exp = export_read_only_bundle(
+                ws_root, proj["run_namespace"], tamper_bundle, exported_at=NOW_ISO
+            )
+            tb_rdir = run_directory(tamper_bundle, PRODUCT_NAME, proj["run_namespace"])
+            tb_ckpt = next((tb_rdir / "checkpoints").glob("*.checkpoint.json"))
+            tb_data = json.loads(tb_ckpt.read_text(encoding="utf-8"))
+            old_sha = tb_data["output_refs"][0]["sha256"]
+            new_blob = b'{"tampered":true}\n'
+            new_sha = sha256_hex(new_blob)
+            (tb_rdir / "artifacts" / "sha256" / old_sha).unlink()
+            (tb_rdir / "artifacts" / "sha256" / new_sha).write_bytes(new_blob)
+            tb_data["output_refs"][0]["sha256"] = new_sha
+            tb_data["output_refs"][0]["bytes"] = len(new_blob)
+            tb_data["output_refs"][0]["relative_path"] = f"artifacts/sha256/{new_sha}"
+            tb_ckpt.write_text(json.dumps(tb_data), encoding="utf-8")
+            with self.assertRaises(WorkspaceContractError) as exc_dig:
+                verify_read_only_export(
+                    tamper_bundle,
+                    expected_export_sha256=tamper_exp["export_digest_sha256"],
+                )
+            self.assertEqual(exc_dig.exception.code, "artifact_digest_mismatch")
 
             info = inspect_workspace_run(
                 bundle_dir,
