@@ -79,8 +79,9 @@ head's publication slot. An unbound App approval holds publication even if the
 REST commit names another head, since that field can change in either direction.
 A body bound to this head whose REST commit disagrees also holds. A previous
 approval superseded by a newer native App verdict is not current, even when its
-original receipt is still valid. Leave that history intact; a successful check
-alone is not approval.
+original receipt is still valid. A completed receipt can therefore coexist with
+an unconfirmed native verdict. A supported verification rechecks that verdict
+without submitting the approval again. A successful check alone is not approval.
 
 A new v6 review with verified text coverage may prove an individual prior App
 thread fixed even when Decision API work stays incomplete. The proof compares

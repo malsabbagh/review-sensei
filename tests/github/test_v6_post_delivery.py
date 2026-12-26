@@ -1056,6 +1056,29 @@ class V6PostDeliveryTests(unittest.TestCase):
                 f"{text}\n\n{_effect_tag(f'v6:{REPO_ID}:{pr}:{head}:approval', digest)}"
             )
 
+        class InterleavedNativeVerdict(_FakeGitHub):
+            def handle_wf(
+                self, call: dict[str, Any]
+            ) -> tuple[int, Mapping[str, str], Any]:
+                response = super().handle_wf(call)
+                if (
+                    call["method"] == "GET"
+                    and call["path"].startswith(
+                        f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews?"
+                    )
+                    and len(self.reviews) == 1
+                ):
+                    self.reviews.append(
+                        {
+                            "id": 481,
+                            "state": "CHANGES_REQUESTED",
+                            "commit_id": HEAD_A,
+                            "body": "Newer App verdict after the first inventory.",
+                            **_app_meta(),
+                        }
+                    )
+                return response
+
         previous_head = "c" * 40
         original_body = approval_body(previous_head)
         prior_reviews = {
@@ -1069,27 +1092,31 @@ class V6PostDeliveryTests(unittest.TestCase):
             "human_approval": (HEAD_A, "Human reviewer approved."),
             "blocking": (HEAD_A, original_body),
             "already_superseded": (HEAD_A, approval_body(HEAD_A)),
+            "superseded_during_reuse": (HEAD_A, approval_body(HEAD_A)),
             "superseded_after_publication": (HEAD_A, original_body),
         }
         for scenario, (rest_head, body) in prior_reviews.items():
             with self.subTest(scenario=scenario):
-                gh = _FakeGitHub()
-                gh.reviews.extend(
-                    [
-                        {
-                            "id": 480,
-                            "state": "APPROVED",
-                            # GitHub can replace the REST commit while retaining
-                            # the prior head in the original App-authored body.
-                            "commit_id": rest_head,
-                            "body": body,
-                            "submitted_at": "2026-12-26T21:13:40Z",
-                            **(
-                                {"user": _human_user()}
-                                if scenario == "human_approval"
-                                else _app_meta()
-                            ),
-                        },
+                interleaved = scenario == "superseded_during_reuse"
+                gh = InterleavedNativeVerdict() if interleaved else _FakeGitHub()
+                gh.reviews.append(
+                    {
+                        "id": 480,
+                        "state": "APPROVED",
+                        # GitHub can replace the REST commit while retaining
+                        # the prior head in the original App-authored body.
+                        "commit_id": rest_head,
+                        "body": body,
+                        "submitted_at": "2026-12-26T21:13:40Z",
+                        **(
+                            {"user": _human_user()}
+                            if scenario == "human_approval"
+                            else _app_meta()
+                        ),
+                    }
+                )
+                if not interleaved:
+                    gh.reviews.append(
                         {
                             "id": 481,
                             "state": "CHANGES_REQUESTED",
@@ -1097,9 +1124,8 @@ class V6PostDeliveryTests(unittest.TestCase):
                             "body": "Current native review requested changes.",
                             "submitted_at": "2026-12-26T23:22:28Z",
                             **_app_meta(),
-                        },
-                    ]
-                )
+                        }
+                    )
                 client, _, app = gh.client()
                 envelope = _review_envelope(
                     findings=[
@@ -1154,7 +1180,7 @@ class V6PostDeliveryTests(unittest.TestCase):
                 if not should_publish:
                     self.assertIsNone(first.approval_review_id, first.diagnostics)
                     self.assertEqual(len(gh.reviews), 2)
-                    if scenario == "already_superseded":
+                    if scenario in ("already_superseded", "superseded_during_reuse"):
                         self.assertIn(
                             "v6_native_verdict_unconfirmed", first.diagnostics
                         )
