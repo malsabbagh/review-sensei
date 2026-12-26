@@ -885,6 +885,132 @@ def _run_assess_delivery_command(arguments: list[str]) -> int:
         return 2
 
 
+def _run_workspace_command(argv: list[str]) -> int:
+    from ..workspace_checkpoint import (
+        WorkspaceContractError,
+        adopt_local_session,
+        export_read_only_bundle,
+        inspect_workspace_run,
+        resolve_sensei_root,
+        review_sensei_capability_matrix,
+        rollback_workspace_adoption,
+        verify_read_only_export,
+        write_derived_status_views,
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="review-sensei workspace",
+        description="Inspect and manage ReviewSensei durable workspace v1 projections.",
+    )
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    p_resolve = sub.add_parser("resolve")
+    p_resolve.add_argument("--sensei-dir", action="append", default=None)
+    p_resolve.add_argument("--config", type=Path, default=None)
+
+    sub.add_parser("capabilities")
+
+    p_adopt = sub.add_parser("adopt")
+    p_adopt.add_argument("--sensei-dir", action="append", default=None)
+    p_adopt.add_argument("--config", type=Path, default=None)
+    p_adopt.add_argument("--workspace-id", default=None)
+    p_adopt.add_argument("--ledger-root", type=Path, required=True)
+    p_adopt.add_argument("--repository", required=True)
+    p_adopt.add_argument("--pull-request", type=int, required=True)
+    p_adopt.add_argument("--head-sha", required=True)
+    p_adopt.add_argument("--base-sha", default=None)
+    p_adopt.add_argument("--native-run-id", default=None)
+    p_adopt.add_argument("--story-id", default=None)
+
+    p_rollback = sub.add_parser("rollback")
+    p_rollback.add_argument("--sensei-dir", action="append", default=None)
+    p_rollback.add_argument("--config", type=Path, default=None)
+    p_rollback.add_argument("--run-namespace", required=True)
+
+    p_inspect = sub.add_parser("inspect")
+    p_inspect.add_argument("--sensei-dir", action="append", default=None)
+    p_inspect.add_argument("--config", type=Path, default=None)
+    p_inspect.add_argument("--run-namespace", required=True)
+
+    p_rebuild = sub.add_parser("rebuild-status")
+    p_rebuild.add_argument("--sensei-dir", action="append", default=None)
+    p_rebuild.add_argument("--config", type=Path, default=None)
+
+    p_export = sub.add_parser("export-readonly")
+    p_export.add_argument("--sensei-dir", action="append", default=None)
+    p_export.add_argument("--config", type=Path, default=None)
+    p_export.add_argument("--run-namespace", required=True)
+    p_export.add_argument("--output-dir", type=Path, required=True)
+
+    p_verify = sub.add_parser("verify-export")
+    p_verify.add_argument("--bundle-dir", type=Path, required=True)
+
+    try:
+        args = parser.parse_args(argv)
+        if args.action == "capabilities":
+            payload: Any = review_sensei_capability_matrix()
+        elif args.action == "verify-export":
+            payload = verify_read_only_export(args.bundle_dir)
+        else:
+            resolved = resolve_sensei_root(
+                explicit_roots=args.sensei_dir,
+                env=os.environ,
+                config_path=args.config,
+                check_filesystem=True,
+            )
+            if args.action == "resolve":
+                payload = resolved
+            else:
+                if not resolved["configured"] or resolved["root"] is None:
+                    raise WorkspaceContractError(
+                        "invalid_workspace_root",
+                        "No workspace root configured; pass --sensei-dir, SENSEI_DIR, or workspace.root.",
+                    )
+                root = resolved["root"]
+                if args.action == "adopt":
+                    payload = adopt_local_session(
+                        root,
+                        ledger_root=args.ledger_root,
+                        repository=args.repository,
+                        pull_request=args.pull_request,
+                        head_sha=args.head_sha,
+                        base_sha=args.base_sha,
+                        workspace_id=args.workspace_id,
+                        native_run_id=args.native_run_id,
+                        story_id=args.story_id,
+                    )
+                elif args.action == "rollback":
+                    payload = rollback_workspace_adoption(root, args.run_namespace)
+                elif args.action == "inspect":
+                    payload = inspect_workspace_run(root, args.run_namespace)
+                elif args.action == "rebuild-status":
+                    payload = write_derived_status_views(root)
+                elif args.action == "export-readonly":
+                    payload = export_read_only_bundle(
+                        root, args.run_namespace, args.output_dir
+                    )
+                else:
+                    raise WorkspaceContractError(
+                        "invalid_workspace_contract",
+                        f"Unsupported workspace action: {args.action}",
+                    )
+        sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        return 0
+    except WorkspaceContractError as exc:
+        sys.stderr.write(
+            json.dumps(
+                {"ok": False, "code": exc.code, "error": str(exc)}, sort_keys=True
+            )
+            + "\n"
+        )
+        return 2
+    except (OSError, ValueError, TypeError, ReviewSenseiError) as exc:
+        sys.stderr.write(
+            json.dumps({"ok": False, "error": str(exc)}, sort_keys=True) + "\n"
+        )
+        return 2
+
+
 _OFFLINE_COMMANDS = {
     "doctor": _run_doctor_command,
     "plan": _run_plan_command,
@@ -892,6 +1018,7 @@ _OFFLINE_COMMANDS = {
     "evaluate-convergence": _run_evaluate_convergence_command,
     "envelope": _run_envelope_command,
     "assess-delivery": _run_assess_delivery_command,
+    "workspace": _run_workspace_command,
 }
 
 

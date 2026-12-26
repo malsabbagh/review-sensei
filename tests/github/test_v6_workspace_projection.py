@@ -1,0 +1,702 @@
+"""Tests for hosted v6 workspace projection, ephemeral disk loss recovery, and #557 preservation (#867)."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from datetime import datetime, timezone
+from pathlib import Path
+
+from review_sensei_github.cli import main as gh_cli_main
+from review_sensei_github.v6_recovery_ledger import (
+    BatchAttemptRecord,
+    BatchDispatchRecord,
+    BatchOutputRecord,
+    BatchPlanRecord,
+    CompletionReceiptRecord,
+    MaintainerStateRecord,
+    NonSubmissionProofRecord,
+    OwnerMarkerRecord,
+    UnresolvedResultRecord,
+    WriteIntentRecord,
+)
+from review_sensei_github.v6_workspace_projection import (
+    PROJECTION_SQLITE_FILENAME,
+    V6LocalProjectionIndex,
+    backup_projection_sqlite,
+    inspect_v6_workspace_offline,
+    open_restored_projection_readonly,
+    project_v6_pilot_outcome,
+    project_v6_pr_ledger,
+    reconstruct_v6_workspace_from_pr_evidence,
+)
+
+from review_sensei.workspace_checkpoint import (
+    WorkspaceContractError,
+    export_read_only_bundle,
+    verify_read_only_export,
+)
+
+REPO = "malsabbagh/notes-demo"
+REPO_ID = 4242
+PR_NUM = 7
+HEAD_1 = "a" * 40
+HEAD_2 = "b" * 40
+BASE_SHA = "1" * 40
+OP_ID = f"v6:{REPO_ID}:{PR_NUM}:{HEAD_1}:review"
+PAYLOAD_SHA = "d" * 64
+PLAN_SHA = "c" * 64
+POLICY_SHA = "e" * 64
+NOW_ISO = "2026-12-25T21:00:00Z"
+_MANAGER_124_ENV = os.environ.get("SENSEI_MANAGER_124_CHECKOUT")
+MANAGER_124_WORKTREE = Path(_MANAGER_124_ENV) if _MANAGER_124_ENV else None
+
+
+SLOT_KEY = f"v6-pr:github.com:1234:{REPO_ID}:{PR_NUM}:1"
+
+
+def _owner() -> OwnerMarkerRecord:
+    return OwnerMarkerRecord(
+        record_id="own-001",
+        slot_key=SLOT_KEY,
+        generation=1,
+        lease_epoch=1,
+        reservation_id="lease-001",
+        operation_id=OP_ID,
+        run_id="9001",
+        run_attempt=1,
+        pr_head_sha=HEAD_1,
+        workflow_sha="f" * 40,
+        acquired_at=NOW_ISO,
+        expires_at="2026-12-25T22:00:00Z",
+        coordinator_attestation_mac="9" * 64,
+    )
+
+
+def _plan() -> BatchPlanRecord:
+    return BatchPlanRecord(
+        record_id="plan-001",
+        operation_id=OP_ID,
+        base_sha=BASE_SHA,
+        merge_base_sha=BASE_SHA,
+        pr_head_sha=HEAD_1,
+        inventory_sha256="2" * 64,
+        policy_digest=POLICY_SHA,
+        configuration_digest="3" * 64,
+        max_provider_calls=8,
+        batches=(
+            {"batch_id": "b1", "primary_hunk_ids": ["hunk-b1-1"]},
+            {"batch_id": "b2", "primary_hunk_ids": ["hunk-b2-1"]},
+        ),
+    )
+
+
+def _completed_batch_records(batch_id: str, calls: int = 1) -> list:
+    return [
+        BatchDispatchRecord(
+            record_id=f"disp-{batch_id}",
+            operation_id=OP_ID,
+            batch_id=batch_id,
+            attempt=1,
+            plan_sha256=PLAN_SHA,
+            prompt_sha256="4" * 64,
+            generation=1,
+        ),
+        BatchOutputRecord(
+            record_id=f"out-{batch_id}",
+            operation_id=OP_ID,
+            batch_id=batch_id,
+            plan_sha256=PLAN_SHA,
+            hunk_ids_reviewed=(f"hunk-{batch_id}-1",),
+            findings=(),
+            summary=f"completed {batch_id}",
+            provider="fixture",
+            model="fixture-model",
+            attempt=1,
+            provider_calls=calls,
+        ),
+    ]
+
+
+class _FakePilotOutcome:
+    def __init__(self, status: str = "completed") -> None:
+        self.status = status
+        self.resolved_thread_ids = ("PRRT_thread_1",)
+
+    def to_dict(self) -> dict:
+        return {
+            "protocol": "v6",
+            "status": self.status,
+            "receipt_record_id": "rcpt-pilot-1",
+            "github_effect_id": 77001,
+            "check_run_id": 88001,
+            "check_conclusion": "success",
+            "approval_review_id": 99001,
+            "reconciled_from_existing_effect": True,
+            "reconciled_after_lost_write": True,
+            "model_calls_started": 0,
+            "operation_model_calls_total": 1,
+        }
+
+
+class V6WorkspaceProjectionTests(unittest.TestCase):
+    def test_ephemeral_disk_loss_rebuilds_from_pr_ledger_with_zero_duplicate_calls(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_root = Path(tmp) / "ephemeral-ws"
+            records = [
+                _owner(),
+                _plan(),
+                *_completed_batch_records("b1", calls=1),
+                *_completed_batch_records("b2", calls=1),
+                WriteIntentRecord(
+                    record_id="intent-001",
+                    operation_id=OP_ID,
+                    writer_epoch=1,
+                    pr_head_sha=HEAD_1,
+                    effect_kind="pr_review_publish",
+                    payload_sha256=PAYLOAD_SHA,
+                    target_digest="5" * 64,
+                ),
+                CompletionReceiptRecord(
+                    record_id="rcpt-001",
+                    operation_id=OP_ID,
+                    writer_epoch=1,
+                    github_effect_id=55501,
+                    payload_sha256=PAYLOAD_SHA,
+                    completed_at=NOW_ISO,
+                ),
+            ]
+            first = project_v6_pr_ledger(
+                ws_root,
+                repository=REPO,
+                pull_request=PR_NUM,
+                operation_id=OP_ID,
+                projected_head_sha=HEAD_1,
+                base_sha=BASE_SHA,
+                policy_digest=POLICY_SHA,
+                ledger_records=records,
+                check_run_id=66601,
+                check_conclusion="success",
+                approval_review_id=77701,
+                resolved_thread_ids=("PRRT_1",),
+                expected_payload_sha256=PAYLOAD_SHA,
+                recorded_at=NOW_ISO,
+            )
+            self.assertEqual(
+                first["manifest"]["authority_mode"], "projected_from_remote"
+            )
+            self.assertEqual(first["export_payload"]["total_batch_model_calls"], 2)
+            self.assertEqual(first["export_payload"]["github_effect_id"], 55501)
+            self.assertEqual(first["export_payload"]["check_run_id"], 66601)
+            self.assertEqual(first["export_payload"]["approval_review_id"], 77701)
+
+            # Simulate complete ephemeral disk loss (drop local workspace + SQLite sidecar).
+            shutil.rmtree(ws_root)
+            self.assertFalse(ws_root.exists())
+
+            rebuilt = reconstruct_v6_workspace_from_pr_evidence(
+                ws_root,
+                repository=REPO,
+                pull_request=PR_NUM,
+                operation_id=OP_ID,
+                projected_head_sha=HEAD_1,
+                base_sha=BASE_SHA,
+                policy_digest=POLICY_SHA,
+                ledger_records=records,
+                check_run_id=66601,
+                check_conclusion="success",
+                approval_review_id=77701,
+                resolved_thread_ids=("PRRT_1",),
+                expected_payload_sha256=PAYLOAD_SHA,
+                recorded_at=NOW_ISO,
+            )
+            self.assertEqual(rebuilt["export_payload"]["github_effect_id"], 55501)
+            self.assertEqual(rebuilt["export_payload"]["receipt_record_id"], "rcpt-001")
+            self.assertEqual(rebuilt["export_payload"]["total_batch_model_calls"], 2)
+            self.assertEqual(rebuilt["export_payload"]["next_safe_action"], "replay")
+            # Local SQLite explicitly declares itself non-authoritative.
+            idx = V6LocalProjectionIndex(
+                Path(rebuilt["sqlite_projection_path"]), read_only=True
+            )
+            snap = idx.snapshot()
+            self.assertEqual(snap["meta"]["authority"], "non_authoritative_projection")
+            self.assertEqual(snap["meta"]["writer_authority"], "false")
+            self.assertEqual(len(snap["batches"]), 2)
+            self.assertTrue(all(b["reusable"] == 1 for b in snap["batches"]))
+
+    def test_lost_ack_reconciles_exact_effect_and_ambiguous_intent_holds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            intent_only = [
+                _owner(),
+                WriteIntentRecord(
+                    record_id="intent-lost-ack",
+                    operation_id=OP_ID,
+                    writer_epoch=1,
+                    pr_head_sha=HEAD_1,
+                    effect_kind="pr_review_publish",
+                    payload_sha256=PAYLOAD_SHA,
+                    target_digest="5" * 64,
+                ),
+            ]
+            # Ambiguous write (no receipt, no matching readback) MUST hold.
+            held = project_v6_pr_ledger(
+                base / "ws-held",
+                repository=REPO,
+                pull_request=PR_NUM,
+                operation_id=OP_ID,
+                projected_head_sha=HEAD_1,
+                ledger_records=intent_only,
+                readback_effect=None,
+                recorded_at=NOW_ISO,
+            )
+            self.assertEqual(
+                held["export_payload"]["acknowledgment_state"],
+                "dispatched_unacknowledged",
+            )
+            self.assertEqual(held["export_payload"]["effect_certainty"], "unknown")
+            self.assertEqual(held["export_payload"]["next_safe_action"], "hold")
+            self.assertEqual(
+                held["manifest"]["writer_eligibility"], "held_requires_reconcile"
+            )
+
+            # Lost ack with confirmed exact-head native App readback reconciles once.
+            reconciled = project_v6_pr_ledger(
+                base / "ws-reconciled",
+                repository=REPO,
+                pull_request=PR_NUM,
+                operation_id=OP_ID,
+                projected_head_sha=HEAD_1,
+                ledger_records=intent_only,
+                readback_effect={
+                    "operation_id": OP_ID,
+                    "head_sha": HEAD_1,
+                    "payload_sha256": PAYLOAD_SHA,
+                    "github_effect_id": 91001,
+                    "check_run_id": 92001,
+                    "approval_review_id": 93001,
+                },
+                recorded_at=NOW_ISO,
+            )
+            self.assertTrue(reconciled["export_payload"]["reconciled_after_lost_write"])
+            self.assertEqual(reconciled["export_payload"]["github_effect_id"], 91001)
+            self.assertEqual(reconciled["export_payload"]["check_run_id"], 92001)
+            self.assertEqual(
+                reconciled["export_payload"]["acknowledgment_state"], "acknowledged"
+            )
+            self.assertEqual(reconciled["export_payload"]["next_safe_action"], "replay")
+
+            # Affirmative non-submission proof classifies as not_sent (not ambiguous).
+            non_sub = project_v6_pr_ledger(
+                base / "ws-nonsub",
+                repository=REPO,
+                pull_request=PR_NUM,
+                operation_id=OP_ID,
+                projected_head_sha=HEAD_1,
+                ledger_records=[
+                    *intent_only,
+                    NonSubmissionProofRecord(
+                        record_id="nonsub-1",
+                        slot_key=SLOT_KEY,
+                        generation=1,
+                        operation_id=OP_ID,
+                        pr_head_sha=HEAD_1,
+                        proof_kind="pre_dispatch_terminal_abort",
+                        payload_sha256=PAYLOAD_SHA,
+                        recorded_at=NOW_ISO,
+                    ),
+                ],
+                recorded_at=NOW_ISO,
+            )
+            self.assertEqual(non_sub["export_payload"]["effect_certainty"], "not_sent")
+            self.assertEqual(
+                non_sub["export_payload"]["acknowledgment_state"], "not_sent"
+            )
+
+    def test_sibling_finding_isolation_and_head_policy_scoping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_root = Path(tmp) / "ws"
+            shared_fp = "abcd1234abcd1234"
+            records = [
+                _owner(),
+                UnresolvedResultRecord(
+                    record_id="res-001",
+                    operation_id=OP_ID,
+                    pr_head_sha=HEAD_1,
+                    payload_sha256=PAYLOAD_SHA,
+                    findings_payload=(
+                        {
+                            "finding_instance_id": "inst-A",
+                            "fingerprint": shared_fp,
+                            "path": "app.py",
+                            "line": 10,
+                            "thread_id": "PRRT_A",
+                        },
+                        {
+                            "finding_instance_id": "inst-B",
+                            "fingerprint": shared_fp,
+                            "path": "app.py",
+                            "line": 42,
+                            "thread_id": "PRRT_B",
+                        },
+                    ),
+                    required_evidence_digests=(),
+                ),
+                MaintainerStateRecord(
+                    record_id="ms-001",
+                    operation_id=OP_ID,
+                    pr_head_sha=HEAD_1,
+                    dispositions=(
+                        {
+                            "fingerprint": shared_fp,
+                            "finding_reference": "inst-A",
+                            "action": "dismiss",
+                            "reason": "verified safe at line 10",
+                            "actor": "maintainer",
+                            "head_sha": HEAD_1,
+                            "policy_digest": POLICY_SHA,
+                            "recorded_at": NOW_ISO,
+                        },
+                    ),
+                ),
+            ]
+            proj = project_v6_pr_ledger(
+                ws_root,
+                repository=REPO,
+                pull_request=PR_NUM,
+                operation_id=OP_ID,
+                projected_head_sha=HEAD_1,
+                policy_digest=POLICY_SHA,
+                ledger_records=records,
+                recorded_at=NOW_ISO,
+            )
+            by_id = {
+                f["finding_instance_id"]: f
+                for f in proj["export_payload"]["finding_instances"]
+            }
+            # Resolving/dismissing sibling A must NOT clear sibling B (#557).
+            self.assertEqual(by_id["inst-A"]["status"], "disposed")
+            self.assertEqual(by_id["inst-A"]["disposition"], "dismiss")
+            self.assertEqual(by_id["inst-B"]["status"], "open")
+            self.assertIsNone(by_id["inst-B"]["disposition"])
+
+            # Subsequent head: prior authorization & approval are stale/superseded.
+            stale = project_v6_pr_ledger(
+                ws_root,
+                repository=REPO,
+                pull_request=PR_NUM,
+                operation_id=OP_ID,
+                projected_head_sha=HEAD_1,
+                current_head_sha=HEAD_2,
+                policy_digest=POLICY_SHA,
+                ledger_records=records,
+                recorded_at=NOW_ISO,
+            )
+            self.assertEqual(
+                stale["export_payload"]["acknowledgment_state"], "superseded"
+            )
+            self.assertFalse(stale["export_payload"]["current_approval_valid"])
+            self.assertFalse(
+                stale["export_payload"]["authorizations"][0]["active_for_head"]
+            )
+
+    def test_negative_controls_forbidden_backends_digest_conflict_and_offline(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # Forbidden Actions cache backend.
+            for forbidden in (
+                "actions_cache",
+                "shared_network_sqlite",
+                "ephemeral_tmp",
+            ):
+                with self.assertRaises(WorkspaceContractError) as exc:
+                    project_v6_pr_ledger(
+                        base / f"ws-{forbidden}",
+                        repository=REPO,
+                        pull_request=PR_NUM,
+                        operation_id=OP_ID,
+                        projected_head_sha=HEAD_1,
+                        ledger_records=[],
+                        storage_backend={
+                            "kind": forbidden,
+                            "durable_across_job_loss": False,
+                            "single_writer_fenced": False,
+                            "authoritative_eligible": True,
+                        },
+                    )
+                self.assertEqual(exc.exception.code, "unsupported_storage_backend")
+
+            # Wrong receipt digest holds.
+            bad_digest = project_v6_pr_ledger(
+                base / "ws-digest",
+                repository=REPO,
+                pull_request=PR_NUM,
+                operation_id=OP_ID,
+                projected_head_sha=HEAD_1,
+                expected_payload_sha256="1" * 64,
+                ledger_records=[
+                    CompletionReceiptRecord(
+                        record_id="rcpt-bad",
+                        operation_id=OP_ID,
+                        writer_epoch=1,
+                        github_effect_id=123,
+                        payload_sha256="2" * 64,
+                        completed_at=NOW_ISO,
+                    )
+                ],
+                recorded_at=NOW_ISO,
+            )
+            self.assertEqual(bad_digest["export_payload"]["next_safe_action"], "hold")
+            self.assertFalse(bad_digest["export_payload"]["current_approval_valid"])
+
+            # Concurrent writer / missing PR evidence hold.
+            conflict = project_v6_pr_ledger(
+                base / "ws-conflict",
+                repository=REPO,
+                pull_request=PR_NUM,
+                operation_id=OP_ID,
+                projected_head_sha=HEAD_1,
+                ledger_records=[],
+                has_active_writer_conflict=True,
+                recorded_at=NOW_ISO,
+            )
+            self.assertEqual(conflict["export_payload"]["next_safe_action"], "hold")
+
+            missing = project_v6_pr_ledger(
+                base / "ws-missing",
+                repository=REPO,
+                pull_request=PR_NUM,
+                operation_id=OP_ID,
+                projected_head_sha=HEAD_1,
+                ledger_records=[
+                    BatchAttemptRecord(
+                        record_id="att-1",
+                        operation_id=OP_ID,
+                        batch_id="b1",
+                        attempt=1,
+                        plan_sha256=PLAN_SHA,
+                        status="incomplete",
+                        provider_calls=1,
+                        diagnostic="interrupted",
+                    )
+                ],
+                missing_pr_evidence=("result_manifest",),
+                recorded_at=NOW_ISO,
+            )
+            self.assertEqual(missing["export_payload"]["next_safe_action"], "hold")
+
+            # Offline inspection shows last-seen age, never authoritative approval.
+            offline = inspect_v6_workspace_offline(
+                base / "ws-digest",
+                bad_digest["run_namespace"],
+                now=datetime(2026, 12, 25, 21, 10, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(offline["freshness_mode"], "last_seen_export")
+            self.assertEqual(offline["last_seen_age_seconds"], 600.0)
+            self.assertFalse(offline["authoritative_approval"])
+            self.assertEqual(offline["next_safe_action"], "hold")
+
+    def test_sqlite_projection_quiescent_backup_wal_refusal_and_portable_export(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ws_root = base / "ws"
+            proj = project_v6_pr_ledger(
+                ws_root,
+                repository=REPO,
+                pull_request=PR_NUM,
+                operation_id=OP_ID,
+                projected_head_sha=HEAD_1,
+                ledger_records=[_owner(), *_completed_batch_records("b1", calls=1)],
+                recorded_at=NOW_ISO,
+            )
+            src_db = Path(proj["sqlite_projection_path"])
+            backup_db = base / "backup" / PROJECTION_SQLITE_FILENAME
+            res = backup_projection_sqlite(src_db, backup_db)
+            self.assertTrue(res["quiescent"])
+            self.assertEqual(res["authority_mode"], "read_only_replica")
+            self.assertEqual(res["writer_eligibility"], "inspect_only")
+
+            restored = open_restored_projection_readonly(backup_db)
+            self.assertEqual(restored["authority_mode"], "read_only_replica")
+            self.assertFalse(restored["read_only_copy_resumable"])
+
+            # Live WAL sidecar must be refused for backup/restore.
+            wal = Path(f"{src_db}-wal")
+            wal.write_bytes(b"live-wal")
+            with self.assertRaises(WorkspaceContractError) as exc:
+                backup_projection_sqlite(src_db, base / "backup2.sqlite")
+            self.assertEqual(exc.exception.code, "unsafe_workspace_path")
+            wal.unlink()
+
+            # Read-only portable export excludes SQLite sidecars and verifies cleanly.
+            bundle = base / "portable"
+            export_read_only_bundle(
+                ws_root, proj["run_namespace"], bundle, exported_at=NOW_ISO
+            )
+            verified = verify_read_only_export(bundle)
+            self.assertTrue(verified["verified"])
+            self.assertFalse(verified["authoritative_writer_eligible"])
+
+            # GitHub CLI workspace subcommand works offline.
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = gh_cli_main(
+                    ["workspace", "verify-export", "--bundle-dir", str(bundle)]
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue(json.loads(buf.getvalue())["verified"])
+
+    def test_pilot_outcome_projection_and_manager_124_compatibility(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_root = Path(tmp) / "ws"
+            proj = project_v6_pilot_outcome(
+                ws_root,
+                repository=REPO,
+                pull_request=PR_NUM,
+                operation_id=OP_ID,
+                head_sha=HEAD_1,
+                base_sha=BASE_SHA,
+                outcome=_FakePilotOutcome("completed"),
+                workspace_id="ws-hosted-cross-001",
+                recorded_at=NOW_ISO,
+            )
+            self.assertEqual(proj["checkpoint"]["acknowledgment_state"], "acknowledged")
+            if MANAGER_124_WORKTREE is not None and MANAGER_124_WORKTREE.exists():
+                sys.path.insert(0, str(MANAGER_124_WORKTREE))
+                try:
+                    from manager_sensei import workspace_contract as mc  # type: ignore[import-not-found]
+                finally:
+                    sys.path.remove(str(MANAGER_124_WORKTREE))
+                derived = mc.rebuild_derived_status(ws_root, verify_artifacts=True)
+                self.assertEqual(derived["issues"], [])
+                self.assertEqual(
+                    derived["products"]["review-sensei"]["presence"], "present"
+                )
+
+    def test_run_v6_pilot_sensei_dir_projection_and_disk_wipe_replay(self) -> None:
+        from unittest.mock import patch
+
+        from review_sensei_github.v6_pilot_runner import (
+            V6PilotRunConfig,
+            V6PilotRunner,
+            V6PilotRunOutcome,
+            run_v6_pilot,
+        )
+        from review_sensei_github.v6_recovery_engine import RecoveryCompleted
+
+        from review_sensei.workspace_checkpoint import (
+            WORKSPACE_ROOT_FILENAME,
+            inspect_workspace_run,
+            rebuild_derived_status,
+        )
+
+        receipt = CompletionReceiptRecord(
+            record_id="rcpt-e2e-1",
+            operation_id=OP_ID,
+            writer_epoch=1,
+            github_effect_id=77111,
+            payload_sha256=PAYLOAD_SHA,
+            completed_at=NOW_ISO,
+        )
+        outcome = V6PilotRunOutcome(
+            status="completed",
+            slot_key=SLOT_KEY,
+            coordinator_state="completed",
+            generation=1,
+            lease_epoch=1,
+            recovery_outcome=RecoveryCompleted(
+                operation_id=OP_ID,
+                pr_head_sha=HEAD_1,
+                receipt=receipt,
+                github_effect_id=77111,
+                reconciled_from_existing_effect=True,
+                used_pr_resident_result=True,
+                reconciled_after_lost_write=True,
+                model_calls_started=0,
+                operation_model_calls_total=1,
+            ),
+            model_calls_started=0,
+            operation_model_calls_total=1,
+            check_run_id=88111,
+            check_conclusion="success",
+            approval_review_id=99111,
+            resolved_thread_ids=("PRRT_e2e_1",),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_root = Path(tmp) / "ws"
+            owner, repo_name = REPO.split("/", 1)
+            cfg = V6PilotRunConfig(
+                owner=owner,
+                repo=repo_name,
+                repository_id=REPO_ID,
+                pull_request=PR_NUM,
+                head_sha=HEAD_1,
+                operation_id=OP_ID,
+                base_sha=BASE_SHA,
+                sensei_dir=ws_root,
+                workspace_id="ws-pilot-e2e-001",
+                story_id="S1",
+            )
+            with patch.object(V6PilotRunner, "run", return_value=outcome):
+                first = run_v6_pilot(
+                    cfg,
+                    coordinator=object(),  # type: ignore[arg-type]
+                    workflow_token_transport=object(),  # type: ignore[arg-type]
+                )
+            self.assertEqual(first.status, "completed")
+            self.assertEqual(first.model_calls_started, 0)
+            self.assertTrue((ws_root / WORKSPACE_ROOT_FILENAME).is_file())
+            derived1 = rebuild_derived_status(ws_root, verify_artifacts=True)
+            self.assertEqual(derived1["issues"], [])
+            ns = derived1["products"]["review-sensei"]["runs"][0]["run_namespace"]
+            info1 = inspect_workspace_run(ws_root, ns)
+            self.assertEqual(info1["authority_mode"], "projected_from_remote")
+            self.assertEqual(info1["latest_acknowledgment_state"], "acknowledged")
+            self.assertFalse(info1["authoritative_approval"])
+
+            # Simulate ephemeral disk loss and replay twice: zero duplicate effects/calls.
+            shutil.rmtree(ws_root)
+            with patch.object(V6PilotRunner, "run", return_value=outcome):
+                second = run_v6_pilot(
+                    cfg,
+                    coordinator=object(),  # type: ignore[arg-type]
+                    workflow_token_transport=object(),  # type: ignore[arg-type]
+                )
+                third = run_v6_pilot(
+                    cfg,
+                    coordinator=object(),  # type: ignore[arg-type]
+                    workflow_token_transport=object(),  # type: ignore[arg-type]
+                )
+            self.assertEqual(second.model_calls_started, 0)
+            self.assertEqual(third.model_calls_started, 0)
+            derived2 = rebuild_derived_status(ws_root, verify_artifacts=True)
+            self.assertEqual(derived2["issues"], [])
+            self.assertEqual(len(derived2["timeline"]), 2)
+            # Confirm exact native receipt & effect IDs survive in exported artifact.
+            run_dir = ws_root / "review-sensei" / "v1" / "runs" / ns
+            blobs = list((run_dir / "artifacts" / "sha256").iterdir())
+            self.assertEqual(len(blobs), 1)
+            payload = json.loads(blobs[0].read_text(encoding="utf-8"))
+            self.assertEqual(payload["receipt_record_id"], "rcpt-e2e-1")
+            self.assertEqual(payload["github_effect_id"], 77111)
+            self.assertEqual(payload["check_run_id"], 88111)
+            self.assertEqual(payload["approval_review_id"], 99111)
+            self.assertEqual(payload["resolved_thread_ids"], ["PRRT_e2e_1"])
+            self.assertTrue(payload["reconciled_after_lost_write"])
+            self.assertEqual(payload["operation_model_calls_total"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

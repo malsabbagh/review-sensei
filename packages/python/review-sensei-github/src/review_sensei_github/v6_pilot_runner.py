@@ -631,6 +631,10 @@ class V6PilotRunConfig:
     delivery_integrity_qa_receipts: Sequence[Mapping[str, Any]] = ()
     delivery_integrity_pstack_receipts: Sequence[Mapping[str, Any]] = ()
     delivery_integrity_include_working_tree: bool = False
+    sensei_dir: Path | None = None
+    workspace_id: str | None = None
+    correlation_id: str | None = None
+    story_id: str | None = None
 
 
 def _historical_remaining_dispositions(
@@ -4497,6 +4501,29 @@ def run_v6_pilot(
                         operation_model_calls_total=operation_total,
                     )
                     outcome.write(config.outcome_path)
+    if config.sensei_dir is not None or "SENSEI_DIR" in os.environ:
+        from review_sensei.workspace_checkpoint import resolve_sensei_root
+
+        from .v6_workspace_projection import project_v6_pilot_outcome
+
+        resolved_ws = resolve_sensei_root(
+            cli_sensei_dir=config.sensei_dir,
+            env=os.environ,
+            check_filesystem=True,
+        )
+        if resolved_ws["configured"] and resolved_ws["root"] is not None:
+            project_v6_pilot_outcome(
+                resolved_ws["root"],
+                repository=f"{config.owner}/{config.repo}",
+                pull_request=config.pull_request,
+                operation_id=config.operation_id,
+                head_sha=config.head_sha,
+                base_sha=config.base_sha,
+                outcome=outcome,
+                workspace_id=config.workspace_id,
+                correlation_id=config.correlation_id,
+                story_id=config.story_id,
+            )
     return outcome
 
 
@@ -4567,6 +4594,10 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         action="store_true",
         default=False,
     )
+    parser.add_argument("--sensei-dir", action="append", default=None)
+    parser.add_argument("--workspace-id", default=None)
+    parser.add_argument("--correlation-id", default=None)
+    parser.add_argument("--story-id", default=None)
     options = parser.parse_args(list(argv))
 
     event_path = options.workflow_event_path
@@ -4921,6 +4952,18 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
             flag="--delivery-integrity-pstack-receipts",
         )
 
+    resolved_sensei_dir: Path | None = None
+    if options.sensei_dir is not None or "SENSEI_DIR" in os.environ:
+        from review_sensei.workspace_checkpoint import resolve_sensei_root
+
+        ws_resolution = resolve_sensei_root(
+            explicit_roots=options.sensei_dir,
+            env=os.environ,
+            check_filesystem=True,
+        )
+        if ws_resolution["configured"] and ws_resolution["root"] is not None:
+            resolved_sensei_dir = Path(ws_resolution["root"])
+
     config = V6PilotRunConfig(
         owner=owner,
         repo=repo,
@@ -4961,6 +5004,10 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         delivery_integrity_qa_receipts=di_qa_receipts,
         delivery_integrity_pstack_receipts=di_pstack_receipts,
         delivery_integrity_include_working_tree=options.delivery_integrity_include_working_tree,
+        sensei_dir=resolved_sensei_dir,
+        workspace_id=options.workspace_id,
+        correlation_id=options.correlation_id,
+        story_id=options.story_id,
     )
     if operation is not None:
         config = replace(
