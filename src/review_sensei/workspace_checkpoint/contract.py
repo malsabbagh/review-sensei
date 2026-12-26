@@ -34,9 +34,9 @@ from ..sanitization import sanitize_text
 CONTRACT_VERSION = "1.0.0"
 WORKSPACE_LAYOUT_VERSION = 1
 
-MANAGER_124_COMMIT_PIN = "bf93672"
+MANAGER_124_COMMIT_PIN = "fd744603f5bd33a908d6cb90d45bb6ed5587f274"
 MANAGER_124_FIXTURE_MANIFEST_SHA256 = (
-    "584dc8d27c5d8ce72bed08627381fc5aaebee57e47be092ccd1ebe33d7e5f075"
+    "5af54ac7cc1795439a9379892eb1add813ba78fc6784bcf37a017dd4b5ebb3dd"
 )
 
 SCHEMA_ROOT = "sensei.workspace.root/1.0"
