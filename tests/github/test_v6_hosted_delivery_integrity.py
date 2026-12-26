@@ -359,14 +359,14 @@ class V6HostedDeliveryIntegrityTests(unittest.TestCase):
                 app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
                 clock=lambda: now,
                 sleeper=lambda _s: None,
-                broker_fence_verifier=lambda _proof: {
+                broker_fence_verifier=lambda proof: {
                     "repository_id": REPO_ID,
                     "pull_request": PR_NUMBER,
                     "pr_head_sha": head_sha,
                     "pr_state": "open",
                     "active_writer_epoch": coord_store.lease_epoch,
-                    "active_run_id": 7001,
-                    "active_run_attempt": 1,
+                    "active_run_id": proof.run_id,
+                    "active_run_attempt": proof.run_attempt,
                     "run_status": "in_progress",
                     "verified_by_broker": True,
                 },
@@ -665,14 +665,14 @@ class V6HostedDeliveryIntegrityTests(unittest.TestCase):
                 app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
                 clock=lambda: now,
                 sleeper=lambda _s: None,
-                broker_fence_verifier=lambda _proof: {
+                broker_fence_verifier=lambda proof: {
                     "repository_id": REPO_ID,
                     "pull_request": PR_NUMBER,
                     "pr_head_sha": head_sha,
                     "pr_state": "open",
                     "active_writer_epoch": coord_store.lease_epoch,
-                    "active_run_id": 7001,
-                    "active_run_attempt": 1,
+                    "active_run_id": proof.run_id,
+                    "active_run_attempt": proof.run_attempt,
                     "run_status": "in_progress",
                     "verified_by_broker": True,
                 },
@@ -961,6 +961,993 @@ class V6HostedDeliveryIntegrityTests(unittest.TestCase):
             self.assertEqual(
                 ctx.exception.diagnostic, "v6_delivery_integrity_invalid_cli_input"
             )
+
+
+class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
+    """End-to-end hosted workflow path without PR-head checkout (#864)."""
+
+    def _run_api_hosted(
+        self,
+        *,
+        omit_requirement: bool = False,
+        extra_out_of_scope: bool = False,
+        claims: tuple[dict[str, Any], ...] = (),
+        caller_ci_receipts: tuple[dict[str, Any], ...] = (),
+        check_runs: list[dict[str, Any]] | None = None,
+        check_runs_total: int | None = None,
+        live_head_override: str | None = None,
+        changed_files_override: int | None = None,
+        extra_compare_files: int = 0,
+        replay: bool = False,
+    ) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, base_sha, head_sha, diff_text = _make_git_repo(
+                root,
+                extra_out_of_scope=extra_out_of_scope,
+                omit_requirement=omit_requirement,
+            )
+            inv = build_git_diff_tree_inventory(
+                repo, base_sha=base_sha, head_sha=head_sha
+            )
+            policy_root = _auto_approve_config_root(root)
+            policy_sha = hashlib.sha256(
+                (policy_root / ".reviewsensei.yml").read_bytes()
+            ).hexdigest()
+            config_sha = canonical_sha256({"reviews": "auto-approve"})
+            diff_bytes_sha = hashlib.sha256(diff_text.encode("utf-8")).hexdigest()
+            changed_paths = tuple(
+                sorted(
+                    {
+                        entry["new_path"]
+                        for entry in inv["entries"]
+                        if isinstance(entry.get("new_path"), str)
+                    }
+                )
+            )
+            analyzed = analyze_diff(diff_text)
+            batch_hunks = tuple(
+                f"{h.new_path or h.old_path}#h{h.index}" for h in analyzed.hunk_records
+            )
+            batch = V6PlannedBatch(
+                batch_id=f"batch-000-{diff_bytes_sha[:12]}",
+                diff_text=diff_text,
+                diff_sha256=diff_bytes_sha,
+                prompt_bytes=len(diff_text.encode("utf-8")),
+                paths=changed_paths,
+                primary_hunk_ids=batch_hunks,
+                parent_hunk_ids=batch_hunks,
+            )
+            service = _CountingPrimaryService(
+                review_status="complete",
+                changed_paths=changed_paths,
+                hunk_ids=batch_hunks,
+            )
+            file_inventory = [
+                {
+                    "path": p,
+                    "status": "modified",
+                    "hunk_ids": [h for h in batch_hunks if h.startswith(f"{p}#")],
+                }
+                for p in changed_paths
+            ]
+            context = V6FreshAnalysisContext(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                pr_title="Normalize titles",
+                base_sha=base_sha,
+                merge_base_sha=base_sha,
+                head_sha=head_sha,
+                inventory_sha256=canonical_sha256(file_inventory),
+                inventory=tuple(file_inventory),
+                non_text_changes=(),
+                policy_digest=policy_sha,
+                configuration_digest=config_sha,
+                max_provider_calls=8,
+                planned_batches=(batch,),
+                all_expected_hunk_ids=batch_hunks,
+                sub_hunks_by_parent={},
+                combined_diff_sha256=diff_bytes_sha,
+                provider_name="fake",
+                model_name="fake-primary",
+                service=service,
+                repository_id=REPO_ID,
+            )
+            now = 1_764_200_000.0
+            pr = _SimulatedPRSurface(
+                head_sha=head_sha,
+                enable_v6_post_delivery_graphql=True,
+            )
+            pr.base_sha = base_sha
+            pr.native_review_diff = diff_text
+
+            compare_files: list[dict[str, Any]] = []
+            for entry in inv["entries"]:
+                path = entry["new_path"] or entry["old_path"]
+                status_map = {
+                    "A": "added",
+                    "M": "modified",
+                    "D": "removed",
+                    "R": "renamed",
+                    "C": "copied",
+                }
+                item: dict[str, Any] = {
+                    "filename": path,
+                    "status": status_map.get(entry["status"], "modified"),
+                    "sha": entry["new_oid"]
+                    if entry["status"] != "D"
+                    else entry["old_oid"],
+                    "changes": 1 if entry["content_changed"] else 0,
+                    "patch": "@@ -1 +1 @@\n-a\n+b"
+                    if entry["content_changed"]
+                    else None,
+                }
+                if entry["status"] in {"R", "C"} and entry["old_path"]:
+                    item["previous_filename"] = entry["old_path"]
+                compare_files.append(item)
+            for idx in range(extra_compare_files):
+                compare_files.append(
+                    {
+                        "filename": f"extra/file_{idx}.py",
+                        "status": "added",
+                        "sha": f"{idx:040x}",
+                        "changes": 1,
+                        "patch": "@@ -0,0 +1 @@\n+x",
+                    }
+                )
+
+            effective_check_runs = (
+                check_runs
+                if check_runs is not None
+                else [
+                    {
+                        "id": 9001,
+                        "name": "ci-unit",
+                        "head_sha": head_sha,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "app": {"id": 15368, "slug": "github-actions"},
+                    },
+                    {
+                        "id": 9002,
+                        "name": "ReviewSensei",
+                        "head_sha": head_sha,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "app": {"id": APP_ID, "slug": "reviewsensei"},
+                    },
+                ]
+            )
+            effective_total = (
+                check_runs_total
+                if check_runs_total is not None
+                else len(effective_check_runs)
+            )
+            base_handle_wf = pr.handle_wf
+
+            base_tree_sha = _git(repo, "rev-parse", f"{inv['merge_base_sha']}^{{tree}}")
+            base_tree_entries: list[dict[str, str]] = []
+            head_tree_entries: list[dict[str, str]] = []
+            for entry in inv["entries"]:
+                if entry["old_path"] is not None:
+                    base_tree_entries.append(
+                        {
+                            "path": entry["old_path"],
+                            "mode": entry["old_mode"],
+                            "type": "blob",
+                            "sha": entry["old_oid"],
+                        }
+                    )
+                if entry["new_path"] is not None:
+                    head_tree_entries.append(
+                        {
+                            "path": entry["new_path"],
+                            "mode": entry["new_mode"],
+                            "type": "blob",
+                            "sha": entry["new_oid"],
+                        }
+                    )
+
+            def _handle_wf(call: dict[str, Any]) -> tuple[int, dict[str, str], Any]:
+                method = call["method"]
+                path = call["path"]
+                headers = call.get("headers") or {}
+                if (
+                    method == "GET"
+                    and path == f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}"
+                ):
+                    base_status, base_headers, base_body = base_handle_wf(call)
+                    merged = dict(base_body) if isinstance(base_body, dict) else {}
+                    merged["number"] = PR_NUMBER
+                    merged["state"] = "open"
+                    base_obj = dict(merged.get("base") or {})
+                    base_obj["sha"] = base_sha
+                    merged["base"] = base_obj
+                    head_obj = dict(merged.get("head") or {})
+                    head_obj["sha"] = live_head_override or head_sha
+                    merged["head"] = head_obj
+                    merged["changed_files"] = (
+                        changed_files_override
+                        if changed_files_override is not None
+                        else len(inv["entries"])
+                    )
+                    return (base_status, base_headers, merged)
+                if (
+                    method == "GET"
+                    and path
+                    == f"/repos/{OWNER}/{REPO}/git/commits/{inv['merge_base_sha']}"
+                ):
+                    return (
+                        200,
+                        {},
+                        {"sha": inv["merge_base_sha"], "tree": {"sha": base_tree_sha}},
+                    )
+                if (
+                    method == "GET"
+                    and path == f"/repos/{OWNER}/{REPO}/git/commits/{head_sha}"
+                ):
+                    return (
+                        200,
+                        {},
+                        {"sha": head_sha, "tree": {"sha": inv["head_tree_sha"]}},
+                    )
+                if (
+                    method == "GET"
+                    and path
+                    == f"/repos/{OWNER}/{REPO}/git/trees/{base_tree_sha}?recursive=1"
+                ):
+                    return (
+                        200,
+                        {},
+                        {
+                            "sha": base_tree_sha,
+                            "truncated": False,
+                            "tree": base_tree_entries,
+                        },
+                    )
+                if (
+                    method == "GET"
+                    and path
+                    == f"/repos/{OWNER}/{REPO}/git/trees/{inv['head_tree_sha']}?recursive=1"
+                ):
+                    return (
+                        200,
+                        {},
+                        {
+                            "sha": inv["head_tree_sha"],
+                            "truncated": False,
+                            "tree": head_tree_entries,
+                        },
+                    )
+                if (
+                    method == "GET"
+                    and path == f"/repos/{OWNER}/{REPO}/compare/{base_sha}...{head_sha}"
+                ):
+                    accept = headers.get("Accept", "")
+                    if "diff" in accept:
+                        return (200, {}, diff_text)
+                    return (
+                        200,
+                        {},
+                        {
+                            "merge_base_commit": {"sha": inv["merge_base_sha"]},
+                            "files": compare_files,
+                        },
+                    )
+                if method == "GET" and path.startswith(
+                    f"/repos/{OWNER}/{REPO}/commits/{head_sha}/check-runs"
+                ):
+                    if check_runs_total is not None:
+                        return (
+                            200,
+                            {},
+                            {
+                                "total_count": effective_total,
+                                "check_runs": effective_check_runs,
+                            },
+                        )
+                    base_status, base_headers, base_body = base_handle_wf(call)
+                    published_runs = (
+                        list(base_body.get("check_runs", []))
+                        if isinstance(base_body, dict)
+                        else []
+                    )
+                    seen_ids = {
+                        r.get("id")
+                        for r in published_runs
+                        if isinstance(r, dict) and r.get("id") is not None
+                    }
+                    combined = list(published_runs) + [
+                        r for r in effective_check_runs if r.get("id") not in seen_ids
+                    ]
+                    return (
+                        base_status,
+                        base_headers,
+                        {
+                            "total_count": len(combined),
+                            "check_runs": combined,
+                        },
+                    )
+                return base_handle_wf(call)
+
+            coord_store = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr)
+            coord_store.live_head_sha = head_sha
+            coord_client = V6CoordinatorClient(
+                base_url="https://coordinator.invalid",
+                oidc_token_provider=lambda: "oidc-jwt-token",
+                opener=coord_store.opener,
+                clock=lambda: now,
+            )
+            runner = V6PilotRunner(
+                coordinator=coord_client,
+                workflow_token_transport=_ScriptedTransport(_handle_wf),
+                app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
+                clock=lambda: now,
+                sleeper=lambda _s: None,
+                broker_fence_verifier=lambda proof: {
+                    "repository_id": REPO_ID,
+                    "pull_request": PR_NUMBER,
+                    "pr_head_sha": head_sha,
+                    "pr_state": "open",
+                    "active_writer_epoch": coord_store.lease_epoch,
+                    "active_run_id": proof.run_id,
+                    "active_run_attempt": proof.run_attempt,
+                    "run_status": "in_progress",
+                    "verified_by_broker": True,
+                },
+            )
+            op_id = f"v6:{REPO_ID}:{PR_NUMBER}:{head_sha[:12]}:pr_review_publish"
+            run_cfg = V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=head_sha,
+                operation_id=op_id,
+                capabilities=("review_publish", "check_publish", "thread_resolve"),
+                run_id=7001,
+                run_attempt=1,
+                workflow_sha=WORKFLOW_SHA,
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+                analyze_fresh_pr=True,
+                require_published_verdict=True,
+                base_sha=base_sha,
+                workflow_operation=WorkflowOperation(
+                    head_sha=head_sha,
+                    operation="review",
+                    verify=lambda: None,
+                    base_sha=base_sha,
+                    review_author={"login": "alice", "id": 9001, "type": "User"},
+                ),
+                policy_root=policy_root,
+                policy_digest=policy_sha,
+                configuration_digest=config_sha,
+                fresh_analysis_context_loader=lambda: context,
+                delivery_integrity_contract=_contract(inv),
+                delivery_integrity_repo_path=None,
+                delivery_integrity_use_github_api=True,
+                delivery_integrity_claims=claims,
+                delivery_integrity_ci_receipts=caller_ci_receipts,
+            )
+            outcome = runner.run(run_cfg)
+            reviews_after_first = len(pr.reviews)
+            checks_after_first = len(pr.check_runs)
+            calls_after_first = service.calls
+            replay_outcome = None
+            if replay:
+                replay_cfg = V6PilotRunConfig(
+                    **{
+                        **run_cfg.__dict__,
+                        "run_id": 7002,
+                    }
+                )
+                replay_outcome = runner.run(replay_cfg)
+            return {
+                "outcome": outcome,
+                "replay_outcome": replay_outcome,
+                "pr": pr,
+                "head_sha": head_sha,
+                "reviews_after_first": reviews_after_first,
+                "checks_after_first": checks_after_first,
+                "calls_after_first": calls_after_first,
+                "total_calls": service.calls,
+            }
+
+    def test_api_clean_candidate_approves_and_replays_without_duplicates(self) -> None:
+        res = self._run_api_hosted(replay=True)
+        outcome = res["outcome"]
+        self.assertEqual(outcome.status, "completed")
+        self.assertIsNotNone(outcome.delivery_integrity)
+        self.assertEqual(outcome.delivery_integrity["verdict"], "supported")
+        self.assertTrue(outcome.delivery_integrity["approval_eligible"])
+        self.assertEqual(outcome.check_conclusion, "success")
+        self.assertTrue(any(r["state"] == "APPROVED" for r in res["pr"].reviews))
+        self.assertEqual(len(res["pr"].reviews), res["reviews_after_first"])
+        self.assertEqual(len(res["pr"].check_runs), res["checks_after_first"])
+        self.assertEqual(res["total_calls"], res["calls_after_first"])
+        self.assertEqual(res["replay_outcome"].status, "completed")
+        self.assertIsInstance(res["replay_outcome"].recovery_outcome, RecoveryCompleted)
+        self.assertTrue(
+            res["replay_outcome"].recovery_outcome.reconciled_from_existing_effect
+        )
+
+    def test_api_missing_requirement_blocks(self) -> None:
+        res = self._run_api_hosted(omit_requirement=True)
+        self.assertEqual(res["outcome"].status, "completed")
+        self.assertEqual(
+            res["outcome"].delivery_integrity["verdict"], "changes_requested"
+        )
+        self.assertFalse(res["outcome"].delivery_integrity["approval_eligible"])
+        self.assertEqual(res["pr"].reviews[0]["state"], "CHANGES_REQUESTED")
+        self.assertIn(r"Delivery integrity \[missing\]", res["pr"].reviews[0]["body"])
+
+    def test_api_benign_out_of_scope_file_blocks(self) -> None:
+        res = self._run_api_hosted(extra_out_of_scope=True)
+        self.assertEqual(res["outcome"].status, "completed")
+        self.assertEqual(
+            res["outcome"].delivery_integrity["verdict"], "changes_requested"
+        )
+        self.assertFalse(res["outcome"].delivery_integrity["approval_eligible"])
+        self.assertEqual(res["pr"].reviews[0]["state"], "CHANGES_REQUESTED")
+
+    def test_api_contradicted_claim_blocks(self) -> None:
+        res = self._run_api_hosted(
+            omit_requirement=True,
+            claims=(
+                {
+                    "claim_id": "CLM-1",
+                    "kind": "requirement",
+                    "requirement_id": "REQ-1",
+                    "claimed_status": "implemented",
+                    "statement": "Trimmed titles in src/titles.py.",
+                },
+            ),
+        )
+        self.assertEqual(res["outcome"].status, "completed")
+        self.assertEqual(
+            res["outcome"].delivery_integrity["verdict"], "changes_requested"
+        )
+        self.assertFalse(res["outcome"].delivery_integrity["approval_eligible"])
+        self.assertEqual(res["pr"].reviews[0]["state"], "CHANGES_REQUESTED")
+        self.assertIn(
+            r"Delivery integrity \[contradicted\]", res["pr"].reviews[0]["body"]
+        )
+
+    def test_api_excludes_reviewsensei_own_check_run_from_ci(self) -> None:
+        res = self._run_api_hosted(
+            check_runs=[
+                {
+                    "id": 9002,
+                    "name": "ReviewSensei",
+                    "head_sha": "0" * 40,  # irrelevant; excluded by app id/name too
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"id": APP_ID, "slug": "reviewsensei"},
+                },
+                {
+                    "id": 9003,
+                    "name": "ci-unit",
+                    "head_sha": "0" * 40,  # stale head -> excluded
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"id": 15368, "slug": "github-actions"},
+                },
+            ]
+        )
+        self.assertEqual(res["outcome"].status, "completed")
+        self.assertFalse(res["outcome"].delivery_integrity["approval_eligible"])
+        self.assertEqual(
+            res["outcome"].delivery_integrity["verdict"], "changes_requested"
+        )
+        self.assertEqual(res["pr"].reviews[0]["state"], "CHANGES_REQUESTED")
+        self.assertIn("ci-unit", res["pr"].reviews[0]["body"])
+
+    def test_api_ignores_caller_supplied_ci_receipts(self) -> None:
+        res = self._run_api_hosted(
+            check_runs=[],
+            caller_ci_receipts=(
+                {
+                    "check_id": "ci-unit",
+                    "head_sha": "ignored",
+                    "status": "completed",
+                    "conclusion": "success",
+                },
+            ),
+        )
+        self.assertEqual(res["outcome"].status, "completed")
+        self.assertFalse(res["outcome"].delivery_integrity["approval_eligible"])
+        self.assertEqual(
+            res["outcome"].delivery_integrity["verdict"], "changes_requested"
+        )
+        self.assertEqual(res["pr"].reviews[0]["state"], "CHANGES_REQUESTED")
+
+    def test_api_head_mismatch_and_truncated_inventory_hold_fail_closed(self) -> None:
+        mismatch = self._run_api_hosted(live_head_override="f" * 40)
+        self.assertIsInstance(mismatch["outcome"].recovery_outcome, RecoveryHold)
+        self.assertEqual(
+            mismatch["outcome"].diagnostic, "v6_delivery_integrity_head_mismatch"
+        )
+
+        count_mismatch = self._run_api_hosted(changed_files_override=99)
+        self.assertIsInstance(count_mismatch["outcome"].recovery_outcome, RecoveryHold)
+        self.assertEqual(
+            count_mismatch["outcome"].diagnostic,
+            "v6_delivery_integrity_incomplete_inventory",
+        )
+
+        cap_hit = self._run_api_hosted(
+            extra_compare_files=300, changed_files_override=301
+        )
+        self.assertIsInstance(cap_hit["outcome"].recovery_outcome, RecoveryHold)
+        self.assertEqual(
+            cap_hit["outcome"].diagnostic,
+            "v6_delivery_integrity_incomplete_inventory",
+        )
+
+        ci_truncated = self._run_api_hosted(check_runs_total=250)
+        self.assertIsInstance(ci_truncated["outcome"].recovery_outcome, RecoveryHold)
+        self.assertEqual(
+            ci_truncated["outcome"].diagnostic,
+            "v6_delivery_integrity_incomplete_ci_receipts",
+        )
+
+    def test_older_and_unauthenticated_receipt_formats_fail_closed(self) -> None:
+        from review_sensei.delivery_integrity import (
+            verify_native_ci_receipt,
+            verify_native_review_receipt,
+            verify_qa_verify_export_receipt,
+        )
+
+        head = "1" * 40
+        base = "2" * 40
+        tree = "3" * 40
+        diff_sha = "4" * 64
+
+        unauth_ci = verify_native_ci_receipt(
+            {
+                "check_id": "ci-unit",
+                "head_sha": head,
+                "status": "completed",
+                "conclusion": "success",
+                "authenticated": False,
+            },
+            expected_head_sha=head,
+        )
+        self.assertEqual(unauth_ci["status"], "contradicted")
+
+        for non_bool in ("false", "true", 1, 0):
+            bad_auth_ci = verify_native_ci_receipt(
+                {
+                    "check_id": "ci-unit",
+                    "head_sha": head,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "authenticated": non_bool,
+                },
+                expected_head_sha=head,
+            )
+            self.assertEqual(bad_auth_ci["status"], "contradicted")
+
+        legacy_ci_missing_status = verify_native_ci_receipt(
+            {"check_id": "ci-unit", "head_sha": head, "conclusion": "success"},
+            expected_head_sha=head,
+        )
+        self.assertEqual(legacy_ci_missing_status["status"], "unknown")
+
+        legacy_qa = verify_qa_verify_export_receipt(
+            {"schema": "sensei.qa/2.0", "verdict": "passed", "head_sha": head},
+            build_receipt=None,
+            expected_head_sha=head,
+            expected_base_sha=base,
+            expected_tree_sha=tree,
+            expected_diff_sha256=diff_sha,
+        )
+        self.assertEqual(legacy_qa["status"], "unknown")
+
+        legacy_review = verify_native_review_receipt(
+            {"schema": "sensei.review/1.0", "verdict": "approved"},
+            expected_base_sha=base,
+            expected_merge_base_sha=base,
+            expected_head_sha=head,
+            expected_diff_sha256=diff_sha,
+        )
+        self.assertEqual(legacy_review["status"], "unknown")
+
+    def test_stock_v6_workflow_wires_opt_in_delivery_integrity_safely(self) -> None:
+        import yaml
+
+        wf_path = (
+            Path(__file__).resolve().parents[2]
+            / ".github/workflows/review-sensei-v6.yml"
+        )
+        wf_text = wf_path.read_text(encoding="utf-8")
+        data = yaml.safe_load(wf_text)
+        on_section = data.get("on") if "on" in data else data[True]
+        inputs = on_section["workflow_call"]["inputs"]
+        for key in (
+            "delivery_integrity_contract",
+            "delivery_integrity_claims",
+            "delivery_integrity_qa_receipts",
+            "delivery_integrity_pstack_receipts",
+        ):
+            self.assertIn(key, inputs)
+            self.assertIs(inputs[key]["required"], False)
+            self.assertEqual(inputs[key]["default"], "")
+
+        v6_job = data["jobs"]["v6"]
+        for step in v6_job["steps"]:
+            uses = step.get("uses", "")
+            if "actions/checkout" in uses:
+                ref = step.get("with", {}).get("ref", "")
+                self.assertNotIn("head", ref)
+                self.assertIn(
+                    ref,
+                    {"${{ job.workflow_sha }}", "${{ needs.plan.outputs.policy }}"},
+                )
+            run_script = step.get("run", "")
+            self.assertNotIn("${{ inputs.delivery_integrity_", run_script)
+
+        run_step = next(
+            s for s in v6_job["steps"] if s.get("name") == "Run ReviewSensei v6 review"
+        )
+        self.assertIn("--delivery-integrity-github-api", run_step["run"])
+        self.assertIn("DELIVERY_INTEGRITY_CONTRACT", run_step["env"])
+        self.assertIn("is_symlink()", run_step["run"])
+        self.assertIn("relative_to(policy_root)", run_step["run"])
+
+    def test_v6_pilot_cli_wires_github_api_flag(self) -> None:
+        import json
+        import os
+        from unittest.mock import patch
+
+        from review_sensei_github.v6_pilot_runner import (
+            V6PilotRunOutcome,
+            run_v6_pilot_cli,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, base_sha, head_sha, _ = _make_git_repo(root)
+            inv = build_git_diff_tree_inventory(
+                repo, base_sha=base_sha, head_sha=head_sha
+            )
+            contract_path = root / "contract.json"
+            contract_path.write_text(json.dumps(_contract(inv)), encoding="utf-8")
+            captured: dict[str, Any] = {}
+
+            def _fake_run(config: Any, **_kwargs: Any) -> Any:
+                captured["config"] = config
+                return V6PilotRunOutcome(
+                    status="completed",
+                    slot_key="slot",
+                    coordinator_state="IDLE",
+                    generation=1,
+                    lease_epoch=1,
+                    recovery_outcome=None,
+                    takeover_reconciliation=None,
+                    diagnostic=None,
+                    lease_released=True,
+                )
+
+            with (
+                patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=False),
+                patch(
+                    "review_sensei_github.v6_pilot_runner.run_v6_pilot",
+                    side_effect=_fake_run,
+                ),
+            ):
+                rc = run_v6_pilot_cli(
+                    [
+                        "--repository",
+                        REPOSITORY,
+                        "--repository-id",
+                        str(REPO_ID),
+                        "--pull-request",
+                        str(PR_NUMBER),
+                        "--head-sha",
+                        head_sha,
+                        "--delivery-integrity-contract",
+                        str(contract_path),
+                        "--delivery-integrity-github-api",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue(captured["config"].delivery_integrity_use_github_api)
+            self.assertIsNone(captured["config"].delivery_integrity_repo_path)
+
+            # Symlink is rejected even when policy_root is omitted.
+            sym_contract = root / "sym-contract.json"
+            sym_contract.symlink_to(contract_path)
+            from review_sensei.errors import ReviewInputError
+
+            with (
+                patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=False),
+                self.assertRaises(ReviewInputError) as sym_ctx,
+            ):
+                run_v6_pilot_cli(
+                    [
+                        "--repository",
+                        REPOSITORY,
+                        "--repository-id",
+                        str(REPO_ID),
+                        "--pull-request",
+                        str(PR_NUMBER),
+                        "--head-sha",
+                        head_sha,
+                        "--delivery-integrity-contract",
+                        str(sym_contract),
+                        "--delivery-integrity-github-api",
+                    ]
+                )
+            self.assertEqual(
+                sym_ctx.exception.diagnostic, "v6_delivery_integrity_invalid_cli_input"
+            )
+
+    def test_api_inventory_preserves_modes_types_and_rejects_unchanged_or_truncated_tree(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_credential_matrix import (
+            GitHubEventKind,
+            RepositoryVisibility,
+        )
+        from review_sensei_github.v6_delivery_integrity import (
+            build_github_api_diff_tree_inventory,
+            fetch_github_ci_receipts,
+        )
+        from review_sensei_github.v6_transport import DualCredentialGitHubClient
+
+        from review_sensei.errors import ReviewInputError
+
+        base_sha = "1" * 40
+        head_sha = "2" * 40
+        base_tree = "3" * 40
+        head_tree = "4" * 40
+        oid_a = "a" * 40
+        oid_b = "b" * 40
+        scopes = frozenset({"contents: read", "pull-requests: read", "checks: read"})
+
+        def _client(
+            *,
+            compare_status: str = "modified",
+            head_mode: str = "100755",
+            truncated: bool = False,
+            head_oid: str = oid_a,
+            changed_files: int = 1,
+            compare_files_override: list[dict[str, Any]] | None = None,
+            check_runs: list[dict[str, Any]] | None = None,
+        ) -> DualCredentialGitHubClient:
+            def _wf(call: dict[str, Any]) -> tuple[int, dict[str, str], Any]:
+                path = call["path"]
+                headers = call.get("headers") or {}
+                if path == f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}":
+                    return (
+                        200,
+                        {},
+                        {
+                            "base": {"sha": base_sha},
+                            "head": {"sha": head_sha},
+                            "changed_files": changed_files,
+                        },
+                    )
+                if path == f"/repos/{OWNER}/{REPO}/compare/{base_sha}...{head_sha}":
+                    if "diff" in headers.get("Accept", ""):
+                        return (200, {}, "diff --git a/run.sh b/run.sh\n")
+                    return (
+                        200,
+                        {},
+                        {
+                            "merge_base_commit": {"sha": base_sha},
+                            "files": (
+                                compare_files_override
+                                if compare_files_override is not None
+                                else [
+                                    {
+                                        "filename": "run.sh",
+                                        "status": compare_status,
+                                        "sha": head_oid,
+                                        "changes": 0,
+                                    }
+                                ]
+                            ),
+                        },
+                    )
+                if path == f"/repos/{OWNER}/{REPO}/git/commits/{base_sha}":
+                    return (200, {}, {"tree": {"sha": base_tree}})
+                if path == f"/repos/{OWNER}/{REPO}/git/commits/{head_sha}":
+                    return (200, {}, {"tree": {"sha": head_tree}})
+                if path == f"/repos/{OWNER}/{REPO}/git/trees/{base_tree}?recursive=1":
+                    return (
+                        200,
+                        {},
+                        {
+                            "truncated": False,
+                            "tree": [
+                                {
+                                    "path": "run.sh",
+                                    "mode": "100644",
+                                    "type": "blob",
+                                    "sha": oid_a,
+                                }
+                            ],
+                        },
+                    )
+                if path == f"/repos/{OWNER}/{REPO}/git/trees/{head_tree}?recursive=1":
+                    return (
+                        200,
+                        {},
+                        {
+                            "truncated": truncated,
+                            "tree": [
+                                {
+                                    "path": "run.sh",
+                                    "mode": head_mode,
+                                    "type": "blob",
+                                    "sha": head_oid,
+                                }
+                            ],
+                        },
+                    )
+                if path.startswith(
+                    f"/repos/{OWNER}/{REPO}/commits/{head_sha}/check-runs"
+                ):
+                    runs = check_runs or []
+                    return (200, {}, {"total_count": len(runs), "check_runs": runs})
+                raise AssertionError(f"unexpected path: {path}")
+
+            transport = _ScriptedTransport(_wf)
+            return DualCredentialGitHubClient(
+                workflow_token_transport=transport,
+                broker_app_transport=transport,
+            )
+
+        # (a) Mode-only change (100644 -> 100755)
+        mode_inv = build_github_api_diff_tree_inventory(
+            dual_client=_client(head_mode="100755", head_oid=oid_a),
+            owner=OWNER,
+            repo=REPO,
+            pull_number=PR_NUMBER,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PRIVATE,
+            granted_scopes=scopes,
+        )
+        self.assertTrue(mode_inv["entries"][0]["mode_changed"])
+        self.assertFalse(mode_inv["entries"][0]["type_changed"])
+        self.assertFalse(mode_inv["entries"][0]["content_changed"])
+        self.assertEqual(mode_inv["entries"][0]["old_mode"], "100644")
+        self.assertEqual(mode_inv["entries"][0]["new_mode"], "100755")
+
+        # (b) Type change (regular file -> symlink)
+        type_inv = build_github_api_diff_tree_inventory(
+            dual_client=_client(head_mode="120000", head_oid=oid_b),
+            owner=OWNER,
+            repo=REPO,
+            pull_number=PR_NUMBER,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PRIVATE,
+            granted_scopes=scopes,
+        )
+        self.assertEqual(type_inv["entries"][0]["status"], "T")
+        self.assertTrue(type_inv["entries"][0]["type_changed"])
+        self.assertTrue(type_inv["entries"][0]["mode_changed"])
+        self.assertTrue(type_inv["entries"][0]["content_changed"])
+
+        # (c) Compare API "unchanged" status rejected fail-closed
+        with self.assertRaises(ReviewInputError) as ctx_unchanged:
+            build_github_api_diff_tree_inventory(
+                dual_client=_client(compare_status="unchanged"),
+                owner=OWNER,
+                repo=REPO,
+                pull_number=PR_NUMBER,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PRIVATE,
+                granted_scopes=scopes,
+            )
+        self.assertEqual(
+            ctx_unchanged.exception.diagnostic,
+            "v6_delivery_integrity_incomplete_inventory",
+        )
+
+        # (d) Truncated recursive git tree rejected fail-closed
+        with self.assertRaises(ReviewInputError) as ctx_trunc:
+            build_github_api_diff_tree_inventory(
+                dual_client=_client(truncated=True),
+                owner=OWNER,
+                repo=REPO,
+                pull_number=PR_NUMBER,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PRIVATE,
+                granted_scopes=scopes,
+            )
+        self.assertEqual(
+            ctx_trunc.exception.diagnostic,
+            "v6_delivery_integrity_incomplete_inventory",
+        )
+
+        # (e) Conservative cap: changed_files == 300 fails closed.
+        files_300 = [
+            {"filename": f"f{i}.py", "status": "added", "sha": oid_a, "changes": 1}
+            for i in range(300)
+        ]
+        with self.assertRaises(ReviewInputError) as ctx_300:
+            build_github_api_diff_tree_inventory(
+                dual_client=_client(
+                    changed_files=300, compare_files_override=files_300
+                ),
+                owner=OWNER,
+                repo=REPO,
+                pull_number=PR_NUMBER,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PRIVATE,
+                granted_scopes=scopes,
+            )
+        self.assertEqual(
+            ctx_300.exception.diagnostic,
+            "v6_delivery_integrity_incomplete_inventory",
+        )
+
+        # (f) expected_app_id=None fails closed in fetch_github_ci_receipts.
+        with self.assertRaises(ReviewInputError) as ctx_app:
+            fetch_github_ci_receipts(
+                dual_client=_client(check_runs=[]),
+                owner=OWNER,
+                repo=REPO,
+                head_sha=head_sha,
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PRIVATE,
+                granted_scopes=scopes,
+                expected_app_id=None,
+            )
+        self.assertEqual(
+            ctx_app.exception.diagnostic, "v6_delivery_integrity_inputs_missing"
+        )
+
+        # (g) Foreign app slug containing "reviewsensei" NOT excluded when expected_app_id is set;
+        # fetched receipt carries no self-asserted authenticated flag.
+        fetched = fetch_github_ci_receipts(
+            dual_client=_client(
+                check_runs=[
+                    {
+                        "id": 42,
+                        "name": "ci-unit",
+                        "head_sha": head_sha,
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "app": {"id": 99999, "slug": "reviewsensei-fork"},
+                    },
+                    {
+                        "id": 43,
+                        "name": "ReviewSensei",
+                        "head_sha": head_sha,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "app": {"id": APP_ID, "slug": "reviewsensei"},
+                    },
+                ]
+            ),
+            owner=OWNER,
+            repo=REPO,
+            head_sha=head_sha,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PRIVATE,
+            granted_scopes=scopes,
+            expected_app_id=APP_ID,
+        )
+        self.assertEqual(len(fetched), 1)
+        self.assertEqual(fetched[0]["check_run_id"], 42)
+        self.assertNotIn("authenticated", fetched[0])
 
 
 if __name__ == "__main__":

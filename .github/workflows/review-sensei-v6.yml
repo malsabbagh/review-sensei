@@ -46,6 +46,26 @@ on:
         required: false
         default: ubuntu-latest
         type: string
+      delivery_integrity_contract:
+        description: Optional trusted default-branch relative path to a delivery-integrity contract JSON
+        required: false
+        default: ''
+        type: string
+      delivery_integrity_claims:
+        description: Optional trusted default-branch relative path to delivery-integrity claims JSON
+        required: false
+        default: ''
+        type: string
+      delivery_integrity_qa_receipts:
+        description: Optional trusted default-branch relative path to QA verify-export receipts JSON
+        required: false
+        default: ''
+        type: string
+      delivery_integrity_pstack_receipts:
+        description: Optional trusted default-branch relative path to passive P-Stack receipts JSON
+        required: false
+        default: ''
+        type: string
     secrets:
       OLLAMA_API_KEY:
         required: false
@@ -403,6 +423,10 @@ jobs:
           EVENT_KIND: ${{ inputs.event }}
           EFFECT_KIND: ${{ inputs.effect_kind }}
           REVIEW_SENSEI_WORKFLOW_SHA: ${{ job.workflow_sha }}
+          DELIVERY_INTEGRITY_CONTRACT: ${{ inputs.delivery_integrity_contract }}
+          DELIVERY_INTEGRITY_CLAIMS: ${{ inputs.delivery_integrity_claims }}
+          DELIVERY_INTEGRITY_QA_RECEIPTS: ${{ inputs.delivery_integrity_qa_receipts }}
+          DELIVERY_INTEGRITY_PSTACK_RECEIPTS: ${{ inputs.delivery_integrity_pstack_receipts }}
         run: |
           set -euo pipefail
           args=(
@@ -422,6 +446,53 @@ jobs:
           )
           if [[ -n "$OPERATION_ID" ]]; then
             args+=(--operation-id "$OPERATION_ID")
+          fi
+          if [[ -n "${DELIVERY_INTEGRITY_CONTRACT:-}" ]]; then
+            policy_root="$GITHUB_WORKSPACE/trusted-policy"
+            di_flags_file="$RUNNER_TEMP/v6-di-flags.txt"
+            "$RUNNER_TEMP/review-sensei-v6-venv/bin/python" - "$policy_root" "$di_flags_file" <<'PY'
+          import os
+          import pathlib
+          import sys
+
+          policy_root = pathlib.Path(sys.argv[1]).resolve(strict=True)
+          out_path = pathlib.Path(sys.argv[2])
+          entries = [
+              ("--delivery-integrity-contract", os.environ.get("DELIVERY_INTEGRITY_CONTRACT", "")),
+              ("--delivery-integrity-claims", os.environ.get("DELIVERY_INTEGRITY_CLAIMS", "")),
+              ("--delivery-integrity-qa-receipts", os.environ.get("DELIVERY_INTEGRITY_QA_RECEIPTS", "")),
+              ("--delivery-integrity-pstack-receipts", os.environ.get("DELIVERY_INTEGRITY_PSTACK_RECEIPTS", "")),
+          ]
+          lines = ["--delivery-integrity-github-api"]
+          for flag, raw in entries:
+              if not raw:
+                  continue
+              rel = pathlib.PurePosixPath(raw)
+              if raw.startswith("/") or rel.is_absolute() or ".." in rel.parts or "\\" in raw:
+                  raise SystemExit(f"Invalid delivery-integrity path for {flag}: must be repository-relative")
+              candidate = policy_root / raw
+              # Reject symlinks along any path segment inside policy_root.
+              cur = policy_root
+              for part in rel.parts:
+                  cur = cur / part
+                  if cur.is_symlink():
+                      raise SystemExit(f"Symlink rejected for {flag}")
+              resolved = candidate.resolve(strict=True)
+              try:
+                  resolved.relative_to(policy_root)
+              except ValueError as exc:
+                  raise SystemExit(f"Path escapes trusted policy root for {flag}") from exc
+              if not resolved.is_file():
+                  raise SystemExit(f"Delivery-integrity input for {flag} is not a regular file")
+              lines.extend([flag, str(resolved)])
+          out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+            while IFS= read -r di_arg; do
+              args+=("$di_arg")
+            done < "$di_flags_file"
+          elif [[ -n "${DELIVERY_INTEGRITY_CLAIMS:-}" || -n "${DELIVERY_INTEGRITY_QA_RECEIPTS:-}" || -n "${DELIVERY_INTEGRITY_PSTACK_RECEIPTS:-}" ]]; then
+            echo '::error::delivery_integrity_claims/qa_receipts/pstack_receipts require delivery_integrity_contract' >&2
+            exit 1
           fi
           "$RUNNER_TEMP/review-sensei-v6-venv/bin/review-sensei-github" "${args[@]}"
 
