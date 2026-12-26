@@ -146,7 +146,7 @@ class SiteManifestValidationTests(unittest.TestCase):
                         [f"{row['title']} · {row['role']}", *case["expected"]],
                     )
 
-        # All 10 routes are shipped in 0.9.9, so validate `Absent` rendering
+        # The inspected wheel contains all ten adapters by role. Check `Absent` rendering
         # against a fresh per-case manifest copy and a lock copy lacking the adapter.
         proof_module = _load_module("site_claim_evidence")
         base_lock = json.loads(
@@ -412,6 +412,15 @@ class SiteManifestValidationTests(unittest.TestCase):
                     f"/blob/{data['support_snapshot']['source_commit']}/{row['source_path']}",
                     page,
                 )
+        # The signed workflow can advance independently of a published wheel.
+        snapshot = data["support_snapshot"]
+        workflow = snapshot["workflow"]
+        for page in (provider_page, release_page):
+            self.assertIn(f"/tree/{snapshot['source_commit']}", page)
+            self.assertIn(f"/blob/{workflow['commit']}/{workflow['path']}", page)
+            self.assertIn(f"/git/tags/{workflow['tag_object']}", page)
+            self.assertIn(snapshot["wheel"]["sha256"], page)
+            self.assertIn(snapshot["wheel"]["filename"], page)
         self.assertIn("SHA-256", release_page)
         self.assertNotIn(
             'href="https://github.com/malsabbagh/review-sensei/tree/v6"', release_page
