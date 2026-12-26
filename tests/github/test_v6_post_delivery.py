@@ -61,6 +61,7 @@ from review_sensei.configuration import (
     default_configuration,
 )
 from review_sensei.context import finding_lifecycle_for_comment
+from review_sensei.coverage import CoverageManifest, FileCoverage, HunkCoverage
 from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.models import (
     ConversationReply,
@@ -627,6 +628,55 @@ class V6PostDeliveryTests(unittest.TestCase):
             ),
         ]
 
+        # A completed operation can still contain an older "complete" label
+        # alongside more precise coverage. Check the actual App write on replay.
+        path = "src/runner.py"
+        full = CoverageManifest(
+            files=(FileCoverage(path, "reviewed"),),
+            hunks=(HunkCoverage(1, path, "reviewed"),),
+            enumerated_paths=(path,),
+        )
+        missing_file = replace(
+            full,
+            files=(FileCoverage(path, "budget-exhausted", "provider-call-budget"),),
+            hunks=(),
+        )
+        missing_hunk = replace(
+            full,
+            hunks=(HunkCoverage(1, path, "budget-exhausted", "provider-call-budget"),),
+        )
+        for label, mode, coverage, conclusion in (
+            ("full_replay", "auto-approve", full, "success"),
+            ("file_gap", "auto-approve", missing_file, "action_required"),
+            (
+                "media_gap",
+                "auto-approve",
+                replace(
+                    missing_file, files=(FileCoverage(path, "unsupported", "binary"),)
+                ),
+                "action_required",
+            ),
+            ("hunk_gap", "blocking", missing_hunk, "action_required"),
+            (
+                "unlisted",
+                "auto-approve",
+                replace(full, enumeration_complete=False),
+                "action_required",
+            ),
+            ("advisory_gap", "advisory", missing_file, "neutral"),
+        ):
+            replay = replace(
+                clean_completed,
+                reconciled_from_existing_effect=True,
+                used_pr_resident_result=True,
+                published_payloads=(
+                    {**_review_envelope(), "coverage": coverage.to_dict()},
+                ),
+            )
+            cases.append(
+                (label, _config_with_reviews(mode), "completed", replay, conclusion)
+            )
+
         for label, cfg, status, rec_out, expected_conclusion in cases:
             with self.subTest(label=label):
                 gh = _FakeGitHub()
@@ -660,6 +710,21 @@ class V6PostDeliveryTests(unittest.TestCase):
                 self.assertEqual(cr["name"], REVIEW_CHECK_NAME)
                 self.assertEqual(cr["external_id"], REVIEW_CHECK_EXTERNAL_ID)
                 self.assertEqual(cr["conclusion"], expected_conclusion)
+                if label == "full_replay":
+                    self.assertEqual([r["state"] for r in gh.reviews], ["APPROVED"])
+                if label in {
+                    "file_gap",
+                    "hunk_gap",
+                    "unlisted",
+                    "advisory_gap",
+                    "media_gap",
+                }:
+                    self.assertIsNone(out.approval_review_id)
+                    self.assertEqual(gh.reviews, [])
+                    self.assertIn("rescan", cr["output"]["summary"])
+                    self.assertNotIn(
+                        "confirm human file review", cr["output"]["summary"]
+                    )
                 if label.startswith("paused"):
                     self.assertIn("paused-rate-limited", cr["output"]["summary"])
                     self.assertIn("@reviewsensei verify", cr["output"]["summary"])
