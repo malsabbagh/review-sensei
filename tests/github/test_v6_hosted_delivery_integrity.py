@@ -1648,6 +1648,7 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
         )
         self.assertEqual(res["total_calls"], 0)
         self.assertEqual(res["outcome"].model_calls_started, 0)
+        self.assertEqual(res["outcome"].check_conclusion, "action_required")
         self.assertFalse(res["pr"].reviews)
 
     def test_api_head_mismatch_and_truncated_inventory_hold_fail_closed(self) -> None:

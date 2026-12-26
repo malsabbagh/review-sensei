@@ -3345,17 +3345,6 @@ class V6PilotRunner:
                 )
 
                 di_contract = config.delivery_integrity_contract
-                subject = di_contract.get("subject")
-                if (
-                    not isinstance(subject, Mapping)
-                    or subject.get("repository") != f"{config.owner}/{config.repo}"
-                    or subject.get("base_sha") != di_base_sha
-                    or subject.get("head_sha") != config.head_sha
-                ):
-                    raise ReviewInputError(
-                        "Delivery contract does not match this repository, base and head",
-                        diagnostic="v6_delivery_integrity_subject_mismatch",
-                    )
                 di_repo_path = config.delivery_integrity_repo_path
                 di_expected_app_id = effective_expected_app_id or grant.app_id
                 di_workflow_transport = self.workflow_token_transport
@@ -3773,6 +3762,24 @@ class V6PilotRunner:
                         operation_model_calls_total=takeover_recon.operation_model_calls_total,
                     )
                     receipt_verified_before_release = adopted_receipt_cid is not None
+
+            # Preserve any predecessor's receipt and fence the hold check before
+            # rejecting a stale subject, without dispatching fresh analysis.
+            if (
+                recovery_outcome is None
+                and config.delivery_integrity_contract is not None
+            ):
+                subject = config.delivery_integrity_contract.get("subject")
+                if (
+                    not isinstance(subject, Mapping)
+                    or subject.get("repository") != f"{config.owner}/{config.repo}"
+                    or subject.get("base_sha") != di_base_sha
+                    or subject.get("head_sha") != config.head_sha
+                ):
+                    raise ReviewInputError(
+                        "Delivery contract does not match this repository, base and head",
+                        diagnostic="v6_delivery_integrity_subject_mismatch",
+                    )
 
             if _is_command_operation(config) and config.workflow_operation is not None:
                 (
