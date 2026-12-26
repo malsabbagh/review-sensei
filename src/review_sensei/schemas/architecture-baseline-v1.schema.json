@@ -126,7 +126,8 @@
               "forbidden_dependency",
               "no_cycles",
               "contract",
-              "semantic"
+              "semantic",
+              "retry_amplification"
             ]
           },
           "scope": {
@@ -183,6 +184,126 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 4096
+          },
+          "retry_policy": {
+            "type": "object",
+            "required": [
+              "id",
+              "operation",
+              "dependency",
+              "max_total_attempts",
+              "max_retry_layers",
+              "retry_owner",
+              "require_backoff",
+              "require_jitter",
+              "path"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_.-]+$",
+                "maxLength": 128
+              },
+              "operation": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              "dependency": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              "max_total_attempts": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1000000
+              },
+              "max_retry_layers": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 64
+              },
+              "retry_owner": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_.-]+$",
+                "maxLength": 128
+              },
+              "require_backoff": {
+                "type": "boolean"
+              },
+              "require_jitter": {
+                "type": "boolean"
+              },
+              "unit": {
+                "const": "attempts_per_request"
+              },
+              "path": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 64,
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "layer",
+                    "repo_id",
+                    "module"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "layer": {
+                      "type": "string",
+                      "pattern": "^[a-zA-Z0-9_.-]+$",
+                      "maxLength": 128
+                    },
+                    "repo_id": {
+                      "type": "string",
+                      "pattern": "^[a-zA-Z0-9_.-]+$",
+                      "maxLength": 128
+                    },
+                    "module": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 4096
+                    },
+                    "entry": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    },
+                    "default_unit": {
+                      "enum": [
+                        "attempts",
+                        "retries"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "if": {
+          "properties": {
+            "kind": {
+              "const": "retry_amplification"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        "then": {
+          "required": [
+            "retry_policy"
+          ]
+        },
+        "else": {
+          "not": {
+            "required": [
+              "retry_policy"
+            ]
           }
         }
       },

@@ -237,6 +237,8 @@ class Inventory:
     peers: dict[str, Source]
     gaps: list[str]
     obligations: list[tuple[str, str]]
+    layer_files: dict[tuple[str, str], Source] = field(default_factory=dict)
+    present_repos: set[str] = field(default_factory=set)
 
     @property
     def inventory_gaps(self) -> list[str]:
@@ -327,6 +329,15 @@ def inventory(q: Record, roots: dict[str, Path]) -> Inventory:
     resolve(files)
     documents = {}
     peers = {}
+    layer_files: dict[tuple[str, str], Source] = {}
+    present_repos: set[str] = set()
+    for r_id, pin in pins.items():
+        if r_id in roots and roots[r_id].is_dir():
+            try:
+                entries(roots[r_id], pin["commit"], pin["tree"], path=None)
+                present_repos.add(r_id)
+            except (KeyError, ValueError, OSError):
+                pass
     obligations: list[tuple[str, str]] = []
     for rid, rule in sorted(rules.items()):
         doc = rule["document"]
@@ -354,4 +365,41 @@ def inventory(q: Record, roots: dict[str, Path]) -> Inventory:
                         peers[rid] = Source(target, mode, oid, text=raw.decode())
             except (KeyError, ValueError, OSError):
                 pass
-    return Inventory(files, rules, documents, peers, gaps, obligations)
+        elif rule["kind"] == "retry_amplification":
+            for binding in rule["retry_policy"]["path"]:
+                b_repo = binding["repo_id"]
+                b_path = binding["module"]
+                if (b_repo, b_path) in layer_files:
+                    continue
+                if b_repo == repo and b_path in files:
+                    layer_files[(b_repo, b_path)] = files[b_path]
+                    continue
+                if b_repo not in pins or b_repo not in roots:
+                    continue
+                try:
+                    pin = pins[b_repo]
+                    found = entries(roots[b_repo], pin["commit"], pin["tree"], b_path)
+                    if b_path not in found:
+                        continue
+                    mode, oid = found[b_path]
+                    src = Source(b_path, mode, oid)
+                    if mode not in ("100644", "100755"):
+                        src.reason = "symlink_or_submodule"
+                    elif _is_secret_like(Path(b_path)):
+                        src.reason = "sensitive_path"
+                    else:
+                        raw_map = read_blobs(roots[b_repo], [oid])
+                        inspect_source(src, raw_map.get(oid), contract=False)
+                    layer_files[(b_repo, b_path)] = src
+                except (KeyError, ValueError, OSError):
+                    pass
+    return Inventory(
+        files,
+        rules,
+        documents,
+        peers,
+        gaps,
+        obligations,
+        layer_files=layer_files,
+        present_repos=present_repos,
+    )

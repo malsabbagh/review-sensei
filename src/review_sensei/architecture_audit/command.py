@@ -15,12 +15,14 @@ from ..providers.registry import (
     default_registry,
     get_provider_profile,
 )
+from ..schemas import validate_public_document
 from ..validation import read_bounded_utf8
 from .checks import Route, replay
 from .contract import Record, digest, read, require, validate_request
 from .incremental import run, save
 from .inventory import inventory
 from .planner import plan
+from .retry_amplification import compare_retry_assessment
 
 
 def configure(args: argparse.Namespace, q: Record) -> Route:
@@ -118,6 +120,45 @@ def markdown(r: Record, q: Record) -> str:
         lines.append(
             f"- {row['rule_id']} · {label(row['scope'])} · {row['status']} {row['reason']}"
         )
+    if r.get("retry_assessments"):
+        lines.append("## Retry Amplification Assessments")
+        for ra in r["retry_assessments"]:
+            bound_str = (
+                "unknown" if ra["proven_bound"] is None else str(ra["proven_bound"])
+            )
+            lines.append(
+                f"- {ra['rule_id']} · {label(ra['operation'])} -> {label(ra['dependency'])} "
+                f"· bound `{bound_str}/{ra['limit']}` {ra['unit']} ({ra['bound_status']})"
+            )
+            obls = " ".join(f"{k}={v}" for k, v in ra["obligations"].items())
+            lines.append(f"  - obligations: {obls}")
+            if ra["unknown_reasons"]:
+                lines.append(
+                    f"  - unknown_reasons: {', '.join(label(x) for x in ra['unknown_reasons'])}"
+                )
+            comp = ra.get("comparison")
+            if comp:
+                delta = (
+                    f"{comp['delta_percent']:+d}%"
+                    if comp.get("delta_percent") is not None
+                    else "n/a"
+                )
+                reason_suffix = f" ({comp['reason']})" if comp.get("reason") else ""
+                lines.append(
+                    f"  - comparison: {comp['status']}{reason_suffix} "
+                    f"previous={comp['previous_bound']} current={comp['current_bound']} delta={delta}"
+                )
+                if comp.get("introducing_layers"):
+                    lines.append(
+                        f"  - introducing_layers: {', '.join(comp['introducing_layers'])}"
+                    )
+            for f in ra["ordered_factors"]:
+                lines.append(
+                    f"  - factor `{f['layer']}` ({f['repo']}:{label(f['file'])}"
+                    + (f":{f['line']}" if f["line"] is not None else "")
+                    + f"): raw={f['raw_value']} {f['raw_unit']} -> {f['normalized_attempts']} "
+                    f"owner={f['is_owner']} backoff={f['backoff']} jitter={f['jitter']} scope={f['budget_scope']}"
+                )
     return "\n".join(lines)
 
 
@@ -246,20 +287,47 @@ def main(argv: list[str]) -> int:
             prior = read(args.previous_receipt) if semantic_replay else None
             previous_config = prior["config"] if prior is not None else None
             previous = None
+            cross_snapshot_compare = False
             if args.compare or args.verify:
                 previous = read(args.compare or args.verify)
-                require(
-                    replay(
-                        q,
-                        inv,
-                        previous,
-                        args.report_digest,
-                        prior=prior,
-                        receipt_pin=args.previous_receipt_digest,
+                if args.compare and previous.get("request_digest") != digest(q):
+                    has_retry = bool(
+                        q.get("baseline")
+                        and any(
+                            r["kind"] == "retry_amplification"
+                            for r in q["baseline"].get("rules", [])
+                        )
                     )
-                    == previous,
-                    "prior report differs from pinned replay",
-                )
+                    require(
+                        has_retry
+                        and q["profile"] == "static-v1"
+                        and previous["project_id"] == q["project_id"]
+                        and previous["repo_id"] == q["repo_id"],
+                        "stale or incompatible comparison report",
+                    )
+                    validate_public_document(previous, "architecture-report-v1")
+                    require(
+                        previous["report_digest"] == args.report_digest
+                        and digest(
+                            {k: v for k, v in previous.items() if k != "report_digest"}
+                        )
+                        == args.report_digest,
+                        "wrong report pin",
+                    )
+                    cross_snapshot_compare = True
+                else:
+                    require(
+                        replay(
+                            q,
+                            inv,
+                            previous,
+                            args.report_digest,
+                            prior=prior,
+                            receipt_pin=args.previous_receipt_digest,
+                        )
+                        == previous,
+                        "prior report differs from pinned replay",
+                    )
             if not args.verify:
                 route = configure(args, q)
                 if previous_config is not None:
@@ -275,6 +343,26 @@ def main(argv: list[str]) -> int:
                     )
                 result, receipt = run(q, roots, inv, route, args.cache, args.full)
                 if previous is not None:
+                    if cross_snapshot_compare and result.get("retry_assessments"):
+                        prev_by_rule = {
+                            ra["rule_id"]: ra
+                            for ra in previous.get("retry_assessments", [])
+                        }
+                        comp_by_rule: dict[str, Record | None] = {}
+                        for ra in result["retry_assessments"]:
+                            comp = compare_retry_assessment(
+                                ra, prev_by_rule.get(ra["rule_id"])
+                            )
+                            ra["comparison"] = comp
+                            comp_by_rule[ra["rule_id"]] = comp
+                        for f in result["findings"]:
+                            if f["rule_id"] in comp_by_rule and "obligation" in f:
+                                f["comparison"] = comp_by_rule[f["rule_id"]]
+                        result["report_digest"] = digest(
+                            {k: v for k, v in result.items() if k != "report_digest"}
+                        )
+                        receipt["report_digest"] = result["report_digest"]
+                        validate_public_document(result, "architecture-report-v1")
                     config_changed = (
                         semantic_replay and previous_config != receipt["config"]
                     )
@@ -293,6 +381,8 @@ def main(argv: list[str]) -> int:
                         variation=config_changed or evidence_changed,
                         profile=q["profile"],
                     )
+                    if cross_snapshot_compare:
+                        receipt["comparison"]["cross_snapshot"] = True
                 if args.receipt:
                     save(args.receipt, receipt)
             else:
