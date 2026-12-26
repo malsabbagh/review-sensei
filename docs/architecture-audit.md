@@ -104,6 +104,9 @@ cannot prove project-wide coverage.
   the operator in `REVIEWSENSEI_ARCHITECTURE_APPROVED_ENDPOINT`. Configure
   that value in the trusted host environment, independently of project files
   and invocation arguments. Neither value can set or redirect a destination.
+  The local operator controls the process. A wrapper accepting untrusted
+  requests must keep its environment and provider arguments separate from
+  the request, which contains no endpoint or named provider settings.
   Omit this flag for local profiles. A credential alone grants no
   permission. Named profiles fix the endpoint, model and routing policy.
   Custom endpoint overrides are unavailable. Review the destination and
@@ -151,14 +154,17 @@ The call limit defaults to eight, with a five-minute inference deadline.
 `--plan` makes zero calls. Inference receives only the scoped primary text,
 module/path, architecture lens and approved expectation/document through
 local sanitization. JSON responses have `verdict` (clean, observation or
-unknown) and an absolute integer `line` within the admitted slice.
+unknown) and an absolute integer `line` within the admitted slice. The
+planner refuses sanitized frames that change the primary line range.
 
 ## Replay and comparison
 
 With request mode `incremental`, only complete evidence can seed reuse. Review
 rebuilds the inventory and propagates changes through prior and current
 reverse dependencies. Policy, exceptions, module, peer, tool, parser, lens
-and route identities participate. Named route identity includes the adapter,
+and route identities participate. Parser identity includes the Python patch
+version. The call limit caps new work and does not invalidate completed
+evidence. Named route identity includes the adapter,
 endpoint, model, routing policy, timeout and maximum output tokens. Changes
 to either budget invalidate reuse because they can affect completion.
 Fixture identity includes the response content. Credentials never enter

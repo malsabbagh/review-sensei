@@ -458,6 +458,27 @@ def test_historical_semantic_and_variation(roots, tmp_path, capsys):
     assert main([*args, *model, "--full", "--cache", str(roots["app"] / "cache")]) == 2
     assert not (roots["app"] / "cache").exists()
     original = json.loads(prior.read_bytes())
+    from review_sensei.architecture_audit.checks import replay
+
+    inv = inventory(q, roots)
+    forged = json.loads(saved)
+    forged["coverage"][0]["evidence"][0].update(line=888, end_line=888)
+    forged.pop("report_digest")
+    forged["report_digest"] = digest(forged)
+    altered = {
+        **original,
+        "report_digest": forged["report_digest"],
+        "coverage": forged["coverage"],
+    }
+    with pytest.raises(ValueError, match="stale anchor"):
+        replay(
+            q,
+            inv,
+            forged,
+            forged["report_digest"],
+            prior=altered,
+            receipt_pin=digest(altered),
+        )
     verify.extend(["--previous-receipt", str(prior), "--previous-receipt-digest"])
     assert main([*verify, digest(original)]) == 0
     assert capsys.readouterr().out == saved
@@ -751,6 +772,8 @@ def test_contract_self_target_and_missing_pin(roots):
         dict(peer="unknown"),
         dict(target="public/*.txt"),
         dict(target="../api"),
+        dict(target="public/"),
+        dict(target="public//file.txt"),
         dict(kind="forbidden_dependency", peer="", target=".."),
         dict(kind="forbidden_import", peer="", target="parent/child"),
     ]:
@@ -850,6 +873,18 @@ def test_static_request_cannot_dispatch_internally(roots, tmp_path):
     assert r["coverage"][0]["reason"] == "provider_unavailable"
     assert r["conclusion"] == "incomplete"
     assert replay(q, inv, r, r["report_digest"]) == r
+    # An internally consistent digest cannot promote a static unknown.
+    from review_sensei.architecture_audit.checks import validate_evidence
+
+    anchor = inv.files["core/service.py"].anchor("app")
+    fake = dict(result="clean", evidence=[anchor])
+    with pytest.raises(ValueError, match="invalid disposition"):
+        validate_evidence(q, inv, "core", "core/service.py", fake)
+    row = {**r["coverage"][0], "status": "assessed", "reason": "", "evidence": [anchor]}
+    forged = report(q, inv.identity, [row], [])
+    assert forged["conclusion"] == "aligned"
+    with pytest.raises(ValueError, match="replay differs"):
+        replay(q, inv, forged, forged["report_digest"])
 
 
 @pytest.mark.parametrize(
@@ -887,3 +922,21 @@ def test_external_bindings_and_escaped_markdown(roots):
         inventory(q, {"app": roots["app"], "peer": roots["app"]})
     with pytest.raises(ValueError):
         inventory(q, {"app": roots["app"] / "core", "peer": roots["peer"]})
+
+
+def test_semantic_sanitization_keeps_citation_lines(roots, monkeypatch):
+    from review_sensei.architecture_audit import planner
+
+    q = fixture("clean.request")
+    q["profile"] = "semantic-v1"
+    rule = q["baseline"]["rules"][0]
+    rule.update(kind="semantic", target="")
+    inv = inventory(repin(q, q["snapshot"][0]), roots)
+
+    def collapse(text, **kwargs):
+        payload = json.loads(text)
+        payload["primary"][0]["text"] = payload["primary"][0]["text"].rstrip()
+        return json.dumps(payload), None
+
+    monkeypatch.setattr(planner, "sanitize_text", collapse)
+    assert plan(q, inv, 4096)["semantic_frames"][0]["reason"] == "admission_failed"

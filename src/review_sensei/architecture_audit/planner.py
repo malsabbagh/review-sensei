@@ -9,7 +9,7 @@ from ..errors import ReviewSenseiError
 from ..primary_diff_planner import build_group_keys
 from ..sanitization import sanitize_text
 from ..stages import load_review_categories_from_dir
-from .contract import Record, canonical, digest, require
+from .contract import Record, canonical, digest, parse, require
 from .inventory import Inventory
 
 
@@ -89,6 +89,16 @@ def semantic_frames(inv: Inventory, rule: Record, path: str, budget: int):
             frame(module, parts, context).decode(), surface="primary_review"
         )
         require(len(text.encode()) <= budget, "prompt overflow")
+        primary = parse(text).get("primary")
+        require(
+            isinstance(primary, list)
+            and len(primary) == 1
+            and isinstance(primary[0], dict)
+            and primary[0].get("line") == parts[0]["line"]
+            and isinstance(primary[0].get("text"), str)
+            and primary[0]["text"].count("\n") == parts[0]["text"].count("\n"),
+            "sanitization changed citation range",
+        )
         yield parts[0], text
 
 
