@@ -1057,6 +1057,10 @@ class V6PostDeliveryTests(unittest.TestCase):
             )
 
         class InterleavedNativeVerdict(_FakeGitHub):
+            def __init__(self, change: str) -> None:
+                super().__init__()
+                self.change = change
+
             def handle_wf(
                 self, call: dict[str, Any]
             ) -> tuple[int, Mapping[str, str], Any]:
@@ -1068,15 +1072,25 @@ class V6PostDeliveryTests(unittest.TestCase):
                     )
                     and len(self.reviews) == 1
                 ):
-                    self.reviews.append(
-                        {
-                            "id": 481,
-                            "state": "CHANGES_REQUESTED",
-                            "commit_id": HEAD_A,
-                            "body": "Newer App verdict after the first inventory.",
-                            **_app_meta(),
-                        }
-                    )
+                    if self.change == "body_changed_on_duplicate_row":
+                        # A changing paginated inventory can expose conflicting
+                        # snapshots of one native row. The exact body and REST
+                        # head must be checked on the same latest App verdict.
+                        self.reviews.append(
+                            {**self.reviews[0], "body": "Changed approval body"}
+                        )
+                    elif self.change == "retargeted_during_reuse":
+                        self.reviews[0]["commit_id"] = "c" * 40
+                    else:
+                        self.reviews.append(
+                            {
+                                "id": 481,
+                                "state": "CHANGES_REQUESTED",
+                                "commit_id": HEAD_A,
+                                "body": "Newer App verdict after the first inventory.",
+                                **_app_meta(),
+                            }
+                        )
                 return response
 
         previous_head = "c" * 40
@@ -1093,12 +1107,20 @@ class V6PostDeliveryTests(unittest.TestCase):
             "blocking": (HEAD_A, original_body),
             "already_superseded": (HEAD_A, approval_body(HEAD_A)),
             "superseded_during_reuse": (HEAD_A, approval_body(HEAD_A)),
+            "retargeted_during_reuse": (HEAD_A, approval_body(HEAD_A)),
+            "body_changed_on_duplicate_row": (HEAD_A, approval_body(HEAD_A)),
             "superseded_after_publication": (HEAD_A, original_body),
         }
         for scenario, (rest_head, body) in prior_reviews.items():
             with self.subTest(scenario=scenario):
-                interleaved = scenario == "superseded_during_reuse"
-                gh = InterleavedNativeVerdict() if interleaved else _FakeGitHub()
+                interleaved = scenario in (
+                    "superseded_during_reuse",
+                    "retargeted_during_reuse",
+                    "body_changed_on_duplicate_row",
+                )
+                gh = (
+                    InterleavedNativeVerdict(scenario) if interleaved else _FakeGitHub()
+                )
                 gh.reviews.append(
                     {
                         "id": 480,
@@ -1179,8 +1201,11 @@ class V6PostDeliveryTests(unittest.TestCase):
                 )
                 if not should_publish:
                     self.assertIsNone(first.approval_review_id, first.diagnostics)
-                    self.assertEqual(len(gh.reviews), 2)
-                    if scenario in ("already_superseded", "superseded_during_reuse"):
+                    self.assertEqual(
+                        len(gh.reviews),
+                        1 if scenario == "retargeted_during_reuse" else 2,
+                    )
+                    if interleaved or scenario == "already_superseded":
                         self.assertIn(
                             "v6_native_verdict_unconfirmed", first.diagnostics
                         )

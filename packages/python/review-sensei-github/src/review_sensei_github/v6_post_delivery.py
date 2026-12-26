@@ -1545,6 +1545,8 @@ def _current_native_verdict(
     app_id: int | None,
     bot_login: str | None,
     bot_id: int | None,
+    *,
+    expected_body: str | None = None,
 ) -> bool:
     # GitHub lists reviews chronologically. An older approval may still have
     # state APPROVED after the App has requested changes on the same head.
@@ -1558,6 +1560,7 @@ def _current_native_verdict(
                 review.get("id") == review_id
                 and review.get("commit_id") == head_sha
                 and review.get("state") == state
+                and (expected_body is None or review.get("body") == expected_body)
             )
     return False
 
@@ -2752,7 +2755,7 @@ def _approval_payload(
 def _approval_body_head(
     body: object, repository_id: int, pull_request: int
 ) -> str | None:
-    """Recover the original head only from a complete canonical approval body."""
+    """Recover the original head from a canonical current or legacy body."""
     if not isinstance(body, str):
         return None
     match = re.search(r":([0-9a-f]{40}):approval sha256=[0-9a-f]{64} -->\Z", body)
@@ -2911,10 +2914,7 @@ def _publish_eligible_approval(
             expected_app_id,
             expected_bot_login,
             bot_user_id,
-        ) or not any(
-            review.get("id") == review_id
-            and review.get("body") == owned_reviews[review_id]["body"]
-            for review in current_reviews or ()
+            expected_body=owned_reviews[review_id]["body"],
         ):
             return None, ("v6_native_verdict_unconfirmed",)
         return review_id, ("approval_already_submitted",)
