@@ -256,11 +256,17 @@ class V6ReviewBinding:
         if self.delivery_integrity_digest is None:
             return
         envelopes = result.findings_payload
-        if (
-            len(envelopes) != 1
-            or envelopes[0].get("delivery_integrity_inputs_sha256")
-            != self.delivery_integrity_digest()
-        ):
+        saved = (
+            envelopes[0].get("delivery_integrity_inputs_sha256")
+            if len(envelopes) == 1
+            else None
+        )
+        if not isinstance(saved, str) or re.fullmatch(r"[0-9a-f]{64}", saved) is None:
+            raise ReviewInputError(
+                "The saved review has no usable delivery evidence binding",
+                diagnostic="v6_delivery_integrity_inputs_missing",
+            )
+        if saved != self.delivery_integrity_digest():
             raise ReviewInputError(
                 "The saved review does not cover the current delivery evidence",
                 diagnostic="v6_delivery_integrity_inputs_changed",

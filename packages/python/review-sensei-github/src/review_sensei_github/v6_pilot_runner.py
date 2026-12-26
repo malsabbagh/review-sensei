@@ -3350,8 +3350,9 @@ class V6PilotRunner:
                 di_expected_app_id = effective_expected_app_id or grant.app_id
                 di_workflow_transport = self.workflow_token_transport
 
-                # The assessment and its saved digest share one observation.
-                # Post-delivery verification starts a separate observation below.
+                # This cache belongs to this invocation, never to the runner.
+                # The assessment and its digest share one observation. Before
+                # finalization we clear it even if the same runner will retry.
                 @cache
                 def _di_inputs() -> tuple[
                     Mapping[str, Any], Sequence[Mapping[str, Any]], str

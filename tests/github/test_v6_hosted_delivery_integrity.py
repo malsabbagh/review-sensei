@@ -264,6 +264,8 @@ class V6HostedDeliveryIntegrityTests(unittest.TestCase):
         pass_repo_path: bool = True,
         replay_revision: int | None = None,
         stop_before_publish: bool = False,
+        replay_without_author: bool = False,
+        replay_ci_failure: bool = False,
     ) -> dict[str, Any]:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -436,6 +438,20 @@ class V6HostedDeliveryIntegrityTests(unittest.TestCase):
             replay_outcome = None
             if replay:
                 replay_cfg = replace(run_cfg, run_id=7002)
+                if replay_without_author:
+                    replay_cfg = replace(
+                        replay_cfg,
+                        workflow_operation=replace(
+                            run_cfg.workflow_operation, review_author=None
+                        ),
+                    )
+                if replay_ci_failure:
+                    replay_cfg = replace(
+                        replay_cfg,
+                        delivery_integrity_ci_receipts=(
+                            _ci_receipt(head_sha, base_sha, conclusion="failure"),
+                        ),
+                    )
                 if replay_revision is not None:
                     replay_cfg = replace(
                         replay_cfg,
@@ -501,6 +517,31 @@ class V6HostedDeliveryIntegrityTests(unittest.TestCase):
         self.assertIn(
             replay.delivery_integrity["assessment_sha256"], res["pr"].reviews[0]["body"]
         )
+
+    def test_interrupted_result_revalidates_ci_before_publication(self) -> None:
+        # The no-author branch cannot auto-approve, but it still needs a
+        # matching assessment before publishing even a COMMENT.
+        for without_author in (True, False):
+            with self.subTest(without_author=without_author):
+                res = self._run_hosted(
+                    replay=True,
+                    stop_before_publish=True,
+                    replay_ci_failure=True,
+                    replay_without_author=without_author,
+                )
+                self.assertEqual(res["outcome"].status, "hold")
+                self.assertEqual(res["reviews_first"], 0)
+                replay = res["replay_outcome"]
+                self.assertEqual(replay.status, "hold")
+                self.assertEqual(
+                    replay.diagnostic, "v6_delivery_integrity_inputs_changed"
+                )
+                self.assertIsNone(replay.delivery_integrity)
+                self.assertIsNone(replay.published_review_verdict)
+                self.assertIsNone(replay.approval_review_id)
+                self.assertEqual(replay.model_calls_started, 0)
+                self.assertEqual(res["calls_total"], 1)
+                self.assertEqual(res["pr"].reviews, [])
 
     def test_local_replay_holds_when_the_contract_changes(self) -> None:
         res = self._run_hosted(replay=True, replay_revision=2)
@@ -1030,6 +1071,7 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
         enable_on_replay: bool = False,
         stale_contract: bool = False,
         throttle_first_check_read: bool = False,
+        interrupt_first_finalization: bool = False,
         fail_ci_after_review: bool = False,
         replay_checks: Callable[[list[dict[str, Any]]], None] | None = None,
         replay_inputs: dict[str, Any] | None = None,
@@ -1211,6 +1253,8 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
                         }
                     )
 
+            evidence_reads = 0
+
             def _handle_wf(call: dict[str, Any]) -> tuple[int, dict[str, str], Any]:
                 method = call["method"]
                 path = call["path"]
@@ -1300,10 +1344,17 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
                 if method == "GET" and path.startswith(
                     f"/repos/{OWNER}/{REPO}/commits/{head_sha}/check-runs"
                 ):
-                    nonlocal throttle_first_check_read
-                    if fail_ci_after_review and pr.reviews and "filter=all" in path:
+                    nonlocal throttle_first_check_read, evidence_reads
+                    # Native check reconciliation uses a separate query
+                    # restricted to the App and check name.
+                    reading_evidence = (
+                        "filter=all" in path and "check_name=" not in path
+                    )
+                    if reading_evidence:
+                        evidence_reads += 1
+                    if fail_ci_after_review and pr.reviews and reading_evidence:
                         effective_check_runs[0]["conclusion"] = "failure"
-                    if throttle_first_check_read and "filter=all" in path:
+                    if throttle_first_check_read and reading_evidence:
                         throttle_first_check_read = False
                         return (
                             429,
@@ -1406,11 +1457,19 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
                 delivery_integrity_claims=claims,
                 delivery_integrity_ci_receipts=caller_ci_receipts,
             )
-            outcome = runner.run(
+            first_config = (
                 replace(run_cfg, delivery_integrity_contract=None)
                 if enable_on_replay
                 else run_cfg
             )
+            if interrupt_first_finalization:
+                with patch(
+                    "review_sensei_github.v6_pilot_runner.run_v6_post_delivery",
+                    side_effect=OSError("Synthetic finalization failure"),
+                ):
+                    outcome = runner.run(first_config)
+            else:
+                outcome = runner.run(first_config)
             reviews_after_first = len(pr.reviews)
             checks_after_first = len(pr.check_runs)
             calls_after_first = service.calls
@@ -1427,6 +1486,7 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
                 "head_sha": head_sha,
                 "reviews_after_first": reviews_after_first,
                 "checks_after_first": checks_after_first,
+                "evidence_reads": evidence_reads,
                 "calls_after_first": calls_after_first,
                 "total_calls": service.calls,
             }
@@ -1527,8 +1587,27 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
 
     def test_api_replay_needs_delivery_evidence_even_on_first_opt_in(self) -> None:
         self._assert_replay_held(
-            self._run_api_hosted(replay=True, enable_on_replay=True)
+            self._run_api_hosted(replay=True, enable_on_replay=True),
+            "v6_delivery_integrity_inputs_missing",
         )
+
+    def test_non_opt_in_replay_can_read_an_integrity_bound_result(self) -> None:
+        res = self._run_api_hosted(
+            replay=True,
+            replay_checks=list.clear,
+            replay_inputs={"delivery_integrity_contract": None},
+        )
+        first, replay = res["outcome"], res["replay_outcome"]
+        self.assertIsNotNone(first.delivery_integrity)
+        self.assertEqual(replay.status, "completed")
+        self.assertIsNone(replay.delivery_integrity)
+        self.assertEqual(replay.check_run_id, first.check_run_id)
+        self.assertIsNotNone(first.approval_review_id)
+        self.assertEqual(replay.approval_review_id, first.approval_review_id)
+        self.assertEqual(replay.model_calls_started, 0)
+        self.assertEqual(res["total_calls"], 1)
+        self.assertEqual(len(res["pr"].reviews), res["reviews_after_first"])
+        self.assertEqual(len(res["pr"].check_runs), res["checks_after_first"])
 
     def test_api_replay_binds_current_claims_and_external_receipts(self) -> None:
         for name in ("claims", "qa_receipts", "pstack_receipts"):
@@ -1634,6 +1713,7 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
 
     def test_changed_ci_between_review_and_approval_withholds_the_verdict(self) -> None:
         res = self._run_api_hosted(fail_ci_after_review=True)
+        self.assertEqual(res["evidence_reads"], 2)
         out = res["outcome"]
         self.assertEqual([r["state"] for r in res["pr"].reviews], ["COMMENTED"])
         self.assertEqual(out.status, "hold")
@@ -1647,8 +1727,32 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
         self.assertEqual(out.operation_model_calls_total, 1)
         self.assertTrue(out.lease_released)
 
+    def test_same_runner_rechecks_evidence_after_failed_finalization(self) -> None:
+        res = self._run_api_hosted(
+            replay=True,
+            interrupt_first_finalization=True,
+            replay_checks=list.clear,
+        )
+        first, replay = res["outcome"], res["replay_outcome"]
+        self.assertEqual(first.status, "hold")
+        self.assertIn("post_delivery_unavailable", first.post_delivery_diagnostics)
+        self.assertIsNone(first.delivery_integrity)
+        self.assertIsNone(first.published_review_verdict)
+        self.assertEqual(res["reviews_after_first"], 1)
+        self.assertEqual(res["evidence_reads"], 2)
+        self.assertEqual(replay.status, "hold")
+        self.assertEqual(replay.diagnostic, "v6_delivery_integrity_inputs_changed")
+        self.assertIsNone(replay.delivery_integrity)
+        self.assertIsNone(replay.published_review_verdict)
+        self.assertIsNone(replay.approval_review_id)
+        self.assertEqual(replay.check_conclusion, "action_required")
+        self.assertEqual(replay.model_calls_started, 0)
+        self.assertEqual(res["total_calls"], 1)
+        self.assertEqual([row["state"] for row in res["pr"].reviews], ["COMMENTED"])
+
     def test_throttled_evidence_read_preserves_provider_usage(self) -> None:
         res = self._run_api_hosted(throttle_first_check_read=True)
+        self.assertEqual(res["evidence_reads"], 1)
         out = res["outcome"]
         self.assertEqual(res["total_calls"], 1)
         self.assertEqual(out.model_calls_started, 1)

@@ -130,12 +130,13 @@ may now be missing, skipped, or failed. The hosted API reader uses the PR
 and Git trees plus independent check runs on that head. ReviewSensei's own
 check is excluded. Reordering the independent checks has no effect.
 
-`v6_delivery_integrity_inputs_changed` means the saved review lacks a matching
-input digest. This includes reviews created before opt-in. An unreadable
-inventory or receipt produces its corresponding diagnostic. The historical
-write remains recorded. The run withholds the current verdict and, with the
-normal blocking policy and check permissions, updates the App check to
-`action_required`.
+`v6_delivery_integrity_inputs_missing` means the saved review has no usable
+input digest. This includes reviews created before opt-in.
+`v6_delivery_integrity_inputs_changed` means a saved digest differs from the
+current evidence. An unreadable inventory or receipt produces its own
+diagnostic. The historical write remains recorded. The run withholds the
+current verdict and, with the normal blocking policy and check permissions,
+updates the App check to `action_required`.
 
 Inspect the current evidence. After a transient read failure, an exact replay
 can reuse the original review. When an input has genuinely changed, use the
