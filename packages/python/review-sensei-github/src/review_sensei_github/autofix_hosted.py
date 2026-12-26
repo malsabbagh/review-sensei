@@ -60,8 +60,11 @@ def controller(en: Enrollment) -> HostRuntime:
     controller_dir = _absolute_dir(doc["controller"])
     service_dir = _absolute_dir(doc["service"])
     if expected_qualification == "operator":
-        if type(doc["controller_id"]) is not str or not _CONTROLLER_ID.fullmatch(
-            doc["controller_id"]
+        home = en.code.home
+        if (
+            home is None
+            or type(doc["controller_id"]) is not str
+            or not _CONTROLLER_ID.fullmatch(doc["controller_id"])
         ):
             refuse("host_unqualified")
         private.separate(
@@ -71,7 +74,7 @@ def controller(en: Enrollment) -> HostRuntime:
             private.directory(en.code.state),
             private.directory(en.code.repository, private=False),
             private.directory(en.code.executable.parent.parent, private=False),
-            private.directory(en.code.home),
+            private.directory(home),
         )
     return HostRuntime(
         en.code,
