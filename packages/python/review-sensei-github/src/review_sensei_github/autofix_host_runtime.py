@@ -1,4 +1,4 @@
-"""Private, synthetic-only transport for the enrolled CodeSensei host.
+"""Private transport for the enrolled CodeSensei host (synthetic or operator).
 
 The caller owns live GitHub admission and the exclusive Review session. No
 event field selects a path, executable, runtime, handler or controller.
@@ -41,7 +41,14 @@ def _sealed(key: bytes, domain: bytes, body: Document) -> Document:
     }
 
 
-def _request(root: Path, path: Path, key: str) -> Document:
+def _request(
+    root: Path,
+    path: Path,
+    key: str,
+    *,
+    qualification: str = "synthetic",
+    expected_configuration_sha256: str | None = None,
+) -> Document:
     private.directory(root)
     private.directory(root / "records")
     if path.parent.parent != root / "records" or path.name != "request.json":
@@ -63,8 +70,17 @@ def _request(root: Path, path: Path, key: str) -> Document:
         or request["operation_key"] != key
         or request["source_kind"] != "issue_comment"
         or request["head_repository_id"] != request["repository_id"]
-        or request["provider"] != "codex"
-        or request["model"] != "synthetic-model"
+        or (
+            expected_configuration_sha256 is not None
+            and request["configuration_sha256"] != expected_configuration_sha256
+        )
+        or (
+            qualification == "synthetic"
+            and (
+                request["provider"] != "codex" or request["model"] != "synthetic-model"
+            )
+        )
+        or (qualification == "operator" and request["model"] == "synthetic-model")
     ):
         refuse("host_request_invalid")
     return request
@@ -92,10 +108,27 @@ class HostRuntime:
     controller: Path
     service: Path
     controller_id: str
+    qualification: str = "synthetic"
+    configuration_sha256: str | None = None
 
     def _key(self, root: Path) -> bytes:
         if (
-            self.installation.home is not None
+            self.qualification not in ("synthetic", "operator")
+            or (self.qualification == "synthetic") != (self.installation.home is None)
+            or (
+                self.qualification == "operator"
+                and (
+                    type(self.configuration_sha256) is not str
+                    or not re.fullmatch(r"[0-9a-f]{64}", self.configuration_sha256)
+                )
+            )
+            or (
+                self.configuration_sha256 is not None
+                and (
+                    type(self.configuration_sha256) is not str
+                    or not re.fullmatch(r"[0-9a-f]{64}", self.configuration_sha256)
+                )
+            )
             or type(self.controller_id) is not str
             or not re.fullmatch(
                 r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
@@ -103,14 +136,17 @@ class HostRuntime:
             )
         ):
             refuse("host_unqualified")
-        private.separate(
+        paths = [
             private.directory(root),
             private.directory(self.controller),
             private.directory(self.service),
             self.installation.state,
             self.installation.repository,
             self.installation.executable.parent.parent,
-        )
+        ]
+        if self.installation.home is not None:
+            paths.append(private.directory(self.installation.home))
+        private.separate(*paths)
         path = self.service / "admission.key"
         key = private.read(path, maximum=32)
         if len(key) != 32 or stat.S_IMODE(path.lstat().st_mode) != 0o400:
@@ -141,8 +177,8 @@ class HostRuntime:
                 "schema": "sensei.autofix-host-response/1",
                 **binding,
                 "phase": phase,
-                "qualification": "synthetic",
-                "live_enabled": False,
+                "qualification": self.qualification,
+                "live_enabled": self.qualification == "operator",
                 "accepted": False,
                 "workspace_reusable": False,
                 "data_sha256": digest(data),
@@ -242,14 +278,21 @@ class HostRuntime:
             caps = self._call(root, action, self._key(root), binding, [])
             validate_public_document(caps, "autofix-capabilities")
             rows = caps["profiles"]
-            if (
-                len(rows) != 1
-                or caps["default_provider"] not in (None, "codex")
-                or rows[0]["provider"] != "codex"
-                or rows[0]["model"] != "synthetic-model"
-                or rows[0]["backend"] is not None
-                or rows[0]["context"] != "native-only"
-                or rows[0]["effort"] != "high"
+            if self.qualification == "synthetic":
+                if (
+                    len(rows) != 1
+                    or caps["default_provider"] not in (None, "codex")
+                    or rows[0]["provider"] != "codex"
+                    or rows[0]["model"] != "synthetic-model"
+                    or rows[0]["backend"] is not None
+                    or rows[0]["context"] != "native-only"
+                    or rows[0]["effort"] != "high"
+                ):
+                    refuse("host_unqualified")
+            elif not rows or any(row["model"] == "synthetic-model" for row in rows):
+                refuse("host_unqualified")
+            elif not any(
+                row["configuration_sha256"] == self.configuration_sha256 for row in rows
             ):
                 refuse("host_unqualified")
             return caps
@@ -260,7 +303,13 @@ class HostRuntime:
             output != record / "proposal.patch" or private.exists(output)
         ):
             refuse("host_export_invalid")
-        request = _request(root, request_path, key)
+        request = _request(
+            root,
+            request_path,
+            key,
+            qualification=self.qualification,
+            expected_configuration_sha256=self.configuration_sha256,
+        )
         binding["request_sha256"] = digest(request)
         secret = self._key(root)
         proof = record / "host-admission.json"

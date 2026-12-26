@@ -400,3 +400,92 @@ def test_unenrolled_delegation_cannot_authorize_publication(tmp_path, monkeypatc
         assert not publication_ready(owner, **options)
         register(root, options)
         assert not publication_ready(owner, **options)
+
+
+def test_require_hosted_controller_accepts_matching_synthetic_and_operator_only(
+    tmp_path, monkeypatch
+):
+    root, _, _ = setup_control(tmp_path, monkeypatch, mode="explicit", hosted=True)
+    inv_path = root / "enrollment.json"
+    pub_path = root / "publisher/control.json"
+    base_inv = parse_document(private.read(inv_path))
+    base_pub = parse_document(private.read(pub_path))
+
+    def write_pair(inv, pub):
+        pub = pub | {"enrollment_sha256": digest(inv)}
+        change(inv_path, inv)
+        change(pub_path, pub)
+
+    # Align synthetic enrollment grant.execution with hosted route.
+    base_inv = base_inv | {"grant": base_inv["grant"] | {"execution": "hosted"}}
+    write_pair(base_inv, base_pub)
+    # Synthetic hosted enrollment succeeds for synthetic or unspecified expectation.
+    assert control.require_hosted_controller(root) == "synthetic"
+    assert (
+        control.require_hosted_controller(root, expected_qualification="synthetic")
+        == "synthetic"
+    )
+    control.require_hosted_fixture(root)
+    with pytest.raises(ReviewInputError, match="wrong_execution_environment"):
+        control.require_hosted_controller(root, expected_qualification="operator")
+
+    home = tmp_path.resolve() / "code-home"
+    home.mkdir(mode=0o700)
+
+    op_inv = base_inv | {
+        "qualification": "operator",
+        "fixture_sha256": None,
+        "code": base_inv["code"] | {"home": str(home)},
+        "grant": base_inv["grant"]
+        | {
+            "authentication": "existing-native-account",
+            "inference": "remote",
+            "egress_allowed": True,
+        },
+    }
+    op_pub = base_pub | {"qualification": "live", "route": "hosted"}
+    write_pair(op_inv, op_pub)
+
+    # Guard: require_hosted_controller never opens publisher keys.
+    real_read = private.read
+
+    def guarded(path, **kwargs):
+        if path.parent == root / "publisher" and path.name.endswith(".key"):
+            pytest.fail("require_hosted_controller opened a publisher key")
+        return real_read(path, **kwargs)
+
+    monkeypatch.setattr(private, "read", guarded)
+    assert control.require_hosted_controller(root) == "operator"
+    assert (
+        control.require_hosted_controller(root, expected_qualification="operator")
+        == "operator"
+    )
+    with pytest.raises(ReviewInputError, match="wrong_execution_environment"):
+        control.require_hosted_fixture(root)
+    with pytest.raises(ReviewInputError, match="wrong_execution_environment"):
+        control.require_hosted_controller(root, expected_qualification="synthetic")
+    with pytest.raises(ReviewInputError, match="wrong_execution_environment"):
+        control.require_hosted_controller(root, expected_qualification="bogus")
+
+    # Every mismatch or path violation refuses cleanly without opening keys.
+    bad_pairs = [
+        (op_inv, op_pub | {"qualification": "synthetic"}),
+        (op_inv, op_pub | {"route": "local"}),
+        (op_inv | {"grant": op_inv["grant"] | {"execution": "local"}}, op_pub),
+        (op_inv | {"grant": op_inv["grant"] | {"authentication": "synthetic"}}, op_pub),
+        (op_inv | {"fixture_sha256": "a" * 64}, op_pub),
+        (op_inv | {"code": op_inv["code"] | {"home": None}}, op_pub),
+        (op_inv | {"code": op_inv["code"] | {"home": "relative/home"}}, op_pub),
+        (op_inv | {"code": op_inv["code"] | {"home": "/tmp/../home"}}, op_pub),
+        (base_inv, base_pub | {"qualification": "live"}),
+    ]
+    for inv, pub in bad_pairs:
+        write_pair(inv, pub)
+        with pytest.raises(ReviewInputError, match="wrong_execution_environment"):
+            control.require_hosted_controller(root)
+
+    # enrollment_sha256 mismatch
+    change(inv_path, op_inv)
+    change(pub_path, op_pub | {"enrollment_sha256": "0" * 64})
+    with pytest.raises(ReviewInputError, match="wrong_execution_environment"):
+        control.require_hosted_controller(root, expected_qualification="operator")

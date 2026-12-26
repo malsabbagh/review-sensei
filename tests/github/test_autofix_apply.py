@@ -872,3 +872,363 @@ def test_saved_first_observation_cannot_authorize_a_second_write(
         held = invoke(capsys, command, status=2)
         assert held["reason"] == "autofix_publisher_history_changed"
     assert box.calls == ["apply"]
+
+
+def _install_operator_publisher(
+    root,
+    *,
+    state_dir,
+    authorization_key,
+    receipt_key,
+    publisher_id=41,
+    committer_id=42,
+    route="hosted",
+):
+    from tests.support.autofix_publication import _install_role
+
+    root = Path(root)
+    inventory = parse_document(private.read(root / "enrollment.json"))
+    assert inventory["qualification"] == "operator"
+    launcher = Path(inventory["code"]["executable"])
+    folder = root / "publisher"
+    folder.mkdir(mode=0o700)
+    (folder / "ready").mkdir(mode=0o700)
+    settings = dict(
+        schema="sensei.autofix-publisher-control/1",
+        enabled=True,
+        enrollment_sha256=digest(inventory),
+        executable=str(launcher),
+        executable_sha256=sha(launcher.read_bytes()),
+        state_dir=str(state_dir),
+        route=route,
+        qualification="live",
+        publisher_id=publisher_id,
+        committer_id=committer_id,
+        signature_required=False,
+        dco_required=False,
+        coauthor_id=None,
+        expires_at=inventory["scope"]["expires_at"],
+        max_preflight_age_seconds=60,
+        proposal_key_sha256=sha(private.read(root / "seal.key", maximum=32)),
+        authorization_key_sha256=_install_role(
+            folder / "authorization.key", authorization_key
+        ),
+        receipt_key_sha256=_install_role(folder / "receipt.key", receipt_key),
+    )
+    private.create(folder / "control.json", canonical(settings))
+    return settings
+
+
+def _ready_operator(box, *, checked_at=NOW):
+    from tests.support.autofix_publication import _ready_record
+
+    folder = box.root / "publisher"
+    settings = parse_document(private.read(folder / "control.json"))
+    auth = parse_document(private.read(box.root / "publication/authorization.json"))
+    grant = dict(
+        authorization_sha256=digest(auth),
+        checked_at=checked_at,
+        expires_at=NOW + 40,
+    )
+    postimages = dict(
+        proposal_digest=box.selected,
+        qualification="live",
+    )
+    body = dict(
+        schema="sensei.autofix-publisher-ready/1",
+        authorization_sha256=digest(auth),
+        proposal_digest=auth["body"]["proposal_digest"],
+        operation_key=auth["body"]["operation_key"],
+        control_sha256=digest(settings),
+        grant_sha256=digest(grant),
+        postimages_sha256=digest(postimages),
+        checked_at=checked_at,
+        expires_at=NOW + 40,
+    )
+    marker = _ready_record(folder, body)
+    private.create(folder / "ready" / (digest(auth) + ".json"), canonical(marker))
+    return auth
+
+
+def setup_operator_case(base, monkeypatch, *, direct=False):
+    from review_sensei_github.autofix_enrollment import _Fixture
+    from review_sensei_github.autofix_intake import GitHubReader
+
+    box = Controls(base, monkeypatch)
+    mode = "apply" if direct else "explicit"
+    policy = CONFIG.replace(b"mode: propose", b"mode: " + mode.encode())
+    gh = box.history = History(oracle=box.history.scope.oracle_sha256, policy=policy)
+    gh.scope = replace(gh.scope, mode=mode)
+    if direct:
+        stamp = datetime.fromtimestamp(NOW - 1, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        gh.comment.update(
+            body="@reviewsensei autofix " + gh.label, created_at=stamp, updated_at=stamp
+        )
+        gh.source = replace(gh.source, body=gh.comment["body"], created_at=stamp)
+    home = base / "code-home"
+    controller_dir = base / "host"
+    service_dir = base / "review-service"
+    publisher = base / "separate-state"
+    for folder in (home, controller_dir, service_dir, publisher):
+        folder.mkdir(mode=0o700)
+    private.create(service_dir / "admission.key", bytes(range(32)))
+
+    config = box.doc["grant"]["configuration_sha256"]
+    box.caps = {
+        "schema": "sensei.autofix-capabilities/1",
+        "version": "0.1.0a1",
+        "platform": sys.platform,
+        "default_provider": None,
+        "profiles": [
+            {
+                "provider": "codex",
+                "model": "gpt-5.4",
+                "effort": "high",
+                "backend": "native-chatgpt",
+                "context": "native-only",
+                "keyed": True,
+                "configuration_sha256": config,
+                "available": True,
+                "reason": None,
+            }
+        ],
+    }
+    box.doc["scope"] = asdict(gh.scope) | {"reads": []}
+    box.doc.update(qualification="operator", fixture_sha256=None)
+    box.doc["code"]["home"] = str(home)
+    box.doc["grant"].update(
+        execution="hosted",
+        authentication="existing-native-account",
+        inference="remote",
+        egress_allowed=True,
+        qualified=True,
+    )
+    box.write("policy.yml", policy)
+    (box.root / "github-fixture.json").unlink()
+    site = box.code.executable.parent.parent / "lib/python3/site-packages"
+    with zipfile.ZipFile(box.code.wheel, "a") as archive:
+        for name in ("autofix_publish.py", "autofix_publish_control.py"):
+            path = site / "code_sensei" / name
+            path.write_bytes(b"# inert publisher\n")
+            archive.write(path, "code_sensei/" + name)
+    box.doc["code"]["build_sha256"] = sha(box.code.wheel.read_bytes())
+    box.code = replace(box.code, build_sha256=box.doc["code"]["build_sha256"])
+    box.save()
+    en = box.load()
+    facts = arguments()
+    for phase in ("baseline", "verification"):
+        facts[phase]["oracle_sha256"] = gh.scope.oracle_sha256
+    facts["request"]["model"] = "gpt-5.4"
+    facts["result"]["provenance"].update(
+        model="gpt-5.4", reported_model="gpt-5.4", backend="native-chatgpt"
+    )
+    identity = CodeIdentity("codex", "gpt-5.4", en.grant.configuration_sha256)
+    box.ledger = CodeLedger(
+        gh.admit(hosted=True, action="direct" if direct else "propose"),
+        SimpleNamespace(identity=identity),
+        facts,
+    )
+    box.ledger.documents["propose"]["provenance"]["backend"] = "native-chatgpt"
+    _install_operator_publisher(
+        box.root,
+        state_dir=publisher,
+        authorization_key=b"u" * 32,
+        receipt_key=b"v" * 32,
+        committer_id=42,
+        route="hosted",
+    )
+    private.record(
+        box.root / "host.json",
+        en.key,
+        dict(
+            schema="sensei.autofix-host-enrollment/1",
+            control_sha256=en.control_sha256,
+            controller=str(controller_dir),
+            service=str(service_dir),
+            controller_id="00000000-0000-4444-8888-000000000000",
+        ),
+    )
+    monkeypatch.setattr(
+        autofix_enrollment,
+        "os",
+        SimpleNamespace(
+            environ={"REVIEWSENSEI_AUTOFIX_READ_TOKEN": "operator-loopback-token"}
+        ),
+    )
+    monkeypatch.setattr(
+        autofix_enrollment.GitHubReader,
+        "authenticated",
+        lambda token: GitHubReader(_Fixture(gh.routes), token),
+    )
+
+    def observe(runtime, action, **kwargs):
+        assert runtime.qualification == "operator"
+        return (
+            box.caps
+            if action == "capabilities"
+            else box.ledger.invoke(action, **kwargs)
+        )
+
+    monkeypatch.setattr(hosted.HostRuntime, "invoke", observe)
+    command = HostedAutofixCommand(
+        gh.scope.repository,
+        gh.scope.repository_id,
+        42,
+        99,
+        "human",
+        805,
+        gh.source.created_at,
+        "direct" if direct else "propose",
+        gh.label,
+    )
+    if direct:
+        box.command = command
+        box.selected = None
+    else:
+        result = hosted.handle(box.root, command, expected_qualification="operator")
+        assert result.state == "preview_ready"
+        box.selected = result.proposal_digest
+    box.apply = [
+        "apply",
+        "--enrollment",
+        str(box.root),
+        "--expect-head",
+        gh.head,
+        "--proposal",
+        box.selected,
+        "--push",
+    ]
+    box.observe = ["reconcile", *box.apply[1:-1]]
+    box.calls = []
+    box.lose = False
+    box.owner = load_publisher(box.root)
+    assert box.owner.qualification == "live" and box.owner.route == "hosted"
+    monkeypatch.setattr(peer, "NOW", NOW)
+
+    def run(argv, folder):
+        cmd = argv[4]
+        assert (cmd == "apply") == ("--push" in argv)
+        assert private.exists(box.root / ".publication-attempt")
+        box.calls.append(cmd)
+        auth = parse_document(private.read(folder / "authorization.json"))
+        if box.lose and cmd == "apply":
+            raise TimeoutError("private transport detail")
+        frame = peer.response(box.owner, auth)
+        receipt_body = frame["data"]["receipt"]["body"] | {"qualification": "live"}
+        frame["data"]["receipt"] = peer.signed(
+            receipt_body,
+            box.owner.receipt_key,
+            b"codesensei:autofix-publication:v1\0",
+            "receipt_digest",
+        )
+        return canonical(frame)
+
+    monkeypatch.setattr(publish, "_run", run)
+    return box
+
+
+def _confirm_operator(box, *, timestamp=NOW, edited=False):
+    stamp = datetime.fromtimestamp(timestamp, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    command = HostedAutofixCommand(
+        "example/rules", 101, 42, 99, "human", 806, stamp, "apply", box.selected
+    )
+    comment = box.history.comment | dict(
+        id=806,
+        body=command.body,
+        created_at=stamp,
+        updated_at=stamp if not edited else "2000-01-01T00:00:00Z",
+    )
+    box.history.routes[f"/repos/{box.history.scope.repository}/issues/comments/806"] = (
+        comment
+    )
+    return command
+
+
+def test_operator_hosted_apply_requires_confirmation_and_ready_then_reconciles(
+    tmp_path, monkeypatch
+):
+    base = tmp_path.resolve()
+    box = setup_operator_case(base, monkeypatch)
+    command = _confirm_operator(box)
+
+    # Default (fixture/synthetic) handle_apply refuses operator enrollment without reading keys.
+    real_read = private.read
+
+    def guard_keys(path, **kwargs):
+        if path.parent == box.root / "publisher" and path.name.endswith(".key"):
+            pytest.fail("default handle_apply opened operator publisher key")
+        return real_read(path, **kwargs)
+
+    with monkeypatch.context() as guarded:
+        guarded.setattr(private, "read", guard_keys)
+        with pytest.raises(ReviewInputError, match="wrong_execution_environment"):
+            apply.handle_apply(box.root, command)
+
+    # Explicit operator apply holds until independent ready acknowledgement exists.
+    held = apply.handle_apply(box.root, command, expected_qualification="operator")
+    assert held.state == "held" and held.reason == "publisher_not_ready"
+    assert not box.calls
+
+    _ready_operator(box)
+    box.lose = True
+    with pytest.raises(ReviewInputError, match="publisher_unresolved"):
+        apply.handle_apply(box.root, command, expected_qualification="operator")
+    assert box.calls == ["apply"]
+
+    # Lost-ack replay reconciles read-only without a duplicate write.
+    box.lose = False
+    _, env = hosted_event(
+        base,
+        repository=command.repository,
+        repository_id=command.repository_id,
+        pull_request=command.pull_request,
+        actor_login=command.actor_login,
+        actor_id=command.actor_id,
+        comment_id=command.comment_id,
+        created_at=command.created_at,
+        body=command.body,
+    )
+    monkeypatch.setattr(hosted, "os", SimpleNamespace(environ=NoSecrets(env)))
+    hosted.plan_hosted(box.root, fixture=False)
+    output = Path(env["GITHUB_OUTPUT"]).read_text()
+    assert (
+        "autofix_state=confirmed" in output
+        and "autofix_reason=fresh_gates_pending" in output
+    )
+    assert peer.COMMIT in Path(env["GITHUB_STEP_SUMMARY"]).read_text()
+    assert box.calls == ["apply", "read"]
+    assert box.ledger.effects.count("propose") == 1
+
+
+def test_operator_hosted_apply_refuses_moved_head(tmp_path, monkeypatch):
+    base = tmp_path.resolve()
+    box = setup_operator_case(base, monkeypatch)
+    command = _confirm_operator(box)
+    # Move head SHA in loopback GitHub PR state.
+    pr_path = (
+        f"/repos/{box.history.scope.repository}/pulls/{box.history.scope.pull_request}"
+    )
+    box.history.routes[pr_path]["head"]["sha"] = "f" * 40
+    with pytest.raises(ReviewInputError, match="pr_ineligible_or_changed"):
+        apply.handle_apply(box.root, command, expected_qualification="operator")
+    assert not box.calls and not (box.root / "publication").exists()
+
+
+def test_operator_hosted_apply_refuses_without_explicit_confirmation(
+    tmp_path, monkeypatch
+):
+    base = tmp_path.resolve()
+    box = setup_operator_case(base, monkeypatch)
+    stamp = datetime.fromtimestamp(NOW, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    missing = HostedAutofixCommand(
+        "example/rules", 101, 42, 99, "human", 806, stamp, "apply", box.selected
+    )
+    with pytest.raises(ReviewInputError, match="github_read_incomplete"):
+        apply.handle_apply(box.root, missing, expected_qualification="operator")
+    with pytest.raises(ReviewInputError):
+        apply.handle_apply(
+            box.root,
+            _confirm_operator(box, edited=True),
+            expected_qualification="operator",
+        )
+    assert not box.calls and not (box.root / "publication").exists()

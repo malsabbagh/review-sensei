@@ -626,7 +626,7 @@ class HostedAutofixIngressTest(unittest.TestCase):
         with self.blocked(), patch.object(autofix_hosted, "handle") as handler:
             with self.assertRaisesRegex(ReviewInputError, "autofix_host_unqualified"):
                 autofix_hosted.plan_hosted(self.root)
-            for flags in (enrollment, ["--fixture"]):
+            for flags in (enrollment, ["--fixture"], ["--operator"]):
                 with (
                     patch.object(sys, "argv", ["hosted", *flags]),
                     redirect_stderr(io.StringIO()),
@@ -634,6 +634,15 @@ class HostedAutofixIngressTest(unittest.TestCase):
                     with self.assertRaises(SystemExit) as exc:
                         autofix_hosted.main()
                     self.assertEqual(exc.exception.code, 2)
+            with (
+                patch.object(
+                    sys, "argv", ["hosted", "--fixture", "--operator", *enrollment]
+                ),
+                redirect_stderr(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as exc:
+                    autofix_hosted.main()
+                self.assertEqual(exc.exception.code, 2)
             for key in ("GITHUB_EVENT_PATH", "GITHUB_OUTPUT"):
                 with patch.dict(self.env):
                     del self.env[key]
