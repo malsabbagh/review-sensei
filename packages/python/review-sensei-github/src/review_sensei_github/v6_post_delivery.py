@@ -2790,7 +2790,7 @@ def _publish_eligible_approval(
 ) -> tuple[int | None, tuple[str, ...]]:
     """Reserve the one per-head native write and reconcile its receipt before release."""
     existing_ids = []
-    for rid, review in owned_reviews.items():
+    for existing_id, review in owned_reviews.items():
         if review.get("state") != "APPROVED":
             continue
         original_head = _approval_body_head(
@@ -2802,7 +2802,7 @@ def _publish_eligible_approval(
             # GitHub can retarget the REST commit ID after a push; that does
             # not spend the one native approval for this head.
             if original_head == head_sha:
-                existing_ids.append(rid)
+                existing_ids.append(existing_id)
         elif original_head == head_sha:
             return None, ("approval_receipt_ambiguous",)
     if len(existing_ids) > 1:
