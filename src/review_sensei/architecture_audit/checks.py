@@ -264,7 +264,79 @@ def assemble(
     return report(q, inv.identity, rows, findings)
 
 
-def replay(q: Record, inv: Inventory, saved: Record, pin: str) -> Record:
+def validate_execution(
+    q: Record, inv: Inventory, saved: Record, prior: Record, pin: str | None
+) -> None:
+    """Check the separately trusted execution pin before replaying model evidence."""
+    require(
+        digest(prior) == pin
+        and prior["schema"] == "architecture-execution/v1"
+        and prior["request_digest"] == digest(q)
+        and prior["report_digest"] == saved["report_digest"]
+        and prior["coverage"] == saved["coverage"]
+        and prior["snapshot"] == q["snapshot"]
+        and prior["evaluated_at"] == q["evaluated_at"]
+        and prior["baseline_digest"] == q["baseline_digest"]
+        and prior["inventory_digest"] == inv.identity
+        and prior["config"]["profile"] == q["profile"],
+        "unbound execution receipt",
+    )
+    calls, limit = prior["provider_calls"], prior["max_calls"]
+    require(
+        type(calls) is int and type(limit) is int and 0 <= calls <= limit <= 64,
+        "invalid accounting",
+    )
+    work = {(w["rule_id"], w["scope"]): w for w in prior["work"]}
+    require(
+        len(work) == len(prior["work"]) and set(work) == set(inv.obligations),
+        "incomplete work",
+    )
+    rows = {(r["rule_id"], r["scope"]): r for r in saved["coverage"]}
+    total = 0
+    for pair, w in work.items():
+        rid, path = pair
+        count = w["provider_calls"]
+        reused = w["reused"]
+        semantic_rule = inv.rules[rid]["kind"] == "semantic"
+        require(
+            type(reused) is bool
+            and type(count) is int
+            and count >= 0
+            and w["source"] == (inv.files[path].oid if path in inv.files else None)
+            and (not count or (semantic_rule and not reused))
+            and (
+                not reused
+                or (
+                    prior["run"] == "incremental"
+                    and q["mode"] == "incremental"
+                    and w["reason"] == "unchanged"
+                    and rows[pair]["status"] == "assessed"
+                )
+            ),
+            "invalid work accounting",
+        )
+        if semantic_rule and (
+            rows[pair]["status"] == "assessed" or rows[pair]["reason"] == "observation"
+        ):
+            require(
+                (count or reused)
+                and prior["config"]["provider"]
+                and prior["config"]["config"],
+                "missing provider evidence",
+            )
+        total += count
+    require(total == calls, "provider call mismatch")
+
+
+def replay(
+    q: Record,
+    inv: Inventory,
+    saved: Record,
+    pin: str,
+    *,
+    prior: Record | None = None,
+    receipt_pin: str | None = None,
+) -> Record:
     """Rebuild deterministic witnesses. Preserve independently pinned model observations."""
     validate_public_document(saved, "architecture-report-v1")
     require(
@@ -272,6 +344,10 @@ def replay(q: Record, inv: Inventory, saved: Record, pin: str) -> Record:
         and digest({k: v for k, v in saved.items() if k != "report_digest"}) == pin,
         "wrong report pin",
     )
+    if q["profile"] == "semantic-v1":
+        if prior is None:
+            raise ValueError("missing execution receipt")
+        validate_execution(q, inv, saved, prior, receipt_pin)
     rows = {(r["rule_id"], r["scope"]): r for r in saved["coverage"]}
     checks = {}
     for pair in inv.obligations:

@@ -13,7 +13,7 @@ from pathlib import Path, PurePosixPath
 from ..context import _is_secret_like
 from ..errors import ReviewSenseiError
 from .contract import Record, digest, index, matches, parse
-from .git import entries, policy_text, read_blobs
+from .git import entries, policy_text, read_blobs, validate_roots
 
 MANIFESTS = {"pyproject.toml", "package.json", "requirements.txt"}
 EXCLUDED = {"vendor", "node_modules", "generated", ".venv", "dist", "__pycache__"}
@@ -256,6 +256,7 @@ class Inventory:
 
 
 def inventory(q: Record, roots: dict[str, Path]) -> Inventory:
+    validate_roots(roots)
     repo = q["repo_id"]
     pins = index(q["snapshot"], "repo_id")
     base = q["baseline"] or {}

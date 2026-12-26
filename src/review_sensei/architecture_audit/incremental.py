@@ -209,6 +209,7 @@ def run(
     for pair in sorted(keys, key=order):
         key = keys[pair]
         rid, path = pair
+        before = route.calls
         checks[pair] = (
             reused[pair] if pair in reused else check(q, inv, rid, path, route)
         )
@@ -218,6 +219,7 @@ def run(
                 scope=path,
                 source=graph.get(path, {}).get("blob"),
                 key=key,
+                provider_calls=route.calls - before,
                 reused=pair in reused,
                 reason="unchanged"
                 if pair in reused

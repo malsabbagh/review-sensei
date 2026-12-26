@@ -54,7 +54,8 @@ a rename. Expect one finding at `core/service.py:1`. The clean vector imports
    argument for inventory only. Use `--plan` to see files and gaps.
 4. Use one request per subject with the same project vector. Repeat
    `--repo ID=DIR` for policy and contract peers. Review resolves IDs through
-   these trusted local bindings. Never derive directories from the wire data.
+   these trusted local bindings. Use distinct, non-nested Git worktree or
+   bare repository roots. Never derive directories from the wire data.
 
 A Manager operator can repeat the following invocation after freezing each
 new snapshot and evaluation instant. Manager owns cadence and reservation.
@@ -78,7 +79,10 @@ digest, package digest and Git objects separately.
 Exit 0 means a document was produced. Exit 2 indicates refusal. A partial
 result can still contain confirmed drift. An `aligned` result requires
 completed coverage of all applicable obligations. Inventory-only runs make
-no conformance claim. A clean subject cannot prove project-wide coverage.
+no conformance claim. Execution describes coverage of applicable obligations.
+Inventory-only execution may complete without a baseline. Inventory-level
+gaps such as a missing subject still make execution partial. A clean subject
+cannot prove project-wide coverage.
 
 - `forbidden_import` checks Python imports against a dotted prefix.
   `forbidden_dependency` checks declared names in PEP 621 dependencies,
@@ -161,17 +165,29 @@ Fixture identity includes the response content. Credentials never enter
 these digests. The evaluation instant is applied after
 reuse. Uncertain effects, incompatible or corrupt evidence and non-ancestor
 history force recomputation. A partial result never replaces the cache.
-`--full` bypasses reads while preserving the original request digest. The
-execution receipt records actual work, provider calls and fallback reasons.
+`--full` bypasses reads while preserving the original request digest.
+A completed sweep updates the requested external cache. Omit `--cache`
+for an isolated comparison. The execution receipt records actual work,
+provider calls by obligation and fallback reasons.
 
 Use `--verify REPORT --report-digest PIN` with the original inputs for
 read-only replay. Deterministic evidence is reconstructed and independently
 pinned semantic observations are retained without contacting a provider.
 For a control run add `--full --compare REPORT --report-digest PIN` with a new
 `--receipt FILE` on the same request. This reports variation in evidence,
-coverage or verdict. For `semantic-v1`, also pass `--previous-receipt FILE`
-and `--previous-receipt-digest SHA256` from the original execution. Pin the
-exact compact receipt bytes as written. Switching providers or named
+coverage or verdict.
+
+For both verification and comparison with `semantic-v1`, supply
+`--previous-receipt FILE` and `--previous-receipt-digest SHA256` from
+the original execution. Save the receipt with `--receipt` at audit time
+and retain both pins independently of the files being presented later.
+Verify the exact compact receipt bytes as written. The receipt binds the
+report, coverage, snapshot, work and provider accounting. Offline checks
+cannot prove a live inference occurred when the caller supplies untrusted
+pins. Older semantic receipts without per-obligation counts require a new
+audit. Static replay needs only the original report pin.
+
+Switching providers or named
 destinations is refused before dispatch. A configuration change such as a
 different answer on the same fixture transport counts as
 variation even with identical evidence. Offline replay must exactly match

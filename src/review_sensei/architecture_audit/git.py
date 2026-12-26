@@ -31,6 +31,8 @@ def git(
 ) -> bytes:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
         GIT_NO_LAZY_FETCH="1",
         GIT_NO_REPLACE_OBJECTS="1",
         GIT_OPTIONAL_LOCKS="0",
@@ -54,6 +56,32 @@ def git(
         raw = output.read(limit + 1)
     require(len(raw) <= limit, "Git inventory over limit")
     return raw
+
+
+def validate_roots(roots: dict[str, Path]) -> None:
+    """Never let Git discover an ancestor database for an alleged binding."""
+    seen: list[Path] = []
+    for root in roots.values():
+        path = root.resolve()
+        require(
+            not any(
+                path.is_relative_to(other) or other.is_relative_to(path)
+                for other in seen
+            ),
+            "overlapping repositories",
+        )
+        seen.append(path)
+        if not path.is_dir():
+            continue  # Missing objects become explicit coverage gaps.
+        try:
+            bare = git(path, "rev-parse", "--is-bare-repository").strip() == b"true"
+            option = "--absolute-git-dir" if bare else "--show-toplevel"
+            top = Path(
+                os.fsdecode(git(path, "rev-parse", option).rstrip(b"\n"))
+            ).resolve()
+        except ValueError:
+            raise ValueError("unverified repository root") from None
+        require(top == path, "binding is not a repository root")
 
 
 def entries(

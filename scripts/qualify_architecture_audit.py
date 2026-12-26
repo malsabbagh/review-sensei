@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import runpy
 import subprocess
 import tempfile
@@ -35,6 +36,11 @@ def verify(condition, label):
 
 
 def qualify(executable: Path, output: Path, source: str):
+    verify(
+        re.fullmatch("[a-f0-9]{40}", source)
+        and git(ROOT, "rev-parse", source + "^{commit}") == source,
+        "exact source commit",
+    )
     output.mkdir(parents=True)
     env = {
         k: v
@@ -56,6 +62,7 @@ def qualify(executable: Path, output: Path, source: str):
     )
 
     def audit(name, q, roots, extra=(), planning=False):
+        verify(name not in manifest["cases"], "duplicate qualification case")
         path = output / (name + ".request.json")
         path.write_text(
             json.dumps(q, sort_keys=True, indent=2) + "\n", encoding="utf-8"

@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from ..errors import ReviewSenseiError
+from ..presentation import escape_markdown_label
 from ..providers.registry import (
     ProviderSettings,
     default_registry,
@@ -82,10 +83,11 @@ def configure(args: argparse.Namespace, q: Record) -> Route:
 
 
 def markdown(r: Record, q: Record) -> str:
+    label = escape_markdown_label
     lines = [
         f"# Architecture audit · {r['repo_id']}",
         f"Execution **{r['execution']}** · **{r['conclusion']}** · {r['evaluated_at']}",
-        f"Baseline {r['baseline_revision']} / {r['baseline_digest']}",
+        f"Baseline {label(str(r['baseline_revision']))} / {r['baseline_digest']}",
         f"Receipt `{r['report_digest']}`",
     ]
     for pin in q["snapshot"]:
@@ -96,7 +98,7 @@ def markdown(r: Record, q: Record) -> str:
         if rule["repo_id"] == q["repo_id"]:
             doc = rule["document"]
             lines.append(
-                f"- {rule['rule_id']} · {rule['expected']} · `{doc['repo_id']}@{doc['commit']}:{doc['path']}` SHA256 `{doc['sha256']}`"
+                f"- {rule['rule_id']} · {label(rule['expected'])} · {doc['repo_id']}@{doc['commit']}:{label(doc['path'])} SHA256 `{doc['sha256']}`"
             )
     lines.append("## Findings")
     for f in r["findings"]:
@@ -105,14 +107,16 @@ def markdown(r: Record, q: Record) -> str:
             + (f["exception_id"] or "")
         )
         for e in f["evidence"]:
-            lines.append(f"  - `{e['repo_id']}:{e['path']}:{e['line']}` · {e['blob']}")
+            lines.append(
+                f"  - {e['repo_id']}:{label(e['path'])}:{e['line']} · {e['blob']}"
+            )
     rows = r["coverage"]
     lines.append(
         f"## Coverage · {sum(row['status'] == 'assessed' for row in rows)}/{len(rows)}"
     )
     for row in rows:
         lines.append(
-            f"- {row['rule_id']} · `{row['scope']}` · {row['status']} {row['reason']}"
+            f"- {row['rule_id']} · {label(row['scope'])} · {row['status']} {row['reason']}"
         )
     return "\n".join(lines)
 
@@ -166,7 +170,7 @@ def main(argv: list[str]) -> int:
     p.add_argument(
         "--previous-receipt",
         type=Path,
-        help="Prior execution receipt for semantic comparison",
+        help="Pinned execution receipt for semantic replay or comparison",
     )
     p.add_argument(
         "--previous-receipt-digest",
@@ -191,11 +195,13 @@ def main(argv: list[str]) -> int:
             not args.compare or (args.receipt and not args.plan and not args.verify),
             "comparison requires receipt output",
         )
-        semantic_compare = bool(args.compare and q["profile"] == "semantic-v1")
+        semantic_replay = bool(
+            (args.compare or args.verify) and q["profile"] == "semantic-v1"
+        )
         require(
             bool(args.previous_receipt)
             == bool(args.previous_receipt_digest)
-            == semantic_compare,
+            == semantic_replay,
             "unexpected or missing previous receipt",
         )
         require(
@@ -237,28 +243,24 @@ def main(argv: list[str]) -> int:
             require(args.format == "json", "plan requires JSON")
             result = plan(q, inv, args.max_bytes)
         else:
+            prior = read(args.previous_receipt) if semantic_replay else None
+            previous_config = prior["config"] if prior is not None else None
+            previous = None
+            if args.compare or args.verify:
+                previous = read(args.compare or args.verify)
+                require(
+                    replay(
+                        q,
+                        inv,
+                        previous,
+                        args.report_digest,
+                        prior=prior,
+                        receipt_pin=args.previous_receipt_digest,
+                    )
+                    == previous,
+                    "prior report differs from pinned replay",
+                )
             if not args.verify:
-                previous = read(args.compare) if args.compare else None
-                if previous is not None:
-                    # Replay is an offline authenticity check only. Compare
-                    # the original document, never a regenerated substitute.
-                    require(
-                        replay(q, inv, previous, args.report_digest) == previous,
-                        "prior report differs from pinned replay",
-                    )
-                previous_config = None
-                if semantic_compare:
-                    prior = read(args.previous_receipt)
-                    require(
-                        digest(prior) == args.previous_receipt_digest
-                        and prior["schema"] == "architecture-execution/v1"
-                        and prior["request_digest"] == digest(q)
-                        and prior["report_digest"] == args.report_digest
-                        and isinstance(prior["config"], dict)
-                        and prior["config"]["profile"] == q["profile"],
-                        "invalid previous receipt",
-                    )
-                    previous_config = prior["config"]
                 route = configure(args, q)
                 if previous_config is not None:
                     # A changed fixture file simulates another answer on the
@@ -274,7 +276,7 @@ def main(argv: list[str]) -> int:
                 result, receipt = run(q, roots, inv, route, args.cache, args.full)
                 if previous is not None:
                     config_changed = (
-                        semantic_compare and previous_config != receipt["config"]
+                        semantic_replay and previous_config != receipt["config"]
                     )
                     evidence_changed = any(
                         previous[k] != result[k]
@@ -284,7 +286,7 @@ def main(argv: list[str]) -> int:
                         previous=previous["report_digest"],
                         previous_receipt_digest=args.previous_receipt_digest,
                         previous_config_digest=digest(previous_config)
-                        if semantic_compare
+                        if semantic_replay
                         else None,
                         config_changed=config_changed,
                         evidence_changed=evidence_changed,
@@ -300,7 +302,9 @@ def main(argv: list[str]) -> int:
                     and not args.allow_data_egress,
                     "replay is offline",
                 )
-                result = replay(q, inv, read(args.verify), args.report_digest)
+                if previous is None:
+                    raise ValueError("missing report")
+                result = previous
         print(
             markdown(result, q)
             if args.format == "markdown"

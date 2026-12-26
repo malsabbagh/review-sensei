@@ -368,13 +368,31 @@ def test_zero_inference_replay(roots, tmp_path):
             q,
             roots,
             inv,
-            Route(provider=FixtureProvider(path)),
+            Route(
+                provider=FixtureProvider(path),
+                profile="fixture",
+                config_digest=digest(["fixture", path.read_text()]),
+            ),
             tmp_path / "cache",
             full,
         )
 
     assert go()[1]["provider_calls"] == 1
-    assert go()[1]["provider_calls"] == 0
+    from review_sensei.architecture_audit.checks import replay
+
+    cached, execution = go()
+    assert execution["provider_calls"] == 0
+    assert (
+        replay(
+            q,
+            inv,
+            cached,
+            cached["report_digest"],
+            prior=execution,
+            receipt_pin=digest(execution),
+        )
+        == cached
+    )
     assert go(True)[1]["provider_calls"] == 1
 
 
@@ -435,8 +453,26 @@ def test_historical_semantic_and_variation(roots, tmp_path, capsys):
     ref = tmp_path / "saved"
     ref.write_text(saved)
     pin = ["--report-digest", json.loads(saved)["report_digest"]]
-    assert main([*args, "--verify", str(ref), *pin]) == 0
+    verify = [*args, "--verify", str(ref), *pin]
+    assert main(verify) == 2
+    assert main([*args, *model, "--full", "--cache", str(roots["app"] / "cache")]) == 2
+    assert not (roots["app"] / "cache").exists()
+    original = json.loads(prior.read_bytes())
+    verify.extend(["--previous-receipt", str(prior), "--previous-receipt-digest"])
+    assert main([*verify, digest(original)]) == 0
     assert capsys.readouterr().out == saved
+    for patch in [
+        dict(provider_calls=0),
+        dict(report_digest="0" * 64),
+        dict(request_digest="f" * 64),
+        dict(coverage=[]),
+        dict(work=[]),
+        dict(max_calls=0),
+    ]:
+        bad = {**original, **patch}
+        prior.write_text(json.dumps(bad))
+        assert main([*verify, digest(bad)]) == 2
+    prior.write_text(json.dumps(original))
     receipt = tmp_path / "receipt"
     compare = [
         *args,
@@ -578,7 +614,9 @@ def test_static_and_absent_providers(roots, tmp_path, capsys, monkeypatch):
         ("--provider-profile", "local"),
         ("--fixture-response", str(response)),
     ]:
-        assert main([*args, flag, value]) == 2
+        receipt = tmp_path / "not-created"
+        assert main([*args, flag, value, "--receipt", str(receipt)]) == 2
+        assert not receipt.exists()
         output = capsys.readouterr()
         assert not output.out and "invalid input" in output.err
         assert (
@@ -835,3 +873,17 @@ def test_configure_static_profile_rejected(provider, response, monkeypatch):
     )
     with pytest.raises(ValueError, match="unexpected provider"):
         command.configure(args, fixture("clean.request"))
+
+
+def test_external_bindings_and_escaped_markdown(roots):
+    from review_sensei.architecture_audit.command import markdown
+
+    q = fixture("boundary.request")
+    q["baseline"]["rules"][0]["expected"] = "Text\n# Fake\n<aside>[link](here)"
+    inv = inventory(repin(q, q["snapshot"][0]), roots)
+    rendered = markdown(evaluate(q, inv, Route()), q)
+    assert "\n# Fake" not in rendered and "<aside>" not in rendered
+    with pytest.raises(ValueError):
+        inventory(q, {"app": roots["app"], "peer": roots["app"]})
+    with pytest.raises(ValueError):
+        inventory(q, {"app": roots["app"] / "core", "peer": roots["peer"]})
