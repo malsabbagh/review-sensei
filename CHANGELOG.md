@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Separate confirmed GitHub writes from current approval in hosted workspace projections and hold conflicting readbacks ([#867](https://github.com/malsabbagh/review-sensei/issues/867)).
+
 - Add the optional [architecture audit](docs/architecture-audit.md) with pinned Git evidence, scoped rules and incremental replay ([#879](https://github.com/malsabbagh/review-sensei/issues/879)).
 
 ## 0.9.11 - 2026-12-24
