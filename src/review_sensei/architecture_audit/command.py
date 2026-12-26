@@ -18,7 +18,7 @@ from ..providers.registry import (
 from ..validation import read_bounded_utf8
 from .checks import Route, replay, validate_execution
 from .contract import Record, digest, read, require, validate_request
-from .incremental import run, save
+from .incremental import CACHE_REVISION, run, save
 from .inventory import inventory
 from .planner import plan
 
@@ -335,6 +335,10 @@ def main(argv: list[str]) -> int:
                         or args.previous_receipt_digest is None
                     ):
                         raise ValueError("stale or incompatible comparison report")
+                    require(
+                        prior["config"].get("cache_revision") == CACHE_REVISION,
+                        "prior R6 proof revision is incompatible; regenerate the prior report",
+                    )
                     prev_q = read(args.previous_request)
                     validate_request(prev_q, prev_q["baseline_digest"])
                     require(

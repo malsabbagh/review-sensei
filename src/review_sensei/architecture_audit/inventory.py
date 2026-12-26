@@ -14,6 +14,7 @@ from ..context import _is_secret_like
 from ..errors import ReviewSenseiError
 from .contract import Record, digest, index, matches, parse
 from .git import entries, policy_text, read_blobs, validate_roots
+from .retry_invocation import Key, module_name
 
 MANIFESTS = {"pyproject.toml", "package.json", "requirements.txt"}
 EXCLUDED = {"vendor", "node_modules", "generated", ".venv", "dist", "__pycache__"}
@@ -239,6 +240,7 @@ class Inventory:
     obligations: list[tuple[str, str]]
     layer_files: dict[tuple[str, str], Source] = field(default_factory=dict)
     present_repos: set[str] = field(default_factory=set)
+    layer_modules: dict[str, set[Key]] = field(default_factory=dict)
 
     @property
     def inventory_gaps(self) -> list[str]:
@@ -331,11 +333,18 @@ def inventory(q: Record, roots: dict[str, Path]) -> Inventory:
     peers = {}
     layer_files: dict[tuple[str, str], Source] = {}
     present_repos: set[str] = set()
+    layer_modules: dict[str, set[Key]] = defaultdict(set)
+    retry_rules = any(r["kind"] == "retry_amplification" for r in rules.values())
     for r_id, pin in pins.items():
         if r_id in roots and roots[r_id].is_dir():
             try:
-                entries(roots[r_id], pin["commit"], pin["tree"], path=None)
+                pinned = entries(roots[r_id], pin["commit"], pin["tree"], path=None)
                 present_repos.add(r_id)
+                if retry_rules:
+                    for path in pinned:
+                        name = module_name(path)
+                        if name is not None:
+                            layer_modules[name].add((r_id, path))
             except (KeyError, ValueError, OSError):
                 pass
     obligations: list[tuple[str, str]] = []
@@ -402,4 +411,5 @@ def inventory(q: Record, roots: dict[str, Path]) -> Inventory:
         obligations,
         layer_files=layer_files,
         present_repos=present_repos,
+        layer_modules=dict(layer_modules),
     )

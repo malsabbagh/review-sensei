@@ -16,6 +16,8 @@ from .git import git
 from .inventory import Inventory
 from .planner import lens
 
+CACHE_REVISION = 5
+
 
 def save(path: Path, record: Record) -> None:
     data = canonical(record)
@@ -53,7 +55,7 @@ def identity(q: Record, route: Route) -> Record:
         schema="architecture-cache/v1",
         tool_version=version,
         analyzer=VERSION,
-        cache_revision=4,
+        cache_revision=CACHE_REVISION,
         parser=list(sys.version_info[:3]),
         lens=digest(lens()),
         project=q["project_id"],
