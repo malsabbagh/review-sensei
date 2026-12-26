@@ -10,6 +10,9 @@
   "sdist_entries": {
     "verifier": "scripts/check_sdist_contract.py",
     "required": [
+      "src/review_sensei/schemas/architecture-baseline-v1.schema.json",
+      "src/review_sensei/schemas/architecture-request-v1.schema.json",
+      "src/review_sensei/schemas/architecture-report-v1.schema.json",
       "src/review_sensei/schemas/autofix-capabilities.schema.json",
       "src/review_sensei/schemas/autofix-request.schema.json",
       "src/review_sensei/schemas/autofix-result.schema.json",

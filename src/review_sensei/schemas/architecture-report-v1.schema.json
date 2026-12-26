@@ -1,0 +1,350 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://reviewsensei.dev/schemas/v1/architecture-report-v1.schema.json",
+  "title": "ReviewSensei architecture report v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "request_digest",
+    "project_id",
+    "repo_id",
+    "snapshot",
+    "baseline_digest",
+    "evaluated_at",
+    "mode",
+    "profile",
+    "baseline_revision",
+    "analyzer_version",
+    "execution",
+    "conclusion",
+    "coverage",
+    "findings",
+    "inventory_digest",
+    "report_digest"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": "architecture-report/v1"
+    },
+    "request_digest": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "maxLength": 128
+    },
+    "project_id": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_.-]+$",
+      "maxLength": 128
+    },
+    "repo_id": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_.-]+$",
+      "maxLength": 128
+    },
+    "snapshot": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "repo_id",
+          "commit",
+          "tree"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "repo_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_.-]+$",
+            "maxLength": 128
+          },
+          "commit": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{40}$",
+            "maxLength": 128
+          },
+          "tree": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{40}$",
+            "maxLength": 128
+          }
+        }
+      },
+      "minItems": 1,
+      "maxItems": 100000
+    },
+    "baseline_digest": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$",
+          "maxLength": 128
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "evaluated_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "maxLength": 128
+    },
+    "mode": {
+      "enum": [
+        "full",
+        "incremental"
+      ]
+    },
+    "profile": {
+      "enum": [
+        "static-v1",
+        "semantic-v1"
+      ]
+    },
+    "baseline_revision": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_.-]+$",
+          "maxLength": 128
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "analyzer_version": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_.-]+$",
+      "maxLength": 128
+    },
+    "execution": {
+      "enum": [
+        "completed",
+        "partial"
+      ]
+    },
+    "conclusion": {
+      "enum": [
+        "aligned",
+        "drift",
+        "incomplete",
+        "inventory_only"
+      ]
+    },
+    "coverage": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "rule_id",
+          "repo_id",
+          "scope",
+          "kind",
+          "status",
+          "reason",
+          "evidence"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "rule_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_.-]+$",
+            "maxLength": 128
+          },
+          "repo_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_.-]+$",
+            "maxLength": 128
+          },
+          "scope": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "kind": {
+            "enum": [
+              "module",
+              "boundary"
+            ]
+          },
+          "status": {
+            "enum": [
+              "assessed",
+              "unknown",
+              "failed"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 4096
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "repo_id",
+                "path",
+                "blob",
+                "line",
+                "end_line"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "repo_id": {
+                  "type": "string",
+                  "pattern": "^[a-zA-Z0-9_.-]+$",
+                  "maxLength": 128
+                },
+                "path": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "blob": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{40}$",
+                  "maxLength": 128
+                },
+                "line": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2147483647
+                },
+                "end_line": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2147483647
+                }
+              }
+            },
+            "minItems": 0,
+            "maxItems": 100000
+          }
+        }
+      },
+      "minItems": 0,
+      "maxItems": 100000
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "finding_id",
+          "rule_id",
+          "repo_id",
+          "scope",
+          "disposition",
+          "exception_id",
+          "expected",
+          "evidence"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "finding_id": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$",
+            "maxLength": 128
+          },
+          "rule_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_.-]+$",
+            "maxLength": 128
+          },
+          "repo_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_.-]+$",
+            "maxLength": 128
+          },
+          "scope": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "disposition": {
+            "enum": [
+              "confirmed_drift",
+              "approved_exception",
+              "observation"
+            ]
+          },
+          "exception_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_.-]+$",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "expected": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "repo_id",
+                "path",
+                "blob",
+                "line",
+                "end_line"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "repo_id": {
+                  "type": "string",
+                  "pattern": "^[a-zA-Z0-9_.-]+$",
+                  "maxLength": 128
+                },
+                "path": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "blob": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{40}$",
+                  "maxLength": 128
+                },
+                "line": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2147483647
+                },
+                "end_line": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2147483647
+                }
+              }
+            },
+            "minItems": 1,
+            "maxItems": 100000
+          }
+        }
+      },
+      "minItems": 0,
+      "maxItems": 100000
+    },
+    "inventory_digest": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "maxLength": 128
+    },
+    "report_digest": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "maxLength": 128
+    }
+  }
+}

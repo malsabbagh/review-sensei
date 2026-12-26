@@ -182,6 +182,10 @@ def main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) -
 def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) -> int:
     _configure_standard_streams()
     args_list = list(argv) if argv is not None else sys.argv[1:]
+    if args_list and args_list[0] == "architecture-audit":
+        from ..architecture_audit.command import main as audit_main
+
+        return audit_main(args_list[1:])
     if args_list and args_list[0] in _MOVED_TO_GITHUB_CLI:
         return _delegate_moved_command(args_list)
     # The default review command is flag-based, so optional commands cannot be

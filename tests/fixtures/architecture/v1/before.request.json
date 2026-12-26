@@ -1,0 +1,59 @@
+{
+  "baseline": {
+    "approved_by": "Owner",
+    "exceptions": [
+      {
+        "exception_id": "transition",
+        "expires_at": "2026-01-01T00:00:00Z",
+        "owner": "Team",
+        "path": "core/service.py",
+        "rationale": "Temporary migration",
+        "repo_id": "app",
+        "rule_id": "core"
+      }
+    ],
+    "modules": [],
+    "project_id": "demo",
+    "repositories": [
+      {
+        "default_ref": "refs/heads/main",
+        "repo_id": "app"
+      }
+    ],
+    "revision": "r3",
+    "rules": [
+      {
+        "document": {
+          "commit": "692413aea6678bddafb0c8cde89234cc2587c002",
+          "path": "docs/rule.md",
+          "repo_id": "app",
+          "sha256": "7b2ad1c91328c8e602180a2c3c2e7db090662ecbeeac1c843e555cfd6d5d27ff"
+        },
+        "expected": "Keep sdk out of core.",
+        "kind": "forbidden_import",
+        "peer": "",
+        "repo_id": "app",
+        "rule_id": "core",
+        "scope": [
+          "core/*.py"
+        ],
+        "target": "sdk"
+      }
+    ],
+    "schema": "architecture-baseline/v1"
+  },
+  "baseline_digest": "ab9fd2f54d1ae4fd37378240b53c4f8e38c243243ad09761a8fdc7a6a7828d6e",
+  "evaluated_at": "2025-12-31T23:59:59Z",
+  "mode": "full",
+  "profile": "static-v1",
+  "project_id": "demo",
+  "repo_id": "app",
+  "schema": "architecture-request/v1",
+  "snapshot": [
+    {
+      "commit": "2f4a66a40805233263b240ab4d319e2183d9854e",
+      "repo_id": "app",
+      "tree": "8f1bde5f7f365bd8fef5d2c3a05bd380a47bd97e"
+    }
+  ]
+}

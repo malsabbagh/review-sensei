@@ -1,0 +1,248 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://reviewsensei.dev/schemas/v1/architecture-baseline-v1.schema.json",
+  "title": "ReviewSensei architecture baseline v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "project_id",
+    "revision",
+    "approved_by",
+    "repositories",
+    "modules",
+    "rules",
+    "exceptions"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": "architecture-baseline/v1"
+    },
+    "project_id": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_.-]+$",
+      "maxLength": 128
+    },
+    "revision": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_.-]+$",
+      "maxLength": 128
+    },
+    "approved_by": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "repositories": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "repo_id",
+          "default_ref"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "repo_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_.-]+$",
+            "maxLength": 128
+          },
+          "default_ref": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          }
+        }
+      },
+      "minItems": 1,
+      "maxItems": 100000
+    },
+    "modules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "repo_id",
+          "module_id",
+          "paths"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "repo_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_.-]+$",
+            "maxLength": 128
+          },
+          "module_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_.-]+$",
+            "maxLength": 128
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "minItems": 1,
+            "maxItems": 100000
+          }
+        }
+      },
+      "minItems": 0,
+      "maxItems": 100000
+    },
+    "rules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "rule_id",
+          "repo_id",
+          "kind",
+          "scope",
+          "target",
+          "peer",
+          "document",
+          "expected"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "rule_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_.-]+$",
+            "maxLength": 128
+          },
+          "repo_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_.-]+$",
+            "maxLength": 128
+          },
+          "kind": {
+            "enum": [
+              "forbidden_import",
+              "forbidden_dependency",
+              "no_cycles",
+              "contract",
+              "semantic"
+            ]
+          },
+          "scope": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "minItems": 1,
+            "maxItems": 100000
+          },
+          "target": {
+            "type": "string",
+            "maxLength": 4096
+          },
+          "peer": {
+            "type": "string",
+            "maxLength": 4096
+          },
+          "document": {
+            "type": "object",
+            "required": [
+              "repo_id",
+              "commit",
+              "path",
+              "sha256"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "repo_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_.-]+$",
+                "maxLength": 128
+              },
+              "commit": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{40}$",
+                "maxLength": 128
+              },
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$",
+                "maxLength": 128
+              }
+            }
+          },
+          "expected": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          }
+        }
+      },
+      "minItems": 1,
+      "maxItems": 100000
+    },
+    "exceptions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "exception_id",
+          "rule_id",
+          "repo_id",
+          "path",
+          "owner",
+          "rationale",
+          "expires_at"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "exception_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_.-]+$",
+            "maxLength": 128
+          },
+          "rule_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_.-]+$",
+            "maxLength": 128
+          },
+          "repo_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_.-]+$",
+            "maxLength": 128
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "owner": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "rationale": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "expires_at": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+            "maxLength": 128
+          }
+        }
+      },
+      "minItems": 0,
+      "maxItems": 100000
+    }
+  }
+}

@@ -1,0 +1,230 @@
+# Standalone architecture audit
+
+Run `review-sensei architecture-audit` manually with local Git object databases.
+It reads committed objects, never checks out or executes the subject, and has
+no PR, publisher, approval, repair or scheduling interface. No other Sensei
+installation is needed. An audit reports only the approved checks on its
+subject repository at the supplied instant.
+
+## Try a reproducible audit
+
+From this source distribution's Git checkout, with the candidate installed,
+use the synthetic owner-approved policy and disposable Git histories.
+The constant pin below applies only to this fixture.
+
+```sh
+vectors=tests/fixtures/architecture/v1
+work=$(mktemp -d)
+python3 "$vectors/repositories.py" "$work/demo"
+pin=30c518fa15a4822011f5ee302f53221cd9cbed65267755ba2a79851f5ff4f748
+audit_fixture() {
+  review-sensei architecture-audit --request "$vectors/drift.request.json" \
+    --repo "app=$work/demo/app" --approved-baseline "$pin" "$@"
+}
+audit_fixture --plan
+audit_fixture --receipt "$work/run.json" > "$work/report.json"
+audit_fixture --format markdown
+audit_fixture --verify "$work/report.json" \
+  --report-digest 83ce4c72377ec41722f3fd0b0d282fea936e87c2de1441a8cc761d971422202e
+```
+
+The drift request selects an earlier commit even though the fixture ends on
+a rename. Expect one finding at `core/service.py:1`. The clean vector imports
+`sdk_tools`. The prohibited prefix is `sdk` or its dotted children.
+
+## Audit your repository
+
+1. Obtain an immutable baseline and its canonical digest from an independent
+   owner approval record. Use the [baseline example](../tests/fixtures/architecture/v1/baseline.json)
+   as a format reference. Keep stable IDs and give policy edits new revisions.
+   An inferred design, a previous result, or an `approved_by` string cannot
+   supply this authority. Anyone with the ability to choose the pin controls
+   the policy. Keep that input outside the audited tree.
+2. Bind each rule to the owner repository ID, full commit, exact Markdown path
+   and raw SHA-256. Only required, bounded, digest-matching documents pass
+   repository context admission. The pinned rule declaration specifies the
+   check. Prose is never compiled into policy. Packaged architecture lens
+   defaults remain independent of this repository's optional rules.
+3. Resolve refs once. Copy the [request shape](../tests/fixtures/architecture/v1/clean.request.json),
+   insert the approved baseline verbatim, its digest and the project ID.
+   For each repo capture `commit=$(git rev-parse --verify 'HEAD^{commit}')`
+   and `git rev-parse "$commit^{tree}"`. Sort the unique snapshot by repo ID.
+   Use UTC seconds such as `2026-01-01T00:00:00Z` in `evaluated_at`.
+   Use `baseline: null` and `baseline_digest: null` without an approval
+   argument for inventory only. Use `--plan` to see files and gaps.
+4. Use one request per subject with the same project vector. Repeat
+   `--repo ID=DIR` for policy and contract peers. Review resolves IDs through
+   these trusted local bindings. Use distinct, non-nested Git worktree or
+   bare repository roots. Never derive directories from the wire data.
+
+A Manager operator can repeat the following invocation after freezing each
+new snapshot and evaluation instant. Manager owns cadence and reservation.
+An independent operator can use the same files. No recurring job is installed.
+
+```sh
+review-sensei architecture-audit --request "$request" \
+  --repo "app=$app_dir" --repo "peer=$peer_dir" \
+  --approved-baseline "$owner_pin" --cache "$private/app.cache" \
+  --receipt "$private/$run.execution.json" > "$private/$run.report.json"
+```
+
+Keep cache and receipt files outside the subject repositories, in an
+operator-private directory with one writer. Treat the cache as trusted local
+state. Its checksum detects accidental corruption. Never import an untrusted
+cache. Retain the exact original request, report, execution receipt, approved
+digest, package digest and Git objects separately.
+
+## Interpret the evidence
+
+Exit 0 means a document was produced. Exit 2 indicates refusal. A partial
+result can still contain confirmed drift. An `aligned` result requires
+completed coverage of all applicable obligations. Inventory-only runs make
+no conformance claim. Execution describes coverage of applicable obligations.
+Inventory-only execution may complete without a baseline. Inventory-level
+gaps such as a missing subject still make execution partial. A clean subject
+cannot prove project-wide coverage.
+
+- `forbidden_import` checks Python imports against a dotted prefix.
+  `forbidden_dependency` checks declared names in PEP 621 dependencies,
+  simple requirements lines and npm dependency maps. No dependency install
+  or dynamic resolution is performed.
+- `no_cycles` follows supported static Python imports across batches and
+  reports ordered source anchors including the closing edge. Resolution is
+  syntactic, with package, relative and src-layout support. Runtime imports,
+  ambiguous resolution and wildcard imports can leave gaps.
+- `contract` compares UTF-8 consumer files against the exact producer
+  `peer` and `target` path by Git blob identity. Both ends are mandatory.
+  The producer must be a distinct registered repository. Missing pins
+  produce incomplete snapshot coverage. A missing peer stays unknown. This checks byte equality only.
+- `semantic` uses a separately selected named `--provider-profile` with
+  `profile: semantic-v1` or a credential-free `--fixture-response FILE`.
+  No provider is selected by default. Remote named profiles also require
+  `--allow-data-egress URL` on this invocation. The URL must exactly match
+  the selected remote profile's base URL and the single destination set by
+  the operator in `REVIEWSENSEI_ARCHITECTURE_APPROVED_ENDPOINT`. Configure
+  that value in the trusted host environment, independently of project files
+  and invocation arguments. Neither value can set or redirect a destination.
+  The local operator controls the process. A wrapper accepting untrusted
+  requests must keep its environment and provider arguments separate from
+  the request, which contains no endpoint or named provider settings.
+  Omit this flag for local profiles. A credential alone grants no
+  permission. Named profiles fix the endpoint, model and routing policy.
+  Custom endpoint overrides are unavailable. Review the destination and
+  [data handling](data-handling.md) before opting in. A model observation
+  carries a validated line and leaves coverage incomplete. Only deterministic
+  checks can confirm drift. A failed, invalid or skipped result leaves a gap.
+- Exceptions bind an exact rule, repo and literal path under the owner pin.
+  Owner and rationale are mandatory. At the UTC expiry the underlying finding
+  returns. A historical receipt keeps its evaluation instant.
+
+Patterns match path segments case-sensitively. `**` spans zero or more
+segments. Overlapping module assignments leave an explicit gap. Each matched
+rule/path pair has one coverage row, including excluded or unsupported
+required files. Unmatched patterns have their own unknown row. A file outside
+the rule scopes has no rule obligation. Module coverage is separate.
+Root documentation and text files belong to the repository root. Unmapped
+files, including those in inventory-only runs, have an unknown
+`_inventory` row, even outside rule scopes. Assign them with an approved module mapping. For multiple
+import uncertainties the first reason is retained through resolution.
+Plan `gaps` and the execution receipt's `inventory_gaps` include each
+unknown file's reason and path, even outside rule scopes. The report covers
+approved obligations. For example, an unsupported file unrelated to a
+Python import rule cannot invalidate that check. An unsupported file matched
+by the rule makes coverage partial.
+The plan separates excluded, unknown and read files, public definitions,
+dependency edges, module batches
+and mandatory boundaries. Primary byte offsets are zero-based and half-open.
+Anchors use one-based lines, with line 1 as the file anchor for an empty file.
+Both `line` and `end_line` must be positive integers. V1 uses single-line
+anchors. Consumers must check equality at runtime as JSON Schema cannot
+compare sibling values. Replay validates both against the exact source.
+Binary, generated and vendor files, links, submodules, missing blobs and
+unsupported languages are explicit. The local read limits are 4 MiB per blob
+and 128 MiB total distinct subject blobs. Git SHA-1 object IDs are required.
+
+The planner measures UTF-8 frames. Semantic inputs repeat required context
+without counting it toward source coverage. Set `--max-bytes` to the selected
+route's usable byte capacity, allowing for output tokens and wire framing.
+The default and maximum are both 262144 bytes. This is an operator ceiling,
+independent of provider context limits. No token-to-byte conversion is
+assumed. An oversized encoded request fails its obligation before dispatch.
+Exhaustion partway through a file leaves that obligation unknown with
+`provider_budget` and no partial clean evidence.
+The call limit defaults to eight, with a five-minute inference deadline.
+`--plan` makes zero calls. Inference receives only the scoped primary text,
+module/path, architecture lens and approved expectation/document through
+local sanitization. JSON responses have `verdict` (clean, observation or
+unknown) and an absolute integer `line` within the admitted slice. The
+planner refuses sanitized frames that change the primary line range.
+
+## Replay and comparison
+
+With request mode `incremental`, only complete evidence can seed reuse. Review
+rebuilds the inventory and propagates changes through prior and current
+reverse dependencies. Policy, exceptions, module, peer, tool, parser, lens
+and route identities participate. Parser identity includes the Python patch
+version. The call limit caps new work and does not invalidate completed
+evidence. Named route identity includes the adapter,
+endpoint, model, routing policy, timeout and maximum output tokens. Changes
+to either budget invalidate reuse because they can affect completion.
+Fixture identity includes the response content. Credentials never enter
+these digests. The evaluation instant is applied after
+reuse. Uncertain effects, incompatible or corrupt evidence and non-ancestor
+history force recomputation. A partial result never replaces the cache.
+`--full` bypasses reads while preserving the original request digest.
+A completed sweep updates the requested external cache. Omit `--cache`
+for an isolated comparison. The execution receipt records actual work,
+provider calls by obligation and fallback reasons.
+
+Use `--verify REPORT --report-digest PIN` with the original inputs for
+read-only replay. Deterministic evidence is reconstructed and independently
+pinned semantic observations are retained without contacting a provider.
+For a control run add `--full --compare REPORT --report-digest PIN` with a new
+`--receipt FILE` on the same request. This reports variation in evidence,
+coverage or verdict.
+
+For both verification and comparison with `semantic-v1`, supply
+`--previous-receipt FILE` and `--previous-receipt-digest SHA256` from
+the original execution. Save the receipt with `--receipt` at audit time
+and retain both pins independently of the files being presented later.
+Verify the exact compact receipt bytes as written. The receipt binds the
+report, coverage, snapshot, work and provider accounting. Offline checks
+cannot prove a live inference occurred when the caller supplies untrusted
+pins. Older semantic receipts without per-obligation counts require a new
+audit. Static replay needs only the original report pin.
+
+Switching providers or named
+destinations is refused before dispatch. A configuration change such as a
+different answer on the same fixture transport counts as
+variation even with identical evidence. Offline replay must exactly match
+the original pinned report. The comparison uses that original document,
+records the prior receipt and configuration digests, and distinguishes
+`evidence_changed` (coverage, findings, execution or conclusion) from
+`config_changed`. Either change makes `variation` true. Live model results may vary.
+
+## Wire format and installed qualification
+
+The packaged [baseline](../src/review_sensei/schemas/architecture-baseline-v1.schema.json),
+[request](../src/review_sensei/schemas/architecture-request-v1.schema.json)
+and [report](../src/review_sensei/schemas/architecture-report-v1.schema.json)
+use closed v1 objects. Hash compact sorted-key UTF-8 JSON with unescaped
+Unicode, no duplicate keys, floats or trailing newline, preserving array order.
+Use lowercase SHA-256. Omit only `report_digest` when hashing the report.
+Finding identity hashes the array of project ID, subject ID, rule ID, scope
+and ordered [repo ID, path, line] triples. The inventory digest hashes the
+path-sorted [path, Git mode, object ID] rows. Consumers must verify the
+independent request, approval and report pins and every relevant obligation.
+A receipt grants no authority to change files or publish a decision.
+
+Run the following once per installed Python and npm executable using a new
+output directory outside the checkout. The harness saves exact receipts,
+uses a private scratch Git object store for the planted SDK import and
+performs no live inference. The first-party check covers the OpenAI import
+clause on the seven declared core files under a synthetic test approval.
+The full cross-tool pilot and live provider qualification are separate.
+
+```sh
+python3 -I scripts/qualify_architecture_audit.py \
+  --executable "$installed_bin" --source "$(git rev-parse HEAD)" \
+  --output "$private/new-qualification"
+```
