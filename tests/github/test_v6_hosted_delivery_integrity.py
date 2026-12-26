@@ -972,6 +972,7 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
         omit_requirement: bool = False,
         extra_out_of_scope: bool = False,
         claims: tuple[dict[str, Any], ...] = (),
+        caller_ci_receipts: tuple[dict[str, Any], ...] = (),
         check_runs: list[dict[str, Any]] | None = None,
         check_runs_total: int | None = None,
         live_head_override: str | None = None,
@@ -1329,6 +1330,7 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
                 delivery_integrity_repo_path=None,
                 delivery_integrity_use_github_api=True,
                 delivery_integrity_claims=claims,
+                delivery_integrity_ci_receipts=caller_ci_receipts,
             )
             outcome = runner.run(run_cfg)
             reviews_after_first = len(pr.reviews)
@@ -1442,6 +1444,25 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
         )
         self.assertEqual(res["pr"].reviews[0]["state"], "CHANGES_REQUESTED")
         self.assertIn("ci-unit", res["pr"].reviews[0]["body"])
+
+    def test_api_ignores_caller_supplied_ci_receipts(self) -> None:
+        res = self._run_api_hosted(
+            check_runs=[],
+            caller_ci_receipts=(
+                {
+                    "check_id": "ci-unit",
+                    "head_sha": "ignored",
+                    "status": "completed",
+                    "conclusion": "success",
+                },
+            ),
+        )
+        self.assertEqual(res["outcome"].status, "completed")
+        self.assertFalse(res["outcome"].delivery_integrity["approval_eligible"])
+        self.assertEqual(
+            res["outcome"].delivery_integrity["verdict"], "changes_requested"
+        )
+        self.assertEqual(res["pr"].reviews[0]["state"], "CHANGES_REQUESTED")
 
     def test_api_head_mismatch_and_truncated_inventory_hold_fail_closed(self) -> None:
         mismatch = self._run_api_hosted(live_head_override="f" * 40)
@@ -1637,6 +1658,34 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
             self.assertTrue(captured["config"].delivery_integrity_use_github_api)
             self.assertIsNone(captured["config"].delivery_integrity_repo_path)
 
+            # Symlink is rejected even when policy_root is omitted.
+            sym_contract = root / "sym-contract.json"
+            sym_contract.symlink_to(contract_path)
+            from review_sensei.errors import ReviewInputError
+
+            with (
+                patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=False),
+                self.assertRaises(ReviewInputError) as sym_ctx,
+            ):
+                run_v6_pilot_cli(
+                    [
+                        "--repository",
+                        REPOSITORY,
+                        "--repository-id",
+                        str(REPO_ID),
+                        "--pull-request",
+                        str(PR_NUMBER),
+                        "--head-sha",
+                        head_sha,
+                        "--delivery-integrity-contract",
+                        str(sym_contract),
+                        "--delivery-integrity-github-api",
+                    ]
+                )
+            self.assertEqual(
+                sym_ctx.exception.diagnostic, "v6_delivery_integrity_invalid_cli_input"
+            )
+
     def test_api_inventory_preserves_modes_types_and_rejects_unchanged_or_truncated_tree(
         self,
     ) -> None:
@@ -1647,7 +1696,6 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
         from review_sensei_github.v6_delivery_integrity import (
             build_github_api_diff_tree_inventory,
             fetch_github_ci_receipts,
-            merge_ci_receipts,
         )
         from review_sensei_github.v6_transport import DualCredentialGitHubClient
 
@@ -1667,6 +1715,8 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
             head_mode: str = "100755",
             truncated: bool = False,
             head_oid: str = oid_a,
+            changed_files: int = 1,
+            compare_files_override: list[dict[str, Any]] | None = None,
             check_runs: list[dict[str, Any]] | None = None,
         ) -> DualCredentialGitHubClient:
             def _wf(call: dict[str, Any]) -> tuple[int, dict[str, str], Any]:
@@ -1679,7 +1729,7 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
                         {
                             "base": {"sha": base_sha},
                             "head": {"sha": head_sha},
-                            "changed_files": 1,
+                            "changed_files": changed_files,
                         },
                     )
                 if path == f"/repos/{OWNER}/{REPO}/compare/{base_sha}...{head_sha}":
@@ -1690,14 +1740,18 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
                         {},
                         {
                             "merge_base_commit": {"sha": base_sha},
-                            "files": [
-                                {
-                                    "filename": "run.sh",
-                                    "status": compare_status,
-                                    "sha": head_oid,
-                                    "changes": 0,
-                                }
-                            ],
+                            "files": (
+                                compare_files_override
+                                if compare_files_override is not None
+                                else [
+                                    {
+                                        "filename": "run.sh",
+                                        "status": compare_status,
+                                        "sha": head_oid,
+                                        "changes": 0,
+                                    }
+                                ]
+                            ),
                         },
                     )
                 if path == f"/repos/{OWNER}/{REPO}/git/commits/{base_sha}":
@@ -1820,8 +1874,48 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
             "v6_delivery_integrity_incomplete_inventory",
         )
 
-        # (e) Foreign app slug containing "reviewsensei" NOT excluded when expected_app_id is set;
-        # fetched receipt carries no self-asserted authenticated flag and wins dedup over caller input.
+        # (e) Conservative cap: changed_files == 300 fails closed.
+        files_300 = [
+            {"filename": f"f{i}.py", "status": "added", "sha": oid_a, "changes": 1}
+            for i in range(300)
+        ]
+        with self.assertRaises(ReviewInputError) as ctx_300:
+            build_github_api_diff_tree_inventory(
+                dual_client=_client(
+                    changed_files=300, compare_files_override=files_300
+                ),
+                owner=OWNER,
+                repo=REPO,
+                pull_number=PR_NUMBER,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PRIVATE,
+                granted_scopes=scopes,
+            )
+        self.assertEqual(
+            ctx_300.exception.diagnostic,
+            "v6_delivery_integrity_incomplete_inventory",
+        )
+
+        # (f) expected_app_id=None fails closed in fetch_github_ci_receipts.
+        with self.assertRaises(ReviewInputError) as ctx_app:
+            fetch_github_ci_receipts(
+                dual_client=_client(check_runs=[]),
+                owner=OWNER,
+                repo=REPO,
+                head_sha=head_sha,
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PRIVATE,
+                granted_scopes=scopes,
+                expected_app_id=None,
+            )
+        self.assertEqual(
+            ctx_app.exception.diagnostic, "v6_delivery_integrity_inputs_missing"
+        )
+
+        # (g) Foreign app slug containing "reviewsensei" NOT excluded when expected_app_id is set;
+        # fetched receipt carries no self-asserted authenticated flag.
         fetched = fetch_github_ci_receipts(
             dual_client=_client(
                 check_runs=[
@@ -1854,56 +1948,6 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
         self.assertEqual(len(fetched), 1)
         self.assertEqual(fetched[0]["check_run_id"], 42)
         self.assertNotIn("authenticated", fetched[0])
-        merged = merge_ci_receipts(
-            caller_receipts=[
-                {
-                    "check_id": "ci-unit",
-                    "check_run_id": 42,
-                    "conclusion": "success",
-                    "status": "completed",
-                    "head_sha": head_sha,
-                }
-            ],
-            fetched_receipts=fetched,
-        )
-        self.assertEqual(len(merged), 1)
-        self.assertEqual(merged[0]["conclusion"], "failure")
-
-        # Caller receipt claiming an unfetched check_run_id is dropped so locally
-        # fabricated GitHub check runs cannot satisfy the CI gate.
-        merged_unfetched = merge_ci_receipts(
-            caller_receipts=[
-                {
-                    "check_id": "ci-unit",
-                    "check_run_id": 424242,
-                    "conclusion": "success",
-                    "status": "completed",
-                    "head_sha": head_sha,
-                }
-            ],
-            fetched_receipts=fetched,
-        )
-        self.assertEqual(len(merged_unfetched), 1)
-        self.assertEqual(merged_unfetched[0]["check_run_id"], 42)
-        self.assertEqual(merged_unfetched[0]["conclusion"], "failure")
-
-        # External caller receipt without a check_run_id is still preserved alongside fetched runs.
-        merged_external = merge_ci_receipts(
-            caller_receipts=[
-                {
-                    "check_id": "external-ci",
-                    "receipt_ref": "external:ci:1",
-                    "conclusion": "success",
-                    "status": "completed",
-                    "head_sha": head_sha,
-                }
-            ],
-            fetched_receipts=fetched,
-        )
-        self.assertEqual(len(merged_external), 2)
-        self.assertEqual(
-            {m["check_id"] for m in merged_external}, {"ci-unit", "external-ci"}
-        )
 
 
 if __name__ == "__main__":

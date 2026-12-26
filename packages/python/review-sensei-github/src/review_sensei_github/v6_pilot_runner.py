@@ -3324,7 +3324,6 @@ class V6PilotRunner:
                     apply_v6_delivery_integrity_to_review,
                     build_github_api_diff_tree_inventory,
                     fetch_github_ci_receipts,
-                    merge_ci_receipts,
                 )
 
                 di_contract = config.delivery_integrity_contract
@@ -3373,7 +3372,10 @@ class V6PilotRunner:
                             visibility=config.visibility,
                             granted_scopes=config.granted_scopes,
                         )
-                        fetched_ci = fetch_github_ci_receipts(
+                        # GitHub Checks API is the sole authoritative CI source
+                        # on head_sha for the hosted API path; caller-supplied
+                        # CI receipts are intentionally ignored here.
+                        di_ci_receipts = fetch_github_ci_receipts(
                             dual_client=di_client,
                             owner=config.owner,
                             repo=config.repo,
@@ -3382,10 +3384,6 @@ class V6PilotRunner:
                             visibility=config.visibility,
                             granted_scopes=config.granted_scopes,
                             expected_app_id=di_expected_app_id,
-                        )
-                        di_ci_receipts = merge_ci_receipts(
-                            caller_receipts=di_ci_receipts,
-                            fetched_receipts=fetched_ci,
                         )
                     updated, di_summary = apply_v6_delivery_integrity_to_review(
                         review_result,
@@ -4838,13 +4836,13 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         from review_sensei.validation import read_bounded_utf8
 
         target_path = path
+        if path.is_symlink():
+            raise ReviewInputError(
+                f"symlink rejected for {flag}",
+                diagnostic="v6_delivery_integrity_invalid_cli_input",
+            )
         if options.policy_root is not None:
             policy_root_resolved = options.policy_root.resolve(strict=True)
-            if path.is_symlink():
-                raise ReviewInputError(
-                    f"symlink rejected for {flag}",
-                    diagnostic="v6_delivery_integrity_invalid_cli_input",
-                )
             resolved_target = path.resolve(strict=True)
             try:
                 rel_parts = resolved_target.relative_to(policy_root_resolved).parts

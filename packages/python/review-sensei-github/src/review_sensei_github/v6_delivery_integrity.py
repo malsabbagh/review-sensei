@@ -74,25 +74,15 @@ def _is_hex40(value: object) -> bool:
 def _is_reviewsensei_check_run(
     run: Mapping[str, Any],
     *,
-    expected_app_id: int | None,
+    expected_app_id: int,
 ) -> bool:
     app = run.get("app")
     app_id = app.get("id") if isinstance(app, Mapping) else None
-    if expected_app_id is not None:
-        return (
-            isinstance(app_id, int)
-            and not isinstance(app_id, bool)
-            and app_id == expected_app_id
-        )
-    app_slug = app.get("slug") if isinstance(app, Mapping) else None
-    if isinstance(app_slug, str):
-        normalized_slug = app_slug.strip().lower()
-        if normalized_slug in {"reviewsensei", "review-sensei"}:
-            return True
-    raw_name = run.get("name")
-    if isinstance(raw_name, str) and raw_name.strip().lower() == "reviewsensei":
-        return True
-    return False
+    return (
+        isinstance(app_id, int)
+        and not isinstance(app_id, bool)
+        and app_id == expected_app_id
+    )
 
 
 def _fetch_git_tree_blobs(
@@ -275,9 +265,9 @@ def build_github_api_diff_tree_inventory(
             diagnostic="v6_delivery_integrity_incomplete_inventory",
         )
     assert isinstance(merge_base_sha, str)
-    if len(raw_files) > _GITHUB_COMPARE_FILE_CAP or (
-        len(raw_files) == _GITHUB_COMPARE_FILE_CAP
-        and expected_changed_files > _GITHUB_COMPARE_FILE_CAP
+    if (
+        len(raw_files) >= _GITHUB_COMPARE_FILE_CAP
+        or expected_changed_files >= _GITHUB_COMPARE_FILE_CAP
     ):
         raise ReviewInputError(
             "PR compare file list reached GitHub REST cap; inventory may be truncated",
@@ -461,18 +451,25 @@ def fetch_github_ci_receipts(
     event: GitHubEventKind,
     visibility: RepositoryVisibility,
     granted_scopes: Collection[str],
-    expected_app_id: int | None = None,
+    expected_app_id: int | None,
     max_pages: int = 10,
 ) -> tuple[dict[str, Any], ...]:
     """Fetch independent CI check runs for ``head_sha``.
 
-    Explicitly excludes ReviewSensei's own check runs using ``expected_app_id``
-    (never matching attacker-controlled app-slug substrings when
-    ``expected_app_id`` is set). Does not emit a self-asserted
-    ``authenticated: True`` flag; downstream callers rely on the read-only
-    GitHub API channel itself. Fails closed on pagination truncation or
-    unreadable responses.
+    Requires a positive integer ``expected_app_id`` and excludes ReviewSensei's
+    own check runs strictly by ``app.id == expected_app_id`` (no slug/name
+    fallback). Fails closed on missing ``expected_app_id``, pagination
+    truncation, missing check-run names, or unreadable responses.
     """
+    if (
+        not isinstance(expected_app_id, int)
+        or isinstance(expected_app_id, bool)
+        or expected_app_id <= 0
+    ):
+        raise ReviewInputError(
+            "fetch_github_ci_receipts requires a positive integer expected_app_id",
+            diagnostic="v6_delivery_integrity_inputs_missing",
+        )
     repository = f"{owner}/{repo}"
     collected: list[Mapping[str, Any]] = []
     total_count: int | None = None
@@ -552,43 +549,6 @@ def fetch_github_ci_receipts(
             }
         )
     return tuple(receipts)
-
-
-def merge_ci_receipts(
-    *,
-    caller_receipts: Sequence[Mapping[str, Any]],
-    fetched_receipts: Sequence[Mapping[str, Any]],
-) -> tuple[Mapping[str, Any], ...]:
-    """Deduplicate CI receipts, preferring API-fetched entries over caller inputs.
-
-    Matches strictly on integer ``check_run_id``, falling back to ``receipt_ref``
-    only when neither side carries a ``check_run_id``. Never deduplicates solely
-    on display name (``check_id``). Drops caller-supplied receipts that claim an
-    integer ``check_run_id`` absent from the authoritative API-fetched list.
-    """
-    fetched_run_ids: set[int] = set()
-    fetched_refs_no_id: set[str] = set()
-    for item in fetched_receipts:
-        run_id = item.get("check_run_id")
-        if isinstance(run_id, int) and not isinstance(run_id, bool):
-            fetched_run_ids.add(run_id)
-        else:
-            ref = item.get("receipt_ref")
-            if isinstance(ref, str) and ref:
-                fetched_refs_no_id.add(ref)
-
-    merged: list[Mapping[str, Any]] = list(fetched_receipts)
-    for item in caller_receipts:
-        run_id = item.get("check_run_id")
-        if isinstance(run_id, int) and not isinstance(run_id, bool):
-            # API check-run list is authoritative for GitHub check_run_ids on
-            # head_sha: drop duplicates and fabricated/unfetched run IDs.
-            continue
-        ref = item.get("receipt_ref")
-        if isinstance(ref, str) and ref in fetched_refs_no_id:
-            continue
-        merged.append(item)
-    return tuple(merged)
 
 
 def _input_fingerprint(
