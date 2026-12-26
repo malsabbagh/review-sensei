@@ -164,7 +164,12 @@ def check(q: Record, inv: Inventory, rid: str, path: str, route: Route) -> Recor
                 if assessment["unknown_reasons"]
                 else "unknown_bound"
             )
-            return dict(result=reason, evidence=[], assessment=assessment, finding_evidence=anchors)
+            return dict(
+                result=reason,
+                evidence=[],
+                assessment=assessment,
+                finding_evidence=anchors,
+            )
         if has_fail:
             return dict(result="violation", evidence=anchors, assessment=assessment)
         return dict(result="clean", evidence=anchors, assessment=assessment)
@@ -240,9 +245,14 @@ def validate_evidence(
     )
     is_cycle = kind == "no_cycles" and result == "violation"
     if kind == "retry_amplification":
-        require(1 <= len(anchors) <= len(rule["retry_policy"]["path"]), "wrong evidence count")
+        require(
+            1 <= len(anchors) <= len(rule["retry_policy"]["path"]),
+            "wrong evidence count",
+        )
         for a in anchors:
-            src = inv.layer_files.get((a["repo_id"], a["path"])) or inv.files.get(a["path"])
+            src = inv.layer_files.get((a["repo_id"], a["path"])) or inv.files.get(
+                a["path"]
+            )
             line = a["line"]
             require(
                 src is not None

@@ -239,10 +239,19 @@ def main(argv: list[str]) -> int:
         semantic_replay = bool(
             (args.compare or args.verify) and q["profile"] == "semantic-v1"
         )
+        has_previous_receipt_args = bool(
+            args.previous_receipt or args.previous_receipt_digest
+        )
         require(
-            bool(args.previous_receipt)
-            == bool(args.previous_receipt_digest)
-            == semantic_replay,
+            bool(args.previous_receipt) == bool(args.previous_receipt_digest),
+            "unexpected or missing previous receipt",
+        )
+        require(
+            not semantic_replay or has_previous_receipt_args,
+            "unexpected or missing previous receipt",
+        )
+        require(
+            not has_previous_receipt_args or bool(args.compare or args.verify),
             "unexpected or missing previous receipt",
         )
         require(
@@ -284,7 +293,11 @@ def main(argv: list[str]) -> int:
             require(args.format == "json", "plan requires JSON")
             result = plan(q, inv, args.max_bytes)
         else:
-            prior = read(args.previous_receipt) if semantic_replay else None
+            prior = (
+                read(args.previous_receipt)
+                if args.previous_receipt is not None
+                else None
+            )
             previous_config = prior["config"] if prior is not None else None
             previous = None
             cross_snapshot_compare = False
@@ -314,8 +327,26 @@ def main(argv: list[str]) -> int:
                         == args.report_digest,
                         "wrong report pin",
                     )
+                    require(
+                        prior is not None
+                        and args.previous_receipt_digest is not None
+                        and digest(prior) == args.previous_receipt_digest
+                        and prior["schema"] == "architecture-execution/v1"
+                        and prior["request_digest"] == previous["request_digest"]
+                        and prior["report_digest"] == previous["report_digest"]
+                        and prior["snapshot"] == previous["snapshot"]
+                        and prior["baseline_digest"] == previous["baseline_digest"]
+                        and prior["evaluated_at"] == previous["evaluated_at"]
+                        and prior["inventory_digest"] == previous["inventory_digest"]
+                        and prior["coverage"] == previous["coverage"],
+                        "unbound execution receipt",
+                    )
                     cross_snapshot_compare = True
                 else:
+                    require(
+                        semantic_replay or not has_previous_receipt_args,
+                        "unexpected or missing previous receipt",
+                    )
                     require(
                         replay(
                             q,
@@ -364,17 +395,25 @@ def main(argv: list[str]) -> int:
                         receipt["report_digest"] = result["report_digest"]
                         validate_public_document(result, "architecture-report-v1")
                     config_changed = (
-                        semantic_replay and previous_config != receipt["config"]
+                        previous_config != receipt["config"]
+                        if previous_config is not None
+                        else False
                     )
                     evidence_changed = any(
-                        previous[k] != result[k]
-                        for k in ("conclusion", "execution", "coverage", "findings")
+                        previous.get(k) != result.get(k)
+                        for k in (
+                            "conclusion",
+                            "execution",
+                            "coverage",
+                            "findings",
+                            "retry_assessments",
+                        )
                     )
                     receipt["comparison"] = dict(
                         previous=previous["report_digest"],
                         previous_receipt_digest=args.previous_receipt_digest,
                         previous_config_digest=digest(previous_config)
-                        if semantic_replay
+                        if previous_config is not None
                         else None,
                         config_changed=config_changed,
                         evidence_changed=evidence_changed,

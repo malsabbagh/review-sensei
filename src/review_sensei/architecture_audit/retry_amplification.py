@@ -134,7 +134,9 @@ def _const_value(node: ast.AST, consts: dict[str, Any]) -> tuple[bool, Any]:
     return False, None
 
 
-def _collect_constants(stmts: list[ast.stmt], base: dict[str, Any] | None = None) -> dict[str, Any]:
+def _collect_constants(
+    stmts: list[ast.stmt], base: dict[str, Any] | None = None
+) -> dict[str, Any]:
     consts: dict[str, Any] = dict(base) if base else {}
     for stmt in stmts:
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
@@ -228,7 +230,9 @@ def _extract_from_mapping(
         )
 
     explicit_unit = mapping.get("unit")
-    unit: str | None = explicit_unit if explicit_unit in ("attempts", "retries") else None
+    unit: str | None = (
+        explicit_unit if explicit_unit in ("attempts", "retries") else None
+    )
     raw_value: int | None = None
     found_count = False
     reasons: list[str] = []
@@ -277,7 +281,12 @@ def _extract_from_mapping(
     predicate = _normalize_predicate(
         mapping.get(
             "retryable_predicate",
-            mapping.get("retry_on", mapping.get("retryable", mapping.get("on_status", mapping.get("statuses")))),
+            mapping.get(
+                "retry_on",
+                mapping.get(
+                    "retryable", mapping.get("on_status", mapping.get("statuses"))
+                ),
+            ),
         )
     )
 
@@ -345,7 +354,12 @@ def _extract_from_mapping(
     raw_scope = mapping.get("budget_scope")
     if budget_id is not None:
         budget_scope = "shared"
-    elif isinstance(raw_scope, str) and raw_scope in ("local", "shared", "none", "unknown"):
+    elif isinstance(raw_scope, str) and raw_scope in (
+        "local",
+        "shared",
+        "none",
+        "unknown",
+    ):
         budget_scope = raw_scope
         if budget_scope == "shared":
             budget_id = "default"
@@ -356,7 +370,12 @@ def _extract_from_mapping(
     else:
         budget_scope = "local"
 
-    if budget_scope == "unknown" and f"unknown_budget_scope:{layer}" not in reasons:
+    if (
+        norm is not None
+        and norm > 1
+        and budget_scope == "unknown"
+        and f"unknown_budget_scope:{layer}" not in reasons
+    ):
         reasons.append(f"unknown_budget_scope:{layer}")
 
     return _FactorExtraction(
@@ -393,10 +412,24 @@ def _extract_from_call(
 ) -> _FactorExtraction | None:
     name = _call_name(call)
     has_retry_kw = any(
-        kw.arg in ("max_retries", "retries", "max_attempts", "attempts", "retry_count", "total_attempts", "sdk_default", "use_default_sdk")
+        kw.arg
+        in (
+            "max_retries",
+            "retries",
+            "max_attempts",
+            "attempts",
+            "retry_count",
+            "total_attempts",
+            "sdk_default",
+            "use_default_sdk",
+        )
         for kw in call.keywords
     )
-    if name not in _RETRY_CALL_NAMES and name not in _UNKNOWN_SDK_CALL_NAMES and not has_retry_kw:
+    if (
+        name not in _RETRY_CALL_NAMES
+        and name not in _UNKNOWN_SDK_CALL_NAMES
+        and not has_retry_kw
+    ):
         return None
     if call.keywords:
         mapping: dict[str, Any] = {}
@@ -493,16 +526,33 @@ def _extract_from_call(
     return None
 
 
+def _iter_same_scope(root: ast.AST):
+    """Yield AST nodes in ``root`` without descending into nested defs/classes."""
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        yield node
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            stack.append(child)
+
+
 def _handler_swallows(handler: ast.ExceptHandler) -> bool:
-    """True when an except handler finishes without re-raising."""
-    for node in ast.walk(ast.Module(body=handler.body, type_ignores=[])):
-        if isinstance(node, ast.Raise):
-            return False
+    """True when an except handler finishes without re-raising in the same scope."""
+    for stmt in handler.body:
+        for node in _iter_same_scope(stmt):
+            if isinstance(node, ast.Raise):
+                return False
     return True
 
 
 def _detect_error_swallowing(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    """Detect top-level try/except in entry function that swallows downstream errors."""
+    """Detect top-level try/except in entry function that guarantees swallowing errors.
+
+    Mixed handlers (some swallow, some re-raise) conservatively return False so
+    worst-case propagation is preserved.
+    """
     for stmt in func.body:
         if isinstance(stmt, ast.Try) and stmt.handlers:
             if all(_handler_swallows(h) for h in stmt.handlers):
@@ -516,7 +566,7 @@ def _detect_retry_loop(
     layer: str,
 ) -> _FactorExtraction | None:
     """Detect ``for _ in range(N): try: ... except ...:`` retry loops."""
-    for node in ast.walk(func):
+    for node in _iter_same_scope(func):
         if isinstance(node, ast.For):
             has_try = any(isinstance(s, ast.Try) for s in node.body)
             if not has_try:
@@ -532,7 +582,11 @@ def _detect_retry_loop(
                 else:
                     ok0, a = _int_value(node.iter.args[0], consts)
                     ok1, b = _int_value(node.iter.args[1], consts)
-                    count = (b - a) if (ok0 and ok1 and a is not None and b is not None) else None
+                    count = (
+                        (b - a)
+                        if (ok0 and ok1 and a is not None and b is not None)
+                        else None
+                    )
                 if count is None or count < 1:
                     return _FactorExtraction(
                         raw_value=None,
@@ -547,12 +601,12 @@ def _detect_retry_loop(
                     )
                 has_backoff = any(
                     isinstance(c, ast.Call) and _call_name(c) == "sleep"
-                    for c in ast.walk(node)
+                    for c in _iter_same_scope(node)
                 )
                 has_jitter = any(
                     isinstance(c, ast.Call)
                     and _call_name(c) in {"uniform", "random", "randint", "jitter"}
-                    for c in ast.walk(node)
+                    for c in _iter_same_scope(node)
                 )
                 return _FactorExtraction(
                     raw_value=count,
@@ -581,13 +635,19 @@ def _detect_retry_loop(
 def _detect_dynamic_dispatch(
     node: ast.AST, param_names: set[str] | None = None
 ) -> bool:
-    for sub in ast.walk(node):
+    for sub in _iter_same_scope(node):
         if isinstance(sub, ast.Call):
             if _call_name(sub) in _DYNAMIC_DISPATCH_NAMES:
                 return True
-            if param_names and isinstance(sub.func, ast.Name) and sub.func.id in param_names:
+            if (
+                param_names
+                and isinstance(sub.func, ast.Name)
+                and sub.func.id in param_names
+            ):
                 return True
-            if isinstance(sub.func, ast.Subscript) and isinstance(sub.func.value, ast.Call):
+            if isinstance(sub.func, ast.Subscript) and isinstance(
+                sub.func.value, ast.Call
+            ):
                 if _call_name(sub.func.value) in ("globals", "locals"):
                     return True
     return False
@@ -629,6 +689,8 @@ def _extract_from_stmts(
 ) -> list[_FactorExtraction]:
     found: list[_FactorExtraction] = []
     for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
         if isinstance(stmt, ast.If):
             then_f = _extract_from_stmts(
                 stmt.body, consts, layer, default_unit, operation, dependency
@@ -671,7 +733,7 @@ def _extract_from_stmts(
                     )
                 )
                 continue
-        for sub in ast.walk(stmt):
+        for sub in _iter_same_scope(stmt):
             if isinstance(sub, ast.Call):
                 ext = _extract_from_call(
                     sub, consts, layer, default_unit, operation, dependency
@@ -729,7 +791,10 @@ def _extract_layer_factor(
     target_func: ast.FunctionDef | ast.AsyncFunctionDef | None = None
     if entry:
         for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == entry:
+            if (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name == entry
+            ):
                 target_func = node
                 break
         if target_func is None:
@@ -838,7 +903,12 @@ def _extract_layer_factor(
                     candidates.append(ext)
         candidates.extend(
             _extract_from_stmts(
-                target_func.body, local_consts, layer, default_unit, operation, dependency
+                target_func.body,
+                local_consts,
+                layer,
+                default_unit,
+                operation,
+                dependency,
             )
         )
         loop_ext = _detect_retry_loop(target_func, local_consts, layer)
@@ -896,7 +966,9 @@ def _extract_layer_factor(
         "layer": layer,
         "repo": repo,
         "file": path,
-        "line": chosen.line if chosen.line is not None else (target_func.lineno if target_func else 1),
+        "line": chosen.line
+        if chosen.line is not None
+        else (target_func.lineno if target_func else 1),
         "raw_value": chosen.raw_value,
         "raw_unit": chosen.raw_unit,
         "normalized_attempts": chosen.normalized_attempts,
@@ -912,6 +984,12 @@ def _extract_layer_factor(
 
 
 def _predicates_overlap(a: str | None, b: str | None) -> bool:
+    """Return True if two failure predicates may trigger on the same error.
+
+    ``None`` (unspecified predicate on a retrying layer) conservatively overlaps
+    every retryable predicate so worst-case bounds are never under-counted.
+    ``"non_retryable"`` never overlaps.
+    """
     if a == "non_retryable" or b == "non_retryable":
         return False
     if a is None or b is None:
@@ -952,17 +1030,22 @@ def _multiply_group(factors: list[Record]) -> int | None:
     return total
 
 
-def compute_worst_case_bound(
+def _post_barrier_slice(
     factors: list[Record], swallows_flags: list[bool]
-) -> tuple[int | None, list[str]]:
-    """Compute bounded multiplicative worst-case attempts across ordered layers."""
-    # Apply error-swallowing barrier: if layer j swallows errors from downstream,
-    # layers strictly upstream of j do not retry due to downstream failures.
+) -> list[Record]:
+    """Return the effective factor slice after the deepest error-swallowing barrier."""
     barrier = 0
     for i, flag in enumerate(swallows_flags):
         if flag:
             barrier = i
-    active_slice = factors[barrier:]
+    return factors[barrier:]
+
+
+def compute_worst_case_bound(
+    factors: list[Record], swallows_flags: list[bool]
+) -> tuple[int | None, list[str]]:
+    """Compute bounded multiplicative worst-case attempts across ordered layers."""
+    active_slice = _post_barrier_slice(factors, swallows_flags)
     if not active_slice:
         return 1, []
 
@@ -973,7 +1056,12 @@ def compute_worst_case_bound(
         pred = f["retryable_predicate"]
         if n is None:
             return None, []
-        if n > 1 and pred and pred != "non_retryable" and pred.lower() not in _UNIVERSAL_PREDICATES:
+        if (
+            n > 1
+            and pred
+            and pred != "non_retryable"
+            and pred.lower() not in _UNIVERSAL_PREDICATES
+        ):
             if pred not in distinct_preds:
                 distinct_preds.append(pred)
 
@@ -1044,7 +1132,7 @@ def _evaluate_unknown_reasons(
         if _detect_dynamic_dispatch(scope_node, param_names):
             return [f"dynamic_dispatch:{layer}"]
         # Look for explicit sdk_default / unknown SDK call vs dynamic value
-        for sub in ast.walk(scope_node):
+        for sub in _iter_same_scope(scope_node):
             if isinstance(sub, ast.Call):
                 cname = _call_name(sub)
                 if cname in _UNKNOWN_SDK_CALL_NAMES and not sub.keywords:
@@ -1052,7 +1140,10 @@ def _evaluate_unknown_reasons(
         for stmt in tree.body:
             if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Dict):
                 for k in stmt.value.keys:
-                    if isinstance(k, ast.Constant) and k.value in ("sdk_default", "use_default_sdk"):
+                    if isinstance(k, ast.Constant) and k.value in (
+                        "sdk_default",
+                        "use_default_sdk",
+                    ):
                         return [f"unknown_sdk_default:{layer}"]
         return [f"unknown_retry_bound:{layer}"]
     if (factor["normalized_attempts"] or 0) > 1:
@@ -1108,36 +1199,17 @@ def assess_retry_amplification(
         ):
             if (
                 reason.startswith("missing_backoff_evidence:") and not require_backoff
-            ) or (
-                reason.startswith("missing_jitter_evidence:") and not require_jitter
-            ):
+            ) or (reason.startswith("missing_jitter_evidence:") and not require_jitter):
                 continue
             if reason not in unknown_reasons:
                 unknown_reasons.append(reason)
 
     has_unknown_bound = any(f["normalized_attempts"] is None for f in factors) or any(
-        r.startswith(
-            (
-                "missing_peer_repo:",
-                "missing_layer_file:",
-                "missing_entry_function:",
-                "dynamic_dispatch:",
-                "unknown_sdk_default:",
-                "unknown_retry_bound:",
-                "dynamic_retry_value:",
-                "dynamic_retry_bound:",
-                "unknown_budget_scope:",
-                "unreadable_source:",
-                "dynamic_import:",
-                "wildcard_import:",
-                "ambiguous_import:",
-                "missing_or_oversized_blob:",
-                "binary:",
-                "sensitive_path:",
-            )
-        )
-        for r in unknown_reasons
+        r.startswith("unknown_budget_scope:") for r in unknown_reasons
     )
+
+    effective_slice = _post_barrier_slice(factors, swallows_flags)
+    known_active = [f for f in effective_slice if (f["normalized_attempts"] or 0) > 1]
 
     if has_unknown_bound:
         bound_status = "unknown"
@@ -1153,13 +1225,9 @@ def assess_retry_amplification(
         else:
             bound_status = "proven"
             proven_bound = computed
-            active_retry_layers = sum(
-                1 for f in factors if (f["normalized_attempts"] or 0) > 1
-            )
+            active_retry_layers = len(known_active)
 
-    known_active = [f for f in factors if (f["normalized_attempts"] or 0) > 1]
-
-    # Independent obligation verdicts.
+    # Independent obligation verdicts derived from the same post-barrier slice.
     if bound_status == "unknown" or proven_bound is None:
         budget_verdict = "unknown"
     else:
@@ -1174,7 +1242,9 @@ def assess_retry_amplification(
 
     if any(not f["is_owner"] for f in known_active):
         owner_verdict = "fail"
-    elif any(not f["is_owner"] and f["normalized_attempts"] is None for f in factors):
+    elif any(
+        not f["is_owner"] and f["normalized_attempts"] is None for f in effective_slice
+    ):
         owner_verdict = "unknown"
     else:
         owner_verdict = "pass"
@@ -1282,7 +1352,10 @@ def compare_retry_assessment(
         or previous.get("dependency") != current.get("dependency")
     ):
         return unknown_delta("policy_changed")
-    if previous.get("unit") != "attempts_per_request" or current.get("unit") != "attempts_per_request":
+    if (
+        previous.get("unit") != "attempts_per_request"
+        or current.get("unit") != "attempts_per_request"
+    ):
         return unknown_delta("incompatible_unit")
     if (
         previous.get("limit") != current.get("limit")
@@ -1291,7 +1364,13 @@ def compare_retry_assessment(
     ):
         return unknown_delta("policy_changed")
     if previous_policy is not None and current_policy is not None:
-        for key in ("max_total_attempts", "max_retry_layers", "retry_owner", "require_backoff", "require_jitter"):
+        for key in (
+            "max_total_attempts",
+            "max_retry_layers",
+            "retry_owner",
+            "require_backoff",
+            "require_jitter",
+        ):
             if previous_policy.get(key) != current_policy.get(key):
                 return unknown_delta("policy_changed")
 
@@ -1305,8 +1384,10 @@ def compare_retry_assessment(
     introducing = [
         f["layer"]
         for f in current.get("ordered_factors", [])
-        if f.get("normalized_attempts") is None
-        and (prev_factors.get(f["layer"]) or 1) <= 1
+        if (
+            f.get("normalized_attempts") is None
+            and (prev_factors.get(f["layer"]) or 1) <= 1
+        )
         or (
             f.get("normalized_attempts") is not None
             and f["normalized_attempts"] > (prev_factors.get(f["layer"]) or 1)

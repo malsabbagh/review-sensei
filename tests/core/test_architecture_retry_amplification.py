@@ -16,6 +16,7 @@ from review_sensei.architecture_audit.incremental import run
 from review_sensei.architecture_audit.inventory import inventory
 from review_sensei.architecture_audit.planner import plan
 from review_sensei.architecture_audit.retry_amplification import (
+    _predicates_overlap,
     compare_retry_assessment,
     integer_delta_percent,
     retry_finding_id,
@@ -26,10 +27,14 @@ R6_FIXTURES = Path(__file__).resolve().parents[1] / "fixtures/architecture/r6"
 
 
 def _git(repo: Path, *args: str) -> str:
-    return subprocess.check_output(
-        ["git", "-C", str(repo), *args],
-        stderr=subprocess.DEVNULL,
-    ).decode().strip()
+    return (
+        subprocess.check_output(
+            ["git", "-C", str(repo), *args],
+            stderr=subprocess.DEVNULL,
+        )
+        .decode()
+        .strip()
+    )
 
 
 def _init_repo(path: Path) -> Path:
@@ -44,7 +49,9 @@ def _commit(repo: Path, files: dict[str, bytes | str], message: str) -> dict[str
     for rel, content in files.items():
         dest = repo / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))
+        dest.write_bytes(
+            content if isinstance(content, bytes) else content.encode("utf-8")
+        )
         _git(repo, "add", rel)
     _git(repo, "commit", "--allow-empty", "-m", message)
     commit = _git(repo, "rev-parse", "HEAD")
@@ -297,10 +304,14 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
         cli_src=_no_retry("post_ledger", trap=True),
     )
 
-    def run_cli(current_req, prev_report=None, prev_path=None):
+    step = 0
+
+    def run_cli(current_req, prev_report=None, prev_path=None, prev_receipt_path=None):
+        nonlocal step
+        step += 1
         req_path = tmp_path / "req.json"
         req_path.write_text(json.dumps(current_req))
-        receipt_path = tmp_path / "receipt.json"
+        receipt_path = tmp_path / f"receipt_{step}.json"
         args = [
             "--request",
             str(req_path),
@@ -316,16 +327,21 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
             str(receipt_path),
         ]
         if prev_report is not None:
+            prev_receipt_data = json.loads(prev_receipt_path.read_bytes())
             args += [
                 "--compare",
                 str(prev_path),
                 "--report-digest",
                 prev_report["report_digest"],
+                "--previous-receipt",
+                str(prev_receipt_path),
+                "--previous-receipt-digest",
+                digest(prev_receipt_data),
             ]
         assert main(args) == 0
         out = json.loads(capsys.readouterr().out)
         validate_public_document(out, "architecture-report-v1")
-        return out
+        return out, receipt_path
 
     def update_snap(gw_s=None, svc_s=None, cli_s=None, msg="step"):
         new_snap = []
@@ -345,7 +361,7 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
         req["snapshot"] = sorted(new_snap, key=lambda x: x["repo_id"])
 
     # Step 1: 1 attempt
-    r1 = run_cli(req)
+    r1, rc1 = run_cli(req)
     assert r1["conclusion"] == "aligned"
     ra1 = r1["retry_assessments"][0]
     assert ra1["proven_bound"] == 1
@@ -356,7 +372,7 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
 
     # Step 2: 3 attempts (gateway retries=2)
     update_snap(gw_s=_with_retries("handle_payment", 2), msg="gw retries=2")
-    r3 = run_cli(req, r1, p1)
+    r3, rc3 = run_cli(req, r1, p1, rc1)
     assert r3["conclusion"] == "aligned"
     assert r3["retry_assessments"][0]["proven_bound"] == 3
     assert r3["retry_assessments"][0]["comparison"]["status"] == "unchanged"
@@ -366,7 +382,7 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
 
     # Step 3: 9 attempts (service retries=2) -> introduced (+200%)
     update_snap(svc_s=_with_retries("charge_ledger", 2), msg="svc retries=2")
-    r9 = run_cli(req, r3, p3)
+    r9, rc9 = run_cli(req, r3, p3, rc3)
     assert r9["conclusion"] == "drift"
     ra9 = r9["retry_assessments"][0]
     assert ra9["proven_bound"] == 9
@@ -383,7 +399,7 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
         cli_s=_with_retries("post_ledger", 2),
         msg="cli retries=2",
     )
-    r27 = run_cli(req, r9, p9)
+    r27, rc27 = run_cli(req, r9, p9, rc9)
     assert r27["conclusion"] == "drift"
     ra27 = r27["retry_assessments"][0]
     assert ra27["proven_bound"] == 27
@@ -397,7 +413,7 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
 
     # Step 5: 27 -> 9 (remove client retries) -> STILL VIOLATING (NOT resolved!)
     update_snap(cli_s=_no_retry("post_ledger"), msg="remove cli retries")
-    r9_again = run_cli(req, r27, p27)
+    r9_again, rc9a = run_cli(req, r27, p27, rc27)
     assert r9_again["conclusion"] == "drift"
     ra9a = r9_again["retry_assessments"][0]
     assert ra9a["proven_bound"] == 9
@@ -409,13 +425,49 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
 
     # Step 6: 9 -> 3 (remove service retries) -> RESOLVED with complete evidence!
     update_snap(svc_s=_no_retry("charge_ledger"), msg="remove svc retries")
-    r3_res = run_cli(req, r9_again, p9a)
+    r3_res, _ = run_cli(req, r9_again, p9a, rc9a)
     assert r3_res["conclusion"] == "aligned"
     ra3r = r3_res["retry_assessments"][0]
     assert ra3r["proven_bound"] == 3
     assert ra3r["comparison"]["status"] == "resolved"
     assert ra3r["comparison"]["delta_percent"] == -67
     assert ra3r["comparison"]["introducing_layers"] == []
+
+    # Security (RS-FDA32B): missing or mismatched --previous-receipt-digest rejected!
+    req_path = tmp_path / "req.json"
+    req_path.write_text(json.dumps(req))
+    bad_rc = tmp_path / "bad_receipt.json"
+    base_cmp = [
+        "--request",
+        str(req_path),
+        "--approved-baseline",
+        req["baseline_digest"],
+        "--repo",
+        f"gateway={gw}",
+        "--repo",
+        f"service={svc}",
+        "--repo",
+        f"client={cli}",
+        "--compare",
+        str(p9a),
+        "--report-digest",
+        r9_again["report_digest"],
+        "--receipt",
+        str(bad_rc),
+    ]
+    assert main(base_cmp) == 2
+    assert (
+        main(
+            [
+                *base_cmp,
+                "--previous-receipt",
+                str(rc9a),
+                "--previous-receipt-digest",
+                "0" * 64,
+            ]
+        )
+        == 2
+    )
 
     # Check Markdown rendering contains key assessment & comparison fields
     md = markdown(r9_again, req)
@@ -555,6 +607,7 @@ def test_non_multiplying_cases(tmp_path):
     assert ra5["proven_bound"] == 3
 
     # 6. Error swallowing stops propagation to upstream retry layer -> 3, NOT 9
+    # Also verify obligations derive from the same post-barrier slice (RS-4F7DA0 / RS-B81A0E).
     swallow_src = (
         "def charge_ledger():\n"
         "    try:\n"
@@ -567,10 +620,32 @@ def test_non_multiplying_cases(tmp_path):
         gw_src=_with_retries("handle_payment", 2),
         svc_src=swallow_src,
         cli_src=_with_retries("post_ledger", 2),
-        max_retry_layers=2,
+        max_retry_layers=1,
+        retry_owner="client",
     )
     ra6 = evaluate(req6, inventory(req6, roots6), Route())["retry_assessments"][0]
     assert ra6["proven_bound"] == 3
+    assert ra6["active_retry_layers"] == 1
+    assert ra6["obligations"]["retry_layers"] == "pass"
+    assert ra6["obligations"]["owner"] == "pass"
+
+    # When upstream non-owner is completely neutralized by downstream swallow -> bound=1, all pass
+    req7, roots7, _, _, _ = _make_setup(
+        tmp_path / "swallow_neutralize",
+        gw_src=_with_retries("handle_payment", 2),
+        svc_src=swallow_src,
+        cli_src=_no_retry("post_ledger"),
+        max_retry_layers=1,
+        retry_owner="client",
+    )
+    ra7 = evaluate(req7, inventory(req7, roots7), Route())["retry_assessments"][0]
+    assert ra7["proven_bound"] == 1
+    assert ra7["active_retry_layers"] == 0
+    assert ra7["obligations"]["budget"] == "pass"
+    assert ra7["obligations"]["retry_layers"] == "pass"
+    assert ra7["obligations"]["owner"] == "pass"
+    assert ra7["obligations"]["backoff"] == "not_applicable"
+    assert ra7["obligations"]["jitter"] == "not_applicable"
 
 
 def test_unknown_sdk_default_dynamic_and_missing_peer(tmp_path):
@@ -613,9 +688,27 @@ def test_unknown_sdk_default_dynamic_and_missing_peer(tmp_path):
     assert r3["execution"] == "partial"
 
     # Unknown delta when comparing policy change / incompatible unit / incomplete evidence
-    prev_ok = {"rule_id": "RESILIENCE-001", "operation": "POST /v1/payments", "dependency": "ledger-api", "unit": "attempts_per_request", "limit": 3, "max_retry_layers": 1, "retry_owner": "gateway", "bound_status": "proven", "proven_bound": 9, "ordered_factors": [], "obligations": {"budget": "fail"}}
-    curr_incomplete = {**prev_ok, "proven_bound": 3, "obligations": {"budget": "pass", "jitter": "unknown"}}
-    assert compare_retry_assessment(curr_incomplete, prev_ok)["status"] == "unknown_delta"
+    prev_ok = {
+        "rule_id": "RESILIENCE-001",
+        "operation": "POST /v1/payments",
+        "dependency": "ledger-api",
+        "unit": "attempts_per_request",
+        "limit": 3,
+        "max_retry_layers": 1,
+        "retry_owner": "gateway",
+        "bound_status": "proven",
+        "proven_bound": 9,
+        "ordered_factors": [],
+        "obligations": {"budget": "fail"},
+    }
+    curr_incomplete = {
+        **prev_ok,
+        "proven_bound": 3,
+        "obligations": {"budget": "pass", "jitter": "unknown"},
+    }
+    assert (
+        compare_retry_assessment(curr_incomplete, prev_ok)["status"] == "unknown_delta"
+    )
     curr_policy = {**prev_ok, "limit": 9, "proven_bound": 9}
     assert compare_retry_assessment(curr_policy, prev_ok)["status"] == "unknown_delta"
     curr_unit = {**prev_ok, "unit": "retries_per_request", "proven_bound": 3}
@@ -675,11 +768,15 @@ def test_sibling_merge_3_plus_3_equals_9_and_stale_compare_rejected(tmp_path, ca
     )
     # Branch A adds gateway retries=2 (bound=3)
     _git(repo, "checkout", "-b", "branch-a")
-    pin_a = _commit(repo, {"gateway/handler.py": _with_retries("handle_payment", 2)}, "a")
+    pin_a = _commit(
+        repo, {"gateway/handler.py": _with_retries("handle_payment", 2)}, "a"
+    )
     # Branch B adds service retries=2 (bound=3)
     _git(repo, "checkout", "main")
     _git(repo, "checkout", "-b", "branch-b")
-    pin_b = _commit(repo, {"service/billing.py": _with_retries("charge_ledger", 2)}, "b")
+    pin_b = _commit(
+        repo, {"service/billing.py": _with_retries("charge_ledger", 2)}, "b"
+    )
     # Combined merge tree (bound=9)
     _git(repo, "checkout", "-b", "combined", "branch-a")
     _git(repo, "merge", "--no-ff", "branch-b", "-m", "merge a and b")
@@ -720,9 +817,24 @@ def test_sibling_merge_3_plus_3_equals_9_and_stale_compare_rejected(tmp_path, ca
                     "require_jitter": True,
                     "unit": "attempts_per_request",
                     "path": [
-                        {"layer": "gateway", "repo_id": "mono", "module": "gateway/handler.py", "entry": "handle_payment"},
-                        {"layer": "service", "repo_id": "mono", "module": "service/billing.py", "entry": "charge_ledger"},
-                        {"layer": "client", "repo_id": "mono", "module": "client/ledger.py", "entry": "post_ledger"},
+                        {
+                            "layer": "gateway",
+                            "repo_id": "mono",
+                            "module": "gateway/handler.py",
+                            "entry": "handle_payment",
+                        },
+                        {
+                            "layer": "service",
+                            "repo_id": "mono",
+                            "module": "service/billing.py",
+                            "entry": "charge_ledger",
+                        },
+                        {
+                            "layer": "client",
+                            "repo_id": "mono",
+                            "module": "client/ledger.py",
+                            "entry": "post_ledger",
+                        },
                     ],
                 },
             }
@@ -750,6 +862,28 @@ def test_sibling_merge_3_plus_3_equals_9_and_stale_compare_rejected(tmp_path, ca
     assert r_b["retry_assessments"][0]["proven_bound"] == 3
 
     q_comb, _ = eval_pin(pin_combined)
+    req_a_path = tmp_path / "qa.json"
+    q_a, _ = eval_pin(pin_a)
+    req_a_path.write_text(json.dumps(q_a))
+    receipt_a_path = tmp_path / "rc_a.json"
+    assert (
+        main(
+            [
+                "--request",
+                str(req_a_path),
+                "--approved-baseline",
+                q_a["baseline_digest"],
+                "--repo",
+                f"mono={repo}",
+                "--receipt",
+                str(receipt_a_path),
+            ]
+        )
+        == 0
+    )
+    r_a = json.loads(capsys.readouterr().out)
+    rc_a_digest = digest(json.loads(receipt_a_path.read_bytes()))
+
     req_path = tmp_path / "comb.json"
     req_path.write_text(json.dumps(q_comb))
     prev_path = tmp_path / "ra.json"
@@ -768,6 +902,10 @@ def test_sibling_merge_3_plus_3_equals_9_and_stale_compare_rejected(tmp_path, ca
                 str(prev_path),
                 "--report-digest",
                 r_a["report_digest"],
+                "--previous-receipt",
+                str(receipt_a_path),
+                "--previous-receipt-digest",
+                rc_a_digest,
                 "--receipt",
                 str(receipt_path),
             ]
@@ -777,7 +915,9 @@ def test_sibling_merge_3_plus_3_equals_9_and_stale_compare_rejected(tmp_path, ca
     r_comb = json.loads(capsys.readouterr().out)
     assert r_comb["retry_assessments"][0]["proven_bound"] == 9
     assert r_comb["retry_assessments"][0]["comparison"]["status"] == "introduced"
-    assert r_comb["retry_assessments"][0]["comparison"]["introducing_layers"] == ["service"]
+    assert r_comb["retry_assessments"][0]["comparison"]["introducing_layers"] == [
+        "service"
+    ]
 
     # Reject stale/wrong digest pin
     assert (
@@ -793,6 +933,10 @@ def test_sibling_merge_3_plus_3_equals_9_and_stale_compare_rejected(tmp_path, ca
                 str(prev_path),
                 "--report-digest",
                 "0" * 64,
+                "--previous-receipt",
+                str(receipt_a_path),
+                "--previous-receipt-digest",
+                rc_a_digest,
                 "--receipt",
                 str(receipt_path),
             ]
@@ -817,7 +961,9 @@ def test_multi_repo_incremental_full_parity(tmp_path):
     assert len(plan(req, inventory(req, roots), 256)["batches"]) >= 1
 
     # Change peer repo (service) to add retries=2 -> incremental must invalidate and match full!
-    new_svc = _commit(svc, {"service/billing.py": _with_retries("charge_ledger", 2)}, "svc retries")
+    new_svc = _commit(
+        svc, {"service/billing.py": _with_retries("charge_ledger", 2)}, "svc retries"
+    )
     req["snapshot"] = sorted(
         [
             {"repo_id": "service", **new_svc} if p["repo_id"] == "service" else p
@@ -830,3 +976,86 @@ def test_multi_repo_incremental_full_parity(tmp_path):
     assert r2_inc == r2_full
     assert r2_inc["retry_assessments"][0]["proven_bound"] == 9
     assert rc2["work"][0]["reused"] is False
+
+
+def test_review_fixes_scope_predicates_nested_and_sensitive_peer(tmp_path):
+    # RS-4FEC92: single-attempt layer with budget_scope="unknown" must not flip report to incomplete
+    req, roots, _, _, _ = _make_setup(
+        tmp_path / "single_unknown_scope",
+        gw_src=_with_retries("handle_payment", 0, budget_scope="unknown"),
+        svc_src=_no_retry("charge_ledger"),
+        cli_src=_no_retry("post_ledger"),
+    )
+    r = evaluate(req, inventory(req, roots), Route())
+    assert r["conclusion"] == "aligned"
+    assert r["retry_assessments"][0]["proven_bound"] == 1
+    assert r["retry_assessments"][0]["bound_status"] == "proven"
+
+    # RS-C9AFCE: nested helper def inside entry function must not be attributed to outer function
+    nested_src = (
+        "def charge_ledger():\n"
+        "    def _unused_helper():\n"
+        "        return retry_call(fn, retries=5, backoff=True, jitter=True)\n"
+        "    return 'ok'\n"
+    )
+    req2, roots2, _, _, _ = _make_setup(
+        tmp_path / "nested",
+        gw_src=_with_retries("handle_payment", 2),
+        svc_src=nested_src,
+        cli_src=_no_retry("post_ledger"),
+    )
+    r2 = evaluate(req2, inventory(req2, roots2), Route())
+    assert r2["retry_assessments"][0]["proven_bound"] == 3
+    assert r2["conclusion"] == "aligned"
+
+    # RS-442570: secret-like peer path yields bound_status == "unknown"
+    req3, roots3, _, _, _ = _make_setup(
+        tmp_path / "secret_peer",
+        gw_src=_with_retries("handle_payment", 2),
+        svc_src=_no_retry("charge_ledger"),
+        cli_src=_no_retry("post_ledger"),
+    )
+    req3["baseline"]["rules"][0]["retry_policy"]["path"][1]["module"] = "service/.env"
+    req3["baseline_digest"] = digest(req3["baseline"])
+    r3 = evaluate(req3, inventory(req3, roots3), Route())
+    assert r3["retry_assessments"][0]["bound_status"] == "unknown"
+    assert r3["conclusion"] == "incomplete"
+
+    # RS-1C8DB0: introducing_layers includes layer that became unknown from <= 1
+    prev_known = {
+        "rule_id": "RESILIENCE-001",
+        "operation": "POST /v1/payments",
+        "dependency": "ledger-api",
+        "unit": "attempts_per_request",
+        "limit": 3,
+        "max_retry_layers": 1,
+        "retry_owner": "gateway",
+        "bound_status": "proven",
+        "proven_bound": 3,
+        "ordered_factors": [
+            {"layer": "gateway", "normalized_attempts": 3},
+            {"layer": "service", "normalized_attempts": 1},
+        ],
+        "obligations": {"budget": "pass"},
+    }
+    curr_unknown = {
+        **prev_known,
+        "bound_status": "unknown",
+        "proven_bound": None,
+        "ordered_factors": [
+            {"layer": "gateway", "normalized_attempts": 3},
+            {"layer": "service", "normalized_attempts": None},
+        ],
+        "obligations": {"budget": "unknown"},
+    }
+    cmp_res = compare_retry_assessment(curr_unknown, prev_known)
+    assert cmp_res["status"] == "unknown_delta"
+    assert cmp_res["introducing_layers"] == ["service"]
+
+    # RS-018: _predicates_overlap behavior with None / universal / disjoint / non_retryable
+    assert _predicates_overlap(None, "5xx_timeout") is True
+    assert _predicates_overlap("all", "429_rate_limit") is True
+    assert _predicates_overlap("500,502", "502,503") is True
+    assert _predicates_overlap("5xx_timeout", "429_rate_limit") is False
+    assert _predicates_overlap("non_retryable", None) is False
+    assert _predicates_overlap("non_retryable", "5xx_timeout") is False
