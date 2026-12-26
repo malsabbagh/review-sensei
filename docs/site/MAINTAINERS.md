@@ -65,13 +65,22 @@ For a change to the setup routes, run the [onboarding browser regression](../../
 | Signed `@v6` workflow | `939f67c8` | [`b4022cce`](https://github.com/malsabbagh/review-sensei/actions/runs/51841486320), two local runner plans, six hosted runner plans and both Gemini roles refused |
 | Observed installation and hosted quality | Unverified | Unverified for every role |
 
-The production `@v6-stable` [tag object](https://api.github.com/repos/malsabbagh/review-sensei/git/tags/db4b2a5d12c9d210bdb9f8c0a3c5de70411079e0)
-points to the release source. The published pair includes
-[`review-sensei-github` 0.3.46](https://github.com/malsabbagh/review-sensei/actions/runs/51727596508)
+The wheel attestation binds the core to `59cf44a6`. The manifest uses that
+commit for `support_snapshot.source_commit` and the adapter source links.
+The two workflow channels have separate tag objects.
+
+| Channel | Signed tag object | Commit and use |
+| --- | --- | --- |
+| Production `@v6-stable` | [`db4b2a5d`](https://api.github.com/repos/malsabbagh/review-sensei/git/tags/db4b2a5d12c9d210bdb9f8c0a3c5de70411079e0) | `59cf44a6` runs the published pair |
+| Source-built `@v6` | [`a63e1440`](https://api.github.com/repos/malsabbagh/review-sensei/git/tags/a63e14403218c2a8dc435c08787ca0e99ed4f404) | `b4022cce` supplies the workflow YAML for the signed workflow column |
+
+Only the `@v6` row supplies `support_snapshot.workflow.tag_object` and
+`support_snapshot.workflow.commit`. Check both against `gate.json`.
+The production pair includes [`review-sensei-github` 0.3.46](https://github.com/malsabbagh/review-sensei/actions/runs/51727596508)
 with wheel SHA-256 `37669013e8e56ad896d7b25667f4bd797047fa044295df49b3205c2d97ecdebe`.
-The signed `@v6` workflow has its own source pin. Both the published pair and
-the source build gave the same result for each of the ten configurations
-with an empty environment. No live provider ran. Deployment verification remains in
+The installed pair and the source build gave the same result for each
+configuration with an empty environment. No live provider ran.
+Deployment verification remains in
 [#126](https://github.com/malsabbagh/review-sensei/issues/126) and
 [#130](https://github.com/malsabbagh/review-sensei/issues/130).
 
