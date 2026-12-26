@@ -18,6 +18,7 @@ from ..providers.registry import (
 from ..validation import read_bounded_utf8
 from .checks import Route, evaluate
 from .contract import Record, read, require, validate_request
+from .incremental import run, save
 from .inventory import inventory
 from .planner import plan
 
@@ -96,6 +97,9 @@ def main(argv: list[str]) -> int:
     modes.add_argument("--plan", action="store_true")
     modes.add_argument("--verify", type=Path)
     p.add_argument("--report-digest")
+    p.add_argument("--cache", type=Path)
+    p.add_argument("--receipt", type=Path)
+    modes.add_argument("--full", action="store_true")
     providers = p.add_mutually_exclusive_group()
     providers.add_argument("--provider-profile")
     providers.add_argument("--fixture-response", type=Path)
@@ -115,14 +119,31 @@ def main(argv: list[str]) -> int:
             key, _, value = binding.partition("=")
             require(key and value and key not in roots, "invalid binding")
             roots[key] = Path(value)
+        outputs = [path.resolve() for path in [args.cache, args.receipt] if path]
+        require(
+            len(set(outputs)) == len(outputs)
+            and all(
+                path != args.request.resolve()
+                and not any(
+                    path.is_relative_to(root.resolve()) for root in roots.values()
+                )
+                for path in outputs
+            ),
+            "outputs must be private and external",
+        )
+        require(not (args.verify and outputs), "replay is read-only")
         inv = inventory(q, roots)
         if args.plan:
             require(args.format == "json", "plan requires JSON")
             result = plan(q, inv, args.max_bytes)
         else:
             route = configure(args, q)
-            result = evaluate(q, inv, route)
-            if args.verify:
+            if not args.verify:
+                result, receipt = run(q, roots, inv, route, args.cache, args.full)
+                if args.receipt:
+                    save(args.receipt, receipt)
+            else:
+                result = evaluate(q, inv, route)
                 require(
                     read(args.verify) == result
                     and result["report_digest"] == args.report_digest,

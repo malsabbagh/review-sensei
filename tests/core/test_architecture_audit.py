@@ -13,8 +13,10 @@ from review_sensei.architecture_audit.contract import (
     report,
     validate_request,
 )
+from review_sensei.architecture_audit.incremental import run
 from review_sensei.architecture_audit.inventory import inventory
 from review_sensei.architecture_audit.planner import plan
+from review_sensei.providers.fixture import FixtureProvider
 from review_sensei.schemas import validate_public_document
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures/architecture/v1"
@@ -266,3 +268,103 @@ def test_semantic(roots, tmp_path, capsys):
         assert report["conclusion"] == expected
         if verdict == "observation":
             assert report["findings"][0]["disposition"] == "observation"
+
+
+def test_cache_expiry_and_recovery(roots, tmp_path):
+    cache = tmp_path / "cache"
+
+    def audit(case, full=False):
+        q = fixture(case + ".request")
+        q["mode"] = "incremental"
+        return run(q, roots, inventory(q, roots), Route(), cache, full)
+
+    before, cold = audit("before")
+    assert cold["run"] == "cold"
+    assert before["conclusion"] == "aligned"
+    expired, warm = audit("expiry")
+    assert warm["work"][0]["reused"]
+    assert expired["conclusion"] == "drift"
+    assert expired == audit("expiry", True)[0]
+    assert before == audit("before")[0]
+    cache.write_text("{")
+    assert audit("before")[1]["run"] == "invalid_cache"
+    state = json.loads(cache.read_bytes())
+    next(iter(state["checks"].values()))["evidence"][0]["line"] = 9
+    del state["digest"]
+    cache.write_text(json.dumps({**state, "digest": digest(state)}))
+    assert audit("before")[1]["run"] == "invalid_cache"
+    assert audit("clean")[1]["run"] == "history_changed"
+
+
+def test_incremental_reverse_edges(roots, tmp_path):
+    q = fixture("drift.request")
+    q["mode"] = "incremental"
+    rule = q["baseline"]["rules"][0]
+    rule["scope"] = ["core/*.py"]
+    cache = tmp_path / "cache"
+
+    def step(changes):
+        repin(q, commit(roots["app"], changes, "step"))
+        inv = inventory(q, roots)
+        result, receipt = run(q, roots, inv, Route(), cache)
+        assert result == evaluate(q, inv, Route())
+        return {w["scope"] for w in receipt["work"] if not w["reused"]}
+
+    assert (
+        len(
+            step(
+                {
+                    "core/new.py": b"import core.lib\n",
+                    "core/lib.py": b"def api(): pass\n",
+                    "core/other.py": b"pass",
+                }
+            )
+        )
+        == 3
+    )
+    assert step({"core/lib.py": b"def api(arg): pass\n"}) == {
+        "core/lib.py",
+        "core/new.py",
+    }
+    assert step({"core/lib.py": None}) == {"core/new.py"}
+    rule["target"] = "core"
+    assert step({"readme.md": b"more"}) == {"core/new.py", "core/other.py"}
+
+
+def test_cross_repo_invalidation(roots, tmp_path):
+    q = fixture("boundary.request")
+    q["mode"] = "incremental"
+    cache = tmp_path / "cache"
+    run(q, roots, inventory(q, roots), Route(), cache)
+    old = cache.read_bytes()
+    partial, receipt = run(
+        q, roots, inventory(q, {"app": roots["app"]}), Route(), cache
+    )
+    assert partial["conclusion"] == "incomplete" and cache.read_bytes() == old
+    q["snapshot"][1] = commit(roots["peer"], {"public/api.txt": b"v1\n"}, "match")
+    result, receipt = run(q, roots, inventory(q, roots), Route(), cache)
+    assert result["conclusion"] == "aligned"
+    assert [w["reused"] for w in receipt["work"]] == [True, False]
+
+
+def test_zero_inference_replay(roots, tmp_path):
+    q = fixture("clean.request")
+    q.update(mode="incremental", profile="semantic-v1")
+    q["baseline"]["rules"][0].update(kind="semantic", target="")
+    inv = inventory(repin(q, q["snapshot"][0]), roots)
+    path = tmp_path / "response"
+    path.write_text('{"verdict":"clean","line":1}')
+
+    def go(full=False):
+        return run(
+            q,
+            roots,
+            inv,
+            Route(provider=FixtureProvider(path)),
+            tmp_path / "cache",
+            full,
+        )
+
+    assert go()[1]["provider_calls"] == 1
+    assert go()[1]["provider_calls"] == 0
+    assert go(True)[1]["provider_calls"] == 1
