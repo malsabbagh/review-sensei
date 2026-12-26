@@ -625,6 +625,7 @@ class V6PilotRunConfig:
     policy_commit: str | None = None
     delivery_integrity_contract: Mapping[str, Any] | None = None
     delivery_integrity_repo_path: Path | None = None
+    delivery_integrity_use_github_api: bool = False
     delivery_integrity_claims: Sequence[Mapping[str, Any]] = ()
     delivery_integrity_ci_receipts: Sequence[Mapping[str, Any]] = ()
     delivery_integrity_qa_receipts: Sequence[Mapping[str, Any]] = ()
@@ -3308,32 +3309,71 @@ class V6PilotRunner:
                     if config.workflow_operation is not None
                     else None
                 )
-                if di_base_sha is None or config.delivery_integrity_repo_path is None:
+                if di_base_sha is None or (
+                    config.delivery_integrity_repo_path is None
+                    and not config.delivery_integrity_use_github_api
+                ):
                     # Caught by run()'s fail-closed (ReviewSenseiError, V6CoordinatorError)
                     # handler, emitting a fenced RecoveryHold outcome without releasing lease.
                     raise ReviewInputError(
                         "hosted delivery integrity requires base_sha and "
-                        "delivery_integrity_repo_path",
+                        "delivery_integrity_repo_path or delivery_integrity_use_github_api",
                         diagnostic="v6_delivery_integrity_inputs_missing",
                     )
                 from .v6_delivery_integrity import (
                     apply_v6_delivery_integrity_to_review,
+                    build_github_api_diff_tree_inventory,
+                    fetch_github_ci_receipts,
                 )
 
                 di_contract = config.delivery_integrity_contract
                 di_repo_path = config.delivery_integrity_repo_path
+                di_use_github_api = config.delivery_integrity_use_github_api
+                di_expected_app_id = effective_expected_app_id or grant.app_id
+                di_workflow_transport = self.workflow_token_transport
 
                 def _apply_di(review_result: Any) -> Any:
+                    di_inventory: Mapping[str, Any] | None = None
+                    di_ci_receipts = tuple(config.delivery_integrity_ci_receipts)
+                    if di_repo_path is None and di_use_github_api:
+                        di_client = DualCredentialGitHubClient(
+                            workflow_token_transport=di_workflow_transport,
+                            broker_app_transport=di_workflow_transport,
+                            is_ghec=self.is_ghec,
+                        )
+                        di_inventory = build_github_api_diff_tree_inventory(
+                            dual_client=di_client,
+                            owner=config.owner,
+                            repo=config.repo,
+                            pull_number=config.pull_request,
+                            base_sha=di_base_sha,
+                            head_sha=config.head_sha,
+                            event=config.event,
+                            visibility=config.visibility,
+                            granted_scopes=config.granted_scopes,
+                        )
+                        fetched_ci = fetch_github_ci_receipts(
+                            dual_client=di_client,
+                            owner=config.owner,
+                            repo=config.repo,
+                            head_sha=config.head_sha,
+                            event=config.event,
+                            visibility=config.visibility,
+                            granted_scopes=config.granted_scopes,
+                            expected_app_id=di_expected_app_id,
+                        )
+                        di_ci_receipts = (*di_ci_receipts, *fetched_ci)
                     updated, di_summary = apply_v6_delivery_integrity_to_review(
                         review_result,
                         repository=f"{config.owner}/{config.repo}",
                         base_sha=di_base_sha,
                         head_sha=config.head_sha,
                         repo_path=di_repo_path,
+                        inventory=di_inventory,
                         contract=di_contract,
                         operation_id=config.operation_id,
                         claims=config.delivery_integrity_claims,
-                        ci_receipts=config.delivery_integrity_ci_receipts,
+                        ci_receipts=di_ci_receipts,
                         qa_receipts=config.delivery_integrity_qa_receipts,
                         pstack_receipts=config.delivery_integrity_pstack_receipts,
                         include_working_tree=config.delivery_integrity_include_working_tree,
@@ -4490,6 +4530,12 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
     )
     parser.add_argument("--delivery-integrity-contract", type=Path, default=None)
     parser.add_argument("--delivery-integrity-repo-path", type=Path, default=None)
+    parser.add_argument(
+        "--delivery-integrity-github-api",
+        action="store_true",
+        default=False,
+        help="Build delivery-integrity diff inventory and CI receipts via read-only GitHub API.",
+    )
     parser.add_argument("--delivery-integrity-claims", type=Path, default=None)
     parser.add_argument("--delivery-integrity-ci-receipts", type=Path, default=None)
     parser.add_argument("--delivery-integrity-qa-receipts", type=Path, default=None)
@@ -4856,6 +4902,7 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         allow_custom_endpoint=options.allow_custom_endpoint,
         delivery_integrity_contract=di_contract,
         delivery_integrity_repo_path=options.delivery_integrity_repo_path,
+        delivery_integrity_use_github_api=options.delivery_integrity_github_api,
         delivery_integrity_claims=di_claims,
         delivery_integrity_ci_receipts=di_ci_receipts,
         delivery_integrity_qa_receipts=di_qa_receipts,

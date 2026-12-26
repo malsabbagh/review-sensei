@@ -475,6 +475,16 @@ def verify_native_ci_receipt(
         if isinstance(raw_status, str) and raw_status.strip()
         else None
     )
+    if receipt.get("authenticated") is False:
+        return {
+            "receipt_id": receipt_id,
+            "source": "native_ci",
+            "status": "contradicted",
+            "head_sha": head_sha,
+            "conclusion": conclusion,
+            "evidence_ref": evidence_ref,
+            "reason": "Native CI receipt is explicitly unauthenticated.",
+        }
 
     if head_sha is None:
         return {

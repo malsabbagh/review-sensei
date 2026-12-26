@@ -18,12 +18,14 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from review_sensei.delivery_integrity import (
+    DIFF_TREE_INVENTORY_SCHEMA,
+    DIFF_TREE_INVENTORY_SCHEMA_NAME,
     assess_delivery_integrity,
     build_delivery_integrity_receipt,
     build_git_diff_tree_inventory,
@@ -31,8 +33,406 @@ from review_sensei.delivery_integrity import (
 )
 from review_sensei.errors import ReviewInputError
 from review_sensei.models import ReviewComment, ReviewResult
+from review_sensei.schemas import validate_public_document
+
+from .v6_credential_matrix import (
+    CredentialKind,
+    GitHubEventKind,
+    RepositoryVisibility,
+)
 
 PublicationKey = tuple[str, int, str, str]
+
+_HEX_40 = re.compile(r"^[0-9a-f]{40}$")
+_ZERO_OID = "0" * 40
+_GITHUB_COMPARE_FILE_CAP = 300
+_GITHUB_STATUS_MAP: dict[str, str] = {
+    "added": "A",
+    "modified": "M",
+    "removed": "D",
+    "renamed": "R",
+    "copied": "C",
+    "changed": "M",
+}
+
+
+def _canonical_sha256(value: object) -> str:
+    raw = json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _is_hex40(value: object) -> bool:
+    return isinstance(value, str) and bool(_HEX_40.match(value))
+
+
+def _is_reviewsensei_check_run(
+    run: Mapping[str, Any],
+    *,
+    expected_app_id: int | None,
+) -> bool:
+    app = run.get("app")
+    app_id = app.get("id") if isinstance(app, Mapping) else None
+    app_slug = app.get("slug") if isinstance(app, Mapping) else None
+    if (
+        expected_app_id is not None
+        and isinstance(app_id, int)
+        and not isinstance(app_id, bool)
+        and app_id == expected_app_id
+    ):
+        return True
+    if isinstance(app_slug, str):
+        normalized_slug = app_slug.strip().lower()
+        if "reviewsensei" in normalized_slug or "review-sensei" in normalized_slug:
+            return True
+    raw_name = run.get("name")
+    if isinstance(raw_name, str):
+        normalized_name = raw_name.strip().lower()
+        if (
+            normalized_name == "reviewsensei"
+            or normalized_name.startswith("reviewsensei ")
+            or normalized_name.startswith("reviewsensei:")
+            or normalized_name.startswith("review-sensei")
+        ):
+            return True
+    return False
+
+
+def build_github_api_diff_tree_inventory(
+    *,
+    dual_client: Any,
+    owner: str,
+    repo: str,
+    pull_number: int,
+    base_sha: str,
+    head_sha: str,
+    event: GitHubEventKind,
+    visibility: RepositoryVisibility,
+    granted_scopes: Collection[str],
+) -> dict[str, Any]:
+    """Build a ``sensei.review.diff-tree-inventory/1.0`` via read-only GitHub API.
+
+    Avoids checking out pull-request head code in the hosted write job. Fails
+    closed if PR metadata disagrees with ``base_sha``/``head_sha``, if the
+    compare file list is truncated or incomplete, or if tree/merge-base/diff
+    evidence cannot be verified.
+    """
+    if not _is_hex40(base_sha) or not _is_hex40(head_sha):
+        raise ReviewInputError(
+            "hosted delivery integrity requires 40-char hex base_sha and head_sha",
+            diagnostic="v6_delivery_integrity_subject_mismatch",
+        )
+
+    pr_resp = dual_client.execute(
+        "pr_metadata",
+        method="GET",
+        path=f"/repos/{owner}/{repo}/pulls/{pull_number}",
+        event=event,
+        visibility=visibility,
+        granted_scopes=granted_scopes,
+        credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
+    )
+    if pr_resp.status != 200 or not isinstance(pr_resp.body, Mapping):
+        raise ReviewInputError(
+            f"failed to fetch PR metadata for delivery integrity (HTTP {pr_resp.status})",
+            diagnostic="v6_delivery_integrity_incomplete_inventory",
+        )
+    live_base = (
+        pr_resp.body.get("base", {}).get("sha")
+        if isinstance(pr_resp.body.get("base"), Mapping)
+        else None
+    )
+    live_head = (
+        pr_resp.body.get("head", {}).get("sha")
+        if isinstance(pr_resp.body.get("head"), Mapping)
+        else None
+    )
+    if live_base != base_sha or live_head != head_sha:
+        raise ReviewInputError(
+            "live PR base/head differs from delivery-integrity subject",
+            diagnostic="v6_delivery_integrity_head_mismatch",
+        )
+    expected_changed_files = pr_resp.body.get("changed_files")
+    if (
+        not isinstance(expected_changed_files, int)
+        or isinstance(expected_changed_files, bool)
+        or expected_changed_files < 0
+    ):
+        raise ReviewInputError(
+            "PR metadata missing integer changed_files count",
+            diagnostic="v6_delivery_integrity_incomplete_inventory",
+        )
+
+    commit_resp = dual_client.execute(
+        "git_commit",
+        method="GET",
+        path=f"/repos/{owner}/{repo}/git/commits/{head_sha}",
+        event=event,
+        visibility=visibility,
+        granted_scopes=granted_scopes,
+        credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
+    )
+    head_tree_sha = (
+        commit_resp.body.get("tree", {}).get("sha")
+        if commit_resp.status == 200
+        and isinstance(commit_resp.body, Mapping)
+        and isinstance(commit_resp.body.get("tree"), Mapping)
+        else None
+    )
+    if not _is_hex40(head_tree_sha):
+        raise ReviewInputError(
+            "failed to resolve 40-char head tree SHA for delivery integrity",
+            diagnostic="v6_delivery_integrity_incomplete_inventory",
+        )
+
+    compare_resp = dual_client.execute(
+        "pr_compare",
+        method="GET",
+        path=f"/repos/{owner}/{repo}/compare/{base_sha}...{head_sha}",
+        event=event,
+        visibility=visibility,
+        granted_scopes=granted_scopes,
+        credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
+    )
+    if compare_resp.status != 200 or not isinstance(compare_resp.body, Mapping):
+        raise ReviewInputError(
+            f"failed to fetch PR compare metadata (HTTP {compare_resp.status})",
+            diagnostic="v6_delivery_integrity_incomplete_inventory",
+        )
+    merge_base_sha = (
+        compare_resp.body.get("merge_base_commit", {}).get("sha")
+        if isinstance(compare_resp.body.get("merge_base_commit"), Mapping)
+        else None
+    )
+    raw_files = compare_resp.body.get("files")
+    if not _is_hex40(merge_base_sha) or not isinstance(raw_files, list):
+        raise ReviewInputError(
+            "PR compare response missing merge_base_commit or files list",
+            diagnostic="v6_delivery_integrity_incomplete_inventory",
+        )
+    if len(raw_files) >= _GITHUB_COMPARE_FILE_CAP:
+        raise ReviewInputError(
+            "PR compare file list reached GitHub REST cap; inventory may be truncated",
+            diagnostic="v6_delivery_integrity_incomplete_inventory",
+        )
+    if len(raw_files) != expected_changed_files:
+        raise ReviewInputError(
+            f"PR compare file count ({len(raw_files)}) != PR changed_files ({expected_changed_files})",
+            diagnostic="v6_delivery_integrity_incomplete_inventory",
+        )
+
+    diff_resp = dual_client.execute(
+        "pr_compare",
+        method="GET",
+        path=f"/repos/{owner}/{repo}/compare/{base_sha}...{head_sha}",
+        event=event,
+        visibility=visibility,
+        granted_scopes=granted_scopes,
+        credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
+        headers={"Accept": "application/vnd.github.v3.diff"},
+    )
+    if diff_resp.status != 200 or not isinstance(diff_resp.body, (str, bytes)):
+        raise ReviewInputError(
+            f"failed to fetch PR compare unified diff (HTTP {diff_resp.status})",
+            diagnostic="v6_delivery_integrity_incomplete_inventory",
+        )
+    diff_bytes = (
+        diff_resp.body
+        if isinstance(diff_resp.body, bytes)
+        else diff_resp.body.encode("utf-8")
+    )
+    diff_sha256 = hashlib.sha256(diff_bytes).hexdigest()
+
+    entries: list[dict[str, Any]] = []
+    for item in raw_files:
+        if not isinstance(item, Mapping):
+            raise ReviewInputError(
+                "PR compare file entry is not an object",
+                diagnostic="v6_delivery_integrity_incomplete_inventory",
+            )
+        raw_status = item.get("status")
+        status = (
+            _GITHUB_STATUS_MAP.get(raw_status) if isinstance(raw_status, str) else None
+        )
+        if status is None:
+            raise ReviewInputError(
+                f"PR compare file entry has unsupported status {raw_status!r}",
+                diagnostic="v6_delivery_integrity_incomplete_inventory",
+            )
+        filename = item.get("filename")
+        prev_filename = item.get("previous_filename")
+        if not isinstance(filename, str) or not filename:
+            raise ReviewInputError(
+                "PR compare file entry missing filename",
+                diagnostic="v6_delivery_integrity_incomplete_inventory",
+            )
+        if status in {"R", "C"} and (
+            not isinstance(prev_filename, str) or not prev_filename
+        ):
+            raise ReviewInputError(
+                "PR compare rename/copy entry missing previous_filename",
+                diagnostic="v6_delivery_integrity_incomplete_inventory",
+            )
+        raw_oid = item.get("sha")
+        blob_oid = raw_oid if _is_hex40(raw_oid) else _ZERO_OID
+        old_path = (
+            filename
+            if status == "D"
+            else (
+                prev_filename
+                if status in {"R", "C"}
+                else (filename if status == "M" else None)
+            )
+        )
+        new_path = None if status == "D" else filename
+        changes = item.get("changes")
+        has_patch = isinstance(item.get("patch"), str) and bool(item.get("patch"))
+        content_changed = (
+            status in {"A", "D"}
+            or has_patch
+            or (
+                isinstance(changes, int)
+                and not isinstance(changes, bool)
+                and changes > 0
+            )
+        )
+        mode_changed = status == "M" and not content_changed
+        entries.append(
+            {
+                "status": status,
+                "old_mode": "000000" if status == "A" else "100644",
+                "new_mode": "000000" if status == "D" else "100644",
+                "old_oid": _ZERO_OID if status == "A" else blob_oid,
+                "new_oid": _ZERO_OID if status == "D" else blob_oid,
+                "old_path": old_path,
+                "new_path": new_path,
+                "similarity": None,
+                "mode_changed": mode_changed,
+                "type_changed": False,
+                "content_changed": content_changed,
+            }
+        )
+
+    entries.sort(key=lambda e: (e["new_path"] or "", e["old_path"] or "", e["status"]))
+    body: dict[str, Any] = {
+        "schema": DIFF_TREE_INVENTORY_SCHEMA,
+        "base_sha": base_sha,
+        "merge_base_sha": merge_base_sha,
+        "head_sha": head_sha,
+        "head_tree_sha": head_tree_sha,
+        "diff_sha256": diff_sha256,
+        "entries": entries,
+        "working_tree_observed": False,
+        "uncommitted_entries": [],
+    }
+    inventory: dict[str, Any] = {
+        **body,
+        "inventory_sha256": _canonical_sha256(body),
+    }
+    validate_public_document(inventory, DIFF_TREE_INVENTORY_SCHEMA_NAME)
+    return inventory
+
+
+def fetch_github_ci_receipts(
+    *,
+    dual_client: Any,
+    owner: str,
+    repo: str,
+    head_sha: str,
+    event: GitHubEventKind,
+    visibility: RepositoryVisibility,
+    granted_scopes: Collection[str],
+    expected_app_id: int | None = None,
+    max_pages: int = 10,
+) -> tuple[dict[str, Any], ...]:
+    """Fetch authenticated independent CI check runs for ``head_sha``.
+
+    Explicitly excludes ReviewSensei's own check runs so native review never
+    masquerades as an independent CI receipt. Fails closed on pagination
+    truncation or unreadable responses.
+    """
+    repository = f"{owner}/{repo}"
+    collected: list[Mapping[str, Any]] = []
+    total_count: int | None = None
+    for page in range(1, max_pages + 1):
+        resp = dual_client.execute(
+            "check_runs_and_suites",
+            method="GET",
+            path=f"/repos/{owner}/{repo}/commits/{head_sha}/check-runs?filter=all&per_page=100&page={page}",
+            event=event,
+            visibility=visibility,
+            granted_scopes=granted_scopes,
+            credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
+        )
+        if resp.status != 200 or not isinstance(resp.body, Mapping):
+            raise ReviewInputError(
+                f"failed to fetch commit check-runs for delivery integrity (HTTP {resp.status})",
+                diagnostic="v6_delivery_integrity_incomplete_ci_receipts",
+            )
+        page_total = resp.body.get("total_count")
+        runs = resp.body.get("check_runs")
+        if (
+            not isinstance(page_total, int)
+            or isinstance(page_total, bool)
+            or page_total < 0
+            or not isinstance(runs, list)
+        ):
+            raise ReviewInputError(
+                "commit check-runs response is missing total_count or check_runs list",
+                diagnostic="v6_delivery_integrity_incomplete_ci_receipts",
+            )
+        if total_count is None:
+            total_count = page_total
+        for item in runs:
+            if not isinstance(item, Mapping):
+                raise ReviewInputError(
+                    "commit check-run item is not an object",
+                    diagnostic="v6_delivery_integrity_incomplete_ci_receipts",
+                )
+            collected.append(item)
+        if len(collected) >= total_count or not runs:
+            break
+
+    if total_count is None or len(collected) < total_count:
+        raise ReviewInputError(
+            f"commit check-runs inventory truncated ({len(collected)} < {total_count})",
+            diagnostic="v6_delivery_integrity_incomplete_ci_receipts",
+        )
+
+    receipts: list[dict[str, Any]] = []
+    for run in collected:
+        if run.get("head_sha") != head_sha:
+            continue
+        if _is_reviewsensei_check_run(run, expected_app_id=expected_app_id):
+            continue
+        raw_name = run.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            continue
+        name = raw_name.strip()
+        run_id = run.get("id")
+        receipts.append(
+            {
+                "check_id": name,
+                "name": name,
+                "repository": repository,
+                "head_sha": head_sha,
+                "status": run.get("status"),
+                "conclusion": run.get("conclusion"),
+                "authenticated": True,
+                "check_run_id": run_id if isinstance(run_id, int) else None,
+                "receipt_ref": (
+                    f"github:check-run:{run_id}"
+                    if isinstance(run_id, int)
+                    else f"github:check-run:{name}"
+                ),
+            }
+        )
+    return tuple(receipts)
 
 
 def _input_fingerprint(
@@ -501,9 +901,10 @@ def apply_v6_delivery_integrity_to_review(
     repository: str,
     base_sha: str,
     head_sha: str,
-    repo_path: Path,
     contract: Mapping[str, Any],
     operation_id: str,
+    repo_path: Path | None = None,
+    inventory: Mapping[str, Any] | None = None,
     claims: Sequence[Mapping[str, Any]] = (),
     ci_receipts: Sequence[Mapping[str, Any]] = (),
     qa_receipts: Sequence[Mapping[str, Any]] = (),
@@ -516,12 +917,35 @@ def apply_v6_delivery_integrity_to_review(
     publication so the existing v6 lease fence and ledger receipts provide
     durable idempotent replay with zero second journal.
     """
-    inventory = build_git_diff_tree_inventory(
-        repo_path,
-        base_sha=base_sha,
-        head_sha=head_sha,
-        include_working_tree=include_working_tree,
-    )
+    if inventory is not None:
+        resolved_inventory = dict(inventory)
+        validate_public_document(resolved_inventory, DIFF_TREE_INVENTORY_SCHEMA_NAME)
+        body = {k: v for k, v in resolved_inventory.items() if k != "inventory_sha256"}
+        if resolved_inventory.get("inventory_sha256") != _canonical_sha256(body):
+            raise ReviewInputError(
+                "supplied inventory_sha256 does not match canonical inventory digest",
+                diagnostic="v6_delivery_integrity_incomplete_inventory",
+            )
+        if (
+            resolved_inventory.get("base_sha") != base_sha
+            or resolved_inventory.get("head_sha") != head_sha
+        ):
+            raise ReviewInputError(
+                "supplied inventory base/head does not match v6 subject",
+                diagnostic="v6_delivery_integrity_subject_mismatch",
+            )
+    elif repo_path is not None:
+        resolved_inventory = build_git_diff_tree_inventory(
+            repo_path,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            include_working_tree=include_working_tree,
+        )
+    else:
+        raise ReviewInputError(
+            "hosted delivery integrity requires repo_path or verified inventory",
+            diagnostic="v6_delivery_integrity_inputs_missing",
+        )
     if contract.get("subject", {}).get("repository") != repository:
         raise ReviewInputError(
             f"v6 repository {repository!r} does not match contract repository",
@@ -529,12 +953,12 @@ def apply_v6_delivery_integrity_to_review(
         )
     review_receipt, coverage_complete, _ = _native_review_receipt_from_result(
         result,
-        inventory=inventory,
+        inventory=resolved_inventory,
         operation_id=operation_id,
     )
     assessment = assess_delivery_integrity(
         contract=contract,
-        inventory=inventory,
+        inventory=resolved_inventory,
         claims=claims,
         ci_receipts=ci_receipts,
         qa_receipts=qa_receipts,
@@ -581,7 +1005,7 @@ def apply_v6_delivery_integrity_to_review(
 
     changed_paths = [
         candidate
-        for entry in inventory["entries"]
+        for entry in resolved_inventory["entries"]
         for candidate in (entry.get("new_path") or entry.get("old_path"),)
         if isinstance(candidate, str) and candidate
     ]

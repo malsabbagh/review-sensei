@@ -105,6 +105,10 @@ def _validate_managed_v6_invocation(caller, inputs, secrets):
         "operation_id": "",
         "effect_kind": "pr_review_publish",
         "hosted_runner": "ubuntu-latest",
+        "delivery_integrity_contract": "",
+        "delivery_integrity_claims": "",
+        "delivery_integrity_qa_receipts": "",
+        "delivery_integrity_pstack_receipts": "",
     }
     missing = object()
     if set(inputs) != required | defaults.keys() or any(
