@@ -11,12 +11,12 @@
   "files": [
     {
       "path": "corpus.json",
-      "sha256": "de749c211fde30c4a00a48bc106aaba7c2919958b98171785439973062e521a9",
+      "sha256": "08892138c8938a68d7bb74524979e60dc41574da425a98f75f0886a787cbd069",
       "purpose": "manifest"
     },
     {
       "path": "README.md",
-      "sha256": "09418b200ad5a7236a3e393e85fd56df48a2060ad57a5df9b9f598525942e473",
+      "sha256": "a9488960bb1a016d259d77c4660e03b3e38b959b85fbd0223b6330e9bd9d68b3",
       "purpose": "readme"
     },
     {

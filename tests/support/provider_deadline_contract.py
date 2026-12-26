@@ -428,7 +428,7 @@ class ProviderDeadlineContractTests(unittest.TestCase):
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     pass
 
         server = _NumericLoopbackHTTPServer(("127.0.0.1", 0), Handler)
@@ -528,9 +528,10 @@ class ProviderDeadlineContractTests(unittest.TestCase):
         )
         # Select exactly the package whose import the caller's lane verified.
         # Isolated Python ignores host PYTHONPATH and user site packages.
-        bootstrap = bootstrap_prefix + (
-            "import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); "
-            "runpy.run_module('review_sensei',run_name='__main__')"
+        bootstrap = (
+            "import runpy,sys; sys.path.insert(0,sys.argv.pop(1))\n"
+            + bootstrap_prefix
+            + "runpy.run_module('review_sensei',run_name='__main__')"
         )
         environment = {"HOME": str(root), "PATH": os.environ.get("PATH", "")}
         for name in ("SYSTEMROOT", "TMPDIR"):
@@ -569,13 +570,40 @@ class ProviderDeadlineContractTests(unittest.TestCase):
         )
 
     def test_fresh_cli_uses_total_deadline_with_longer_transport_limit(self):
+        self.check_fresh_cli_timeout("10")
+
+    def test_fresh_cli_early_timeout_retains_the_response_reservation(self):
+        self.check_fresh_cli_timeout("0.2", expect_early=True)
+
+    def check_fresh_cli_timeout(self, timeout_seconds, *, expect_early=False):
+        # The socket timer can fire before the review deadline. Observe the
+        # real retry decision, without waiting or writing on the timed path.
+        observer = """
+import atexit, json
+from pathlib import Path
+from review_sensei.outcomes import ResourceBudgetTracker
+original = ResourceBudgetTracker.admit_transport_retry
+def observe(tracker, *args, **kwargs):
+    remaining = tracker.remaining_seconds()
+    reason = original(tracker, *args, **kwargs)
+    if reason is None:
+        evidence = [remaining, tracker.response_bytes_reserved]
+        atexit.register(Path("retry.json").write_text, json.dumps(evidence))
+    return reason
+ResourceBudgetTracker.admit_transport_retry = observe
+"""
         with (
             tempfile.TemporaryDirectory() as directory,
             self.blocked_transport() as (endpoint, entered),
         ):
             root = Path(directory)
             started = time.monotonic()
-            process = self.cli_process(endpoint, root)
+            process = self.cli_process(
+                endpoint,
+                root,
+                timeout_seconds=timeout_seconds,
+                bootstrap_prefix=observer,
+            )
             self.addCleanup(lambda: process.kill() if process.poll() is None else None)
             stdout, stderr = process.communicate(timeout=6)
             self.assertTrue(entered.is_set())
@@ -583,10 +611,21 @@ class ProviderDeadlineContractTests(unittest.TestCase):
             self.assertEqual(process.returncode, 2, stderr.decode())
             result = json.loads(stdout)
             self.assertEqual(result["review_status"], "partial")
-            self.assertIn("deadline_exceeded", result["summary"])
             outcome = json.loads((root / "outcome.json").read_text())
             self.assertEqual(outcome["status"], "partial")
             self.assertIn("partial_coverage", outcome["diagnostic"])
+            self.assertEqual(outcome["provider_calls"], 1)
+            self.assertEqual(outcome["retry_attempts"], 0)
+            self.assertEqual(outcome["response_bytes"], 0)
+            if expect_early or "output_budget" in result["summary"]:
+                self.assertIn("output_budget", result["summary"])
+                self.assertNotIn("deadline_exceeded", result["summary"])
+                remaining, reserved = json.loads((root / "retry.json").read_text())
+                self.assertGreater(remaining, 0)
+                self.assertEqual(reserved, ReviewWorkBudgets().max_total_output_bytes)
+            else:
+                self.assertIn("deadline_exceeded", result["summary"])
+                self.assertGreaterEqual(outcome["elapsed_ms"], 1000)
 
     @unittest.skipUnless(os.name == "posix", "POSIX signal delivery")
     def test_fresh_cli_cancels_cleanly_at_response_initialization_boundaries(self):
