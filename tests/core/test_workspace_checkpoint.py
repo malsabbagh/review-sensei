@@ -151,7 +151,23 @@ class WorkspaceCheckpointTests(unittest.TestCase):
                 self.assertEqual(res["configured"], case["expect_configured"])
                 self.assertEqual(res["source"], case["expect_source"])
                 if "expect_root" in case:
-                    self.assertEqual(res["root"], case["expect_root"])
+                    expected_root = os.path.normpath(
+                        os.path.abspath(case["expect_root"])
+                    )
+                    if case.get("config_path") and not os.path.isabs(
+                        case["config_data"]["workspace"]["root"]
+                    ):
+                        expected_root = os.path.normpath(
+                            os.path.abspath(
+                                str(
+                                    Path(case["config_path"]).parent
+                                    / case["config_data"]["workspace"]["root"]
+                                )
+                            )
+                        )
+                    self.assertEqual(
+                        os.path.normpath(os.path.abspath(res["root"])), expected_root
+                    )
             else:
                 with self.assertRaises(WorkspaceContractError) as exc:
                     resolve_sensei_root(
@@ -509,14 +525,20 @@ class WorkspaceCheckpointTests(unittest.TestCase):
             old_cwd = os.getcwd()
             clean_env = {
                 "HOME": str(base / "home"),
+                "LOCALAPPDATA": str(base / "home" / "AppData" / "Local"),
+                "APPDATA": str(base / "home" / "AppData" / "Roaming"),
                 "PATH": os.environ.get("PATH", ""),
             }
+            for env_key in ("SYSTEMROOT", "TEMP", "TMP", "LANG", "LC_ALL", "TMPDIR"):
+                if env_key in os.environ:
+                    clean_env[env_key] = os.environ[env_key]
             (base / "home").mkdir(parents=True, exist_ok=True)
+            err_buf = io.StringIO()
             try:
                 os.chdir(base)
                 with (
                     redirect_stdout(io.StringIO()),
-                    redirect_stderr(io.StringIO()),
+                    redirect_stderr(err_buf),
                     patch.dict(os.environ, clean_env, clear=True),
                 ):
                     rc1 = cli_main([*common, "--outcome", str(out1)])
@@ -525,7 +547,7 @@ class WorkspaceCheckpointTests(unittest.TestCase):
             finally:
                 os.chdir(old_cwd)
 
-            self.assertEqual(rc1, 0)
+            self.assertEqual(rc1, 0, err_buf.getvalue())
             self.assertEqual(rc2, 2)
             self.assertEqual(rc3, 2)
             o1 = json.loads(out1.read_text(encoding="utf-8"))

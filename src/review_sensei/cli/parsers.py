@@ -39,8 +39,7 @@ def _parser(*, include_hosted: bool = False) -> argparse.ArgumentParser:
             "Additional commands use the same first-token dispatch as "
             "prepare-diff, evaluate, github, and promotion: config, doctor, "
             "plan, learnings, evaluate-convergence, assess-delivery, workspace, "
-            "prepare-diff, evaluate, github, promotion, "
-            "resolve-hosted-openrouter, autofix."
+            "prepare-diff, evaluate, github, promotion, autofix."
         ),
     )
     parser.add_argument(
