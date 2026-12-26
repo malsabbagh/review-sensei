@@ -175,7 +175,7 @@ def resolve(files: dict[str, Source]) -> None:
             module = token.lstrip(".")
             level = len(token) - len(module)
             if level:
-                parts = PurePosixPath(s.path).parts[:-level]
+                parts = list(PurePosixPath(s.path).parts[:-level])
                 if not parts:
                     s.reason = "unresolved_relative_import"
                     continue
@@ -275,7 +275,7 @@ def inventory(q: Record, roots: dict[str, Path]) -> Inventory:
     resolve(files)
     documents = {}
     peers = {}
-    obligations = []
+    obligations: list[tuple[str, str]] = []
     for rid, rule in sorted(rules.items()):
         doc = rule["document"]
         key = digest(doc)

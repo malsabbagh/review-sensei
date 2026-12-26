@@ -44,7 +44,7 @@ def partitions(inv: Inventory, paths: list[str], budget: int, context: Record):
                         else (left + right + 1) // 2
                     )
                     chunk = text[offset : offset + count]
-                    part = dict(
+                    part: Record = dict(
                         path=path,
                         start=start,
                         end=start + len(chunk.encode()),

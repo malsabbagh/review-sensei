@@ -133,7 +133,8 @@ def validate_request(q: Record, approval: str | None) -> None:
     for e in b["exceptions"]:
         instant(e["expires_at"])
         validate_repository_path(e["path"])
-        rule = rules.get(e["rule_id"])
+        require(e["rule_id"] in rules, "unknown rule")
+        rule = rules[e["rule_id"]]
         key = (e["rule_id"], e["path"])
         require(
             rule

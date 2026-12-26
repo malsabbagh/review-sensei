@@ -40,7 +40,7 @@ def _parser(*, include_hosted: bool = False) -> argparse.ArgumentParser:
             "prepare-diff, evaluate, github, and promotion: config, doctor, "
             "plan, learnings, evaluate-convergence, assess-delivery, "
             "prepare-diff, evaluate, github, promotion, "
-            "resolve-hosted-openrouter, autofix."
+            "resolve-hosted-openrouter, autofix, architecture-audit."
         ),
     )
     parser.add_argument(

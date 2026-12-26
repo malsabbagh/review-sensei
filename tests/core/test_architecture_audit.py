@@ -4,6 +4,8 @@ from pathlib import Path
 
 import pytest
 
+from review_sensei.architecture_audit.checks import Route, evaluate
+from review_sensei.architecture_audit.command import main
 from review_sensei.architecture_audit.contract import (
     digest,
     finding,
@@ -141,3 +143,126 @@ def test_inventory(roots):
     inv = inventory(repin(q, pin), roots)
     assert inv.files[path].reason == "overlapping_modules"
     assert inv.files["core/new.py"].module == "a"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["absent", "before", "expiry", "clean", "drift", "boundary", "partial", "renamed"],
+)
+def test_native_vectors(roots, case, capsys, tmp_path):
+    q = fixture(case + ".request")
+    args = [
+        "--request",
+        str(FIXTURES / (case + ".request.json")),
+        "--repo",
+        f"app={roots['app']}",
+    ]
+    if case == "boundary":
+        args += ["--repo", f"peer={roots['peer']}"]
+    if q["baseline"]:
+        args += ["--approved-baseline", q["baseline_digest"]]
+    assert main(args) == 0
+    r = json.loads(capsys.readouterr().out)
+    assert r == fixture(case + ".report")
+    if case == "boundary":
+        path = tmp_path / "receipt"
+        args += ["--verify", str(path), "--report-digest", r["report_digest"]]
+        path.write_text(json.dumps(r))
+        assert main(args) == 0
+        r["coverage"][1]["evidence"].pop()
+        r["report_digest"] = digest(
+            {k: v for k, v in r.items() if k != "report_digest"}
+        )
+        path.write_text(json.dumps(r))
+        args[-1] = r["report_digest"]
+        assert main(args) == 2
+
+
+def test_cross_batch(roots):
+    q = fixture("clean.request")
+    pin = commit(
+        roots["app"],
+        {
+            "core/new.py": b"import sdk_tools\n",
+            "a/x.py": b"import b.y\n",
+            "b/y.py": b"import c.z\n",
+            "c/z.py": b"import a.x\n",
+            "pyproject.toml": b'[project]\ndependencies=["Some-sdk>=1"]\n',
+        },
+        "cycle",
+    )
+    rules = q["baseline"]["rules"]
+    rules.extend(
+        [
+            {
+                **rules[0],
+                "kind": "no_cycles",
+                "scope": ["[abc]/*.py"],
+                "target": "",
+                "rule_id": "cycle",
+            },
+            {
+                **rules[0],
+                "kind": "forbidden_dependency",
+                "scope": ["pyproject.toml"],
+                "target": "some_sdk",
+                "rule_id": "dep",
+            },
+        ]
+    )
+    inv = inventory(repin(q, pin), roots)
+    assert len(plan(q, inv, 256)["batches"]) >= 3
+    report = evaluate(q, inv, Route())
+    assert report["conclusion"] == "drift"
+    assert [len(f["evidence"]) for f in report["findings"]] == [3, 3, 3, 1]
+    assert report["findings"][-1]["evidence"][0]["line"] == 2
+    rules[1]["document"]["sha256"] = "a" * 64
+    assert (
+        evaluate(q, inventory(repin(q, pin), roots), Route())["conclusion"]
+        == "incomplete"
+    )
+
+
+def test_missing_and_dynamic(roots):
+    q = fixture("clean.request")
+    pin = commit(roots["app"], {"core/new.py": b'__import__("unknown")'}, "dynamic")
+    assert (
+        evaluate(q, inventory(repin(q, pin), roots), Route())["coverage"][0]["reason"]
+        == "dynamic_import"
+    )
+    q["snapshot"][0]["tree"] = "0" * 40
+    assert evaluate(q, inventory(q, roots), Route())["execution"] == "partial"
+
+
+def test_semantic(roots, tmp_path, capsys):
+    q = fixture("clean.request")
+    q["profile"] = "semantic-v1"
+    q["baseline"]["rules"][0].update(kind="semantic", target="")
+    repin(q, q["snapshot"][0])
+    path = tmp_path / "request"
+    path.write_text(json.dumps(q))
+    response = tmp_path / "response"
+    args = [
+        "--request",
+        str(path),
+        "--approved-baseline",
+        q["baseline_digest"],
+        "--repo",
+        f"app={roots['app']}",
+        "--fixture-response",
+        str(response),
+    ]
+    assert main([*args, "--plan"]) == 0
+    assert json.loads(capsys.readouterr().out)["provider_calls"] == 0
+    for verdict, line, expected in [
+        ("clean", 1, "aligned"),
+        ("clean", 89, "incomplete"),
+        ("observation", 1, "incomplete"),
+        ("bad", 1, "incomplete"),
+    ]:
+        response.write_text(json.dumps(dict(verdict=verdict, line=line)))
+        assert main(args) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["conclusion"] == expected
+        if verdict == "observation":
+            assert report["findings"][0]["disposition"] == "observation"
