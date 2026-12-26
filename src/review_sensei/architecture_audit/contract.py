@@ -143,6 +143,25 @@ def validate_request(q: Record, approval: str | None) -> None:
                 peer in repos and peer != rule["repo_id"], "invalid contract endpoint"
             )
             validate_repository_path(target)
+        elif kind == "retry_amplification":
+            policy = rule["retry_policy"]
+            require(policy["id"] == rule["rule_id"], "policy id mismatch")
+            require(
+                policy["operation"].strip() and policy["dependency"].strip(),
+                "empty operation or dependency",
+            )
+            require(
+                policy["max_total_attempts"] >= 1 and policy["max_retry_layers"] >= 0,
+                "invalid retry limits",
+            )
+            layers = [entry["layer"] for entry in policy["path"]]
+            require(len(set(layers)) == len(layers), "duplicate layer")
+            require(policy["retry_owner"] in layers, "unknown retry owner")
+            for entry in policy["path"]:
+                require(entry["repo_id"] in repos, "unknown layer repository")
+                validate_repository_path(entry["module"])
+            require(target == policy["dependency"], "target dependency mismatch")
+            require(not peer or peer in repos, "invalid peer")
         else:
             require(not peer, "unexpected peer")
             if kind in ("no_cycles", "semantic"):
@@ -212,8 +231,63 @@ def finding(q: Record, rule: Record, row: Record, observation: bool = False) -> 
     )
 
 
+def retry_finding(
+    q: Record,
+    rule: Record,
+    path: str,
+    assessment: Record,
+    obligation: str,
+    evidence: list[Record],
+) -> Record:
+    policy = rule["retry_policy"]
+    waiver = next(
+        (
+            e["exception_id"]
+            for e in q["baseline"]["exceptions"]
+            if e["rule_id"] == rule["rule_id"]
+            and e["path"] == path
+            and q["evaluated_at"] < e["expires_at"]
+        ),
+        None,
+    )
+    fid = digest(
+        [
+            rule["rule_id"],
+            policy["operation"],
+            policy["dependency"],
+            obligation,
+        ]
+    )
+    return dict(
+        finding_id=fid,
+        rule_id=rule["rule_id"],
+        repo_id=q["repo_id"],
+        scope=path,
+        disposition="approved_exception" if waiver else "confirmed_drift",
+        exception_id=waiver,
+        expected=rule["expected"],
+        evidence=evidence,
+        operation=policy["operation"],
+        dependency=policy["dependency"],
+        obligation=obligation,
+        unit="attempts_per_request",
+        proven_bound=assessment["proven_bound"],
+        limit=assessment["limit"],
+        ordered_factors=assessment["ordered_factors"],
+        obligations=assessment["obligations"],
+        bound_status=assessment["bound_status"],
+        unknown_reasons=assessment["unknown_reasons"],
+        basis=assessment["basis"],
+        comparison=assessment["comparison"],
+    )
+
+
 def report(
-    q: Record, inventory_digest: str, rows: list[Record], findings: list[Record]
+    q: Record,
+    inventory_digest: str,
+    rows: list[Record],
+    findings: list[Record],
+    retry_assessments: list[Record] | None = None,
 ) -> Record:
     baseline = q["baseline"]
     partial = any(r["status"] != "assessed" for r in rows)
@@ -236,6 +310,8 @@ def report(
         coverage=rows,
         findings=findings,
     )
+    if retry_assessments is not None:
+        value["retry_assessments"] = retry_assessments
     value["report_digest"] = digest(value)
     validate_public_document(value, "architecture-report-v1")
     return value

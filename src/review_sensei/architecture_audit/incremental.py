@@ -53,7 +53,7 @@ def identity(q: Record, route: Route) -> Record:
         schema="architecture-cache/v1",
         tool_version=version,
         analyzer=VERSION,
-        cache_revision=3,
+        cache_revision=4,
         parser=list(sys.version_info[:3]),
         lens=digest(lens()),
         project=q["project_id"],
@@ -74,6 +74,33 @@ def evidence_key(q: Record, inv: Inventory, rid: str, path: str) -> str:
         for e in q["baseline"]["exceptions"]
         if e["rule_id"] == rid and e["path"] == path
     ]
+    if rule["kind"] == "retry_amplification":
+        pins = index(q["snapshot"], "repo_id")
+        layer_state = []
+        for binding in rule["retry_policy"]["path"]:
+            b_repo = binding["repo_id"]
+            b_path = binding["module"]
+            src = inv.layer_files.get((b_repo, b_path))
+            layer_state.append(
+                [
+                    binding["layer"],
+                    b_repo,
+                    b_path,
+                    pins.get(b_repo),
+                    b_repo in inv.present_repos,
+                    src.oid if src else None,
+                    src.reason if src else None,
+                ]
+            )
+        return digest(
+            [
+                rule,
+                exceptions,
+                path,
+                inv.files[path].oid if path in inv.files else None,
+                layer_state,
+            ]
+        )
     endpoint = next(
         (pin for pin in q["snapshot"] if pin["repo_id"] == rule["peer"]), None
     )
@@ -170,6 +197,8 @@ def run(
     route: Route,
     cache: Path | None,
     full: bool = False,
+    *,
+    previous_retry_assessments: dict[str, Record] | None = None,
 ) -> tuple[Record, Record]:
     config = identity(q, route)
     graph: Record = {
@@ -200,7 +229,7 @@ def run(
     def order(pair: tuple[str, str]):
         rid, path = pair
         return (
-            inv.rules[rid]["kind"] in {"contract", "no_cycles"},
+            inv.rules[rid]["kind"] in {"contract", "no_cycles", "retry_amplification"},
             graph.get(path, {}).get("module", ""),
             path,
             rid,
@@ -228,7 +257,12 @@ def run(
                 else reason,
             )
         )
-    result = assemble(q, inv, checks)
+    result = assemble(
+        q,
+        inv,
+        checks,
+        previous_retry_assessments=previous_retry_assessments,
+    )
     if cache and result["execution"] == "completed" and q["baseline"]:
         state = dict(
             config=config,

@@ -168,7 +168,8 @@ def plan(q: Record, inv: Inventory, budget: int) -> Record:
                 rule_id=rid,
                 scope=p,
                 kind="boundary"
-                if inv.rules[rid]["kind"] in ("contract", "no_cycles")
+                if inv.rules[rid]["kind"]
+                in ("contract", "no_cycles", "retry_amplification")
                 else "module",
             )
             for rid, p in inv.obligations

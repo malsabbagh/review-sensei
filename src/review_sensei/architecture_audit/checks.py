@@ -13,9 +13,14 @@ from ..models import ProviderRequest
 from ..providers.base import ReviewProvider
 from ..request_packing import complete_primary, pack_primary
 from ..schemas import validate_public_document
-from .contract import Record, digest, finding, parse, report, require
+from .contract import Record, digest, finding, parse, report, require, retry_finding
 from .inventory import MANIFESTS, Inventory, Source
 from .planner import semantic_frames
+from .retry_amplification import (
+    OBLIGATIONS,
+    assess_retry_amplification,
+    compare_retry_assessment,
+)
 
 
 @dataclass
@@ -132,6 +137,46 @@ def check(q: Record, inv: Inventory, rid: str, path: str, route: Route) -> Recor
         return dict(result=s.reason if s else "unmatched_scope", evidence=[])
     if kind in ("no_cycles", "forbidden_import") and not path.endswith((".py", ".pyi")):
         return dict(result="unsupported_language", evidence=[])
+    if kind == "retry_amplification":
+        policy = rule["retry_policy"]
+        layer_sources: dict[tuple[str, str], tuple[str | None, str, bool]] = {}
+        for binding in policy["path"]:
+            key = (binding["repo_id"], binding["module"])
+            src = inv.layer_files.get(key)
+            repo_present = binding["repo_id"] in inv.present_repos
+            layer_sources[key] = (
+                src.text if (src is not None and not src.reason) else None,
+                src.reason if src is not None else "",
+                repo_present,
+            )
+        assessment, _ = assess_retry_amplification(q, rule, layer_sources)
+        has_unknown = assessment["bound_status"] == "unknown" or any(
+            v == "unknown" for v in assessment["obligations"].values()
+        )
+        has_fail = any(v == "fail" for v in assessment["obligations"].values())
+        anchors: list[Record] = []
+        for f in assessment["ordered_factors"]:
+            if f["line"] is not None:
+                src = inv.layer_files.get((f["repo"], f["file"]))
+                if src is not None and not src.reason:
+                    anchors.append(src.anchor(f["repo"], f["line"]))
+        if not anchors and s is not None and not s.reason:
+            anchors.append(s.anchor(repo, 1))
+        if has_unknown:
+            reason = (
+                assessment["unknown_reasons"][0]
+                if assessment["unknown_reasons"]
+                else "unknown_bound"
+            )
+            return dict(
+                result=reason,
+                evidence=[],
+                assessment=assessment,
+                finding_evidence=anchors,
+            )
+        if has_fail:
+            return dict(result="violation", evidence=anchors, assessment=assessment)
+        return dict(result="clean", evidence=anchors, assessment=assessment)
     if kind == "contract":
         peer = inv.peers.get(rid)
         if not peer:
@@ -190,7 +235,10 @@ def validate_evidence(
     if result not in {"clean", "observation", "violation"}:
         require(not anchors, "unexpected evidence")
         return
-    require(anchors and anchors[0]["path"] == path, "missing primary anchor")
+    if kind != "retry_amplification":
+        require(anchors and anchors[0]["path"] == path, "missing primary anchor")
+    else:
+        require(bool(anchors), "missing primary anchor")
     require(
         (result != "observation" or kind == "semantic")
         and (
@@ -200,6 +248,25 @@ def validate_evidence(
         "invalid disposition",
     )
     is_cycle = kind == "no_cycles" and result == "violation"
+    if kind == "retry_amplification":
+        require(
+            1 <= len(anchors) <= len(rule["retry_policy"]["path"]),
+            "wrong evidence count",
+        )
+        for a in anchors:
+            src = inv.layer_files.get((a["repo_id"], a["path"])) or inv.files.get(
+                a["path"]
+            )
+            line = a["line"]
+            require(
+                src is not None
+                and not src.reason
+                and type(line) is int
+                and 1 <= line <= max(1, len(src.text.splitlines()))
+                and a == src.anchor(a["repo_id"], line),
+                "stale anchor",
+            )
+        return
     if not is_cycle:
         require(
             len(anchors) == (2 if kind == "contract" else 1), "wrong evidence count"
@@ -222,10 +289,19 @@ def validate_evidence(
 
 
 def assemble(
-    q: Record, inv: Inventory, checks: dict[tuple[str, str], Record]
+    q: Record,
+    inv: Inventory,
+    checks: dict[tuple[str, str], Record],
+    *,
+    previous_retry_assessments: dict[str, Record] | None = None,
 ) -> Record:
     rows: list[Record] = []
     findings = []
+    has_retry_rules = any(
+        rule["kind"] == "retry_amplification" for rule in inv.rules.values()
+    )
+    retry_assessments: list[Record] = []
+    seen_retry_rules: set[str] = set()
     for gap in inv.gaps:
         reason, _, path = gap.partition(":")
         rows.append(
@@ -249,7 +325,9 @@ def assemble(
             rule_id=rid,
             repo_id=q["repo_id"],
             scope=path,
-            kind="boundary" if rule["kind"] in ("no_cycles", "contract") else "module",
+            kind="boundary"
+            if rule["kind"] in ("no_cycles", "contract", "retry_amplification")
+            else "module",
             status="assessed"
             if assessed
             else "failed"
@@ -259,9 +337,31 @@ def assemble(
             evidence=raw["evidence"],
         )
         rows.append(row)
-        if result in {"observation", "violation"}:
+        if rule["kind"] == "retry_amplification" and "assessment" in raw:
+            assessment = dict(raw["assessment"])
+            if previous_retry_assessments is not None:
+                assessment["comparison"] = compare_retry_assessment(
+                    assessment, previous_retry_assessments.get(rid)
+                )
+            if rid not in seen_retry_rules:
+                retry_assessments.append(assessment)
+                seen_retry_rules.add(rid)
+            ev = raw["evidence"] or raw.get("finding_evidence", [])
+            if ev:
+                for obl in OBLIGATIONS:
+                    if assessment["obligations"][obl] == "fail":
+                        findings.append(
+                            retry_finding(q, rule, path, assessment, obl, ev)
+                        )
+        elif result in {"observation", "violation"}:
             findings.append(finding(q, rule, row, result == "observation"))
-    return report(q, inv.identity, rows, findings)
+    return report(
+        q,
+        inv.identity,
+        rows,
+        findings,
+        retry_assessments=retry_assessments if has_retry_rules else None,
+    )
 
 
 def validate_execution(

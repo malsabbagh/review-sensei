@@ -330,6 +330,304 @@
             },
             "minItems": 1,
             "maxItems": 100000
+          },
+          "operation": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "dependency": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "obligation": {
+            "enum": [
+              "budget",
+              "retry_layers",
+              "owner",
+              "backoff",
+              "jitter"
+            ]
+          },
+          "unit": {
+            "const": "attempts_per_request"
+          },
+          "proven_bound": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1000000000
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000000
+          },
+          "ordered_factors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/retry_factor"
+            },
+            "minItems": 0,
+            "maxItems": 64
+          },
+          "obligations": {
+            "$ref": "#/$defs/retry_obligations"
+          },
+          "bound_status": {
+            "enum": [
+              "proven",
+              "unknown"
+            ]
+          },
+          "unknown_reasons": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "minItems": 0,
+            "maxItems": 1000
+          },
+          "basis": {
+            "const": "static_worst_case_bound"
+          },
+          "comparison": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/retry_comparison"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "if": {
+          "anyOf": [
+            {
+              "required": [
+                "operation"
+              ]
+            },
+            {
+              "required": [
+                "dependency"
+              ]
+            },
+            {
+              "required": [
+                "obligation"
+              ]
+            },
+            {
+              "required": [
+                "unit"
+              ]
+            },
+            {
+              "required": [
+                "proven_bound"
+              ]
+            },
+            {
+              "required": [
+                "limit"
+              ]
+            },
+            {
+              "required": [
+                "ordered_factors"
+              ]
+            },
+            {
+              "required": [
+                "obligations"
+              ]
+            },
+            {
+              "required": [
+                "bound_status"
+              ]
+            },
+            {
+              "required": [
+                "unknown_reasons"
+              ]
+            },
+            {
+              "required": [
+                "basis"
+              ]
+            },
+            {
+              "required": [
+                "comparison"
+              ]
+            }
+          ]
+        },
+        "then": {
+          "required": [
+            "operation",
+            "dependency",
+            "obligation",
+            "unit",
+            "proven_bound",
+            "limit",
+            "ordered_factors",
+            "obligations",
+            "bound_status",
+            "unknown_reasons",
+            "basis",
+            "comparison"
+          ],
+          "properties": {
+            "disposition": {
+              "enum": [
+                "confirmed_drift",
+                "approved_exception"
+              ]
+            }
+          }
+        }
+      },
+      "minItems": 0,
+      "maxItems": 100000
+    },
+    "retry_assessments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "rule_id",
+          "repo_id",
+          "operation",
+          "dependency",
+          "unit",
+          "proven_bound",
+          "limit",
+          "max_retry_layers",
+          "active_retry_layers",
+          "retry_owner",
+          "ordered_factors",
+          "obligations",
+          "bound_status",
+          "unknown_reasons",
+          "basis",
+          "comparison"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "rule_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_.-]+$",
+            "maxLength": 128
+          },
+          "repo_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_.-]+$",
+            "maxLength": 128
+          },
+          "operation": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "dependency": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "unit": {
+            "const": "attempts_per_request"
+          },
+          "proven_bound": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1000000000
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000000
+          },
+          "max_retry_layers": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 64
+          },
+          "active_retry_layers": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 64
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "retry_owner": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_.-]+$",
+            "maxLength": 128
+          },
+          "ordered_factors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/retry_factor"
+            },
+            "minItems": 0,
+            "maxItems": 64
+          },
+          "obligations": {
+            "$ref": "#/$defs/retry_obligations"
+          },
+          "bound_status": {
+            "enum": [
+              "proven",
+              "unknown"
+            ]
+          },
+          "unknown_reasons": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "minItems": 0,
+            "maxItems": 1000
+          },
+          "basis": {
+            "const": "static_worst_case_bound"
+          },
+          "comparison": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/retry_comparison"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -345,6 +643,259 @@
       "type": "string",
       "pattern": "^[a-f0-9]{64}$",
       "maxLength": 128
+    }
+  },
+  "$defs": {
+    "retry_factor": {
+      "type": "object",
+      "required": [
+        "layer",
+        "repo",
+        "file",
+        "line",
+        "raw_value",
+        "raw_unit",
+        "normalized_attempts",
+        "is_owner",
+        "backoff",
+        "jitter",
+        "retryable_predicate",
+        "budget_scope"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "layer": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_.-]+$",
+          "maxLength": 128
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_.-]+$",
+          "maxLength": 128
+        },
+        "file": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "line": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "raw_value": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "raw_unit": {
+          "enum": [
+            "attempts",
+            "retries",
+            "unknown"
+          ]
+        },
+        "normalized_attempts": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000001
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "is_owner": {
+          "type": "boolean"
+        },
+        "backoff": {
+          "enum": [
+            "enabled",
+            "disabled",
+            "unknown",
+            "not_applicable"
+          ]
+        },
+        "jitter": {
+          "enum": [
+            "enabled",
+            "disabled",
+            "unknown",
+            "not_applicable"
+          ]
+        },
+        "retryable_predicate": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "budget_scope": {
+          "enum": [
+            "local",
+            "shared",
+            "none",
+            "unknown"
+          ]
+        },
+        "budget_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "retry_obligations": {
+      "type": "object",
+      "required": [
+        "budget",
+        "retry_layers",
+        "owner",
+        "backoff",
+        "jitter"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "budget": {
+          "enum": [
+            "pass",
+            "fail",
+            "unknown"
+          ]
+        },
+        "retry_layers": {
+          "enum": [
+            "pass",
+            "fail",
+            "unknown"
+          ]
+        },
+        "owner": {
+          "enum": [
+            "pass",
+            "fail",
+            "unknown"
+          ]
+        },
+        "backoff": {
+          "enum": [
+            "pass",
+            "fail",
+            "unknown",
+            "not_applicable"
+          ]
+        },
+        "jitter": {
+          "enum": [
+            "pass",
+            "fail",
+            "unknown",
+            "not_applicable"
+          ]
+        }
+      }
+    },
+    "retry_comparison": {
+      "type": "object",
+      "required": [
+        "status",
+        "previous_bound",
+        "current_bound",
+        "delta_percent",
+        "introducing_layers"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "enum": [
+            "introduced",
+            "worsened",
+            "unchanged",
+            "resolved",
+            "unknown_delta"
+          ]
+        },
+        "previous_bound": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000000000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "current_bound": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000000000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "delta_percent": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": -100,
+              "maximum": 1000000000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "introducing_layers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_.-]+$",
+            "maxLength": 128
+          },
+          "minItems": 0,
+          "maxItems": 64
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 256
+        }
+      }
     }
   }
 }
