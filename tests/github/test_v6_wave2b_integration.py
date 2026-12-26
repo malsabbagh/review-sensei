@@ -3117,6 +3117,12 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                 self.assertEqual(projection["effect_certainty"], "confirmed")
                 if label == "missing-check":
                     self.assertFalse(projection["check_scan_inconclusive"])
+                    self.assertEqual(projection["check_readback"], "absent")
+                elif label == "wrong-check":
+                    self.assertEqual(projection["check_readback"], "mismatched")
+                    self.assertEqual(projection["next_safe_action"], "hold")
+                elif valid:
+                    self.assertEqual(projection["check_readback"], "matched")
         with patch(
             "review_sensei_github.v6_workspace_readback.NativeCheck.scan",
             side_effect=OSError("fixture unavailable"),
@@ -3125,9 +3131,45 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                 "export_payload"
             ]
             self.assertTrue(unavailable["check_scan_inconclusive"])
+            self.assertEqual(unavailable["check_readback"], "inconclusive")
             self.assertEqual(unavailable["next_safe_action"], "hold")
             self.assertEqual(unavailable["effect_certainty"], "confirmed")
             self.assertFalse(unavailable["current_approval_valid"])
+        for i, comment in enumerate(self.pr.comments):
+            for rec in extract_v6_record_markers(comment["body"]):
+                if not isinstance(rec, (WriteIntentRecord, CompletionReceiptRecord)):
+                    continue
+                label = f"foreign-record-id-{i}"
+                other = replace(rec, record_id="unrelated-operation-record")
+                comments = list(self.pr.comments)
+                comments[i] = dict(comment, body=format_v6_record_marker(other))
+                with (
+                    self.subTest(case=label),
+                    patch.object(self.pr, "comments", comments),
+                ):
+                    observed = rebuild_after_v6_review(self.tmp / label, **params)[
+                        "export_payload"
+                    ]
+                    self.assertFalse(observed["current_approval_valid"])
+                    if rec.operation_id.endswith(":check"):
+                        self.assertEqual(observed["check_readback"], "unbound")
+                if isinstance(rec, WriteIntentRecord) and rec.effect_kind in {
+                    "pr_review_publish",
+                    "pr_approval_publish",
+                }:
+                    # A parsable embedded marker alone is not the exact intent
+                    # comment required to identify the App's review writer.
+                    comments[i] = dict(
+                        comment, body="Extra prose\n\n" + format_v6_record_marker(rec)
+                    )
+                    with (
+                        self.subTest(writer=rec.effect_kind),
+                        patch.object(self.pr, "comments", comments),
+                    ):
+                        observed = rebuild_after_v6_review(
+                            self.tmp / f"writer-{i}", **params
+                        )["export_payload"]
+                        self.assertFalse(observed["current_approval_valid"])
         # Keep the native verdict, check and saved outcome intact but remove
         # individual pieces of their authenticated history. No saved result
         # substitutes for the plan and its completed batch evidence.

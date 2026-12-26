@@ -235,9 +235,15 @@ workspace unset skips this observation.
 A true `current_approval_valid` describes the observed head at that time.
 Inspect the latest native verdict again before any merge. If PR or
 coordinator reads fail, use the last successful projection if one exists.
-An unreadable or conflicting check scan sets `check_scan_inconclusive` and
-holds the observation. A completed scan with no matching check leaves that
-flag false. Neither result can substantiate approval.
+The `check_readback` field distinguishes an absent check, a mismatched ID,
+an unbound receipt and an inconclusive scan. An unreadable or conflicting
+scan sets `check_scan_inconclusive`. Approval needs a matched successful check.
+A disposition can match the projected head while `active_for_head` is false
+after a push. Inspect `matched_projected_head` for that historical binding.
+
+Other effects and runs without a released review lease, PR slot or admitted
+reader write an `outcome_summary` with a diagnostic explaining why. The
+summary has no current approval evidence.
 
 ```sh
 review-sensei-github workspace offline-status --sensei-dir "$SENSEI_DIR" --run-namespace "$RUN_NAMESPACE"

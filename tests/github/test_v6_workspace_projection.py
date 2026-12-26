@@ -185,12 +185,13 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
                         lease_released=released,
                     )
 
-                    def run(runner, config):
-                        runner.workspace_read_quota = object()
+                    def run(runner, config, *, observe_quota):
+                        observe_quota(object())
                         return outcome
 
                     with (
                         patch.object(V6PilotRunner, "run", run),
+                        patch("sys.stderr", new_callable=io.StringIO) as err,
                         patch(
                             "review_sensei_github.v6_workspace_projection.project_v6_pilot_outcome"
                         ) as summary,
@@ -202,6 +203,12 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
                             cfg, coordinator=object(), workflow_token_transport=object()
                         )
                     self.assertIs(actual, outcome)
+                    reason = (
+                        "not a review publication"
+                        if released
+                        else "review lease not released"
+                    )
+                    self.assertIn(f"workspace summary only ({reason})", err.getvalue())
                     summary.assert_called_once()
                     self.assertIs(summary.call_args.kwargs["outcome"], outcome)
                     reader.assert_not_called()
@@ -249,6 +256,9 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
             (labels[first], True),
             (labels[second], False),
             ("RS-", False),
+            ("stale", False),
+            (second, False),
+            (None, False),
         ):
             with self.subTest(ref=ref):
                 state = MaintainerStateRecord(
@@ -720,6 +730,9 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
             self.assertFalse(stale["export_payload"]["current_approval_valid"])
             self.assertFalse(
                 stale["export_payload"]["authorizations"][0]["active_for_head"]
+            )
+            self.assertTrue(
+                stale["export_payload"]["authorizations"][0]["matched_projected_head"]
             )
 
     def test_negative_controls_forbidden_backends_digest_conflict_and_offline(

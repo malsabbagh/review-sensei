@@ -677,6 +677,17 @@ class BootstrapContracts(unittest.TestCase):
             for name, count in (("operations", 60), ("operation_state", 89)):
                 ids = operation_inventory(name)
                 self.assertEqual(len(ids), count)
+                if name == "operation_state":
+                    expected = {
+                        "tests.github.test_v6_wave2b_integration.V6Wave2BIntegrationTests."
+                        + method
+                        for method in (
+                            "test_workspace_rebuild_reports_native_approval_and_preserves_batches",
+                            "test_workspace_rebuild_uses_the_two_native_instances_without_copying_prose",
+                            "test_workspace_rebuild_needs_both_native_surfaces_and_a_stable_writer",
+                        )
+                    }
+                    self.assertFalse(expected.difference(ids))
                 valid = {
                     "version": "1",
                     "github_version": "2",

@@ -20,6 +20,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -77,6 +78,15 @@ PROJECTION_SQLITE_FILENAME = "projection.sqlite"
 PROJECTION_SCHEMA_VERSION = "review.v6.projection-sqlite/1.0"
 PROJECTION_EXPORT_SCHEMA = "review.v6.receipt-projection-export/1.0"
 AUTHORITY_NON_AUTHORITATIVE = "non_authoritative_projection"
+
+
+class CheckReadback(str, Enum):
+    NOT_OBSERVED = "not_observed"
+    UNBOUND = "unbound"
+    INCONCLUSIVE = "inconclusive"
+    ABSENT = "absent"
+    MISMATCHED = "mismatched"
+    MATCHED = "matched"
 
 
 @dataclass(frozen=True)
@@ -586,21 +596,21 @@ def _extract_authorizations_and_findings(
             # A native short label is for display. Decisions are keyed by
             # the entire instance digest, never a shared prefix.
             label_matches = True
-            if isinstance(disp_ref, str) and disp_ref.startswith("RS-"):
+            if native or (isinstance(disp_ref, str) and disp_ref.startswith("RS-")):
                 label_matches = (
-                    fp in current
+                    isinstance(disp_ref, str)
+                    and fp in current
                     and labels.get(fp) == disp_ref
                     and targets.matching_prefix(disp_ref[3:].lower(), displayed=True)
                     == {fp}
                 )
                 disp_ref = fp if label_matches else None
-            head_matches = (
-                disp_head == rec.pr_head_sha == current_head_sha == projected_head_sha
-            )
+            bound_to_projection = disp_head == rec.pr_head_sha == projected_head_sha
             policy_matches = current_policy_digest is None or (
                 isinstance(disp_policy, str) and disp_policy == current_policy_digest
             )
-            active = head_matches and policy_matches and label_matches
+            matched = bound_to_projection and policy_matches and label_matches
+            active = matched and current_head_sha == projected_head_sha
             auth_entry: dict[str, Any] = {
                 "auth_id": f"{rec.record_id}:{auth_counter}",
                 "operation_id": rec.operation_id,
@@ -610,6 +620,8 @@ def _extract_authorizations_and_findings(
                 "fingerprint": fp,
                 "action": str(disp.get("action") or "recorded"),
                 "actor": str(disp.get("actor") or rec.actor),
+                # Keep the original current-head contract for offline readers.
+                "matched_projected_head": matched,
                 "active_for_head": active,
             }
             authorizations.append(auth_entry)
@@ -905,7 +917,7 @@ def project_v6_pr_ledger(
     check_conclusion: str | None = None,
     approval_review_id: int | None = None,
     native_approval: NativeApprovalReadback | None = None,
-    check_scan_inconclusive: bool = False,
+    check_readback: CheckReadback = CheckReadback.NOT_OBSERVED,
     resolved_thread_ids: Sequence[str] = (),
     has_active_writer_conflict: bool = False,
     missing_pr_evidence: Sequence[str] = (),
@@ -993,12 +1005,18 @@ def project_v6_pr_ledger(
         )
     )
 
-    if check_scan_inconclusive:
+    if (
+        check_readback
+        in {CheckReadback.INCONCLUSIVE, CheckReadback.MISMATCHED, CheckReadback.UNBOUND}
+        and lane["next_safe_action"] != "hold"
+    ):
         # Keep the original review receipt visible while withholding any
         # further action on an incomplete or conflicting check observation.
         lane["next_safe_action"] = "hold"
         lane["writer_eligibility"] = "held_requires_reconcile"
-        lane["reason"] = redact_bounded_text("native check scan inconclusive")
+        lane["reason"] = redact_bounded_text(
+            f"native check readback {check_readback.value}"
+        )
     if lane["acknowledgment_state"] != "acknowledged":
         readback_effect = None
     effective_check_run_id = check_run_id
@@ -1035,14 +1053,15 @@ def project_v6_pr_ledger(
         "receipt_record_id": lane["receipt_record_id"],
         "check_run_id": effective_check_run_id,
         "check_conclusion": check_conclusion,
-        "check_scan_inconclusive": check_scan_inconclusive,
+        "check_readback": check_readback.value,
+        "check_scan_inconclusive": check_readback is CheckReadback.INCONCLUSIVE,
         "approval_review_id": effective_approval_id,
         "reconciled_after_lost_write": lane["reconciled_after_lost_write"],
         # Receipts and effect IDs record delivery. They do not observe the
         # current native App verdict and check, even for an approval write.
         "current_approval_valid": (
             native_approval is not None
-            and not check_scan_inconclusive
+            and check_readback is CheckReadback.MATCHED
             and current_head_sha == projected_head_sha
             and lane["acknowledgment_state"] == "acknowledged"
             and check_conclusion == "success"
@@ -1343,7 +1362,7 @@ def reconstruct_v6_workspace_from_pr_evidence(
     check_conclusion: str | None = None,
     approval_review_id: int | None = None,
     native_approval: NativeApprovalReadback | None = None,
-    check_scan_inconclusive: bool = False,
+    check_readback: CheckReadback = CheckReadback.NOT_OBSERVED,
     resolved_thread_ids: Sequence[str] = (),
     has_active_writer_conflict: bool = False,
     missing_pr_evidence: Sequence[str] = (),
@@ -1373,7 +1392,7 @@ def reconstruct_v6_workspace_from_pr_evidence(
         check_conclusion=check_conclusion,
         approval_review_id=approval_review_id,
         native_approval=native_approval,
-        check_scan_inconclusive=check_scan_inconclusive,
+        check_readback=check_readback,
         resolved_thread_ids=resolved_thread_ids,
         has_active_writer_conflict=has_active_writer_conflict,
         missing_pr_evidence=missing_pr_evidence,
@@ -1489,6 +1508,8 @@ def project_v6_pilot_outcome(
         "schema": PROJECTION_EXPORT_SCHEMA,
         "authority_model": "github_pr_resident_ledger",
         "local_projection_authoritative": False,
+        "projection_mode": "outcome_summary",
+        "current_approval_valid": False,
         "repository": repository,
         "pull_request": pull_request,
         "operation_id": operation_id,

@@ -912,7 +912,6 @@ class V6PilotRunner:
         self.sleeper = sleeper
         self.broker_fence_verifier = broker_fence_verifier
         self.is_ghec = is_ghec
-        self.workspace_read_quota: CredentialQuotaTracker | None = None
 
     def _complete_reconcile_with_cursor_resume(
         self,
@@ -1930,12 +1929,12 @@ class V6PilotRunner:
         config: V6PilotRunConfig,
         *,
         resume: GitHubThrottleCheckpoint | None = None,
+        observe_quota: Callable[[CredentialQuotaTracker], None] | None = None,
     ) -> V6PilotRunOutcome:
         """Execute one full v6 coordinator + PR-governed recovery lifecycle."""
 
-        self.workspace_read_quota = None
         if resume is None:
-            return self._run(config, resume=None)
+            return self._run(config, resume=None, observe_quota=observe_quota)
 
         def pause_wake(error: GitHubHTTPRateLimitError) -> NoReturn:
             raise _ThrottlePausedSignal(
@@ -1944,12 +1943,16 @@ class V6PilotRunner:
 
         with on_github_wake_throttle(pause_wake):
             try:
-                return self._run(config, resume=resume)
+                return self._run(config, resume=resume, observe_quota=observe_quota)
             except _ThrottlePausedSignal as paused:
                 return self._write_admission_pause(config, paused.outcome)
 
     def _run(
-        self, config: V6PilotRunConfig, *, resume: GitHubThrottleCheckpoint | None
+        self,
+        config: V6PilotRunConfig,
+        *,
+        resume: GitHubThrottleCheckpoint | None,
+        observe_quota: Callable[[CredentialQuotaTracker], None] | None,
     ) -> V6PilotRunOutcome:
         workflow_review = (
             config.workflow_operation is not None
@@ -3221,9 +3224,8 @@ class V6PilotRunner:
                 is_ghec=self.is_ghec,
             )
             post_delivery_client = dual_client
-            if config.sensei_dir is not None or "SENSEI_DIR" in os.environ:
-                # Share this run's read budget, without retaining either client.
-                self.workspace_read_quota = dual_client.workflow_quota
+            if observe_quota is not None:
+                observe_quota(dual_client.workflow_quota)
             fence_verifier = (
                 self.broker_fence_verifier
                 if self.broker_fence_verifier is not None
@@ -4470,8 +4472,14 @@ def run_v6_pilot(
         github_api_url=github_api_url,
     )
     task_id = f"{config.owner}/{config.repo}#{config.pull_request}:{config.head_sha}:{config.operation_id}"
+    workspace_enabled = config.sensei_dir is not None or "SENSEI_DIR" in os.environ
+    observed: list[CredentialQuotaTracker] = []
     with sanitization_scope(task_id=task_id, surface="primary_review"):
-        outcome = runner.run(config)
+        outcome = (
+            runner.run(config, observe_quota=observed.append)
+            if workspace_enabled
+            else runner.run(config)
+        )
         paused = outcome.recovery_outcome
         if (
             isinstance(paused, RecoveryPaused)
@@ -4483,7 +4491,13 @@ def run_v6_pilot(
                 if wait:
                     sleeper(wait)
                 if clock() >= ticket.eligible_at:
-                    resumed = runner.run(config, resume=ticket)
+                    # An early exit on resume cannot reuse the prior run's budget.
+                    observed.clear()
+                    resumed = (
+                        runner.run(config, resume=ticket, observe_quota=observed.append)
+                        if workspace_enabled
+                        else runner.run(config, resume=ticket)
+                    )
                     before, after = (
                         outcome.model_calls_started,
                         resumed.model_calls_started,
@@ -4507,7 +4521,7 @@ def run_v6_pilot(
                         operation_model_calls_total=operation_total,
                     )
                     outcome.write(config.outcome_path)
-    if config.sensei_dir is not None or "SENSEI_DIR" in os.environ:
+    if workspace_enabled:
         from review_sensei.workspace_checkpoint import resolve_sensei_root
 
         from .v6_workspace_projection import project_v6_pilot_outcome
@@ -4519,7 +4533,7 @@ def run_v6_pilot(
         )
         if resolved_ws["configured"] and resolved_ws["root"] is not None:
             try:
-                quota, runner.workspace_read_quota = runner.workspace_read_quota, None
+                quota = observed.pop() if observed else None
                 if (
                     quota is not None
                     and config.effect_kind == "pr_review_publish"
@@ -4541,6 +4555,18 @@ def run_v6_pilot(
                         coordinator=coordinator,
                     )
                 else:
+                    if config.effect_kind != "pr_review_publish":
+                        reason = "not a review publication"
+                    elif not outcome.lease_released:
+                        reason = "review lease not released"
+                    elif outcome.slot_key is None:
+                        reason = "no native PR slot"
+                    else:
+                        reason = "no workflow reader admitted"
+                    print(
+                        f"review-sensei: workspace summary only ({reason})",
+                        file=sys.stderr,
+                    )
                     project_v6_pilot_outcome(
                         resolved_ws["root"],
                         repository=f"{config.owner}/{config.repo}",

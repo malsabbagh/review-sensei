@@ -33,11 +33,14 @@ from .v6_recovery_ledger import (
     UnresolvedResultRecord,
     V6LedgerRecord,
     WriteIntentRecord,
+    format_v6_record_comment,
+    format_v6_record_marker,
     parse_v6_slot_key,
     validate_owner_lineage,
 )
 from .v6_transport import DualCredentialGitHubClient
 from .v6_workspace_projection import (
+    CheckReadback,
     NativeApprovalReadback,
     reconstruct_v6_workspace_from_pr_evidence,
 )
@@ -66,8 +69,17 @@ def _receipt(
     ):
         return None
     intent, receipt = intents[0], receipts[0]
+    # Delivery uses a generation-qualified intent on takeover. The receipt
+    # always names the original effect writer, even after a lost response.
+    epoch = intent.writer_epoch
     if (
-        intent.pr_head_sha != head
+        intent.record_id
+        not in {
+            f"intent:{operation}:{epoch}",
+            f"intent:{operation}:g{intent.generation or 0}:{epoch}",
+        }
+        or receipt.record_id != f"receipt:{operation}:{epoch}"
+        or intent.pr_head_sha != head
         or intent.effect_kind != kind
         or intent.target_location != path
         or receipt.writer_epoch != intent.writer_epoch
@@ -86,8 +98,13 @@ def _review_id(evidence: _ReviewEvidence, operation: str, kind: str) -> int | No
     intent, receipt = pair
     # REST reviews can omit App metadata. Bind their immutable Bot ID to
     # the exact authenticated intent comment, as native takeover does.
-    writer = None
+    writers = set()
+    bodies = (format_v6_record_marker(intent), format_v6_record_comment(intent))
     for comment in evidence.comments:
+        if comment.get("body") not in bodies:
+            continue
+        # The canonical reader checks the complete serialized intent (including
+        # head, epoch and generation) and verifies the App and bot on that row.
         writer = _native_review_writer(
             intent,
             comment,
@@ -96,7 +113,10 @@ def _review_id(evidence: _ReviewEvidence, operation: str, kind: str) -> int | No
             expected_bot_user_id=evidence.bot_user_id,
         )
         if writer is not None:
-            break
+            writers.add(writer)
+    if len(writers) != 1:
+        return None
+    (writer,) = writers
     matches, conflict = _match_native_effects_for_intent(
         intent,
         expected_app_id=evidence.app_id,
@@ -116,21 +136,23 @@ def _review_id(evidence: _ReviewEvidence, operation: str, kind: str) -> int | No
     return int(receipt.github_effect_id)
 
 
-def _check_readback(check: NativeCheck) -> tuple[int | None, str | None, bool]:
-    """Return matched ID, conclusion and whether the scan was inconclusive."""
+def _check_readback(check: NativeCheck) -> tuple[int | None, str | None, CheckReadback]:
+    """Separate lookup failures, unmatched identities and observed check results."""
     pair = _receipt(check.ledger(), check.op, check.head, "check_run", check.path)
     if not pair or pair[0].payload_sha256 != check.digest:
-        return None, None, False
+        return None, None, CheckReadback.UNBOUND
     try:
         row = check.scan()
     except (ReviewSenseiError, OSError):
-        return None, None, True
-    if not row or row.get("id") != pair[1].github_effect_id:
-        return None, None, False
+        return None, None, CheckReadback.INCONCLUSIVE
+    if row is None:
+        return None, None, CheckReadback.ABSENT
+    if row.get("id") != pair[1].github_effect_id:
+        return None, None, CheckReadback.MISMATCHED
     conclusion = row.get("conclusion")
     if row.get("status") != "completed" or not isinstance(conclusion, str):
         conclusion = None
-    return row["id"], conclusion, False
+    return row["id"], conclusion, CheckReadback.MATCHED
 
 
 def rebuild_after_v6_review(
@@ -280,7 +302,7 @@ def rebuild_after_v6_review(
         evidence.bot_user_id,
     ):
         approval_id = None
-    check_id, conclusion, inconclusive = _check_readback(
+    check_id, conclusion, check_readback = _check_readback(
         NativeCheck(
             client=client,
             repository=repo,
@@ -364,7 +386,7 @@ def rebuild_after_v6_review(
         story_id=config.story_id,
         check_run_id=check_id,
         check_conclusion=conclusion,
-        check_scan_inconclusive=inconclusive,
+        check_readback=check_readback,
         approval_review_id=approval_id,
         resolved_thread_ids=outcome.resolved_thread_ids,
         has_active_writer_conflict=conflict,
