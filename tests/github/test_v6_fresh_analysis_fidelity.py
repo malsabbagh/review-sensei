@@ -1163,6 +1163,20 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
         self.assertEqual(missing_files["src/left.py"].outcome, "reviewed")
         self.assertEqual(missing_files["src/right.py"].outcome, "partially-reviewed")
         self.assertFalse(coverage_only_binary(missing_batch))
+        restored = ReviewResult(
+            summary="Old completion label with a missing batch.",
+            comments=(),
+            provider="openai-compatible",
+            review_status="complete",
+            coverage=missing_batch,
+        )
+        for mixed in (False, True):
+            check = check_outcome_for_result(
+                restored, policy="auto-approve", mixed_coverage_satisfied=mixed
+            )
+            self.assertEqual(check.conclusion, "action_required")
+            self.assertIn("src/right.py", check.summary)
+        self.assertEqual(restored.review_status, "complete")
 
         subset_plan = BatchPlanRecord(
             record_id="plan-subset",
