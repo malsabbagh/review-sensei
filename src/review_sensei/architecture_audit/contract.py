@@ -42,7 +42,15 @@ def parse(text: str) -> Record:
         require(len(obj) == len(items), "duplicate field")
         return obj
 
-    value = json.loads(text, object_pairs_hook=unique)
+    def invalid_number(_: str):
+        raise ValueError("integer required")
+
+    value = json.loads(
+        text,
+        object_pairs_hook=unique,
+        parse_float=invalid_number,
+        parse_constant=invalid_number,
+    )
     require(isinstance(value, dict), "object required")
     return value
 
@@ -69,7 +77,15 @@ def matches(path: str, patterns: list[str]) -> bool:
 
 def validate_request(q: Record, approval: str | None) -> None:
     validate_public_document(q, "architecture-request-v1")
+    for pin in q["snapshot"]:
+        require(
+            all(re.fullmatch("[a-f0-9]{40}", pin[key]) for key in ("commit", "tree")),
+            "invalid Git identifier",
+        )
     instant(q["evaluated_at"])
+    require(
+        all("\n" not in v for p in q["snapshot"] for v in p.values()), "invalid pin"
+    )
     pins = index(q["snapshot"], "repo_id")
     require(sorted(pins) == list(pins) and q["repo_id"] in pins, "invalid snapshot")
     b = q["baseline"]
@@ -124,10 +140,13 @@ def validate_request(q: Record, approval: str | None) -> None:
             if kind in ("no_cycles", "semantic"):
                 require(not target, "unexpected target")
             else:
-                require(re.fullmatch(r"[\w]+(?:[.-][\w]+)*", target), "invalid package")
-                require(
-                    kind != "forbidden_import" or "-" not in target, "invalid import"
+                name_pattern = (
+                    r"(?:@[\w.-]+/)?[\w.-]+"
+                    if kind == "forbidden_dependency"
+                    else r"\w+(?:\.\w+)*"
                 )
+                require(re.fullmatch(name_pattern, target), "invalid package")
+
     index(b["exceptions"], "exception_id")
     waived = set()
     for e in b["exceptions"]:

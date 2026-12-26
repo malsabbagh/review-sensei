@@ -742,6 +742,10 @@ openers are test/transport seams and are responsible for preserving the same
 no-redirect policy. Ollama local and Cloud profiles are independent paths; the
 Cloud profile is the explicit Ollama egress option.
 
+## Architecture audit v1
+
+The [advisory exchange](architecture-audit.md) defines the pinned baseline, request, report, standalone command and replay contract. The plan and execution receipt are diagnostic sidecars. Neither has PR authority.
+
 ## CLI Contract
 
 The command is `review-sensei`. Supported flags are:

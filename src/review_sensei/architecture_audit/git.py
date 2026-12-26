@@ -122,4 +122,15 @@ def policy_text(root: Path, doc: Record) -> str:
             [ContextDocumentSource(path=name, required=True)]
         )
         require(loaded.sha256 == doc["sha256"], "rule digest mismatch")
+        for line in loaded.content.splitlines():
+            status = line.strip(" -*#").lower().replace("*", "")
+            if status.startswith(
+                (
+                    "status: proposed",
+                    "status: superseded",
+                    "status: rejected",
+                    "status: retired",
+                )
+            ):
+                raise ValueError("inactive policy")
         return loaded.content

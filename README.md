@@ -245,6 +245,10 @@ and [`learning-entry.schema.json`](src/review_sensei/schemas/learning-entry.sche
 used by the repository contract validator. Runtime loaders remain the semantic
 authority after structural validation.
 
+## Standalone architecture audit
+
+Use [review-sensei architecture-audit](docs/architecture-audit.md) to inspect a pinned Git tree, plan module coverage and compare approved boundaries without opening a pull request. The default is local and advisory.
+
 ## Offline evaluation
 
 The repository includes a synthetic, CC0-1.0 corpus that runs without network

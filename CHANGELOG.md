@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add the optional [architecture audit](docs/architecture-audit.md) with pinned Git evidence, scoped rules and incremental replay ([#879](https://github.com/malsabbagh/review-sensei/issues/879)).
+
 ## 0.9.11 - 2026-12-24
 
 Changes since [v0.9.10](https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.10), from [cfd72f99d78e22a3176b4b7b002b4cf8fb29381d](https://github.com/malsabbagh/review-sensei/commit/cfd72f99d78e22a3176b4b7b002b4cf8fb29381d) through [9fc6d29a646e44bb74f3c683a78e9859d281b394](https://github.com/malsabbagh/review-sensei/commit/9fc6d29a646e44bb74f3c683a78e9859d281b394).

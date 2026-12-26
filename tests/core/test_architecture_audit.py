@@ -344,7 +344,10 @@ def test_cross_repo_invalidation(roots, tmp_path):
     q["snapshot"][1] = commit(roots["peer"], {"public/api.txt": b"v1\n"}, "match")
     result, receipt = run(q, roots, inventory(q, roots), Route(), cache)
     assert result["conclusion"] == "aligned"
-    assert [w["reused"] for w in receipt["work"]] == [True, False]
+    assert {w["rule_id"]: w["reused"] for w in receipt["work"]} == {
+        "core": True,
+        "wire": False,
+    }
 
 
 def test_zero_inference_replay(roots, tmp_path):
@@ -368,3 +371,101 @@ def test_zero_inference_replay(roots, tmp_path):
     assert go()[1]["provider_calls"] == 1
     assert go()[1]["provider_calls"] == 0
     assert go(True)[1]["provider_calls"] == 1
+
+
+def test_relative_import_and_rule_change(roots, tmp_path):
+    q = fixture("clean.request")
+    q["mode"] = "incremental"
+    rules = q["baseline"]["rules"]
+    rules[0].update(scope=["core/new.py"], target="core.lib")
+    rules.append(
+        {**rules[0], "rule_id": "lib", "scope": ["core/lib.py"], "target": "sdk"}
+    )
+    pin = commit(
+        roots["app"],
+        {
+            "core/__init__.py": b"",
+            "core/new.py": b"from . import lib\n",
+            "core/lib.py": b"pass",
+        },
+        "local",
+    )
+    cache = tmp_path / "cache"
+
+    def check():
+        inv = inventory(repin(q, pin), roots)
+        return run(q, roots, inv, Route(), cache)
+
+    assert check()[0]["conclusion"] == "drift"
+    assert all(row["reused"] for row in check()[1]["work"])
+    rules[1]["target"] = "other"
+    assert not any(row["reused"] for row in check()[1]["work"])
+
+
+def test_historical_semantic_and_variation(roots, tmp_path, capsys):
+    q = fixture("clean.request")
+    q["profile"] = "semantic-v1"
+    q["baseline"]["rules"][0].update(kind="semantic", target="")
+    repin(q, q["snapshot"][0])
+    args = [
+        "--request",
+        str(tmp_path / "q"),
+        "--approved-baseline",
+        q["baseline_digest"],
+        "--repo",
+        f"app={roots['app']}",
+    ]
+    (tmp_path / "q").write_text(json.dumps(q))
+    response = tmp_path / "response"
+    response.write_text('{"verdict":"clean","line":1}')
+    model = ["--fixture-response", str(response)]
+    assert main([*args, *model, "--plan", "--max-bytes", "256"]) == 0
+    assert (
+        json.loads(capsys.readouterr().out)["semantic_frames"][0]["reason"]
+        == "admission_failed"
+    )
+    assert main([*args, *model]) == 0
+    saved = capsys.readouterr().out
+    ref = tmp_path / "saved"
+    ref.write_text(saved)
+    pin = ["--report-digest", json.loads(saved)["report_digest"]]
+    assert main([*args, "--verify", str(ref), *pin]) == 0
+    assert capsys.readouterr().out == saved
+    response.write_text('{"verdict":"observation","line":1}')
+    receipt = tmp_path / "receipt"
+    assert (
+        main(
+            [
+                *args,
+                *model,
+                "--full",
+                "--compare",
+                str(ref),
+                *pin,
+                "--receipt",
+                str(receipt),
+            ]
+        )
+        == 0
+    )
+    assert json.loads(receipt.read_bytes())["comparison"]["variation"]
+    assert main([*args, *model, "--format", "markdown"]) == 0
+    assert "## Findings" in capsys.readouterr().out
+
+
+def test_inactive_policy_and_missing_blob(roots, monkeypatch):
+    q = fixture("clean.request")
+    data = b"# ADR\n- Status: Superseded\n"
+    import hashlib
+
+    pin = commit(roots["app"], {"docs/rule.md": data}, "inactive")
+    q["baseline"]["rules"][0]["document"].update(
+        commit=pin["commit"], sha256=hashlib.sha256(data).hexdigest()
+    )
+    inv = inventory(repin(q, pin), roots)
+    assert evaluate(q, inv, Route())["coverage"][0]["reason"] == "rule_unavailable"
+    q = fixture("drift.request")
+    monkeypatch.setattr(
+        "review_sensei.architecture_audit.inventory.read_blobs", lambda *_: {}
+    )
+    assert evaluate(q, inventory(q, roots), Route())["conclusion"] == "incomplete"

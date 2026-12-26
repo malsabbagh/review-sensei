@@ -7,6 +7,7 @@ import sys
 import tempfile
 from collections import defaultdict
 from collections.abc import Mapping
+from importlib import metadata
 from pathlib import Path
 
 from .checks import Route, assemble, check, validate_evidence
@@ -44,9 +45,15 @@ def changed(old: Record, new: Record) -> set[str]:
 
 
 def identity(q: Record, route: Route) -> Record:
+    try:
+        version = metadata.version("review-sensei")
+    except metadata.PackageNotFoundError:
+        version = "source"
     return dict(
         schema="architecture-cache/v1",
+        tool_version=version,
         analyzer=VERSION,
+        cache_revision=2,
         parser=list(sys.version_info[:3]),
         lens=digest(lens()),
         project=q["project_id"],
@@ -126,7 +133,10 @@ def eligible(
             inv.gaps
             or not all(inv.documents.values())
             or any(
-                s.reason and p.endswith((".py", ".pyi")) and s.status == "unknown"
+                s.reason
+                and p.endswith((".py", ".pyi"))
+                and s.status == "unknown"
+                and old["graph"].get(p) != graph[p]
                 for p, s in inv.files.items()
             )
         ):
@@ -162,7 +172,7 @@ def run(
     full: bool = False,
 ) -> tuple[Record, Record]:
     config = identity(q, route)
-    graph = {
+    graph: Record = {
         path: dict(
             blob=s.oid,
             module=s.module,
@@ -174,13 +184,30 @@ def run(
         for path, s in inv.files.items()
     }
     keys = {pair: evidence_key(q, inv, *pair) for pair in inv.obligations}
+    # Rule, exception and remote endpoint changes affect callers too.
+    for (_, path), key in keys.items():
+        if path in graph:
+            graph[path].setdefault("policy", []).append(key)
     reason = "forced_full" if full or q["mode"] == "full" else "no_cache"
     reused: dict[tuple[str, str], Record] = {}
     if cache and not full and q["mode"] == "incremental":
         reason, reused = eligible(cache, roots, q, inv, config, graph, keys)
     checks = {}
     work = []
-    for pair, key in keys.items():
+
+    # Run module work first. Independently traverse the original graph even
+    # when a local module failed or is absent from the current work window.
+    def order(pair: tuple[str, str]):
+        rid, path = pair
+        return (
+            inv.rules[rid]["kind"] in {"contract", "no_cycles"},
+            graph.get(path, {}).get("module", ""),
+            path,
+            rid,
+        )
+
+    for pair in sorted(keys, key=order):
+        key = keys[pair]
         rid, path = pair
         checks[pair] = (
             reused[pair] if pair in reused else check(q, inv, rid, path, route)
@@ -218,8 +245,14 @@ def run(
         evaluated_at=q["evaluated_at"],
         config=config,
         provider_calls=route.calls,
+        max_calls=route.limit,
         run=reason,
         work=work,
+        rules=[
+            dict(rule_id=rid, digest=digest(rule), document=rule["document"])
+            for rid, rule in sorted(inv.rules.items())
+        ],
+        inventory_digest=inv.identity,
         coverage=result["coverage"],
     )
     return result, receipt

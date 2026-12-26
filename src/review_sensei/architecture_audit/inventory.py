@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import ast
-import json
 import re
 import tomllib
+import warnings
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from ..context import _is_secret_like
 from ..errors import ReviewSenseiError
-from .contract import Record, digest, index, matches
+from .contract import Record, digest, index, matches, parse
 from .git import entries, policy_text, read_blobs
 
 MANIFESTS = {"pyproject.toml", "package.json", "requirements.txt"}
@@ -30,6 +30,7 @@ class Source:
     imports: list[tuple[str, int]] = field(default_factory=list)
     interfaces: list[tuple[str, int]] = field(default_factory=list)
     dependencies: list[tuple[str, int]] = field(default_factory=list)
+    resolved: list[tuple[str, int]] = field(default_factory=list)
     edges: dict[str, int] = field(default_factory=dict)
 
     @property
@@ -52,6 +53,7 @@ class Source:
             status=self.status,
             reason=self.reason,
             imports=self.imports,
+            resolved=self.resolved,
             edges=self.edges,
             interfaces=self.interfaces,
             dependencies=self.dependencies,
@@ -59,12 +61,18 @@ class Source:
 
 
 def python_facts(s: Source) -> None:
-    tree = ast.parse(s.text)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        tree = ast.parse(s.text)
     for node in tree.body:
         if isinstance(
             node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
         ) and not node.name.startswith("_"):
             s.interfaces.append((node.name, node.lineno))
+    loaders = {"__import__", "import_module"}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ImportFrom) and n.module in ("importlib", "builtins"):
+            loaders.update(a.asname or a.name for a in n.names if a.name in loaders)
     for n in ast.walk(tree):
         if isinstance(n, ast.Import):
             s.imports.extend((a.name, a.lineno) for a in n.names)
@@ -80,7 +88,7 @@ def python_facts(s: Source) -> None:
                         (prefix + ("." if n.module else "") + a.name, n.lineno)
                     )
         elif isinstance(n, ast.Call) and (
-            getattr(n.func, "id", "") in {"__import__", "import_module"}
+            getattr(n.func, "id", "") in loaders
             or getattr(n.func, "attr", "") == "import_module"
         ):
             s.reason = "dynamic_import"
@@ -92,7 +100,7 @@ def manifest(s: Source) -> None:
     lines = s.text.splitlines()
     names = []
     if name == "package.json":
-        data = json.loads(s.text)
+        data = parse(s.text)
         for key in (
             "dependencies",
             "devDependencies",
@@ -105,8 +113,12 @@ def manifest(s: Source) -> None:
             project = tomllib.loads(s.text).get("project", {})
             if "dependencies" in project.get("dynamic", []):
                 s.reason = "dynamic_dependencies"
+            if not isinstance(project.get("dependencies", []), list):
+                raise ValueError("unsupported dependencies")
             deps = list(project.get("dependencies", []))
             for group in project.get("optional-dependencies", {}).values():
+                if not isinstance(group, list):
+                    raise ValueError("unsupported group")
                 deps.extend(group)
         else:
             deps = [
@@ -118,12 +130,19 @@ def manifest(s: Source) -> None:
                 s.reason = "unsupported_dependency"
             else:
                 names.append(m.group())
-    for package in names:
+    for package in sorted(set(names)):
+        token = re.escape(package)
+        if name == "package.json":
+            pattern = r'"' + token + r'"\s*:'
+        elif name == "pyproject.toml":
+            pattern = r'["\x27]' + token + r'(?=[<>=\[; ~!@\x27"])'
+        else:
+            pattern = r"^\s*" + token + r"(?=[<>=\[; ~!@]|$)"
         line = next(
             (
                 i
                 for i, x in enumerate(lines, 1)
-                if package in x and not x.strip().startswith("#")
+                if re.search(pattern, x) and not x.strip().startswith("#")
             ),
             None,
         )
@@ -168,7 +187,15 @@ def resolve(files: dict[str, Source]) -> None:
         parts = list(PurePosixPath(name).with_suffix("").parts)
         if parts[-1] == "__init__":
             parts.pop()
+        # Respect package roots instead of treating every leaf with the
+        # same basename as an importable top-level module.
         for i in range(len(parts)):
+            if (
+                i
+                and parts[i - 1] != "src"
+                and "/".join(parts[:i] + ["__init__.py"]) in files
+            ):
+                continue
             aliases[".".join(parts[i:])].add(name)
     for s in files.values():
         for token, line in s.imports:
@@ -180,6 +207,14 @@ def resolve(files: dict[str, Source]) -> None:
                     s.reason = "unresolved_relative_import"
                     continue
                 module = ".".join((*parts, module))
+                root = 0
+                while (
+                    root < len(parts)
+                    and "/".join(parts[: root + 1] + ["__init__.py"]) not in files
+                ):
+                    root += 1
+                if root < len(parts):
+                    s.resolved.append((".".join(module.split(".")[root:]), line))
             candidates = aliases[module]
             if len(candidates) > 1:
                 local = {p for p in candidates if files[p].module == s.module}

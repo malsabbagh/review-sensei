@@ -16,7 +16,7 @@ from ..providers.registry import (
     get_provider_profile,
 )
 from ..validation import read_bounded_utf8
-from .checks import Route, evaluate
+from .checks import Route, replay
 from .contract import Record, read, require, validate_request
 from .incremental import run, save
 from .inventory import inventory
@@ -91,15 +91,37 @@ def main(argv: list[str]) -> int:
     p.add_argument("--approved-baseline", metavar="SHA256")
     p.add_argument("--repo", action="append", default=[], metavar="ID=DIR")
     p.add_argument("--format", choices=["markdown", "json"], default="json")
-    p.add_argument("--max-bytes", type=int, default=262144)
+    p.add_argument(
+        "--max-bytes",
+        type=int,
+        default=262144,
+        help="UTF-8 prompt ceiling, 256 through 262144",
+    )
     p.add_argument("--max-calls", type=int, default=8)
     modes = p.add_mutually_exclusive_group()
     modes.add_argument("--plan", action="store_true")
     modes.add_argument("--verify", type=Path)
     p.add_argument("--report-digest")
-    p.add_argument("--cache", type=Path)
-    p.add_argument("--receipt", type=Path)
-    modes.add_argument("--full", action="store_true")
+    p.add_argument(
+        "--cache",
+        type=Path,
+        help="Private reusable complete evidence outside subject trees",
+    )
+    p.add_argument(
+        "--receipt",
+        type=Path,
+        help="Write private work, coverage and provider accounting outside subject trees",
+    )
+    p.add_argument(
+        "--compare",
+        type=Path,
+        help="Compare a prior receipt for this same request in --receipt",
+    )
+    modes.add_argument(
+        "--full",
+        action="store_true",
+        help="Ignore prior cache entries without changing request identity",
+    )
     providers = p.add_mutually_exclusive_group()
     providers.add_argument("--provider-profile")
     providers.add_argument("--fixture-response", type=Path)
@@ -112,7 +134,12 @@ def main(argv: list[str]) -> int:
             "invalid budget",
         )
         require(
-            bool(args.verify) == bool(args.report_digest), "verification pin required"
+            bool(args.verify or args.compare) == bool(args.report_digest),
+            "verification pin required",
+        )
+        require(
+            not args.compare or (args.receipt and not args.plan and not args.verify),
+            "comparison requires receipt output",
         )
         roots = {}
         for binding in args.repo:
@@ -124,6 +151,10 @@ def main(argv: list[str]) -> int:
             len(set(outputs)) == len(outputs)
             and all(
                 path != args.request.resolve()
+                and (not args.compare or path != args.compare.resolve())
+                and (
+                    not args.fixture_response or path != args.fixture_response.resolve()
+                )
                 and not any(
                     path.is_relative_to(root.resolve()) for root in roots.values()
                 )
@@ -139,16 +170,25 @@ def main(argv: list[str]) -> int:
         else:
             route = configure(args, q)
             if not args.verify:
+                previous = (
+                    replay(q, inv, read(args.compare), args.report_digest)
+                    if args.compare
+                    else None
+                )
                 result, receipt = run(q, roots, inv, route, args.cache, args.full)
+                if previous:
+                    receipt["comparison"] = dict(
+                        previous=previous["report_digest"],
+                        variation=any(
+                            previous[k] != result[k]
+                            for k in ("conclusion", "execution", "coverage", "findings")
+                        ),
+                        profile=q["profile"],
+                    )
                 if args.receipt:
                     save(args.receipt, receipt)
             else:
-                result = evaluate(q, inv, route)
-                require(
-                    read(args.verify) == result
-                    and result["report_digest"] == args.report_digest,
-                    "receipt mismatch",
-                )
+                result = replay(q, inv, read(args.verify), args.report_digest)
         print(
             markdown(result, q)
             if args.format == "markdown"

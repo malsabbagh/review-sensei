@@ -78,6 +78,10 @@ fresh per-invocation `sanitization_scope` (without overriding inner stage
 surfaces) so placeholder mappings stay isolated per invocation while composing
 any outer Daybreak sanitizer.
 
+## Architecture audit
+
+[Architecture audits](architecture-audit.md) read local Git objects without checking out source. Planning and static checks are offline. Only explicit semantic routing sends sanitized scoped source, paths, module identity and approved context to the selected provider. Reports and optional private caches contain path, rule, dependency and evidence identifiers. Keep them private and delete caches when no longer needed. Never publish source, prompts or raw responses as receipts.
+
 ## Storage and logging
 
 The v6 Actions runner streams workflow-token reads in chunks. While paginating,
