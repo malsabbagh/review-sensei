@@ -259,9 +259,19 @@ def _validate_configuration_context(value: Mapping[str, object]) -> None:
     if not isinstance(stages, list):
         raise ReviewInputError("review transaction stages are invalid")
     for stage in stages:
-        if not isinstance(stage, Mapping) or set(stage) != _TRANSACTION_STAGE_KEYS:
+        if not isinstance(stage, Mapping) or set(stage) not in (
+            _TRANSACTION_STAGE_KEYS,
+            _TRANSACTION_STAGE_KEYS | {"id", "prompt_sha256"},
+        ):
             raise ReviewInputError("review transaction stage identity is invalid")
         _configuration_text(stage.get("name"), label="stage.name")
+        if "id" in stage:
+            _configuration_text(stage.get("id"), label="stage.id")
+        if "prompt_sha256" in stage and (
+            not isinstance(stage.get("prompt_sha256"), str)
+            or not _SHA256.fullmatch(stage["prompt_sha256"])
+        ):
+            raise ReviewInputError("review transaction stage prompt_sha256 is invalid")
         outputs = stage.get("outputs")
         categories = stage.get("categories")
         if not isinstance(outputs, list) or any(
@@ -305,15 +315,21 @@ def transaction_stage_identity(
 ) -> tuple[list[dict[str, object]], list[str]]:
     """Stage and category identity used by the transaction configuration digest."""
 
-    stage_identity = [
-        {
+    stage_identity: list[dict[str, object]] = []
+    for stage in stages:
+        entry: dict[str, object] = {
             "name": stage.name,
             "outputs": list(stage.outputs),
             "categories": [category.id for category in stage.categories],
             "provider_profile": stage.provider_profile,
         }
-        for stage in stages
-    ]
+        stage_id = getattr(stage, "id", None)
+        if stage_id is not None:
+            entry["id"] = stage_id
+            entry["prompt_sha256"] = hashlib.sha256(
+                stage.prompt_template.encode("utf-8")
+            ).hexdigest()
+        stage_identity.append(entry)
     category_policy = sorted(
         {category.id for stage in stages for category in stage.categories}
     )

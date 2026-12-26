@@ -18,6 +18,12 @@ MAX_FOCUS_ITEMS_PER_CATEGORY = 16
 MAX_PATTERNS_PER_FIELD = 32
 
 _CATEGORY_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_STAGE_OVERLAY_SCHEMA = "sensei.review.stage-overlay/1.0"
+_VALID_OVERLAY_ACTIONS = frozenset({"override", "insert"})
+_VALID_OVERLAY_POSITIONS = frozenset({"before", "after"})
+_DEFAULT_STAGE_IDS: dict[str, str] = {
+    "Default Review Stage": "default-review",
+}
 _PROMPT_PLACEHOLDER = re.compile(r"\{([a-z][a-z0-9_]*)\}")
 _SUPPORTED_OUTPUTS = frozenset({"summary", "comments", "learning_proposals"})
 SUPPORTED_PROMPT_PLACEHOLDERS = frozenset(
@@ -302,6 +308,15 @@ class ReviewCategoryCatalog:
             ) from exc
 
 
+def _slugify_stage_id(name: str) -> str:
+    if name in _DEFAULT_STAGE_IDS:
+        return _DEFAULT_STAGE_IDS[name]
+    slug = re.sub(r"[^a-z0-9._-]+", "-", name.strip().lower()).strip("-._")
+    if not slug:
+        slug = "stage"
+    return slug[:64]
+
+
 @dataclass(frozen=True)
 class Stage:
     """A single configured review stage."""
@@ -311,8 +326,15 @@ class Stage:
     outputs: tuple[str, ...]
     categories: tuple[ReviewCategory, ...] = ()
     provider_profile: str | None = None
+    id: str | None = None
 
     def __post_init__(self) -> None:
+        if self.id is not None and (
+            not isinstance(self.id, str) or not _CATEGORY_ID.fullmatch(self.id)
+        ):
+            raise ReviewInputError(
+                "stage id must be a lowercase repository-safe identifier"
+            )
         if not isinstance(self.name, str) or not self.name.strip():
             raise ReviewInputError("stage name must be a non-empty string")
         if self.provider_profile is not None:
@@ -384,6 +406,10 @@ class Stage:
                 "stage prompt_template must include {review_context} when category context is configured"
             )
 
+    @property
+    def stable_id(self) -> str:
+        return self.id if self.id is not None else _slugify_stage_id(self.name)
+
     @classmethod
     def from_dict(
         cls,
@@ -398,6 +424,7 @@ class Stage:
             value,
             allowed=frozenset(
                 {
+                    "id",
                     "name",
                     "prompt_template",
                     "outputs",
@@ -415,6 +442,9 @@ class Stage:
                 "stage category_catalog must be a ReviewCategoryCatalog or None"
             )
 
+        stage_id = value.get("id")
+        if stage_id is not None and not isinstance(stage_id, str):
+            raise ReviewInputError("stage id must be a string")
         name = value.get("name")
         prompt_template = value.get("prompt_template")
         outputs_list = value.get("outputs")
@@ -459,6 +489,7 @@ class Stage:
             outputs=tuple(outputs_list),
             categories=categories,
             provider_profile=provider_profile,
+            id=stage_id,
         )
 
 
@@ -570,3 +601,328 @@ def load_stages_from_dir(
     if len(stage_names) != len(set(stage_names)):
         raise ReviewInputError("stage names must be unique")
     return stages
+
+
+@dataclass(frozen=True)
+class StageOverlay:
+    """Minimal additive overlay overriding or inserting a stage relative to defaults."""
+
+    id: str
+    action: str
+    target: str
+    position: str | None = None
+    name: str | None = None
+    prompt_template: str | None = None
+    outputs: tuple[str, ...] | None = None
+    categories: tuple[ReviewCategory, ...] | None = None
+    category_ids: tuple[str, ...] | None = None
+    provider_profile: str | None = None
+    source_name: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.id, str) or not _CATEGORY_ID.fullmatch(self.id):
+            raise ReviewInputError(
+                "stage overlay id must be a lowercase repository-safe identifier"
+            )
+        if self.action not in _VALID_OVERLAY_ACTIONS:
+            raise ReviewInputError(
+                "stage overlay action must be 'override' or 'insert'"
+            )
+        if not isinstance(self.target, str) or not _CATEGORY_ID.fullmatch(self.target):
+            raise ReviewInputError(
+                "stage overlay target must be a lowercase repository-safe identifier"
+            )
+        if self.action == "insert":
+            if self.position not in _VALID_OVERLAY_POSITIONS:
+                raise ReviewInputError(
+                    "stage overlay insert action requires position 'before' or 'after'"
+                )
+            if not self.name or not self.prompt_template or not self.outputs:
+                raise ReviewInputError(
+                    "stage overlay insert action requires name, prompt_template, and outputs"
+                )
+        else:
+            if self.position is not None:
+                raise ReviewInputError(
+                    "stage overlay override action must not specify position"
+                )
+        if self.categories is not None and self.category_ids is not None:
+            raise ReviewInputError(
+                "stage overlay cannot define both categories and category_ids"
+            )
+        if self.provider_profile is not None:
+            if (
+                not isinstance(self.provider_profile, str)
+                or not self.provider_profile.strip()
+            ):
+                raise ReviewInputError(
+                    "stage overlay provider_profile must be a non-empty string"
+                )
+            from .errors import UnknownProviderProfileError
+            from .providers.profiles import canonical_profile_name
+
+            try:
+                canonical = canonical_profile_name(self.provider_profile)
+            except UnknownProviderProfileError as exc:
+                raise ReviewInputError(
+                    f"stage overlay provider_profile '{self.provider_profile}' is unknown"
+                ) from exc
+            except ProviderError as exc:
+                raise ReviewInputError(str(exc)) from exc
+            object.__setattr__(self, "provider_profile", canonical)
+        if self.outputs is not None:
+            if not self.outputs:
+                raise ReviewInputError(
+                    "stage overlay outputs must contain at least one output type"
+                )
+            if len(self.outputs) != len(set(self.outputs)):
+                raise ReviewInputError(
+                    "stage overlay outputs must not contain duplicates"
+                )
+            for out in self.outputs:
+                if out not in _SUPPORTED_OUTPUTS:
+                    raise ReviewInputError(
+                        f"invalid stage overlay output '{out}'. "
+                        "Supported outputs are: 'summary', 'comments', 'learning_proposals'"
+                    )
+
+    @classmethod
+    def from_dict(
+        cls,
+        value: Mapping[str, Any],
+        *,
+        source_name: str = "",
+    ) -> StageOverlay:
+        if not isinstance(value, Mapping):
+            raise ReviewInputError("stage overlay must be a JSON object")
+        from .schemas import validate_public_document
+
+        validate_public_document(value, "stage-overlay")
+        categories_raw = value.get("categories")
+        category_ids_raw = value.get("category_ids")
+        outputs_raw = value.get("outputs")
+        return cls(
+            id=value["id"],
+            action=value["action"],
+            target=value["target"],
+            position=value.get("position"),
+            name=value["name"].strip() if "name" in value else None,
+            prompt_template=value.get("prompt_template"),
+            outputs=tuple(outputs_raw) if outputs_raw is not None else None,
+            categories=(
+                tuple(ReviewCategory.from_dict(item) for item in categories_raw)
+                if categories_raw is not None
+                else None
+            ),
+            category_ids=(
+                tuple(category_ids_raw) if category_ids_raw is not None else None
+            ),
+            provider_profile=value.get("provider_profile"),
+            source_name=source_name,
+        )
+
+
+def load_stage_overlays_from_dir(directory: Path) -> tuple[StageOverlay, ...]:
+    """Load and validate stage overlay JSON files from a trusted directory."""
+    path_obj = Path(directory)
+    if path_obj.is_symlink() or not path_obj.exists() or not path_obj.is_dir():
+        raise OSError(
+            f"Stage overlays directory '{directory}' does not exist or is not a directory"
+        )
+    files = sorted(path_obj.glob("*.json"))
+    if not files:
+        raise ReviewInputError(
+            "stage overlays directory must contain at least one JSON file"
+        )
+    if len(files) > MAX_STAGE_FILES:
+        raise ReviewInputError("stage overlays directory contains too many JSON files")
+
+    overlays: list[StageOverlay] = []
+    seen_ids: set[str] = set()
+    for path in files:
+        if path.is_symlink() or not path.is_file():
+            raise ReviewInputError(
+                "stage overlay configuration files must be regular files"
+            )
+        if path.stat().st_size > MAX_STAGE_FILE_BYTES:
+            raise ReviewInputError(
+                f"stage overlay configuration file '{path.name}' exceeds the size limit"
+            )
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            overlay = StageOverlay.from_dict(data, source_name=path.name)
+        except ReviewInputError:
+            raise
+        except (
+            OSError,
+            UnicodeError,
+            json.JSONDecodeError,
+            ValueError,
+            KeyError,
+            TypeError,
+        ) as exc:
+            raise ReviewInputError(
+                f"failed to load stage overlay configuration file '{path.name}'"
+            ) from exc
+        if overlay.id in seen_ids:
+            raise ReviewInputError(f"duplicate stage overlay id '{overlay.id}'")
+        seen_ids.add(overlay.id)
+        overlays.append(overlay)
+    return tuple(overlays)
+
+
+def merged_category_catalog(
+    categories_dir: Path | None,
+    *,
+    default_catalog: ReviewCategoryCatalog,
+) -> ReviewCategoryCatalog:
+    """Merge packaged default categories with optional trusted custom categories."""
+    if categories_dir is None:
+        return default_catalog
+    custom_catalog = load_review_categories_from_dir(categories_dir)
+    merged: dict[str, ReviewCategory] = {
+        cat.id: cat for cat in default_catalog.categories
+    }
+    for cat in custom_catalog.categories:
+        merged[cat.id] = cat
+    return ReviewCategoryCatalog(merged.values())
+
+
+def apply_stage_overlays(
+    base_stages: Iterable[Stage],
+    overlays: Iterable[StageOverlay],
+    *,
+    category_catalog: ReviewCategoryCatalog,
+) -> tuple[Stage, ...]:
+    """Deterministically apply validated overlays atop ``base_stages``.
+
+    Rejects duplicate overlay IDs, duplicate override targets, colliding insert
+    IDs, unknown or ambiguous targets, invalid category references, invalid
+    outputs/placeholders, and duplicate resulting stage names before any
+    provider call.
+    """
+    result = list(base_stages)
+    if not result:
+        raise ReviewInputError("stage overlays require at least one base stage")
+    base_ids = [s.stable_id for s in result]
+    if len(base_ids) != len(set(base_ids)):
+        raise ReviewInputError("base stages contain ambiguous duplicate stable ids")
+
+    seen_overlay_ids: set[str] = set()
+    overridden_targets: set[str] = set()
+    for overlay in overlays:
+        if overlay.id in seen_overlay_ids:
+            raise ReviewInputError(f"duplicate stage overlay id '{overlay.id}'")
+        seen_overlay_ids.add(overlay.id)
+
+        matches = [
+            idx for idx, stage in enumerate(result) if stage.stable_id == overlay.target
+        ]
+        if not matches:
+            raise ReviewInputError(
+                f"stage overlay '{overlay.id}' references unknown target '{overlay.target}'"
+            )
+        if len(matches) > 1:
+            raise ReviewInputError(
+                f"stage overlay '{overlay.id}' target '{overlay.target}' is ambiguous"
+            )
+        target_idx = matches[0]
+        target_stage = result[target_idx]
+
+        resolved_categories: tuple[ReviewCategory, ...] | None = None
+        if overlay.category_ids is not None:
+            resolved_categories = category_catalog.resolve(overlay.category_ids)
+        elif overlay.categories is not None:
+            resolved_categories = overlay.categories
+
+        if overlay.action == "override":
+            if overlay.target in overridden_targets:
+                raise ReviewInputError(
+                    f"duplicate override overlay targeting stage '{overlay.target}'"
+                )
+            overridden_targets.add(overlay.target)
+            # Always stamp the stable id on overridden stages so provenance
+            # hashes include id and prompt_sha256 even when base id was None.
+            updated = Stage(
+                name=overlay.name if overlay.name is not None else target_stage.name,
+                prompt_template=(
+                    overlay.prompt_template
+                    if overlay.prompt_template is not None
+                    else target_stage.prompt_template
+                ),
+                outputs=(
+                    overlay.outputs
+                    if overlay.outputs is not None
+                    else target_stage.outputs
+                ),
+                categories=(
+                    resolved_categories
+                    if resolved_categories is not None
+                    else target_stage.categories
+                ),
+                provider_profile=(
+                    overlay.provider_profile
+                    if overlay.provider_profile is not None
+                    else target_stage.provider_profile
+                ),
+                id=target_stage.stable_id,
+            )
+            result[target_idx] = updated
+        else:
+            existing_ids = {s.stable_id for s in result}
+            if overlay.id in existing_ids:
+                raise ReviewInputError(
+                    f"stage overlay insert id '{overlay.id}' collides with an existing stage id"
+                )
+            assert overlay.name is not None
+            assert overlay.prompt_template is not None
+            assert overlay.outputs is not None
+            inserted = Stage(
+                name=overlay.name,
+                prompt_template=overlay.prompt_template,
+                outputs=overlay.outputs,
+                categories=(
+                    resolved_categories if resolved_categories is not None else ()
+                ),
+                provider_profile=overlay.provider_profile,
+                id=overlay.id,
+            )
+            insert_idx = target_idx if overlay.position == "before" else target_idx + 1
+            result.insert(insert_idx, inserted)
+
+    final_names = [stage.name for stage in result]
+    if len(final_names) != len(set(final_names)):
+        raise ReviewInputError("stage names must be unique after applying overlays")
+    final_ids = [stage.stable_id for stage in result]
+    if len(final_ids) != len(set(final_ids)):
+        raise ReviewInputError("stage ids must be unique after applying overlays")
+    return tuple(result)
+
+
+def load_stages_with_overlays(
+    *,
+    stages_dir: Path | None,
+    stage_overlays_dir: Path | None,
+    categories_dir: Path | None,
+) -> list[Stage] | None:
+    """Load full-replacement stages or additive overlays over packaged defaults."""
+    if stages_dir is not None and stage_overlays_dir is not None:
+        raise ReviewInputError(
+            "--stages-dir and --stage-overlays-dir cannot both be specified"
+        )
+    if stages_dir is not None:
+        return load_stages_from_dir(
+            stages_dir,
+            category_catalog=category_catalog_for_configured_stages(categories_dir),
+        )
+    if stage_overlays_dir is not None:
+        from .service import DEFAULT_CATEGORY_CATALOG, DEFAULT_STAGES
+
+        overlays = load_stage_overlays_from_dir(stage_overlays_dir)
+        catalog = merged_category_catalog(
+            categories_dir, default_catalog=DEFAULT_CATEGORY_CATALOG
+        )
+        return list(
+            apply_stage_overlays(DEFAULT_STAGES, overlays, category_catalog=catalog)
+        )
+    return None

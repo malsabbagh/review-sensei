@@ -266,8 +266,14 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                     "repository/PR identity, and 40-character base/head SHAs"
                 )
         provider_settings, api_key = resolve_review_inference(args, args_list)
-        if args.categories_dir and not args.stages_dir:
-            raise ReviewInputError("--categories-dir requires --stages-dir")
+        if args.stages_dir and args.stage_overlays_dir:
+            raise ReviewInputError(
+                "--stages-dir and --stage-overlays-dir cannot both be specified"
+            )
+        if args.categories_dir and not (args.stages_dir or args.stage_overlays_dir):
+            raise ReviewInputError(
+                "--categories-dir requires --stages-dir or --stage-overlays-dir"
+            )
         limits = _facade().DEFAULT_REVIEW_LIMITS
         work_configuration = load_configuration(getattr(args, "config", None))
         if (
@@ -339,17 +345,13 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
             )
             learnings = learning_store.for_paths(changed_paths)
         stages = None
-        if args.stages_dir:
-            from ..stages import (
-                category_catalog_for_configured_stages,
-                load_stages_from_dir,
-            )
+        if args.stages_dir or args.stage_overlays_dir:
+            from ..stages import load_stages_with_overlays
 
-            stages = load_stages_from_dir(
-                args.stages_dir,
-                category_catalog=category_catalog_for_configured_stages(
-                    args.categories_dir
-                ),
+            stages = load_stages_with_overlays(
+                stages_dir=args.stages_dir,
+                stage_overlays_dir=args.stage_overlays_dir,
+                categories_dir=args.categories_dir,
             )
         from ..convergence import (
             OPERATOR_REVIEW_MODES,

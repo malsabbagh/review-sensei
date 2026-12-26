@@ -1,0 +1,8 @@
+{
+  "schema": "sensei.review.stage-overlay/1.0",
+  "id": "bad-override",
+  "action": "override",
+  "target": "default-review",
+  "position": "after",
+  "name": "Bad Override"
+}

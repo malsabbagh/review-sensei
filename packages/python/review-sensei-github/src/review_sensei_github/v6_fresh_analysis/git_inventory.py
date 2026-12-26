@@ -184,8 +184,40 @@ def _resolve_trusted_v6_stages(
         else replace(configuration, root=trusted_root)
     )
     custom = customization_directories(effective_config)
-    if custom.stages is None and custom.categories is None:
+    if (
+        custom.stages is None
+        and custom.stage_overlays is None
+        and custom.categories is None
+    ):
         return DEFAULT_STAGES
+    if custom.stage_overlays is not None:
+        overlays_dir = _resolve_trusted_v6_subdir(
+            trusted_root, custom.stage_overlays, label="stage-overlays"
+        )
+        categories_dir = (
+            _resolve_trusted_v6_subdir(
+                trusted_root, custom.categories, label="categories"
+            )
+            if custom.categories is not None
+            else None
+        )
+        from review_sensei.service import DEFAULT_CATEGORY_CATALOG
+        from review_sensei.stages import (
+            apply_stage_overlays,
+            load_stage_overlays_from_dir,
+            merged_category_catalog,
+        )
+
+        overlays = load_stage_overlays_from_dir(overlays_dir)
+        catalog = merged_category_catalog(
+            categories_dir, default_catalog=DEFAULT_CATEGORY_CATALOG
+        )
+        loaded = apply_stage_overlays(
+            DEFAULT_STAGES, overlays, category_catalog=catalog
+        )
+        if not loaded:
+            raise ReviewInputError("review must contain at least one configured stage")
+        return loaded
     if custom.stages is not None:
         stages_dir = _resolve_trusted_v6_subdir(
             trusted_root, custom.stages, label="stages"

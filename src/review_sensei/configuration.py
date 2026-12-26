@@ -75,6 +75,7 @@ SUPPORTED_SCHEMA_VERSION = 1
 DEFAULT_CONFIG_FILENAME = ".reviewsensei.yml"
 CONVENTIONAL_DIRECTORY_NAME = ".reviewsensei"
 STAGES_DIRECTORY_NAME = "stages"
+STAGE_OVERLAYS_DIRECTORY_NAME = "stage-overlays"
 CATEGORIES_DIRECTORY_NAME = "categories"
 
 MAX_CONFIG_BYTES = 65_536
@@ -3055,11 +3056,14 @@ class CustomizationDirectories:
 
     stages: Path | None
     categories: Path | None
+    stage_overlays: Path | None = None
 
     def selected(self) -> tuple[tuple[str, Path], ...]:
         entries = []
         if self.stages is not None:
             entries.append(("stages", self.stages))
+        if self.stage_overlays is not None:
+            entries.append(("stage-overlays", self.stage_overlays))
         if self.categories is not None:
             entries.append(("categories", self.categories))
         return tuple(entries)
@@ -3074,8 +3078,19 @@ def customization_directories(
         configuration if configuration is not None else default_configuration()
     )
     base = configuration.root / CONVENTIONAL_DIRECTORY_NAME
+    stages = _select_customization_directory(base / STAGES_DIRECTORY_NAME)
+    stage_overlays = _select_customization_directory(
+        base / STAGE_OVERLAYS_DIRECTORY_NAME
+    )
+    if stages is not None and stage_overlays is not None:
+        raise ConfigurationError(
+            f"{CONVENTIONAL_DIRECTORY_NAME}/{STAGES_DIRECTORY_NAME} and "
+            f"{CONVENTIONAL_DIRECTORY_NAME}/{STAGE_OVERLAYS_DIRECTORY_NAME} "
+            "cannot both be present; choose full replacement or additive overlays"
+        )
     return CustomizationDirectories(
-        stages=_select_customization_directory(base / STAGES_DIRECTORY_NAME),
+        stages=stages,
+        stage_overlays=stage_overlays,
         categories=_select_customization_directory(base / CATEGORIES_DIRECTORY_NAME),
     )
 
@@ -3405,6 +3420,7 @@ __all__ = [
     "ResourceSection",
     "RoutingSection",
     "STAGES_DIRECTORY_NAME",
+    "STAGE_OVERLAYS_DIRECTORY_NAME",
     "SUPPLEMENTAL_DOCUMENTS_FIELDS",
     "SUPPORTED_SCHEMA_VERSION",
     "SupplementalDocumentsSection",
