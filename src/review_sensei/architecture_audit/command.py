@@ -313,19 +313,24 @@ def main(argv: list[str]) -> int:
                 prior is None or isinstance(previous_config, dict),
                 "invalid prior execution configuration",
             )
+            has_retry = bool(
+                q.get("baseline")
+                and any(
+                    rule["kind"] == "retry_amplification"
+                    for rule in q["baseline"].get("rules", [])
+                )
+            )
+            if has_retry and previous_config is not None:
+                require(
+                    previous_config.get("cache_revision") == CACHE_REVISION,
+                    "prior R6 proof revision is incompatible; regenerate the prior report",
+                )
             previous = None
             cross_snapshot_compare = False
             prev_retry_by_rule: dict[str, Record] | None = None
             if args.compare or args.verify:
                 previous = read(args.compare or args.verify)
                 if args.compare and previous.get("request_digest") != digest(q):
-                    has_retry = bool(
-                        q.get("baseline")
-                        and any(
-                            r["kind"] == "retry_amplification"
-                            for r in q["baseline"].get("rules", [])
-                        )
-                    )
                     require(
                         has_retry
                         and q["profile"] == "static-v1"
@@ -339,11 +344,6 @@ def main(argv: list[str]) -> int:
                         or args.previous_receipt_digest is None
                     ):
                         raise ValueError("stale or incompatible comparison report")
-                    require(
-                        previous_config is not None
-                        and previous_config.get("cache_revision") == CACHE_REVISION,
-                        "prior R6 proof revision is incompatible; regenerate the prior report",
-                    )
                     prev_q = read(args.previous_request)
                     validate_request(prev_q, prev_q["baseline_digest"])
                     require(

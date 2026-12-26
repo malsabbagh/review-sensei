@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from .contract import Record, digest, require
-from .retry_invocation import Key, applies, prove
+from .contract import RETRY_EVIDENCE_LINES_PER_LAYER, Record, digest, require
+from .inventory import Key
+from .retry_invocation import Unproven, applies, prove
 
 MAX_BOUND = 1_000_000_000
 OBLIGATIONS = ("budget", "retry_layers", "owner", "backoff", "jitter")
@@ -73,7 +74,13 @@ def assess_retry_amplification(
             )
         )
         if trace is not None:
-            for line in dict.fromkeys((trace.call_line, trace.line, trace.config_line)):
+            # Maintain the shared evidence budget when changing these proof anchors.
+            anchors = (trace.call_line, trace.line, trace.config_line)
+            require(
+                len(anchors) == RETRY_EVIDENCE_LINES_PER_LAYER,
+                "invalid retry witness shape",
+            )
+            for line in dict.fromkeys(anchors):
                 if line is not None:
                     evidence.append(dict(repo=repo, file=path, line=line))
 
@@ -87,7 +94,15 @@ def assess_retry_amplification(
         error = facts[-1].leaf_error
         bound = 1
         for factor, fact in reversed(list(zip(factors, facts))):
-            if not applies(fact.catches, error):
+            try:
+                matches = applies(fact.catches, error)
+            except Unproven as exc:
+                reasons.append(f"{exc}:{factor['layer']}")
+                bound = None
+                break
+            # Nonmatching exceptions pass through this layer once. They are
+            # neither a local multiplier nor a reason to reject a proven path.
+            if not matches:
                 continue
             if fact.swallow:
                 error = None

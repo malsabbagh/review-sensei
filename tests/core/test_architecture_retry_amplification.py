@@ -250,10 +250,12 @@ def _with_retries(
         ("unknown_bound", None, "unknown", "incomplete", "unknown_delta"),
     ],
 )
-def test_golden_r6_fixtures(
+def test_historical_r6_reports_remain_valid_v1_wire_examples(
     name, expected_bound, expected_status, expected_conclusion, expected_cmp
 ):
-    # Retained shared wire-format fixtures, not evidence of current analyzer behavior.
+    # These immutable cross-tool examples have no source trees and cannot
+    # qualify the current proof. Current native output and independent counts
+    # are covered by test_progression_* and test_r6_proves_actual_* instead.
     baseline = json.loads((R6_FIXTURES / "baseline.json").read_bytes())
     validate_public_document(baseline, "architecture-baseline-v1")
     doc = json.loads((R6_FIXTURES / f"{name}.json").read_bytes())

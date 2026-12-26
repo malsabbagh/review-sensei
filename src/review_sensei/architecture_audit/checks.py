@@ -13,7 +13,16 @@ from ..models import ProviderRequest
 from ..providers.base import ReviewProvider
 from ..request_packing import complete_primary, pack_primary
 from ..schemas import validate_public_document
-from .contract import Record, digest, finding, parse, report, require, retry_finding
+from .contract import (
+    RETRY_EVIDENCE_LINES_PER_LAYER,
+    Record,
+    digest,
+    finding,
+    parse,
+    report,
+    require,
+    retry_finding,
+)
 from .inventory import MANIFESTS, Inventory, Source
 from .planner import semantic_frames
 from .retry_amplification import (
@@ -252,7 +261,9 @@ def validate_evidence(
     is_cycle = kind == "no_cycles" and result == "violation"
     if kind == "retry_amplification":
         require(
-            1 <= len(anchors) <= 3 * len(rule["retry_policy"]["path"]),
+            1
+            <= len(anchors)
+            <= RETRY_EVIDENCE_LINES_PER_LAYER * len(rule["retry_policy"]["path"]),
             "wrong evidence count",
         )
         for a in anchors:

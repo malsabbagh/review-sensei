@@ -15,6 +15,8 @@ from ..validation import read_bounded_utf8, validate_repository_path
 
 Record = dict[str, Any]
 VERSION = "1.0.0"
+# R6 cites the actual invocation, retry loop and consumed count definition.
+RETRY_EVIDENCE_LINES_PER_LAYER = 3
 
 
 def canonical(value: object) -> bytes:

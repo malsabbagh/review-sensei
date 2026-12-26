@@ -12,9 +12,9 @@ import sys
 import warnings
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
-from pathlib import PurePosixPath
 
-Key = tuple[str, str]
+from .inventory import Key, module_name
+
 # Exact built-in exception types only; unpinned subclasses/translations are unknown.
 ERRORS: dict[str, type[Exception]] = {
     error.__name__: error
@@ -49,19 +49,6 @@ class Trace:
     jitter: str = "not_applicable"
     leaf_error: str | None = None
     terminal_invoked: bool = False
-
-
-def module_name(path: str) -> str | None:
-    """Use explicit root-relative or src-layout module names, never suffix matching."""
-    p = PurePosixPath(path)
-    if p.suffix != ".py":
-        return None
-    parts = list(p.with_suffix("").parts)
-    if len(parts) > 1 and parts[0] == "src":
-        parts.pop(0)
-    if parts[-1] == "__init__":
-        parts.pop()
-    return ".".join(parts) if parts and all(p.isidentifier() for p in parts) else None
 
 
 def _literal(node: ast.expr) -> object:
@@ -542,16 +529,31 @@ def prove(
     candidates: Mapping[str, set[Key]],
 ) -> tuple[list[Trace | None], list[str]]:
     """Trace each adjacent invocation; no factor is numeric without the entire path."""
-    # Only repositories on this route form its modeled import context. A
-    # random.py on the route may shadow stdlib; a separate audited project
-    # cannot. Built-in modules precede project modules in Python resolution.
+    # A non-builtin standard-library name can be ambiguous at a route root
+    # or a layer's package. A separate audited project is not on this route.
     path_repos = {binding["repo_id"] for binding in bindings}
-    stdlib = frozenset(
-        name
-        for name in ("time", "random")
-        if name in sys.builtin_module_names
-        or not any(repo in path_repos for repo, _ in candidates.get(name, set()))
-    )
+
+    def supported_stdlib(key: Key) -> frozenset[str]:
+        name = module_name(key[1]) or ""
+        package_parts = name.split(".")[:-1]
+        package_prefixes = [
+            ".".join(package_parts[:depth])
+            for depth in range(1, len(package_parts) + 1)
+        ]
+        return frozenset(
+            name
+            for name in ("time", "random")
+            if name in sys.builtin_module_names
+            or (
+                not any(repo in path_repos for repo, _ in candidates.get(name, set()))
+                and not any(
+                    repo == key[0]
+                    for prefix in package_prefixes
+                    for repo, _ in candidates.get(f"{prefix}.{name}", set())
+                )
+            )
+        )
+
     modules: dict[Key, _Module | str] = {}
 
     def load(key: Key) -> _Module:
@@ -562,7 +564,7 @@ def prove(
                     raise Unproven("missing_peer_repo")
                 if reason or text is None:
                     raise Unproven(reason or "missing_layer_file")
-                modules[key] = _Module(text, key[1], stdlib)
+                modules[key] = _Module(text, key[1], supported_stdlib(key))
             except Unproven as err:
                 modules[key] = str(err)
             except (SyntaxError, ValueError, RecursionError, OverflowError):

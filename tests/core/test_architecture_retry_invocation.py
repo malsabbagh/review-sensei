@@ -258,22 +258,31 @@ def test_r6_never_proves_an_unbound_or_unsupported_path(tmp_path, capsys, kind):
 
 
 @pytest.mark.parametrize(
-    ("errors", "expected"),
+    ("errors", "expected", "owner", "layers"),
     [
-        (("TimeoutError", "ValueError", "TimeoutError"), 3),
-        (("TimeoutError", "OSError", "TimeoutError"), 3),
-        (("OSError", "OSError", "TimeoutError"), 9),
+        (("TimeoutError", "ValueError", "TimeoutError"), 2, "gateway", 1),
+        (("TimeoutError", "OSError", "TimeoutError"), 3, "service", 1),
+        (("OSError", "OSError", "TimeoutError"), 6, "service", 2),
     ],
 )
 def test_r6_matches_actual_failure_type_through_exhaustion(
-    tmp_path, capsys, errors, expected
+    tmp_path,
+    capsys,
+    errors,
+    expected,
+    owner,
+    layers,
 ):
-    gateway, service, client = sources((3, 3, None), errors=errors)
+    # Distinct factors prove a swapped retrying layer cannot produce the same
+    # total. In the one-layer cases the owner obligation independently checks
+    # which layer actually retried.
+    gateway, service, client = sources((2, 3, None), errors=errors)
     req, roots, *_ = _make_setup(
         tmp_path,
         gw_src=gateway,
         svc_src=service,
         cli_src=client,
+        retry_owner=owner,
         require_backoff=False,
         require_jitter=False,
     )
@@ -282,6 +291,27 @@ def test_r6_matches_actual_failure_type_through_exhaustion(
     assessment = report["retry_assessments"][0]
     assert assessment["proven_bound"] == expected
     assert assessment["bound_status"] == "proven"
+    assert assessment["active_retry_layers"] == layers
+    assert assessment["obligations"]["owner"] == ("pass" if layers == 1 else "fail")
+
+
+def test_r6_terminal_handler_does_not_retry_a_different_leaf_failure(tmp_path, capsys):
+    gateway, service, client = sources(
+        (None, None, 3),
+        errors=("TimeoutError", "TimeoutError", "ValueError"),
+    )
+    client = client.replace(
+        "raise ValueError('fixed failure')", "raise TimeoutError('fixed failure')"
+    )
+    req, roots, *_ = _make_setup(
+        tmp_path, gw_src=gateway, svc_src=service, cli_src=client
+    )
+    assert observe(roots) == 1
+    report = audit(tmp_path, req, roots, capsys)
+    assessment = report["retry_assessments"][0]
+    assert assessment["proven_bound"] == 1
+    assert assessment["active_retry_layers"] == 0
+    assert report["conclusion"] == "aligned"
 
 
 def test_r6_shared_runtime_counter_holds_without_shared_state_proof(tmp_path, capsys):
@@ -340,9 +370,22 @@ def test_r6_does_not_execute_pinned_source(tmp_path, capsys):
     assert report["retry_assessments"][0]["proven_bound"] is None
 
 
-@pytest.mark.parametrize("shadow_on_route", [False, True])
+@pytest.mark.parametrize(
+    ("shadow_in", "shadow_path"),
+    [
+        ("other", "random.py"),
+        ("gateway", "random.py"),
+        ("gateway", "src/random.py"),
+        ("gateway", "random/__init__.py"),
+        ("client", "client/random.py"),
+        ("gateway", "src/time.py"),
+    ],
+)
 def test_r6_stdlib_delay_respects_the_declared_import_context(
-    tmp_path, capsys, shadow_on_route
+    tmp_path,
+    capsys,
+    shadow_in,
+    shadow_path,
 ):
     from review_sensei.architecture_audit.contract import digest
     from tests.core.test_architecture_retry_amplification import _commit, _init_repo
@@ -352,18 +395,18 @@ def test_r6_stdlib_delay_respects_the_declared_import_context(
         "except TimeoutError:\n            pass",
         "except TimeoutError:\n            time.sleep(random.uniform(0.000001, 0.000002))",
     )
-    req, roots, (gw, _, _), *_ = _make_setup(
+    req, roots, *_ = _make_setup(
         tmp_path,
         gw_src=gateway,
         svc_src=service,
         cli_src=client,
         retry_owner="client",
     )
-    shadow = {"random.py": "def uniform(a, b):\n    return 0\n"}
-    if shadow_on_route:
-        new = _commit(gw, shadow, "in-route shadow")
+    shadow = {shadow_path: "def uniform(a, b):\n    return 0\n"}
+    if shadow_in != "other":
+        new = _commit(roots[shadow_in], shadow, "in-route shadow")
         for pin in req["snapshot"]:
-            if pin["repo_id"] == "gateway":
+            if pin["repo_id"] == shadow_in:
                 pin.update(new)
     else:
         other = _init_repo(tmp_path / "other")
@@ -378,7 +421,7 @@ def test_r6_stdlib_delay_respects_the_declared_import_context(
         assert observe({k: v for k, v in roots.items() if k != "other"}) == 3
     report = audit(tmp_path, req, roots, capsys)
     assessment = report["retry_assessments"][0]
-    if shadow_on_route:
+    if shadow_in != "other" and not shadow_path.endswith("/time.py"):
         assert assessment["proven_bound"] is None
         assert report["conclusion"] == "incomplete"
     else:
@@ -439,3 +482,57 @@ def test_r6_cache_rechecks_unbound_repo_import_collision(tmp_path):
     assert refreshed["retry_assessments"][0]["proven_bound"] is None
     assert refreshed["conclusion"] == "incomplete"
     assert not receipt["work"][0]["reused"]
+
+
+def test_r6_src_layout_normalizes_exact_pinned_imports(tmp_path, capsys):
+    from review_sensei.architecture_audit.contract import digest
+    from tests.core.test_architecture_retry_amplification import _git
+
+    gateway, service, client = sources((None, 3, 3))
+    req, roots, *_ = _make_setup(
+        tmp_path,
+        gw_src=gateway,
+        svc_src=service,
+        cli_src=client,
+        require_backoff=False,
+        require_jitter=False,
+    )
+    rule = req["baseline"]["rules"][0]
+    rule["scope"] = ["src/gateway/handler.py"]
+    for binding in rule["retry_policy"]["path"]:
+        root = roots[binding["repo_id"]]
+        before = binding["module"]
+        after = f"src/{before}"
+        (root / after).parent.mkdir(parents=True)
+        _git(root, "mv", before, after)
+        _git(root, "commit", "-m", "move to canonical src layout")
+        binding["module"] = after
+        for pin in req["snapshot"]:
+            if pin["repo_id"] == binding["repo_id"]:
+                pin.update(
+                    commit=_git(root, "rev-parse", "HEAD"),
+                    tree=_git(root, "rev-parse", "HEAD^{tree}"),
+                )
+    req["baseline_digest"] = digest(req["baseline"])
+    assert observe({key: root / "src" for key, root in roots.items()}) == 9
+    report = audit(tmp_path, req, roots, capsys)
+    assert report["retry_assessments"][0]["proven_bound"] == 9
+    assert report["conclusion"] == "drift"
+
+
+def test_r6_nonzero_range_start_counts_iterations_not_endpoint(tmp_path, capsys):
+    gateway, service, client = sources((None, None, 3))
+    client = client.replace("range(3)", "range(4, 7)")
+    req, roots, *_ = _make_setup(
+        tmp_path,
+        gw_src=gateway,
+        svc_src=service,
+        cli_src=client,
+        retry_owner="client",
+        require_backoff=False,
+        require_jitter=False,
+    )
+    assert observe(roots) == 3
+    report = audit(tmp_path, req, roots, capsys)
+    assert report["retry_assessments"][0]["proven_bound"] == 3
+    assert report["conclusion"] == "aligned"

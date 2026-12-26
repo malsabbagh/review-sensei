@@ -14,10 +14,25 @@ from ..context import _is_secret_like
 from ..errors import ReviewSenseiError
 from .contract import Record, digest, index, matches, parse
 from .git import entries, policy_text, read_blobs, validate_roots
-from .retry_invocation import Key, module_name
 
 MANIFESTS = {"pyproject.toml", "package.json", "requirements.txt"}
 EXCLUDED = {"vendor", "node_modules", "generated", ".venv", "dist", "__pycache__"}
+
+
+Key = tuple[str, str]
+
+
+def module_name(path: str) -> str | None:
+    """Use explicit root-relative or src-layout module names, never suffix matching."""
+    p = PurePosixPath(path)
+    if p.suffix != ".py":
+        return None
+    parts = list(p.with_suffix("").parts)
+    if len(parts) > 1 and parts[0] == "src":
+        parts.pop(0)
+    if parts[-1] == "__init__":
+        parts.pop()
+    return ".".join(parts) if parts and all(p.isidentifier() for p in parts) else None
 
 
 @dataclass
@@ -347,7 +362,11 @@ def inventory(q: Record, roots: dict[str, Path]) -> Inventory:
         for depth in range(1, name.count(".") + 2)
     }
     if retry_names:
+        prefixes = tuple(candidate_names)
         candidate_names.update(("time", "random"))
+        candidate_names.update(
+            f"{prefix}.{name}" for prefix in prefixes for name in ("time", "random")
+        )
     for r_id, pin in pins.items():
         if r_id in roots and roots[r_id].is_dir():
             try:
