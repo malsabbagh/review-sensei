@@ -1196,6 +1196,153 @@ class V6PostDeliveryTests(unittest.TestCase):
                 ]
                 self.assertEqual(len(approval_posts), int(should_publish))
 
+    def test_reconciled_approval_receipt_does_not_report_a_newer_block_as_approved(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_coordinator_client import build_v6_slot_key
+        from review_sensei_github.v6_recovery_ledger import OwnerMarkerRecord
+
+        approval_id = 480
+        review_path = f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
+        operation = f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A}:approval"
+        body = f"✅ **ReviewSensei approved** commit `{HEAD_A[:12]}`."
+        payload = {"commit_id": HEAD_A, "event": "APPROVE", "body": body}
+        digest = canonical_sha256(payload)
+        payload["body"] += f"\n\n{_effect_tag(operation, digest)}"
+        slot_key = build_v6_slot_key(
+            host="github.com",
+            app_id=APP_ID,
+            installation_id=1,
+            base_repo_id=REPO_ID,
+            pr_number=PR_NUMBER,
+        )
+        prior_intent = WriteIntentRecord(
+            record_id=f"intent:{operation}:1",
+            operation_id=operation,
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            effect_kind="pr_approval_publish",
+            payload_sha256=digest,
+            target_digest=canonical_sha256(payload),
+            target_location=review_path,
+            generation=1,
+        )
+        owner_marker = OwnerMarkerRecord(
+            record_id=f"owner:{operation}:1:1",
+            slot_key=slot_key,
+            generation=1,
+            lease_epoch=1,
+            reservation_id="res-1",
+            operation_id=operation,
+            run_id="5001",
+            run_attempt=1,
+            pr_head_sha=HEAD_A,
+            workflow_sha="c" * 40,
+            acquired_at="2026-01-01T00:00:00Z",
+            expires_at="2026-01-01T01:00:00Z",
+            coordinator_attestation_mac="d" * 64,
+        )
+
+        class ConcurrentNativeVerdict(_FakeGitHub):
+            def handle_app(
+                self, call: dict[str, Any]
+            ) -> tuple[int, Mapping[str, str], Any]:
+                if (
+                    call["method"] == "GET"
+                    and call["path"] == f"{review_path}/{approval_id}"
+                ):
+                    return 200, {}, dict(self.reviews[0])
+                response = super().handle_app(call)
+                text = (call.get("body") or {}).get("body") or ""
+                if (
+                    isinstance(text, str)
+                    and response[0] == 201
+                    and any(
+                        isinstance(record, CompletionReceiptRecord)
+                        and record.github_effect_id == approval_id
+                        for record in extract_v6_record_markers(text, strict=False)
+                    )
+                ):
+                    self.reviews.append(
+                        {
+                            "id": 499,
+                            "state": "CHANGES_REQUESTED",
+                            "commit_id": HEAD_A,
+                            "body": "Newer App verdict during receipt recovery.",
+                            **_app_meta(),
+                        }
+                    )
+                return response
+
+        gh = ConcurrentNativeVerdict()
+        gh.reviews.append(
+            {
+                "id": approval_id,
+                "state": "APPROVED",
+                "commit_id": HEAD_A,
+                "body": payload["body"],
+                **_app_meta(),
+            }
+        )
+        for record in (prior_intent, owner_marker):
+            gh.comments.append(
+                {
+                    "id": len(gh.comments) + 1,
+                    "body": format_v6_record_marker(record),
+                    **_app_meta(),
+                }
+            )
+        client, _, app = gh.client()
+        writer = V6ApprovalWriter(2, 2, lambda *_: None, slot_key=slot_key)
+        recovered = run_v6_post_delivery(
+            approval_writer=writer,
+            dual_client=client,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-current-review",
+                pr_head_sha=HEAD_A,
+                receipt=_receipt("op-current-review"),
+                github_effect_id=7001,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=(_review_envelope(),),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        (receipt,) = [
+            record
+            for row in gh.comments
+            for record in extract_v6_record_markers(row["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.github_effect_id == approval_id
+        ]
+        self.assertEqual(receipt.writer_epoch, prior_intent.writer_epoch)
+        self.assertFalse(writer.unresolved_intent)
+        self.assertEqual(recovered.check_conclusion, "success")
+        self.assertIsNone(recovered.approval_review_id, recovered.diagnostics)
+        self.assertIn("v6_native_verdict_unconfirmed", recovered.diagnostics)
+        self.assertEqual(
+            [r["state"] for r in gh.reviews], ["APPROVED", "CHANGES_REQUESTED"]
+        )
+        self.assertFalse(
+            any(
+                call["method"] == "POST" and call["path"] == review_path
+                for call in app.calls
+            )
+        )
+
     def test_auto_approve_eligible_vs_withheld_and_idempotency(self) -> None:
         clean_completed = RecoveryCompleted(
             operation_id="op-approve",

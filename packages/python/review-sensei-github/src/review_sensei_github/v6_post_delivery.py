@@ -2894,21 +2894,25 @@ def _publish_eligible_approval(
         ):
             return None, ("approval_write_rejected",)
 
-    def reused_approval(review_id: int) -> tuple[int | None, tuple[str, ...]]:
+    def reused_approval(
+        review_id: int,
+        reviews: Sequence[Mapping[str, Any]] | None,
+        bot_user_id: int | None,
+    ) -> tuple[int | None, tuple[str, ...]]:
         if not _current_native_verdict(
-            evidence.reviews,
+            reviews,
             review_id,
             "APPROVED",
             head_sha,
             expected_app_id,
             expected_bot_login,
-            native_bot_user_id,
+            bot_user_id,
         ):
             return None, ("v6_native_verdict_unconfirmed",)
         return review_id, ("approval_already_submitted",)
 
     if existing_ids and predecessor is None:
-        return reused_approval(existing_ids[0])
+        return reused_approval(existing_ids[0], evidence.reviews, native_bot_user_id)
     if not check_confirmed:
         return None, ("approval_check_unconfirmed",)
     if writer is None:
@@ -3055,7 +3059,15 @@ def _publish_eligible_approval(
         # This receipt belongs to a predecessor. A clean successor release
         # must enumerate only intents created in its own generation.
         writer.unresolved_intent = False
-        return reused_approval(candidate)
+        # Settling historical storage does not establish the current verdict.
+        # Re-read after the receipt work in case another verdict intervened.
+        try:
+            current_reviews = evidence.fetch_reviews()
+        except (ReviewSenseiError, OSError):
+            current_reviews = None
+        if not any(receipt_id(review) == candidate for review in current_reviews or ()):
+            return None, ("v6_native_verdict_unconfirmed",)
+        return reused_approval(candidate, current_reviews, bound_bot_id)
 
     try:
         intent_id = persist("write_intent_comment", intent)
