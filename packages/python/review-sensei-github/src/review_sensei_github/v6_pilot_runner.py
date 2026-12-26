@@ -3324,6 +3324,7 @@ class V6PilotRunner:
                     apply_v6_delivery_integrity_to_review,
                     build_github_api_diff_tree_inventory,
                     fetch_github_ci_receipts,
+                    merge_ci_receipts,
                 )
 
                 di_contract = config.delivery_integrity_contract
@@ -3334,7 +3335,9 @@ class V6PilotRunner:
 
                 def _apply_di(review_result: Any) -> Any:
                     di_inventory: Mapping[str, Any] | None = None
-                    di_ci_receipts = tuple(config.delivery_integrity_ci_receipts)
+                    di_ci_receipts: Sequence[Mapping[str, Any]] = tuple(
+                        config.delivery_integrity_ci_receipts
+                    )
                     if di_repo_path is None and di_use_github_api:
                         di_client = DualCredentialGitHubClient(
                             workflow_token_transport=di_workflow_transport,
@@ -3362,7 +3365,10 @@ class V6PilotRunner:
                             granted_scopes=config.granted_scopes,
                             expected_app_id=di_expected_app_id,
                         )
-                        di_ci_receipts = (*di_ci_receipts, *fetched_ci)
+                        di_ci_receipts = merge_ci_receipts(
+                            caller_receipts=di_ci_receipts,
+                            fetched_receipts=fetched_ci,
+                        )
                     updated, di_summary = apply_v6_delivery_integrity_to_review(
                         review_result,
                         repository=f"{config.owner}/{config.repo}",

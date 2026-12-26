@@ -1125,6 +1125,29 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
             )
             base_handle_wf = pr.handle_wf
 
+            base_tree_sha = _git(repo, "rev-parse", f"{inv['merge_base_sha']}^{{tree}}")
+            base_tree_entries: list[dict[str, str]] = []
+            head_tree_entries: list[dict[str, str]] = []
+            for entry in inv["entries"]:
+                if entry["old_path"] is not None:
+                    base_tree_entries.append(
+                        {
+                            "path": entry["old_path"],
+                            "mode": entry["old_mode"],
+                            "type": "blob",
+                            "sha": entry["old_oid"],
+                        }
+                    )
+                if entry["new_path"] is not None:
+                    head_tree_entries.append(
+                        {
+                            "path": entry["new_path"],
+                            "mode": entry["new_mode"],
+                            "type": "blob",
+                            "sha": entry["new_oid"],
+                        }
+                    )
+
             def _handle_wf(call: dict[str, Any]) -> tuple[int, dict[str, str], Any]:
                 method = call["method"]
                 path = call["path"]
@@ -1151,12 +1174,50 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
                     return (base_status, base_headers, merged)
                 if (
                     method == "GET"
+                    and path
+                    == f"/repos/{OWNER}/{REPO}/git/commits/{inv['merge_base_sha']}"
+                ):
+                    return (
+                        200,
+                        {},
+                        {"sha": inv["merge_base_sha"], "tree": {"sha": base_tree_sha}},
+                    )
+                if (
+                    method == "GET"
                     and path == f"/repos/{OWNER}/{REPO}/git/commits/{head_sha}"
                 ):
                     return (
                         200,
                         {},
                         {"sha": head_sha, "tree": {"sha": inv["head_tree_sha"]}},
+                    )
+                if (
+                    method == "GET"
+                    and path
+                    == f"/repos/{OWNER}/{REPO}/git/trees/{base_tree_sha}?recursive=1"
+                ):
+                    return (
+                        200,
+                        {},
+                        {
+                            "sha": base_tree_sha,
+                            "truncated": False,
+                            "tree": base_tree_entries,
+                        },
+                    )
+                if (
+                    method == "GET"
+                    and path
+                    == f"/repos/{OWNER}/{REPO}/git/trees/{inv['head_tree_sha']}?recursive=1"
+                ):
+                    return (
+                        200,
+                        {},
+                        {
+                            "sha": inv["head_tree_sha"],
+                            "truncated": False,
+                            "tree": head_tree_entries,
+                        },
                     )
                 if (
                     method == "GET"
@@ -1436,6 +1497,19 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
         )
         self.assertEqual(unauth_ci["status"], "contradicted")
 
+        for non_bool in ("false", "true", 1, 0):
+            bad_auth_ci = verify_native_ci_receipt(
+                {
+                    "check_id": "ci-unit",
+                    "head_sha": head,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "authenticated": non_bool,
+                },
+                expected_head_sha=head,
+            )
+            self.assertEqual(bad_auth_ci["status"], "contradicted")
+
         legacy_ci_missing_status = verify_native_ci_receipt(
             {"check_id": "ci-unit", "head_sha": head, "conclusion": "success"},
             expected_head_sha=head,
@@ -1562,6 +1636,238 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue(captured["config"].delivery_integrity_use_github_api)
             self.assertIsNone(captured["config"].delivery_integrity_repo_path)
+
+    def test_api_inventory_preserves_modes_types_and_rejects_unchanged_or_truncated_tree(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_credential_matrix import (
+            GitHubEventKind,
+            RepositoryVisibility,
+        )
+        from review_sensei_github.v6_delivery_integrity import (
+            build_github_api_diff_tree_inventory,
+            fetch_github_ci_receipts,
+            merge_ci_receipts,
+        )
+        from review_sensei_github.v6_transport import DualCredentialGitHubClient
+
+        from review_sensei.errors import ReviewInputError
+
+        base_sha = "1" * 40
+        head_sha = "2" * 40
+        base_tree = "3" * 40
+        head_tree = "4" * 40
+        oid_a = "a" * 40
+        oid_b = "b" * 40
+        scopes = frozenset({"contents: read", "pull-requests: read", "checks: read"})
+
+        def _client(
+            *,
+            compare_status: str = "modified",
+            head_mode: str = "100755",
+            truncated: bool = False,
+            head_oid: str = oid_a,
+            check_runs: list[dict[str, Any]] | None = None,
+        ) -> DualCredentialGitHubClient:
+            def _wf(call: dict[str, Any]) -> tuple[int, dict[str, str], Any]:
+                path = call["path"]
+                headers = call.get("headers") or {}
+                if path == f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}":
+                    return (
+                        200,
+                        {},
+                        {
+                            "base": {"sha": base_sha},
+                            "head": {"sha": head_sha},
+                            "changed_files": 1,
+                        },
+                    )
+                if path == f"/repos/{OWNER}/{REPO}/compare/{base_sha}...{head_sha}":
+                    if "diff" in headers.get("Accept", ""):
+                        return (200, {}, "diff --git a/run.sh b/run.sh\n")
+                    return (
+                        200,
+                        {},
+                        {
+                            "merge_base_commit": {"sha": base_sha},
+                            "files": [
+                                {
+                                    "filename": "run.sh",
+                                    "status": compare_status,
+                                    "sha": head_oid,
+                                    "changes": 0,
+                                }
+                            ],
+                        },
+                    )
+                if path == f"/repos/{OWNER}/{REPO}/git/commits/{base_sha}":
+                    return (200, {}, {"tree": {"sha": base_tree}})
+                if path == f"/repos/{OWNER}/{REPO}/git/commits/{head_sha}":
+                    return (200, {}, {"tree": {"sha": head_tree}})
+                if path == f"/repos/{OWNER}/{REPO}/git/trees/{base_tree}?recursive=1":
+                    return (
+                        200,
+                        {},
+                        {
+                            "truncated": False,
+                            "tree": [
+                                {
+                                    "path": "run.sh",
+                                    "mode": "100644",
+                                    "type": "blob",
+                                    "sha": oid_a,
+                                }
+                            ],
+                        },
+                    )
+                if path == f"/repos/{OWNER}/{REPO}/git/trees/{head_tree}?recursive=1":
+                    return (
+                        200,
+                        {},
+                        {
+                            "truncated": truncated,
+                            "tree": [
+                                {
+                                    "path": "run.sh",
+                                    "mode": head_mode,
+                                    "type": "blob",
+                                    "sha": head_oid,
+                                }
+                            ],
+                        },
+                    )
+                if path.startswith(
+                    f"/repos/{OWNER}/{REPO}/commits/{head_sha}/check-runs"
+                ):
+                    runs = check_runs or []
+                    return (200, {}, {"total_count": len(runs), "check_runs": runs})
+                raise AssertionError(f"unexpected path: {path}")
+
+            transport = _ScriptedTransport(_wf)
+            return DualCredentialGitHubClient(
+                workflow_token_transport=transport,
+                broker_app_transport=transport,
+            )
+
+        # (a) Mode-only change (100644 -> 100755)
+        mode_inv = build_github_api_diff_tree_inventory(
+            dual_client=_client(head_mode="100755", head_oid=oid_a),
+            owner=OWNER,
+            repo=REPO,
+            pull_number=PR_NUMBER,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PRIVATE,
+            granted_scopes=scopes,
+        )
+        self.assertTrue(mode_inv["entries"][0]["mode_changed"])
+        self.assertFalse(mode_inv["entries"][0]["type_changed"])
+        self.assertFalse(mode_inv["entries"][0]["content_changed"])
+        self.assertEqual(mode_inv["entries"][0]["old_mode"], "100644")
+        self.assertEqual(mode_inv["entries"][0]["new_mode"], "100755")
+
+        # (b) Type change (regular file -> symlink)
+        type_inv = build_github_api_diff_tree_inventory(
+            dual_client=_client(head_mode="120000", head_oid=oid_b),
+            owner=OWNER,
+            repo=REPO,
+            pull_number=PR_NUMBER,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PRIVATE,
+            granted_scopes=scopes,
+        )
+        self.assertEqual(type_inv["entries"][0]["status"], "T")
+        self.assertTrue(type_inv["entries"][0]["type_changed"])
+        self.assertTrue(type_inv["entries"][0]["mode_changed"])
+        self.assertTrue(type_inv["entries"][0]["content_changed"])
+
+        # (c) Compare API "unchanged" status rejected fail-closed
+        with self.assertRaises(ReviewInputError) as ctx_unchanged:
+            build_github_api_diff_tree_inventory(
+                dual_client=_client(compare_status="unchanged"),
+                owner=OWNER,
+                repo=REPO,
+                pull_number=PR_NUMBER,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PRIVATE,
+                granted_scopes=scopes,
+            )
+        self.assertEqual(
+            ctx_unchanged.exception.diagnostic,
+            "v6_delivery_integrity_incomplete_inventory",
+        )
+
+        # (d) Truncated recursive git tree rejected fail-closed
+        with self.assertRaises(ReviewInputError) as ctx_trunc:
+            build_github_api_diff_tree_inventory(
+                dual_client=_client(truncated=True),
+                owner=OWNER,
+                repo=REPO,
+                pull_number=PR_NUMBER,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PRIVATE,
+                granted_scopes=scopes,
+            )
+        self.assertEqual(
+            ctx_trunc.exception.diagnostic,
+            "v6_delivery_integrity_incomplete_inventory",
+        )
+
+        # (e) Foreign app slug containing "reviewsensei" NOT excluded when expected_app_id is set;
+        # fetched receipt carries no self-asserted authenticated flag and wins dedup over caller input.
+        fetched = fetch_github_ci_receipts(
+            dual_client=_client(
+                check_runs=[
+                    {
+                        "id": 42,
+                        "name": "ci-unit",
+                        "head_sha": head_sha,
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "app": {"id": 99999, "slug": "reviewsensei-fork"},
+                    },
+                    {
+                        "id": 43,
+                        "name": "ReviewSensei",
+                        "head_sha": head_sha,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "app": {"id": APP_ID, "slug": "reviewsensei"},
+                    },
+                ]
+            ),
+            owner=OWNER,
+            repo=REPO,
+            head_sha=head_sha,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PRIVATE,
+            granted_scopes=scopes,
+            expected_app_id=APP_ID,
+        )
+        self.assertEqual(len(fetched), 1)
+        self.assertEqual(fetched[0]["check_run_id"], 42)
+        self.assertNotIn("authenticated", fetched[0])
+        merged = merge_ci_receipts(
+            caller_receipts=[
+                {
+                    "check_id": "ci-unit",
+                    "check_run_id": 42,
+                    "conclusion": "success",
+                    "status": "completed",
+                    "head_sha": head_sha,
+                }
+            ],
+            fetched_receipts=fetched,
+        )
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["conclusion"], "failure")
 
 
 if __name__ == "__main__":

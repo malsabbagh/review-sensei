@@ -78,29 +78,109 @@ def _is_reviewsensei_check_run(
 ) -> bool:
     app = run.get("app")
     app_id = app.get("id") if isinstance(app, Mapping) else None
+    if expected_app_id is not None:
+        return (
+            isinstance(app_id, int)
+            and not isinstance(app_id, bool)
+            and app_id == expected_app_id
+        )
     app_slug = app.get("slug") if isinstance(app, Mapping) else None
-    if (
-        expected_app_id is not None
-        and isinstance(app_id, int)
-        and not isinstance(app_id, bool)
-        and app_id == expected_app_id
-    ):
-        return True
     if isinstance(app_slug, str):
         normalized_slug = app_slug.strip().lower()
-        if "reviewsensei" in normalized_slug or "review-sensei" in normalized_slug:
+        if normalized_slug in {"reviewsensei", "review-sensei"}:
             return True
     raw_name = run.get("name")
-    if isinstance(raw_name, str):
-        normalized_name = raw_name.strip().lower()
-        if (
-            normalized_name == "reviewsensei"
-            or normalized_name.startswith("reviewsensei ")
-            or normalized_name.startswith("reviewsensei:")
-            or normalized_name.startswith("review-sensei")
-        ):
-            return True
+    if isinstance(raw_name, str) and raw_name.strip().lower() == "reviewsensei":
+        return True
     return False
+
+
+def _fetch_git_tree_blobs(
+    *,
+    dual_client: Any,
+    owner: str,
+    repo: str,
+    commit_sha: str,
+    event: GitHubEventKind,
+    visibility: RepositoryVisibility,
+    granted_scopes: Collection[str],
+    label: str,
+) -> tuple[str, dict[str, tuple[str, str]]]:
+    """Fetch commit tree SHA and complete ``{path: (mode, oid)}`` blob map."""
+    commit_resp = dual_client.execute(
+        "git_commit",
+        method="GET",
+        path=f"/repos/{owner}/{repo}/git/commits/{commit_sha}",
+        event=event,
+        visibility=visibility,
+        granted_scopes=granted_scopes,
+        credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
+    )
+    tree_sha = (
+        commit_resp.body.get("tree", {}).get("sha")
+        if commit_resp.status == 200
+        and isinstance(commit_resp.body, Mapping)
+        and isinstance(commit_resp.body.get("tree"), Mapping)
+        else None
+    )
+    if not _is_hex40(tree_sha):
+        raise ReviewInputError(
+            f"failed to resolve 40-char {label} tree SHA for delivery integrity",
+            diagnostic="v6_delivery_integrity_incomplete_inventory",
+        )
+    assert isinstance(tree_sha, str)
+    tree_resp = dual_client.execute(
+        "git_tree",
+        method="GET",
+        path=f"/repos/{owner}/{repo}/git/trees/{tree_sha}?recursive=1",
+        event=event,
+        visibility=visibility,
+        granted_scopes=granted_scopes,
+        credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
+    )
+    if tree_resp.status != 200 or not isinstance(tree_resp.body, Mapping):
+        raise ReviewInputError(
+            f"failed to fetch recursive {label} git tree (HTTP {tree_resp.status})",
+            diagnostic="v6_delivery_integrity_incomplete_inventory",
+        )
+    if tree_resp.body.get("truncated") is not False:
+        raise ReviewInputError(
+            f"recursive {label} git tree is truncated or missing truncated=false",
+            diagnostic="v6_delivery_integrity_incomplete_inventory",
+        )
+    raw_entries = tree_resp.body.get("tree")
+    if not isinstance(raw_entries, list):
+        raise ReviewInputError(
+            f"recursive {label} git tree missing tree list",
+            diagnostic="v6_delivery_integrity_incomplete_inventory",
+        )
+    blobs: dict[str, tuple[str, str]] = {}
+    for item in raw_entries:
+        if not isinstance(item, Mapping):
+            raise ReviewInputError(
+                f"{label} git tree entry is not an object",
+                diagnostic="v6_delivery_integrity_incomplete_inventory",
+            )
+        item_type = item.get("type")
+        if item_type == "tree":
+            continue
+        item_path = item.get("path")
+        item_mode = item.get("mode")
+        item_sha = item.get("sha")
+        if (
+            not isinstance(item_path, str)
+            or not item_path
+            or not isinstance(item_mode, str)
+            or not re.fullmatch(r"[0-7]{6}", item_mode)
+            or not isinstance(item_sha, str)
+            or not _is_hex40(item_sha)
+        ):
+            raise ReviewInputError(
+                f"{label} git tree entry has invalid path/mode/sha",
+                diagnostic="v6_delivery_integrity_incomplete_inventory",
+            )
+        blobs[item_path] = (item_mode, item_sha)
+    return tree_sha, blobs
 
 
 def build_github_api_diff_tree_inventory(
@@ -117,10 +197,11 @@ def build_github_api_diff_tree_inventory(
 ) -> dict[str, Any]:
     """Build a ``sensei.review.diff-tree-inventory/1.0`` via read-only GitHub API.
 
-    Avoids checking out pull-request head code in the hosted write job. Fails
-    closed if PR metadata disagrees with ``base_sha``/``head_sha``, if the
-    compare file list is truncated or incomplete, or if tree/merge-base/diff
-    evidence cannot be verified.
+    Fetches real recursive Git trees for both ``merge_base_sha`` and ``head_sha``
+    alongside compare metadata/diff so ``old_mode``, ``new_mode``, ``old_oid``,
+    ``new_oid``, ``mode_changed``, ``type_changed``, and ``content_changed`` are
+    derived from actual Git objects without checking out PR head code. Fails
+    closed on head mismatch, truncated trees/compare, or unsupported status.
     """
     if not _is_hex40(base_sha) or not _is_hex40(head_sha):
         raise ReviewInputError(
@@ -168,28 +249,6 @@ def build_github_api_diff_tree_inventory(
             diagnostic="v6_delivery_integrity_incomplete_inventory",
         )
 
-    commit_resp = dual_client.execute(
-        "git_commit",
-        method="GET",
-        path=f"/repos/{owner}/{repo}/git/commits/{head_sha}",
-        event=event,
-        visibility=visibility,
-        granted_scopes=granted_scopes,
-        credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
-    )
-    head_tree_sha = (
-        commit_resp.body.get("tree", {}).get("sha")
-        if commit_resp.status == 200
-        and isinstance(commit_resp.body, Mapping)
-        and isinstance(commit_resp.body.get("tree"), Mapping)
-        else None
-    )
-    if not _is_hex40(head_tree_sha):
-        raise ReviewInputError(
-            "failed to resolve 40-char head tree SHA for delivery integrity",
-            diagnostic="v6_delivery_integrity_incomplete_inventory",
-        )
-
     compare_resp = dual_client.execute(
         "pr_compare",
         method="GET",
@@ -215,6 +274,7 @@ def build_github_api_diff_tree_inventory(
             "PR compare response missing merge_base_commit or files list",
             diagnostic="v6_delivery_integrity_incomplete_inventory",
         )
+    assert isinstance(merge_base_sha, str)
     if len(raw_files) >= _GITHUB_COMPARE_FILE_CAP:
         raise ReviewInputError(
             "PR compare file list reached GitHub REST cap; inventory may be truncated",
@@ -225,6 +285,27 @@ def build_github_api_diff_tree_inventory(
             f"PR compare file count ({len(raw_files)}) != PR changed_files ({expected_changed_files})",
             diagnostic="v6_delivery_integrity_incomplete_inventory",
         )
+
+    _, base_blobs = _fetch_git_tree_blobs(
+        dual_client=dual_client,
+        owner=owner,
+        repo=repo,
+        commit_sha=merge_base_sha,
+        event=event,
+        visibility=visibility,
+        granted_scopes=granted_scopes,
+        label="merge-base",
+    )
+    head_tree_sha, head_blobs = _fetch_git_tree_blobs(
+        dual_client=dual_client,
+        owner=owner,
+        repo=repo,
+        commit_sha=head_sha,
+        event=event,
+        visibility=visibility,
+        granted_scopes=granted_scopes,
+        label="head",
+    )
 
     diff_resp = dual_client.execute(
         "pr_compare",
@@ -247,6 +328,13 @@ def build_github_api_diff_tree_inventory(
         else diff_resp.body.encode("utf-8")
     )
     diff_sha256 = hashlib.sha256(diff_bytes).hexdigest()
+
+    def _entry_type(mode: str) -> str:
+        if mode == "120000":
+            return "symlink"
+        if mode == "160000":
+            return "gitlink"
+        return "file"
 
     entries: list[dict[str, Any]] = []
     for item in raw_files:
@@ -278,8 +366,6 @@ def build_github_api_diff_tree_inventory(
                 "PR compare rename/copy entry missing previous_filename",
                 diagnostic="v6_delivery_integrity_incomplete_inventory",
             )
-        raw_oid = item.get("sha")
-        blob_oid = raw_oid if _is_hex40(raw_oid) else _ZERO_OID
         old_path = (
             filename
             if status == "D"
@@ -290,30 +376,55 @@ def build_github_api_diff_tree_inventory(
             )
         )
         new_path = None if status == "D" else filename
-        changes = item.get("changes")
-        has_patch = isinstance(item.get("patch"), str) and bool(item.get("patch"))
-        content_changed = (
-            status in {"A", "D"}
-            or has_patch
-            or (
-                isinstance(changes, int)
-                and not isinstance(changes, bool)
-                and changes > 0
+
+        old_entry = base_blobs.get(old_path) if old_path is not None else None
+        new_entry = head_blobs.get(new_path) if new_path is not None else None
+        if old_path is not None and old_entry is None:
+            raise ReviewInputError(
+                f"merge-base tree missing entry for {old_path!r}",
+                diagnostic="v6_delivery_integrity_incomplete_inventory",
             )
+        if new_path is not None and new_entry is None:
+            raise ReviewInputError(
+                f"head tree missing entry for {new_path!r}",
+                diagnostic="v6_delivery_integrity_incomplete_inventory",
+            )
+
+        old_mode, old_oid = (
+            old_entry if old_entry is not None else ("000000", _ZERO_OID)
         )
-        mode_changed = status == "M" and not content_changed
+        new_mode, new_oid = (
+            new_entry if new_entry is not None else ("000000", _ZERO_OID)
+        )
+        raw_oid = item.get("sha")
+        if new_path is not None and _is_hex40(raw_oid) and raw_oid != new_oid:
+            raise ReviewInputError(
+                f"compare SHA disagrees with head tree blob for {new_path!r}",
+                diagnostic="v6_delivery_integrity_incomplete_inventory",
+            )
+
+        type_changed = (
+            old_entry is not None
+            and new_entry is not None
+            and _entry_type(old_mode) != _entry_type(new_mode)
+        )
+        mode_changed = (
+            old_entry is not None and new_entry is not None and old_mode != new_mode
+        )
+        content_changed = old_oid != new_oid
+        effective_status = "T" if status == "M" and type_changed else status
         entries.append(
             {
-                "status": status,
-                "old_mode": "000000" if status == "A" else "100644",
-                "new_mode": "000000" if status == "D" else "100644",
-                "old_oid": _ZERO_OID if status == "A" else blob_oid,
-                "new_oid": _ZERO_OID if status == "D" else blob_oid,
+                "status": effective_status,
+                "old_mode": old_mode,
+                "new_mode": new_mode,
+                "old_oid": old_oid,
+                "new_oid": new_oid,
                 "old_path": old_path,
                 "new_path": new_path,
                 "similarity": None,
                 "mode_changed": mode_changed,
-                "type_changed": False,
+                "type_changed": type_changed,
                 "content_changed": content_changed,
             }
         )
@@ -350,11 +461,14 @@ def fetch_github_ci_receipts(
     expected_app_id: int | None = None,
     max_pages: int = 10,
 ) -> tuple[dict[str, Any], ...]:
-    """Fetch authenticated independent CI check runs for ``head_sha``.
+    """Fetch independent CI check runs for ``head_sha``.
 
-    Explicitly excludes ReviewSensei's own check runs so native review never
-    masquerades as an independent CI receipt. Fails closed on pagination
-    truncation or unreadable responses.
+    Explicitly excludes ReviewSensei's own check runs using ``expected_app_id``
+    (never matching attacker-controlled app-slug substrings when
+    ``expected_app_id`` is set). Does not emit a self-asserted
+    ``authenticated: True`` flag; downstream callers rely on the read-only
+    GitHub API channel itself. Fails closed on pagination truncation or
+    unreadable responses.
     """
     repository = f"{owner}/{repo}"
     collected: list[Mapping[str, Any]] = []
@@ -412,7 +526,10 @@ def fetch_github_ci_receipts(
             continue
         raw_name = run.get("name")
         if not isinstance(raw_name, str) or not raw_name.strip():
-            continue
+            raise ReviewInputError(
+                "commit check-run entry missing non-empty name",
+                diagnostic="v6_delivery_integrity_incomplete_ci_receipts",
+            )
         name = raw_name.strip()
         run_id = run.get("id")
         receipts.append(
@@ -423,7 +540,6 @@ def fetch_github_ci_receipts(
                 "head_sha": head_sha,
                 "status": run.get("status"),
                 "conclusion": run.get("conclusion"),
-                "authenticated": True,
                 "check_run_id": run_id if isinstance(run_id, int) else None,
                 "receipt_ref": (
                     f"github:check-run:{run_id}"
@@ -433,6 +549,45 @@ def fetch_github_ci_receipts(
             }
         )
     return tuple(receipts)
+
+
+def merge_ci_receipts(
+    *,
+    caller_receipts: Sequence[Mapping[str, Any]],
+    fetched_receipts: Sequence[Mapping[str, Any]],
+) -> tuple[Mapping[str, Any], ...]:
+    """Deduplicate CI receipts, preferring API-fetched entries over caller inputs."""
+    fetched_run_ids: set[int] = set()
+    fetched_refs: set[str] = set()
+    fetched_check_ids: set[str] = set()
+    for item in fetched_receipts:
+        run_id = item.get("check_run_id")
+        if isinstance(run_id, int) and not isinstance(run_id, bool):
+            fetched_run_ids.add(run_id)
+        ref = item.get("receipt_ref")
+        if isinstance(ref, str) and ref:
+            fetched_refs.add(ref)
+        cid = item.get("check_id")
+        if isinstance(cid, str) and cid:
+            fetched_check_ids.add(cid)
+
+    merged: list[Mapping[str, Any]] = list(fetched_receipts)
+    for item in caller_receipts:
+        run_id = item.get("check_run_id")
+        ref = item.get("receipt_ref")
+        cid = item.get("check_id")
+        if (
+            (
+                isinstance(run_id, int)
+                and not isinstance(run_id, bool)
+                and run_id in fetched_run_ids
+            )
+            or (isinstance(ref, str) and ref in fetched_refs)
+            or (isinstance(cid, str) and cid in fetched_check_ids)
+        ):
+            continue
+        merged.append(item)
+    return tuple(merged)
 
 
 def _input_fingerprint(
