@@ -1,20 +1,20 @@
 {
   "channel": "v6",
-  "event_sha": "939f67c8992dc2f012da64af8a330cfca27f3211",
-  "after": "17300cee8eff5eb3dd964d1ca2d7fe084f0a7933",
+  "event_sha": "b4022ccec490b02c5121a54494347cf75bc074f6",
+  "after": "a63e14403218c2a8dc435c08787ca0e99ed4f404",
   "mode": "push",
-  "tag_object": "17300cee8eff5eb3dd964d1ca2d7fe084f0a7933",
-  "source_sha": "939f67c8992dc2f012da64af8a330cfca27f3211",
+  "tag_object": "a63e14403218c2a8dc435c08787ca0e99ed4f404",
+  "source_sha": "b4022ccec490b02c5121a54494347cf75bc074f6",
   "event_binding": "tag-object",
   "event_object_bound": true,
   "qualification": "workflow-source",
-  "version": "0.9.9",
-  "github_version": "0.3.44",
+  "version": "0.9.11",
+  "github_version": "0.3.46",
   "source_data_sha256": {
-    "pyproject.toml": "eab5e9e682fe50c239190b90188c325340805017a306d498c11ca7ad34f8d954",
-    "packages/python/review-sensei-github/pyproject.toml": "d7b92234ad05b8e2e7d18879d8e628531712dbc3c295ac9a4fac5303100ec7e7",
+    "pyproject.toml": "1856d9e8c63ce8762ff27fe31214ce2756a87add67cb2081d3eee37e72c9813c",
+    "packages/python/review-sensei-github/pyproject.toml": "677f7467abba67bd5b628879e6b7d0033d199ec29cb72c42103829359db4cdb6",
     ".github/workflows/review-sensei-review.yml": "5a998a6413429999db474ef2c390a26ffbe6dc888d8ab93a20a8c081c3cda499",
-    ".github/workflows/review-sensei-v6.yml": "47a1b480dff2ae967c1cd7e7e99ecdf0429093bab52bb29cc977f376cfdc326d"
+    ".github/workflows/review-sensei-v6.yml": "d3882a684130c1734baa7138d56708fc7679f45ea7012cab90640714059d1525"
   },
   "surface": {
     "status": "PASS",

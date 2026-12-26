@@ -1,6 +1,6 @@
 {
   "schema_version": "2.0",
-  "last_updated": "2026-12-24",
+  "last_updated": "2026-12-26",
   "release_facts": {
     "version": "0.9.11",
     "tag": "v0.9.11",
@@ -202,17 +202,17 @@
     }
   ],
   "support_snapshot": {
-    "source_commit": "939f67c8992dc2f012da64af8a330cfca27f3211",
+    "source_commit": "59cf44a6f81f4acc7562854a38fc4ac82219684d",
     "wheel": {
       "project": "review-sensei",
-      "version": "0.9.9",
-      "filename": "review_sensei-0.9.9-py3-none-any.whl",
-      "sha256": "cb6fb5587118f6c7addc3ffbc5b67cd16f31b35c05a748a63890ccbe3e14e107"
+      "version": "0.9.11",
+      "filename": "review_sensei-0.9.11-py3-none-any.whl",
+      "sha256": "09bb86967afecb9c41fdc83d9c2bf048f681f9460416aab6bdcf82ffb17b321a"
     },
     "workflow": {
       "tag": "v6",
-      "tag_object": "17300cee8eff5eb3dd964d1ca2d7fe084f0a7933",
-      "commit": "939f67c8992dc2f012da64af8a330cfca27f3211",
+      "tag_object": "a63e14403218c2a8dc435c08787ca0e99ed4f404",
+      "commit": "b4022ccec490b02c5121a54494347cf75bc074f6",
       "path": ".github/workflows/review-sensei-v6.yml"
     }
   }

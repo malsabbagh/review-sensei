@@ -67,7 +67,7 @@ class SiteEvidenceTests(unittest.TestCase):
             validate_module.SiteManifestError, "wheel registry"
         ):
             validate_module.validate_site_manifest(self.data)
-        # With the genuine 0.9.9 wheel state (True) or Unverified (None),
+        # With the inspected wheel state (True) or Unverified (None),
         # forged hosted eligibility and fabricated observations still fail closed.
         for wheel_state in (True, None):
             with self.subTest(wheel_contains_route=wheel_state):

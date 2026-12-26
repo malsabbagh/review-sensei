@@ -146,7 +146,7 @@ class SiteManifestValidationTests(unittest.TestCase):
                         [f"{row['title']} · {row['role']}", *case["expected"]],
                     )
 
-        # All 10 routes are shipped in 0.9.9, so validate `Absent` rendering
+        # The inspected wheel contains all ten adapters by role. Check `Absent` rendering
         # against a fresh per-case manifest copy and a lock copy lacking the adapter.
         proof_module = _load_module("site_claim_evidence")
         base_lock = json.loads(
@@ -412,10 +412,40 @@ class SiteManifestValidationTests(unittest.TestCase):
                     f"/blob/{data['support_snapshot']['source_commit']}/{row['source_path']}",
                     page,
                 )
+        # The signed workflow can advance independently of a published wheel.
+        snapshot = data["support_snapshot"]
+        workflow = snapshot["workflow"]
+        for page in (provider_page, release_page):
+            self.assertIn(f"/tree/{snapshot['source_commit']}", page)
+            self.assertIn(f"/blob/{workflow['commit']}/{workflow['path']}", page)
+            self.assertIn(f"/git/tags/{workflow['tag_object']}", page)
+            self.assertIn(snapshot["wheel"]["sha256"], page)
+            self.assertIn(snapshot["wheel"]["filename"], page)
         self.assertIn("SHA-256", release_page)
         self.assertNotIn(
             'href="https://github.com/malsabbagh/review-sensei/tree/v6"', release_page
         )
+
+    def test_rendering_keeps_source_and_workflow_pins_independent(self) -> None:
+        # Use distinct test inputs even when both channels happen to coincide.
+        data = self.load()
+        snapshot = data["support_snapshot"]
+        source, workflow, tag = "1" * 40, "2" * 40, "3" * 40
+        snapshot["source_commit"] = source
+        snapshot["workflow"].update(commit=workflow, tag_object=tag)
+        path = snapshot["workflow"]["path"]
+        adapter = data["providers"][0]["source_path"]
+        for render in (
+            build_module.render_providers_page,
+            build_module.render_releases_page,
+        ):
+            with self.subTest(page=render.__name__):
+                page = render(data)
+                self.assertIn(f"/blob/{source}/{adapter}", page)
+                self.assertIn(f"/blob/{workflow}/{path}", page)
+                self.assertIn(f"/git/tags/{tag}", page)
+                self.assertNotIn(f"/blob/{source}/{path}", page)
+                self.assertNotIn(f"/blob/{workflow}/{adapter}", page)
 
     def test_committed_site_pages_match_manifest(self) -> None:
         build_module.check_site_pages(manifest_path=MANIFEST_PATH)
