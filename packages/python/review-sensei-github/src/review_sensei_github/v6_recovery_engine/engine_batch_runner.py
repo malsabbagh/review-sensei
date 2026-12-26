@@ -16,7 +16,7 @@ from review_sensei.budgets import (
     MAX_TOTAL_OUTPUT_BYTES,
     ReviewWorkBudgets,
 )
-from review_sensei.errors import ReviewInputError
+from review_sensei.errors import ReviewInputError, ReviewSenseiError
 from review_sensei.models import ReviewResult
 from review_sensei.outcomes import (
     DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS,
@@ -26,6 +26,7 @@ from review_sensei.outcomes import (
 from review_sensei.review_decision_receipt import canonical_decision_receipt
 
 from ..errors import (
+    GitHubHTTPRateLimitError,
     GitHubHTTPTransientError,
 )
 from ..v6_batch_checkpoint import (
@@ -100,6 +101,7 @@ from ..v6_remaining_review import (
 from ..v6_throttle_resume import (
     within_workflow_window,
 )
+from ..v6_transport import evaluate_throttle_wait
 from .batch_planning import (
     _evidence_binding_for_request,
     _partition_storage_id,
@@ -3481,7 +3483,35 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                 pause_accounting["op_calls_total"] = known_op_calls
                 pause_accounting["op_calls_unknown"] = op_calls_unknown
         if scoped_request.post_analysis_transform is not None:
-            merged_result = scoped_request.post_analysis_transform(merged_result)
+            try:
+                merged_result = scoped_request.post_analysis_transform(merged_result)
+            except GitHubHTTPRateLimitError as exc:
+                # Do not repeat the read or the paid analysis. The enclosing
+                # pause handler attaches the run and operation call counts.
+                wait = evaluate_throttle_wait(
+                    exc,
+                    max_in_job_sleep_seconds=0,
+                    remaining_job_seconds=0,
+                    now_epoch=self.now_fn(),
+                )
+                raise _ThrottlePausedSignal(
+                    RecoveryPaused(
+                        operation_id=scoped_request.operation_id,
+                        resume_after_epoch=wait.resume_after_epoch,
+                        checkpoint_state=guard.to_advisory_hint(),
+                        reason=wait.reason,
+                        throttled_credential=exc.credential_kind,
+                    )
+                ) from exc
+            except (ReviewSenseiError, OSError) as exc:
+                # Late inventory and check reads can fail after paid analysis.
+                # Keep the original blocker and the current run's exact spend.
+                raise V6FreshAnalysisError(
+                    getattr(exc, "diagnostic", None)
+                    or "v6_delivery_integrity_inputs_unverified",
+                    "Delivery evidence could not be verified after analysis",
+                    provider_calls=calls_started_this_run,
+                ) from exc
         has_di_blockers = scoped_request.post_analysis_transform is not None and any(
             c.category == "delivery_integrity" and c.blocks_approval
             for c in merged_result.comments

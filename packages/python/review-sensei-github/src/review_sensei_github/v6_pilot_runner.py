@@ -3345,6 +3345,17 @@ class V6PilotRunner:
                 )
 
                 di_contract = config.delivery_integrity_contract
+                subject = di_contract.get("subject")
+                if (
+                    not isinstance(subject, Mapping)
+                    or subject.get("repository") != f"{config.owner}/{config.repo}"
+                    or subject.get("base_sha") != di_base_sha
+                    or subject.get("head_sha") != config.head_sha
+                ):
+                    raise ReviewInputError(
+                        "Delivery contract does not match this repository, base and head",
+                        diagnostic="v6_delivery_integrity_subject_mismatch",
+                    )
                 di_repo_path = config.delivery_integrity_repo_path
                 di_expected_app_id = effective_expected_app_id or grant.app_id
                 di_workflow_transport = self.workflow_token_transport
@@ -4112,17 +4123,25 @@ class V6PilotRunner:
                 diag_code = (
                     getattr(exc, "diagnostic", None) or "v6_runner_failed_closed"
                 )
+                started = (
+                    exc.provider_calls
+                    if isinstance(exc, V6FreshAnalysisError)
+                    and exc.provider_calls is not None
+                    else 0
+                )
                 self._emit_hold_summary(
                     config,
                     slot_key=grant.slot_key,
                     blocker=str(diag_code),
                     missing_evidence=(redact_secrets(str(exc)),),
+                    model_calls=started,
                 )
                 recovery_outcome = RecoveryHold(
                     operation_id=config.operation_id,
                     blocker=str(diag_code),
                     missing_evidence=(redact_secrets(str(exc)),),
-                    zero_model_calls_started=True,
+                    model_calls_started=started,
+                    zero_model_calls_started=started == 0,
                 )
                 outcome_status = "hold"
             receipt_verified_before_release = False

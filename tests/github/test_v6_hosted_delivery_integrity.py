@@ -1028,6 +1028,8 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
         extra_compare_files: int = 0,
         replay: bool = False,
         enable_on_replay: bool = False,
+        stale_contract: bool = False,
+        throttle_first_check_read: bool = False,
         replay_checks: Callable[[list[dict[str, Any]]], None] | None = None,
         replay_inputs: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -1297,6 +1299,14 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
                 if method == "GET" and path.startswith(
                     f"/repos/{OWNER}/{REPO}/commits/{head_sha}/check-runs"
                 ):
+                    nonlocal throttle_first_check_read
+                    if throttle_first_check_read and "filter=all" in path:
+                        throttle_first_check_read = False
+                        return (
+                            429,
+                            {"Retry-After": "300"},
+                            {"message": "rate limit exceeded"},
+                        )
                     if check_runs_total is not None:
                         return (
                             200,
@@ -1385,7 +1395,9 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
                 policy_digest=policy_sha,
                 configuration_digest=config_sha,
                 fresh_analysis_context_loader=lambda: context,
-                delivery_integrity_contract=_contract(inv),
+                delivery_integrity_contract=_contract(
+                    {**inv, "head_sha": base_sha} if stale_contract else inv
+                ),
                 delivery_integrity_repo_path=None,
                 delivery_integrity_use_github_api=True,
                 delivery_integrity_claims=claims,
@@ -1617,6 +1629,27 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
         )
         self.assertEqual(res["pr"].reviews[0]["state"], "CHANGES_REQUESTED")
 
+    def test_throttled_evidence_read_preserves_provider_usage(self) -> None:
+        res = self._run_api_hosted(throttle_first_check_read=True)
+        out = res["outcome"]
+        self.assertEqual(res["total_calls"], 1)
+        self.assertEqual(out.model_calls_started, 1)
+        self.assertEqual(out.operation_model_calls_total, 1)
+        self.assertEqual(out.status, "paused")
+        self.assertTrue(out.recovery_outcome.github_throttled)
+        self.assertIsNone(out.delivery_integrity)
+        self.assertFalse(res["pr"].reviews)
+
+    def test_stale_contract_stops_before_analysis(self) -> None:
+        res = self._run_api_hosted(stale_contract=True)
+        self.assertEqual(res["outcome"].status, "hold")
+        self.assertEqual(
+            res["outcome"].diagnostic, "v6_delivery_integrity_subject_mismatch"
+        )
+        self.assertEqual(res["total_calls"], 0)
+        self.assertEqual(res["outcome"].model_calls_started, 0)
+        self.assertFalse(res["pr"].reviews)
+
     def test_api_head_mismatch_and_truncated_inventory_hold_fail_closed(self) -> None:
         mismatch = self._run_api_hosted(live_head_override="f" * 40)
         self.assertIsInstance(mismatch["outcome"].recovery_outcome, RecoveryHold)
@@ -1646,6 +1679,14 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
             ci_truncated["outcome"].diagnostic,
             "v6_delivery_integrity_incomplete_ci_receipts",
         )
+        for res in (mismatch, count_mismatch, cap_hit, ci_truncated):
+            out = res["outcome"]
+            with self.subTest(diagnostic=out.diagnostic):
+                self.assertEqual(res["total_calls"], 1)
+                self.assertEqual(out.model_calls_started, res["total_calls"])
+                self.assertEqual(out.operation_model_calls_total, res["total_calls"])
+                self.assertFalse(out.recovery_outcome.zero_model_calls_started)
+                self.assertFalse(res["pr"].reviews)
 
     def test_older_and_unauthenticated_receipt_formats_fail_closed(self) -> None:
         from review_sensei.delivery_integrity import (
