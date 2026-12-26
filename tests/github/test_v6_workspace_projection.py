@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -194,6 +195,7 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
                 first["manifest"]["authority_mode"], "projected_from_remote"
             )
             self.assertEqual(first["export_payload"]["total_batch_model_calls"], 2)
+            self.assertFalse(first["export_payload"]["current_approval_valid"])
             self.assertEqual(first["export_payload"]["github_effect_id"], 55501)
             self.assertEqual(first["export_payload"]["check_run_id"], 66601)
             self.assertEqual(first["export_payload"]["approval_review_id"], 77701)
@@ -239,6 +241,7 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
                 _owner(),
                 WriteIntentRecord(
                     record_id="intent-lost-ack",
+                    generation=1,
                     operation_id=OP_ID,
                     writer_epoch=1,
                     pr_head_sha=HEAD_1,
@@ -276,6 +279,7 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
                 operation_id=OP_ID,
                 projected_head_sha=HEAD_1,
                 ledger_records=intent_only,
+                current_head_sha=HEAD_1,
                 readback_effect={
                     "operation_id": OP_ID,
                     "head_sha": HEAD_1,
@@ -293,6 +297,23 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
                 reconciled["export_payload"]["acknowledgment_state"], "acknowledged"
             )
             self.assertEqual(reconciled["export_payload"]["next_safe_action"], "replay")
+
+            without_head = project_v6_pr_ledger(
+                base / "ws-no-head",
+                repository=REPO,
+                pull_request=PR_NUM,
+                operation_id=OP_ID,
+                projected_head_sha=HEAD_1,
+                ledger_records=intent_only,
+                readback_effect={
+                    "operation_id": OP_ID,
+                    "head_sha": HEAD_1,
+                    "payload_sha256": PAYLOAD_SHA,
+                    "github_effect_id": 91001,
+                },
+            )["export_payload"]
+            self.assertEqual(without_head["next_safe_action"], "hold")
+            self.assertFalse(without_head["reconciled_after_lost_write"])
 
             # Affirmative non-submission proof classifies as not_sent (not ambiguous).
             non_sub = project_v6_pr_ledger(
@@ -320,6 +341,157 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
             self.assertEqual(
                 non_sub["export_payload"]["acknowledgment_state"], "not_sent"
             )
+
+    def test_only_generation_bound_non_submission_can_retire_an_intent(self) -> None:
+        intent = WriteIntentRecord(
+            record_id="dispatch",
+            operation_id=OP_ID,
+            writer_epoch=1,
+            generation=1,
+            pr_head_sha=HEAD_1,
+            effect_kind="pr_review_publish",
+            payload_sha256=PAYLOAD_SHA,
+            target_digest="5" * 64,
+        )
+        proof = NonSubmissionProofRecord(
+            record_id="rejection",
+            operation_id=OP_ID,
+            generation=1,
+            slot_key=SLOT_KEY,
+            pr_head_sha=HEAD_1,
+            payload_sha256=PAYLOAD_SHA,
+            proof_kind="pre_dispatch_terminal_abort",
+            recorded_at=NOW_ISO,
+        )
+        for item in (
+            replace(proof, generation=2),
+            replace(proof, pr_head_sha=HEAD_2),
+            replace(proof, payload_sha256="0" * 64),
+        ):
+            with self.subTest(proof=item), tempfile.TemporaryDirectory() as root:
+                payload = project_v6_pr_ledger(
+                    root,
+                    repository=REPO,
+                    pull_request=PR_NUM,
+                    operation_id=OP_ID,
+                    projected_head_sha=HEAD_1,
+                    ledger_records=[_owner(), intent, item],
+                )["export_payload"]
+                self.assertEqual(payload["next_safe_action"], "hold")
+                self.assertEqual(payload["effect_certainty"], "unknown")
+
+    def test_receipt_and_readback_are_effects_not_native_verdicts(self) -> None:
+        intent = WriteIntentRecord(
+            record_id="intent",
+            operation_id=OP_ID,
+            writer_epoch=1,
+            pr_head_sha=HEAD_1,
+            effect_kind="issue_comment",
+            payload_sha256=PAYLOAD_SHA,
+            target_digest="5" * 64,
+        )
+        receipt = CompletionReceiptRecord(
+            record_id="receipt",
+            operation_id=OP_ID,
+            writer_epoch=1,
+            github_effect_id=42,
+            payload_sha256=PAYLOAD_SHA,
+            completed_at=NOW_ISO,
+        )
+        readback = dict(
+            operation_id=OP_ID,
+            head_sha=HEAD_1,
+            payload_sha256=PAYLOAD_SHA,
+            github_effect_id=42,
+        )
+        for kind in ("issue_comment", "pr_review_publish", "pr_approval_publish"):
+            for lost in (True, False):
+                with (
+                    self.subTest(kind=kind, lost=lost),
+                    tempfile.TemporaryDirectory() as root,
+                ):
+                    record = replace(intent, effect_kind=kind)
+                    payload = reconstruct_v6_workspace_from_pr_evidence(
+                        root,
+                        repository=REPO,
+                        pull_request=PR_NUM,
+                        operation_id=OP_ID,
+                        projected_head_sha=HEAD_1,
+                        current_head_sha=HEAD_1,
+                        ledger_records=[record] if lost else [record, receipt],
+                        readback_effect=readback if lost else None,
+                        check_run_id=51,
+                        check_conclusion="success",
+                        approval_review_id=42,
+                    )["export_payload"]
+                    self.assertEqual(payload["effect_certainty"], "confirmed")
+                    self.assertEqual(payload["effect_kind"], kind)
+                    self.assertEqual(payload["reconciled_after_lost_write"], lost)
+                    self.assertFalse(payload["current_approval_valid"])
+
+    def test_unbound_or_conflicting_effect_evidence_stays_held(self) -> None:
+        intent = WriteIntentRecord(
+            record_id="intent",
+            operation_id=OP_ID,
+            writer_epoch=1,
+            pr_head_sha=HEAD_1,
+            effect_kind="pr_review_publish",
+            payload_sha256=PAYLOAD_SHA,
+            target_digest="5" * 64,
+        )
+        readback = dict(operation_id=OP_ID, head_sha=HEAD_1, github_effect_id=42)
+        bound = dict(readback, payload_sha256=PAYLOAD_SHA)
+        receipt = CompletionReceiptRecord(
+            record_id="receipt",
+            operation_id=OP_ID,
+            writer_epoch=1,
+            github_effect_id=42,
+            payload_sha256=PAYLOAD_SHA,
+            completed_at=NOW_ISO,
+        )
+        for records, observed, expected in (
+            ([intent], readback, None),
+            ([intent, replace(intent, record_id="other", writer_epoch=2)], bound, None),
+            ([intent, replace(receipt, writer_epoch=2)], None, None),
+            ([receipt], None, None),
+            ([intent], dict(bound, operation_id="other"), None),
+            ([intent], dict(bound, head_sha=HEAD_2), None),
+            ([intent], dict(bound, github_effect_id=True), None),
+            ([intent], dict(bound, github_effect_id=0), None),
+            ([intent], dict(bound, github_effect_id=" "), None),
+            ([replace(intent, pr_head_sha=HEAD_2)], bound, None),
+            ([intent], bound, "1" * 64),
+            ([intent, replace(receipt, payload_sha256="1" * 64)], None, None),
+            (
+                [
+                    intent,
+                    receipt,
+                    replace(receipt, record_id="other", github_effect_id=43),
+                ],
+                None,
+                None,
+            ),
+            ([intent, receipt], dict(bound, github_effect_id=43), None),
+        ):
+            with (
+                self.subTest(records=records, observed=observed, expected=expected),
+                tempfile.TemporaryDirectory() as root,
+            ):
+                payload = project_v6_pr_ledger(
+                    root,
+                    repository=REPO,
+                    pull_request=PR_NUM,
+                    operation_id=OP_ID,
+                    projected_head_sha=HEAD_1,
+                    current_head_sha=HEAD_1,
+                    ledger_records=records,
+                    readback_effect=observed,
+                    expected_payload_sha256=expected,
+                )["export_payload"]
+                self.assertEqual(payload["next_safe_action"], "hold")
+                self.assertEqual(payload["effect_certainty"], "unknown")
+                self.assertFalse(payload["reconciled_after_lost_write"])
+                self.assertFalse(payload["current_approval_valid"])
 
     def test_sibling_finding_isolation_and_head_policy_scoping(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -716,6 +888,7 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
             # Finding 2: mismatched readback digest overrides NonSubmissionProofRecord -> hold.
             conflicted = project_v6_pr_ledger(
                 base / "ws-f2",
+                current_head_sha=HEAD_1,
                 repository=REPO,
                 pull_request=PR_NUM,
                 operation_id=OP_ID,
@@ -724,6 +897,7 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
                     _owner(),
                     WriteIntentRecord(
                         record_id="intent-f2",
+                        generation=1,
                         operation_id=OP_ID,
                         writer_epoch=1,
                         pr_head_sha=HEAD_1,

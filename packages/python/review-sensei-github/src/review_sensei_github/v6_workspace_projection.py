@@ -64,7 +64,6 @@ from .v6_recovery_ledger import (
     CompletionReceiptRecord,
     DurableHoldRecord,
     MaintainerStateRecord,
-    NonSubmissionProofRecord,
     OwnerMarkerRecord,
     UnresolvedResultRecord,
     V6LedgerRecord,
@@ -629,7 +628,7 @@ def _classify_publish_lane(
     *,
     operation_id: str,
     projected_head_sha: str,
-    current_head_sha: str,
+    current_head_sha: str | None,
     readback_effect: Mapping[str, Any] | None,
     has_active_writer_conflict: bool,
     missing_pr_evidence: Sequence[str],
@@ -645,11 +644,6 @@ def _classify_publish_lane(
         for r in records
         if isinstance(r, CompletionReceiptRecord) and r.operation_id == operation_id
     ]
-    non_subs = [
-        r
-        for r in records
-        if isinstance(r, NonSubmissionProofRecord) and r.operation_id == operation_id
-    ]
     holds = [
         r
         for r in records
@@ -658,40 +652,70 @@ def _classify_publish_lane(
         and r.resolved_by_record_id is None
     ]
 
+    def held(reason: str, *, dispatched: bool = False) -> dict[str, Any]:
+        return {
+            "execution_state": "unknown",
+            "effect_certainty": "unknown",
+            "acknowledgment_state": "dispatched_unacknowledged"
+            if dispatched
+            else "unknown",
+            "next_safe_action": "hold",
+            "writer_eligibility": "held_requires_reconcile",
+            "github_effect_id": None,
+            "receipt_record_id": None,
+            "reconciled_after_lost_write": False,
+            "reason": redact_bounded_text(reason),
+            "payload_sha256": expected_payload_sha256,
+        }
+
     if missing_pr_evidence:
-        return {
-            "execution_state": "unknown",
-            "effect_certainty": "unknown",
-            "acknowledgment_state": "unknown",
-            "next_safe_action": "hold",
-            "writer_eligibility": "held_requires_reconcile",
-            "github_effect_id": None,
-            "receipt_record_id": None,
-            "reconciled_after_lost_write": False,
-            "current_approval_valid": False,
-            "reason": redact_bounded_text(
-                f"missing required PR evidence: {', '.join(missing_pr_evidence)}"
-            ),
-            "payload_sha256": expected_payload_sha256,
-        }
-
+        return held(f"missing required PR evidence: {', '.join(missing_pr_evidence)}")
     if has_active_writer_conflict:
-        return {
-            "execution_state": "unknown",
-            "effect_certainty": "unknown",
-            "acknowledgment_state": "unknown",
-            "next_safe_action": "hold",
-            "writer_eligibility": "held_requires_reconcile",
-            "github_effect_id": None,
-            "receipt_record_id": None,
-            "reconciled_after_lost_write": False,
-            "current_approval_valid": False,
-            "reason": "concurrent writer or stale lease detected; hold until owner reconciles",
-            "payload_sha256": expected_payload_sha256,
-        }
+        return held(
+            "concurrent writer or stale lease detected; hold until owner reconciles"
+        )
+    if holds:
+        return held(f"durable PR hold active: {holds[-1].reason_code}")
 
-    if current_head_sha != projected_head_sha:
-        receipt = receipts[-1] if receipts else None
+    from .v6_post_delivery import _proved_unsubmitted
+
+    intent = intents[-1] if intents else None
+    if any(not _proved_unsubmitted(records, prior) for prior in intents[:-1]):
+        return held("more than one possible write intent; hold for reconciliation")
+    receipt = receipts[-1] if receipts else None
+    if intent is not None:
+        if any(
+            item.pr_head_sha != projected_head_sha
+            or item.effect_kind != intent.effect_kind
+            or item.payload_sha256 != intent.payload_sha256
+            or item.target_digest != intent.target_digest
+            or item.target_location != intent.target_location
+            or item.review_event != intent.review_event
+            for item in intents
+        ):
+            return held(
+                "write intent does not identify one effect on the projected head"
+            )
+        if (
+            expected_payload_sha256 is not None
+            and intent.payload_sha256 != expected_payload_sha256
+        ):
+            return held("intent payload_sha256 mismatch; hold for reconciliation")
+        expected_payload_sha256 = intent.payload_sha256
+    if receipt is not None and (
+        intent is None
+        or receipt.writer_epoch != intent.writer_epoch
+        or receipt.payload_sha256 != expected_payload_sha256
+        or any(
+            item.writer_epoch != receipt.writer_epoch
+            or item.github_effect_id != receipt.github_effect_id
+            or item.payload_sha256 != receipt.payload_sha256
+            for item in receipts
+        )
+    ):
+        return held("receipt missing a matching intent or conflicting with PR evidence")
+
+    if current_head_sha is not None and current_head_sha != projected_head_sha:
         return {
             "execution_state": "completed" if receipt is not None else "unknown",
             "effect_certainty": "confirmed" if receipt is not None else "unknown",
@@ -703,99 +727,39 @@ def _classify_publish_lane(
             else None,
             "receipt_record_id": receipt.record_id if receipt is not None else None,
             "reconciled_after_lost_write": False,
-            "current_approval_valid": False,
             "reason": redact_bounded_text(
                 f"head changed from {projected_head_sha[:12]} to {current_head_sha[:12]}; old approval not reusable"
             ),
-            "payload_sha256": receipt.payload_sha256
-            if receipt is not None
-            else expected_payload_sha256,
+            "payload_sha256": expected_payload_sha256,
         }
 
-    if receipts:
-        receipt = receipts[-1]
-        if (
-            expected_payload_sha256 is not None
-            and receipt.payload_sha256 != expected_payload_sha256
-        ):
-            return {
-                "execution_state": "unknown",
-                "effect_certainty": "unknown",
-                "acknowledgment_state": "unknown",
-                "next_safe_action": "hold",
-                "writer_eligibility": "held_requires_reconcile",
-                "github_effect_id": receipt.github_effect_id,
-                "receipt_record_id": receipt.record_id,
-                "reconciled_after_lost_write": False,
-                "current_approval_valid": False,
-                "reason": "receipt payload_sha256 mismatch; hold for reconciliation",
-                "payload_sha256": receipt.payload_sha256,
-            }
-        return {
-            "execution_state": "completed",
-            "effect_certainty": "confirmed",
-            "acknowledgment_state": "acknowledged",
-            "next_safe_action": "replay",
-            "writer_eligibility": "inspect_only",
-            "github_effect_id": receipt.github_effect_id,
-            "receipt_record_id": receipt.record_id,
-            "reconciled_after_lost_write": False,
-            "current_approval_valid": True,
-            "reason": redact_bounded_text(
-                f"confirmed PR receipt {receipt.record_id} effect={receipt.github_effect_id}"
-            ),
-            "payload_sha256": receipt.payload_sha256,
-        }
-
-    if intents:
-        intent = intents[-1]
+    if intent is not None:
+        effect_id = receipt.github_effect_id if receipt is not None else None
         if readback_effect is not None:
-            rb_op = readback_effect.get("operation_id")
-            rb_head = readback_effect.get("head_sha")
-            rb_digest = readback_effect.get("payload_sha256")
-            rb_effect_id = readback_effect.get("github_effect_id")
+            observed = readback_effect.get("github_effect_id")
+            valid_id = (
+                isinstance(observed, str) and bool(observed.strip())
+                if intent.effect_kind
+                in {"review_thread_mutation", "thread_resolve", "thread_unresolve"}
+                else type(observed) is int and observed > 0
+            )
             if (
-                rb_op == operation_id
-                and rb_head == current_head_sha
-                and (rb_digest is None or rb_digest == intent.payload_sha256)
-                and rb_effect_id is not None
+                current_head_sha is None
+                or readback_effect.get("operation_id") != operation_id
+                or readback_effect.get("head_sha") != current_head_sha
+                or readback_effect.get("payload_sha256") != intent.payload_sha256
+                or not valid_id
+                or (receipt is not None and observed != receipt.github_effect_id)
             ):
-                return {
-                    "execution_state": "completed",
-                    "effect_certainty": "confirmed",
-                    "acknowledgment_state": "acknowledged",
-                    "next_safe_action": "replay",
-                    "writer_eligibility": "inspect_only",
-                    "github_effect_id": rb_effect_id,
-                    "receipt_record_id": None,
-                    "reconciled_after_lost_write": True,
-                    "current_approval_valid": True,
-                    "reason": redact_bounded_text(
-                        f"reconciled lost ack against exact-head native effect {rb_effect_id}; zero duplicate publish"
-                    ),
-                    "payload_sha256": intent.payload_sha256,
-                }
-            if (
-                rb_op == operation_id
-                and rb_head == current_head_sha
-                and rb_digest is not None
-                and rb_digest != intent.payload_sha256
-            ):
-                return {
-                    "execution_state": "unknown",
-                    "effect_certainty": "unknown",
-                    "acknowledgment_state": "unknown",
-                    "next_safe_action": "hold",
-                    "writer_eligibility": "held_requires_reconcile",
-                    "github_effect_id": rb_effect_id,
-                    "receipt_record_id": None,
-                    "reconciled_after_lost_write": False,
-                    "current_approval_valid": False,
-                    "reason": "observed exact-head readback digest conflicts with intent; hold for reconciliation",
-                    "payload_sha256": intent.payload_sha256,
-                }
-        if non_subs:
-            proof = non_subs[-1]
+                return held(
+                    "native effect readback incomplete or conflicting with PR evidence"
+                )
+            effect_id = observed
+        if _proved_unsubmitted(records, intent):
+            if effect_id is not None:
+                return held(
+                    "non-submission proof conflicts with observed GitHub effect"
+                )
             return {
                 "execution_state": "failed",
                 "effect_certainty": "not_sent",
@@ -805,45 +769,33 @@ def _classify_publish_lane(
                 "github_effect_id": None,
                 "receipt_record_id": None,
                 "reconciled_after_lost_write": False,
-                "current_approval_valid": False,
-                "reason": redact_bounded_text(
-                    f"affirmative non-submission proof {proof.proof_kind} recorded"
-                ),
+                "reason": "affirmative non-submission proof recorded for this intent",
                 "payload_sha256": intent.payload_sha256,
             }
+        if effect_id is None:
+            return held(
+                f"write intent {intent.record_id} has no receipt or confirmed readback; hold without republish",
+                dispatched=True,
+            )
         return {
-            "execution_state": "unknown",
-            "effect_certainty": "unknown",
-            "acknowledgment_state": "dispatched_unacknowledged",
-            "next_safe_action": "hold",
-            "writer_eligibility": "held_requires_reconcile",
-            "github_effect_id": None,
-            "receipt_record_id": None,
-            "reconciled_after_lost_write": False,
-            "current_approval_valid": False,
+            "execution_state": "completed",
+            "effect_certainty": "confirmed",
+            "acknowledgment_state": "acknowledged",
+            "next_safe_action": "replay",
+            "writer_eligibility": "inspect_only",
+            "github_effect_id": effect_id,
+            "receipt_record_id": receipt.record_id if receipt is not None else None,
+            "reconciled_after_lost_write": receipt is None,
             "reason": redact_bounded_text(
-                f"write intent {intent.record_id} has no receipt or confirmed readback; hold without republish"
+                f"confirmed PR receipt {receipt.record_id} effect={effect_id}"
+                if receipt is not None
+                else f"reconciled lost ack against exact-head native effect {effect_id}; zero duplicate publish"
             ),
             "payload_sha256": intent.payload_sha256,
         }
 
-    if holds:
-        hold = holds[-1]
-        return {
-            "execution_state": "unknown",
-            "effect_certainty": "unknown",
-            "acknowledgment_state": "unknown",
-            "next_safe_action": "hold",
-            "writer_eligibility": "held_requires_reconcile",
-            "github_effect_id": None,
-            "receipt_record_id": None,
-            "reconciled_after_lost_write": False,
-            "current_approval_valid": False,
-            "reason": redact_bounded_text(
-                f"durable PR hold active: {hold.reason_code}"
-            ),
-            "payload_sha256": expected_payload_sha256,
-        }
+    if readback_effect is not None:
+        return held("native effect readback has no matching write intent")
 
     return {
         "execution_state": "not_started",
@@ -854,7 +806,6 @@ def _classify_publish_lane(
         "github_effect_id": None,
         "receipt_record_id": None,
         "reconciled_after_lost_write": False,
-        "current_approval_valid": False,
         "reason": "no write intent recorded yet for this operation",
         "payload_sha256": expected_payload_sha256,
     }
@@ -925,11 +876,19 @@ def project_v6_pr_ledger(
         current_policy_digest=policy_digest,
         resolved_thread_ids=resolved_thread_ids,
     )
+    effect_kind = next(
+        (
+            r.effect_kind
+            for r in reversed(ledger_records)
+            if isinstance(r, WriteIntentRecord) and r.operation_id == operation_id
+        ),
+        effect_kind,
+    )
     lane = _classify_publish_lane(
         ledger_records,
         operation_id=operation_id,
         projected_head_sha=projected_head_sha,
-        current_head_sha=effective_head,
+        current_head_sha=current_head_sha,
         readback_effect=readback_effect,
         has_active_writer_conflict=has_active_writer_conflict,
         missing_pr_evidence=missing_pr_evidence,
@@ -956,6 +915,8 @@ def project_v6_pr_ledger(
         )
     )
 
+    if lane["acknowledgment_state"] != "acknowledged":
+        readback_effect = None
     effective_check_run_id = check_run_id
     if effective_check_run_id is None and readback_effect is not None:
         raw_cid = readback_effect.get("check_run_id")
@@ -992,7 +953,9 @@ def project_v6_pr_ledger(
         "check_conclusion": check_conclusion,
         "approval_review_id": effective_approval_id,
         "reconciled_after_lost_write": lane["reconciled_after_lost_write"],
-        "current_approval_valid": lane["current_approval_valid"],
+        # Receipts and effect IDs record delivery. They do not observe the
+        # current native App verdict and check, even for an approval write.
+        "current_approval_valid": False,
         "acknowledgment_state": lane["acknowledgment_state"],
         "effect_certainty": lane["effect_certainty"],
         "next_safe_action": lane["next_safe_action"],

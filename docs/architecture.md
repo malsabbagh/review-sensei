@@ -111,6 +111,13 @@ Restart verifies both the plan and the core request before charging
 the remaining hunks to an authorized window.
 See [ADR 0144](adr/0144-github-governed-recovery.md) and [data handling](data-handling.md#storage-and-logging).
 
+A hosted workspace projection records delivery separately from the current
+ReviewSensei verdict. A matching intent and receipt, or a matching native
+effect after a lost acknowledgment, can confirm a write. A comment, a finding
+review, an approval receipt or saved check and review IDs alone cannot establish
+current approval. Conflicting evidence holds for native reconciliation. Replay
+inspects the confirmed effect. The native coordinator controls all writes.
+
 ## Quarantined review lineage
 
 [ADR 0115](adr/archive/0115-quarantined-review-lineage.md) proposes an explicit isolated
