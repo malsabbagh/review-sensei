@@ -560,6 +560,30 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
         )
         == 2
     )
+    for invalid_config in (None, [], "invalid"):
+        malformed = dict(rc9a_data)
+        if invalid_config is None:
+            malformed.pop("config")
+        else:
+            malformed["config"] = invalid_config
+        bad_rc.write_text(json.dumps(malformed))
+        invalid_comparison = [
+            *base_cmp[:-2],
+            "--receipt",
+            str(tmp_path / "malformed-result.json"),
+            "--previous-request",
+            str(q9a_path),
+            "--previous-receipt",
+            str(bad_rc),
+            "--previous-receipt-digest",
+            digest(malformed),
+        ]
+        assert main(invalid_comparison) == 2
+        assert (
+            "invalid input, binding, receipt or unavailable resource"
+            in capsys.readouterr().err
+        )
+
     # The old algorithm's receipts cannot be used as an R6 comparison basis.
     old_proof_receipt = tmp_path / "old_proof.json"
     old_proof = {
@@ -1156,7 +1180,8 @@ def test_review_fixes_scope_predicates_nested_and_sensitive_peer(tmp_path):
         "from client.ledger import post_ledger\n"
         "def charge_ledger():\n"
         "    def _unused_helper():\n"
-        "        return retry_call(fn, retries=5, backoff=True, jitter=True)\n"
+        "        post_ledger = None\n"
+        "        return retry_call(post_ledger, retries=5, backoff=True, jitter=True)\n"
         "    return post_ledger()\n"
     )
     req2, roots2, _, _, _ = _make_setup(

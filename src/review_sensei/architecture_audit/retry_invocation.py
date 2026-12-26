@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import ast
 import math
+import sys
 import warnings
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 
@@ -70,6 +71,17 @@ def _literal(node: ast.expr) -> object:
         return ast.literal_eval(node)
     except (ValueError, TypeError, SyntaxError, RecursionError):
         raise Unproven("unsupported_expression") from None
+
+
+def _same_scope_nodes(body: list[ast.stmt]) -> Iterator[ast.AST]:
+    pending: list[ast.AST] = list(body)
+    while pending:
+        node = pending.pop()
+        yield node
+        if not isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+        ):
+            pending.extend(ast.iter_child_nodes(node))
 
 
 @dataclass
@@ -355,18 +367,18 @@ class _Module:
         args = fn.args
         _arity(fn)
         arguments = {arg.arg for arg in [*args.posonlyargs, *args.args]}
-        assigned = {
-            node.id
-            for stmt in fn.body
-            for node in ast.walk(stmt)
-            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
-        }
-        assigned.update(
-            node.name
-            for stmt in fn.body
-            for node in ast.walk(stmt)
-            if isinstance(node, ast.ExceptHandler) and node.name is not None
-        )
+        assigned: set[str] = set()
+        for node in _same_scope_nodes(fn.body):
+            if isinstance(node, ast.Name) and isinstance(
+                node.ctx, (ast.Store, ast.Del)
+            ):
+                assigned.add(node.id)
+            elif isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            ):
+                assigned.add(node.name)
+            elif isinstance(node, ast.ExceptHandler) and node.name is not None:
+                assigned.add(node.name)
         scope = _Scope(self, assigned, arguments)
         body = fn.body
         if (
@@ -530,7 +542,16 @@ def prove(
     candidates: Mapping[str, set[Key]],
 ) -> tuple[list[Trace | None], list[str]]:
     """Trace each adjacent invocation; no factor is numeric without the entire path."""
-    stdlib = frozenset(name for name in ("time", "random") if name not in candidates)
+    # Only repositories on this route form its modeled import context. A
+    # random.py on the route may shadow stdlib; a separate audited project
+    # cannot. Built-in modules precede project modules in Python resolution.
+    path_repos = {binding["repo_id"] for binding in bindings}
+    stdlib = frozenset(
+        name
+        for name in ("time", "random")
+        if name in sys.builtin_module_names
+        or not any(repo in path_repos for repo, _ in candidates.get(name, set()))
+    )
     modules: dict[Key, _Module | str] = {}
 
     def load(key: Key) -> _Module:
@@ -612,4 +633,9 @@ def prove(
 
 
 def applies(catches: str | None, error: str | None) -> bool:
-    return bool(catches and error and issubclass(ERRORS[error], ERRORS[catches]))
+    if catches is None or error is None:
+        return False
+    handled, raised = ERRORS.get(catches), ERRORS.get(error)
+    if handled is None or raised is None:
+        raise Unproven("unproven_failure_predicate")
+    return issubclass(raised, handled)

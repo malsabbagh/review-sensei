@@ -334,16 +334,29 @@ def inventory(q: Record, roots: dict[str, Path]) -> Inventory:
     layer_files: dict[tuple[str, str], Source] = {}
     present_repos: set[str] = set()
     layer_modules: dict[str, set[Key]] = defaultdict(set)
-    retry_rules = any(r["kind"] == "retry_amplification" for r in rules.values())
+    retry_names = {
+        name
+        for r in rules.values()
+        if r["kind"] == "retry_amplification"
+        for binding in r["retry_policy"]["path"]
+        if (name := module_name(binding["module"])) is not None
+    }
+    candidate_names = {
+        ".".join(name.split(".")[:depth])
+        for name in retry_names
+        for depth in range(1, name.count(".") + 2)
+    }
+    if retry_names:
+        candidate_names.update(("time", "random"))
     for r_id, pin in pins.items():
         if r_id in roots and roots[r_id].is_dir():
             try:
                 pinned = entries(roots[r_id], pin["commit"], pin["tree"], path=None)
                 present_repos.add(r_id)
-                if retry_rules:
+                if candidate_names:
                     for path in pinned:
                         name = module_name(path)
-                        if name is not None:
+                        if name is not None and name in candidate_names:
                             layer_modules[name].add((r_id, path))
             except (KeyError, ValueError, OSError):
                 pass

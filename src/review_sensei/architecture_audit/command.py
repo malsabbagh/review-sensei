@@ -308,7 +308,11 @@ def main(argv: list[str]) -> int:
                 if args.previous_receipt is not None
                 else None
             )
-            previous_config = prior["config"] if prior is not None else None
+            previous_config = prior.get("config") if prior is not None else None
+            require(
+                prior is None or isinstance(previous_config, dict),
+                "invalid prior execution configuration",
+            )
             previous = None
             cross_snapshot_compare = False
             prev_retry_by_rule: dict[str, Record] | None = None
@@ -336,7 +340,8 @@ def main(argv: list[str]) -> int:
                     ):
                         raise ValueError("stale or incompatible comparison report")
                     require(
-                        prior["config"].get("cache_revision") == CACHE_REVISION,
+                        previous_config is not None
+                        and previous_config.get("cache_revision") == CACHE_REVISION,
                         "prior R6 proof revision is incompatible; regenerate the prior report",
                     )
                     prev_q = read(args.previous_request)

@@ -101,6 +101,9 @@ def evidence_key(q: Record, inv: Inventory, rid: str, path: str) -> str:
                 path,
                 inv.files[path].oid if path in inv.files else None,
                 layer_state,
+                # A newly competing pinned module may be in a repository
+                # outside the declared layers. It still affects import proof.
+                {name: sorted(keys) for name, keys in inv.layer_modules.items()},
             ]
         )
     endpoint = next(

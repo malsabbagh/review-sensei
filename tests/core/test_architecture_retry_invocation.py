@@ -338,3 +338,104 @@ def test_r6_does_not_execute_pinned_source(tmp_path, capsys):
     assert not mark.exists()
     assert report["conclusion"] == "incomplete"
     assert report["retry_assessments"][0]["proven_bound"] is None
+
+
+@pytest.mark.parametrize("shadow_on_route", [False, True])
+def test_r6_stdlib_delay_respects_the_declared_import_context(
+    tmp_path, capsys, shadow_on_route
+):
+    from review_sensei.architecture_audit.contract import digest
+    from tests.core.test_architecture_retry_amplification import _commit, _init_repo
+
+    gateway, service, client = sources((None, None, 3))
+    client = ("import time\nimport random\n" + client).replace(
+        "except TimeoutError:\n            pass",
+        "except TimeoutError:\n            time.sleep(random.uniform(0.000001, 0.000002))",
+    )
+    req, roots, (gw, _, _), *_ = _make_setup(
+        tmp_path,
+        gw_src=gateway,
+        svc_src=service,
+        cli_src=client,
+        retry_owner="client",
+    )
+    shadow = {"random.py": "def uniform(a, b):\n    return 0\n"}
+    if shadow_on_route:
+        new = _commit(gw, shadow, "in-route shadow")
+        for pin in req["snapshot"]:
+            if pin["repo_id"] == "gateway":
+                pin.update(new)
+    else:
+        other = _init_repo(tmp_path / "other")
+        new = _commit(other, shadow, "unrelated project")
+        roots["other"] = other
+        req["snapshot"].append({"repo_id": "other", **new})
+        req["snapshot"].sort(key=lambda pin: pin["repo_id"])
+        req["baseline"]["repositories"].append(
+            {"repo_id": "other", "default_ref": "refs/heads/main"}
+        )
+        req["baseline_digest"] = digest(req["baseline"])
+        assert observe({k: v for k, v in roots.items() if k != "other"}) == 3
+    report = audit(tmp_path, req, roots, capsys)
+    assessment = report["retry_assessments"][0]
+    if shadow_on_route:
+        assert assessment["proven_bound"] is None
+        assert report["conclusion"] == "incomplete"
+    else:
+        assert assessment["proven_bound"] == 3
+        assert assessment["obligations"]["backoff"] == "pass"
+        assert assessment["obligations"]["jitter"] == "pass"
+        assert report["conclusion"] == "aligned"
+
+
+def test_r6_unmodeled_failure_is_not_a_known_mismatch():
+    from review_sensei.architecture_audit.retry_invocation import Unproven, applies
+
+    with pytest.raises(Unproven, match="unproven_failure_predicate"):
+        applies("TimeoutError", "UnknownFailure")
+
+
+def test_r6_cache_rechecks_unbound_repo_import_collision(tmp_path):
+    from review_sensei.architecture_audit.checks import Route
+    from review_sensei.architecture_audit.contract import digest
+    from review_sensei.architecture_audit.incremental import run
+    from review_sensei.architecture_audit.inventory import inventory
+    from tests.core.test_architecture_retry_amplification import _commit, _init_repo
+
+    gateway, service, client = sources((None, None, None))
+    req, roots, *_ = _make_setup(
+        tmp_path,
+        gw_src=gateway,
+        svc_src=service,
+        cli_src=client,
+        mode="incremental",
+    )
+    other = _init_repo(tmp_path / "other")
+    roots["other"] = other
+    req["snapshot"].append(
+        {"repo_id": "other", **_commit(other, {"note.md": "# unrelated"}, "initial")}
+    )
+    req["snapshot"].sort(key=lambda pin: pin["repo_id"])
+    req["baseline"]["repositories"].append(
+        {"repo_id": "other", "default_ref": "refs/heads/main"}
+    )
+    req["baseline_digest"] = digest(req["baseline"])
+    cache = tmp_path / "cache.json"
+    current, _ = run(req, roots, inventory(req, roots), Route(), cache)
+    assert current["retry_assessments"][0]["proven_bound"] == 1
+    assert current["conclusion"] == "aligned"
+    for pin in req["snapshot"]:
+        if pin["repo_id"] == "other":
+            pin.update(
+                _commit(
+                    other,
+                    {"service/billing.py": "def charge_ledger():\n    return 41\n"},
+                    "shadow",
+                )
+            )
+    refreshed, receipt = run(req, roots, inventory(req, roots), Route(), cache)
+    full, _ = run(req, roots, inventory(req, roots), Route(), None, full=True)
+    assert refreshed == full
+    assert refreshed["retry_assessments"][0]["proven_bound"] is None
+    assert refreshed["conclusion"] == "incomplete"
+    assert not receipt["work"][0]["reused"]
