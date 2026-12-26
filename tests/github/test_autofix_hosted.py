@@ -445,7 +445,9 @@ def test_operator_hosted_preview_readonly_and_idempotent_replay(
         body=command.body,
     )
     monkeypatch.setattr(hosted, "os", SimpleNamespace(environ=NoSecrets(env)))
-    monkeypatch.setattr(sys, "argv", ["hosted", "--enrollment", str(box.root)])
+    monkeypatch.setattr(
+        sys, "argv", ["hosted", "--operator", "--enrollment", str(box.root)]
+    )
     assert hosted.main() == 0
     assert hosted.main() == 0
     output = Path(env["GITHUB_OUTPUT"]).read_text()
@@ -523,7 +525,21 @@ def test_operator_hosted_mode_confusion_refused(tmp_path, monkeypatch):
         with pytest.raises(ReviewInputError, match="host_unqualified"):
             hosted.plan_hosted(syn_box.root, fixture=flag)
     monkeypatch.setattr(sys, "argv", ["hosted", "--enrollment", str(syn_box.root)])
+    with pytest.raises(SystemExit) as exc:
+        hosted.main()
+    assert exc.value.code == 2
+    monkeypatch.setattr(
+        sys, "argv", ["hosted", "--operator", "--enrollment", str(syn_box.root)]
+    )
     assert hosted.main() == 2
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["hosted", "--fixture", "--operator", "--enrollment", str(syn_box.root)],
+    )
+    with pytest.raises(SystemExit) as exc:
+        hosted.main()
+    assert exc.value.code == 2
     assert not Path(syn_env["GITHUB_OUTPUT"]).exists()
     assert not syn_ledger.calls and not syn_box.commands
 
@@ -570,7 +586,12 @@ def test_operator_host_runtime_enforces_operator_qualification_and_home(
     )
     cid = "12345678-1234-4123-8123-abcdefabcdef"
     runtime = hosted.HostRuntime(
-        installation, controller_dir, service_dir, cid, qualification="operator"
+        installation,
+        controller_dir,
+        service_dir,
+        cid,
+        qualification="operator",
+        configuration_sha256="c" * 64,
     )
     monkeypatch.setattr(Installation, "check", lambda *_: None)
 
@@ -638,5 +659,13 @@ def test_operator_host_runtime_enforces_operator_qualification_and_home(
     # Missing home rejected by operator runtime.
     with pytest.raises(ReviewInputError, match="host_unqualified"):
         replace(runtime, installation=replace(installation, home=None)).invoke(
+            "capabilities", root=root
+        )
+
+    # Missing or mismatched pinned configuration_sha256 rejected by operator runtime.
+    with pytest.raises(ReviewInputError, match="host_unqualified"):
+        replace(runtime, configuration_sha256=None).invoke("capabilities", root=root)
+    with pytest.raises(ReviewInputError, match="host_unqualified"):
+        replace(runtime, configuration_sha256="d" * 64).invoke(
             "capabilities", root=root
         )

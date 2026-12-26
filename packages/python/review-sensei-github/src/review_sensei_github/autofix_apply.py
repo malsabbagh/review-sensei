@@ -44,6 +44,8 @@ def observe_attempt(
         or expected_qualification is not None
     )
     if hosted:
+        if target_qualification is None:
+            refuse("wrong_execution_environment")
         verified = require_hosted_controller(
             attempt.root, expected_qualification=target_qualification
         )
@@ -118,14 +120,21 @@ def apply_locked(
         ),
     )
     if prior and (prior.dispatched() or reconcile):
+        observe_qualification = (
+            verified_qualification if event is not None else expected_qualification
+        )
+        if (
+            observe_qualification is None
+            and reconcile
+            and prior.authorization["body"].get("schema") == DELEGATED_SCHEMA
+        ):
+            observe_qualification = require_hosted_controller(root)
         return observe_attempt(
             prior,
             hosted_fixture=(
                 event is not None and verified_qualification == "synthetic"
             ),
-            expected_qualification=(
-                verified_qualification if event is not None else expected_qualification
-            ),
+            expected_qualification=observe_qualification,
         )
     if reconcile:
         refuse("publisher_history_missing")

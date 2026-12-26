@@ -843,6 +843,11 @@ def test_retained_refuses_mismatched_qualification_on_replay(
         expected_qualification="operator",
     )
     assert matched is not None and matched.dispatched()
+    # Ambiguous expected_qualification=None on hosted/delegated observe_attempt fails closed.
+    with monkeypatch.context() as guarded:
+        guarded.setattr(private, "read", guard_keys)
+        with pytest.raises(ReviewInputError, match="wrong_execution_environment"):
+            apply.observe_attempt(matched)
     assert box.calls == ["apply"]
 
     # 2) Synthetic retained delegated attempt cannot be reopened with operator expectation.

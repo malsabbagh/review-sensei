@@ -42,7 +42,12 @@ def _sealed(key: bytes, domain: bytes, body: Document) -> Document:
 
 
 def _request(
-    root: Path, path: Path, key: str, *, qualification: str = "synthetic"
+    root: Path,
+    path: Path,
+    key: str,
+    *,
+    qualification: str = "synthetic",
+    expected_configuration_sha256: str | None = None,
 ) -> Document:
     private.directory(root)
     private.directory(root / "records")
@@ -65,6 +70,10 @@ def _request(
         or request["operation_key"] != key
         or request["source_kind"] != "issue_comment"
         or request["head_repository_id"] != request["repository_id"]
+        or (
+            expected_configuration_sha256 is not None
+            and request["configuration_sha256"] != expected_configuration_sha256
+        )
         or (
             qualification == "synthetic"
             and (
@@ -100,11 +109,26 @@ class HostRuntime:
     service: Path
     controller_id: str
     qualification: str = "synthetic"
+    configuration_sha256: str | None = None
 
     def _key(self, root: Path) -> bytes:
         if (
             self.qualification not in ("synthetic", "operator")
             or (self.qualification == "synthetic") != (self.installation.home is None)
+            or (
+                self.qualification == "operator"
+                and (
+                    type(self.configuration_sha256) is not str
+                    or not re.fullmatch(r"[0-9a-f]{64}", self.configuration_sha256)
+                )
+            )
+            or (
+                self.configuration_sha256 is not None
+                and (
+                    type(self.configuration_sha256) is not str
+                    or not re.fullmatch(r"[0-9a-f]{64}", self.configuration_sha256)
+                )
+            )
             or type(self.controller_id) is not str
             or not re.fullmatch(
                 r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
@@ -267,6 +291,10 @@ class HostRuntime:
                     refuse("host_unqualified")
             elif not rows or any(row["model"] == "synthetic-model" for row in rows):
                 refuse("host_unqualified")
+            elif not any(
+                row["configuration_sha256"] == self.configuration_sha256 for row in rows
+            ):
+                refuse("host_unqualified")
             return caps
         if request_path is None or key is None:
             refuse("invalid_command")
@@ -275,7 +303,13 @@ class HostRuntime:
             output != record / "proposal.patch" or private.exists(output)
         ):
             refuse("host_export_invalid")
-        request = _request(root, request_path, key, qualification=self.qualification)
+        request = _request(
+            root,
+            request_path,
+            key,
+            qualification=self.qualification,
+            expected_configuration_sha256=self.configuration_sha256,
+        )
         binding["request_sha256"] = digest(request)
         secret = self._key(root)
         proof = record / "host-admission.json"

@@ -82,6 +82,7 @@ def controller(en: Enrollment) -> HostRuntime:
         service_dir,
         doc["controller_id"],
         qualification=expected_qualification,
+        configuration_sha256=en.grant.configuration_sha256,
     )
 
 
@@ -340,10 +341,12 @@ def plan_hosted(root: Path, *, fixture: bool | None = None) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(allow_abbrev=False, description=__doc__)
     parser.add_argument("--enrollment", type=Path, required=True)
-    parser.add_argument("--fixture", action="store_true", default=False)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--fixture", action="store_true")
+    mode.add_argument("--operator", action="store_true")
     args = parser.parse_args()
     try:
-        plan_hosted(args.enrollment, fixture=args.fixture)
+        plan_hosted(args.enrollment, fixture=bool(args.fixture))
     except (Exception, SystemExit):
         return 2
     return 0
