@@ -1,4 +1,4 @@
-"""Explicitly enrolled synthetic one-command workflow. No implicit consent."""
+"""Explicitly enrolled one-command hosted workflow. No implicit consent."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from .autofix_delegation_control import load_delegation
 from .autofix_enrollment import clock, load_enrollment
 from .autofix_hosted import _bind_source, _prepare_hosted, summary
 from .autofix_publication import Attempt, publish, retained
-from .autofix_publisher_control import load_publisher, require_hosted_fixture
+from .autofix_publisher_control import load_publisher, require_hosted_controller
 from .v6_autofix_ingress import (
     HostedAutofixCommand,
     HostedAutofixResult,
@@ -29,21 +29,41 @@ from .v6_autofix_ingress import (
 )
 
 
-def direct_locked(root: Path, command: HostedAutofixCommand) -> HostedAutofixResult:
+def direct_locked(
+    root: Path,
+    command: HostedAutofixCommand,
+    *,
+    expected_qualification: str = "synthetic",
+) -> HostedAutofixResult:
     """Require one original event and the same durable lock as explicit apply."""
     confirmed_at = comment_timestamp(command.created_at)
     if command.action != "direct" or confirmed_at is None:
         refuse("invalid_command")
-    require_hosted_fixture(root)
+    verified_qualification = require_hosted_controller(
+        root, expected_qualification=expected_qualification
+    )
+    expected_pub_qual = "synthetic" if verified_qualification == "synthetic" else "live"
     trigger = digest(asdict(command))
     prior = retained(root, expected=None, head=None, trigger=trigger)
     if prior and prior.dispatched():
-        return publication_summary(observe_attempt(prior, hosted_fixture=True))
+        return publication_summary(
+            observe_attempt(
+                prior,
+                hosted_fixture=verified_qualification == "synthetic",
+                expected_qualification=verified_qualification,
+            )
+        )
 
     en = load_enrollment(root, now=clock())
-    if not en.synthetic or en.grant.execution != "hosted" or en.scope.mode != "apply":
+    if (
+        en.qualification != verified_qualification
+        or en.grant.execution != "hosted"
+        or en.scope.mode != "apply"
+    ):
         refuse("delegation_disabled")
     owner = load_publisher(root)
+    if owner.route != "hosted" or owner.qualification != expected_pub_qual:
+        refuse("wrong_execution_environment")
     policy = load_delegation(root, enrollment=owner)
     # GitHub event UTC precision is seconds. Simultaneous opt-in and request
     # cannot prove ordering. A pre-existing comment cannot acquire new rights.
@@ -127,6 +147,13 @@ def direct_locked(root: Path, command: HostedAutofixCommand) -> HostedAutofixRes
     )
 
 
-def handle_direct(root: Path, command: HostedAutofixCommand) -> HostedAutofixResult:
+def handle_direct(
+    root: Path,
+    command: HostedAutofixCommand,
+    *,
+    expected_qualification: str = "synthetic",
+) -> HostedAutofixResult:
     with private.exclusive(root):
-        return direct_locked(root, command)
+        return direct_locked(
+            root, command, expected_qualification=expected_qualification
+        )

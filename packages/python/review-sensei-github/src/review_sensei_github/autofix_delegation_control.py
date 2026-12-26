@@ -1,4 +1,4 @@
-"""Review-side evidence for one synthetic, explicitly delegated hosted repair.
+"""Review-side evidence for an explicitly delegated hosted repair.
 
 Only a trusted operator supplies these files. The loader cannot enroll an
 operator or approve a design, inspect a Code grant, or qualify a live route.
@@ -109,16 +109,30 @@ def _active_binding(
     scope = RepairScope(**(scope_doc | {"reads": tuple(scope_doc["reads"])}))
     scope.validate(now=now)
     grant = inventory["grant"]
+    is_synthetic = owner.qualification == "synthetic"
+    expected_enrollment_qual = "synthetic" if is_synthetic else "operator"
+    home = inventory["code"]["home"]
     _require(
         scope.mode == "apply"
         and inventory["schema"] == "sensei.autofix-enrollment/1"
-        and inventory["qualification"] == "synthetic"
+        and inventory["qualification"] == expected_enrollment_qual
         and inventory["review_build_sha256"] == owner.review_build_sha256
         and inventory["code"]["build_sha256"] == owner.code_build_sha256
-        and inventory["code"]["home"] is None
+        and (
+            home is None
+            if is_synthetic
+            else type(home) is str
+            and Path(home).is_absolute()
+            and ".." not in Path(home).parts
+        )
         and grant["execution"] == "hosted"
-        and grant["authentication"] == "synthetic"
-        and grant["inference"] == "local"
+        and (
+            grant["authentication"] == "synthetic" and grant["inference"] == "local"
+            if is_synthetic
+            else grant["authentication"] != "synthetic"
+            and grant["inference"] in ("local", "remote")
+            and (grant["inference"] != "remote" or grant["egress_allowed"] is True)
+        )
         and grant["qualified"] is True
         and control["enabled"] is True
         and set(host)
@@ -126,6 +140,21 @@ def _active_binding(
         and host["schema"] == "sensei.autofix-host-enrollment/1"
         and host["control_sha256"] == control["enrollment_sha256"] == digest(inventory)
     )
+    if not is_synthetic:
+        for field_name in ("controller", "service"):
+            value = host[field_name]
+            _require(
+                type(value) is str
+                and Path(value).is_absolute()
+                and ".." not in Path(value).parts
+            )
+        private.separate(
+            root,
+            owner.state_dir,
+            private.directory(Path(host["controller"])),
+            private.directory(Path(host["service"])),
+            private.directory(Path(home)),
+        )
     return {
         "actor_id": actor_id,
         "repository_id": scope.repository_id,
@@ -141,16 +170,21 @@ def _active_binding(
 
 
 def _observed(
-    report: Document, authorization: Document, receipt: Document, observed_at: int
+    report: Document,
+    authorization: Document,
+    receipt: Document,
+    observed_at: int,
+    *,
+    qualification: str = "synthetic",
 ) -> None:
-    """A prior #823 synthetic observation is evidence only. It is never a grant."""
+    """A prior #823 observation is evidence only. It is never a grant."""
     auth = authorization["body"]
     published = receipt["body"]
     expected = {
         "schema": "reviewsensei.autofix-observation/1",
         "state": "observed",
         "reason": "independent_gates_observed",
-        "qualification": "synthetic",
+        "qualification": qualification,
         "canary_qualified": False,
         "authorized_effects": [],
         "receipt_digest": receipt["receipt_digest"],
@@ -163,8 +197,9 @@ def _observed(
         "original_head": auth["expected_head_sha"],
         "head": published["commit_sha"],
     }
+    optional = {"next_action", "links"} if qualification == "live" else {"next_action"}
     _require(
-        set(report) - {"next_action"}
+        set(report) - optional
         == set(expected) | {"reader_id", "original_review_id", "base", "gates"}
         and canonical({k: report[k] for k in expected}) == canonical(expected)
         and _hex(report["base"], 40)
@@ -174,6 +209,18 @@ def _observed(
         not in (published["publisher_id"], published["committer_id"])
         and _positive(report["original_review_id"])
     )
+    if qualification == "live" and "links" in report:
+        repo_root = "https://github.com/" + auth["repository"]
+        _require(
+            report["links"]
+            == {
+                "pull_request": f"{repo_root}/pull/{auth['pull_request']}",
+                "commit": f"{repo_root}/commit/{published['commit_sha']}",
+                "event_inventory": (
+                    f"https://api.github.com/repos/{auth['repository']}/events"
+                ),
+            }
+        )
     gates = report["gates"]
     _require(type(gates) is dict and set(_GATES) | _HUMAN <= set(gates))
     for name, reason in _GATES.items():
@@ -256,7 +303,7 @@ def _qualification(
             "observation",
         }
         and record["schema"] == "sensei.autofix-explicit-qualification/1"
-        and record["live_qualified"] is False
+        and record["live_qualified"] is (owner.qualification == "live")
         and record["binding_sha256"] == digest(binding)
         and _positive(record["observed_at"])
         and record["observed_at"] <= confirmed_at
@@ -305,7 +352,13 @@ def _qualification(
         [{"path": path, "access": "write"} for path in auth["changed_paths"]]
     )
     _receipt(receipt, owner, authorization, record["observed_at"])
-    _observed(record["observation"], authorization, receipt, record["observed_at"])
+    _observed(
+        record["observation"],
+        authorization,
+        receipt,
+        record["observed_at"],
+        qualification=owner.qualification,
+    )
 
 
 def _evidence(
@@ -364,7 +417,7 @@ def _evidence(
 def _load(root: Path, owner: PublisherEnrollment, read_only: bool) -> DelegationPolicy:
     now = clock()
     owner.validate(now=now, read_only=read_only)
-    _require(owner.route == "hosted" and owner.qualification == "synthetic")
+    _require(owner.route == "hosted" and owner.qualification in ("synthetic", "live"))
     private.separate(root, owner.state_dir)
     private.directory(root)
     folder = private.directory(root / "delegation")
@@ -415,7 +468,7 @@ def _load(root: Path, owner: PublisherEnrollment, read_only: bool) -> Delegation
         expires_at=control["expires_at"],
         enabled=not read_only,
         opted_in_at=opted_in_at,
-        qualification="synthetic",
+        qualification=owner.qualification,
     )
     policy.check_key(owner)
     return policy

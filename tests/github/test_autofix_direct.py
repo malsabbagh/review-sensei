@@ -508,3 +508,278 @@ def test_a_propose_only_delivery_never_selects_the_delegated_path(box):
     enroll(box)
     assert hosted.handle(box.root, box.command).state == "refused"
     assert not box.calls and not box.ledger.calls
+
+
+def _install_operator_delegation(box, *, key=b"d" * 32, live_qualified=True):
+    from datetime import timezone
+
+    from review_sensei.autofix.publish import (
+        _AUTH,
+        _AUTH_DOMAIN,
+        _RECEIPT_DOMAIN,
+        _RECEIPT_FIELDS,
+        _seal,
+    )
+
+    owner = box.owner
+    now = NOW
+    scope = parse_document(private.read(box.root / "enrollment.json"))["scope"]
+    binding = control._active_binding(box.root, owner, box.command.actor_id, now)
+    expires_at = min(scope["expires_at"], owner.expires_at)
+    design = {
+        "schema": "sensei.autofix-design-acceptance/1",
+        "binding_sha256": digest(binding),
+        "decision": "accepted",
+        "design_sha256": digest("operator delegation design"),
+        "reviewer_id": 106,
+        "accepted_at": now - 30,
+    }
+    qual_name = "live" if live_qualified else "synthetic"
+    proposal = digest("prior explicit operator proposal")
+    auth = {
+        "schema": _AUTH,
+        "push": True,
+        "repository": scope["repository"],
+        "repository_id": scope["repository_id"],
+        "pull_request": 43,
+        "head_ref": "prior-explicit",
+        "policy_sha256": digest("prior policy"),
+        "actor_id": binding["actor_id"],
+        "source_kind": "issue_comment",
+        "source_id": 501,
+        "source_sha256": digest("prior confirmation"),
+        "operation_key": digest({"schema": _AUTH, "proposal_digest": proposal}),
+        "proposal_digest": proposal,
+        "request_sha256": digest("prior request"),
+        "verification_digest": digest("prior verification"),
+        "expected_head_sha": "1" * 40,
+        "tree_sha": "2" * 40,
+        "changed_paths": [scope["path"]],
+        "route": "hosted",
+        "confirmed_at": now - 40,
+        "expires_at": now - 10,
+    }
+    authorization = _seal(auth, owner.authorization_key, _AUTH_DOMAIN)
+    identities = {
+        "publisher_id": owner.publisher_id,
+        "author_id": owner.publisher_id,
+        "committer_id": owner.committer_id,
+        "coauthor_id": owner.coauthor_id,
+        "signature": "unsigned",
+        "dco": "absent",
+        "tree_sha": auth["tree_sha"],
+    }
+    pub = {
+        **{k: auth[k] for k in _RECEIPT_FIELDS},
+        **identities,
+        "schema": "sensei.autofix-publication/1",
+        "authorization_sha256": digest(authorization),
+        "qualification": qual_name,
+        "code_role": "implementation",
+        "commit_sha": "3" * 40,
+        "recorded_at": now - 35,
+    }
+    receipt = _seal(pub, owner.receipt_key, _RECEIPT_DOMAIN)
+    receipt["receipt_digest"] = digest(pub)
+
+    def observed(reason, **metadata):
+        return {"state": "observed", "reason": reason, **metadata}
+
+    repo_root = "https://github.com/" + auth["repository"]
+    pr_url = f"{repo_root}/pull/{auth['pull_request']}"
+    report = {
+        "schema": "reviewsensei.autofix-observation/1",
+        "qualification": qual_name,
+        "canary_qualified": False,
+        "authorized_effects": [],
+        "receipt_digest": receipt["receipt_digest"],
+        "source_kind": "issue_comment",
+        "source_id": auth["source_id"],
+        "confirmation_actor_id": auth["actor_id"],
+        "reader_id": 707,
+        "original_review_id": 61,
+        "proposal_digest": proposal,
+        "repository": auth["repository"],
+        "pull_request": auth["pull_request"],
+        "original_head": auth["expected_head_sha"],
+        "head": pub["commit_sha"],
+        "base": "4" * 40,
+        "state": "observed",
+        "reason": "independent_gates_observed",
+        "links": {
+            "pull_request": pr_url,
+            "commit": f"{repo_root}/commit/{pub['commit_sha']}",
+            "event_inventory": f"https://api.github.com/repos/{auth['repository']}/events",
+        },
+        "gates": {
+            "publication": observed("commit_verified", **identities),
+            "trigger": observed(
+                "push_verified",
+                push_id=51,
+                event_id="50",
+                pushed_at=datetime.fromtimestamp(now - 36, timezone.utc).isoformat(),
+            ),
+            "native_review": observed(
+                "approved", review_id=62, review_url=f"{pr_url}#pullrequestreview-62"
+            ),
+            "threads": observed(
+                "threads_resolved", open_count=0, total=0, inventory_sha256=digest({})
+            ),
+            "protections": observed("github_reports_clean"),
+            "review_workflow": observed(
+                "workflow_success",
+                run_id=55,
+                workflow_id=81,
+                suite_id=82,
+                run_url=f"{repo_root}/actions/runs/55",
+            ),
+            "app_check": observed(
+                "check_success",
+                check_id=56,
+                check_url=f"{repo_root}/runs/56",
+            ),
+            "owner": observed("approved", review_ids=[63]),
+            "code_owners": {"state": "not_required", "reason": "not_required"},
+            "last_push": {"state": "not_required", "reason": "not_required"},
+            "ci_0": observed(
+                "check_success",
+                name="required ci",
+                run_id=57,
+                check_id=58,
+                target="head",
+                workflow_id=83,
+                suite_id=84,
+                tested_sha=pub["commit_sha"],
+                run_url=f"{repo_root}/actions/runs/57",
+                check_url=f"{repo_root}/runs/58",
+            ),
+        },
+    }
+    qualification = {
+        "schema": "sensei.autofix-explicit-qualification/1",
+        "binding_sha256": digest(binding),
+        "live_qualified": live_qualified,
+        "observed_at": now - 20,
+        "authorization": authorization,
+        "receipt": receipt,
+        "observation": report,
+    }
+    opt = {
+        "schema": "sensei.autofix-owner-opt-in/1",
+        "binding_sha256": digest(binding),
+        "owner_id": 107,
+        "confirmed_at": now - 5,
+        "expires_at": expires_at,
+        "effects": ["propose", "publish"],
+        "accepted_design_sha256": digest(design),
+        "qualification_sha256": digest(qualification),
+    }
+    folder = box.root / "delegation"
+    folder.mkdir(mode=0o700)
+    for name, value in (
+        ("owner-opt-in.json", opt),
+        ("accepted-design.json", design),
+        ("explicit-qualification.json", qualification),
+    ):
+        private.create(folder / name, canonical(value))
+    private.create(folder / "delegation.key", key)
+    from review_sensei.autofix.installed import sha as sha256_hex
+
+    settings = {
+        "schema": "sensei.autofix-delegation-control/1",
+        "enabled": True,
+        "binding": binding,
+        "expires_at": expires_at,
+        "delegation_key_sha256": sha256_hex(key),
+        "owner_opt_in_sha256": digest(opt),
+        "accepted_design_sha256": digest(design),
+        "qualification_sha256": digest(qualification),
+    }
+    private.record(folder / "control.json", owner.proposal_key, settings)
+
+
+def test_operator_hosted_direct_requires_opt_in_and_live_qualification(
+    tmp_path, monkeypatch
+):
+    from test_autofix_apply import setup_operator_case
+
+    base = tmp_path.resolve()
+    box = setup_operator_case(base, monkeypatch, direct=True)
+
+    # Default (synthetic) handle_direct refuses operator enrollment without reading keys.
+    real_read = private.read
+
+    def guard_keys(path, **kwargs):
+        if path.parent == box.root / "publisher" and path.name.endswith(".key"):
+            pytest.fail("default handle_direct opened operator publisher key")
+        return real_read(path, **kwargs)
+
+    with monkeypatch.context() as guarded:
+        guarded.setattr(private, "read", guard_keys)
+        with pytest.raises(ReviewInputError, match="wrong_execution_environment"):
+            handle_direct(box.root, box.command)
+
+    # No delegation opt-in -> refused.
+    with pytest.raises(ReviewInputError, match="delegation_control_unavailable"):
+        handle_direct(box.root, box.command, expected_qualification="operator")
+    assert not box.calls and not box.ledger.calls
+
+    # Synthetic explicit-qualification evidence cannot qualify live operator delegation.
+    _install_operator_delegation(box, live_qualified=False)
+    with pytest.raises(ReviewInputError, match="delegation_control_unavailable"):
+        handle_direct(box.root, box.command, expected_qualification="operator")
+    assert not box.calls and not box.ledger.calls
+
+
+def test_operator_hosted_direct_succeeds_and_reconciles_under_same_lock(
+    tmp_path, monkeypatch, capsys
+):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from test_autofix_apply import _ready_operator, setup_operator_case
+    from test_v6_autofix_ingress import NoSecrets, hosted_event
+
+    base = tmp_path.resolve()
+    box = setup_operator_case(base, monkeypatch, direct=True)
+    _install_operator_delegation(box, live_qualified=True)
+
+    # First run via plan_hosted(fixture=False) prepares delegated preview and holds at ready.
+    _, env = hosted_event(
+        base,
+        repository=box.command.repository,
+        repository_id=box.command.repository_id,
+        pull_request=box.command.pull_request,
+        actor_login=box.command.actor_login,
+        actor_id=box.command.actor_id,
+        comment_id=box.command.comment_id,
+        created_at=box.command.created_at,
+        body=box.command.body,
+    )
+    monkeypatch.setattr(hosted, "os", SimpleNamespace(environ=NoSecrets(env)))
+    hosted.plan_hosted(box.root, fixture=False)
+    output = Path(env["GITHUB_OUTPUT"]).read_text()
+    assert "autofix_reason=publisher_not_ready" in output
+    assert not box.calls
+
+    # Extract proposal digest from retained publication folder.
+    proposal = parse_document(private.read(box.root / "publication/proposal.json"))
+    box.selected = box.observe[-1] = proposal["proposal_digest"]
+    box.observe[2] = str(box.root)
+    box.observe[4] = box.history.head
+    _ready_operator(box)
+
+    # Confirm once, then revoke delegation and verify read-only replay.
+    hosted.plan_hosted(box.root, fixture=False)
+    output = Path(env["GITHUB_OUTPUT"]).read_text()
+    assert (
+        "autofix_state=confirmed" in output
+        and "autofix_reason=fresh_gates_pending" in output
+    )
+    assert peer.COMMIT in Path(env["GITHUB_STEP_SUMMARY"]).read_text()
+    private.create(box.root / "delegation/disabled", b"")
+    replayed = handle_direct(box.root, box.command, expected_qualification="operator")
+    assert replayed.state == "confirmed" and replayed.commit_sha == peer.COMMIT
+    assert invoke(capsys, box.observe)["commit_sha"] == peer.COMMIT
+    assert box.calls == ["apply", "read", "read"]
+    assert box.ledger.effects == ["baseline", "propose", "verify"]

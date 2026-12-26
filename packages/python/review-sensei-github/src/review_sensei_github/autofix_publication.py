@@ -25,7 +25,7 @@ from .autofix_publisher_control import (
     DELEGATED_SCHEMA,
     load_publisher,
     publication_ready,
-    require_hosted_fixture,
+    require_hosted_controller,
 )
 
 _HISTORY_ERRORS = (OSError, ValueError, KeyError, TypeError, ReviewSenseiError)
@@ -252,7 +252,7 @@ def retained(
     ):
         return None
     if private.exists(root / "delegated.json"):
-        require_hosted_fixture(root)
+        require_hosted_controller(root)
     owner = load_publisher(root, read_only=True)
     attempt = _stored(root, owner)
     auth = attempt.authorization["body"]

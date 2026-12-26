@@ -156,22 +156,67 @@ def _installed(owner: _Registration, code: Document) -> None:
     )
 
 
-def require_hosted_fixture(root: Path) -> None:
-    """Reject other routes before opening keys, including on receipt replay."""
+_QUALIFICATION_PAIRS = {
+    "synthetic": "synthetic",
+    "operator": "live",
+}
+
+
+def require_hosted_controller(
+    root: Path, *, expected_qualification: str | None = None
+) -> str:
+    """Validate a hosted enrollment and matching publisher control before opening keys.
+
+    Returns the verified enrollment qualification ("synthetic" or "operator").
+    """
+    if (
+        expected_qualification is not None
+        and expected_qualification not in _QUALIFICATION_PAIRS
+    ):
+        refuse("wrong_execution_environment")
     try:
+        private.directory(root)
         inventory = parse_document(private.read(root / "enrollment.json"))
         folder = private.directory(root / "publisher")
         control = parse_document(private.read(folder / "control.json"))
+        qualification = inventory["qualification"]
         if (
-            inventory["qualification"] == control["qualification"] == "synthetic"
+            inventory["schema"] == "sensei.autofix-enrollment/1"
+            and control["schema"] == "sensei.autofix-publisher-control/1"
+            and qualification in _QUALIFICATION_PAIRS
+            and (
+                expected_qualification is None
+                or qualification == expected_qualification
+            )
+            and control["qualification"] == _QUALIFICATION_PAIRS[qualification]
             and inventory["grant"]["execution"] == control["route"] == "hosted"
-            and _hex(inventory["fixture_sha256"])
             and control["enrollment_sha256"] == digest(inventory)
+            and (
+                (
+                    qualification == "synthetic"
+                    and _hex(inventory["fixture_sha256"])
+                    and inventory["grant"]["authentication"] == "synthetic"
+                    and inventory["code"]["home"] is None
+                )
+                or (
+                    qualification == "operator"
+                    and inventory["fixture_sha256"] is None
+                    and inventory["grant"]["authentication"] != "synthetic"
+                    and type(inventory["code"]["home"]) is str
+                    and Path(inventory["code"]["home"]).is_absolute()
+                    and ".." not in Path(inventory["code"]["home"]).parts
+                )
+            )
         ):
-            return
+            return qualification
     except _ERRORS:
         pass
     refuse("wrong_execution_environment")
+
+
+def require_hosted_fixture(root: Path) -> None:
+    """Reject other routes before opening keys, including on receipt replay."""
+    require_hosted_controller(root, expected_qualification="synthetic")
 
 
 def _load(root: Path, *, read_only: bool, now: int) -> _Registration:

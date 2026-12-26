@@ -20,21 +20,36 @@ from .autofix_publication import Attempt, publish, retained
 from .autofix_publisher_control import (
     DELEGATED_SCHEMA,
     load_publisher,
-    require_hosted_fixture,
+    require_hosted_controller,
 )
 from .v6_autofix_ingress import HostedAutofixCommand, HostedAutofixResult
 
 
-def observe_attempt(attempt: Attempt, *, hosted_fixture: bool = False) -> Document:
+def observe_attempt(
+    attempt: Attempt,
+    *,
+    hosted_fixture: bool = False,
+    expected_qualification: str | None = None,
+) -> Document:
     """Reuse the authenticated role of a previous send, even after disablement."""
     schema = attempt.authorization["body"].get("schema")
     if schema not in (_AUTH, DELEGATED_SCHEMA):
         refuse("publisher_confirmation_mismatch")
-    hosted = hosted_fixture or schema == DELEGATED_SCHEMA
+    if hosted_fixture and expected_qualification not in (None, "synthetic"):
+        refuse("wrong_execution_environment")
+    target_qualification = "synthetic" if hosted_fixture else expected_qualification
+    hosted = (
+        hosted_fixture
+        or schema == DELEGATED_SCHEMA
+        or expected_qualification is not None
+    )
     if hosted:
-        require_hosted_fixture(attempt.root)
+        verified = require_hosted_controller(
+            attempt.root, expected_qualification=target_qualification
+        )
+        expected_pub_qual = "synthetic" if verified == "synthetic" else "live"
     owner = load_publisher(attempt.root, read_only=True)
-    if hosted and (owner.route != "hosted" or owner.qualification != "synthetic"):
+    if hosted and (owner.route != "hosted" or owner.qualification != expected_pub_qual):
         refuse("wrong_execution_environment")
     if schema == DELEGATED_SCHEMA:
         try:
@@ -69,6 +84,7 @@ def apply_locked(
     push: bool,
     event: HostedAutofixCommand | None = None,
     reconcile: bool = False,
+    expected_qualification: str | None = None,
 ) -> Document:
     """Both installed CLI and trusted handler hold the enrollment lock."""
     if (
@@ -81,8 +97,12 @@ def apply_locked(
         or (reconcile and (event is not None or push))
     ):
         refuse("invalid_command")
+    verified_qualification: str | None = None
     if event is not None:
-        require_hosted_fixture(root)
+        # Default direct hosted event callers to synthetic (least privilege).
+        verified_qualification = require_hosted_controller(
+            root, expected_qualification=expected_qualification or "synthetic"
+        )
     trigger = (
         digest(asdict(event))
         if event
@@ -92,7 +112,15 @@ def apply_locked(
         root, expected=expected, head=head, trigger=None if reconcile else trigger
     )
     if prior and (prior.dispatched() or reconcile):
-        return observe_attempt(prior, hosted_fixture=event is not None)
+        return observe_attempt(
+            prior,
+            hosted_fixture=(
+                event is not None and verified_qualification == "synthetic"
+            ),
+            expected_qualification=(
+                verified_qualification if event is not None else expected_qualification
+            ),
+        )
     if reconcile:
         refuse("publisher_history_missing")
     if private.exists(root / "delegated.json"):
@@ -104,10 +132,16 @@ def apply_locked(
         refuse("disabled")
     if head is not None and head != s.head_sha:
         refuse("wrong_subject")
-    if event and (not en.synthetic or en.grant.execution != "hosted"):
+    if event and (
+        en.grant.execution != "hosted" or en.qualification != verified_qualification
+    ):
         refuse("wrong_execution_environment")
     owner = load_publisher(root)
-    if event and (owner.route != "hosted" or owner.qualification != "synthetic"):
+    if event and (
+        owner.route != "hosted"
+        or owner.qualification
+        != ("synthetic" if verified_qualification == "synthetic" else "live")
+    ):
         refuse("wrong_execution_environment")
     source = source_for(en, event, "apply") if event else None
     session = (
@@ -281,11 +315,21 @@ def publication_view(report: Document, *, expected: str, head: str) -> Document:
     return view
 
 
-def handle_apply(root: Path, command: HostedAutofixCommand) -> HostedAutofixResult:
+def handle_apply(
+    root: Path,
+    command: HostedAutofixCommand,
+    *,
+    expected_qualification: str = "synthetic",
+) -> HostedAutofixResult:
     with private.exclusive(root):
         return publication_summary(
             apply_locked(
-                root, expected=command.identifier, head=None, event=command, push=True
+                root,
+                expected=command.identifier,
+                head=None,
+                event=command,
+                push=True,
+                expected_qualification=expected_qualification,
             ),
             expected=command.identifier,
         )

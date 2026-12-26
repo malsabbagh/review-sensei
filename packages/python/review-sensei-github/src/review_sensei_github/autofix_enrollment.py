@@ -129,6 +129,10 @@ class Enrollment:
     def synthetic(self) -> bool:
         return self.fixture_sha256 is not None
 
+    @property
+    def qualification(self) -> str:
+        return "synthetic" if self.synthetic else "operator"
+
     def reader(self, *, confirmation_id: int | None = None) -> GitHubReader:
         if self.fixture_sha256 is not None:
             raw = private.read(self.root / "github-fixture.json")
