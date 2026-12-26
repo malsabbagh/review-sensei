@@ -585,8 +585,11 @@ def _extract_authorizations_and_findings(
         thread_str = str(thread_id) if thread_id is not None else None
         finding_fp = str(row.get("fingerprint") or "unknown")
         matched_auth = dispositions_by_instance.get(inst_id)
-        if matched_auth is not None and (
-            not matched_auth["fingerprint"] or matched_auth["fingerprint"] == finding_fp
+        if (
+            matched_auth is not None
+            and isinstance(matched_auth.get("fingerprint"), str)
+            and matched_auth["fingerprint"]
+            and matched_auth["fingerprint"] == finding_fp
         ):
             status = "disposed"
             disposition: str | None = matched_auth["action"]
@@ -1356,12 +1359,22 @@ def project_v6_pilot_outcome(
     )
     out_dict = outcome.to_dict()
     status = str(out_dict.get("status") or "unknown")
-    if status == "completed":
+    raw_effect_id = out_dict.get("github_effect_id")
+    has_confirmed_effect = (type(raw_effect_id) is int and raw_effect_id > 0) or (
+        isinstance(raw_effect_id, str) and bool(raw_effect_id.strip())
+    )
+    if status == "completed" and has_confirmed_effect:
         ack_state = "acknowledged"
         effect_cert = "confirmed"
         exec_state = "completed"
         next_action = "replay"
         writer_elig = "inspect_only"
+    elif status == "completed":
+        ack_state = "unknown"
+        effect_cert = "unknown"
+        exec_state = "unknown"
+        next_action = "hold"
+        writer_elig = "held_requires_reconcile"
     elif status in {"paused", "throttled"}:
         ack_state = "intent_committed"
         effect_cert = "pending"

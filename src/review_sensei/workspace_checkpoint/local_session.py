@@ -60,7 +60,8 @@ def _ledger_file_stat(path: Path) -> tuple[str, int | None, int | None]:
         st = os.lstat(path)
         raw = path.read_bytes()
         return sha256_hex(raw), int(st.st_ino), int(st.st_dev)
-    return sha256_hex(str(path).encode("utf-8")), None, None
+    # Distinct sentinel (never a path hash) when no ledger file exists on disk.
+    return "0" * 64, None, None
 
 
 def _extract_local_finding_instances(
@@ -236,6 +237,7 @@ def project_local_session_run(
         "base_sha": base_sha,
         "head_sha": head_sha,
         "transaction_head_sha": tx_head,
+        "ledger_file_present": inode is not None,
         "generation": generation,
         "completed_initial_reviews": completed_initial,
         "completed_verification_rounds": completed_verify,
@@ -547,10 +549,20 @@ def reconcile_local_session_workspace(
             if not cfile.name.endswith(".checkpoint.json"):
                 continue
             try:
-                validate_checkpoint(
+                ckpt = validate_checkpoint(
                     _load_json_no_symlink(cfile),
                     run_dir=rdir,
                     verify_bytes=True,
+                )
+                _require(
+                    ckpt["run_namespace"] == ns,
+                    "run_namespace_collision",
+                    "Checkpoint run_namespace does not match reconciled run.",
+                )
+                _require(
+                    ckpt["subject_ref"] == manifest["subject_ref"],
+                    "invalid_workspace_contract",
+                    "Checkpoint subject_ref does not match run manifest.",
                 )
             except WorkspaceContractError as exc:
                 return {
@@ -563,6 +575,30 @@ def reconcile_local_session_workspace(
                     "duplicate_provider_calls": 0,
                     "reason": exc.code,
                 }
+
+    tx_head = record.transaction.head_sha if record.transaction is not None else None
+    if tx_head is not None and tx_head != target_head_sha:
+        return {
+            "run_namespace": ns,
+            "native_operation_id": record.last_committed_reservation_id,
+            "acknowledgment_state": "superseded",
+            "effect_certainty": "confirmed",
+            "next_safe_action": "inspect",
+            "authoritative_approval": False,
+            "duplicate_provider_calls": 0,
+            "reason": "transaction_head_mismatch_old_artifacts_inspect_only",
+        }
+    if record.last_committed_reservation_id is not None and tx_head is None:
+        return {
+            "run_namespace": ns,
+            "native_operation_id": record.last_committed_reservation_id,
+            "acknowledgment_state": "unknown",
+            "effect_certainty": "unknown",
+            "next_safe_action": "hold",
+            "authoritative_approval": False,
+            "duplicate_provider_calls": 0,
+            "reason": "committed_reservation_missing_transaction_head",
+        }
 
     if record.last_committed_reservation_id is not None:
         return {
@@ -814,14 +850,35 @@ def verify_read_only_export(bundle_root: str | Path) -> dict[str, Any]:
             "readonly_copy_cannot_write",
             "Portable read-only export must not claim eligible_native_owner.",
         )
-        # Refuse live SQLite WAL/SHM/journal sidecars inside portable exports.
+        # Refuse live SQLite WAL/SHM/journal sidecars and assert read-only metadata on every checkpoint.
         ckpt_dir = rdir / "checkpoints"
         if ckpt_dir.exists() and not ckpt_dir.is_symlink() and ckpt_dir.is_dir():
-            for entry in ckpt_dir.iterdir():
+            for entry in sorted(ckpt_dir.iterdir(), key=lambda p: p.name):
                 if entry.name.endswith(("-wal", "-shm", "-journal")):
                     raise WorkspaceContractError(
                         "unsafe_workspace_path",
                         f"Portable export contains live SQLite sidecar: {entry.name}.",
+                    )
+                if entry.name.endswith(".checkpoint.json"):
+                    ckpt = validate_checkpoint(
+                        _load_json_no_symlink(entry),
+                        run_dir=rdir,
+                        verify_bytes=True,
+                    )
+                    _require(
+                        ckpt["authority_mode"] == "read_only_replica",
+                        "readonly_copy_cannot_write",
+                        "Portable export checkpoint must have authority_mode='read_only_replica'.",
+                    )
+                    _require(
+                        ckpt["writer_eligibility"] != "eligible_native_owner",
+                        "readonly_copy_cannot_write",
+                        "Portable export checkpoint must not claim eligible_native_owner.",
+                    )
+                    _require(
+                        ckpt["next_safe_action"] != "resume",
+                        "readonly_copy_cannot_write",
+                        "Portable export checkpoint must not declare next_safe_action='resume'.",
                     )
         verified_runs.append(rdir.name)
     return {

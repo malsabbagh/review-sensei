@@ -807,6 +807,113 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
                 mismatch["export_payload"]["finding_instances"][0]["status"], "open"
             )
 
+            # RS-69E55B: disposition with empty/omitted fingerprint must NOT dispose finding.
+            empty_fp = project_v6_pr_ledger(
+                base / "ws-rs-69e55b",
+                repository=REPO,
+                pull_request=PR_NUM,
+                operation_id=OP_ID,
+                projected_head_sha=HEAD_1,
+                policy_digest=POLICY_SHA,
+                ledger_records=[
+                    _owner(),
+                    UnresolvedResultRecord(
+                        record_id="res-69",
+                        operation_id=OP_ID,
+                        pr_head_sha=HEAD_1,
+                        payload_sha256=PAYLOAD_SHA,
+                        findings_payload=(
+                            {
+                                "finding_instance_id": "inst-69",
+                                "fingerprint": fp_finding,
+                                "path": "app.py",
+                                "line": 12,
+                                "thread_id": "PRRT_69",
+                            },
+                        ),
+                        required_evidence_digests=(),
+                    ),
+                ],
+                recorded_at=NOW_ISO,
+            )
+            # Directly verify _extract_authorizations_and_findings fails closed on empty fingerprint.
+            from review_sensei_github.v6_workspace_projection import (
+                _extract_authorizations_and_findings,
+            )
+
+            empty_state = MaintainerStateRecord(
+                record_id="ms-69",
+                operation_id=OP_ID,
+                pr_head_sha=HEAD_1,
+                dispositions=(
+                    {
+                        "fingerprint": "0" * 16,
+                        "finding_reference": "inst-69",
+                        "action": "dismiss",
+                        "reason": "mismatched fp",
+                        "actor": "maintainer",
+                        "head_sha": HEAD_1,
+                        "policy_digest": POLICY_SHA,
+                        "recorded_at": NOW_ISO,
+                    },
+                ),
+            )
+            object.__setattr__(
+                empty_state,
+                "dispositions",
+                (
+                    {
+                        **dict(empty_state.dispositions[0]),
+                        "fingerprint": "",
+                    },
+                ),
+            )
+            f_rows, _ = _extract_authorizations_and_findings(
+                [
+                    UnresolvedResultRecord(
+                        record_id="res-69b",
+                        operation_id=OP_ID,
+                        pr_head_sha=HEAD_1,
+                        payload_sha256=PAYLOAD_SHA,
+                        findings_payload=(
+                            {
+                                "finding_instance_id": "inst-69",
+                                "fingerprint": fp_finding,
+                                "path": "app.py",
+                                "line": 12,
+                                "thread_id": "PRRT_69",
+                            },
+                        ),
+                        required_evidence_digests=(),
+                    ),
+                    empty_state,
+                ],
+                operation_id=OP_ID,
+                current_head_sha=HEAD_1,
+                current_policy_digest=POLICY_SHA,
+                resolved_thread_ids=(),
+            )
+            self.assertEqual(f_rows[0]["status"], "open")
+            self.assertEqual(
+                empty_fp["export_payload"]["finding_instances"][0]["status"], "open"
+            )
+
+            # RS-9BBBA7: completed pilot outcome without confirmed github_effect_id holds.
+            unconfirmed_out = project_v6_pilot_outcome(
+                base / "ws-rs-9bbba7",
+                repository=REPO,
+                pull_request=PR_NUM,
+                operation_id=OP_ID,
+                head_sha=HEAD_1,
+                base_sha=BASE_SHA,
+                outcome=V6PilotRunOutcome(status="completed"),
+                recorded_at=NOW_ISO,
+            )
+            self.assertEqual(
+                unconfirmed_out["checkpoint"]["acknowledgment_state"], "unknown"
+            )
+            self.assertEqual(unconfirmed_out["checkpoint"]["next_safe_action"], "hold")
+
             # Finding 7: projection error must not fail an already-completed authoritative outcome.
             receipt = CompletionReceiptRecord(
                 record_id="rcpt-f7",

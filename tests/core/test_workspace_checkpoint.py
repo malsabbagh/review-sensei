@@ -341,6 +341,32 @@ class WorkspaceCheckpointTests(unittest.TestCase):
             self.assertEqual(rec["next_safe_action"], "hold")
             self.assertEqual(rec["duplicate_provider_calls"], 0)
 
+            # RS-8EFCA5: committed reservation without transaction head must hold.
+            no_tx_root = base / "ledger-no-tx"
+            no_tx_ledger, no_tx_id, _ = _seed_local_ledger(
+                no_tx_root, commit_transaction=False
+            )
+            no_tx_proj = project_local_session_run(
+                base / "ws-no-tx",
+                ledger=no_tx_ledger,
+                identity=no_tx_id,
+                base_sha=BASE_SHA,
+                head_sha=HEAD_A,
+                recorded_at=NOW_ISO,
+            )
+            no_tx_rec = reconcile_local_session_workspace(
+                base / "ws-no-tx",
+                run_namespace=no_tx_proj["run_namespace"],
+                ledger=no_tx_ledger,
+                identity=no_tx_id,
+                target_head_sha=HEAD_A,
+                target_base_sha=BASE_SHA,
+            )
+            self.assertEqual(no_tx_rec["next_safe_action"], "hold")
+            self.assertEqual(
+                no_tx_rec["reason"], "committed_reservation_missing_transaction_head"
+            )
+
     def test_causal_timeline_rebuild_and_missing_peers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -463,6 +489,34 @@ class WorkspaceCheckpointTests(unittest.TestCase):
             self.assertEqual(info["last_seen_age_seconds"], 300.0)
             self.assertFalse(info["authoritative_approval"])
             self.assertEqual(info["next_safe_action"], "hold")
+
+            # RS-CAAA0E: tampered checkpoint authority inside portable export must fail closed.
+            bundle_ckpt = (
+                run_directory(bundle_dir, PRODUCT_NAME, proj["run_namespace"])
+                / "checkpoints"
+            )
+            first_ckpt = next(bundle_ckpt.glob("*.checkpoint.json"))
+            tampered = json.loads(first_ckpt.read_text(encoding="utf-8"))
+            tampered["authority_mode"] = "native_authoritative"
+            tampered["writer_eligibility"] = "eligible_native_owner"
+            first_ckpt.write_text(json.dumps(tampered), encoding="utf-8")
+            with self.assertRaises(WorkspaceContractError) as exc_ro:
+                verify_read_only_export(bundle_dir)
+            self.assertEqual(exc_ro.exception.code, "readonly_copy_cannot_write")
+
+            # RS-E9A48D: missing local ledger uses all-zero sentinel identity_sha256.
+            missing_proj = project_local_session_run(
+                base / "ws-missing-ledger",
+                ledger=LocalSessionLedger(base / "nonexistent-ledger"),
+                identity=SessionIdentity(repository="acme/missing", pull_request=99),
+                base_sha=BASE_SHA,
+                head_sha=HEAD_A,
+                recorded_at=NOW_ISO,
+            )
+            self.assertEqual(
+                missing_proj["manifest"]["native_store"]["identity_sha256"], "0" * 64
+            )
+            self.assertEqual(missing_proj["checkpoint"]["next_safe_action"], "inspect")
 
     def test_workspace_cli_capabilities_and_resolve(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
