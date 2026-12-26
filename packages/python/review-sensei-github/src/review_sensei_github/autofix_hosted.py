@@ -265,18 +265,25 @@ def handle(
         return HostedAutofixResult("held", reason="ownership_uncertain")
 
 
-def _matches_hosted_qualification(root: Path, expected: str) -> bool:
+def _enrolled_hosted_qualification(root: Path) -> str | None:
+    """Return enrolled hosted qualification, None if absent, or "" if ineligible."""
     try:
+        path = root / "enrollment.json"
+        if not private.exists(path):
+            return None
         private.directory(root)
-        inventory = parse_document(private.read(root / "enrollment.json"))
-        return (
+        inventory = parse_document(private.read(path))
+        qualification = inventory.get("qualification")
+        if (
             inventory.get("schema") == "sensei.autofix-enrollment/1"
-            and inventory.get("qualification") == expected
+            and qualification in ("synthetic", "operator")
             and type(inventory.get("grant")) is dict
             and inventory["grant"].get("execution") == "hosted"
-        )
+        ):
+            return str(qualification)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, ReviewInputError):
-        return False
+        pass
+    return ""
 
 
 def plan_hosted(root: Path, *, fixture: bool | None = None) -> None:
@@ -285,28 +292,30 @@ def plan_hosted(root: Path, *, fixture: bool | None = None) -> None:
     if type(fixture) is not bool:
         refuse("host_unqualified")
     expected_qualification = "synthetic" if fixture else "operator"
+    enrolled = _enrolled_hosted_qualification(root)
     # Route a single snapshot with zero fallback to ordinary review planning.
     # Enforce exact qualification matching between CLI mode and enrollment.
-    if not _matches_hosted_qualification(root, expected_qualification):
+    if enrolled != expected_qualification:
         if not fixture:
             refuse("host_unqualified")
-        env = os.environ
-        if not env.get("GITHUB_EVENT_PATH") or not env.get("GITHUB_OUTPUT"):
-            refuse("invalid_command")
-        payload = read_event_payload(Path(env["GITHUB_EVENT_PATH"]))
+        if enrolled is not None:
+            env = os.environ
+            if not env.get("GITHUB_EVENT_PATH") or not env.get("GITHUB_OUTPUT"):
+                refuse("invalid_command")
+            payload = read_event_payload(Path(env["GITHUB_EVENT_PATH"]))
 
-        def _refuse_mode(_command: HostedAutofixCommand) -> HostedAutofixResult:
-            return HostedAutofixResult("refused", reason="route_unavailable")
+            def _refuse_mode(_command: HostedAutofixCommand) -> HostedAutofixResult:
+                return HostedAutofixResult("refused", reason="route_unavailable")
 
-        if not route_autofix(
-            payload,
-            env,
-            propose=_refuse_mode,
-            apply=_refuse_mode,
-            direct=_refuse_mode,
-        ):
-            refuse("invalid_command")
-        return
+            if not route_autofix(
+                payload,
+                env,
+                propose=_refuse_mode,
+                apply=_refuse_mode,
+                direct=_refuse_mode,
+            ):
+                refuse("invalid_command")
+            return
     from .autofix_apply import handle_apply
     from .autofix_direct import handle_direct
 
