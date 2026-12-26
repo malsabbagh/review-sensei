@@ -18,6 +18,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Mapping, Sequence
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -74,6 +75,19 @@ PROJECTION_SQLITE_FILENAME = "projection.sqlite"
 PROJECTION_SCHEMA_VERSION = "review.v6.projection-sqlite/1.0"
 PROJECTION_EXPORT_SCHEMA = "review.v6.receipt-projection-export/1.0"
 AUTHORITY_NON_AUTHORITATIVE = "non_authoritative_projection"
+
+
+@dataclass(frozen=True)
+class NativeApprovalReadback:
+    """A fresh reconciled observation bound to the exact PR and native effects."""
+
+    repository: str
+    pull_request: int
+    operation_id: str
+    head_sha: str
+    github_effect_id: int
+    approval_review_id: int
+    check_run_id: int
 
 
 class V6LocalProjectionIndex:
@@ -521,6 +535,7 @@ def _extract_authorizations_and_findings(
     *,
     operation_id: str,
     current_head_sha: str,
+    projected_head_sha: str,
     current_policy_digest: str | None,
     resolved_thread_ids: Sequence[str],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -537,6 +552,14 @@ def _extract_authorizations_and_findings(
             disp_policy = disp.get("policy_digest")
             disp_ref = disp.get("finding_reference") or disp.get("finding_instance_id")
             fp = str(disp.get("fingerprint") or "")
+            # A native short label is for display. Decisions are keyed by
+            # the entire instance digest, never a shared prefix.
+            if (
+                isinstance(disp_ref, str)
+                and disp_ref.startswith("RS-")
+                and len(fp) == 64
+            ):
+                disp_ref = fp
             head_matches = disp_head == current_head_sha
             policy_matches = current_policy_digest is None or (
                 isinstance(disp_policy, str) and disp_policy == current_policy_digest
@@ -561,15 +584,41 @@ def _extract_authorizations_and_findings(
 
     resolved_set = {str(tid) for tid in resolved_thread_ids}
     raw_findings: list[tuple[str, str, Mapping[str, Any]]] = []
-    for rec in records:
-        if rec.operation_id != operation_id:
-            continue
-        if isinstance(rec, UnresolvedResultRecord):
-            for item in rec.findings_payload:
-                raw_findings.append((rec.operation_id, rec.pr_head_sha, item))
-        elif isinstance(rec, BatchOutputRecord):
-            for item in rec.findings:
-                raw_findings.append((rec.operation_id, current_head_sha, item))
+    scoped = [rec for rec in records if rec.operation_id == operation_id]
+    # The published envelope is one result containing findings, not itself
+    # a finding. Use the same instance keys and carried rows as commands.
+    if any(
+        "_v6_review_envelope" in item
+        for rec in scoped
+        if isinstance(rec, UnresolvedResultRecord)
+        for item in rec.findings_payload
+    ):
+        from .v6_maintainer_commands import _collect_ledger_snapshot
+
+        snapshot = _collect_ledger_snapshot(
+            [(i, None, r) for i, r in enumerate(scoped)], head_sha=projected_head_sha
+        )
+        for finding in snapshot.findings_on_head:
+            raw_findings.append(
+                (
+                    operation_id,
+                    finding.head_sha,
+                    {
+                        "finding_instance_id": finding.target.instance,
+                        "fingerprint": finding.target.instance,
+                        "path": finding.path,
+                        "line": finding.line,
+                    },
+                )
+            )
+    else:
+        for rec in scoped:
+            if isinstance(rec, UnresolvedResultRecord):
+                for item in rec.findings_payload:
+                    raw_findings.append((rec.operation_id, rec.pr_head_sha, item))
+            elif isinstance(rec, BatchOutputRecord):
+                for item in rec.findings:
+                    raw_findings.append((rec.operation_id, projected_head_sha, item))
 
     seen_ids: set[str] = set()
     findings: list[dict[str, Any]] = []
@@ -831,6 +880,7 @@ def project_v6_pr_ledger(
     check_run_id: int | None = None,
     check_conclusion: str | None = None,
     approval_review_id: int | None = None,
+    native_approval: NativeApprovalReadback | None = None,
     resolved_thread_ids: Sequence[str] = (),
     has_active_writer_conflict: bool = False,
     missing_pr_evidence: Sequence[str] = (),
@@ -873,6 +923,7 @@ def project_v6_pr_ledger(
         ledger_records,
         operation_id=operation_id,
         current_head_sha=effective_head,
+        projected_head_sha=projected_head_sha,
         current_policy_digest=policy_digest,
         resolved_thread_ids=resolved_thread_ids,
     )
@@ -955,7 +1006,28 @@ def project_v6_pr_ledger(
         "reconciled_after_lost_write": lane["reconciled_after_lost_write"],
         # Receipts and effect IDs record delivery. They do not observe the
         # current native App verdict and check, even for an approval write.
-        "current_approval_valid": False,
+        "current_approval_valid": (
+            native_approval is not None
+            and current_head_sha == projected_head_sha
+            and lane["acknowledgment_state"] == "acknowledged"
+            and check_conclusion == "success"
+            and type(approval_review_id) is int
+            and approval_review_id > 0
+            and type(check_run_id) is int
+            and check_run_id > 0
+            and type(lane["github_effect_id"]) is int
+            and lane["github_effect_id"] > 0
+            and native_approval
+            == NativeApprovalReadback(
+                repository,
+                pull_request,
+                operation_id,
+                projected_head_sha,
+                lane["github_effect_id"],
+                approval_review_id,
+                check_run_id,
+            )
+        ),
         "acknowledgment_state": lane["acknowledgment_state"],
         "effect_certainty": lane["effect_certainty"],
         "next_safe_action": lane["next_safe_action"],
@@ -1235,6 +1307,7 @@ def reconstruct_v6_workspace_from_pr_evidence(
     check_run_id: int | None = None,
     check_conclusion: str | None = None,
     approval_review_id: int | None = None,
+    native_approval: NativeApprovalReadback | None = None,
     resolved_thread_ids: Sequence[str] = (),
     has_active_writer_conflict: bool = False,
     missing_pr_evidence: Sequence[str] = (),
@@ -1263,6 +1336,7 @@ def reconstruct_v6_workspace_from_pr_evidence(
         check_run_id=check_run_id,
         check_conclusion=check_conclusion,
         approval_review_id=approval_review_id,
+        native_approval=native_approval,
         resolved_thread_ids=resolved_thread_ids,
         has_active_writer_conflict=has_active_writer_conflict,
         missing_pr_evidence=missing_pr_evidence,

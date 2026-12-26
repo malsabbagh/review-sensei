@@ -743,6 +743,7 @@ def run_installed(
     event_action: str | None = None,
     fault: dict[str, str] | None = None,
     issue_comment: dict[str, int | str] | None = None,
+    workspace: Path | None = None,
 ) -> dict:
     """Execute a planner and a runner process; keep the synthetic PR and coordinator between jobs.
 
@@ -861,6 +862,8 @@ def run_installed(
             "EFFECT_KIND": "pr_review_publish",
             "OPERATION_ID": "",
         }
+        if workspace is not None:
+            env["SENSEI_DIR"] = str(workspace.absolute())
         subprocess.run(
             [env["FIXTURE_PYTHON"], "-I", env["FIXTURE_DRIVER"], str(request), "plan"],
             cwd=repo,

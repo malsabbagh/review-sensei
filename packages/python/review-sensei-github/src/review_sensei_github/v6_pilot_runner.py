@@ -911,6 +911,7 @@ class V6PilotRunner:
         self.sleeper = sleeper
         self.broker_fence_verifier = broker_fence_verifier
         self.is_ghec = is_ghec
+        self.workspace_reader: DualCredentialGitHubClient | None = None
 
     def _complete_reconcile_with_cursor_resume(
         self,
@@ -3218,6 +3219,14 @@ class V6PilotRunner:
                 is_ghec=self.is_ghec,
             )
             post_delivery_client = dual_client
+            if config.sensei_dir is not None or "SENSEI_DIR" in os.environ:
+                # Reuse this run's workflow read budget without retaining its App transport.
+                self.workspace_reader = DualCredentialGitHubClient(
+                    workflow_token_transport=self.workflow_token_transport,
+                    broker_app_transport=_FailClosedReadOnlyAppTransport(),
+                    workflow_quota=dual_client.workflow_quota,
+                    is_ghec=self.is_ghec,
+                )
             fence_verifier = (
                 self.broker_fence_verifier
                 if self.broker_fence_verifier is not None
@@ -4513,6 +4522,22 @@ def run_v6_pilot(
         )
         if resolved_ws["configured"] and resolved_ws["root"] is not None:
             try:
+                if (
+                    runner.workspace_reader is not None
+                    and config.effect_kind == "pr_review_publish"
+                    and outcome.lease_released
+                    and outcome.slot_key is not None
+                ):
+                    from .v6_workspace_readback import rebuild_after_v6_review
+
+                    rebuild_after_v6_review(
+                        resolved_ws["root"],
+                        config=config,
+                        outcome=outcome,
+                        client=runner.workspace_reader,
+                        coordinator=coordinator,
+                    )
+                    return outcome
                 project_v6_pilot_outcome(
                     resolved_ws["root"],
                     repository=f"{config.owner}/{config.repo}",

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import signal
+import tempfile
+from pathlib import Path
 
 from review_sensei_github.v6_recovery_ledger import (
     BatchDispatchRecord,
@@ -42,6 +45,8 @@ ACQUIRE = "/github/v6/lease/acquire"
 class InstalledColdRecovery(InstalledPRCase):
     """Keep only synthetic GitHub and coordinator state between killed runner jobs."""
 
+    check_workspace = False
+
     def setUp(self):
         if not hasattr(signal, "SIGKILL"):
             self.skipTest("requires a POSIX runner for real process interruption")
@@ -59,19 +64,24 @@ class InstalledColdRecovery(InstalledPRCase):
 
     def job(self, head, *, label, scenario=None, fault=None):
         self.run_number += 1
-        result = run_installed(
-            launcher=self.launcher,
-            repo=self.repo,
-            state_dir=self.state,
-            head=head,
-            base=self.base,
-            run_id=self.run_number,
-            scenario=scenario or {},
-            workflow_sha=self.workflow_sha,
-            candidate_archives=self.candidate_archives,
-            event_action="synchronize",
-            fault=fault,
-        )
+        with tempfile.TemporaryDirectory() as scratch:
+            workspace = Path(scratch) / "projection" if self.check_workspace else None
+            result = run_installed(
+                launcher=self.launcher,
+                repo=self.repo,
+                state_dir=self.state,
+                head=head,
+                base=self.base,
+                run_id=self.run_number,
+                scenario=scenario or {},
+                workflow_sha=self.workflow_sha,
+                candidate_archives=self.candidate_archives,
+                event_action="synchronize",
+                fault=fault,
+                workspace=workspace,
+            )
+            if workspace is not None:
+                self.check_projection(result, workspace, head)
         self.assertEqual(result["plan"]["artifacts"], "none")
         scope = result["coordinator"]
         self.evidence.append(
@@ -92,6 +102,58 @@ class InstalledColdRecovery(InstalledPRCase):
             }
         )
         return result
+
+    def check_projection(self, result, workspace, head):
+        from review_sensei_github.v6_workspace_projection import (
+            V6LocalProjectionIndex,
+            inspect_v6_workspace_offline,
+        )
+
+        outcome = result["outcome"]
+        if result["interrupted"]:
+            self.assertIsNone(outcome)
+            self.assertFalse(list(workspace.rglob("projection.sqlite")))
+            return
+        (blob,) = workspace.glob("review-sensei/v1/runs/*/artifacts/sha256/*")
+        data = json.loads(blob.read_bytes())
+        self.assertFalse(data["local_projection_authoritative"])
+        if outcome["status"] != "completed":
+            self.assertFalse(data.get("current_approval_valid"))
+            return
+        (index,) = workspace.rglob("projection.sqlite")
+        snap = V6LocalProjectionIndex(index, read_only=True).snapshot()
+        self.assertEqual(snap["meta"]["writer_authority"], "false")
+        self.assertTrue(snap["batches"])
+        self.assertEqual(data["projected_head_sha"], head)
+        self.assertEqual(data["effect_certainty"], "confirmed")
+        (review,) = [
+            r for r in result["pr"]["reviews"] if r["id"] == data["github_effect_id"]
+        ]
+        self.assertEqual(review["commit_id"], head)
+        self.assertIn(review["state"], ("COMMENTED", "CHANGES_REQUESTED"))
+        (check,) = [
+            r for r in result["pr"]["check_runs"] if r["id"] == data["check_run_id"]
+        ]
+        self.assertEqual(check["head_sha"], head)
+        self.assertEqual(check["conclusion"], data["check_conclusion"])
+        self.assertEqual(data["check_conclusion"], outcome["check_conclusion"])
+        self.assertEqual(
+            data["current_approval_valid"], outcome["check_conclusion"] == "success"
+        )
+        if data["current_approval_valid"]:
+            (approval,) = [
+                r
+                for r in result["pr"]["reviews"]
+                if r["id"] == data["approval_review_id"]
+            ]
+            self.assertEqual(
+                (approval["commit_id"], approval["state"]), (head, "APPROVED")
+            )
+        else:
+            self.assertTrue(data["finding_instances"])
+        offline = inspect_v6_workspace_offline(workspace, index.parents[1].name)
+        self.assertFalse(offline["authoritative_approval"])
+        self.assertEqual(offline["next_safe_action"], "hold")
 
     @staticmethod
     def durable(pr):

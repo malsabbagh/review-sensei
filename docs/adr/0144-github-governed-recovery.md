@@ -150,3 +150,23 @@ Rollout keeps `PUBLIC_WORKFLOW_TAG` pinned to `v5` on `caller-requests-v2` until
 2. **Phase 1 (Dual-Credential Transport & Classifiers):** Track independent quotas and verify REST `403`/`429` plus GraphQL HTTP `200` `RATE_LIMITED` throttling separate from `403` permission failures.
 3. **Phase 2–3 (Writer Fencing, Stability Pagination & Reconciliation):** Enforce exclusive writer fencing, immutable intents/receipts, stability-verified pagination with rescan+dedup, cross-restart loop guards, write-response-as-readback, and reconcile-before-retry.
 4. **Phase 4 (Release Gate):** Require green end-to-end tests covering >512-call recovery, mid-recovery comment deletion, loop-guard halting, throttling on both credentials, stale-writer rejection, lost-write reconciliation, missing-evidence holds, and artifact-free restarts before unpinning `v5`.
+
+## Amendment proposed 2026-12-26 · hosted workspace observation
+
+ReviewSensei maintainers are reviewing [#867](https://github.com/malsabbagh/review-sensei/issues/867).
+A job summary cannot reconstruct batch identities after the worker disappears,
+and an acknowledgment alone cannot establish approval. For an opted-in review
+job, read the authenticated ledger and PR-scoped native surfaces after lease
+release. Compare the PR subject and idle coordinator generation around the
+read. Use existing receipt identities and command finding keys. The observer
+has a workflow reader and no App writer. Its output is disposable.
+
+The extra GitHub reads consume the existing workflow read budget. Reusing
+cached IDs would cost less but could miss a dismissal or a failed check.
+A failed observation leaves the native outcome unchanged. Disable workspace
+opt-in to roll back these reads. No migration or deployment is required to
+stop projecting. The CLI integration tests cover current and changed verdicts.
+Use the installed candidate harness with `--check-contract ledger`,
+`--cold-write-recovery-only --check-workspace` and exact source and wheel
+digests to check fresh processes against simulated PR and coordinator state.
+A sanctioned disposable hosted exercise remains a separate qualification.

@@ -147,7 +147,14 @@ def main(argv=None):
         type=Path,
         help="New destination for local synthetic Git and native observations; valid only with --reassessment-edges-only",
     )
+    parser.add_argument(
+        "--check-workspace",
+        action="store_true",
+        help="Observe each cold job in a new disposable workspace (#867).",
+    )
     args = parser.parse_args(argv)
+    if args.check_workspace and args.scope != "cold-write-recovery-only":
+        parser.error("--check-workspace requires --cold-write-recovery-only")
     if args.scope and args.check_contract != "ledger":
         parser.error(f"--{args.scope} requires --check-contract ledger")
     if args.edge_proof_dir is not None and args.scope != "reassessment-edges-only":
@@ -220,6 +227,8 @@ def main(argv=None):
     for check in checks:
         for case in unittest.defaultTestLoader.loadTestsFromTestCase(check):
             case.expect_packed_changed_head = packed
+            if args.check_workspace:
+                case.check_workspace = True
             case.workflow_sha = args.source
             case.expect_check_ledger = args.check_contract == "ledger"
             case.candidate_archives = {

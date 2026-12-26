@@ -2954,6 +2954,187 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         ):
             return self._invoke_cli("pull_request", require_published_verdict=True)
 
+    def test_workspace_rebuild_reports_native_approval_and_preserves_batches(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_workspace_projection import V6LocalProjectionIndex
+
+        root = self.tmp / "workspace"
+        context = self._fresh_context()
+        with patch.dict(os.environ, {"SENSEI_DIR": str(root)}):
+            code, outcome = self._run_workflow_verdict(context)
+        self.assertEqual(code, 0, outcome)
+        self.assertTrue(outcome["approval_review_id"])
+        (blob,) = root.glob("review-sensei/v1/runs/*/artifacts/sha256/*")
+        payload = json.loads(blob.read_bytes())
+        self.assertEqual(payload["current_head_sha"], HEAD_A)
+        self.assertTrue(payload["current_approval_valid"])
+        self.assertFalse(payload["local_projection_authoritative"])
+        self.assertEqual(payload["github_effect_id"], outcome["github_effect_id"])
+        self.assertEqual(payload["approval_review_id"], outcome["approval_review_id"])
+        self.assertEqual(payload["check_run_id"], outcome["check_run_id"])
+        self.assertEqual(payload["check_conclusion"], "success")
+        self.assertEqual(payload["finding_instances"], [])
+        self.assertEqual([b["batch_id"] for b in payload["batches"]], ["batch-000"])
+        (index,) = root.rglob("projection.sqlite")
+        snapshot = V6LocalProjectionIndex(index, read_only=True).snapshot()
+        self.assertEqual(snapshot["meta"]["writer_authority"], "false")
+        self.assertEqual(snapshot["batches"][0]["batch_id"], "batch-000")
+
+    def test_workspace_rebuild_uses_the_two_native_instances_without_copying_prose(
+        self,
+    ) -> None:
+        from review_sensei.human_assessment import finding_instance_fingerprint
+
+        root = self.tmp / "workspace"
+        context = self._fresh_context()
+        comments = tuple(
+            ReviewComment(
+                path="src/a.py",
+                line=1,
+                side="RIGHT",
+                severity="high",
+                category="correctness",
+                body=body,
+                blocking=True,
+                effective_blocking=True,
+            )
+            for body in ("Account for incomplete units.", "Keep the previous count.")
+        )
+        context.service.review.return_value = replace(
+            context.service.review.return_value, comments=comments
+        )
+        with patch.dict(os.environ, {"SENSEI_DIR": str(root)}):
+            _, outcome = self._run_workflow_verdict(context)
+        self.assertEqual(outcome["check_conclusion"], "failure")
+        (blob,) = root.glob("review-sensei/v1/runs/*/artifacts/sha256/*")
+        raw = blob.read_text(encoding="utf-8")
+        for comment in comments:
+            self.assertNotIn(comment.body, raw)
+        payload = json.loads(raw)
+        self.assertFalse(payload["current_approval_valid"])
+        self.assertEqual(payload["check_conclusion"], "failure")
+        self.assertEqual(
+            sorted(f["finding_instance_id"] for f in payload["finding_instances"]),
+            sorted(finding_instance_fingerprint(c) for c in comments),
+        )
+
+    def test_workspace_rebuild_needs_both_native_surfaces_and_a_stable_writer(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_workspace_readback import rebuild_after_v6_review
+
+        root = self.tmp / "workspace"
+        context = self._fresh_context()
+        with (
+            patch.dict(os.environ, {"SENSEI_DIR": str(root)}),
+            patch(
+                "review_sensei_github.v6_workspace_readback.rebuild_after_v6_review",
+                wraps=rebuild_after_v6_review,
+            ) as reader,
+        ):
+            code, outcome = self._run_workflow_verdict(context)
+        self.assertEqual(code, 0, outcome)
+        reader.assert_called_once()
+        params = reader.call_args.kwargs
+        expected = self.pr.reviews[-1]
+        self.assertEqual(expected["state"], "APPROVED")
+        (check,) = self.pr.check_runs
+        original_calls = context.service.review.call_count
+        original = copy.deepcopy(vars(self.pr))
+        slot = self.coordinator.status(
+            pull_request=PR_NUMBER, slot_key=outcome["slot_key"]
+        )
+        self.assertEqual(slot.state, "IDLE")
+
+        # The outcome and its saved IDs stay unchanged in every case.
+        for label, reviews, checks, valid in (
+            (
+                "rest",
+                [
+                    {k: v for k, v in row.items() if k != "performed_via_github_app"}
+                    for row in self.pr.reviews
+                ],
+                [check],
+                True,
+            ),
+            ("missing-review", self.pr.reviews[:-1], [check], False),
+            (
+                "comment",
+                [*self.pr.reviews[:-1], dict(expected, state="COMMENTED")],
+                [check],
+                False,
+            ),
+            (
+                "newer-verdict",
+                [
+                    *self.pr.reviews,
+                    dict(
+                        expected,
+                        id=999,
+                        state="CHANGES_REQUESTED",
+                        body="Later verdict",
+                    ),
+                ],
+                [check],
+                False,
+            ),
+            (
+                "dismissed",
+                [*self.pr.reviews[:-1], dict(expected, state="DISMISSED")],
+                [check],
+                False,
+            ),
+            (
+                "wrong-review",
+                [*self.pr.reviews[:-1], dict(expected, id=999)],
+                [check],
+                False,
+            ),
+            (
+                "old-approval",
+                [*self.pr.reviews[:-1], dict(expected, commit_id="d" * 40)],
+                [check],
+                False,
+            ),
+            ("missing-check", self.pr.reviews, [], False),
+            ("wrong-check", self.pr.reviews, [dict(check, id=999)], False),
+            ("wrong-app", self.pr.reviews, [dict(check, app={"id": 88})], False),
+            ("wrong-head", self.pr.reviews, [dict(check, head_sha="d" * 40)], False),
+            ("failed", self.pr.reviews, [dict(check, conclusion="failure")], False),
+            ("running", self.pr.reviews, [dict(check, status="in_progress")], False),
+            ("duplicates", self.pr.reviews, [check, dict(check, id=999)], False),
+        ):
+            with (
+                self.subTest(case=label),
+                patch.object(self.pr, "reviews", reviews),
+                patch.object(self.pr, "check_runs", checks),
+            ):
+                projection = rebuild_after_v6_review(self.tmp / label, **params)[
+                    "export_payload"
+                ]
+                self.assertEqual(projection["current_approval_valid"], valid)
+                self.assertEqual(projection["effect_certainty"], "confirmed")
+        with patch.object(
+            self.coordinator,
+            "status",
+            side_effect=[slot, replace(slot, generation=slot.generation + 1)],
+        ):
+            held = rebuild_after_v6_review(self.tmp / "drift", **params)[
+                "export_payload"
+            ]
+            self.assertFalse(held["current_approval_valid"])
+            self.assertEqual(held["next_safe_action"], "hold")
+        with patch.object(self.pr, "head_sha", "b" * 40):
+            moved = rebuild_after_v6_review(self.tmp / "moved", **params)[
+                "export_payload"
+            ]
+            self.assertFalse(moved["current_approval_valid"])
+            self.assertEqual(moved["acknowledgment_state"], "superseded")
+        self.assertEqual(context.service.review.call_count, original_calls)
+        for field in ("comments", "reviews", "check_runs"):
+            self.assertEqual(getattr(self.pr, field), original[field])
+
     def test_workflow_fails_incomplete_coverage(self) -> None:
         context = self._fresh_context()
         context.service.review.return_value = replace(
