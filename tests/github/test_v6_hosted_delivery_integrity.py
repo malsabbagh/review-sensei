@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from review_sensei_github.v6_coordinator_client import V6CoordinatorClient
 from review_sensei_github.v6_delivery_integrity import (
@@ -36,6 +37,7 @@ from review_sensei.coverage import (
 )
 from review_sensei.delivery_integrity import build_git_diff_tree_inventory
 from review_sensei.diff import analyze_diff
+from review_sensei.errors import ReviewInputError
 from review_sensei.models import ReviewComment, ReviewResult
 from review_sensei.outcomes import RunOutcome
 from review_sensei.service import ReviewRun
@@ -261,6 +263,7 @@ class V6HostedDeliveryIntegrityTests(unittest.TestCase):
         pass_base_sha: bool = True,
         pass_repo_path: bool = True,
         replay_revision: int | None = None,
+        stop_before_publish: bool = False,
     ) -> dict[str, Any]:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -415,7 +418,17 @@ class V6HostedDeliveryIntegrityTests(unittest.TestCase):
                 delivery_integrity_claims=claims,
                 delivery_integrity_ci_receipts=ci_receipts,
             )
-            outcome = runner.run(run_cfg)
+            if stop_before_publish:
+                with patch(
+                    "review_sensei_github.v6_recovery_engine.engine_delivery._plan_review_and_detail_comments",
+                    side_effect=ReviewInputError(
+                        "Synthetic interruption after saving the result",
+                        diagnostic="fixture_prepublication_hold",
+                    ),
+                ):
+                    outcome = runner.run(run_cfg)
+            else:
+                outcome = runner.run(run_cfg)
             reviews_after_first = len(pr.reviews)
             checks_after_first = len(pr.check_runs)
             calls_after_first = service.calls
@@ -469,6 +482,25 @@ class V6HostedDeliveryIntegrityTests(unittest.TestCase):
         self.assertEqual(res["calls_total"], res["calls_first"])
         self.assertEqual(len(pr.reviews), res["reviews_first"])
         self.assertEqual(len(pr.check_runs), res["checks_first"])
+
+    def test_saved_assessment_published_after_interruption_restores_summary(
+        self,
+    ) -> None:
+        res = self._run_hosted(replay=True, stop_before_publish=True)
+        self.assertEqual(res["outcome"].status, "hold")
+        self.assertEqual(res["reviews_first"], 0)
+        self.assertEqual(res["calls_first"], 1)
+        replay = res["replay_outcome"]
+        self.assertEqual(replay.status, "completed")
+        self.assertEqual(replay.published_review_verdict, 0)
+        self.assertEqual(replay.model_calls_started, 0)
+        self.assertEqual(replay.operation_model_calls_total, 1)
+        self.assertEqual(res["calls_total"], 1)
+        self.assertIsNotNone(replay.delivery_integrity)
+        self.assertEqual(replay.delivery_integrity["verdict"], "supported")
+        self.assertIn(
+            replay.delivery_integrity["assessment_sha256"], res["pr"].reviews[0]["body"]
+        )
 
     def test_local_replay_holds_when_the_contract_changes(self) -> None:
         res = self._run_hosted(replay=True, replay_revision=2)
@@ -1431,17 +1463,17 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
         self.assertTrue(replay.lease_released)
 
     def test_api_replay_rechecks_independent_ci_before_verdict(self) -> None:
-        for patch in (
+        for update in (
             {"conclusion": "failure"},
             {"conclusion": "skipped"},
             {"head_sha": "e" * 40},
             {"id": 9003},
             {"status": "in_progress", "conclusion": None},
         ):
-            with self.subTest(patch=patch):
+            with self.subTest(update=update):
 
                 def change_check(rows: list[dict[str, Any]]) -> None:
-                    rows[0].update(patch)
+                    rows[0].update(update)
 
                 self._assert_replay_held(
                     self._run_api_hosted(replay=True, replay_checks=change_check)

@@ -4442,10 +4442,15 @@ class V6PilotRunner:
             if captured_delivery_integrity:
                 delivery_integrity_summary = captured_delivery_integrity[-1]
             elif (
-                config.delivery_integrity_contract is not None
+                post_integrity_verified
                 and isinstance(recovery_outcome, RecoveryCompleted)
-                and recovery_outcome.reconciled_from_existing_effect
+                and (
+                    recovery_outcome.reconciled_from_existing_effect
+                    or recovery_outcome.used_pr_resident_result
+                )
             ):
+                # A saved result may have been published for the first time
+                # on this run, after interruption before the original intent.
                 from .v6_delivery_integrity import extract_v6_delivery_integrity_summary
 
                 try:
@@ -4472,7 +4477,7 @@ class V6PilotRunner:
                     ]
                     delivery_integrity_summary = extract_v6_delivery_integrity_summary(
                         matched_reviews,
-                        expected_operation_id=config.operation_id,
+                        expected_operation_id=recovery_outcome.operation_id,
                         expected_head_sha=config.head_sha,
                     )
                 except (ReviewSenseiError, V6CoordinatorError, OSError):
