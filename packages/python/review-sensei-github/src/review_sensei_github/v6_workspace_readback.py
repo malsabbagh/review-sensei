@@ -11,8 +11,7 @@ from review_sensei.errors import ReviewInputError, ReviewSenseiError
 from .v6_coordinator_client import V6CoordinatorClient
 from .v6_credential_matrix import CredentialKind
 from .v6_maintainer_commands import (
-    _batch_plans_newest_first,
-    _ordered_results,
+    _collect_ledger_snapshot,
     read_maintainer_surface,
 )
 from .v6_native_check import NativeCheck
@@ -25,6 +24,7 @@ from .v6_post_delivery import (
 )
 from .v6_recovery_engine import _match_native_effects_for_intent, _native_review_writer
 from .v6_recovery_ledger import (
+    BatchDispatchRecord,
     BatchPlanRecord,
     CompletionReceiptRecord,
     DurableHoldRecord,
@@ -221,9 +221,30 @@ def rebuild_after_v6_review(
     )
     records = evidence.ledger
     scoped = [r for r in records if r.operation_id == operation]
-    plan = next(_batch_plans_newest_first(scoped, head), None)
-    results, incomplete = _ordered_results(
-        scoped, head_sha=head, owner=config.owner, repo=config.repo, pull_request=pr
+    snapshot = _collect_ledger_snapshot(
+        [(i, None, r) for i, r in enumerate(scoped)],
+        head_sha=head,
+        owner=config.owner,
+        repo=config.repo,
+        pull_request=pr,
+    )
+    results = snapshot.unresolved_records
+    plan = next(iter(snapshot.batch_plans), None)
+    dispatched = {
+        (r.plan_sha256, r.batch_id, r.attempt)
+        for r in scoped
+        if isinstance(r, BatchDispatchRecord)
+    }
+    # Even an intact final envelope cannot attest to a missing checkpoint.
+    # A confirmed delivery is still useful if review coverage is unavailable.
+    coverage = (
+        plan is not None
+        and snapshot.has_complete_review
+        and all(b["batch_id"] in snapshot.completed_batch_ids for b in plan.batches)
+        and all(
+            (b.plan_sha256, b.batch_id, b.attempt) in dispatched
+            for b in snapshot.batch_outputs
+        )
     )
     missing: list[str] = []
     if not any(
@@ -231,10 +252,16 @@ def rebuild_after_v6_review(
         for o in owners
     ):
         missing.append("operation owner")
-    if incomplete or len(results) != 1 or results[0].pr_head_sha != head:
+    if (
+        snapshot.excluded_manifests
+        or len(results) != 1
+        or results[0].pr_head_sha != head
+    ):
         missing.append("complete operation result")
-    if plan is None or (
-        config.policy_digest and plan.policy_digest != config.policy_digest
+    if (
+        plan is None
+        or snapshot.excluded_plan_manifests
+        or (config.policy_digest and plan.policy_digest != config.policy_digest)
     ):
         missing.append("current batch plan")
     effect_id = _review_id(evidence, operation, "pr_review_publish")
@@ -290,6 +317,7 @@ def rebuild_after_v6_review(
     proof = None
     if (
         not missing
+        and coverage
         and not conflict
         and is_open
         and actual_head == head

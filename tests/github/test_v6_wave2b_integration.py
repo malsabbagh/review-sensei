@@ -3115,6 +3115,34 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                 ]
                 self.assertEqual(projection["current_approval_valid"], valid)
                 self.assertEqual(projection["effect_certainty"], "confirmed")
+        # Keep the native verdict, check and saved outcome intact but remove
+        # individual pieces of their authenticated history. No saved result
+        # substitutes for the plan and its completed batch evidence.
+        for record_type in (
+            BatchPlanRecord,
+            BatchDispatchRecord,
+            BatchOutputRecord,
+            UnresolvedResultRecord,
+            CompletionReceiptRecord,
+        ):
+            for i, comment in enumerate(self.pr.comments):
+                if not any(
+                    isinstance(r, record_type)
+                    for r in extract_v6_record_markers(comment["body"])
+                ):
+                    continue
+                label = f"without-{record_type.__name__}-{i}"
+                comments = self.pr.comments[:i] + self.pr.comments[i + 1 :]
+                with (
+                    self.subTest(case=label),
+                    patch.object(self.pr, "comments", comments),
+                ):
+                    projection = rebuild_after_v6_review(self.tmp / label, **params)[
+                        "export_payload"
+                    ]
+                    self.assertFalse(projection["current_approval_valid"])
+                    if record_type in (BatchDispatchRecord, BatchOutputRecord):
+                        self.assertEqual(projection["effect_certainty"], "confirmed")
         with patch.object(
             self.coordinator,
             "status",
