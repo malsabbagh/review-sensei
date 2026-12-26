@@ -147,6 +147,180 @@ class _FakePilotOutcome:
 
 
 class V6WorkspaceProjectionTests(unittest.TestCase):
+    def test_workspace_summary_fallback_keeps_exact_outcome_and_never_scans(
+        self,
+    ) -> None:
+        from unittest.mock import patch
+
+        from review_sensei_github.v6_pilot_runner import (
+            V6PilotRunConfig,
+            V6PilotRunner,
+            V6PilotRunOutcome,
+            run_v6_pilot,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for kind, released, slot, admitted, reason in (
+                (
+                    "pr_review_publish",
+                    False,
+                    SLOT_KEY,
+                    True,
+                    "review lease not released",
+                ),
+                ("issue_comment", True, SLOT_KEY, True, "not a review publication"),
+                ("pr_review_publish", True, None, True, "no native PR slot"),
+                (
+                    "pr_review_publish",
+                    True,
+                    SLOT_KEY,
+                    False,
+                    "no workflow reader admitted",
+                ),
+            ):
+                with self.subTest(reason=reason):
+                    cfg = V6PilotRunConfig(
+                        owner=REPO.split("/")[0],
+                        repo=REPO.split("/")[1],
+                        repository_id=REPO_ID,
+                        pull_request=PR_NUM,
+                        operation_id=OP_ID,
+                        head_sha=HEAD_1,
+                        base_sha=BASE_SHA,
+                        sensei_dir=Path(tmp) / reason,
+                        effect_kind=kind,
+                    )
+                    outcome = V6PilotRunOutcome(
+                        status="hold",
+                        slot_key=slot,
+                        generation=1,
+                        lease_epoch=1,
+                        coordinator_state="IDLE",
+                        lease_released=released,
+                    )
+
+                    def run(runner, config, *, observe_quota):
+                        if admitted:
+                            observe_quota(object())
+                        return outcome
+
+                    with (
+                        patch.object(V6PilotRunner, "run", run),
+                        patch("sys.stderr", new_callable=io.StringIO) as err,
+                        patch(
+                            "review_sensei_github.v6_workspace_projection.project_v6_pilot_outcome",
+                            wraps=project_v6_pilot_outcome,
+                        ) as summary,
+                        patch(
+                            "review_sensei_github.v6_workspace_readback.rebuild_after_v6_review"
+                        ) as reader,
+                    ):
+                        actual = run_v6_pilot(
+                            cfg, coordinator=object(), workflow_token_transport=object()
+                        )
+                    self.assertIs(actual, outcome)
+                    self.assertEqual(
+                        summary.call_args.kwargs["summary_reason"].value, reason
+                    )
+                    self.assertIn(f"workspace summary only ({reason})", err.getvalue())
+                    summary.assert_called_once()
+                    self.assertIs(summary.call_args.kwargs["outcome"], outcome)
+                    reader.assert_not_called()
+                    if kind == "pr_review_publish":
+                        (artifact,) = (Path(tmp) / reason).glob(
+                            "review-sensei/v1/runs/*/artifacts/sha256/*"
+                        )
+                        recorded = json.loads(artifact.read_bytes())
+                        self.assertEqual(recorded["summary_reason"], reason)
+                        self.assertEqual(recorded["next_safe_action"], "hold")
+                        self.assertFalse(recorded["current_approval_valid"])
+
+    def test_native_labels_require_a_single_matching_instance_in_mixed_results(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_finding_targets import (
+            FindingTarget,
+            FindingTargets,
+        )
+        from review_sensei_github.v6_recovery_ledger import (
+            canonical_sha256,
+            record_to_dict,
+        )
+        from review_sensei_github.v6_workspace_projection import (
+            _extract_authorizations_and_findings,
+        )
+
+        from review_sensei.models import ReviewComment
+
+        row = {"path": "app.py", "line": 1, "side": "RIGHT", "body": "Check quantity."}
+        sibling = dict(row, body="Preserve the total.")
+        targets = [
+            FindingTarget.for_comment(ReviewComment(**item)) for item in (row, sibling)
+        ]
+        first, second = (target.instance for target in targets)
+        labels = FindingTargets(targets).identifiers()
+        plan = _plan()
+        batch = replace(
+            _completed_batch_records("b1")[1],
+            plan_sha256=canonical_sha256(record_to_dict(plan)),
+            findings=(row, sibling),
+        )
+        payload = ({"_v6_review_envelope": True, "findings": [row, sibling]}, row)
+        result = UnresolvedResultRecord(
+            record_id="mixed",
+            operation_id=OP_ID,
+            pr_head_sha=HEAD_1,
+            payload_sha256=canonical_sha256(payload),
+            findings_payload=payload,
+            required_evidence_digests=(),
+        )
+        for ref, valid in (
+            (labels[first], True),
+            (labels[second], False),
+            ("RS-", False),
+            ("stale", False),
+            (second, False),
+            (None, False),
+        ):
+            with self.subTest(ref=ref):
+                state = MaintainerStateRecord(
+                    record_id="cmd",
+                    operation_id="command",
+                    pr_head_sha=HEAD_1,
+                    actor="alice",
+                    updated_at=NOW_ISO,
+                    dispositions=(
+                        {
+                            "head_sha": HEAD_1,
+                            "finding_reference": ref,
+                            "fingerprint": first,
+                            "policy_digest": POLICY_SHA,
+                            "actor": "alice",
+                            "action": "accept-risk",
+                            "reason": "one instance",
+                            "recorded_at": NOW_ISO,
+                        },
+                    ),
+                )
+                findings, auth = _extract_authorizations_and_findings(
+                    [plan, batch, result, state],
+                    repository=REPO,
+                    pull_request=PR_NUM,
+                    operation_id=OP_ID,
+                    current_head_sha=HEAD_1,
+                    projected_head_sha=HEAD_1,
+                    current_policy_digest=POLICY_SHA,
+                    resolved_thread_ids=(),
+                )
+                self.assertCountEqual(
+                    [f["finding_instance_id"] for f in findings], [first, second]
+                )
+                self.assertEqual(
+                    {f["finding_instance_id"]: f["status"] for f in findings},
+                    {first: "disposed" if valid else "open", second: "open"},
+                )
+                self.assertEqual(auth[0]["active_for_head"], valid)
+
     def test_ephemeral_disk_loss_rebuilds_from_pr_ledger_with_zero_duplicate_calls(
         self,
     ) -> None:
@@ -560,6 +734,43 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
             self.assertEqual(by_id["inst-B"]["status"], "open")
             self.assertIsNone(by_id["inst-B"]["disposition"])
 
+            # A literal display ID in a legacy (non-envelope) record is still
+            # matched against its exact row and full saved fingerprint.
+            legacy_ref = "RS-ABCD12"
+            legacy = replace(
+                records[1],
+                findings_payload=(
+                    dict(
+                        records[1].findings_payload[0], finding_instance_id=legacy_ref
+                    ),
+                    records[1].findings_payload[1],
+                ),
+            )
+            for ref, expected_status in (
+                (legacy_ref, "disposed"),
+                ("RS-ABCD13", "open"),
+            ):
+                state = replace(
+                    records[2],
+                    dispositions=(
+                        dict(records[2].dispositions[0], finding_reference=ref),
+                    ),
+                )
+                old = project_v6_pr_ledger(
+                    Path(tmp) / ref,
+                    repository=REPO,
+                    pull_request=PR_NUM,
+                    operation_id=OP_ID,
+                    projected_head_sha=HEAD_1,
+                    current_head_sha=HEAD_1,
+                    policy_digest=POLICY_SHA,
+                    ledger_records=[legacy, state],
+                )["export_payload"]
+                self.assertEqual(
+                    [item["status"] for item in old["finding_instances"]],
+                    [expected_status, "open"],
+                )
+
             # Subsequent head: prior authorization & approval are stale/superseded.
             stale = project_v6_pr_ledger(
                 ws_root,
@@ -578,6 +789,9 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
             self.assertFalse(stale["export_payload"]["current_approval_valid"])
             self.assertFalse(
                 stale["export_payload"]["authorizations"][0]["active_for_head"]
+            )
+            self.assertTrue(
+                stale["export_payload"]["authorizations"][0]["matched_projected_head"]
             )
 
     def test_negative_controls_forbidden_backends_digest_conflict_and_offline(
@@ -836,6 +1050,11 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
             info1 = inspect_workspace_run(ws_root, ns)
             self.assertEqual(info1["authority_mode"], "projected_from_remote")
             self.assertEqual(info1["latest_acknowledgment_state"], "acknowledged")
+            (summary,) = ws_root.glob("review-sensei/v1/runs/*/artifacts/sha256/*")
+            payload = json.loads(summary.read_bytes())
+            self.assertEqual(payload["next_safe_action"], "hold")
+            self.assertFalse(payload["current_approval_valid"])
+            self.assertTrue(payload["summary_reason"])
             self.assertFalse(info1["authoritative_approval"])
 
             # Simulate ephemeral disk loss and replay twice: zero duplicate effects/calls.
@@ -1062,7 +1281,10 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
                     ),
                     empty_state,
                 ],
+                repository=REPO,
+                pull_request=PR_NUM,
                 operation_id=OP_ID,
+                projected_head_sha=HEAD_1,
                 current_head_sha=HEAD_1,
                 current_policy_digest=POLICY_SHA,
                 resolved_thread_ids=(),
@@ -1125,7 +1347,7 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
             self.assertEqual(wrong_head_out["checkpoint"]["next_safe_action"], "hold")
 
             # RS-A26626: active disposition for HEAD_1 must not dispose finding from HEAD_2.
-            stale_finding_rows, _ = _extract_authorizations_and_findings(
+            stale_finding_rows, stale_auth = _extract_authorizations_and_findings(
                 [
                     UnresolvedResultRecord(
                         record_id="res-stale-head",
@@ -1161,12 +1383,17 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
                         ),
                     ),
                 ],
+                repository=REPO,
+                pull_request=PR_NUM,
                 operation_id=OP_ID,
+                projected_head_sha=HEAD_2,
                 current_head_sha=HEAD_1,
                 current_policy_digest=POLICY_SHA,
                 resolved_thread_ids=(),
             )
             self.assertEqual(stale_finding_rows[0]["status"], "open")
+            self.assertFalse(stale_auth[0]["matched_projected_head"])
+            self.assertFalse(stale_auth[0]["active_for_head"])
 
             # Finding 7: projection error must not fail an already-completed authoritative outcome.
             receipt = CompletionReceiptRecord(

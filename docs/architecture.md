@@ -117,6 +117,10 @@ effect after a lost acknowledgment, can confirm a write. A comment, a finding
 review, an approval receipt or saved check and review IDs alone cannot establish
 current approval. Conflicting evidence holds for native reconciliation. Replay
 inspects the confirmed effect. The native coordinator controls all writes.
+After lease release, an opted-in runner reconstructs batch and finding
+identities from authenticated PR comments. It compares the current review
+and check with their separate receipts between two reads of the PR subject
+and coordinator state. See the [operator procedure](approval-recovery.md#inspect-a-hosted-workspace).
 
 ## Quarantined review lineage
 

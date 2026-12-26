@@ -222,6 +222,38 @@ establish it. A hold from a different writer is not evidence about this charge;
 contradictory or malformed counts from the bound writer report **unknown** rather
 than choosing one. A hold is never a decision or permission to resume inference.
 
+## Inspect a hosted workspace
+
+In a runner that includes [#867](https://github.com/malsabbagh/review-sensei/issues/867),
+set `SENSEI_DIR` to the job's disposable workspace or pass `--sensei-dir` to
+`review-sensei-github v6-run`. After a review releases its lease, the runner
+reads the PR ledger, native reviews and check with the workflow reader. It
+records batch counts, finding identities and effect IDs without copying review
+prose. The extra reads share the workflow's GitHub read budget. Leaving the
+workspace unset skips this observation.
+
+A true `current_approval_valid` describes the observed head at that time.
+Inspect the latest native verdict again before any merge. If PR or
+coordinator reads fail, use the last successful projection if one exists.
+The `check_readback` field distinguishes an absent check, a mismatched ID,
+an unbound receipt and an inconclusive scan. An unreadable or conflicting
+scan sets `check_scan_inconclusive`. Approval needs a matched successful check.
+A disposition can match the projected head while `active_for_head` is false
+after a push. Inspect `matched_projected_head` for that historical binding.
+
+Other effects and runs without a released review lease, PR slot or admitted
+reader write an `outcome_summary` with a diagnostic explaining why. The
+summary has no current approval evidence.
+
+```sh
+review-sensei-github workspace offline-status --sensei-dir "$SENSEI_DIR" --run-namespace "$RUN_NAMESPACE"
+```
+
+The offline result reports age, has no approval authority and holds further
+work. The native recovery process can reconstruct a fresh job from authenticated
+PR records after the local directory disappears. The workspace does not
+authorize resubmission, a new provider window or a GitHub write.
+
 ## Read v6 batch checkpoints
 
 Proposed [ADR 0167](adr/0167-bounded-maintainer-state-records.md) makes new

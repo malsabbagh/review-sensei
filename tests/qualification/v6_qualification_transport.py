@@ -743,6 +743,7 @@ def run_installed(
     event_action: str | None = None,
     fault: dict[str, str] | None = None,
     issue_comment: dict[str, int | str] | None = None,
+    workspace: Path | None = None,
 ) -> dict:
     """Execute a planner and a runner process; keep the synthetic PR and coordinator between jobs.
 
@@ -878,6 +879,8 @@ def run_installed(
         env["V6_EXPECTED_PLAN_SHA"] = plan["plan_sha"]
         if fault == {"invalid_runner_input": "pull_request"}:
             env["PULL_REQUEST"] = "invalid-number"
+        if workspace is not None:
+            env["SENSEI_DIR"] = str(workspace.absolute())
         completed = subprocess.run(
             ["bash", "-c", textwrap.dedent(block)],
             cwd=repo,
