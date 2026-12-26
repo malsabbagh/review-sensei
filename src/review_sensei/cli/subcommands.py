@@ -276,6 +276,7 @@ def _run_doctor_command(arguments: list[str]) -> int:
         report = run_doctor(
             config=args.config,
             stages_dir=args.stages_dir,
+            stage_overlays_dir=args.stage_overlays_dir,
             categories_dir=args.categories_dir,
             context_root=args.context_root,
             include_network=args.network,

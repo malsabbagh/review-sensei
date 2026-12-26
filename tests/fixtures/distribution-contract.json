@@ -17,6 +17,7 @@
       "src/review_sensei/schemas/autofix-proposal.schema.json",
       "src/review_sensei/schemas/review-category.schema.json",
       "src/review_sensei/schemas/review-stage.schema.json",
+      "src/review_sensei/schemas/stage-overlay.schema.json",
       "src/review_sensei/schemas/learning-entry.schema.json",
       "src/review_sensei/schemas/evaluation-corpus.schema.json",
       "src/review_sensei/schemas/evaluation-report.schema.json",

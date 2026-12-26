@@ -217,6 +217,12 @@ def _parser(*, include_hosted: bool = False) -> argparse.ArgumentParser:
         help="Trusted directory containing ordered stage configuration JSON files",
     )
     parser.add_argument(
+        "--stage-overlays-dir",
+        type=Path,
+        default=os.getenv("REVIEWSENSEI_STAGE_OVERLAYS_DIR"),
+        help="Trusted directory containing minimal additive stage overlay JSON files",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         help="Write the rendered review to a file instead of stdout",
@@ -534,6 +540,7 @@ def _doctor_parser() -> argparse.ArgumentParser:
         "--config", type=Path, help="Canonical .reviewsensei.yml configuration file"
     )
     parser.add_argument("--stages-dir", type=Path)
+    parser.add_argument("--stage-overlays-dir", type=Path)
     parser.add_argument("--categories-dir", type=Path)
     parser.add_argument("--context-root", type=Path)
     parser.add_argument(

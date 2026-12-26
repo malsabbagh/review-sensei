@@ -652,6 +652,7 @@ def run_doctor(
     *,
     config: Path | None = None,
     stages_dir: Path | None = None,
+    stage_overlays_dir: Path | None = None,
     categories_dir: Path | None = None,
     context_root: Path | None = None,
     include_network: bool = False,
@@ -894,6 +895,51 @@ def run_doctor(
             except (OSError, ReviewSenseiError) as exc:
                 configured_categories_error = str(exc)
 
+    if stages_dir is not None and stage_overlays_dir is not None:
+        checks.append(
+            DiagnosticCheck(
+                "stages",
+                "action",
+                "stages_dir and stage_overlays_dir cannot both be configured",
+            )
+        )
+    elif stage_overlays_dir is not None:
+        overlay_error: str | None = None
+        if configured_categories_error is not None:
+            overlay_error = (
+                "skipping stage-overlays validation because categories "
+                "configuration failed"
+            )
+        elif stage_overlays_dir.is_symlink() or not stage_overlays_dir.is_dir():
+            overlay_error = "configured directory is unavailable"
+        else:
+            try:
+                if not any(
+                    path.is_file() and not path.is_symlink()
+                    for path in stage_overlays_dir.iterdir()
+                ):
+                    overlay_error = "configured directory is empty"
+                else:
+                    from .stages import load_stages_with_overlays
+
+                    load_stages_with_overlays(
+                        stages_dir=None,
+                        stage_overlays_dir=stage_overlays_dir,
+                        categories_dir=categories_dir,
+                    )
+            except (OSError, ReviewSenseiError) as exc:
+                overlay_error = str(exc)
+        checks.append(
+            DiagnosticCheck(
+                "stage-overlays",
+                "action" if overlay_error else "pass",
+                (
+                    f"configured directory failed validation: {overlay_error}"
+                    if overlay_error
+                    else "configured trusted-base stage overlays validated"
+                ),
+            )
+        )
     for label, configured, expected in (
         ("stages", stages_dir, "stages"),
         ("categories", categories_dir, "categories"),
