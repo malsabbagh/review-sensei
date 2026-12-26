@@ -314,6 +314,33 @@ def test_r6_terminal_handler_does_not_retry_a_different_leaf_failure(tmp_path, c
     assert report["conclusion"] == "aligned"
 
 
+@pytest.mark.parametrize(
+    ("errors", "origin"),
+    [
+        (("OSError", "TimeoutError", "ConnectionAbortedError"), "client"),
+        (("TimeoutError", "ConnectionAbortedError", "TimeoutError"), "service"),
+    ],
+    ids=["unsupported-leaf-raise", "unsupported-middle-handler"],
+)
+def test_r6_reports_unmodeled_failure_at_its_origin(tmp_path, capsys, errors, origin):
+    gateway, service, client = sources((2, 3, None), errors=errors)
+    req, roots, *_ = _make_setup(
+        tmp_path, gw_src=gateway, svc_src=service, cli_src=client
+    )
+    assert observe(roots) == 2
+    report = audit(tmp_path, req, roots, capsys)
+    assessment = report["retry_assessments"][0]
+    assert assessment["proven_bound"] is None
+    assert assessment["bound_status"] == "unknown"
+    assert [
+        reason
+        for reason in assessment["unknown_reasons"]
+        if reason.startswith("unproven_failure_predicate:")
+    ] == [f"unproven_failure_predicate:{origin}"]
+    assert report["conclusion"] == "incomplete"
+    assert not report["findings"]
+
+
 def test_r6_shared_runtime_counter_holds_without_shared_state_proof(tmp_path, capsys):
     # Real shared request state limits observed transport attempts to three;
     # multiplying the two enclosing loops would contradict the counter.

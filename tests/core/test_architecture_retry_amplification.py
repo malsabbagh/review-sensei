@@ -562,7 +562,14 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
         )
         == 2
     )
-    for invalid_config in (None, [], "invalid"):
+    no_revision = {
+        key: value
+        for key, value in rc9a_data["config"].items()
+        if key != "cache_revision"
+    }
+    malformed_result = tmp_path / "malformed-result.json"
+    capsys.readouterr()
+    for invalid_config in (None, [], "invalid", {}, no_revision):
         malformed = dict(rc9a_data)
         if invalid_config is None:
             malformed.pop("config")
@@ -572,7 +579,7 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
         invalid_comparison = [
             *base_cmp[:-2],
             "--receipt",
-            str(tmp_path / "malformed-result.json"),
+            str(malformed_result),
             "--previous-request",
             str(q9a_path),
             "--previous-receipt",
@@ -581,10 +588,10 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
             digest(malformed),
         ]
         assert main(invalid_comparison) == 2
-        assert (
-            "invalid input, binding, receipt or unavailable resource"
-            in capsys.readouterr().err
-        )
+        captured = capsys.readouterr()
+        assert "invalid input, binding, receipt or unavailable resource" in captured.err
+        assert captured.out == ""
+        assert not malformed_result.exists()
 
     # The old algorithm's receipts cannot be used as an R6 comparison basis.
     old_proof_receipt = tmp_path / "old_proof.json"
