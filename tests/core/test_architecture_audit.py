@@ -121,6 +121,8 @@ def test_inventory(roots):
     )
     assert inv.files["x.bin"].reason == "binary"
     assert inv.files["x.go"].status == "unknown"
+    _, receipt = run(q, roots, inv, Route(), None)
+    assert receipt["inventory_gaps"] == first["gaps"]
     for source in inv.files.values():
         if source.status == "unknown" and source.reason:
             assert f"{source.reason}:{source.path}" in first["gaps"]
@@ -569,8 +571,19 @@ def test_static_and_absent_providers(roots, tmp_path, capsys, monkeypatch):
         "--approved-baseline",
         q["baseline_digest"],
     ]
-    for flag in ("--provider-profile", "--fixture-response"):
-        assert main([*args, flag, "fixture"]) == 2
+    assert q["profile"] == "static-v1"
+    response = tmp_path / "private-fixture"
+    response.write_text("should-never-be-printed")
+    for flag, value in [
+        ("--provider-profile", "local"),
+        ("--fixture-response", str(response)),
+    ]:
+        assert main([*args, flag, value]) == 2
+        output = capsys.readouterr()
+        assert not output.out and "invalid input" in output.err
+        assert (
+            str(response) not in output.err and response.read_text() not in output.err
+        )
     q["profile"] = "semantic-v1"
     q["baseline"]["rules"][0].update(kind="semantic", target="")
     repin(q, q["snapshot"][0])
@@ -626,6 +639,14 @@ def test_profile_opt_in_and_cache_binding(roots, tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="allow-data-egress"):
             configure(args, q)
         args.allow_data_egress = PROVIDER_PROFILES[name].base_url
+        destination = "REVIEWSENSEI_ARCHITECTURE_APPROVED_ENDPOINT"
+        monkeypatch.delenv(destination, raising=False)
+        with pytest.raises(ValueError, match="approved endpoint"):
+            configure(args, q)
+        monkeypatch.setenv(destination, "https://example.invalid/api")
+        with pytest.raises(ValueError, match="approved endpoint"):
+            configure(args, q)
+        monkeypatch.setenv(destination, PROVIDER_PROFILES[name].base_url)
         route = configure(args, q)
         monkeypatch.setenv(key, "changed")
         assert configure(args, q).config_digest == route.config_digest

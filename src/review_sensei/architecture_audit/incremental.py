@@ -253,6 +253,7 @@ def run(
             for rid, rule in sorted(inv.rules.items())
         ],
         inventory_digest=inv.identity,
+        inventory_gaps=inv.inventory_gaps,
         coverage=result["coverage"],
     )
     return result, receipt

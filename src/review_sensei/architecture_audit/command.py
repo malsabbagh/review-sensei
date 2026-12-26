@@ -45,6 +45,13 @@ def configure(args: argparse.Namespace, q: Record) -> Route:
             ),
             "remote provider requires --allow-data-egress with its exact endpoint",
         )
+        if profile.endpoint_scope == "remote":
+            # The audited project and invocation cannot expand host policy.
+            require(
+                os.environ.get("REVIEWSENSEI_ARCHITECTURE_APPROVED_ENDPOINT")
+                == profile.base_url,
+                "profile is not the operator-approved endpoint",
+            )
         route.profile = profile.name
         key = os.environ.get(profile.api_key_env) if profile.api_key_env else None
         settings = ProviderSettings.for_profile(profile.name, api_key=key)
@@ -154,7 +161,7 @@ def main(argv: list[str]) -> int:
     p.add_argument(
         "--allow-data-egress",
         metavar="URL",
-        help="Permit only the exact base URL of the named remote profile",
+        help="Exact named profile URL, also required in REVIEWSENSEI_ARCHITECTURE_APPROVED_ENDPOINT",
     )
     p.add_argument(
         "--previous-receipt",

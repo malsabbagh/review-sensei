@@ -96,7 +96,10 @@ no conformance claim. A clean subject cannot prove project-wide coverage.
   `profile: semantic-v1` or a credential-free `--fixture-response FILE`.
   No provider is selected by default. Remote named profiles also require
   `--allow-data-egress URL` on this invocation. The URL must exactly match
-  the selected remote profile's base URL. It cannot set the destination.
+  the selected remote profile's base URL and the single destination set by
+  the operator in `REVIEWSENSEI_ARCHITECTURE_APPROVED_ENDPOINT`. Configure
+  that value in the trusted host environment, independently of project files
+  and invocation arguments. Neither value can set or redirect a destination.
   Omit this flag for local profiles. A credential alone grants no
   permission. Named profiles fix the endpoint, model and routing policy.
   Custom endpoint overrides are unavailable. Review the destination and
@@ -113,13 +116,16 @@ rule/path pair has one coverage row, including excluded or unsupported
 required files. Unmatched patterns have their own unknown row. A file outside
 the rule scopes has no rule obligation. Module coverage is separate.
 Root documentation and text files belong to the repository root. Unmapped
-files, including those in inventory-only runs, have an unknown `_inventory` row, even outside
-rule scopes. Assign them with an approved module mapping. For multiple
+files, including those in inventory-only runs, have an unknown
+`_inventory` row, even outside rule scopes. Assign them with an approved module mapping. For multiple
 import uncertainties the first reason is retained through resolution.
-Plan `gaps` includes the reason and path of each unknown file, even outside
-rule scopes. Only applicable rule and inventory gaps affect the report.
-The plan separates excluded,
-unknown and read files, public definitions, dependency edges, module batches
+Plan `gaps` and the execution receipt's `inventory_gaps` include each
+unknown file's reason and path, even outside rule scopes. The report covers
+approved obligations. For example, an unsupported file unrelated to a
+Python import rule cannot invalidate that check. An unsupported file matched
+by the rule makes coverage partial.
+The plan separates excluded, unknown and read files, public definitions,
+dependency edges, module batches
 and mandatory boundaries. Primary byte offsets are zero-based and half-open.
 Anchors use one-based lines, with line 1 as the file anchor for an empty file.
 Both `line` and `end_line` must be positive integers. V1 uses single-line
@@ -148,7 +154,11 @@ unknown) and an absolute integer `line` within the admitted slice.
 With request mode `incremental`, only complete evidence can seed reuse. Review
 rebuilds the inventory and propagates changes through prior and current
 reverse dependencies. Policy, exceptions, module, peer, tool, parser, lens
-and route identities participate. The evaluation instant is applied after
+and route identities participate. Named route identity includes the adapter,
+endpoint, model, routing policy, timeout and maximum output tokens. Changes
+to either budget invalidate reuse because they can affect completion.
+Fixture identity includes the response content. Credentials never enter
+these digests. The evaluation instant is applied after
 reuse. Uncertain effects, incompatible or corrupt evidence and non-ancestor
 history force recomputation. A partial result never replaces the cache.
 `--full` bypasses reads while preserving the original request digest. The

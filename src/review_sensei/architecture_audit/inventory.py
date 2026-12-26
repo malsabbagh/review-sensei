@@ -239,6 +239,18 @@ class Inventory:
     obligations: list[tuple[str, str]]
 
     @property
+    def inventory_gaps(self) -> list[str]:
+        """All inventory unknowns, including files outside approved rule scopes."""
+        return [
+            *self.gaps,
+            *(
+                f"{s.reason}:{s.path}"
+                for s in self.files.values()
+                if s.status == "unknown" and s.reason
+            ),
+        ]
+
+    @property
     def identity(self) -> str:
         return digest([[s.path, s.mode, s.oid] for s in self.files.values()])
 
