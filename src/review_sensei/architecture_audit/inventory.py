@@ -82,7 +82,7 @@ def python_facts(s: Source) -> None:
                 s.imports.append((prefix, n.lineno))
             for a in n.names:
                 if a.name == "*":
-                    s.reason = "wildcard_import"
+                    s.reason = s.reason or "wildcard_import"
                 else:
                     s.imports.append(
                         (prefix + ("." if n.module else "") + a.name, n.lineno)
@@ -91,7 +91,7 @@ def python_facts(s: Source) -> None:
             getattr(n.func, "id", "") in loaders
             or getattr(n.func, "attr", "") == "import_module"
         ):
-            s.reason = "dynamic_import"
+            s.reason = s.reason or "dynamic_import"
     s.imports.sort(key=lambda pair: pair[1])
 
 
@@ -204,7 +204,7 @@ def resolve(files: dict[str, Source]) -> None:
             if level:
                 parts = list(PurePosixPath(s.path).parts[:-level])
                 if not parts:
-                    s.reason = "unresolved_relative_import"
+                    s.reason = s.reason or "unresolved_relative_import"
                     continue
                 module = ".".join((*parts, module))
                 root = 0
@@ -224,9 +224,9 @@ def resolve(files: dict[str, Source]) -> None:
                 if target != s.path:
                     s.edges.setdefault(target, line)
             elif candidates:
-                s.reason = "ambiguous_import"
+                s.reason = s.reason or "ambiguous_import"
             elif level and not aliases[module.rpartition(".")[0]]:
-                s.reason = "unresolved_relative_import"
+                s.reason = s.reason or "unresolved_relative_import"
 
 
 @dataclass
@@ -296,8 +296,12 @@ def inventory(q: Record, roots: dict[str, Path]) -> Inventory:
                 if package is not None
                 else path_obj.parts[0]
                 if len(path_obj.parts) > 1
+                else "."
+                if path_obj.suffix in {".md", ".rst", ".txt"}
                 else "_unmapped"
             )
+        if s.module == "_unmapped" and base:
+            gaps.append(f"unmapped_module:{s.path}")
         if not s.reason:
             inspect_source(
                 s,

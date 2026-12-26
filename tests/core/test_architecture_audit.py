@@ -424,30 +424,37 @@ def test_historical_semantic_and_variation(roots, tmp_path, capsys):
         json.loads(capsys.readouterr().out)["semantic_frames"][0]["reason"]
         == "admission_failed"
     )
-    assert main([*args, *model]) == 0
+    prior = tmp_path / "prior"
+    assert main([*args, *model, "--receipt", str(prior)]) == 0
     saved = capsys.readouterr().out
     ref = tmp_path / "saved"
     ref.write_text(saved)
     pin = ["--report-digest", json.loads(saved)["report_digest"]]
     assert main([*args, "--verify", str(ref), *pin]) == 0
     assert capsys.readouterr().out == saved
-    response.write_text('{"verdict":"observation","line":1}')
     receipt = tmp_path / "receipt"
-    assert (
-        main(
-            [
-                *args,
-                *model,
-                "--full",
-                "--compare",
-                str(ref),
-                *pin,
-                "--receipt",
-                str(receipt),
-            ]
-        )
-        == 0
-    )
+    compare = [
+        *args,
+        *model,
+        "--full",
+        "--compare",
+        str(ref),
+        *pin,
+        "--receipt",
+        str(receipt),
+    ]
+    assert main(compare) == 2
+    compare.extend(["--previous-receipt", str(prior), "--previous-receipt-digest"])
+    assert main([*compare, "0" * 64]) == 2
+    compare.append(digest(json.loads(prior.read_bytes())))
+    assert main(compare) == 0
+    assert not json.loads(receipt.read_bytes())["comparison"]["variation"]
+    response.write_text('{"verdict":"clean", "line":1}')
+    assert main(compare) == 0
+    comparison = json.loads(receipt.read_bytes())["comparison"]
+    assert comparison["variation"] and comparison["config_changed"]
+    response.write_text('{"verdict":"observation","line":1}')
+    assert main(compare) == 0
     assert json.loads(receipt.read_bytes())["comparison"]["variation"]
     assert main([*args, *model, "--format", "markdown"]) == 0
     assert "## Findings" in capsys.readouterr().out
@@ -532,3 +539,206 @@ def test_semantic_binds_wire_to_transport(roots, changed):
     result = evaluate(q, inv, route)
     assert route.calls == 1
     assert result["conclusion"] == ("incomplete" if changed else "aligned")
+
+
+def test_static_and_absent_providers(roots, tmp_path, capsys, monkeypatch):
+    from review_sensei.architecture_audit import command
+
+    monkeypatch.setattr(
+        command, "default_registry", lambda: pytest.fail("unexpected provider")
+    )
+    q = fixture("clean.request")
+    path = tmp_path / "q"
+    path.write_text(json.dumps(q))
+    args = [
+        "--request",
+        str(path),
+        "--repo",
+        f"app={roots['app']}",
+        "--approved-baseline",
+        q["baseline_digest"],
+    ]
+    for flag in ("--provider-profile", "--fixture-response"):
+        assert main([*args, flag, "fixture"]) == 2
+    q["profile"] = "semantic-v1"
+    q["baseline"]["rules"][0].update(kind="semantic", target="")
+    repin(q, q["snapshot"][0])
+    args[-1] = q["baseline_digest"]
+    path.write_text(json.dumps(q))
+    assert main(args) == 0
+    assert (
+        json.loads(capsys.readouterr().out)["coverage"][0]["reason"]
+        == "provider_unavailable"
+    )
+    assert main([*args, "--allow-data-egress"]) == 2
+
+
+def test_profile_opt_in_and_cache_binding(roots, tmp_path, monkeypatch):
+    from argparse import Namespace
+    from dataclasses import replace
+
+    from review_sensei.architecture_audit.command import configure
+    from review_sensei.providers.profiles import PROVIDER_PROFILES
+    from review_sensei.providers.registry import ProviderSettings
+
+    args = Namespace(
+        max_calls=1,
+        max_bytes=4096,
+        fixture_response=None,
+        provider_profile="local",
+        verify=None,
+        allow_data_egress=False,
+    )
+    q = fixture("clean.request")
+    q.update(profile="semantic-v1", mode="incremental")
+    inv = inventory(q, roots)
+    cache = tmp_path / "cache"
+    local = configure(args, q)
+    assert local.provider.name == "ollama"
+    run(q, roots, inv, local, cache)
+    name = local.profile
+    profile = PROVIDER_PROFILES[name]
+    monkeypatch.setitem(
+        PROVIDER_PROFILES, name, replace(profile, base_url="http://127.0.0.1:11435/api")
+    )
+    moved = configure(args, q)
+    assert local.config_digest != moved.config_digest
+    assert run(q, roots, inv, moved, cache)[1]["run"] == "incompatible"
+    for name in ("openrouter-gpt", "fast-triage", "deep-verification"):
+        args.provider_profile = name
+        args.allow_data_egress = False
+        key = PROVIDER_PROFILES[name].api_key_env
+        monkeypatch.setenv(key, "test-only")
+        with pytest.raises(ValueError, match="allow-data-egress"):
+            configure(args, q)
+        args.allow_data_egress = True
+        route = configure(args, q)
+        monkeypatch.setenv(key, "changed")
+        assert configure(args, q).config_digest == route.config_digest
+        assert route.calls == 0
+        assert run(q, roots, inv, route, cache)[1]["run"] == "incompatible"
+    wrong = replace(
+        ProviderSettings.for_profile(name, api_key="test"),
+        base_url="https://example.invalid/api",
+    )
+    monkeypatch.setattr(ProviderSettings, "for_profile", lambda *a, **k: wrong)
+    with pytest.raises(ValueError, match="destination mismatch"):
+        configure(args, q)
+
+
+def test_unmapped_source_gap_and_resolution(roots):
+    q = fixture("clean.request")
+    pin = commit(
+        roots["app"], {"core/new.py": b"pass", "other.py": b"pass"}, "root source"
+    )
+    inv = inventory(repin(q, pin), roots)
+    assert "unmapped_module:other.py" in plan(q, inv, 4096)["gaps"]
+    r = evaluate(q, inv, Route())
+    assert r["conclusion"] == "incomplete"
+    assert (r["coverage"][0]["scope"], r["coverage"][0]["reason"]) == (
+        "other.py",
+        "unmapped_module",
+    )
+    q["baseline"]["modules"] = [
+        dict(module_id="tools", repo_id="app", paths=["other.py"])
+    ]
+    assert (
+        evaluate(q, inventory(repin(q, pin), roots), Route())["conclusion"] == "aligned"
+    )
+
+
+def test_contract_self_target_and_missing_pin(roots):
+    q = fixture("boundary.request")
+    q["snapshot"].pop()
+    repin(q, q["snapshot"][0])
+    report = evaluate(q, inventory(q, roots), Route())
+    assert report["execution"] == "partial"
+    assert {row["reason"] for row in report["coverage"]} >= {
+        "incomplete_snapshot",
+        "missing_peer",
+    }
+    for patch in [
+        dict(peer="app"),
+        dict(target="../api"),
+        dict(kind="forbidden_dependency", peer="", target=".."),
+        dict(kind="forbidden_import", peer="", target="parent/child"),
+    ]:
+        q = fixture("boundary.request")
+        q["baseline"]["rules"][1].update(patch)
+        with pytest.raises(ValueError):
+            repin(q, q["snapshot"][0])
+
+
+def test_semantic_budget_and_bad_adapter(roots, tmp_path, monkeypatch):
+    q = fixture("clean.request")
+    q["profile"] = "semantic-v1"
+    q["baseline"]["rules"][0].update(kind="semantic", target="")
+    inv = inventory(
+        repin(
+            q,
+            commit(
+                roots["app"],
+                {"core/new.py": b"#" + b"x" * 10000, "core/other.py": b"pass"},
+                "multi",
+            ),
+        ),
+        roots,
+    )
+    path = tmp_path / "response"
+    path.write_text('{"verdict":"clean","line":1}')
+    route = Route(provider=FixtureProvider(path), limit=1, budget=4096)
+    r = evaluate(q, inv, route)
+    assert route.calls == 1 and len(r["coverage"]) == 2
+    assert all(
+        row["reason"] == "provider_budget" and not row["evidence"]
+        for row in r["coverage"]
+    )
+
+    def malformed(*args):
+        raise TypeError("bad provider result")
+
+    monkeypatch.setattr(route.provider, "complete", malformed)
+    r = evaluate(q, inv, Route(provider=route.provider))
+    assert all(row["reason"] == "failed_batch" for row in r["coverage"])
+
+
+def test_document_paths_and_invalid_input(tmp_path, monkeypatch, capsys):
+    from review_sensei.architecture_audit import command
+    from review_sensei.architecture_audit.git import policy_text
+
+    for name in ("/outside.md", "..\\outside.md", "../outside.md"):
+        with pytest.raises(ValueError):
+            policy_text(tmp_path, dict(path=name))
+
+    def invalid(*args):
+        raise TypeError("malformed input")
+
+    monkeypatch.setattr(command, "read", invalid)
+    assert main(["--request", "input"]) == 2
+    assert "invalid input" in capsys.readouterr().err
+
+
+def test_import_gap_priority_and_anchor_equality(roots):
+    from review_sensei.architecture_audit.checks import replay
+
+    q = fixture("clean.request")
+    inv = inventory(
+        repin(
+            q,
+            commit(
+                roots["app"],
+                {"core/new.py": b"from foo import *\n__import__('bar')\n"},
+                "both",
+            ),
+        ),
+        roots,
+    )
+    assert inv.files["core/new.py"].reason == "wildcard_import"
+    assert evaluate(q, inv, Route())["coverage"][0]["reason"] == "wildcard_import"
+    q = fixture("drift.request")
+    saved = fixture("drift.report")
+    saved["coverage"][0]["evidence"][0]["end_line"] = 2
+    saved.pop("report_digest")
+    saved["report_digest"] = digest(saved)
+    with pytest.raises(ValueError):
+        replay(q, inventory(q, roots), saved, saved["report_digest"])

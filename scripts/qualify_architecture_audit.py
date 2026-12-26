@@ -137,6 +137,9 @@ def qualify(executable: Path, output: Path, source: str):
         changes.update({"unknown.rs": b"", "vendor/skipped.py": b""})
         q["snapshot"] = [FIXTURE["commit"](roots["app"], changes, "cycle")]
         q["baseline"]["exceptions"] = []
+        q["baseline"]["modules"] = [
+            dict(repo_id="app", module_id="other", paths=["unknown.rs"])
+        ]
         q["baseline"]["rules"][0].update(
             kind="no_cycles", target="", scope=["[abc]/entry.py"], expected="No cycles"
         )

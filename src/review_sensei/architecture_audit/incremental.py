@@ -53,7 +53,7 @@ def identity(q: Record, route: Route) -> Record:
         schema="architecture-cache/v1",
         tool_version=version,
         analyzer=VERSION,
-        cache_revision=2,
+        cache_revision=3,
         parser=list(sys.version_info[:3]),
         lens=digest(lens()),
         project=q["project_id"],

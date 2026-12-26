@@ -90,10 +90,14 @@ no conformance claim. A clean subject cannot prove project-wide coverage.
   ambiguous resolution and wildcard imports can leave gaps.
 - `contract` compares UTF-8 consumer files against the exact producer
   `peer` and `target` path by Git blob identity. Both ends are mandatory.
-  A missing peer stays unknown. This checks byte equality only.
+  The producer must be a distinct registered repository. Missing pins
+  produce incomplete snapshot coverage. A missing peer stays unknown. This checks byte equality only.
 - `semantic` uses a separately selected named `--provider-profile` with
   `profile: semantic-v1` or a credential-free `--fixture-response FILE`.
-  No provider is selected by default. Review the destination and
+  No provider is selected by default. Remote named profiles also require
+  `--allow-data-egress` on this invocation. A credential alone grants no
+  permission. Named profiles fix the endpoint, model and routing policy.
+  Custom endpoint overrides are unavailable. Review the destination and
   [data handling](data-handling.md) before opting in. A model observation
   carries a validated line and leaves coverage incomplete. Only deterministic
   checks can confirm drift. A failed, invalid or skipped result leaves a gap.
@@ -105,17 +109,30 @@ Patterns match path segments case-sensitively. `**` spans zero or more
 segments. Overlapping module assignments leave an explicit gap. Each matched
 rule/path pair has one coverage row, including excluded or unsupported
 required files. Unmatched patterns have their own unknown row. A file outside
-the rule scopes has no conformance obligation. The plan separates excluded,
+the rule scopes has no rule obligation. Module coverage is separate.
+Root documentation and text files belong to the repository root. Unmapped
+files in a baselined run have an unknown `_inventory` row, even outside
+rule scopes. Assign them with an approved module mapping. For multiple
+import uncertainties the first reason is retained through resolution.
+The plan separates excluded,
 unknown and read files, public definitions, dependency edges, module batches
 and mandatory boundaries. Primary byte offsets are zero-based and half-open.
 Anchors use one-based lines, with line 1 as the file anchor for an empty file.
+Both `line` and `end_line` must be positive integers. V1 uses single-line
+anchors. Consumers must check equality at runtime as JSON Schema cannot
+compare sibling values. Replay validates both against the exact source.
 Binary, generated and vendor files, links, submodules, missing blobs and
 unsupported languages are explicit. The local read limits are 4 MiB per blob
 and 128 MiB total distinct subject blobs. Git SHA-1 object IDs are required.
 
 The planner measures UTF-8 frames. Semantic inputs repeat required context
 without counting it toward source coverage. Set `--max-bytes` to the selected
-route's usable prompt capacity, at most 262144, allowing for output tokens.
+route's usable byte capacity, allowing for output tokens and wire framing.
+The default and maximum are both 262144 bytes. This is an operator ceiling,
+independent of provider context limits. No token-to-byte conversion is
+assumed. An oversized encoded request fails its obligation before dispatch.
+Exhaustion partway through a file leaves that obligation unknown with
+`provider_budget` and no partial clean evidence.
 The call limit defaults to eight, with a five-minute inference deadline.
 `--plan` makes zero calls. Inference receives only the scoped primary text,
 module/path, architecture lens and approved expectation/document through
@@ -138,7 +155,11 @@ read-only replay. Deterministic evidence is reconstructed and independently
 pinned semantic observations are retained without contacting a provider.
 For a control run add `--full --compare REPORT --report-digest PIN` with a new
 `--receipt FILE` on the same request. This reports variation in evidence,
-coverage or verdict. Live model results may vary.
+coverage or verdict. For `semantic-v1`, also pass `--previous-receipt FILE`
+and `--previous-receipt-digest SHA256` from the original execution. Pin the
+exact compact receipt bytes as written. A changed configuration counts as
+variation even with identical evidence. The comparison retains the prior
+configuration digest. Live model results may vary.
 
 ## Wire format and installed qualification
 

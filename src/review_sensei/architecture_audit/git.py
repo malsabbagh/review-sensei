@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import tempfile
+from functools import cache
 from pathlib import Path
 
 from ..context import MAX_CONTEXT_FILE_BYTES, RepositoryContextStore
@@ -14,6 +16,14 @@ from .contract import Record, require
 
 MAX_BLOB = 4 * 1024 * 1024
 MAX_TOTAL = 128 * 1024 * 1024
+
+
+@cache
+def git_executable() -> str:
+    executable = shutil.which("git")
+    if not executable:
+        raise ValueError("Git unavailable")
+    return str(Path(executable).absolute())
 
 
 def git(
@@ -29,7 +39,8 @@ def git(
     with tempfile.TemporaryFile() as output:
         try:
             subprocess.run(
-                ["git", "-C", str(root), *args],
+                [git_executable(), *args],
+                cwd=root,
                 input=data,
                 stdout=output,
                 stderr=subprocess.DEVNULL,
@@ -107,15 +118,16 @@ def read_blobs(root: Path, ids: list[str]) -> dict[str, bytes]:
 
 def policy_text(root: Path, doc: Record) -> str:
     """Stage just the immutable document for the shared required-lens loader."""
-    name = doc["path"]
+    name = validate_repository_path(doc["path"])
     mode, oid = entries(root, doc["commit"], path=name)[name]
     require(
         mode in ("100644", "100755") and name.endswith(".md"), "not a rule document"
     )
     data = git(root, "cat-file", "blob", oid, limit=MAX_CONTEXT_FILE_BYTES)
     with tempfile.TemporaryDirectory() as directory:
-        stage = Path(directory)
-        dest = stage / name
+        stage = Path(directory).resolve()
+        dest = (stage / name).resolve()
+        require(dest.is_relative_to(stage), "invalid document path")
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
         (loaded,) = RepositoryContextStore(stage).for_sources(

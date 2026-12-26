@@ -102,7 +102,10 @@ def validate_request(q: Record, approval: str | None) -> None:
     repos = index(b["repositories"], "repo_id")
     require(
         pins.keys() <= repos.keys()
-        and all(r["default_ref"].strip() for r in repos.values()),
+        and all(
+            re.fullmatch(r"[^\s\x00-\x1f\x7f]+", r["default_ref"])
+            for r in repos.values()
+        ),
         "unknown repository",
     )
     rules = index(b["rules"], "rule_id")
@@ -110,7 +113,10 @@ def validate_request(q: Record, approval: str | None) -> None:
     seen = set()
     for module in b["modules"]:
         key = (module["repo_id"], module["module_id"])
-        require(key not in seen and key[0] in repos, "invalid module")
+        require(
+            key not in seen and key[0] in repos and key[1] != "_unmapped",
+            "invalid module",
+        )
         seen.add(key)
         for path in module["paths"]:
             validate_repository_path(path, pattern=True)
@@ -133,17 +139,20 @@ def validate_request(q: Record, approval: str | None) -> None:
             validate_repository_path(path, pattern=True)
         kind, target, peer = rule["kind"], rule["target"], rule["peer"]
         if kind == "contract":
-            require(peer in repos, "unknown endpoint")
+            require(
+                peer in repos and peer != rule["repo_id"], "invalid contract endpoint"
+            )
             validate_repository_path(target)
         else:
             require(not peer, "unexpected peer")
             if kind in ("no_cycles", "semantic"):
                 require(not target, "unexpected target")
             else:
+                validate_repository_path(target)
                 name_pattern = (
                     r"(?:@[\w.-]+/)?[\w.-]+"
                     if kind == "forbidden_dependency"
-                    else r"\w+(?:\.\w+)*"
+                    else r"[^\W\d]\w*(?:\.[^\W\d]\w*)*"
                 )
                 require(re.fullmatch(name_pattern, target), "invalid package")
 

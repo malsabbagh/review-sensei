@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import sys
@@ -17,7 +16,7 @@ from ..providers.registry import (
 )
 from ..validation import read_bounded_utf8
 from .checks import Route, replay
-from .contract import Record, read, require, validate_request
+from .contract import Record, digest, read, require, validate_request
 from .incremental import run, save
 from .inventory import inventory
 from .planner import plan
@@ -25,7 +24,8 @@ from .planner import plan
 
 def configure(args: argparse.Namespace, q: Record) -> Route:
     route = Route(limit=args.max_calls, budget=args.max_bytes)
-    if not args.provider_profile and not args.fixture_response:
+    require(not args.allow_data_egress or args.provider_profile, "missing destination")
+    if args.provider_profile is None and not args.fixture_response:
         return route
     require(q["profile"] == "semantic-v1" and not args.verify, "unexpected provider")
     if args.fixture_response:
@@ -34,13 +34,36 @@ def configure(args: argparse.Namespace, q: Record) -> Route:
         )
         route.profile = "fixture"
         response = read_bounded_utf8(args.fixture_response, maximum=4096)
-        route.config_digest = hashlib.sha256(response.encode()).hexdigest()
+        route.config_digest = digest(["fixture", response])
     else:
         profile = get_provider_profile(args.provider_profile)
+        require(
+            profile.endpoint_scope == "local" or args.allow_data_egress,
+            "remote provider requires --allow-data-egress",
+        )
         route.profile = profile.name
         key = os.environ.get(profile.api_key_env) if profile.api_key_env else None
         settings = ProviderSettings.for_profile(profile.name, api_key=key)
-        route.config_digest = hashlib.sha256(repr(profile).encode()).hexdigest()
+        require(
+            settings.profile == profile.name
+            and settings.name == profile.provider
+            and settings.base_url == profile.base_url
+            and settings.model == profile.model
+            and not settings.allow_custom_endpoint,
+            "profile destination mismatch",
+        )
+        route.config_digest = digest(
+            dict(
+                profile=settings.profile,
+                provider=settings.name,
+                endpoint=settings.base_url,
+                scope=profile.endpoint_scope,
+                model=settings.model,
+                timeout=settings.timeout_seconds,
+                max_output_tokens=settings.max_output_tokens,
+                policy=profile.policy_identity_fields(),
+            )
+        )
     route.provider = default_registry().create(settings)
     return route
 
@@ -115,12 +138,26 @@ def main(argv: list[str]) -> int:
     p.add_argument(
         "--compare",
         type=Path,
-        help="Compare a prior receipt for this same request in --receipt",
+        help="Compare a prior report for this same request in --receipt",
     )
     modes.add_argument(
         "--full",
         action="store_true",
         help="Ignore prior cache entries without changing request identity",
+    )
+    p.add_argument(
+        "--allow-data-egress",
+        action="store_true",
+        help="Allow dispatch to the selected immutable remote profile",
+    )
+    p.add_argument(
+        "--previous-receipt",
+        type=Path,
+        help="Prior execution receipt for semantic comparison",
+    )
+    p.add_argument(
+        "--previous-receipt-digest",
+        help="Independent canonical SHA256 of prior execution receipt",
     )
     providers = p.add_mutually_exclusive_group()
     providers.add_argument("--provider-profile")
@@ -141,6 +178,22 @@ def main(argv: list[str]) -> int:
             not args.compare or (args.receipt and not args.plan and not args.verify),
             "comparison requires receipt output",
         )
+        semantic_compare = bool(args.compare and q["profile"] == "semantic-v1")
+        require(
+            bool(args.previous_receipt)
+            == bool(args.previous_receipt_digest)
+            == semantic_compare,
+            "unexpected or missing previous receipt",
+        )
+        require(
+            not (
+                args.provider_profile is not None
+                or args.fixture_response
+                or args.allow_data_egress
+            )
+            or q["profile"] == "semantic-v1",
+            "unexpected provider",
+        )
         roots = {}
         for binding in args.repo:
             key, _, value = binding.partition("=")
@@ -152,6 +205,9 @@ def main(argv: list[str]) -> int:
             and all(
                 path != args.request.resolve()
                 and (not args.compare or path != args.compare.resolve())
+                and (
+                    not args.previous_receipt or path != args.previous_receipt.resolve()
+                )
                 and (
                     not args.fixture_response or path != args.fixture_response.resolve()
                 )
@@ -175,11 +231,32 @@ def main(argv: list[str]) -> int:
                     if args.compare
                     else None
                 )
+                previous_config = None
+                if semantic_compare:
+                    prior = read(args.previous_receipt)
+                    require(
+                        digest(prior) == args.previous_receipt_digest
+                        and prior["schema"] == "architecture-execution/v1"
+                        and prior["request_digest"] == digest(q)
+                        and prior["report_digest"] == args.report_digest
+                        and isinstance(prior["config"], dict)
+                        and prior["config"]["profile"] == q["profile"],
+                        "invalid previous receipt",
+                    )
+                    previous_config = prior["config"]
                 result, receipt = run(q, roots, inv, route, args.cache, args.full)
                 if previous:
                     receipt["comparison"] = dict(
                         previous=previous["report_digest"],
-                        variation=any(
+                        previous_config_digest=digest(previous_config)
+                        if semantic_compare
+                        else None,
+                        config_changed=semantic_compare
+                        and previous_config != receipt["config"],
+                        variation=(
+                            semantic_compare and previous_config != receipt["config"]
+                        )
+                        or any(
                             previous[k] != result[k]
                             for k in ("conclusion", "execution", "coverage", "findings")
                         ),
@@ -195,7 +272,14 @@ def main(argv: list[str]) -> int:
             else json.dumps(result, sort_keys=True, indent=2, ensure_ascii=False)
         )
         return 0
-    except (ValueError, ReviewSenseiError, OSError, KeyError, RecursionError):
+    except (
+        ValueError,
+        ReviewSenseiError,
+        OSError,
+        KeyError,
+        TypeError,
+        RecursionError,
+    ):
         print(
             "architecture-audit: invalid input, binding, receipt or unavailable resource",
             file=sys.stderr,

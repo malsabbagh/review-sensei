@@ -63,6 +63,11 @@ def semantic(inv: Inventory, rule: Record, s: Source, route: Route) -> tuple[str
                 and response.model == route.provider.model,
                 "unexpected route",
             )
+            if route.profile == "fixture":
+                require(
+                    digest(["fixture", response.text]) == route.config_digest,
+                    "fixture changed",
+                )
             result = parse(response.text)
             require(set(result) == {"verdict", "line"}, "invalid response")
             verdict, line = result["verdict"], result["line"]
@@ -78,7 +83,14 @@ def semantic(inv: Inventory, rule: Record, s: Source, route: Route) -> tuple[str
                 return "semantic_unknown", 1
             if verdict == "observation" and first is None:
                 first = line
-    except (ReviewSenseiError, ValueError, OSError, RecursionError):
+    except (
+        ReviewSenseiError,
+        ValueError,
+        OSError,
+        KeyError,
+        TypeError,
+        RecursionError,
+    ):
         return "failed_batch", 1
     return ("observation", first) if first else ("clean", 1)
 
@@ -209,12 +221,13 @@ def assemble(
 ) -> Record:
     rows: list[Record] = []
     findings = []
-    for reason in inv.gaps:
+    for gap in inv.gaps:
+        reason, _, path = gap.partition(":")
         rows.append(
             dict(
                 rule_id="_inventory",
                 repo_id=q["repo_id"],
-                scope=reason,
+                scope=path or reason,
                 kind="module",
                 status="unknown",
                 reason=reason,
