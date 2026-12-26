@@ -57,6 +57,8 @@ from review_sensei.workspace_checkpoint import (
     write_run_manifest_checked,
 )
 
+from .v6_finding_targets import FindingTargets
+from .v6_maintainer_commands import collect_workspace_snapshot
 from .v6_recovery_ledger import (
     BatchAttemptRecord,
     BatchDispatchRecord,
@@ -533,6 +535,8 @@ def _finding_instance_id_for_row(
 def _extract_authorizations_and_findings(
     records: Sequence[V6LedgerRecord],
     *,
+    repository: str,
+    pull_request: int,
     operation_id: str,
     current_head_sha: str,
     projected_head_sha: str,
@@ -542,6 +546,33 @@ def _extract_authorizations_and_findings(
     authorizations: list[dict[str, Any]] = []
     dispositions_by_instance: dict[str, dict[str, Any]] = {}
     auth_counter = 0
+
+    scoped = [rec for rec in records if rec.operation_id == operation_id]
+    # Use the same canonical instance and collision-aware labels as commands.
+    native = any(
+        "_v6_review_envelope" in item
+        for rec in scoped
+        if isinstance(rec, UnresolvedResultRecord)
+        for item in rec.findings_payload
+    )
+    snapshot = (
+        collect_workspace_snapshot(
+            scoped,
+            repository=repository,
+            pull_request=pull_request,
+            operation_id=operation_id,
+            head_sha=projected_head_sha,
+        )
+        if native
+        else None
+    )
+    targets = FindingTargets(snapshot.target_history if snapshot else ())
+    labels = targets.identifiers()
+    current = (
+        {item.target.instance for item in snapshot.findings_on_head}
+        if snapshot
+        else set()
+    )
 
     for rec in records:
         if not isinstance(rec, MaintainerStateRecord):
@@ -554,17 +585,22 @@ def _extract_authorizations_and_findings(
             fp = str(disp.get("fingerprint") or "")
             # A native short label is for display. Decisions are keyed by
             # the entire instance digest, never a shared prefix.
-            if (
-                isinstance(disp_ref, str)
-                and disp_ref.startswith("RS-")
-                and len(fp) == 64
-            ):
-                disp_ref = fp
-            head_matches = disp_head == current_head_sha
+            label_matches = True
+            if isinstance(disp_ref, str) and disp_ref.startswith("RS-"):
+                label_matches = (
+                    fp in current
+                    and labels.get(fp) == disp_ref
+                    and targets.matching_prefix(disp_ref[3:].lower(), displayed=True)
+                    == {fp}
+                )
+                disp_ref = fp if label_matches else None
+            head_matches = (
+                disp_head == rec.pr_head_sha == current_head_sha == projected_head_sha
+            )
             policy_matches = current_policy_digest is None or (
                 isinstance(disp_policy, str) and disp_policy == current_policy_digest
             )
-            active = head_matches and policy_matches
+            active = head_matches and policy_matches and label_matches
             auth_entry: dict[str, Any] = {
                 "auth_id": f"{rec.record_id}:{auth_counter}",
                 "operation_id": rec.operation_id,
@@ -584,20 +620,8 @@ def _extract_authorizations_and_findings(
 
     resolved_set = {str(tid) for tid in resolved_thread_ids}
     raw_findings: list[tuple[str, str, Mapping[str, Any]]] = []
-    scoped = [rec for rec in records if rec.operation_id == operation_id]
-    # The published envelope is one result containing findings, not itself
-    # a finding. Use the same instance keys and carried rows as commands.
-    if any(
-        "_v6_review_envelope" in item
-        for rec in scoped
-        if isinstance(rec, UnresolvedResultRecord)
-        for item in rec.findings_payload
-    ):
-        from .v6_maintainer_commands import _collect_ledger_snapshot
-
-        snapshot = _collect_ledger_snapshot(
-            [(i, None, r) for i, r in enumerate(scoped)], head_sha=projected_head_sha
-        )
+    # A published envelope contains findings and is not itself a finding.
+    if snapshot is not None:
         for finding in snapshot.findings_on_head:
             raw_findings.append(
                 (
@@ -881,6 +905,7 @@ def project_v6_pr_ledger(
     check_conclusion: str | None = None,
     approval_review_id: int | None = None,
     native_approval: NativeApprovalReadback | None = None,
+    check_scan_inconclusive: bool = False,
     resolved_thread_ids: Sequence[str] = (),
     has_active_writer_conflict: bool = False,
     missing_pr_evidence: Sequence[str] = (),
@@ -921,6 +946,8 @@ def project_v6_pr_ledger(
     )
     findings, authorizations = _extract_authorizations_and_findings(
         ledger_records,
+        repository=repository,
+        pull_request=pull_request,
         operation_id=operation_id,
         current_head_sha=effective_head,
         projected_head_sha=projected_head_sha,
@@ -966,6 +993,12 @@ def project_v6_pr_ledger(
         )
     )
 
+    if check_scan_inconclusive:
+        # Keep the original review receipt visible while withholding any
+        # further action on an incomplete or conflicting check observation.
+        lane["next_safe_action"] = "hold"
+        lane["writer_eligibility"] = "held_requires_reconcile"
+        lane["reason"] = redact_bounded_text("native check scan inconclusive")
     if lane["acknowledgment_state"] != "acknowledged":
         readback_effect = None
     effective_check_run_id = check_run_id
@@ -1002,12 +1035,14 @@ def project_v6_pr_ledger(
         "receipt_record_id": lane["receipt_record_id"],
         "check_run_id": effective_check_run_id,
         "check_conclusion": check_conclusion,
+        "check_scan_inconclusive": check_scan_inconclusive,
         "approval_review_id": effective_approval_id,
         "reconciled_after_lost_write": lane["reconciled_after_lost_write"],
         # Receipts and effect IDs record delivery. They do not observe the
         # current native App verdict and check, even for an approval write.
         "current_approval_valid": (
             native_approval is not None
+            and not check_scan_inconclusive
             and current_head_sha == projected_head_sha
             and lane["acknowledgment_state"] == "acknowledged"
             and check_conclusion == "success"
@@ -1308,6 +1343,7 @@ def reconstruct_v6_workspace_from_pr_evidence(
     check_conclusion: str | None = None,
     approval_review_id: int | None = None,
     native_approval: NativeApprovalReadback | None = None,
+    check_scan_inconclusive: bool = False,
     resolved_thread_ids: Sequence[str] = (),
     has_active_writer_conflict: bool = False,
     missing_pr_evidence: Sequence[str] = (),
@@ -1337,6 +1373,7 @@ def reconstruct_v6_workspace_from_pr_evidence(
         check_conclusion=check_conclusion,
         approval_review_id=approval_review_id,
         native_approval=native_approval,
+        check_scan_inconclusive=check_scan_inconclusive,
         resolved_thread_ids=resolved_thread_ids,
         has_active_writer_conflict=has_active_writer_conflict,
         missing_pr_evidence=missing_pr_evidence,

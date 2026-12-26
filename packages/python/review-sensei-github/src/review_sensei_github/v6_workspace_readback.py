@@ -11,7 +11,7 @@ from review_sensei.errors import ReviewInputError, ReviewSenseiError
 from .v6_coordinator_client import V6CoordinatorClient
 from .v6_credential_matrix import CredentialKind
 from .v6_maintainer_commands import (
-    _collect_ledger_snapshot,
+    collect_workspace_snapshot,
     read_maintainer_surface,
 )
 from .v6_native_check import NativeCheck
@@ -25,9 +25,11 @@ from .v6_post_delivery import (
 from .v6_recovery_engine import _match_native_effects_for_intent, _native_review_writer
 from .v6_recovery_ledger import (
     BatchDispatchRecord,
+    BatchPlanManifestRecord,
     BatchPlanRecord,
     CompletionReceiptRecord,
     DurableHoldRecord,
+    ResultManifestRecord,
     UnresolvedResultRecord,
     V6LedgerRecord,
     WriteIntentRecord,
@@ -114,20 +116,21 @@ def _review_id(evidence: _ReviewEvidence, operation: str, kind: str) -> int | No
     return int(receipt.github_effect_id)
 
 
-def _check_readback(check: NativeCheck) -> tuple[int | None, str | None]:
+def _check_readback(check: NativeCheck) -> tuple[int | None, str | None, bool]:
+    """Return matched ID, conclusion and whether the scan was inconclusive."""
     pair = _receipt(check.ledger(), check.op, check.head, "check_run", check.path)
     if not pair or pair[0].payload_sha256 != check.digest:
-        return None, None
+        return None, None, False
     try:
         row = check.scan()
     except (ReviewSenseiError, OSError):
-        return None, None
+        return None, None, True
     if not row or row.get("id") != pair[1].github_effect_id:
-        return None, None
+        return None, None, False
     conclusion = row.get("conclusion")
-    return row["id"], conclusion if row.get("status") == "completed" and isinstance(
-        conclusion, str
-    ) else None
+    if row.get("status") != "completed" or not isinstance(conclusion, str):
+        conclusion = None
+    return row["id"], conclusion, False
 
 
 def rebuild_after_v6_review(
@@ -141,7 +144,8 @@ def rebuild_after_v6_review(
     """Read the authenticated ledger, current native reviews and PR-scoped check.
 
     Keep partial or unavailable observations out of the affirmative verdict.
-    A failed scan leaves the last successful snapshot available to offline-status.
+    Failed PR reads leave the prior snapshot available to offline-status.
+    An inconclusive check scan holds the new observation separately from delivery.
     """
     repo = f"{config.owner}/{config.repo}"
     pr = config.pull_request
@@ -221,12 +225,8 @@ def rebuild_after_v6_review(
     )
     records = evidence.ledger
     scoped = [r for r in records if r.operation_id == operation]
-    snapshot = _collect_ledger_snapshot(
-        [(i, None, r) for i, r in enumerate(scoped)],
-        head_sha=head,
-        owner=config.owner,
-        repo=config.repo,
-        pull_request=pr,
+    snapshot = collect_workspace_snapshot(
+        records, repository=repo, pull_request=pr, operation_id=operation, head_sha=head
     )
     results = snapshot.unresolved_records
     plan = next(iter(snapshot.batch_plans), None)
@@ -280,7 +280,7 @@ def rebuild_after_v6_review(
         evidence.bot_user_id,
     ):
         approval_id = None
-    check_id, conclusion = _check_readback(
+    check_id, conclusion, inconclusive = _check_readback(
         NativeCheck(
             client=client,
             repository=repo,
@@ -336,7 +336,15 @@ def rebuild_after_v6_review(
     projection: list[V6LedgerRecord] = [
         r
         for r in records
-        if not isinstance(r, (UnresolvedResultRecord, BatchPlanRecord))
+        if not isinstance(
+            r,
+            (
+                UnresolvedResultRecord,
+                ResultManifestRecord,
+                BatchPlanRecord,
+                BatchPlanManifestRecord,
+            ),
+        )
     ]
     if plan:
         projection.append(plan)
@@ -356,6 +364,7 @@ def rebuild_after_v6_review(
         story_id=config.story_id,
         check_run_id=check_id,
         check_conclusion=conclusion,
+        check_scan_inconclusive=inconclusive,
         approval_review_id=approval_id,
         resolved_thread_ids=outcome.resolved_thread_ids,
         has_active_writer_conflict=conflict,

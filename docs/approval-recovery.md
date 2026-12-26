@@ -235,6 +235,9 @@ workspace unset skips this observation.
 A true `current_approval_valid` describes the observed head at that time.
 Inspect the latest native verdict again before any merge. If PR or
 coordinator reads fail, use the last successful projection if one exists.
+An unreadable or conflicting check scan sets `check_scan_inconclusive` and
+holds the observation. A completed scan with no matching check leaves that
+flag false. Neither result can substantiate approval.
 
 ```sh
 review-sensei-github workspace offline-status --sensei-dir "$SENSEI_DIR" --run-namespace "$RUN_NAMESPACE"

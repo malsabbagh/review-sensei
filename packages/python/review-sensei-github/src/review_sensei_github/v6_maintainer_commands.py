@@ -1607,6 +1607,29 @@ def _collect_ledger_snapshot(
     )
 
 
+def collect_workspace_snapshot(
+    records: Sequence[V6LedgerRecord],
+    *,
+    repository: str,
+    pull_request: int,
+    operation_id: str,
+    head_sha: str,
+) -> _LedgerHeadSnapshot:
+    """Resolve one authenticated operation in ledger order, without network reads.
+
+    Callers supply PR-bound records, not comment IDs or transport metadata.
+    Use the same manifest, checkpoint and finding rules as the command reader.
+    """
+    owner, repo = repository.split("/", 1)
+    return _collect_ledger_snapshot(
+        [(i, None, r) for i, r in enumerate(records) if r.operation_id == operation_id],
+        head_sha=head_sha,
+        owner=owner,
+        repo=repo,
+        pull_request=pull_request,
+    )
+
+
 def _latest_saved_envelope(
     snapshot: _LedgerHeadSnapshot,
 ) -> Mapping[str, Any] | None:

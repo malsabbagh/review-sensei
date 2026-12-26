@@ -3115,6 +3115,19 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                 ]
                 self.assertEqual(projection["current_approval_valid"], valid)
                 self.assertEqual(projection["effect_certainty"], "confirmed")
+                if label == "missing-check":
+                    self.assertFalse(projection["check_scan_inconclusive"])
+        with patch(
+            "review_sensei_github.v6_workspace_readback.NativeCheck.scan",
+            side_effect=OSError("fixture unavailable"),
+        ):
+            unavailable = rebuild_after_v6_review(self.tmp / "unreadable", **params)[
+                "export_payload"
+            ]
+            self.assertTrue(unavailable["check_scan_inconclusive"])
+            self.assertEqual(unavailable["next_safe_action"], "hold")
+            self.assertEqual(unavailable["effect_certainty"], "confirmed")
+            self.assertFalse(unavailable["current_approval_valid"])
         # Keep the native verdict, check and saved outcome intact but remove
         # individual pieces of their authenticated history. No saved result
         # substitutes for the plan and its completed batch evidence.

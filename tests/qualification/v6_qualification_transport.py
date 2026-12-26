@@ -862,8 +862,6 @@ def run_installed(
             "EFFECT_KIND": "pr_review_publish",
             "OPERATION_ID": "",
         }
-        if workspace is not None:
-            env["SENSEI_DIR"] = str(workspace.absolute())
         subprocess.run(
             [env["FIXTURE_PYTHON"], "-I", env["FIXTURE_DRIVER"], str(request), "plan"],
             cwd=repo,
@@ -881,6 +879,8 @@ def run_installed(
         env["V6_EXPECTED_PLAN_SHA"] = plan["plan_sha"]
         if fault == {"invalid_runner_input": "pull_request"}:
             env["PULL_REQUEST"] = "invalid-number"
+        if workspace is not None:
+            env["SENSEI_DIR"] = str(workspace.absolute())
         completed = subprocess.run(
             ["bash", "-c", textwrap.dedent(block)],
             cwd=repo,

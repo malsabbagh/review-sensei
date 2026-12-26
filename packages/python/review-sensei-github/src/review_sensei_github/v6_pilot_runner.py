@@ -117,6 +117,7 @@ from .v6_throttle_resume import (
     workflow_wait_seconds,
 )
 from .v6_transport import (
+    CredentialQuotaTracker,
     DualCredentialGitHubClient,
     DualCredentialTransport,
     evaluate_throttle_wait,
@@ -911,7 +912,7 @@ class V6PilotRunner:
         self.sleeper = sleeper
         self.broker_fence_verifier = broker_fence_verifier
         self.is_ghec = is_ghec
-        self.workspace_reader: DualCredentialGitHubClient | None = None
+        self.workspace_read_quota: CredentialQuotaTracker | None = None
 
     def _complete_reconcile_with_cursor_resume(
         self,
@@ -1932,6 +1933,7 @@ class V6PilotRunner:
     ) -> V6PilotRunOutcome:
         """Execute one full v6 coordinator + PR-governed recovery lifecycle."""
 
+        self.workspace_read_quota = None
         if resume is None:
             return self._run(config, resume=None)
 
@@ -3220,13 +3222,8 @@ class V6PilotRunner:
             )
             post_delivery_client = dual_client
             if config.sensei_dir is not None or "SENSEI_DIR" in os.environ:
-                # Reuse this run's workflow read budget without retaining its App transport.
-                self.workspace_reader = DualCredentialGitHubClient(
-                    workflow_token_transport=self.workflow_token_transport,
-                    broker_app_transport=_FailClosedReadOnlyAppTransport(),
-                    workflow_quota=dual_client.workflow_quota,
-                    is_ghec=self.is_ghec,
-                )
+                # Share this run's read budget, without retaining either client.
+                self.workspace_read_quota = dual_client.workflow_quota
             fence_verifier = (
                 self.broker_fence_verifier
                 if self.broker_fence_verifier is not None
@@ -4522,8 +4519,9 @@ def run_v6_pilot(
         )
         if resolved_ws["configured"] and resolved_ws["root"] is not None:
             try:
+                quota, runner.workspace_read_quota = runner.workspace_read_quota, None
                 if (
-                    runner.workspace_reader is not None
+                    quota is not None
                     and config.effect_kind == "pr_review_publish"
                     and outcome.lease_released
                     and outcome.slot_key is not None
@@ -4534,22 +4532,27 @@ def run_v6_pilot(
                         resolved_ws["root"],
                         config=config,
                         outcome=outcome,
-                        client=runner.workspace_reader,
+                        client=DualCredentialGitHubClient(
+                            workflow_token_transport=workflow_token_transport,
+                            broker_app_transport=_FailClosedReadOnlyAppTransport(),
+                            workflow_quota=quota,
+                            is_ghec=is_ghec,
+                        ),
                         coordinator=coordinator,
                     )
-                    return outcome
-                project_v6_pilot_outcome(
-                    resolved_ws["root"],
-                    repository=f"{config.owner}/{config.repo}",
-                    pull_request=config.pull_request,
-                    operation_id=config.operation_id,
-                    head_sha=config.head_sha,
-                    base_sha=config.base_sha,
-                    outcome=outcome,
-                    workspace_id=config.workspace_id,
-                    correlation_id=config.correlation_id,
-                    story_id=config.story_id,
-                )
+                else:
+                    project_v6_pilot_outcome(
+                        resolved_ws["root"],
+                        repository=f"{config.owner}/{config.repo}",
+                        pull_request=config.pull_request,
+                        operation_id=config.operation_id,
+                        head_sha=config.head_sha,
+                        base_sha=config.base_sha,
+                        outcome=outcome,
+                        workspace_id=config.workspace_id,
+                        correlation_id=config.correlation_id,
+                        story_id=config.story_id,
+                    )
             except Exception as exc:
                 print(
                     f"review-sensei: warning: workspace projection skipped: {redact_secrets(str(exc))[:256]}",

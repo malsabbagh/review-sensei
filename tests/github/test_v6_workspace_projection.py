@@ -147,6 +147,148 @@ class _FakePilotOutcome:
 
 
 class V6WorkspaceProjectionTests(unittest.TestCase):
+    def test_workspace_summary_fallback_keeps_exact_outcome_and_never_scans(
+        self,
+    ) -> None:
+        from unittest.mock import patch
+
+        from review_sensei_github.v6_pilot_runner import (
+            V6PilotRunConfig,
+            V6PilotRunner,
+            V6PilotRunOutcome,
+            run_v6_pilot,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for kind, released in (
+                ("pr_review_publish", False),
+                ("issue_comment", True),
+            ):
+                with self.subTest(kind=kind):
+                    cfg = V6PilotRunConfig(
+                        owner=REPO.split("/")[0],
+                        repo=REPO.split("/")[1],
+                        repository_id=REPO_ID,
+                        pull_request=PR_NUM,
+                        operation_id=OP_ID,
+                        head_sha=HEAD_1,
+                        base_sha=BASE_SHA,
+                        sensei_dir=Path(tmp) / kind,
+                        effect_kind=kind,
+                    )
+                    outcome = V6PilotRunOutcome(
+                        status="hold",
+                        slot_key=SLOT_KEY,
+                        generation=1,
+                        lease_epoch=1,
+                        coordinator_state="IDLE",
+                        lease_released=released,
+                    )
+
+                    def run(runner, config):
+                        runner.workspace_read_quota = object()
+                        return outcome
+
+                    with (
+                        patch.object(V6PilotRunner, "run", run),
+                        patch(
+                            "review_sensei_github.v6_workspace_projection.project_v6_pilot_outcome"
+                        ) as summary,
+                        patch(
+                            "review_sensei_github.v6_workspace_readback.rebuild_after_v6_review"
+                        ) as reader,
+                    ):
+                        actual = run_v6_pilot(
+                            cfg, coordinator=object(), workflow_token_transport=object()
+                        )
+                    self.assertIs(actual, outcome)
+                    summary.assert_called_once()
+                    self.assertIs(summary.call_args.kwargs["outcome"], outcome)
+                    reader.assert_not_called()
+
+    def test_native_labels_require_a_single_matching_instance_in_mixed_results(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_finding_targets import (
+            FindingTarget,
+            FindingTargets,
+        )
+        from review_sensei_github.v6_recovery_ledger import (
+            canonical_sha256,
+            record_to_dict,
+        )
+        from review_sensei_github.v6_workspace_projection import (
+            _extract_authorizations_and_findings,
+        )
+
+        from review_sensei.models import ReviewComment
+
+        row = {"path": "app.py", "line": 1, "side": "RIGHT", "body": "Check quantity."}
+        sibling = dict(row, body="Preserve the total.")
+        targets = [
+            FindingTarget.for_comment(ReviewComment(**item)) for item in (row, sibling)
+        ]
+        first, second = (target.instance for target in targets)
+        labels = FindingTargets(targets).identifiers()
+        plan = _plan()
+        batch = replace(
+            _completed_batch_records("b1")[1],
+            plan_sha256=canonical_sha256(record_to_dict(plan)),
+            findings=(row, sibling),
+        )
+        payload = ({"_v6_review_envelope": True, "findings": [row, sibling]}, row)
+        result = UnresolvedResultRecord(
+            record_id="mixed",
+            operation_id=OP_ID,
+            pr_head_sha=HEAD_1,
+            payload_sha256=canonical_sha256(payload),
+            findings_payload=payload,
+            required_evidence_digests=(),
+        )
+        for ref, valid in (
+            (labels[first], True),
+            (labels[second], False),
+            ("RS-", False),
+        ):
+            with self.subTest(ref=ref):
+                state = MaintainerStateRecord(
+                    record_id="cmd",
+                    operation_id="command",
+                    pr_head_sha=HEAD_1,
+                    actor="alice",
+                    updated_at=NOW_ISO,
+                    dispositions=(
+                        {
+                            "head_sha": HEAD_1,
+                            "finding_reference": ref,
+                            "fingerprint": first,
+                            "policy_digest": POLICY_SHA,
+                            "actor": "alice",
+                            "action": "accept-risk",
+                            "reason": "one instance",
+                            "recorded_at": NOW_ISO,
+                        },
+                    ),
+                )
+                findings, auth = _extract_authorizations_and_findings(
+                    [plan, batch, result, state],
+                    repository=REPO,
+                    pull_request=PR_NUM,
+                    operation_id=OP_ID,
+                    current_head_sha=HEAD_1,
+                    projected_head_sha=HEAD_1,
+                    current_policy_digest=POLICY_SHA,
+                    resolved_thread_ids=(),
+                )
+                self.assertCountEqual(
+                    [f["finding_instance_id"] for f in findings], [first, second]
+                )
+                self.assertEqual(
+                    {f["finding_instance_id"]: f["status"] for f in findings},
+                    {first: "disposed" if valid else "open", second: "open"},
+                )
+                self.assertEqual(auth[0]["active_for_head"], valid)
+
     def test_ephemeral_disk_loss_rebuilds_from_pr_ledger_with_zero_duplicate_calls(
         self,
     ) -> None:
@@ -1062,6 +1204,8 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
                     ),
                     empty_state,
                 ],
+                repository=REPO,
+                pull_request=PR_NUM,
                 operation_id=OP_ID,
                 projected_head_sha=HEAD_1,
                 current_head_sha=HEAD_1,
@@ -1162,6 +1306,8 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
                         ),
                     ),
                 ],
+                repository=REPO,
+                pull_request=PR_NUM,
                 operation_id=OP_ID,
                 projected_head_sha=HEAD_2,
                 current_head_sha=HEAD_1,
