@@ -160,11 +160,25 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
         )
 
         with tempfile.TemporaryDirectory() as tmp:
-            for kind, released in (
-                ("pr_review_publish", False),
-                ("issue_comment", True),
+            for kind, released, slot, admitted, reason in (
+                (
+                    "pr_review_publish",
+                    False,
+                    SLOT_KEY,
+                    True,
+                    "review lease not released",
+                ),
+                ("issue_comment", True, SLOT_KEY, True, "not a review publication"),
+                ("pr_review_publish", True, None, True, "no native PR slot"),
+                (
+                    "pr_review_publish",
+                    True,
+                    SLOT_KEY,
+                    False,
+                    "no workflow reader admitted",
+                ),
             ):
-                with self.subTest(kind=kind):
+                with self.subTest(reason=reason):
                     cfg = V6PilotRunConfig(
                         owner=REPO.split("/")[0],
                         repo=REPO.split("/")[1],
@@ -173,12 +187,12 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
                         operation_id=OP_ID,
                         head_sha=HEAD_1,
                         base_sha=BASE_SHA,
-                        sensei_dir=Path(tmp) / kind,
+                        sensei_dir=Path(tmp) / reason,
                         effect_kind=kind,
                     )
                     outcome = V6PilotRunOutcome(
                         status="hold",
-                        slot_key=SLOT_KEY,
+                        slot_key=slot,
                         generation=1,
                         lease_epoch=1,
                         coordinator_state="IDLE",
@@ -186,14 +200,16 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
                     )
 
                     def run(runner, config, *, observe_quota):
-                        observe_quota(object())
+                        if admitted:
+                            observe_quota(object())
                         return outcome
 
                     with (
                         patch.object(V6PilotRunner, "run", run),
                         patch("sys.stderr", new_callable=io.StringIO) as err,
                         patch(
-                            "review_sensei_github.v6_workspace_projection.project_v6_pilot_outcome"
+                            "review_sensei_github.v6_workspace_projection.project_v6_pilot_outcome",
+                            wraps=project_v6_pilot_outcome,
                         ) as summary,
                         patch(
                             "review_sensei_github.v6_workspace_readback.rebuild_after_v6_review"
@@ -203,15 +219,21 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
                             cfg, coordinator=object(), workflow_token_transport=object()
                         )
                     self.assertIs(actual, outcome)
-                    reason = (
-                        "not a review publication"
-                        if released
-                        else "review lease not released"
+                    self.assertEqual(
+                        summary.call_args.kwargs["summary_reason"].value, reason
                     )
                     self.assertIn(f"workspace summary only ({reason})", err.getvalue())
                     summary.assert_called_once()
                     self.assertIs(summary.call_args.kwargs["outcome"], outcome)
                     reader.assert_not_called()
+                    if kind == "pr_review_publish":
+                        (artifact,) = (Path(tmp) / reason).glob(
+                            "review-sensei/v1/runs/*/artifacts/sha256/*"
+                        )
+                        recorded = json.loads(artifact.read_bytes())
+                        self.assertEqual(recorded["summary_reason"], reason)
+                        self.assertEqual(recorded["next_safe_action"], "hold")
+                        self.assertFalse(recorded["current_approval_valid"])
 
     def test_native_labels_require_a_single_matching_instance_in_mixed_results(
         self,
@@ -712,6 +734,43 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
             self.assertEqual(by_id["inst-B"]["status"], "open")
             self.assertIsNone(by_id["inst-B"]["disposition"])
 
+            # A literal display ID in a legacy (non-envelope) record is still
+            # matched against its exact row and full saved fingerprint.
+            legacy_ref = "RS-ABCD12"
+            legacy = replace(
+                records[1],
+                findings_payload=(
+                    dict(
+                        records[1].findings_payload[0], finding_instance_id=legacy_ref
+                    ),
+                    records[1].findings_payload[1],
+                ),
+            )
+            for ref, expected_status in (
+                (legacy_ref, "disposed"),
+                ("RS-ABCD13", "open"),
+            ):
+                state = replace(
+                    records[2],
+                    dispositions=(
+                        dict(records[2].dispositions[0], finding_reference=ref),
+                    ),
+                )
+                old = project_v6_pr_ledger(
+                    Path(tmp) / ref,
+                    repository=REPO,
+                    pull_request=PR_NUM,
+                    operation_id=OP_ID,
+                    projected_head_sha=HEAD_1,
+                    current_head_sha=HEAD_1,
+                    policy_digest=POLICY_SHA,
+                    ledger_records=[legacy, state],
+                )["export_payload"]
+                self.assertEqual(
+                    [item["status"] for item in old["finding_instances"]],
+                    [expected_status, "open"],
+                )
+
             # Subsequent head: prior authorization & approval are stale/superseded.
             stale = project_v6_pr_ledger(
                 ws_root,
@@ -991,6 +1050,11 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
             info1 = inspect_workspace_run(ws_root, ns)
             self.assertEqual(info1["authority_mode"], "projected_from_remote")
             self.assertEqual(info1["latest_acknowledgment_state"], "acknowledged")
+            (summary,) = ws_root.glob("review-sensei/v1/runs/*/artifacts/sha256/*")
+            payload = json.loads(summary.read_bytes())
+            self.assertEqual(payload["next_safe_action"], "hold")
+            self.assertFalse(payload["current_approval_valid"])
+            self.assertTrue(payload["summary_reason"])
             self.assertFalse(info1["authoritative_approval"])
 
             # Simulate ephemeral disk loss and replay twice: zero duplicate effects/calls.
@@ -1283,7 +1347,7 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
             self.assertEqual(wrong_head_out["checkpoint"]["next_safe_action"], "hold")
 
             # RS-A26626: active disposition for HEAD_1 must not dispose finding from HEAD_2.
-            stale_finding_rows, _ = _extract_authorizations_and_findings(
+            stale_finding_rows, stale_auth = _extract_authorizations_and_findings(
                 [
                     UnresolvedResultRecord(
                         record_id="res-stale-head",
@@ -1328,6 +1392,8 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
                 resolved_thread_ids=(),
             )
             self.assertEqual(stale_finding_rows[0]["status"], "open")
+            self.assertFalse(stale_auth[0]["matched_projected_head"])
+            self.assertFalse(stale_auth[0]["active_for_head"])
 
             # Finding 7: projection error must not fail an already-completed authoritative outcome.
             receipt = CompletionReceiptRecord(

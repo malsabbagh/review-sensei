@@ -80,6 +80,13 @@ PROJECTION_EXPORT_SCHEMA = "review.v6.receipt-projection-export/1.0"
 AUTHORITY_NON_AUTHORITATIVE = "non_authoritative_projection"
 
 
+class SummaryReason(str, Enum):
+    OTHER_EFFECT = "not a review publication"
+    LEASE_PENDING = "review lease not released"
+    NO_SLOT = "no native PR slot"
+    NO_READER = "no workflow reader admitted"
+
+
 class CheckReadback(str, Enum):
     NOT_OBSERVED = "not_observed"
     UNBOUND = "unbound"
@@ -567,7 +574,7 @@ def _extract_authorizations_and_findings(
     )
     snapshot = (
         collect_workspace_snapshot(
-            scoped,
+            records,
             repository=repository,
             pull_request=pull_request,
             operation_id=operation_id,
@@ -596,7 +603,9 @@ def _extract_authorizations_and_findings(
             # A native short label is for display. Decisions are keyed by
             # the entire instance digest, never a shared prefix.
             label_matches = True
-            if native or (isinstance(disp_ref, str) and disp_ref.startswith("RS-")):
+            # Records-only legacy rows use their literal instance ID. They
+            # never expand an RS label into a prefix match or a digest.
+            if native:
                 label_matches = (
                     isinstance(disp_ref, str)
                     and fp in current
@@ -1061,6 +1070,7 @@ def project_v6_pr_ledger(
         # current native App verdict and check, even for an approval write.
         "current_approval_valid": (
             native_approval is not None
+            and effect_kind == "pr_review_publish"
             and check_readback is CheckReadback.MATCHED
             and current_head_sha == projected_head_sha
             and lane["acknowledgment_state"] == "acknowledged"
@@ -1438,6 +1448,7 @@ def project_v6_pilot_outcome(
     correlation_id: str | None = None,
     story_id: str | None = None,
     recorded_at: str | None = None,
+    summary_reason: SummaryReason | None = None,
 ) -> dict[str, Any]:
     """Project a ``V6PilotRunOutcome`` into Review's workspace when opted in."""
     now_iso = recorded_at or utc_now_iso()
@@ -1504,11 +1515,21 @@ def project_v6_pilot_outcome(
         next_action = "hold"
         writer_elig = "held_requires_reconcile"
 
+    missing_observation = summary_reason not in (None, SummaryReason.OTHER_EFFECT)
+    if missing_observation:
+        next_action = "hold"
+        writer_elig = "held_requires_reconcile"
+    freshness = {
+        "mode": "last_seen_export" if missing_observation else "fresh_readback",
+        "observed_at": now_iso,
+    }
     redacted_payload: dict[str, Any] = {
         "schema": PROJECTION_EXPORT_SCHEMA,
         "authority_model": "github_pr_resident_ledger",
         "local_projection_authoritative": False,
         "projection_mode": "outcome_summary",
+        "summary_reason": summary_reason.value if summary_reason else None,
+        "next_safe_action": next_action,
         "current_approval_valid": False,
         "repository": repository,
         "pull_request": pull_request,
@@ -1579,7 +1600,7 @@ def project_v6_pilot_outcome(
             "admitted_revision": 1,
             "authority_mode": "projected_from_remote",
             "writer_eligibility": writer_elig,
-            "freshness": {"mode": "fresh_readback", "observed_at": now_iso},
+            "freshness": freshness,
             "storage_backend": _validate_hosted_backend(None),
             "native_store": {
                 "kind": "remote_pr_ledger",
@@ -1605,7 +1626,10 @@ def project_v6_pilot_outcome(
     )
     seq = next_native_sequence(rdir, product=PRODUCT_NAME, run_id=operation_id)
     corr_id = correlation_id or f"review-v6:{repository}#{pull_request}:{operation_id}"
-    reason = redact_bounded_text(f"v6 pilot outcome status={status}")
+    reason = redact_bounded_text(
+        f"v6 pilot outcome status={status}"
+        + (f", summary only ({summary_reason.value})" if summary_reason else "")
+    )
     ckpt = validate_checkpoint(
         {
             "schema": SCHEMA_CHECKPOINT,
@@ -1630,7 +1654,7 @@ def project_v6_pilot_outcome(
             "next_safe_action": next_action,
             "authority_mode": "projected_from_remote",
             "writer_eligibility": writer_elig,
-            "freshness": {"mode": "fresh_readback", "observed_at": now_iso},
+            "freshness": freshness,
             "record_authority": "immutable_export",
             "redacted_reason": reason,
             "contains_secrets": False,

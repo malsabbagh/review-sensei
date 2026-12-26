@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Keep legacy instance IDs and historical disposition matches visible without applying a live-head decision to another projection ([#867](https://github.com/malsabbagh/review-sensei/issues/867)).
 - Rebuild opted-in hosted review workspaces from PR evidence and check the exact native approval and check after lease release ([#867](https://github.com/malsabbagh/review-sensei/issues/867)).
 
 - Separate confirmed GitHub writes from current approval in hosted workspace projections and hold conflicting readbacks ([#867](https://github.com/malsabbagh/review-sensei/issues/867)).

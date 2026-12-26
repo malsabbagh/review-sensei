@@ -1617,7 +1617,9 @@ def collect_workspace_snapshot(
 ) -> _LedgerHeadSnapshot:
     """Resolve one authenticated operation in ledger order, without network reads.
 
-    Callers supply PR-bound records, not comment IDs or transport metadata.
+    Pass the projected head, even if the live PR has advanced. Other heads
+    cannot supply current findings. Callers supply PR-bound records, without
+    comment IDs or transport metadata.
     Use the same manifest, checkpoint and finding rules as the command reader.
     """
     owner, repo = repository.split("/", 1)

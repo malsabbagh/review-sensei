@@ -3153,6 +3153,49 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                     self.assertFalse(observed["current_approval_valid"])
                     if rec.operation_id.endswith(":check"):
                         self.assertEqual(observed["check_readback"], "unbound")
+                if (
+                    isinstance(rec, WriteIntentRecord)
+                    and rec.effect_kind == "pr_review_publish"
+                ):
+                    # All controls retain the original receipt and the successful
+                    # native surfaces. Head and path are fields of the intent.
+                    for key, changed in (
+                        (
+                            "head",
+                            dict(
+                                comment,
+                                body=format_v6_record_marker(
+                                    replace(rec, pr_head_sha="d" * 40)
+                                ),
+                            ),
+                        ),
+                        (
+                            "path",
+                            dict(
+                                comment,
+                                body=format_v6_record_marker(
+                                    replace(rec, target_location="/other/pr/reviews")
+                                ),
+                            ),
+                        ),
+                        (
+                            "author",
+                            dict(
+                                comment,
+                                user={"id": 9, "type": "User", "login": "someone"},
+                            ),
+                        ),
+                    ):
+                        comments[i] = changed
+                        with (
+                            self.subTest(binding=key),
+                            patch.object(self.pr, "comments", comments),
+                        ):
+                            observed = rebuild_after_v6_review(
+                                self.tmp / f"foreign-{key}", **params
+                            )["export_payload"]
+                            self.assertEqual(observed["check_readback"], "matched")
+                            self.assertFalse(observed["current_approval_valid"])
                 if isinstance(rec, WriteIntentRecord) and rec.effect_kind in {
                     "pr_review_publish",
                     "pr_approval_publish",
@@ -3178,6 +3221,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             BatchDispatchRecord,
             BatchOutputRecord,
             UnresolvedResultRecord,
+            WriteIntentRecord,
             CompletionReceiptRecord,
         ):
             for i, comment in enumerate(self.pr.comments):
@@ -3196,6 +3240,12 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                         "export_payload"
                     ]
                     self.assertFalse(projection["current_approval_valid"])
+                    if record_type is WriteIntentRecord and any(
+                        isinstance(r, WriteIntentRecord)
+                        and r.effect_kind == "pr_review_publish"
+                        for r in extract_v6_record_markers(comment["body"])
+                    ):
+                        self.assertEqual(projection["check_readback"], "matched")
                     if record_type in (BatchDispatchRecord, BatchOutputRecord):
                         self.assertEqual(projection["effect_certainty"], "confirmed")
         with patch.object(

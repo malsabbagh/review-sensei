@@ -4524,7 +4524,7 @@ def run_v6_pilot(
     if workspace_enabled:
         from review_sensei.workspace_checkpoint import resolve_sensei_root
 
-        from .v6_workspace_projection import project_v6_pilot_outcome
+        from .v6_workspace_projection import SummaryReason, project_v6_pilot_outcome
 
         resolved_ws = resolve_sensei_root(
             cli_sensei_dir=config.sensei_dir,
@@ -4556,15 +4556,15 @@ def run_v6_pilot(
                     )
                 else:
                     if config.effect_kind != "pr_review_publish":
-                        reason = "not a review publication"
+                        reason = SummaryReason.OTHER_EFFECT
                     elif not outcome.lease_released:
-                        reason = "review lease not released"
+                        reason = SummaryReason.LEASE_PENDING
                     elif outcome.slot_key is None:
-                        reason = "no native PR slot"
+                        reason = SummaryReason.NO_SLOT
                     else:
-                        reason = "no workflow reader admitted"
+                        reason = SummaryReason.NO_READER
                     print(
-                        f"review-sensei: workspace summary only ({reason})",
+                        f"review-sensei: workspace summary only ({reason.value})",
                         file=sys.stderr,
                     )
                     project_v6_pilot_outcome(
@@ -4575,6 +4575,7 @@ def run_v6_pilot(
                         head_sha=config.head_sha,
                         base_sha=config.base_sha,
                         outcome=outcome,
+                        summary_reason=reason,
                         workspace_id=config.workspace_id,
                         correlation_id=config.correlation_id,
                         story_id=config.story_id,

@@ -161,6 +161,21 @@ release. Compare the PR subject and idle coordinator generation around the
 read. Use existing receipt identities and command finding keys. The observer
 has a workflow reader and no App writer. Its output is disposable.
 
+A disposition for the live head cannot dispose a finding in an older
+projection. The record, disposition and projection need the same head and
+matching policy. `matched_projected_head` preserves the historical match.
+`active_for_head` also requires that the PR still has that head. Legacy rows
+keep literal instance references. Native envelopes bind the displayed label
+to one current instance using the command reader. This projection change
+does not rewrite prior decisions or the PR ledger.
+
+When a review job lacks its lease release, native slot or admitted reader,
+the summary records the reason, reports last-seen evidence and holds action.
+Other effect kinds retain their summary path. An intent binds the target and
+head. A receipt names the operation and original writer epoch and carries the
+intent's payload digest. Native readback checks the PR, head, effect ID and
+App writer independently.
+
 The extra GitHub reads consume the existing workflow read budget. Reusing
 cached IDs would cost less but could miss a dismissal or a failed check.
 A failed observation leaves the native outcome unchanged. Disable workspace
