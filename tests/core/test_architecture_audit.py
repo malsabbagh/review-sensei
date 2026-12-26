@@ -469,3 +469,66 @@ def test_inactive_policy_and_missing_blob(roots, monkeypatch):
         "review_sensei.architecture_audit.inventory.read_blobs", lambda *_: {}
     )
     assert evaluate(q, inventory(q, roots), Route())["conclusion"] == "incomplete"
+
+
+def test_semantic_admits_encoded_request_before_charging(roots):
+    from review_sensei.request_packing import EncodedRequest
+
+    class Oversized:
+        name = "test"
+        model = "test"
+
+        def encode_request(self, request):
+            assert len(request.prompt.encode()) < request.max_prompt_bytes
+            return EncodedRequest(
+                self.name, self.model, "local", b"x" * (request.max_prompt_bytes + 1)
+            )
+
+        def complete(self, request):
+            pytest.fail("over-budget wire reached provider")
+
+    q = fixture("clean.request")
+    q["profile"] = "semantic-v1"
+    q["baseline"]["rules"][0].update(kind="semantic", target="")
+    inv = inventory(repin(q, q["snapshot"][0]), roots)
+    route = Route(provider=Oversized(), budget=4096)
+    result = evaluate(q, inv, route)
+    assert route.calls == 0
+    assert result["conclusion"] == "incomplete"
+    assert result["coverage"][0]["reason"] == "failed_batch"
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_semantic_binds_wire_to_transport(roots, changed):
+    from review_sensei.models import ProviderResponse
+    from review_sensei.request_packing import EncodedRequest, consume_transport
+
+    class Adapter:
+        name = "test"
+        model = "test"
+
+        def encode_request(self, request):
+            return EncodedRequest(
+                self.name, self.model, "local", request.prompt.encode()
+            )
+
+        def complete(self, request):
+            from dataclasses import replace
+
+            wire = self.encode_request(request)
+            if changed:
+                wire = replace(wire, body=wire.body + b" ")
+            body, timeout = consume_transport(wire, request.timeout_seconds)
+            assert body == request.prompt.encode() and 0 < timeout <= 60
+            return ProviderResponse(
+                '{"verdict":"clean","line":1}', self.name, self.model
+            )
+
+    q = fixture("clean.request")
+    q["profile"] = "semantic-v1"
+    q["baseline"]["rules"][0].update(kind="semantic", target="")
+    inv = inventory(repin(q, q["snapshot"][0]), roots)
+    route = Route(provider=Adapter())
+    result = evaluate(q, inv, route)
+    assert route.calls == 1
+    assert result["conclusion"] == ("incomplete" if changed else "aligned")

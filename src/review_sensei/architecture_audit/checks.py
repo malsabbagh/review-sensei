@@ -11,6 +11,7 @@ from pathlib import PurePosixPath
 from ..errors import ReviewSenseiError
 from ..models import ProviderRequest
 from ..providers.base import ReviewProvider
+from ..request_packing import complete_primary, pack_primary
 from ..schemas import validate_public_document
 from .contract import Record, digest, finding, parse, report, require
 from .inventory import MANIFESTS, Inventory, Source
@@ -46,8 +47,17 @@ def semantic(inv: Inventory, rule: Record, s: Source, route: Route) -> tuple[str
                 max_response_bytes=4096,
                 timeout_seconds=min(remaining, 60),
             )
+            packed = pack_primary(
+                route.provider, request, require_wire=route.provider.name != "fixture"
+            )
             route.calls += 1
-            response = route.provider.complete(request)
+            response = complete_primary(
+                route.provider,
+                request,
+                packed,
+                lambda: route.deadline - time.monotonic(),
+            )
+            require(time.monotonic() <= route.deadline, "late response")
             require(
                 response.provider == route.provider.name
                 and response.model == route.provider.model,
