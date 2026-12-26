@@ -4512,18 +4512,24 @@ def run_v6_pilot(
             check_filesystem=True,
         )
         if resolved_ws["configured"] and resolved_ws["root"] is not None:
-            project_v6_pilot_outcome(
-                resolved_ws["root"],
-                repository=f"{config.owner}/{config.repo}",
-                pull_request=config.pull_request,
-                operation_id=config.operation_id,
-                head_sha=config.head_sha,
-                base_sha=config.base_sha,
-                outcome=outcome,
-                workspace_id=config.workspace_id,
-                correlation_id=config.correlation_id,
-                story_id=config.story_id,
-            )
+            try:
+                project_v6_pilot_outcome(
+                    resolved_ws["root"],
+                    repository=f"{config.owner}/{config.repo}",
+                    pull_request=config.pull_request,
+                    operation_id=config.operation_id,
+                    head_sha=config.head_sha,
+                    base_sha=config.base_sha,
+                    outcome=outcome,
+                    workspace_id=config.workspace_id,
+                    correlation_id=config.correlation_id,
+                    story_id=config.story_id,
+                )
+            except Exception as exc:
+                print(
+                    f"review-sensei: warning: workspace projection skipped: {redact_secrets(str(exc))[:256]}",
+                    file=sys.stderr,
+                )
     return outcome
 
 

@@ -697,6 +697,212 @@ class V6WorkspaceProjectionTests(unittest.TestCase):
             self.assertTrue(payload["reconciled_after_lost_write"])
             self.assertEqual(payload["operation_model_calls_total"], 1)
 
+    def test_batch0_findings_regressions_and_github_workspace_cli(self) -> None:
+        from contextlib import redirect_stderr
+        from unittest.mock import patch
+
+        from review_sensei_github.v6_pilot_runner import (
+            V6PilotRunConfig,
+            V6PilotRunner,
+            V6PilotRunOutcome,
+            run_v6_pilot,
+        )
+        from review_sensei_github.v6_recovery_engine import RecoveryCompleted
+
+        from review_sensei.workspace_checkpoint import WorkspaceContractError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # Finding 2: mismatched readback digest overrides NonSubmissionProofRecord -> hold.
+            conflicted = project_v6_pr_ledger(
+                base / "ws-f2",
+                repository=REPO,
+                pull_request=PR_NUM,
+                operation_id=OP_ID,
+                projected_head_sha=HEAD_1,
+                ledger_records=[
+                    _owner(),
+                    WriteIntentRecord(
+                        record_id="intent-f2",
+                        operation_id=OP_ID,
+                        writer_epoch=1,
+                        pr_head_sha=HEAD_1,
+                        effect_kind="pr_review_publish",
+                        payload_sha256=PAYLOAD_SHA,
+                        target_digest="5" * 64,
+                    ),
+                    NonSubmissionProofRecord(
+                        record_id="nonsub-f2",
+                        slot_key=SLOT_KEY,
+                        generation=1,
+                        operation_id=OP_ID,
+                        pr_head_sha=HEAD_1,
+                        proof_kind="pre_dispatch_terminal_abort",
+                        payload_sha256=PAYLOAD_SHA,
+                        recorded_at=NOW_ISO,
+                    ),
+                ],
+                readback_effect={
+                    "operation_id": OP_ID,
+                    "head_sha": HEAD_1,
+                    "payload_sha256": "0" * 64,
+                    "github_effect_id": 99999,
+                },
+                recorded_at=NOW_ISO,
+            )
+            self.assertEqual(
+                conflicted["export_payload"]["effect_certainty"], "unknown"
+            )
+            self.assertEqual(conflicted["export_payload"]["next_safe_action"], "hold")
+
+            # Finding 3: colliding finding_reference with mismatched fingerprint must NOT dispose.
+            fp_finding = "1111222233334444"
+            fp_other = "aaaa5555bbbb6666"
+            mismatch = project_v6_pr_ledger(
+                base / "ws-f3",
+                repository=REPO,
+                pull_request=PR_NUM,
+                operation_id=OP_ID,
+                projected_head_sha=HEAD_1,
+                policy_digest=POLICY_SHA,
+                ledger_records=[
+                    _owner(),
+                    UnresolvedResultRecord(
+                        record_id="res-f3",
+                        operation_id=OP_ID,
+                        pr_head_sha=HEAD_1,
+                        payload_sha256=PAYLOAD_SHA,
+                        findings_payload=(
+                            {
+                                "finding_instance_id": "inst-collide",
+                                "fingerprint": fp_finding,
+                                "path": "app.py",
+                                "line": 10,
+                                "thread_id": "PRRT_F3",
+                            },
+                        ),
+                        required_evidence_digests=(),
+                    ),
+                    MaintainerStateRecord(
+                        record_id="ms-f3",
+                        operation_id=OP_ID,
+                        pr_head_sha=HEAD_1,
+                        dispositions=(
+                            {
+                                "fingerprint": fp_other,
+                                "finding_reference": "inst-collide",
+                                "action": "dismiss",
+                                "reason": "wrong fingerprint",
+                                "actor": "maintainer",
+                                "head_sha": HEAD_1,
+                                "policy_digest": POLICY_SHA,
+                                "recorded_at": NOW_ISO,
+                            },
+                        ),
+                    ),
+                ],
+                recorded_at=NOW_ISO,
+            )
+            self.assertEqual(
+                mismatch["export_payload"]["finding_instances"][0]["status"], "open"
+            )
+
+            # Finding 7: projection error must not fail an already-completed authoritative outcome.
+            receipt = CompletionReceiptRecord(
+                record_id="rcpt-f7",
+                operation_id=OP_ID,
+                writer_epoch=1,
+                github_effect_id=77222,
+                payload_sha256=PAYLOAD_SHA,
+                completed_at=NOW_ISO,
+            )
+            ok_outcome = V6PilotRunOutcome(
+                status="completed",
+                slot_key=SLOT_KEY,
+                coordinator_state="completed",
+                generation=1,
+                lease_epoch=1,
+                recovery_outcome=RecoveryCompleted(
+                    operation_id=OP_ID,
+                    pr_head_sha=HEAD_1,
+                    receipt=receipt,
+                    github_effect_id=77222,
+                    reconciled_from_existing_effect=False,
+                    used_pr_resident_result=False,
+                    model_calls_started=1,
+                    operation_model_calls_total=1,
+                ),
+                model_calls_started=1,
+                operation_model_calls_total=1,
+            )
+            owner, repo_name = REPO.split("/", 1)
+            cfg = V6PilotRunConfig(
+                owner=owner,
+                repo=repo_name,
+                repository_id=REPO_ID,
+                pull_request=PR_NUM,
+                head_sha=HEAD_1,
+                operation_id=OP_ID,
+                base_sha=BASE_SHA,
+                sensei_dir=base / "ws-f7",
+            )
+            err = io.StringIO()
+            with (
+                patch.object(V6PilotRunner, "run", return_value=ok_outcome),
+                patch(
+                    "review_sensei_github.v6_workspace_projection.project_v6_pilot_outcome",
+                    side_effect=WorkspaceContractError(
+                        "corrupt_event_log", "simulated projection error"
+                    ),
+                ),
+                redirect_stderr(err),
+            ):
+                returned = run_v6_pilot(
+                    cfg,
+                    coordinator=object(),  # type: ignore[arg-type]
+                    workflow_token_transport=object(),  # type: ignore[arg-type]
+                )
+            self.assertEqual(returned.status, "completed")
+            self.assertIn("workspace projection skipped", err.getvalue())
+
+            # Finding 9: smoke tests for review-sensei-github workspace subcommands.
+            ws_dir = base / "ws-f2"
+            ns = conflicted["run_namespace"]
+            for cmd in (
+                ["workspace", "capabilities"],
+                [
+                    "workspace",
+                    "inspect",
+                    "--sensei-dir",
+                    str(ws_dir),
+                    "--run-namespace",
+                    ns,
+                ],
+                [
+                    "workspace",
+                    "offline-status",
+                    "--sensei-dir",
+                    str(ws_dir),
+                    "--run-namespace",
+                    ns,
+                ],
+                ["workspace", "rebuild-status", "--sensei-dir", str(ws_dir)],
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = gh_cli_main(cmd)
+                self.assertEqual(rc, 0, f"{cmd} failed")
+                self.assertIsInstance(json.loads(buf.getvalue()), dict)
+            # Negative: missing --sensei-dir / SENSEI_DIR fails closed with exit 2.
+            neg_err = io.StringIO()
+            with (
+                patch.dict(os.environ, {}, clear=True),
+                redirect_stderr(neg_err),
+            ):
+                rc_missing = gh_cli_main(["workspace", "rebuild-status"])
+            self.assertEqual(rc_missing, 2)
+            self.assertIn("invalid_workspace_root", neg_err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

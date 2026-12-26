@@ -501,6 +501,7 @@ class WorkspaceCheckpointTests(unittest.TestCase):
                 "-x = 1\n"
                 "+x = 2\n",
                 encoding="utf-8",
+                newline="\n",
             )
             resp_file = base / "fixture.json"
             resp_file.write_text(

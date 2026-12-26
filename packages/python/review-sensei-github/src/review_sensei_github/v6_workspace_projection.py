@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from review_sensei.workspace_checkpoint import (
     CONTRACT_VERSION,
@@ -33,6 +35,7 @@ from review_sensei.workspace_checkpoint import (
     WORKSPACE_LAYOUT_VERSION,
     WorkspaceContractError,
     _load_json_no_symlink,
+    _read_events_dir,
     _require,
     append_event_jsonl,
     canonical_json_bytes,
@@ -87,12 +90,13 @@ class V6LocalProjectionIndex:
         self.read_only = read_only
         if not read_only:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            with self._connect() as conn:
+            with closing(self._connect()) as conn:
                 self._init_schema(conn)
 
     def _connect(self) -> sqlite3.Connection:
         if self.read_only:
-            uri = f"file:{self.db_path.resolve()}?mode=ro"
+            encoded = quote(str(self.db_path.resolve()), safe="/:")
+            uri = f"file:{encoded}?mode=ro&immutable=1"
             conn = sqlite3.connect(uri, uri=True)
         else:
             conn = sqlite3.connect(str(self.db_path))
@@ -183,7 +187,7 @@ class V6LocalProjectionIndex:
             "readonly_copy_cannot_write",
             "Cannot write to a read-only projection SQLite replica.",
         )
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             self._init_schema(conn)
             conn.execute("DELETE FROM projected_batches")
             conn.execute("DELETE FROM projected_findings")
@@ -281,7 +285,7 @@ class V6LocalProjectionIndex:
             conn.commit()
 
     def snapshot(self) -> dict[str, Any]:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             meta = {
                 row["key"]: row["value"]
                 for row in conn.execute("SELECT key, value FROM projection_meta")
@@ -346,9 +350,22 @@ def backup_projection_sqlite(src_db: str | Path, dest_db: str | Path) -> dict[st
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
         dest.unlink()
-    with sqlite3.connect(f"file:{src.resolve()}?mode=ro", uri=True) as src_conn:
-        with sqlite3.connect(str(dest)) as dst_conn:
+    encoded_src = quote(str(src.resolve()), safe="/:")
+    with closing(
+        sqlite3.connect(f"file:{encoded_src}?mode=ro&immutable=1", uri=True)
+    ) as src_conn:
+        with closing(sqlite3.connect(str(dest))) as dst_conn:
             src_conn.backup(dst_conn)
+            dst_meta = {
+                str(row[0]): str(row[1])
+                for row in dst_conn.execute("SELECT key, value FROM projection_meta")
+            }
+    _require(
+        dst_meta.get("authority") == AUTHORITY_NON_AUTHORITATIVE
+        and dst_meta.get("writer_authority") == "false",
+        "authority_escalation_refused",
+        "Backed-up SQLite projection metadata must remain non-authoritative.",
+    )
     raw = dest.read_bytes()
     return {
         "dest": str(dest),
@@ -566,8 +583,11 @@ def _extract_authorizations_and_findings(
         seen_ids.add(inst_id)
         thread_id = row.get("thread_id")
         thread_str = str(thread_id) if thread_id is not None else None
+        finding_fp = str(row.get("fingerprint") or "unknown")
         matched_auth = dispositions_by_instance.get(inst_id)
-        if matched_auth is not None:
+        if matched_auth is not None and (
+            not matched_auth["fingerprint"] or matched_auth["fingerprint"] == finding_fp
+        ):
             status = "disposed"
             disposition: str | None = matched_auth["action"]
         elif thread_str is not None and thread_str in resolved_set:
@@ -581,7 +601,7 @@ def _extract_authorizations_and_findings(
                 "finding_instance_id": inst_id,
                 "operation_id": op_id,
                 "head_sha": f_head,
-                "fingerprint": str(row.get("fingerprint") or "unknown"),
+                "fingerprint": finding_fp,
                 "path": str(row["path"]) if isinstance(row.get("path"), str) else None,
                 "line": int(row["line"]) if type(row.get("line")) is int else None,
                 "thread_id": thread_str,
@@ -742,6 +762,25 @@ def _classify_publish_lane(
                     "reason": redact_bounded_text(
                         f"reconciled lost ack against exact-head native effect {rb_effect_id}; zero duplicate publish"
                     ),
+                    "payload_sha256": intent.payload_sha256,
+                }
+            if (
+                rb_op == operation_id
+                and rb_head == current_head_sha
+                and rb_digest is not None
+                and rb_digest != intent.payload_sha256
+            ):
+                return {
+                    "execution_state": "unknown",
+                    "effect_certainty": "unknown",
+                    "acknowledgment_state": "unknown",
+                    "next_safe_action": "hold",
+                    "writer_eligibility": "held_requires_reconcile",
+                    "github_effect_id": rb_effect_id,
+                    "receipt_record_id": None,
+                    "reconciled_after_lost_write": False,
+                    "current_approval_valid": False,
+                    "reason": "observed exact-head readback digest conflicts with intent; hold for reconciliation",
                     "payload_sha256": intent.payload_sha256,
                 }
         if non_subs:
@@ -1039,14 +1078,7 @@ def project_v6_pr_ledger(
 
     seq = next_native_sequence(rdir, product=PRODUCT_NAME, run_id=operation_id)
     corr_id = correlation_id or f"review-v6:{repository}#{pull_request}:{operation_id}"
-    prior_events: list[dict[str, Any]] = []
-    events_file = rdir / "events" / "events.jsonl"
-    if events_file.exists():
-        import json
-
-        for line in events_file.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                prior_events.append(json.loads(line))
+    prior_events = _read_events_dir(rdir / "events")
     parent_ids = [prior_events[-1]["event_id"]] if prior_events else []
 
     checkpoints: list[dict[str, Any]] = []
