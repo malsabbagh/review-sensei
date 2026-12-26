@@ -75,10 +75,12 @@ the exact App approval and records its receipt, or holds the unresolved intent.
 GitHub can retarget a prior approval's REST commit ID after a push. When
 replaying an approval, v6 binds the original App-authored body to the repository,
 PR and full head. A proven earlier-head approval does not consume the current
-head's publication slot. An unbound or contradictory same-head review holds
-publication rather than risking a duplicate. A previous approval superseded by
-a newer native App verdict is not current, even when its original receipt is
-still valid. Leave that history intact; a successful check alone is not approval.
+head's publication slot. An unbound App approval holds publication even if the
+REST commit names another head, since that field can change in either direction.
+A body bound to this head whose REST commit disagrees also holds. A previous
+approval superseded by a newer native App verdict is not current, even when its
+original receipt is still valid. Leave that history intact; a successful check
+alone is not approval.
 
 A new v6 review with verified text coverage may prove an individual prior App
 thread fixed even when Decision API work stays incomplete. The proof compares

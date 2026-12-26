@@ -2796,15 +2796,16 @@ def _publish_eligible_approval(
         original_head = _approval_body_head(
             review.get("body"), repository_id, pull_request
         )
-        if review.get("commit_id") == head_sha:
-            if original_head is None:
-                return None, ("approval_receipt_ambiguous",)
-            # GitHub can retarget the REST commit ID after a push; that does
-            # not spend the one native approval for this head.
-            if original_head == head_sha:
-                existing_ids.append(existing_id)
-        elif original_head == head_sha:
+        if original_head is None:
+            # A different REST commit alone cannot rule out a retargeted
+            # approval originally written for this head.
             return None, ("approval_receipt_ambiguous",)
+        if original_head == head_sha:
+            if review.get("commit_id") != head_sha:
+                return None, ("approval_receipt_ambiguous",)
+            existing_ids.append(existing_id)
+        # A proven earlier-head effect does not spend this head's slot,
+        # even if GitHub has retargeted the REST commit to this head.
     if len(existing_ids) > 1:
         return None, ("approval_receipt_ambiguous",)
     operation_id = f"v6:{repository_id}:{pull_request}:{head_sha}:approval"

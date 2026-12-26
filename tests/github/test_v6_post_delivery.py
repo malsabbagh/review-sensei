@@ -1040,8 +1040,15 @@ class V6PostDeliveryTests(unittest.TestCase):
     def test_retargeted_approval_does_not_consume_current_head_publication(
         self,
     ) -> None:
-        def approval_body(head: str, pr: int = PR_NUMBER) -> str:
-            text = f"✅ **ReviewSensei approved** commit `{head[:12]}`."
+        def approval_body(
+            head: str, pr: int = PR_NUMBER, *, legacy: bool = False
+        ) -> str:
+            text = (
+                f"ReviewSensei approved `{head[:12]}`: review complete with no "
+                "blocking findings or unresolved blocking threads."
+                if legacy
+                else f"✅ **ReviewSensei approved** commit `{head[:12]}`."
+            )
             digest = canonical_sha256(
                 {"event": "APPROVE", "commit_id": head, "body": text}
             )
@@ -1053,11 +1060,16 @@ class V6PostDeliveryTests(unittest.TestCase):
         original_body = approval_body(previous_head)
         prior_reviews = {
             "retargeted": (HEAD_A, original_body),
+            "retargeted_legacy": (HEAD_A, approval_body(previous_head, legacy=True)),
             "edited": (HEAD_A, "Edited\n" + original_body),
             "wrong_pr": (HEAD_A, approval_body(previous_head, PR_NUMBER + 1)),
             "reverse_retarget": (previous_head, approval_body(HEAD_A)),
+            "unparseable_same_head": (HEAD_A, "Older unbound App approval"),
+            "unparseable_other_head": (previous_head, "Older unbound App approval"),
+            "human_approval": (HEAD_A, "Human reviewer approved."),
             "blocking": (HEAD_A, original_body),
-            "superseded": (HEAD_A, original_body),
+            "already_superseded": (HEAD_A, approval_body(HEAD_A)),
+            "superseded_after_publication": (HEAD_A, original_body),
         }
         for scenario, (rest_head, body) in prior_reviews.items():
             with self.subTest(scenario=scenario):
@@ -1072,7 +1084,11 @@ class V6PostDeliveryTests(unittest.TestCase):
                             "commit_id": rest_head,
                             "body": body,
                             "submitted_at": "2026-12-26T21:13:40Z",
-                            **_app_meta(),
+                            **(
+                                {"user": _human_user()}
+                                if scenario == "human_approval"
+                                else _app_meta()
+                            ),
                         },
                         {
                             "id": 481,
@@ -1129,11 +1145,20 @@ class V6PostDeliveryTests(unittest.TestCase):
                     )
 
                 first = deliver()
-                should_publish = scenario in ("retargeted", "superseded")
+                should_publish = scenario in (
+                    "retargeted",
+                    "retargeted_legacy",
+                    "human_approval",
+                    "superseded_after_publication",
+                )
                 if not should_publish:
                     self.assertIsNone(first.approval_review_id, first.diagnostics)
                     self.assertEqual(len(gh.reviews), 2)
-                    if scenario != "blocking":
+                    if scenario == "already_superseded":
+                        self.assertIn(
+                            "v6_native_verdict_unconfirmed", first.diagnostics
+                        )
+                    elif scenario != "blocking":
                         self.assertIn("approval_receipt_ambiguous", first.diagnostics)
                 else:
                     self.assertEqual(len(gh.reviews), 3, first.diagnostics)
@@ -1141,13 +1166,10 @@ class V6PostDeliveryTests(unittest.TestCase):
                     self.assertEqual(first.approval_review_id, new_review["id"])
                     self.assertEqual(new_review["state"], "APPROVED")
                     self.assertEqual(new_review["commit_id"], HEAD_A)
-                    self.assertIn(
-                        f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A}:approval",
-                        new_review["body"],
-                    )
-                    self.assertEqual(gh.reviews[0]["body"], original_body)
+                    self.assertEqual(new_review["body"], approval_body(HEAD_A))
+                    self.assertEqual(gh.reviews[0]["body"], body)
                     self.assertEqual(gh.reviews[1]["state"], "CHANGES_REQUESTED")
-                    if scenario == "superseded":
+                    if scenario == "superseded_after_publication":
                         gh.reviews.append(
                             {
                                 "id": 999,
@@ -1158,7 +1180,7 @@ class V6PostDeliveryTests(unittest.TestCase):
                             }
                         )
                     replay = deliver()
-                    if scenario == "superseded":
+                    if scenario == "superseded_after_publication":
                         self.assertIsNone(replay.approval_review_id, replay.diagnostics)
                         self.assertIn(
                             "v6_native_verdict_unconfirmed", replay.diagnostics
