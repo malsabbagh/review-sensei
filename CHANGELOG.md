@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Recheck delivery evidence before reusing a hosted review on the same commit. A changed contract or CI result now holds the verdict without repeating the review ([#864](https://github.com/malsabbagh/review-sensei/issues/864)).
+
 - Keep legacy instance IDs and historical disposition matches visible without applying a live-head decision to another projection ([#867](https://github.com/malsabbagh/review-sensei/issues/867)).
 - Rebuild opted-in hosted review workspaces from PR evidence and check the exact native approval and check after lease release ([#867](https://github.com/malsabbagh/review-sensei/issues/867)).
 

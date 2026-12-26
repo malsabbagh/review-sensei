@@ -13,7 +13,7 @@ import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, NoReturn
 from urllib.error import HTTPError, URLError
@@ -3192,6 +3192,7 @@ class V6PilotRunner:
         post_resolved_thread_ids: tuple[str, ...] = ()
         post_delivery_diagnostics: tuple[str, ...] = ()
         captured_delivery_integrity: list[dict[str, Any]] = []
+        post_integrity_verified = False
         approval_writer: V6ApprovalWriter | None = None
         post_delivery_client: DualCredentialGitHubClient | None = None
         post_maintainer_state: V6MaintainerState | None = pre_loaded_maintainer_state
@@ -3332,7 +3333,12 @@ class V6PilotRunner:
                         "delivery_integrity_repo_path or delivery_integrity_use_github_api",
                         diagnostic="v6_delivery_integrity_inputs_missing",
                     )
+                from review_sensei.delivery_integrity import (
+                    build_git_diff_tree_inventory,
+                )
+
                 from .v6_delivery_integrity import (
+                    _input_fingerprint,
                     apply_v6_delivery_integrity_to_review,
                     build_github_api_diff_tree_inventory,
                     fetch_github_ci_receipts,
@@ -3340,16 +3346,26 @@ class V6PilotRunner:
 
                 di_contract = config.delivery_integrity_contract
                 di_repo_path = config.delivery_integrity_repo_path
-                di_use_github_api = config.delivery_integrity_use_github_api
                 di_expected_app_id = effective_expected_app_id or grant.app_id
                 di_workflow_transport = self.workflow_token_transport
 
-                def _apply_di(review_result: Any) -> Any:
-                    di_inventory: Mapping[str, Any] | None = None
+                # A fresh assessment and its persisted binding share one observation.
+                # Each replay gets a new lease-local reader, including command rechecks.
+                @cache
+                def _di_inputs() -> tuple[
+                    Mapping[str, Any], Sequence[Mapping[str, Any]], str
+                ]:
                     di_ci_receipts: Sequence[Mapping[str, Any]] = tuple(
                         config.delivery_integrity_ci_receipts
                     )
-                    if di_repo_path is None and di_use_github_api:
+                    if di_repo_path is not None:
+                        di_inventory = build_git_diff_tree_inventory(
+                            di_repo_path,
+                            base_sha=di_base_sha,
+                            head_sha=config.head_sha,
+                            include_working_tree=config.delivery_integrity_include_working_tree,
+                        )
+                    else:
                         # All delivery-integrity inventory and CI reads are bulk
                         # read-only WORKFLOW_GITHUB_TOKEN endpoints per
                         # v6_credential_matrix; forbid App broker fallback here.
@@ -3397,12 +3413,30 @@ class V6PilotRunner:
                             granted_scopes=config.granted_scopes,
                             expected_app_id=di_expected_app_id,
                         )
+                    # Check-run pagination order is immaterial. Preserve multiplicity,
+                    # identity and status, including non-mandatory failures.
+                    digest = _input_fingerprint(
+                        repository=f"{config.owner}/{config.repo}",
+                        pr_number=config.pull_request,
+                        base_sha=di_base_sha,
+                        head_sha=config.head_sha,
+                        inventory=di_inventory,
+                        contract=di_contract,
+                        claims=config.delivery_integrity_claims,
+                        ci_receipts=sorted(di_ci_receipts, key=canonical_sha256),
+                        qa_receipts=config.delivery_integrity_qa_receipts,
+                        pstack_receipts=config.delivery_integrity_pstack_receipts,
+                        review_receipt=None,  # Authenticated separately by the native ledger.
+                    )
+                    return di_inventory, di_ci_receipts, digest
+
+                def _apply_di(review_result: Any) -> Any:
+                    di_inventory, di_ci_receipts, _ = _di_inputs()
                     updated, di_summary = apply_v6_delivery_integrity_to_review(
                         review_result,
                         repository=f"{config.owner}/{config.repo}",
                         base_sha=di_base_sha,
                         head_sha=config.head_sha,
-                        repo_path=di_repo_path,
                         inventory=di_inventory,
                         contract=di_contract,
                         operation_id=config.operation_id,
@@ -3416,6 +3450,9 @@ class V6PilotRunner:
                     return updated
 
                 delivery_integrity_transform = _apply_di
+                current_binding = replace(
+                    current_binding, delivery_integrity_digest=lambda: _di_inputs()[2]
+                )
 
             request = RecoveryRequest(
                 owner=config.owner,
@@ -3556,6 +3593,7 @@ class V6PilotRunner:
                     and config.workflow_operation.full_rescan
                 ),
                 post_analysis_transform=delivery_integrity_transform,
+                delivery_integrity_digest=current_binding.delivery_integrity_digest,
             )
 
             checkpoint_fence = (
@@ -4137,6 +4175,7 @@ class V6PilotRunner:
                         require_published_verdict=config.require_published_verdict,
                     )
                     published_verdict = post_outcome.published_review_verdict
+                    post_integrity_verified = post_outcome.delivery_integrity_verified
                     post_check_run_id = post_outcome.check_run_id
                     post_check_conclusion = post_outcome.check_conclusion
                     post_approval_review_id = post_outcome.approval_review_id
@@ -4358,6 +4397,26 @@ class V6PilotRunner:
                     )
                 except Exception:
                     operation_model_calls_total = "unknown"
+        # Reconcile the completed write and its spend even when a later read
+        # cannot establish that the saved assessment still applies.
+        if (
+            config.delivery_integrity_contract is not None
+            and outcome_status == "completed"
+            and not post_integrity_verified
+            and (
+                (
+                    isinstance(recovery_outcome, RecoveryCompleted)
+                    and not _is_reply_operation(config)
+                )
+                or post_review_payloads is not None
+            )
+        ):
+            published_verdict = None
+            outcome_status = "hold"
+            diag_code = diag_code or next(
+                iter(post_delivery_diagnostics),
+                "v6_delivery_integrity_replay_unverified",
+            )
         if config.require_published_verdict and outcome_status == "completed":
             if (
                 published_verdict is not None

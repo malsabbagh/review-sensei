@@ -376,6 +376,7 @@ class RecoveryRequest:
     ) = None
     review_plan: BatchPlanRecord | None = None
     post_analysis_transform: Callable[[ReviewResult], ReviewResult] | None = None
+    delivery_integrity_digest: Callable[[], str] | None = None
 
 
 @dataclass(frozen=True)

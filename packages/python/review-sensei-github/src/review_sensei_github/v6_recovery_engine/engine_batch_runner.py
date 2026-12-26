@@ -3499,6 +3499,20 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                 else {}
             ),
         )
+        if scoped_request.delivery_integrity_digest is not None:
+            if scoped_request.post_analysis_transform is None or len(raw_findings) != 1:
+                raise ReviewInputError(
+                    "Missing delivery assessment or ambiguous review envelope",
+                    diagnostic="v6_delivery_integrity_inputs_missing",
+                )
+            # Bind the external observations to the checksummed review payload,
+            # independent of any summary text produced by the model.
+            raw_findings = (
+                {
+                    **raw_findings[0],
+                    "delivery_integrity_inputs_sha256": scoped_request.delivery_integrity_digest(),
+                },
+            )
         if has_di_blockers and not any(
             isinstance(item, Mapping)
             and item.get("category") == "delivery_integrity"

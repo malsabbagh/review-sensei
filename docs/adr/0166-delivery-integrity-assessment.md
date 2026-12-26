@@ -80,6 +80,22 @@ Default v6 reviews without a delivery contract remain unchanged, and
   `sensei.code.build-receipt/1.0` JSON documents must be authenticated out of
   band by the caller (consistent with ADR 0152).
 
+### Hosted replay amendment, 2026-12-26
+
+A completed review can outlive its CI evidence on an unchanged head. The
+hosted runner records `delivery_integrity_inputs_sha256` in the existing
+checksummed review envelope. The digest covers repository, PR, base, head,
+diff-tree inventory, contract, claims, CI, QA and passive P-Stack receipts.
+CI rows are sorted for hashing so pagination order has no meaning. The
+native review still has its own plan, write receipt and App readback.
+
+An opted-in replay reads these inputs again, including on a command that
+reuses the review. Changed, missing or unreadable evidence withholds the
+verdict. This also covers enabling the contract for a pre-existing review
+that lacks the digest. The original effect and provider spend stay recorded.
+A separate persistence store or a digest parsed from summary prose would
+weaken the connection to the authenticated result.
+
 ## Alternatives considered
 
 - **Extending `diff-inventory.schema.json` in place:** rejected because
@@ -96,6 +112,8 @@ Default v6 reviews without a delivery contract remain unchanged, and
 - Shared synthetic acceptance controls (15 scenarios) in
   `tests/core/test_delivery_integrity.py`.
 - Hosted v6 seam tests in `tests/github/test_v6_delivery_integrity.py`.
+- Same-head replay, first opt-in, check identity, receipt changes and
+  call accounting in `tests/github/test_v6_hosted_delivery_integrity.py`.
 - Installed-wheel contract test in
   `tests/dist_safe/test_delivery_integrity_contract.py`.
 - Public schema validation, golden/negative fixtures, sdist contract check,
@@ -104,8 +122,9 @@ Default v6 reviews without a delivery contract remain unchanged, and
 ## Rollout and rollback
 
 The feature is opt-in via `review-sensei assess-delivery` and the hosted v6
-adapter when a delivery contract is supplied. Rollback simply stops passing a
-delivery contract; existing review paths are unaffected.
+adapter when a delivery contract is supplied. Withdrawing the opt-in restores
+ordinary review behavior and provides no delivery-integrity assurance. Keep
+historical receipts. Older runners do not check the new binding.
 
 ## Follow-up
 

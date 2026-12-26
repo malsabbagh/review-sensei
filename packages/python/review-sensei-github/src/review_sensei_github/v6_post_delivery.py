@@ -182,6 +182,7 @@ class V6PostDeliveryOutcome:
     throttle_pause: RecoveryPaused | None = None
     settled_decision_reusable: bool = False
     published_review_verdict: int | None = None
+    delivery_integrity_verified: bool = False
 
 
 @dataclass(frozen=True)
@@ -249,6 +250,21 @@ class V6ReviewBinding:
     base_sha: str | None
     policy_digest: str | None
     configuration_digest: str | None
+    delivery_integrity_digest: Callable[[], str] | None = None
+
+    def verify_delivery_integrity(self, result: UnresolvedResultRecord) -> None:
+        if self.delivery_integrity_digest is None:
+            return
+        envelopes = result.findings_payload
+        if (
+            len(envelopes) != 1
+            or envelopes[0].get("delivery_integrity_inputs_sha256")
+            != self.delivery_integrity_digest()
+        ):
+            raise ReviewInputError(
+                "The saved review does not cover the current delivery evidence",
+                diagnostic="v6_delivery_integrity_inputs_changed",
+            )
 
     def verify(
         self, result: UnresolvedResultRecord, plan: BatchPlanRecord | None
@@ -319,6 +335,7 @@ class V6ReviewBinding:
                 raise ReviewInputError(
                     "Review inputs have changed", diagnostic="v6_review_binding_changed"
                 )
+        self.verify_delivery_integrity(result)
 
 
 def _has_capability(
@@ -4013,6 +4030,7 @@ def finding_review_requests_changes(
             expected_bot_user_id=expected_bot_user_id,
         )
     ):
+        current_binding.verify_delivery_integrity(result)
         return False
     current_binding.verify(result, plan)
     require_saved_review_classification(result.findings_payload)
@@ -4161,6 +4179,11 @@ def run_v6_post_delivery(
         else delivered_payloads
     )
 
+    check_delivery_integrity = (
+        current_binding is not None
+        and current_binding.delivery_integrity_digest is not None
+    )
+    delivery_integrity_verified = False
     confirmed_native_review_id = None
     exact_prior_base = None
     verified_finding_state = None
@@ -4180,6 +4203,13 @@ def run_v6_post_delivery(
         and allow_check_and_approval
         and (
             (require_published_verdict and effective_review_outcome is not None)
+            or (
+                check_delivery_integrity
+                and (
+                    effective_review_outcome is not None
+                    or review_published_payloads is not None
+                )
+            )
             or (
                 (claimed_exception or claimed_legacy_settlement)
                 and current_binding is not None
@@ -4240,6 +4270,7 @@ def run_v6_post_delivery(
                     verified.payloads,
                     verified.inventory_sha256,
                 )
+                delivery_integrity_verified = check_delivery_integrity
                 legacy_settlement_authenticated = (
                     verified.legacy_settlement_authenticated
                 )
@@ -4276,6 +4307,7 @@ def run_v6_post_delivery(
             diagnostics.append(approval_evidence_diagnostic)
             if (
                 require_published_verdict
+                or check_delivery_integrity
                 or claimed_exception
                 or claimed_exact_prior
                 or (
@@ -4611,4 +4643,5 @@ def run_v6_post_delivery(
         resolved_thread_ids=resolved_thread_ids,
         diagnostics=tuple(diagnostics),
         published_review_verdict=published_verdict,
+        delivery_integrity_verified=delivery_integrity_verified,
     )

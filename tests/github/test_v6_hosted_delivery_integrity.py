@@ -6,6 +6,8 @@ import hashlib
 import subprocess
 import tempfile
 import unittest
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -258,6 +260,7 @@ class V6HostedDeliveryIntegrityTests(unittest.TestCase):
         replay: bool = False,
         pass_base_sha: bool = True,
         pass_repo_path: bool = True,
+        replay_revision: int | None = None,
     ) -> dict[str, Any]:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -419,12 +422,15 @@ class V6HostedDeliveryIntegrityTests(unittest.TestCase):
 
             replay_outcome = None
             if replay:
-                replay_cfg = V6PilotRunConfig(
-                    **{
-                        **run_cfg.__dict__,
-                        "run_id": 7002,
-                    }
-                )
+                replay_cfg = replace(run_cfg, run_id=7002)
+                if replay_revision is not None:
+                    replay_cfg = replace(
+                        replay_cfg,
+                        delivery_integrity_contract={
+                            **_contract(inv),
+                            "revision": replay_revision,
+                        },
+                    )
                 replay_outcome = runner.run(replay_cfg)
             return {
                 "outcome": outcome,
@@ -463,6 +469,16 @@ class V6HostedDeliveryIntegrityTests(unittest.TestCase):
         self.assertEqual(res["calls_total"], res["calls_first"])
         self.assertEqual(len(pr.reviews), res["reviews_first"])
         self.assertEqual(len(pr.check_runs), res["checks_first"])
+
+    def test_local_replay_holds_when_the_contract_changes(self) -> None:
+        res = self._run_hosted(replay=True, replay_revision=2)
+        self.assertEqual(res["outcome"].status, "completed")
+        replay = res["replay_outcome"]
+        self.assertEqual(replay.status, "hold")
+        self.assertEqual(replay.diagnostic, "v6_delivery_integrity_inputs_changed")
+        self.assertIsNone(replay.delivery_integrity)
+        self.assertEqual(res["calls_total"], res["calls_first"])
+        self.assertEqual(len(res["pr"].reviews), res["reviews_first"])
 
     def test_02_missing_criterion_requests_changes_without_approval(self) -> None:
         res = self._run_hosted(omit_requirement=True)
@@ -979,6 +995,9 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
         changed_files_override: int | None = None,
         extra_compare_files: int = 0,
         replay: bool = False,
+        enable_on_replay: bool = False,
+        replay_checks: Callable[[list[dict[str, Any]]], None] | None = None,
+        replay_inputs: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1116,6 +1135,14 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
                         "status": "completed",
                         "conclusion": "success",
                         "app": {"id": APP_ID, "slug": "reviewsensei"},
+                    },
+                    {
+                        "id": 9004,
+                        "name": "ci-lint",
+                        "head_sha": head_sha,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "app": {"id": 15368, "slug": "github-actions"},
                     },
                 ]
             )
@@ -1332,18 +1359,19 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
                 delivery_integrity_claims=claims,
                 delivery_integrity_ci_receipts=caller_ci_receipts,
             )
-            outcome = runner.run(run_cfg)
+            outcome = runner.run(
+                replace(run_cfg, delivery_integrity_contract=None)
+                if enable_on_replay
+                else run_cfg
+            )
             reviews_after_first = len(pr.reviews)
             checks_after_first = len(pr.check_runs)
             calls_after_first = service.calls
             replay_outcome = None
             if replay:
-                replay_cfg = V6PilotRunConfig(
-                    **{
-                        **run_cfg.__dict__,
-                        "run_id": 7002,
-                    }
-                )
+                if replay_checks is not None:
+                    replay_checks(effective_check_runs)
+                replay_cfg = replace(run_cfg, run_id=7002, **(replay_inputs or {}))
                 replay_outcome = runner.run(replay_cfg)
             return {
                 "outcome": outcome,
@@ -1373,6 +1401,99 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
         self.assertTrue(
             res["replay_outcome"].recovery_outcome.reconciled_from_existing_effect
         )
+
+    def _assert_replay_held(
+        self,
+        res: dict[str, Any],
+        diagnostic: str = "v6_delivery_integrity_inputs_changed",
+    ) -> None:
+        first = res["outcome"]
+        replay = res["replay_outcome"]
+        self.assertEqual(first.status, "completed")
+        self.assertEqual(first.check_conclusion, "success")
+        self.assertIsNotNone(first.approval_review_id)
+        self.assertEqual(replay.status, "hold")
+        self.assertEqual(replay.diagnostic, diagnostic)
+        self.assertIn(diagnostic, replay.post_delivery_diagnostics)
+        self.assertIsNone(replay.delivery_integrity)
+        self.assertIsNone(replay.published_review_verdict)
+        self.assertIsNone(replay.approval_review_id)
+        self.assertEqual(replay.check_conclusion, "action_required")
+        self.assertEqual(replay.check_run_id, first.check_run_id)
+        self.assertEqual(len(res["pr"].check_runs), res["checks_after_first"])
+        self.assertEqual(res["pr"].check_runs[0]["conclusion"], "action_required")
+        self.assertEqual(replay.model_calls_started, 0)
+        self.assertEqual(
+            replay.operation_model_calls_total, first.operation_model_calls_total
+        )
+        self.assertEqual(res["total_calls"], res["calls_after_first"])
+        self.assertEqual(len(res["pr"].reviews), res["reviews_after_first"])
+        self.assertTrue(replay.lease_released)
+
+    def test_api_replay_rechecks_independent_ci_before_verdict(self) -> None:
+        for patch in (
+            {"conclusion": "failure"},
+            {"conclusion": "skipped"},
+            {"head_sha": "e" * 40},
+            {"id": 9003},
+            {"status": "in_progress", "conclusion": None},
+        ):
+            with self.subTest(patch=patch):
+
+                def change_check(rows: list[dict[str, Any]]) -> None:
+                    rows[0].update(patch)
+
+                self._assert_replay_held(
+                    self._run_api_hosted(replay=True, replay_checks=change_check)
+                )
+        self._assert_replay_held(
+            self._run_api_hosted(replay=True, replay_checks=list.clear)
+        )
+
+    def test_api_replay_rejects_unreadable_evidence_without_strict_verdict(
+        self,
+    ) -> None:
+        def omit_name(rows: list[dict[str, Any]]) -> None:
+            del rows[0]["name"]
+
+        self._assert_replay_held(
+            self._run_api_hosted(
+                replay=True,
+                replay_checks=omit_name,
+                replay_inputs={"require_published_verdict": False},
+            ),
+            "v6_delivery_integrity_incomplete_ci_receipts",
+        )
+
+    def test_api_replay_ignores_order_and_the_apps_own_run(self) -> None:
+        def reorder(rows: list[dict[str, Any]]) -> None:
+            rows[1]["conclusion"] = "failure"
+            rows.reverse()
+
+        res = self._run_api_hosted(replay=True, replay_checks=reorder)
+        first, replay = res["outcome"], res["replay_outcome"]
+        self.assertEqual(replay.status, "completed")
+        self.assertEqual(replay.approval_review_id, first.approval_review_id)
+        self.assertEqual(replay.delivery_integrity, first.delivery_integrity)
+        self.assertEqual(res["total_calls"], res["calls_after_first"])
+        self.assertEqual(len(res["pr"].reviews), res["reviews_after_first"])
+
+    def test_api_replay_needs_delivery_evidence_even_on_first_opt_in(self) -> None:
+        self._assert_replay_held(
+            self._run_api_hosted(replay=True, enable_on_replay=True)
+        )
+
+    def test_api_replay_binds_current_claims_and_external_receipts(self) -> None:
+        for name in ("claims", "qa_receipts", "pstack_receipts"):
+            with self.subTest(name=name):
+                self._assert_replay_held(
+                    self._run_api_hosted(
+                        replay=True,
+                        replay_inputs={
+                            f"delivery_integrity_{name}": ({"changed": True},)
+                        },
+                    )
+                )
 
     def test_api_missing_requirement_blocks(self) -> None:
         res = self._run_api_hosted(omit_requirement=True)

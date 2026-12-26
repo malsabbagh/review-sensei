@@ -118,9 +118,29 @@ persistence:
 - Includes the non-sensitive `assessment_sha256` and `stage-receipt/1.0` digest
   in the review summary and `V6PilotRunOutcome.delivery_integrity` when
   `verdict == "supported"` and `approval_eligible is True`.
-- Reuses `V6PilotRunner`'s existing lease fencing and v6 ledger intent/receipt
-  reconciliation so exact-head replay produces zero duplicate model calls and
-  zero duplicate GitHub writes with **no second journal**.
+- Records a digest of the external inputs alongside the saved review. On
+  replay the runner checks the current contract, inventory, claims and receipts
+  against that digest, then verifies the native review separately. An exact
+  replay has no duplicate model call or native review.
+
+### When a replay holds
+
+An unchanged commit can have new evidence. For example, a mandatory check
+may now be missing, skipped, or failed. The hosted API reader uses the PR
+and Git trees plus independent check runs on that head. ReviewSensei's own
+check is excluded. Reordering the independent checks has no effect.
+
+`v6_delivery_integrity_inputs_changed` means the saved review lacks a matching
+input digest. This includes reviews created before opt-in. An unreadable
+inventory or receipt produces its corresponding diagnostic. The historical
+write remains recorded. The run withholds the current verdict and, with the
+normal blocking policy and check permissions, updates the App check to
+`action_required`.
+
+Inspect the current evidence. After a transient read failure, an exact replay
+can reuse the original review. When an input has genuinely changed, use the
+normal authorized fresh review procedure to assess the new evidence. The
+comparison is a snapshot per run. It does not poll for later CI changes.
 
 The standalone `V6DeliveryIntegrityCoordinator` remains available as an
 in-memory single-process reference seam. Cross-worker persistence of externally
