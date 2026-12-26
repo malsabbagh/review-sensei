@@ -1,0 +1,62 @@
+{
+  "analyzer_version": "1.0.0",
+  "baseline_digest": "30c518fa15a4822011f5ee302f53221cd9cbed65267755ba2a79851f5ff4f748",
+  "baseline_revision": "r1",
+  "conclusion": "drift",
+  "coverage": [
+    {
+      "evidence": [
+        {
+          "blob": "0951513b692312a1c9612a3031013a51056c7338",
+          "end_line": 1,
+          "line": 1,
+          "path": "core/new.py",
+          "repo_id": "app"
+        }
+      ],
+      "kind": "module",
+      "reason": "",
+      "repo_id": "app",
+      "rule_id": "core",
+      "scope": "core/new.py",
+      "status": "assessed"
+    }
+  ],
+  "evaluated_at": "2026-01-01T00:00:00Z",
+  "execution": "completed",
+  "findings": [
+    {
+      "disposition": "confirmed_drift",
+      "evidence": [
+        {
+          "blob": "0951513b692312a1c9612a3031013a51056c7338",
+          "end_line": 1,
+          "line": 1,
+          "path": "core/new.py",
+          "repo_id": "app"
+        }
+      ],
+      "exception_id": null,
+      "expected": "Keep sdk out of core.",
+      "finding_id": "dcbfa2f719d95b184cbbe64f9be4953bab4e76f214d46f1ef29e0c54e15ec9e9",
+      "repo_id": "app",
+      "rule_id": "core",
+      "scope": "core/new.py"
+    }
+  ],
+  "inventory_digest": "a9448f52ca4fda510958530ecb38134a5ae5667732dc23f4fa5a2ec4e70bfd5c",
+  "mode": "full",
+  "profile": "static-v1",
+  "project_id": "demo",
+  "repo_id": "app",
+  "report_digest": "d65e47d02e3b796c9a50b44b2696d45b7c37113a341954eb04552cf14531532a",
+  "request_digest": "10f2041fd9abbb9e24867be4f766137fd97a2fa90e6d2c826aafffffc52d7820",
+  "schema": "architecture-report/v1",
+  "snapshot": [
+    {
+      "commit": "46e7a7643353d5b67d1515de1b40831ab8d78c2e",
+      "repo_id": "app",
+      "tree": "57b93ee73dacc9de8af5100502fbed199f3b7c95"
+    }
+  ]
+}

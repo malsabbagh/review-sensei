@@ -1,5 +1,9 @@
 # Architecture
 
+## Standalone architecture evidence
+
+[ADR 0168](adr/0168-advisory-architecture-audit.md) isolates the opt-in audit from PR delivery. Its core maps immutable Git objects and approved scoped rules to advisory evidence. Manager owns scheduling, QA owns independent assurance and Code owns explicitly authorized candidate work.
+
 ## Optional PR repair exchange
 
 [ADR 0155](adr/0155-pr-autofix-exchange.md) proposes a direct,

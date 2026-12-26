@@ -1,0 +1,25 @@
+{
+  "analyzer_version": "1.0.0",
+  "baseline_digest": null,
+  "baseline_revision": null,
+  "conclusion": "inventory_only",
+  "coverage": [],
+  "evaluated_at": "2026-01-01T00:00:00Z",
+  "execution": "completed",
+  "findings": [],
+  "inventory_digest": "ffafdde2f5c68efdeace0f1a788b4ee8faf3c3322a7cadc3ace6bb65175cc811",
+  "mode": "full",
+  "profile": "static-v1",
+  "project_id": "demo",
+  "repo_id": "app",
+  "report_digest": "b5ed28584ccdc70fb0408be7519caca1fb55bef61424337c34a412521a6857ed",
+  "request_digest": "b99749fcb8ae94a918186ec6e3e97422d662b11aac4a4bff269835f0564eee4e",
+  "schema": "architecture-report/v1",
+  "snapshot": [
+    {
+      "commit": "2f4a66a40805233263b240ab4d319e2183d9854e",
+      "repo_id": "app",
+      "tree": "8f1bde5f7f365bd8fef5d2c3a05bd380a47bd97e"
+    }
+  ]
+}
