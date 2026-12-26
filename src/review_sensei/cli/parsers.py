@@ -38,9 +38,8 @@ def _parser(*, include_hosted: bool = False) -> argparse.ArgumentParser:
         epilog=(
             "Additional commands use the same first-token dispatch as "
             "prepare-diff, evaluate, github, and promotion: config, doctor, "
-            "plan, learnings, evaluate-convergence, assess-delivery, "
-            "prepare-diff, evaluate, github, promotion, "
-            "resolve-hosted-openrouter, autofix."
+            "plan, learnings, evaluate-convergence, assess-delivery, workspace, "
+            "prepare-diff, evaluate, github, promotion, autofix."
         ),
     )
     parser.add_argument(
@@ -342,6 +341,20 @@ def _parser(*, include_hosted: bool = False) -> argparse.ArgumentParser:
             "supplied explicitly. Operator modes reserve before inference "
             "and refuse unadmitted rounds."
         ),
+    )
+    parser.add_argument(
+        "--sensei-dir",
+        action="append",
+        default=None,
+        help=(
+            "Opt-in private Sensei durable workspace root (overrides SENSEI_DIR "
+            "and workspace.root; conflicting repeated values fail closed)"
+        ),
+    )
+    parser.add_argument(
+        "--workspace-id",
+        default=None,
+        help="Optional expected workspace_id when binding to --sensei-dir",
     )
     if include_hosted:
         reanalysis = parser.add_mutually_exclusive_group()

@@ -113,6 +113,7 @@ ROOT_FIELDS = (
     "routing",
     "integrations",
     "decision",
+    "workspace",
     "schema",
     "api_request_limit",
     "inference",
@@ -120,6 +121,7 @@ ROOT_FIELDS = (
     "review",
     "advanced",
 )
+WORKSPACE_FIELDS = ("root",)
 INFERENCE_FIELDS = ("backend", "model")
 GITHUB_FIELDS = (
     "automatic_reviews",
@@ -559,6 +561,11 @@ class AdvancedSection:
 
 
 @dataclass(frozen=True)
+class WorkspaceSection:
+    root: str | None = None
+
+
+@dataclass(frozen=True)
 class ReviewSection:
     quality: str = "current"
 
@@ -578,6 +585,7 @@ class ProductConfiguration:
     review: ReviewSection = field(default_factory=ReviewSection)
     decision: DecisionConfiguration = field(default_factory=DecisionConfiguration)
     autofix: AutofixConfiguration = field(default_factory=AutofixConfiguration)
+    workspace: WorkspaceSection = field(default_factory=WorkspaceSection)
 
     @property
     def review_backend_path(self) -> str:
@@ -1157,6 +1165,9 @@ def _build_configuration(
     )
     github = _build_github(values.get("github"), lines, source=source, fail=fail)
     review = _build_review(values.get("review"), lines, source=source, fail=fail)
+    workspace = _build_workspace(
+        values.get("workspace"), lines, source=source, fail=fail
+    )
     advanced = _build_advanced(values.get("advanced"), lines, source=source, fail=fail)
     api_request_limit = values.get("api_request_limit", DEFAULT_API_REQUEST_LIMIT)
     if (
@@ -1177,6 +1188,7 @@ def _build_configuration(
         declared=dict(lines),
         api_request_limit=api_request_limit,
         review=review,
+        workspace=workspace,
         autofix=autofix_configuration(values, lines, source=source),
         decision=DecisionConfiguration.from_dict(
             values.get("decision"),
@@ -1300,6 +1312,19 @@ def _enum_field(
             f"{', '.join(allowed)}",
         )
     return value
+
+
+def _build_workspace(
+    value: Any, lines: Mapping[str, int], *, source: str, fail: Any
+) -> WorkspaceSection:
+    mapping = _mapping_field(value, "workspace", source=source, fail=fail)
+    _reject_unknown_fields(
+        mapping, ("workspace",), lines, source=source, supported=WORKSPACE_FIELDS
+    )
+    root_val = _string_field(mapping.get("root"), "workspace.root", None, fail=fail)
+    if root_val is not None and ("\x00" in root_val or not root_val.strip()):
+        raise fail("workspace.root", "must be a non-empty path without NUL bytes")
+    return WorkspaceSection(root=root_val)
 
 
 def _build_review(
