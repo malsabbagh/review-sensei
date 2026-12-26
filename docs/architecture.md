@@ -64,6 +64,12 @@ Ambiguous replies and read-only summaries never authorize publication.
 
 ## v6 GitHub review inputs
 
+With [delivery integrity](adr/0166-delivery-integrity-assessment.md) enabled,
+the review envelope binds the contract, inventory, claims and independent
+receipts. The runner compares a fresh observation with that digest before
+reusing the verdict. Write reconciliation and call accounting remain separate
+from this decision.
+
 Proposed [ADR 0167](adr/0167-bounded-maintainer-state-records.md) describes
 incremental maintainer command records under the PR marker ceiling. The
 authenticated reader folds them with older cumulative snapshots, including
