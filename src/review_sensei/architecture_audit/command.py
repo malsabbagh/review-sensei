@@ -61,7 +61,9 @@ def configure(args: argparse.Namespace, q: Record) -> Route:
                 model=settings.model,
                 timeout=settings.timeout_seconds,
                 max_output_tokens=settings.max_output_tokens,
-                policy=profile.policy_identity_fields(),
+                policy=settings.openrouter_policy.identity_fields()
+                if settings.openrouter_policy
+                else None,
             )
         )
     route.provider = default_registry().create(settings)
@@ -224,7 +226,6 @@ def main(argv: list[str]) -> int:
             require(args.format == "json", "plan requires JSON")
             result = plan(q, inv, args.max_bytes)
         else:
-            route = configure(args, q)
             if not args.verify:
                 previous = (
                     replay(q, inv, read(args.compare), args.report_digest)
@@ -244,6 +245,18 @@ def main(argv: list[str]) -> int:
                         "invalid previous receipt",
                     )
                     previous_config = prior["config"]
+                route = configure(args, q)
+                if previous_config is not None:
+                    # A changed fixture file simulates another answer on the
+                    # same transport. Never contact a different named route.
+                    require(
+                        previous_config["provider_profile"] == route.profile
+                        and (
+                            route.profile == "fixture"
+                            or previous_config["config"] == route.config_digest
+                        ),
+                        "comparison requires same provider destination",
+                    )
                 result, receipt = run(q, roots, inv, route, args.cache, args.full)
                 if previous:
                     receipt["comparison"] = dict(
@@ -265,6 +278,12 @@ def main(argv: list[str]) -> int:
                 if args.receipt:
                     save(args.receipt, receipt)
             else:
+                require(
+                    args.provider_profile is None
+                    and not args.fixture_response
+                    and not args.allow_data_egress,
+                    "replay is offline",
+                )
                 result = replay(q, inv, read(args.verify), args.report_digest)
         print(
             markdown(result, q)

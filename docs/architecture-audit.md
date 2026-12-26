@@ -111,7 +111,7 @@ rule/path pair has one coverage row, including excluded or unsupported
 required files. Unmatched patterns have their own unknown row. A file outside
 the rule scopes has no rule obligation. Module coverage is separate.
 Root documentation and text files belong to the repository root. Unmapped
-files in a baselined run have an unknown `_inventory` row, even outside
+files, including those in inventory-only runs, have an unknown `_inventory` row, even outside
 rule scopes. Assign them with an approved module mapping. For multiple
 import uncertainties the first reason is retained through resolution.
 The plan separates excluded,
@@ -157,7 +157,9 @@ For a control run add `--full --compare REPORT --report-digest PIN` with a new
 `--receipt FILE` on the same request. This reports variation in evidence,
 coverage or verdict. For `semantic-v1`, also pass `--previous-receipt FILE`
 and `--previous-receipt-digest SHA256` from the original execution. Pin the
-exact compact receipt bytes as written. A changed configuration counts as
+exact compact receipt bytes as written. Switching providers or named
+destinations is refused before dispatch. A configuration change such as a
+different answer on the same fixture transport counts as
 variation even with identical evidence. The comparison retains the prior
 configuration digest. Live model results may vary.
 

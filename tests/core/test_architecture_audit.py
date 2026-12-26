@@ -447,6 +447,12 @@ def test_historical_semantic_and_variation(roots, tmp_path, capsys):
     compare.extend(["--previous-receipt", str(prior), "--previous-receipt-digest"])
     assert main([*compare, "0" * 64]) == 2
     compare.append(digest(json.loads(prior.read_bytes())))
+    switched = compare.copy()
+    switched[
+        switched.index("--fixture-response") : switched.index("--fixture-response") + 2
+    ] = ["--provider-profile", "local"]
+    assert main(switched) == 2
+    assert not receipt.exists()
     assert main(compare) == 0
     assert not json.loads(receipt.read_bytes())["comparison"]["variation"]
     response.write_text('{"verdict":"clean", "line":1}')
@@ -617,13 +623,19 @@ def test_profile_opt_in_and_cache_binding(roots, tmp_path, monkeypatch):
         assert configure(args, q).config_digest == route.config_digest
         assert route.calls == 0
         assert run(q, roots, inv, route, cache)[1]["run"] == "incompatible"
-    wrong = replace(
-        ProviderSettings.for_profile(name, api_key="test"),
-        base_url="https://example.invalid/api",
-    )
-    monkeypatch.setattr(ProviderSettings, "for_profile", lambda *a, **k: wrong)
-    with pytest.raises(ValueError, match="destination mismatch"):
-        configure(args, q)
+    selected = ProviderSettings.for_profile(name, api_key="test")
+    for patch in (
+        dict(base_url="https://example.invalid/api"),
+        dict(model="wrong"),
+        dict(allow_custom_endpoint=True),
+    ):
+        monkeypatch.setattr(
+            ProviderSettings,
+            "for_profile",
+            lambda *a, change=patch, **k: replace(selected, **change),
+        )
+        with pytest.raises(ValueError, match="destination mismatch"):
+            configure(args, q)
 
 
 def test_unmapped_source_gap_and_resolution(roots):
@@ -639,6 +651,12 @@ def test_unmapped_source_gap_and_resolution(roots):
         "other.py",
         "unmapped_module",
     )
+    absent = fixture("absent.request")
+    absent["snapshot"] = [pin]
+    inventory_only = evaluate(absent, inventory(absent, roots), Route())
+    assert inventory_only["conclusion"] == "inventory_only"
+    assert inventory_only["execution"] == "partial"
+    assert inventory_only["coverage"][0]["reason"] == "unmapped_module"
     q["baseline"]["modules"] = [
         dict(module_id="tools", repo_id="app", paths=["other.py"])
     ]
@@ -657,8 +675,14 @@ def test_contract_self_target_and_missing_pin(roots):
         "incomplete_snapshot",
         "missing_peer",
     }
+    unregistered = fixture("boundary.request")
+    unregistered["baseline"]["repositories"].pop()
+    with pytest.raises(ValueError):
+        repin(unregistered, unregistered["snapshot"][0])
     for patch in [
         dict(peer="app"),
+        dict(peer="unknown"),
+        dict(target="public/*.txt"),
         dict(target="../api"),
         dict(kind="forbidden_dependency", peer="", target=".."),
         dict(kind="forbidden_import", peer="", target="parent/child"),
@@ -742,3 +766,19 @@ def test_import_gap_priority_and_anchor_equality(roots):
     saved["report_digest"] = digest(saved)
     with pytest.raises(ValueError):
         replay(q, inventory(q, roots), saved, saved["report_digest"])
+
+
+def test_static_request_cannot_dispatch_internally(roots, tmp_path):
+    from review_sensei.architecture_audit.checks import replay
+
+    q = fixture("clean.request")
+    q["baseline"]["rules"][0].update(kind="semantic", target="")
+    inv = inventory(repin(q, q["snapshot"][0]), roots)
+    path = tmp_path / "response"
+    path.write_text('{"verdict":"clean","line":1}')
+    route = Route(provider=FixtureProvider(path))
+    r = evaluate(q, inv, route)
+    assert route.calls == 0
+    assert r["coverage"][0]["reason"] == "provider_unavailable"
+    assert r["conclusion"] == "incomplete"
+    assert replay(q, inv, r, r["report_digest"]) == r

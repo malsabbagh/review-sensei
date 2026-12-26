@@ -168,6 +168,8 @@ def check(q: Record, inv: Inventory, rid: str, path: str, route: Route) -> Recor
             if normalize(name) == normalize(target):
                 return dict(result="violation", evidence=[s.anchor(repo, line)])
     if kind == "semantic":
+        if q["profile"] != "semantic-v1":
+            return dict(result="provider_unavailable", evidence=[])
         result, line = semantic(inv, rule, s, route)
         return dict(
             result=result,
@@ -191,7 +193,10 @@ def validate_evidence(
     require(anchors and anchors[0]["path"] == path, "missing primary anchor")
     require(
         (result != "observation" or kind == "semantic")
-        and (kind != "semantic" or result != "violation"),
+        and (
+            kind != "semantic"
+            or (q["profile"] == "semantic-v1" and result != "violation")
+        ),
         "invalid disposition",
     )
     is_cycle = kind == "no_cycles" and result == "violation"

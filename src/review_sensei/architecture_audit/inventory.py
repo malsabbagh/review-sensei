@@ -37,7 +37,7 @@ class Source:
     def status(self) -> str:
         if self.reason in {"vendor_or_generated", "binary", "sensitive_path"}:
             return "excluded"
-        return "unknown" if self.reason else "assessed"
+        return "unknown" if self.reason or self.module == "_unmapped" else "assessed"
 
     def anchor(self, repo: str, line: int = 1) -> Record:
         return dict(
@@ -300,7 +300,7 @@ def inventory(q: Record, roots: dict[str, Path]) -> Inventory:
                 if path_obj.suffix in {".md", ".rst", ".txt"}
                 else "_unmapped"
             )
-        if s.module == "_unmapped" and base:
+        if s.module == "_unmapped":
             gaps.append(f"unmapped_module:{s.path}")
         if not s.reason:
             inspect_source(
