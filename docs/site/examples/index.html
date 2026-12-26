@@ -28,6 +28,7 @@
   font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;
   line-height:1.6;overflow:auto;white-space:pre-wrap;
 }
+.json-block:focus-visible{outline:2px solid var(--red-soft);outline-offset:2px}
 .json-block{
   background:#07090b;border:1px solid #252a30;border-radius:11px;padding:16px 18px;
   font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;
@@ -49,7 +50,7 @@
 <a class="skip-link" href="#main">Skip to content</a>
 <header class="nav">
   <div class="container nav-inner">
-    <a class="brand" href="/" aria-label="ReviewSensei home">
+    <a class="brand" href="/" aria-label="ReviewSensei.dev home">
       <span class="logo" aria-hidden="true">
         <svg viewBox="0 0 64 64" fill="none">
           <path d="M14 14 31 3v17L17 29v18L6 40V24L14 14Z" fill="#B83D2D"/>
@@ -91,21 +92,21 @@
         </div>
         <h2>1. A sanitized change produces a specific finding</h2>
         <p>The <code>off-by-one</code> case changes pagination in synthetic <code>src/pagination.py</code>. The fixture provider replays a deterministic response; the engine validates locations against the supplied diff and emits a review result with per-file coverage (legacy evidence policy on this corpus).</p>
-        <div class="command" aria-label="Reproduction command">review-sensei --provider fixture \
+        <div class="command" role="group" aria-label="Reproduction command">review-sensei --provider fixture \
   --fixture-response evaluation/v1/responses/off-by-one.json \
   --diff evaluation/v1/diffs/off-by-one.patch \
   --model fixture-v1 \
   --no-learning-proposals \
   --output /tmp/review-sensei-off-by-one.json</div>
         <p>The written document is a <strong>superset</strong> of the corpus baseline below: a run also emits the additive outcome fields <code>review_status</code>, <code>coverage</code>, and <code>finding_lifecycles</code>, so it is not byte-identical to the expected fixture. Compare the deterministic review content instead:</p>
-        <div class="command" aria-label="Comparison command">jq -S '{summary,comments,provider,model,learning_proposals,evidence_policy}' \
+        <div class="command" role="group" aria-label="Comparison command">jq -S '{summary,comments,provider,model,learning_proposals,evidence_policy}' \
   /tmp/review-sensei-off-by-one.json &gt; /tmp/actual.json
 
 jq -S . evaluation/v1/expected/off-by-one.review.json &gt; /tmp/expected.json
 
 diff /tmp/actual.json /tmp/expected.json</div>
         <p>The authoritative check is the corpus evaluator, which normalizes derived metadata (<code>finding_lifecycles</code>, a <code>complete</code> <code>review_status</code>, and default coverage) before comparing against the expected fixture:</p>
-        <div class="command" aria-label="Corpus evaluation command">python -m review_sensei evaluate --mode fixture --corpus evaluation/v1/corpus.json</div>
+        <div class="command" role="group" aria-label="Corpus evaluation command">python -m review_sensei evaluate --mode fixture --corpus evaluation/v1/corpus.json</div>
         <p><code>--no-learning-proposals</code> is what keeps <code>learning_proposals</code> empty here; omit it and proposals from the fixture response are retained, as in section 3. Expected review content (schema: <code>review-result</code>):</p>
         <script type="application/json" data-schema="review-result" id="example-off-by-one">{
   "summary": "The pagination change introduces an off-by-one error for page numbers greater than one.",
@@ -123,7 +124,7 @@ diff /tmp/actual.json /tmp/expected.json</div>
   "learning_proposals": [],
   "evidence_policy": "legacy"
 }</script>
-        <pre class="json-block" aria-label="Expected off-by-one review JSON"><code>{
+        <pre class="json-block" role="region" tabindex="0" aria-label="Expected off-by-one review JSON"><code>{
   "summary": "The pagination change introduces an off-by-one error for page numbers greater than one.",
   "comments": [
     {
@@ -149,7 +150,7 @@ diff /tmp/actual.json /tmp/expected.json</div>
         </div>
         <h2>2. Authorized <code>@reviewsensei</code> follow-up in thread</h2>
         <p>When conversation controls are enabled, an authorized <code>@reviewsensei</code> mention in an existing review thread can receive a bounded, thread-aware reply. The processing reaction clears when the validated reply is published. This example is <strong>illustrative only</strong> — it does not link to a public comment thread.</p>
-        <div class="thread" aria-label="Illustrative PR thread (not live)">
+        <div class="thread" role="group" aria-label="Illustrative PR thread (not live)">
           <div class="who">ReviewSensei bot · src/pagination.py:3</div>
           <div class="body">The start index is correct, but the slice end should be start plus page_size.</div>
         </div>
@@ -165,7 +166,7 @@ diff /tmp/actual.json /tmp/expected.json</div>
         <script type="application/json" data-schema="conversation-reply" id="example-conversation-reply">{
   "body": "`total_pages` is unchanged by this diff. The finding targets the slice end on line 3 only. A zero `page_size` is a separate guard concern not introduced here."
 }</script>
-        <pre class="json-block" aria-label="Illustrative conversation reply JSON"><code>{
+        <pre class="json-block" role="region" tabindex="0" aria-label="Illustrative conversation reply JSON"><code>{
   "body": "`total_pages` is unchanged by this diff. The finding targets the slice end on line 3 only. A zero `page_size` is a separate guard concern not introduced here."
 }</code></pre>
         <p>Conversation publication is a separate control from analysis. See <a href="/getting-started/" style="color:var(--red-soft);font-weight:700">getting started</a> for the control matrix.</p>
@@ -214,7 +215,7 @@ diff /tmp/actual.json /tmp/expected.json</div>
     }
   ]
 }</script>
-            <pre class="json-block" aria-label="Illustrative finding lifecycle JSON"><code>"finding_lifecycles": [
+            <pre class="json-block" role="region" tabindex="0" aria-label="Illustrative finding lifecycle JSON"><code>"finding_lifecycles": [
   {
     "fingerprint": "7c3b2a1f…b4a3",
     "state": "still-present"
@@ -233,7 +234,7 @@ diff /tmp/actual.json /tmp/expected.json</div>
   "source": "https://github.com/owner/repository/pull/42",
   "status": "active"
 }</script>
-            <pre class="json-block" aria-label="Illustrative approved learning JSON"><code>{
+            <pre class="json-block" role="region" tabindex="0" aria-label="Illustrative approved learning JSON"><code>{
   "id": "pagination-slice-end",
   "status": "active",
   "scope": ["src/pagination.py"]
@@ -241,7 +242,7 @@ diff /tmp/actual.json /tmp/expected.json</div>
           </div>
         </div>
         <p>Inspect approved learnings offline (zero-write):</p>
-        <div class="command" aria-label="Learning diagnostics command">review-sensei learnings diagnose \
+        <div class="command" role="group" aria-label="Learning diagnostics command">review-sensei learnings diagnose \
   --learning-root /path/to/trusted-base-checkout \
   --json</div>
       </article>
@@ -285,7 +286,7 @@ diff /tmp/actual.json /tmp/expected.json</div>
   },
   "learning_proposals": []
 }</script>
-        <pre class="json-block" aria-label="Illustrative partial review JSON"><code>{
+        <pre class="json-block" role="region" tabindex="0" aria-label="Illustrative partial review JSON"><code>{
   "review_status": "partial",
   "coverage": {
     "fully_reviewed": false,
@@ -296,7 +297,7 @@ diff /tmp/actual.json /tmp/expected.json</div>
   }
 }</code></pre>
         <p>Preview bounded coverage and zero-write plan output (no provider calls):</p>
-        <div class="command" aria-label="Zero-write plan command">review-sensei plan \
+        <div class="command" role="group" aria-label="Zero-write plan command">review-sensei plan \
   --diff evaluation/v1/diffs/off-by-one.patch \
   --repository owner/repo \
   --pull-request 42 \
