@@ -3193,6 +3193,7 @@ class V6PilotRunner:
         post_delivery_diagnostics: tuple[str, ...] = ()
         captured_delivery_integrity: list[dict[str, Any]] = []
         post_integrity_verified = False
+        clear_delivery_observation: Callable[[], None] | None = None
         approval_writer: V6ApprovalWriter | None = None
         post_delivery_client: DualCredentialGitHubClient | None = None
         post_maintainer_state: V6MaintainerState | None = pre_loaded_maintainer_state
@@ -3349,8 +3350,8 @@ class V6PilotRunner:
                 di_expected_app_id = effective_expected_app_id or grant.app_id
                 di_workflow_transport = self.workflow_token_transport
 
-                # A fresh assessment and its persisted binding share one observation.
-                # Each replay gets a new lease-local reader, including command rechecks.
+                # The assessment and its saved digest share one observation.
+                # Post-delivery verification starts a separate observation below.
                 @cache
                 def _di_inputs() -> tuple[
                     Mapping[str, Any], Sequence[Mapping[str, Any]], str
@@ -3450,6 +3451,7 @@ class V6PilotRunner:
                     return updated
 
                 delivery_integrity_transform = _apply_di
+                clear_delivery_observation = _di_inputs.cache_clear
                 current_binding = replace(
                     current_binding, delivery_integrity_digest=lambda: _di_inputs()[2]
                 )
@@ -4171,6 +4173,10 @@ class V6PilotRunner:
             ):
                 post_pause = None
                 try:
+                    # CI can change after the finding-bearing review is posted.
+                    # Read it again before deciding on a check or approval.
+                    if clear_delivery_observation is not None:
+                        clear_delivery_observation()
                     post_outcome = run_v6_post_delivery(
                         dual_client=post_delivery_client,
                         owner=config.owner,

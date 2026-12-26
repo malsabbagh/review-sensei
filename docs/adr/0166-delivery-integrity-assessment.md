@@ -89,8 +89,9 @@ diff-tree inventory, contract, claims, CI, QA and passive P-Stack receipts.
 CI rows are sorted for hashing so pagination order has no meaning. The
 native review still has its own plan, write receipt and App readback.
 
-An opted-in replay reads these inputs again, including on a command that
-reuses the review. Changed, missing or unreadable evidence withholds the
+Before deciding on a check or approval, the runner discards any observation
+used for analysis and reads the inputs again. This includes an opted-in
+replay or command. Changed, missing or unreadable evidence withholds the
 verdict. This also covers enabling the contract for a pre-existing review
 that lacks the digest. The original effect and provider spend stay recorded.
 A separate persistence store or a digest parsed from summary prose would

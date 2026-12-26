@@ -140,7 +140,8 @@ normal blocking policy and check permissions, updates the App check to
 Inspect the current evidence. After a transient read failure, an exact replay
 can reuse the original review. When an input has genuinely changed, use the
 normal authorized fresh review procedure to assess the new evidence. The
-comparison is a snapshot per run. It does not poll for later CI changes.
+runner reads the evidence again after posting the review and before deciding
+on the check and approval. It does not poll for later CI changes.
 
 The standalone `V6DeliveryIntegrityCoordinator` remains available as an
 in-memory single-process reference seam. Cross-worker persistence of externally

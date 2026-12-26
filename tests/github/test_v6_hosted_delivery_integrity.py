@@ -1030,6 +1030,7 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
         enable_on_replay: bool = False,
         stale_contract: bool = False,
         throttle_first_check_read: bool = False,
+        fail_ci_after_review: bool = False,
         replay_checks: Callable[[list[dict[str, Any]]], None] | None = None,
         replay_inputs: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -1300,6 +1301,8 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
                     f"/repos/{OWNER}/{REPO}/commits/{head_sha}/check-runs"
                 ):
                     nonlocal throttle_first_check_read
+                    if fail_ci_after_review and pr.reviews and "filter=all" in path:
+                        effective_check_runs[0]["conclusion"] = "failure"
                     if throttle_first_check_read and "filter=all" in path:
                         throttle_first_check_read = False
                         return (
@@ -1628,6 +1631,21 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
             res["outcome"].delivery_integrity["verdict"], "changes_requested"
         )
         self.assertEqual(res["pr"].reviews[0]["state"], "CHANGES_REQUESTED")
+
+    def test_changed_ci_between_review_and_approval_withholds_the_verdict(self) -> None:
+        res = self._run_api_hosted(fail_ci_after_review=True)
+        out = res["outcome"]
+        self.assertEqual([r["state"] for r in res["pr"].reviews], ["COMMENTED"])
+        self.assertEqual(out.status, "hold")
+        self.assertEqual(out.diagnostic, "v6_delivery_integrity_inputs_changed")
+        self.assertIsNone(out.delivery_integrity)
+        self.assertIsNone(out.published_review_verdict)
+        self.assertIsNone(out.approval_review_id)
+        self.assertEqual(out.check_conclusion, "action_required")
+        self.assertEqual(res["total_calls"], 1)
+        self.assertEqual(out.model_calls_started, 1)
+        self.assertEqual(out.operation_model_calls_total, 1)
+        self.assertTrue(out.lease_released)
 
     def test_throttled_evidence_read_preserves_provider_usage(self) -> None:
         res = self._run_api_hosted(throttle_first_check_read=True)
