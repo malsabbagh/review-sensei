@@ -1227,7 +1227,16 @@ def assess_retry_amplification(
             proven_bound = computed
             active_retry_layers = len(known_active)
 
-    # Independent obligation verdicts derived from the same post-barrier slice.
+    # Independent obligation verdicts.
+    # Barrier neutralization assumption: when bound_status == "proven" and a
+    # downstream layer guarantees swallowing errors (never re-raising), layers
+    # strictly upstream of that barrier cannot amplify downstream failures.
+    # Whenever bound_status == "unknown", an unknown non-owner layer anywhere on
+    # the full path prevents proving owner compliance.
+    any_factor_unknown = any(f["normalized_attempts"] is None for f in factors)
+    effective_factor_unknown = any(
+        f["normalized_attempts"] is None for f in effective_slice
+    )
     if bound_status == "unknown" or proven_bound is None:
         budget_verdict = "unknown"
     else:
@@ -1242,6 +1251,10 @@ def assess_retry_amplification(
 
     if any(not f["is_owner"] for f in known_active):
         owner_verdict = "fail"
+    elif bound_status == "unknown" and any(
+        not f["is_owner"] and f["normalized_attempts"] is None for f in factors
+    ):
+        owner_verdict = "unknown"
     elif any(
         not f["is_owner"] and f["normalized_attempts"] is None for f in effective_slice
     ):
@@ -1249,13 +1262,16 @@ def assess_retry_amplification(
     else:
         owner_verdict = "pass"
 
+    # Reconcile backoff/jitter checks directly against factor evidence so an
+    # unknown_budget_scope on a factor with known normalized_attempts does not
+    # contradict explicit backoff/jitter evidence in unknown_reasons.
     if not require_backoff:
         backoff_verdict = "not_applicable"
     elif any(f["backoff"] == "disabled" for f in known_active):
         backoff_verdict = "fail"
     elif any(f["backoff"] == "unknown" for f in known_active):
         backoff_verdict = "unknown"
-    elif has_unknown_bound:
+    elif effective_factor_unknown or (any_factor_unknown and not known_active):
         backoff_verdict = "unknown"
     elif not known_active:
         backoff_verdict = "not_applicable"
@@ -1268,7 +1284,7 @@ def assess_retry_amplification(
         jitter_verdict = "fail"
     elif any(f["jitter"] == "unknown" for f in known_active):
         jitter_verdict = "unknown"
-    elif has_unknown_bound:
+    elif effective_factor_unknown or (any_factor_unknown and not known_active):
         jitter_verdict = "unknown"
     elif not known_active:
         jitter_verdict = "not_applicable"

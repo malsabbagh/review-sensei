@@ -306,10 +306,16 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
 
     step = 0
 
-    def run_cli(current_req, prev_report=None, prev_path=None, prev_receipt_path=None):
+    def run_cli(
+        current_req,
+        prev_report=None,
+        prev_path=None,
+        prev_req_path=None,
+        prev_receipt_path=None,
+    ):
         nonlocal step
         step += 1
-        req_path = tmp_path / "req.json"
+        req_path = tmp_path / f"req_{step}.json"
         req_path.write_text(json.dumps(current_req))
         receipt_path = tmp_path / f"receipt_{step}.json"
         args = [
@@ -333,6 +339,8 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
                 str(prev_path),
                 "--report-digest",
                 prev_report["report_digest"],
+                "--previous-request",
+                str(prev_req_path),
                 "--previous-receipt",
                 str(prev_receipt_path),
                 "--previous-receipt-digest",
@@ -341,7 +349,13 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
         assert main(args) == 0
         out = json.loads(capsys.readouterr().out)
         validate_public_document(out, "architecture-report-v1")
-        return out, receipt_path
+        saved_rc = json.loads(receipt_path.read_bytes())
+        # RS-399DAE: report and receipt digests must agree identically with no post-hoc mutation.
+        assert out["report_digest"] == saved_rc["report_digest"]
+        assert out["report_digest"] == digest(
+            {k: v for k, v in out.items() if k != "report_digest"}
+        )
+        return out, req_path, receipt_path
 
     def update_snap(gw_s=None, svc_s=None, cli_s=None, msg="step"):
         new_snap = []
@@ -360,8 +374,8 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
                 new_snap.append(pin)
         req["snapshot"] = sorted(new_snap, key=lambda x: x["repo_id"])
 
-    # Step 1: 1 attempt
-    r1, rc1 = run_cli(req)
+    # Step 1: 1 attempt (standalone snapshot report)
+    r1, q1_path, rc1 = run_cli(req)
     assert r1["conclusion"] == "aligned"
     ra1 = r1["retry_assessments"][0]
     assert ra1["proven_bound"] == 1
@@ -372,17 +386,19 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
 
     # Step 2: 3 attempts (gateway retries=2)
     update_snap(gw_s=_with_retries("handle_payment", 2), msg="gw retries=2")
-    r3, rc3 = run_cli(req, r1, p1, rc1)
+    r3_raw, q3_path, rc3_raw = run_cli(req)
+    r3, _, _ = run_cli(req, r1, p1, q1_path, rc1)
     assert r3["conclusion"] == "aligned"
     assert r3["retry_assessments"][0]["proven_bound"] == 3
     assert r3["retry_assessments"][0]["comparison"]["status"] == "unchanged"
     assert r3["retry_assessments"][0]["comparison"]["delta_percent"] == 200
     p3 = tmp_path / "r3.json"
-    p3.write_text(json.dumps(r3))
+    p3.write_text(json.dumps(r3_raw))
 
     # Step 3: 9 attempts (service retries=2) -> introduced (+200%)
     update_snap(svc_s=_with_retries("charge_ledger", 2), msg="svc retries=2")
-    r9, rc9 = run_cli(req, r3, p3, rc3)
+    r9_raw, q9_path, rc9_raw = run_cli(req)
+    r9, _, _ = run_cli(req, r3_raw, p3, q3_path, rc3_raw)
     assert r9["conclusion"] == "drift"
     ra9 = r9["retry_assessments"][0]
     assert ra9["proven_bound"] == 9
@@ -391,7 +407,7 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
     assert ra9["comparison"]["introducing_layers"] == ["service"]
     ids_9 = {f["obligation"]: f["finding_id"] for f in r9["findings"]}
     p9 = tmp_path / "r9.json"
-    p9.write_text(json.dumps(r9))
+    p9.write_text(json.dumps(r9_raw))
 
     # Step 4: 27 attempts (client retries=2, shift line numbers in gateway!) -> worsened (+200%)
     update_snap(
@@ -399,7 +415,8 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
         cli_s=_with_retries("post_ledger", 2),
         msg="cli retries=2",
     )
-    r27, rc27 = run_cli(req, r9, p9, rc9)
+    r27_raw, q27_path, rc27_raw = run_cli(req)
+    r27, _, _ = run_cli(req, r9_raw, p9, q9_path, rc9_raw)
     assert r27["conclusion"] == "drift"
     ra27 = r27["retry_assessments"][0]
     assert ra27["proven_bound"] == 27
@@ -409,11 +426,12 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
     ids_27 = {f["obligation"]: f["finding_id"] for f in r27["findings"]}
     assert ids_27 == ids_9  # Stable across count & line number changes!
     p27 = tmp_path / "r27.json"
-    p27.write_text(json.dumps(r27))
+    p27.write_text(json.dumps(r27_raw))
 
     # Step 5: 27 -> 9 (remove client retries) -> STILL VIOLATING (NOT resolved!)
     update_snap(cli_s=_no_retry("post_ledger"), msg="remove cli retries")
-    r9_again, rc9a = run_cli(req, r27, p27, rc27)
+    r9a_raw, q9a_path, rc9a_raw = run_cli(req)
+    r9_again, _, _ = run_cli(req, r27_raw, p27, q27_path, rc27_raw)
     assert r9_again["conclusion"] == "drift"
     ra9a = r9_again["retry_assessments"][0]
     assert ra9a["proven_bound"] == 9
@@ -421,11 +439,11 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
     assert ra9a["comparison"]["reason"] == "still_violating"
     assert ra9a["comparison"]["delta_percent"] == -67
     p9a = tmp_path / "r9_again.json"
-    p9a.write_text(json.dumps(r9_again))
+    p9a.write_text(json.dumps(r9a_raw))
 
     # Step 6: 9 -> 3 (remove service retries) -> RESOLVED with complete evidence!
     update_snap(svc_s=_no_retry("charge_ledger"), msg="remove svc retries")
-    r3_res, _ = run_cli(req, r9_again, p9a, rc9a)
+    r3_res, _, _ = run_cli(req, r9a_raw, p9a, q9a_path, rc9a_raw)
     assert r3_res["conclusion"] == "aligned"
     ra3r = r3_res["retry_assessments"][0]
     assert ra3r["proven_bound"] == 3
@@ -433,8 +451,9 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
     assert ra3r["comparison"]["delta_percent"] == -67
     assert ra3r["comparison"]["introducing_layers"] == []
 
-    # Security (RS-FDA32B): missing or mismatched --previous-receipt-digest rejected!
-    req_path = tmp_path / "req.json"
+    # Security (RS-FDA32B / RS-F9EE37 / RS-C488D9): reject missing/mismatched receipt,
+    # missing --previous-request, wrong receipt schema, wrong request_digest, and crafted prior report.
+    req_path = tmp_path / "req_final.json"
     req_path.write_text(json.dumps(req))
     bad_rc = tmp_path / "bad_receipt.json"
     base_cmp = [
@@ -451,19 +470,113 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
         "--compare",
         str(p9a),
         "--report-digest",
-        r9_again["report_digest"],
+        r9a_raw["report_digest"],
         "--receipt",
         str(bad_rc),
     ]
+    # Missing both --previous-request and --previous-receipt
     assert main(base_cmp) == 2
+    # Missing --previous-request
+    rc9a_data = json.loads(rc9a_raw.read_bytes())
     assert (
         main(
             [
                 *base_cmp,
                 "--previous-receipt",
-                str(rc9a),
+                str(rc9a_raw),
+                "--previous-receipt-digest",
+                digest(rc9a_data),
+            ]
+        )
+        == 2
+    )
+    # Mismatched --previous-receipt-digest
+    assert (
+        main(
+            [
+                *base_cmp,
+                "--previous-request",
+                str(q9a_path),
+                "--previous-receipt",
+                str(rc9a_raw),
                 "--previous-receipt-digest",
                 "0" * 64,
+            ]
+        )
+        == 2
+    )
+    # Wrong schema in --previous-receipt
+    wrong_schema_rc = tmp_path / "wrong_schema_rc.json"
+    wrong_schema_data = {**rc9a_data, "schema": "architecture-execution/v0"}
+    wrong_schema_rc.write_text(json.dumps(wrong_schema_data))
+    assert (
+        main(
+            [
+                *base_cmp,
+                "--previous-request",
+                str(q9a_path),
+                "--previous-receipt",
+                str(wrong_schema_rc),
+                "--previous-receipt-digest",
+                digest(wrong_schema_data),
+            ]
+        )
+        == 2
+    )
+    # Wrong request_digest in --previous-receipt
+    wrong_req_rc = tmp_path / "wrong_req_rc.json"
+    wrong_req_data = {**rc9a_data, "request_digest": "f" * 64}
+    wrong_req_rc.write_text(json.dumps(wrong_req_data))
+    assert (
+        main(
+            [
+                *base_cmp,
+                "--previous-request",
+                str(q9a_path),
+                "--previous-receipt",
+                str(wrong_req_rc),
+                "--previous-receipt-digest",
+                digest(wrong_req_data),
+            ]
+        )
+        == 2
+    )
+    # Crafted prior report (tampered proven_bound with recomputed digest + matching receipt fields)
+    crafted = json.loads(json.dumps(r9a_raw))
+    crafted["retry_assessments"][0]["proven_bound"] = 27
+    crafted["report_digest"] = digest(
+        {k: v for k, v in crafted.items() if k != "report_digest"}
+    )
+    crafted_path = tmp_path / "crafted.json"
+    crafted_path.write_text(json.dumps(crafted))
+    crafted_rc = {**rc9a_data, "report_digest": crafted["report_digest"]}
+    crafted_rc_path = tmp_path / "crafted_rc.json"
+    crafted_rc_path.write_text(json.dumps(crafted_rc))
+    assert (
+        main(
+            [
+                "--request",
+                str(req_path),
+                "--approved-baseline",
+                req["baseline_digest"],
+                "--repo",
+                f"gateway={gw}",
+                "--repo",
+                f"service={svc}",
+                "--repo",
+                f"client={cli}",
+                "--compare",
+                str(crafted_path),
+                "--report-digest",
+                crafted["report_digest"],
+                "--previous-request",
+                str(q9a_path),
+                "--previous-receipt",
+                str(crafted_rc_path),
+                "--previous-receipt-digest",
+                digest(crafted_rc),
+                "--receipt",
+                str(bad_rc),
             ]
         )
         == 2
@@ -902,6 +1015,8 @@ def test_sibling_merge_3_plus_3_equals_9_and_stale_compare_rejected(tmp_path, ca
                 str(prev_path),
                 "--report-digest",
                 r_a["report_digest"],
+                "--previous-request",
+                str(req_a_path),
                 "--previous-receipt",
                 str(receipt_a_path),
                 "--previous-receipt-digest",
@@ -933,6 +1048,8 @@ def test_sibling_merge_3_plus_3_equals_9_and_stale_compare_rejected(tmp_path, ca
                 str(prev_path),
                 "--report-digest",
                 "0" * 64,
+                "--previous-request",
+                str(req_a_path),
                 "--previous-receipt",
                 str(receipt_a_path),
                 "--previous-receipt-digest",
@@ -1059,3 +1176,71 @@ def test_review_fixes_scope_predicates_nested_and_sensitive_peer(tmp_path):
     assert _predicates_overlap("5xx_timeout", "429_rate_limit") is False
     assert _predicates_overlap("non_retryable", None) is False
     assert _predicates_overlap("non_retryable", "5xx_timeout") is False
+
+    # RS-BB553A: retrying layer with budget_scope="unknown" stays consistent with backoff/jitter
+    req_bs, roots_bs, _, _, _ = _make_setup(
+        tmp_path / "active_unknown_scope",
+        gw_src=_with_retries(
+            "handle_payment", 2, backoff="True", jitter="True", budget_scope="unknown"
+        ),
+        svc_src=_no_retry("charge_ledger"),
+        cli_src=_no_retry("post_ledger"),
+    )
+    ra_bs = evaluate(req_bs, inventory(req_bs, roots_bs), Route())["retry_assessments"][
+        0
+    ]
+    assert ra_bs["bound_status"] == "unknown"
+    assert "unknown_budget_scope:gateway" in ra_bs["unknown_reasons"]
+    assert ra_bs["obligations"]["budget"] == "unknown"
+    assert ra_bs["obligations"]["backoff"] == "pass"
+    assert ra_bs["obligations"]["jitter"] == "pass"
+
+    req_bs2, roots_bs2, _, _, _ = _make_setup(
+        tmp_path / "active_unknown_scope_missing_bj",
+        gw_src=_with_retries(
+            "handle_payment", 2, backoff=None, jitter=None, budget_scope="unknown"
+        ),
+        svc_src=_no_retry("charge_ledger"),
+        cli_src=_no_retry("post_ledger"),
+    )
+    ra_bs2 = evaluate(req_bs2, inventory(req_bs2, roots_bs2), Route())[
+        "retry_assessments"
+    ][0]
+    assert ra_bs2["obligations"]["backoff"] == "unknown"
+    assert ra_bs2["obligations"]["jitter"] == "unknown"
+    assert "missing_backoff_evidence:gateway" in ra_bs2["unknown_reasons"]
+    assert "missing_jitter_evidence:gateway" in ra_bs2["unknown_reasons"]
+    assert "unknown_budget_scope:gateway" in ra_bs2["unknown_reasons"]
+
+    # RS-EEEBE2 / RS-C488D9: swallowing barrier + unknown non-owner upstream must NOT pass owner/retry_layers
+    swallow_src = (
+        "def charge_ledger():\n"
+        "    try:\n"
+        "        return post_ledger()\n"
+        "    except TimeoutError:\n"
+        "        return None\n"
+    )
+    req_bu, roots_bu, _, _, _ = _make_setup(
+        tmp_path / "barrier_unknown_upstream",
+        gw_src="def handle_payment():\n    return Retry()\n",
+        svc_src=swallow_src,
+        cli_src=_no_retry("post_ledger"),
+        retry_owner="client",
+    )
+    ra_bu = evaluate(req_bu, inventory(req_bu, roots_bu), Route())["retry_assessments"][
+        0
+    ]
+    assert ra_bu["bound_status"] == "unknown"
+    assert ra_bu["obligations"]["owner"] == "unknown"
+    assert ra_bu["obligations"]["retry_layers"] == "unknown"
+
+    # RS-2F4340: partial R6 fields on finding and observation disposition on retry finding rejected
+    sample_r9 = json.loads((R6_FIXTURES / "9.json").read_bytes())
+    bad_partial = json.loads(json.dumps(sample_r9))
+    bad_partial["findings"][0].pop("comparison")
+    with pytest.raises(Exception):
+        validate_public_document(bad_partial, "architecture-report-v1")
+    bad_obs = json.loads(json.dumps(sample_r9))
+    bad_obs["findings"][0]["disposition"] = "observation"
+    with pytest.raises(Exception):
+        validate_public_document(bad_obs, "architecture-report-v1")

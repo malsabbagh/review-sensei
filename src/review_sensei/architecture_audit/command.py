@@ -15,14 +15,12 @@ from ..providers.registry import (
     default_registry,
     get_provider_profile,
 )
-from ..schemas import validate_public_document
 from ..validation import read_bounded_utf8
-from .checks import Route, replay
+from .checks import Route, replay, validate_execution
 from .contract import Record, digest, read, require, validate_request
 from .incremental import run, save
 from .inventory import inventory
 from .planner import plan
-from .retry_amplification import compare_retry_assessment
 
 
 def configure(args: argparse.Namespace, q: Record) -> Route:
@@ -209,6 +207,11 @@ def main(argv: list[str]) -> int:
         help="Exact named profile URL, also required in REVIEWSENSEI_ARCHITECTURE_APPROVED_ENDPOINT",
     )
     p.add_argument(
+        "--previous-request",
+        type=Path,
+        help="Pinned prior request for cross-snapshot replay verification",
+    )
+    p.add_argument(
         "--previous-receipt",
         type=Path,
         help="Pinned execution receipt for semantic replay or comparison",
@@ -255,6 +258,10 @@ def main(argv: list[str]) -> int:
             "unexpected or missing previous receipt",
         )
         require(
+            not args.previous_request or bool(args.compare),
+            "unexpected previous request",
+        )
+        require(
             not (
                 args.provider_profile is not None
                 or args.fixture_response
@@ -274,6 +281,9 @@ def main(argv: list[str]) -> int:
             and all(
                 path != args.request.resolve()
                 and (not args.compare or path != args.compare.resolve())
+                and (
+                    not args.previous_request or path != args.previous_request.resolve()
+                )
                 and (
                     not args.previous_receipt or path != args.previous_receipt.resolve()
                 )
@@ -301,6 +311,7 @@ def main(argv: list[str]) -> int:
             previous_config = prior["config"] if prior is not None else None
             previous = None
             cross_snapshot_compare = False
+            prev_retry_by_rule: dict[str, Record] | None = None
             if args.compare or args.verify:
                 previous = read(args.compare or args.verify)
                 if args.compare and previous.get("request_digest") != digest(q):
@@ -318,31 +329,51 @@ def main(argv: list[str]) -> int:
                         and previous["repo_id"] == q["repo_id"],
                         "stale or incompatible comparison report",
                     )
-                    validate_public_document(previous, "architecture-report-v1")
+                    if (
+                        args.previous_request is None
+                        or prior is None
+                        or args.previous_receipt_digest is None
+                    ):
+                        raise ValueError("stale or incompatible comparison report")
+                    prev_q = read(args.previous_request)
+                    validate_request(prev_q, prev_q["baseline_digest"])
                     require(
-                        previous["report_digest"] == args.report_digest
-                        and digest(
-                            {k: v for k, v in previous.items() if k != "report_digest"}
+                        prev_q["project_id"] == q["project_id"]
+                        and prev_q["repo_id"] == q["repo_id"]
+                        and prev_q["profile"] == "static-v1"
+                        and digest(prev_q) == previous["request_digest"],
+                        "previous request mismatch",
+                    )
+                    prev_inv = inventory(prev_q, roots)
+                    validate_execution(
+                        prev_q,
+                        prev_inv,
+                        previous,
+                        prior,
+                        args.previous_receipt_digest,
+                    )
+                    require(
+                        replay(
+                            prev_q,
+                            prev_inv,
+                            previous,
+                            args.report_digest,
+                            prior=prior,
+                            receipt_pin=args.previous_receipt_digest,
                         )
-                        == args.report_digest,
-                        "wrong report pin",
+                        == previous,
+                        "prior report differs from pinned replay",
                     )
-                    require(
-                        prior is not None
-                        and args.previous_receipt_digest is not None
-                        and digest(prior) == args.previous_receipt_digest
-                        and prior["schema"] == "architecture-execution/v1"
-                        and prior["request_digest"] == previous["request_digest"]
-                        and prior["report_digest"] == previous["report_digest"]
-                        and prior["snapshot"] == previous["snapshot"]
-                        and prior["baseline_digest"] == previous["baseline_digest"]
-                        and prior["evaluated_at"] == previous["evaluated_at"]
-                        and prior["inventory_digest"] == previous["inventory_digest"]
-                        and prior["coverage"] == previous["coverage"],
-                        "unbound execution receipt",
-                    )
+                    prev_retry_by_rule = {
+                        ra["rule_id"]: ra
+                        for ra in previous.get("retry_assessments", [])
+                    }
                     cross_snapshot_compare = True
                 else:
+                    require(
+                        not args.previous_request,
+                        "unexpected previous request",
+                    )
                     require(
                         semantic_replay or not has_previous_receipt_args,
                         "unexpected or missing previous receipt",
@@ -372,28 +403,16 @@ def main(argv: list[str]) -> int:
                         ),
                         "comparison requires same provider destination",
                     )
-                result, receipt = run(q, roots, inv, route, args.cache, args.full)
+                result, receipt = run(
+                    q,
+                    roots,
+                    inv,
+                    route,
+                    args.cache,
+                    args.full,
+                    previous_retry_assessments=prev_retry_by_rule,
+                )
                 if previous is not None:
-                    if cross_snapshot_compare and result.get("retry_assessments"):
-                        prev_by_rule = {
-                            ra["rule_id"]: ra
-                            for ra in previous.get("retry_assessments", [])
-                        }
-                        comp_by_rule: dict[str, Record | None] = {}
-                        for ra in result["retry_assessments"]:
-                            comp = compare_retry_assessment(
-                                ra, prev_by_rule.get(ra["rule_id"])
-                            )
-                            ra["comparison"] = comp
-                            comp_by_rule[ra["rule_id"]] = comp
-                        for f in result["findings"]:
-                            if f["rule_id"] in comp_by_rule and "obligation" in f:
-                                f["comparison"] = comp_by_rule[f["rule_id"]]
-                        result["report_digest"] = digest(
-                            {k: v for k, v in result.items() if k != "report_digest"}
-                        )
-                        receipt["report_digest"] = result["report_digest"]
-                        validate_public_document(result, "architecture-report-v1")
                     config_changed = (
                         previous_config != receipt["config"]
                         if previous_config is not None

@@ -16,7 +16,11 @@ from ..schemas import validate_public_document
 from .contract import Record, digest, finding, parse, report, require, retry_finding
 from .inventory import MANIFESTS, Inventory, Source
 from .planner import semantic_frames
-from .retry_amplification import OBLIGATIONS, assess_retry_amplification
+from .retry_amplification import (
+    OBLIGATIONS,
+    assess_retry_amplification,
+    compare_retry_assessment,
+)
 
 
 @dataclass
@@ -285,7 +289,11 @@ def validate_evidence(
 
 
 def assemble(
-    q: Record, inv: Inventory, checks: dict[tuple[str, str], Record]
+    q: Record,
+    inv: Inventory,
+    checks: dict[tuple[str, str], Record],
+    *,
+    previous_retry_assessments: dict[str, Record] | None = None,
 ) -> Record:
     rows: list[Record] = []
     findings = []
@@ -330,7 +338,11 @@ def assemble(
         )
         rows.append(row)
         if rule["kind"] == "retry_amplification" and "assessment" in raw:
-            assessment = raw["assessment"]
+            assessment = dict(raw["assessment"])
+            if previous_retry_assessments is not None:
+                assessment["comparison"] = compare_retry_assessment(
+                    assessment, previous_retry_assessments.get(rid)
+                )
             if rid not in seen_retry_rules:
                 retry_assessments.append(assessment)
                 seen_retry_rules.add(rid)

@@ -410,6 +410,94 @@
               }
             ]
           }
+        },
+        "if": {
+          "anyOf": [
+            {
+              "required": [
+                "operation"
+              ]
+            },
+            {
+              "required": [
+                "dependency"
+              ]
+            },
+            {
+              "required": [
+                "obligation"
+              ]
+            },
+            {
+              "required": [
+                "unit"
+              ]
+            },
+            {
+              "required": [
+                "proven_bound"
+              ]
+            },
+            {
+              "required": [
+                "limit"
+              ]
+            },
+            {
+              "required": [
+                "ordered_factors"
+              ]
+            },
+            {
+              "required": [
+                "obligations"
+              ]
+            },
+            {
+              "required": [
+                "bound_status"
+              ]
+            },
+            {
+              "required": [
+                "unknown_reasons"
+              ]
+            },
+            {
+              "required": [
+                "basis"
+              ]
+            },
+            {
+              "required": [
+                "comparison"
+              ]
+            }
+          ]
+        },
+        "then": {
+          "required": [
+            "operation",
+            "dependency",
+            "obligation",
+            "unit",
+            "proven_bound",
+            "limit",
+            "ordered_factors",
+            "obligations",
+            "bound_status",
+            "unknown_reasons",
+            "basis",
+            "comparison"
+          ],
+          "properties": {
+            "disposition": {
+              "enum": [
+                "confirmed_drift",
+                "approved_exception"
+              ]
+            }
+          }
         }
       },
       "minItems": 0,

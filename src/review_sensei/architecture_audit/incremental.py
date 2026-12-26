@@ -197,6 +197,8 @@ def run(
     route: Route,
     cache: Path | None,
     full: bool = False,
+    *,
+    previous_retry_assessments: dict[str, Record] | None = None,
 ) -> tuple[Record, Record]:
     config = identity(q, route)
     graph: Record = {
@@ -255,7 +257,12 @@ def run(
                 else reason,
             )
         )
-    result = assemble(q, inv, checks)
+    result = assemble(
+        q,
+        inv,
+        checks,
+        previous_retry_assessments=previous_retry_assessments,
+    )
     if cache and result["execution"] == "completed" and q["baseline"]:
         state = dict(
             config=config,
