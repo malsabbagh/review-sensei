@@ -116,7 +116,7 @@ ReviewSensei verdict. A matching intent and receipt, or a matching native
 effect after a lost acknowledgment, can confirm a write. A comment, a finding
 review, an approval receipt or saved check and review IDs alone cannot establish
 current approval. Conflicting evidence holds for native reconciliation. Replay
-only inspects a confirmed effect and never grants local writer authority.
+inspects the confirmed effect. The native coordinator controls all writes.
 
 ## Quarantined review lineage
 
