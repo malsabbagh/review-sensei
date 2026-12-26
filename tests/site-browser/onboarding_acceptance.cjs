@@ -70,6 +70,7 @@ for (const width of [390, 1280]) {
 for (const mode of ['repeat', 'retry']) {
   test('Only CLI commands reach the clipboard on ' + mode, async t => {
     const page = await pageFor(t, 320);
+    await page.setViewportSize({width: 320, height: 218}); // 1280×872 at 400% zoom
     await page.addInitScript(mode => {
       window.writes = [];
       Object.defineProperty(navigator, 'clipboard', {value: {async writeText(text) {
@@ -86,7 +87,13 @@ for (const mode of ['repeat', 'retry']) {
     await page.keyboard.press('Tab');
     assert.equal(await page.locator(':focus').getAttribute('id'), 'copyBtn');
     await page.keyboard.press('Enter');
-    const first = await panel.innerText();
+    const status = panel.getByRole('status');
+    const first = await status.innerText();
+    const button = panel.getByRole('button', {name: 'Copy CLI commands'});
+    const box = await status.boundingBox();
+    const control = await button.boundingBox();
+    assert(box.y < control.y + control.height && box.y + box.height > control.y,
+      'copy feedback stays beside the focused control');
     assert(await panel.evaluate(el => el.scrollWidth <= el.clientWidth), 'commands fit at 320px');
     await page.keyboard.press('Enter');
     const writes = await page.evaluate(() => window.writes);
@@ -97,8 +104,14 @@ for (const mode of ['repeat', 'retry']) {
     assert.equal(writes[1], writes[0]);
     assert.equal(writes[0], await panel.locator('#cli-commands').innerText());
     assert.match(first, mode === 'retry' ? /manually/ : /Copied/);
-    assert.equal(await panel.getByRole('status').innerText(), 'Copied');
-    assert.equal(await panel.getByRole('button', {name: 'Copy CLI commands'}).innerText(), 'Copy');
+    assert.equal(await status.innerText(), 'Copied');
+    assert.equal(await button.innerText(), 'Copy');
+    await page.keyboard.press('Tab');
+    const source = panel.getByRole('region', {name: 'CLI commands'});
+    assert.equal(await source.count(), 1);
+    assert(await source.evaluate(el => document.activeElement === el && getComputedStyle(el).outlineStyle === 'solid'));
+    await page.keyboard.press('Shift+Tab');
+    assert(await button.evaluate(el => document.activeElement === el));
   });
 }
 
@@ -112,7 +125,10 @@ test('Homepage keeps manual instructions reachable without a clipboard API', asy
   assert.equal(await panel.getByRole('button').count(), 0);
   assert.match(await panel.getByRole('status').innerText(), /manually/);
   await page.keyboard.press('Tab');
-  assert.match(await page.locator(':focus').innerText(), /--output review.json$/);
+  const source = panel.getByRole('region', {name: 'CLI commands'});
+  assert.equal(await source.count(), 1);
+  assert(await source.evaluate(el => document.activeElement === el));
+  assert.match(await source.innerText(), /--output review.json$/);
 });
 
 for (const mode of ['disabled', 'blocked']) {

@@ -360,15 +360,16 @@ h2{font-size:clamp(34px,4vw,50px);line-height:1.06;letter-spacing:-.045em;margin
 .tab:focus-visible{outline:2px solid var(--red-soft);outline-offset:2px}
 .command{
   position:relative;background:#07090b;border:1px solid #252a30;border-radius:11px;
-  padding:18px 54px 18px 18px;color:#b7bbb6;
+  padding:18px;color:#b7bbb6;
   font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;overflow:auto
 }
 .command a{color:var(--red-soft);font-weight:700}
 .command .accent{color:var(--red-soft)}
-#cli-commands{display:block;padding-right:14px;overflow-wrap:anywhere}
-#copy-feedback:not(:empty){margin-top:10px;color:var(--red-soft)}
+#cli-commands{overflow-wrap:anywhere;line-height:1.5}
+.copy-controls{display:flex;align-items:center;gap:10px;margin-bottom:12px}
+#copy-feedback{flex:1;color:var(--red-soft)}
 .copy{
-  position:absolute;right:9px;top:9px;border:1px solid #2b3036;background:#121419;
+  border:1px solid #2b3036;background:#121419;
   color:#878d88;border-radius:7px;padding:7px 9px;cursor:pointer
 }
 .copy:hover{color:#fff}
@@ -453,8 +454,6 @@ h2{font-size:clamp(34px,4vw,50px);line-height:1.06;letter-spacing:-.045em;margin
   .flow-wrap{padding:18px}
   .install{padding:16px}
   .command{padding:16px}
-  #cli-commands{padding:34px 0 0;line-height:1.5}
-  #cli-commands[tabindex]{padding-top:0}
   .install-grid{grid-template-columns:1fr}
   .cta{padding:30px 18px;margin-bottom:60px}
 }
@@ -738,9 +737,9 @@ function selectTab(tab){
   tab.focus();
   panel.setAttribute("aria-labelledby", tab.id);
   if(tab.dataset.command === "cli"){
-    panel.innerHTML = '<div id="cli-commands">' + commands.cli + '</div>' +
-      '<button class="copy" type="button" id="copyBtn" aria-label="Copy CLI commands">Copy</button>' +
-      '<div role="status" id="copy-feedback"></div>';
+    panel.innerHTML = '<div class="copy-controls"><div role="status" id="copy-feedback"></div>' +
+      '<button class="copy" type="button" id="copyBtn" aria-label="Copy CLI commands">Copy</button></div>' +
+      '<div id="cli-commands" role="region" aria-label="CLI commands" tabindex="0">' + commands.cli + '</div>';
     bindCopy();
   }else{
     panel.innerHTML = commands.gh;
@@ -765,7 +764,6 @@ function bindCopy(){
   const fallback = "Select the commands and copy them manually.";
   if(!navigator.clipboard || typeof navigator.clipboard.writeText !== "function"){
     button.hidden = true;
-    source.tabIndex = 0;
     feedback.textContent = fallback;
     return;
   }
