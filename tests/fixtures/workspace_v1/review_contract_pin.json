@@ -1,8 +1,8 @@
 {
   "contract_version": "1.0.0",
   "layout_version": 1,
-  "manager_124_commit_pin": "bf93672",
-  "manager_124_fixture_manifest_sha256": "584dc8d27c5d8ce72bed08627381fc5aaebee57e47be092ccd1ebe33d7e5f075",
+  "manager_124_commit_pin": "fd744603f5bd33a908d6cb90d45bb6ed5587f274",
+  "manager_124_fixture_manifest_sha256": "5af54ac7cc1795439a9379892eb1add813ba78fc6784bcf37a017dd4b5ebb3dd",
   "capabilities": {
     "authoritative_store": "local session ledger / hosted v6 PR ledger",
     "contract_version": "1.0.0",
