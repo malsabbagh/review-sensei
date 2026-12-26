@@ -556,36 +556,33 @@ def merge_ci_receipts(
     caller_receipts: Sequence[Mapping[str, Any]],
     fetched_receipts: Sequence[Mapping[str, Any]],
 ) -> tuple[Mapping[str, Any], ...]:
-    """Deduplicate CI receipts, preferring API-fetched entries over caller inputs."""
+    """Deduplicate CI receipts, preferring API-fetched entries over caller inputs.
+
+    Matches strictly on integer ``check_run_id``, falling back to ``receipt_ref``
+    only when neither side carries a ``check_run_id``. Never deduplicates solely
+    on display name (``check_id``).
+    """
     fetched_run_ids: set[int] = set()
-    fetched_refs: set[str] = set()
-    fetched_check_ids: set[str] = set()
+    fetched_refs_no_id: set[str] = set()
     for item in fetched_receipts:
         run_id = item.get("check_run_id")
         if isinstance(run_id, int) and not isinstance(run_id, bool):
             fetched_run_ids.add(run_id)
-        ref = item.get("receipt_ref")
-        if isinstance(ref, str) and ref:
-            fetched_refs.add(ref)
-        cid = item.get("check_id")
-        if isinstance(cid, str) and cid:
-            fetched_check_ids.add(cid)
+        else:
+            ref = item.get("receipt_ref")
+            if isinstance(ref, str) and ref:
+                fetched_refs_no_id.add(ref)
 
     merged: list[Mapping[str, Any]] = list(fetched_receipts)
     for item in caller_receipts:
         run_id = item.get("check_run_id")
-        ref = item.get("receipt_ref")
-        cid = item.get("check_id")
-        if (
-            (
-                isinstance(run_id, int)
-                and not isinstance(run_id, bool)
-                and run_id in fetched_run_ids
-            )
-            or (isinstance(ref, str) and ref in fetched_refs)
-            or (isinstance(cid, str) and cid in fetched_check_ids)
-        ):
-            continue
+        if isinstance(run_id, int) and not isinstance(run_id, bool):
+            if run_id in fetched_run_ids:
+                continue
+        else:
+            ref = item.get("receipt_ref")
+            if isinstance(ref, str) and ref in fetched_refs_no_id:
+                continue
         merged.append(item)
     return tuple(merged)
 

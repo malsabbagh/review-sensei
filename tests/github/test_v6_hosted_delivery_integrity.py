@@ -1869,6 +1869,22 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
         self.assertEqual(len(merged), 1)
         self.assertEqual(merged[0]["conclusion"], "failure")
 
+        # Distinct check_run_id sharing the same display name (check_id) is preserved.
+        merged_distinct = merge_ci_receipts(
+            caller_receipts=[
+                {
+                    "check_id": "ci-unit",
+                    "check_run_id": 99,
+                    "conclusion": "success",
+                    "status": "completed",
+                    "head_sha": head_sha,
+                }
+            ],
+            fetched_receipts=fetched,
+        )
+        self.assertEqual(len(merged_distinct), 2)
+        self.assertEqual({m["check_run_id"] for m in merged_distinct}, {42, 99})
+
 
 if __name__ == "__main__":
     unittest.main()

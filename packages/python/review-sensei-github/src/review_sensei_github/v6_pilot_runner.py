@@ -3339,9 +3339,27 @@ class V6PilotRunner:
                         config.delivery_integrity_ci_receipts
                     )
                     if di_repo_path is None and di_use_github_api:
+                        # All delivery-integrity inventory and CI reads are bulk
+                        # read-only WORKFLOW_GITHUB_TOKEN endpoints per
+                        # v6_credential_matrix; forbid App broker fallback here.
+                        class _ReadOnlyNoBrokerTransport:
+                            def request(
+                                self,
+                                method: str,
+                                path: str,
+                                *,
+                                headers: Mapping[str, str] | None = None,
+                                body: dict[str, Any] | None = None,
+                                timeout_seconds: float | None = None,
+                            ) -> tuple[int, Mapping[str, str], Any]:
+                                raise ReviewInputError(
+                                    "app broker transport is forbidden for read-only delivery-integrity reads",
+                                    diagnostic="v6_app_fallback_forbidden",
+                                )
+
                         di_client = DualCredentialGitHubClient(
                             workflow_token_transport=di_workflow_transport,
-                            broker_app_transport=di_workflow_transport,
+                            broker_app_transport=_ReadOnlyNoBrokerTransport(),
                             is_ghec=self.is_ghec,
                         )
                         di_inventory = build_github_api_diff_tree_inventory(
@@ -4819,8 +4837,39 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         from review_sensei.review_decision_contract import strict_json
         from review_sensei.validation import read_bounded_utf8
 
+        target_path = path
+        if options.policy_root is not None:
+            policy_root_resolved = options.policy_root.resolve(strict=True)
+            if path.is_symlink():
+                raise ReviewInputError(
+                    f"symlink rejected for {flag}",
+                    diagnostic="v6_delivery_integrity_invalid_cli_input",
+                )
+            resolved_target = path.resolve(strict=True)
+            try:
+                rel_parts = resolved_target.relative_to(policy_root_resolved).parts
+            except ValueError as exc:
+                raise ReviewInputError(
+                    f"{flag} path escapes trusted policy root",
+                    diagnostic="v6_delivery_integrity_invalid_cli_input",
+                ) from exc
+            cur = policy_root_resolved
+            for part in rel_parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise ReviewInputError(
+                        f"symlink rejected inside trusted policy root for {flag}",
+                        diagnostic="v6_delivery_integrity_invalid_cli_input",
+                    )
+            if not resolved_target.is_file():
+                raise ReviewInputError(
+                    f"{flag} must be a regular file",
+                    diagnostic="v6_delivery_integrity_invalid_cli_input",
+                )
+            target_path = resolved_target
+
         try:
-            raw_text = read_bounded_utf8(path, maximum=1_048_576)
+            raw_text = read_bounded_utf8(target_path, maximum=1_048_576)
             parsed = strict_json(raw_text)
         except (OSError, ValueError, ReviewInputError) as exc:
             raise ReviewInputError(
