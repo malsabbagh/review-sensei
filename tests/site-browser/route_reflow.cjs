@@ -52,6 +52,8 @@ for (const width of [320, 390, 641, 768, 1280]) {
             await page.screenshot({path: path.join(process.env.SITE_REFLOW_SCREENSHOTS, width + '-' + name + '.png')});
           }
           assert.deepEqual(sizes, [width, width, width], 'viewport, document, body widths: ' + sizes);
+          const brand = page.locator('header').getByRole('link', {name: /ReviewSensei\s*\.dev/});
+          assert.equal(await brand.count(), 1, 'home link includes its visible name');
           await page.keyboard.press('Tab');
           assert.equal(await page.locator(':focus').getAttribute('href'), '#main');
           await page.keyboard.press('Enter');
@@ -66,8 +68,13 @@ for (const width of [320, 390, 641, 768, 1280]) {
             }
           } else if (route === '/examples/') {
             await withinViewport(page.locator('.content-block code'));
-            const sample = page.locator('pre.json-block').first();
-            if (await sample.evaluate(e => e.scrollWidth > e.clientWidth)) {
+            const samples = page.locator('pre.json-block');
+            assert(await samples.count() > 0);
+            for (const sample of await samples.all()) {
+              assert.equal(await sample.getAttribute('role'), 'region');
+              assert(await sample.getAttribute('aria-label'));
+              assert.equal(await sample.getAttribute('tabindex'), '0');
+              if (!await sample.evaluate(e => e.scrollWidth > e.clientWidth)) continue;
               await sample.focus();
               assert(await sample.evaluate(el => document.activeElement === el), 'scrollable JSON receives focus');
               await page.keyboard.press('ArrowRight');

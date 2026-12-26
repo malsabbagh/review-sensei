@@ -106,8 +106,14 @@ test('desktop keyboard: skip, visible focus, roving tabs, tabpanel entry and exi
   await page.keyboard.press('Tab');
   assert.equal(await focused(page), 'panel-cli');
   await page.keyboard.press('Tab');
+  const prerequisite = page.locator('#panel-cli').getByRole('link', {name: 'Ollama', exact: true});
+  assert(await prerequisite.evaluate(el => document.activeElement === el));
+  await page.keyboard.press('Tab');
   assert.equal(await page.locator(':focus').getAttribute('data-copy'), 'cmd-cli-npm');
   await page.keyboard.press('Shift+Tab');
+  assert(await prerequisite.evaluate(el => document.activeElement === el));
+  await page.keyboard.press('Shift+Tab');
+  assert.equal(await focused(page), 'panel-cli');
   await page.keyboard.press('Shift+Tab');
   assert.equal(await focused(page), 'tab-cli');
 });
