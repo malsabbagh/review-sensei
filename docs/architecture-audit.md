@@ -95,7 +95,9 @@ no conformance claim. A clean subject cannot prove project-wide coverage.
 - `semantic` uses a separately selected named `--provider-profile` with
   `profile: semantic-v1` or a credential-free `--fixture-response FILE`.
   No provider is selected by default. Remote named profiles also require
-  `--allow-data-egress` on this invocation. A credential alone grants no
+  `--allow-data-egress URL` on this invocation. The URL must exactly match
+  the selected remote profile's base URL. It cannot set the destination.
+  Omit this flag for local profiles. A credential alone grants no
   permission. Named profiles fix the endpoint, model and routing policy.
   Custom endpoint overrides are unavailable. Review the destination and
   [data handling](data-handling.md) before opting in. A model observation
@@ -114,6 +116,8 @@ Root documentation and text files belong to the repository root. Unmapped
 files, including those in inventory-only runs, have an unknown `_inventory` row, even outside
 rule scopes. Assign them with an approved module mapping. For multiple
 import uncertainties the first reason is retained through resolution.
+Plan `gaps` includes the reason and path of each unknown file, even outside
+rule scopes. Only applicable rule and inventory gaps affect the report.
 The plan separates excluded,
 unknown and read files, public definitions, dependency edges, module batches
 and mandatory boundaries. Primary byte offsets are zero-based and half-open.
@@ -160,8 +164,11 @@ and `--previous-receipt-digest SHA256` from the original execution. Pin the
 exact compact receipt bytes as written. Switching providers or named
 destinations is refused before dispatch. A configuration change such as a
 different answer on the same fixture transport counts as
-variation even with identical evidence. The comparison retains the prior
-configuration digest. Live model results may vary.
+variation even with identical evidence. Offline replay must exactly match
+the original pinned report. The comparison uses that original document,
+records the prior receipt and configuration digests, and distinguishes
+`evidence_changed` (coverage, findings, execution or conclusion) from
+`config_changed`. Either change makes `variation` true. Live model results may vary.
 
 ## Wire format and installed qualification
 

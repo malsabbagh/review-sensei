@@ -143,7 +143,14 @@ def plan(q: Record, inv: Inventory, budget: int) -> Record:
         semantic_frames=semantic_plan(inv, budget),
         totals=dict(Counter(s.status for s in inv.files.values())),
         files=[s.describe() for s in inv.files.values()],
-        gaps=inv.gaps,
+        gaps=[
+            *inv.gaps,
+            *(
+                f"{s.reason}:{s.path}"
+                for s in inv.files.values()
+                if s.status == "unknown" and s.reason
+            ),
+        ],
         documents=[
             dict(
                 sha256=r["document"]["sha256"],

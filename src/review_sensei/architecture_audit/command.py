@@ -38,8 +38,12 @@ def configure(args: argparse.Namespace, q: Record) -> Route:
     else:
         profile = get_provider_profile(args.provider_profile)
         require(
-            profile.endpoint_scope == "local" or args.allow_data_egress,
-            "remote provider requires --allow-data-egress",
+            (profile.endpoint_scope == "local" and args.allow_data_egress is None)
+            or (
+                profile.endpoint_scope == "remote"
+                and args.allow_data_egress == profile.base_url
+            ),
+            "remote provider requires --allow-data-egress with its exact endpoint",
         )
         route.profile = profile.name
         key = os.environ.get(profile.api_key_env) if profile.api_key_env else None
@@ -149,8 +153,8 @@ def main(argv: list[str]) -> int:
     )
     p.add_argument(
         "--allow-data-egress",
-        action="store_true",
-        help="Allow dispatch to the selected immutable remote profile",
+        metavar="URL",
+        help="Permit only the exact base URL of the named remote profile",
     )
     p.add_argument(
         "--previous-receipt",
@@ -227,11 +231,14 @@ def main(argv: list[str]) -> int:
             result = plan(q, inv, args.max_bytes)
         else:
             if not args.verify:
-                previous = (
-                    replay(q, inv, read(args.compare), args.report_digest)
-                    if args.compare
-                    else None
-                )
+                previous = read(args.compare) if args.compare else None
+                if previous is not None:
+                    # Replay is an offline authenticity check only. Compare
+                    # the original document, never a regenerated substitute.
+                    require(
+                        replay(q, inv, previous, args.report_digest) == previous,
+                        "prior report differs from pinned replay",
+                    )
                 previous_config = None
                 if semantic_compare:
                     prior = read(args.previous_receipt)
@@ -258,21 +265,23 @@ def main(argv: list[str]) -> int:
                         "comparison requires same provider destination",
                     )
                 result, receipt = run(q, roots, inv, route, args.cache, args.full)
-                if previous:
+                if previous is not None:
+                    config_changed = (
+                        semantic_compare and previous_config != receipt["config"]
+                    )
+                    evidence_changed = any(
+                        previous[k] != result[k]
+                        for k in ("conclusion", "execution", "coverage", "findings")
+                    )
                     receipt["comparison"] = dict(
                         previous=previous["report_digest"],
+                        previous_receipt_digest=args.previous_receipt_digest,
                         previous_config_digest=digest(previous_config)
                         if semantic_compare
                         else None,
-                        config_changed=semantic_compare
-                        and previous_config != receipt["config"],
-                        variation=(
-                            semantic_compare and previous_config != receipt["config"]
-                        )
-                        or any(
-                            previous[k] != result[k]
-                            for k in ("conclusion", "execution", "coverage", "findings")
-                        ),
+                        config_changed=config_changed,
+                        evidence_changed=evidence_changed,
+                        variation=config_changed or evidence_changed,
                         profile=q["profile"],
                     )
                 if args.receipt:

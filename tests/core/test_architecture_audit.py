@@ -121,6 +121,9 @@ def test_inventory(roots):
     )
     assert inv.files["x.bin"].reason == "binary"
     assert inv.files["x.go"].status == "unknown"
+    for source in inv.files.values():
+        if source.status == "unknown" and source.reason:
+            assert f"{source.reason}:{source.path}" in first["gaps"]
     assert inv.files["setup.py"].module == "_unmapped"
     path = "core/pkg/sub/long.py"
     assert inv.files[path].module == "core/pkg/sub"
@@ -459,9 +462,11 @@ def test_historical_semantic_and_variation(roots, tmp_path, capsys):
     assert main(compare) == 0
     comparison = json.loads(receipt.read_bytes())["comparison"]
     assert comparison["variation"] and comparison["config_changed"]
+    assert not comparison["evidence_changed"]
+    assert comparison["previous"] == json.loads(saved)["report_digest"]
     response.write_text('{"verdict":"observation","line":1}')
     assert main(compare) == 0
-    assert json.loads(receipt.read_bytes())["comparison"]["variation"]
+    assert json.loads(receipt.read_bytes())["comparison"]["evidence_changed"]
     assert main([*args, *model, "--format", "markdown"]) == 0
     assert "## Findings" in capsys.readouterr().out
 
@@ -576,7 +581,7 @@ def test_static_and_absent_providers(roots, tmp_path, capsys, monkeypatch):
         json.loads(capsys.readouterr().out)["coverage"][0]["reason"]
         == "provider_unavailable"
     )
-    assert main([*args, "--allow-data-egress"]) == 2
+    assert main([*args, "--allow-data-egress", "https://example.invalid"]) == 2
 
 
 def test_profile_opt_in_and_cache_binding(roots, tmp_path, monkeypatch):
@@ -593,7 +598,7 @@ def test_profile_opt_in_and_cache_binding(roots, tmp_path, monkeypatch):
         fixture_response=None,
         provider_profile="local",
         verify=None,
-        allow_data_egress=False,
+        allow_data_egress=None,
     )
     q = fixture("clean.request")
     q.update(profile="semantic-v1", mode="incremental")
@@ -612,12 +617,15 @@ def test_profile_opt_in_and_cache_binding(roots, tmp_path, monkeypatch):
     assert run(q, roots, inv, moved, cache)[1]["run"] == "incompatible"
     for name in ("openrouter-gpt", "fast-triage", "deep-verification"):
         args.provider_profile = name
-        args.allow_data_egress = False
+        args.allow_data_egress = None
         key = PROVIDER_PROFILES[name].api_key_env
         monkeypatch.setenv(key, "test-only")
         with pytest.raises(ValueError, match="allow-data-egress"):
             configure(args, q)
-        args.allow_data_egress = True
+        args.allow_data_egress = "https://example.invalid/api"
+        with pytest.raises(ValueError, match="allow-data-egress"):
+            configure(args, q)
+        args.allow_data_egress = PROVIDER_PROFILES[name].base_url
         route = configure(args, q)
         monkeypatch.setenv(key, "changed")
         assert configure(args, q).config_digest == route.config_digest
@@ -758,6 +766,7 @@ def test_import_gap_priority_and_anchor_equality(roots):
         roots,
     )
     assert inv.files["core/new.py"].reason == "wildcard_import"
+    assert "wildcard_import:core/new.py" in plan(q, inv, 4096)["gaps"]
     assert evaluate(q, inv, Route())["coverage"][0]["reason"] == "wildcard_import"
     q = fixture("drift.request")
     saved = fixture("drift.report")
@@ -782,3 +791,26 @@ def test_static_request_cannot_dispatch_internally(roots, tmp_path):
     assert r["coverage"][0]["reason"] == "provider_unavailable"
     assert r["conclusion"] == "incomplete"
     assert replay(q, inv, r, r["report_digest"]) == r
+
+
+@pytest.mark.parametrize(
+    "provider, response", [("local", None), (None, Path("absent"))]
+)
+def test_configure_static_profile_rejected(provider, response, monkeypatch):
+    from argparse import Namespace
+
+    from review_sensei.architecture_audit import command
+
+    monkeypatch.setattr(
+        command, "default_registry", lambda: pytest.fail("unexpected registry")
+    )
+    args = Namespace(
+        max_calls=1,
+        max_bytes=4096,
+        provider_profile=provider,
+        fixture_response=response,
+        allow_data_egress=None,
+        verify=None,
+    )
+    with pytest.raises(ValueError, match="unexpected provider"):
+        command.configure(args, fixture("clean.request"))
