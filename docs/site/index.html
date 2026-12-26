@@ -351,6 +351,7 @@ h2{font-size:clamp(34px,4vw,50px);line-height:1.06;letter-spacing:-.045em;margin
   background:#0d0f12;box-shadow:0 22px 60px rgba(0,0,0,.22)
 }
 .tabs{display:flex;gap:7px;margin-bottom:16px}
+.tabs[hidden]{display:none}
 .tab{
   border:1px solid transparent;border-radius:8px;padding:8px 10px;background:transparent;
   color:#777d78;cursor:pointer;font-size:12px
@@ -364,12 +365,14 @@ h2{font-size:clamp(34px,4vw,50px);line-height:1.06;letter-spacing:-.045em;margin
 }
 .command a{color:var(--red-soft);font-weight:700}
 .command .accent{color:var(--red-soft)}
+#cli-commands{display:block;padding-right:14px;overflow-wrap:anywhere}
+#copy-feedback:not(:empty){margin-top:10px;color:var(--red-soft)}
 .copy{
   position:absolute;right:9px;top:9px;border:1px solid #2b3036;background:#121419;
   color:#878d88;border-radius:7px;padding:7px 9px;cursor:pointer
 }
 .copy:hover{color:#fff}
-.copy:focus-visible{outline:2px solid var(--red-soft);outline-offset:2px}
+#cli-commands:focus-visible,.copy:focus-visible{outline:2px solid var(--red-soft);outline-offset:2px}
 .install-grid{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:20px}
 .mini{padding:16px;border:1px solid #252a30;border-radius:11px;background:#101216}
 .mini b{font-size:13px}.mini p{font-size:12px;color:#7d827d;line-height:1.55;margin:6px 0 0}
@@ -448,6 +451,10 @@ h2{font-size:clamp(34px,4vw,50px);line-height:1.06;letter-spacing:-.045em;margin
   .section{padding:68px 0}
   .section-head{margin-bottom:28px}
   .flow-wrap{padding:18px}
+  .install{padding:16px}
+  .command{padding:16px}
+  #cli-commands{padding:34px 0 0;line-height:1.5}
+  #cli-commands[tabindex]{padding-top:0}
   .install-grid{grid-template-columns:1fr}
   .cta{padding:30px 18px;margin-bottom:60px}
 }
@@ -466,7 +473,7 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
 <a class="skip-link" href="#main">Skip to content</a>
 <header class="nav">
   <div class="container nav-inner">
-    <a class="brand" href="/" aria-label="ReviewSensei home">
+    <a class="brand" href="/" aria-label="ReviewSensei.dev home">
       <span class="logo" aria-hidden="true">
         <svg viewBox="0 0 64 64" fill="none">
           <path d="M14 14 31 3v17L17 29v18L6 40V24L14 14Z" fill="url(#g1)"/>
@@ -515,7 +522,7 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
       <div class="review-seal" aria-hidden="true">Reviewed<br>with context</div>
     </div>
 
-    <div class="hero-card" aria-label="Illustrative review preview (fixture example, not a live review)">
+    <div class="hero-card" role="group" aria-label="Illustrative review preview (fixture example, not a live review)">
       <div class="review-shell">
         <div class="window-bar">
           <div class="win-left">
@@ -657,11 +664,11 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
     </div>
 
     <div class="install reveal">
-    <div class="tabs" role="tablist" aria-label="Install examples">
+    <div class="tabs" hidden role="tablist" aria-label="Install examples">
       <button class="tab active" data-command="gh" role="tab" aria-selected="true" aria-controls="command" id="tab-gh" tabindex="0">GitHub App</button>
       <button class="tab" data-command="cli" role="tab" aria-selected="false" aria-controls="command" id="tab-cli" tabindex="-1">Local CLI</button>
     </div>
-      <div class="command" id="command" role="tabpanel" aria-labelledby="tab-gh"><a href="https://github.com/apps/reviewsensei">Install the ReviewSensei GitHub App →</a><br/>Generates a read-only <code>@v6-stable</code> setup PR. Reviews appear in Actions summaries until you enable PR writes. <a href="/getting-started/">Getting started →</a></div>
+      <div class="command" id="command"><a href="https://github.com/apps/reviewsensei">Install the ReviewSensei GitHub App →</a><br/>Generates a read-only <code>@v6-stable</code> setup PR. Reviews appear in Actions summaries until you enable PR writes. <a href="/getting-started/">Getting started →</a></div>
       <noscript><div class="command" style="margin-top:12px">Local CLI: <code>npx @reviewsensei/cli</code> — see <a href="/getting-started/#panel-cli">Getting started (Local CLI) →</a></div></noscript>
       <div class="install-grid">
         <div class="mini"><b>Your model credentials stay yours</b><p>Configure your provider in your own execution environment. ReviewSensei should not need to become the owner of your model account.</p></div>
@@ -720,17 +727,24 @@ const commands = {
   gh: '<a href="https://github.com/apps/reviewsensei">Install the ReviewSensei GitHub App →</a><br>Generates a read-only <code>@v6-stable</code> setup PR. Reviews appear in Actions summaries until you enable PR writes. <a href="/getting-started/">Getting started →</a>',
   cli: '<span class="accent"># In a Python virtual environment on a feature branch based on main</span><br><!-- release-installation:home-cli:start -->pip install review-sensei==0.9.11<!-- release-installation:home-cli:end --><br># With local Ollama running:<br>ollama pull qwen3.5:4b<br>review-sensei prepare-diff --repository . --base-ref main --head-ref HEAD --output pr.patch<br>review-sensei plan --diff pr.patch --json<br>review-sensei --diff pr.patch --format json --output review.json'
 };
-const tabs = Array.from(document.querySelectorAll(".tab"));
+const installTabs = document.querySelector("#install .tabs");
+const tabs = Array.from(installTabs.querySelectorAll(".tab"));
+const panel = document.querySelector("#command");
 function selectTab(tab){
   tabs.forEach(t=>{t.classList.remove("active");t.setAttribute("aria-selected","false");t.setAttribute("tabindex","-1");});
   tab.classList.add("active");
   tab.setAttribute("aria-selected","true");
   tab.setAttribute("tabindex","0");
   tab.focus();
-  const copyButton = tab.dataset.command === "cli" ? '<button class="copy" type="button" id="copyBtn" aria-label="Copy CLI commands">Copy</button>' : '';
-  document.querySelector("#command").innerHTML = commands[tab.dataset.command] + copyButton;
-  document.querySelector("#command").setAttribute("aria-labelledby", tab.id);
-  bindCopy();
+  panel.setAttribute("aria-labelledby", tab.id);
+  if(tab.dataset.command === "cli"){
+    panel.innerHTML = '<div id="cli-commands">' + commands.cli + '</div>' +
+      '<button class="copy" type="button" id="copyBtn" aria-label="Copy CLI commands">Copy</button>' +
+      '<div role="status" id="copy-feedback"></div>';
+    bindCopy();
+  }else{
+    panel.innerHTML = commands.gh;
+  }
 }
 tabs.forEach((tab, i)=>{
   tab.addEventListener("click",()=>selectTab(tab));
@@ -741,21 +755,29 @@ tabs.forEach((tab, i)=>{
     if(e.key==="End"){e.preventDefault();selectTab(tabs[tabs.length-1]);}
   });
 });
+panel.setAttribute("role","tabpanel");
+panel.setAttribute("aria-labelledby","tab-gh");
+installTabs.hidden = false;
 function bindCopy(){
-  const btn=document.querySelector("#copyBtn");
-  if(!btn) return;
-  btn.addEventListener("click",async()=>{
-    const text=document.querySelector("#command").innerText.replace("Copy","").trim();
+  const source = panel.querySelector("#cli-commands");
+  const feedback = panel.querySelector("#copy-feedback");
+  const button = panel.querySelector("#copyBtn");
+  const fallback = "Select the commands and copy them manually.";
+  if(!navigator.clipboard || typeof navigator.clipboard.writeText !== "function"){
+    button.hidden = true;
+    source.tabIndex = 0;
+    feedback.textContent = fallback;
+    return;
+  }
+  button.addEventListener("click",async()=>{
     try{
-      await navigator.clipboard.writeText(text);
-      btn.textContent="Copied";
-      setTimeout(()=>btn.textContent="Copy",1200);
+      await navigator.clipboard.writeText(source.innerText.trim());
+      feedback.textContent = "Copied";
     }catch{
-      btn.textContent="Select";
+      feedback.textContent = fallback;
     }
   });
 }
-bindCopy();
 
 if(typeof IntersectionObserver === "function"){
   document.documentElement.classList.add("js-reveal");

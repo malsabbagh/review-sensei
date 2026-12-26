@@ -172,7 +172,7 @@ def _page_shell(
 <a class="skip-link" href="#main">Skip to content</a>
 <header class="nav">
   <div class="container nav-inner">
-    <a class="brand" href="/" aria-label="ReviewSensei home">
+    <a class="brand" href="/" aria-label="ReviewSensei.dev home">
       <span>ReviewSensei<span class="dev">.dev</span></span>
     </a>
     <nav class="nav-links" aria-label="Primary">

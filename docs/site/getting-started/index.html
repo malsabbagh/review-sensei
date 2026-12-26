@@ -7,7 +7,7 @@
 <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
 <link rel="canonical" href="https://reviewsensei.dev/getting-started/" />
 <title>Getting started — ReviewSensei</title>
-<meta name="description" content="Get to your first ReviewSensei review read-only first with the GitHub App (@v6-stable) or run a zero-write local CLI review in 60 seconds." />
+<meta name="description" content="Start a read-only ReviewSensei review with the GitHub App (@v6-stable) or run the CLI locally without posting to GitHub." />
 <style>
 :root{
   --ink:#090a0c;--paper:#f2efe7;--muted:#8f928f;--line:#262a2f;
@@ -168,7 +168,7 @@ ul.checks strong,ol.steps strong{color:#ece8de}
     <div class="eyebrow"><span class="dot"></span> <!-- release-installation:release-heading:start -->Release 0.9.11<!-- release-installation:release-heading:end --> · Read-only first</div>
     <h1>Get to your first review without guessing where code runs.</h1>
     <p class="lede">
-      ReviewSensei separates <strong>analysis</strong> from <strong>publication</strong>. Start read-only in GitHub Actions summaries with the <code>@v6-stable</code> App, or run a zero-write local CLI review in 60 seconds.
+      ReviewSensei separates <strong>analysis</strong> from <strong>publication</strong>. Start read-only in GitHub Actions summaries with the <code>@v6-stable</code> App, or run the CLI locally without posting to GitHub.
     </p>
   </div>
 </section>
@@ -272,15 +272,14 @@ github:
       </section>
 
       <section class="path-panel" id="panel-cli" aria-labelledby="heading-cli">
-        <span id="cli"></span>
-        <h3 id="heading-cli">Local CLI</h3>
-        <p style="color:#a4a8a5">Run a zero-write, zero-API-key review locally in 60 seconds. Prerequisite: local <a href="https://ollama.com">Ollama</a> running with <code>ollama pull qwen3.5:4b</code>, plus Node.js 22+ (or Python 3.11–3.14) and <code>git</code>.</p>
+        <h3 id="heading-cli"><span id="cli">Local CLI</span></h3>
+        <p style="color:#a4a8a5">Run a local review without an API key. Start <a href="https://ollama.com">Ollama</a> and run <code>ollama pull qwen3.5:4b</code>. You also need <code>git</code> and either Node.js 22+ or Python 3.11–3.14. Run the commands on a feature branch with commits beyond <code>main</code>.</p>
         <dl class="meta-grid">
           <div class="meta-item"><dt>Execution location</dt><dd>Your workstation (no GitHub App, OIDC token, or workflow required).</dd></div>
           <div class="meta-item"><dt>Provider destination</dt><dd>Local Ollama at <code>http://127.0.0.1:11434/api</code> by default; <code>--provider</code> or <code>REVIEWSENSEI_PROVIDER</code> selects another canonical backend.</dd></div>
           <div class="meta-item"><dt>Credential names</dt><dd>None required for local Ollama. Hosted backends require <code>OLLAMA_API_KEY</code>, <code>OPENROUTER_API_KEY</code>, <code>GEMINI_API_KEY</code> (core CLI), or <code>OPENAI_API_KEY</code>.</dd></div>
           <div class="meta-item"><dt>Compute / inference cost</dt><dd>Your machine plus model inference. <code>doctor</code> and <code>plan</code> make zero provider calls.</dd></div>
-          <div class="meta-item"><dt>Enabled writes</dt><dd>None from CLI alone.</dd></div>
+          <div class="meta-item"><dt>Enabled writes</dt><dd>These commands save <code>pr.patch</code> and <code>review.json</code> locally. They do not post to GitHub.</dd></div>
           <div class="meta-item"><dt>First-success output</dt><dd>Validated <code>review.json</code>. Exit <code>0</code> (clean), <code>1</code> (required fixes remain), or <code>2</code> (incomplete coverage or human decision required).</dd></div>
         </dl>
 

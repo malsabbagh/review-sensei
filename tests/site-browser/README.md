@@ -24,10 +24,11 @@ API responses; this does not certify system clipboard permissions or assistive-t
 speech. These tests are local-page evidence, not tests of production Pages, the other five
 public routes, provider calls, App installation, or the release process.
 
-For the homepage’s **Try the CLI** link (including its older bookmark with or
-without JavaScript) and small-text contrast on the diff preview and all three
-setup paths, also run the focused acceptance test. Install its two developer
-dependencies outside the checkout:
+The focused acceptance test covers the homepage’s **Try the CLI** link,
+the legacy bookmark, repeated copies, clipboard denial, missing clipboard
+support and fallback links with scripts disabled or blocked. It also checks
+small-text contrast in the diff preview and both setup paths. Install its
+two developer dependencies outside the checkout:
 
 ```sh
 tools_dir="$(mktemp -d)"
