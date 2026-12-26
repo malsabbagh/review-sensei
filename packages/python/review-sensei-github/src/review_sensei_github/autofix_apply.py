@@ -109,7 +109,13 @@ def apply_locked(
         else digest({"action": "apply", "proposal": expected, "head": head})
     )
     prior = retained(
-        root, expected=expected, head=head, trigger=None if reconcile else trigger
+        root,
+        expected=expected,
+        head=head,
+        trigger=None if reconcile else trigger,
+        expected_qualification=(
+            verified_qualification if event is not None else expected_qualification
+        ),
     )
     if prior and (prior.dispatched() or reconcile):
         return observe_attempt(

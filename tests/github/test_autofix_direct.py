@@ -783,3 +783,87 @@ def test_operator_hosted_direct_succeeds_and_reconciles_under_same_lock(
     assert invoke(capsys, box.observe)["commit_sha"] == peer.COMMIT
     assert box.calls == ["apply", "read", "read"]
     assert box.ledger.effects == ["baseline", "propose", "verify"]
+
+
+def test_retained_refuses_mismatched_qualification_on_replay(
+    tmp_path, monkeypatch, capsys
+):
+    from dataclasses import asdict
+
+    from test_autofix_apply import _ready_operator, setup_operator_case
+
+    # 1) Operator retained delegated attempt cannot be reopened with synthetic expectation.
+    base = tmp_path.resolve()
+    box = setup_operator_case(base, monkeypatch, direct=True)
+    _install_operator_delegation(box, live_qualified=True)
+    held = handle_direct(box.root, box.command, expected_qualification="operator")
+    assert held.state == "held" and held.reason == "publisher_not_ready"
+    proposal = parse_document(private.read(box.root / "publication/proposal.json"))
+    box.selected = proposal["proposal_digest"]
+    _ready_operator(box)
+    confirmed = handle_direct(box.root, box.command, expected_qualification="operator")
+    assert confirmed.state == "confirmed" and confirmed.commit_sha == peer.COMMIT
+    trigger = digest(asdict(box.command))
+
+    real_read = private.read
+
+    def guard_keys(path, **kwargs):
+        if path.parent.name == "publisher" and path.name.endswith(".key"):
+            pytest.fail("retained opened a publisher key on mismatched qualification")
+        return real_read(path, **kwargs)
+
+    with monkeypatch.context() as guarded:
+        guarded.setattr(private, "read", guard_keys)
+        with pytest.raises(ReviewInputError, match="wrong_execution_environment"):
+            publication.retained(
+                box.root,
+                expected=None,
+                head=None,
+                trigger=trigger,
+                expected_qualification="synthetic",
+            )
+        with pytest.raises(ReviewInputError, match="wrong_execution_environment"):
+            handle_direct(box.root, box.command, expected_qualification="synthetic")
+        with private.exclusive(box.root):
+            with pytest.raises(ReviewInputError, match="wrong_execution_environment"):
+                apply.apply_locked(
+                    box.root,
+                    expected=box.selected,
+                    head=box.history.head,
+                    push=False,
+                    reconcile=True,
+                    expected_qualification="synthetic",
+                )
+
+    matched = publication.retained(
+        box.root,
+        expected=None,
+        head=None,
+        trigger=trigger,
+        expected_qualification="operator",
+    )
+    assert matched is not None and matched.dispatched()
+    assert box.calls == ["apply"]
+
+    # 2) Synthetic retained delegated attempt cannot be reopened with operator expectation.
+    syn_dir = base / "syn"
+    syn_dir.mkdir(mode=0o700)
+    syn_box = setup_case(syn_dir, monkeypatch, capsys, remote=True, direct=True)
+    prepare(syn_box)
+    assert handle_direct(syn_box.root, syn_box.command).state == "confirmed"
+    syn_trigger = digest(asdict(syn_box.command))
+    with monkeypatch.context() as guarded:
+        guarded.setattr(private, "read", guard_keys)
+        with pytest.raises(ReviewInputError, match="wrong_execution_environment"):
+            publication.retained(
+                syn_box.root,
+                expected=None,
+                head=None,
+                trigger=syn_trigger,
+                expected_qualification="operator",
+            )
+        with pytest.raises(ReviewInputError, match="wrong_execution_environment"):
+            handle_direct(
+                syn_box.root, syn_box.command, expected_qualification="operator"
+            )
+    assert syn_box.calls == ["apply"]

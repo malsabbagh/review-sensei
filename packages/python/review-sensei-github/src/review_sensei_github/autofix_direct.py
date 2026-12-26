@@ -44,7 +44,13 @@ def direct_locked(
     )
     expected_pub_qual = "synthetic" if verified_qualification == "synthetic" else "live"
     trigger = digest(asdict(command))
-    prior = retained(root, expected=None, head=None, trigger=trigger)
+    prior = retained(
+        root,
+        expected=None,
+        head=None,
+        trigger=trigger,
+        expected_qualification=verified_qualification,
+    )
     if prior and prior.dispatched():
         return publication_summary(
             observe_attempt(

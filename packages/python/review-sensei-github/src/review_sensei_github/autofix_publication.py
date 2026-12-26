@@ -240,7 +240,12 @@ def _stored(root: Path, owner: PublisherEnrollment) -> Attempt:
 
 
 def retained(
-    root: Path, *, expected: str | None, head: str | None, trigger: str | None
+    root: Path,
+    *,
+    expected: str | None,
+    head: str | None,
+    trigger: str | None,
+    expected_qualification: str | None = None,
 ) -> Attempt | None:
     # Only the original delegated event can resume without a proposal digest.
     if expected is None and not _hex(trigger):
@@ -251,8 +256,8 @@ def retained(
         for name in ("publication", ".handoff", ".confirmation", ".publication-attempt")
     ):
         return None
-    if private.exists(root / "delegated.json"):
-        require_hosted_controller(root)
+    if expected_qualification is not None or private.exists(root / "delegated.json"):
+        require_hosted_controller(root, expected_qualification=expected_qualification)
     owner = load_publisher(root, read_only=True)
     attempt = _stored(root, owner)
     auth = attempt.authorization["body"]
@@ -302,11 +307,17 @@ def publish(
         ):
             return attempt.report(data=None, recovered=False)
         current()
+        expected_qualification = (
+            ("synthetic" if owner.qualification == "synthetic" else "operator")
+            if owner.route == "hosted"
+            else None
+        )
         if retained(
             attempt.root,
             expected=attempt.proposal["proposal_digest"],
             head=attempt.authorization["body"]["expected_head_sha"],
             trigger=attempt.trigger,
+            expected_qualification=expected_qualification,
         ) != attempt or not publication_ready(
             owner,
             authorization=attempt.authorization,
