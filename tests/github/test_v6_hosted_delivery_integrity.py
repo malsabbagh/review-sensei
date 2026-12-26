@@ -1869,12 +1869,13 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
         self.assertEqual(len(merged), 1)
         self.assertEqual(merged[0]["conclusion"], "failure")
 
-        # Distinct check_run_id sharing the same display name (check_id) is preserved.
-        merged_distinct = merge_ci_receipts(
+        # Caller receipt claiming an unfetched check_run_id is dropped so locally
+        # fabricated GitHub check runs cannot satisfy the CI gate.
+        merged_unfetched = merge_ci_receipts(
             caller_receipts=[
                 {
                     "check_id": "ci-unit",
-                    "check_run_id": 99,
+                    "check_run_id": 424242,
                     "conclusion": "success",
                     "status": "completed",
                     "head_sha": head_sha,
@@ -1882,8 +1883,27 @@ class V6HostedGitHubAPIDeliveryIntegrityTests(unittest.TestCase):
             ],
             fetched_receipts=fetched,
         )
-        self.assertEqual(len(merged_distinct), 2)
-        self.assertEqual({m["check_run_id"] for m in merged_distinct}, {42, 99})
+        self.assertEqual(len(merged_unfetched), 1)
+        self.assertEqual(merged_unfetched[0]["check_run_id"], 42)
+        self.assertEqual(merged_unfetched[0]["conclusion"], "failure")
+
+        # External caller receipt without a check_run_id is still preserved alongside fetched runs.
+        merged_external = merge_ci_receipts(
+            caller_receipts=[
+                {
+                    "check_id": "external-ci",
+                    "receipt_ref": "external:ci:1",
+                    "conclusion": "success",
+                    "status": "completed",
+                    "head_sha": head_sha,
+                }
+            ],
+            fetched_receipts=fetched,
+        )
+        self.assertEqual(len(merged_external), 2)
+        self.assertEqual(
+            {m["check_id"] for m in merged_external}, {"ci-unit", "external-ci"}
+        )
 
 
 if __name__ == "__main__":

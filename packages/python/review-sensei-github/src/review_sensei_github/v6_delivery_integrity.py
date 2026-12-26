@@ -275,7 +275,10 @@ def build_github_api_diff_tree_inventory(
             diagnostic="v6_delivery_integrity_incomplete_inventory",
         )
     assert isinstance(merge_base_sha, str)
-    if len(raw_files) >= _GITHUB_COMPARE_FILE_CAP:
+    if len(raw_files) > _GITHUB_COMPARE_FILE_CAP or (
+        len(raw_files) == _GITHUB_COMPARE_FILE_CAP
+        and expected_changed_files > _GITHUB_COMPARE_FILE_CAP
+    ):
         raise ReviewInputError(
             "PR compare file list reached GitHub REST cap; inventory may be truncated",
             diagnostic="v6_delivery_integrity_incomplete_inventory",
@@ -560,7 +563,8 @@ def merge_ci_receipts(
 
     Matches strictly on integer ``check_run_id``, falling back to ``receipt_ref``
     only when neither side carries a ``check_run_id``. Never deduplicates solely
-    on display name (``check_id``).
+    on display name (``check_id``). Drops caller-supplied receipts that claim an
+    integer ``check_run_id`` absent from the authoritative API-fetched list.
     """
     fetched_run_ids: set[int] = set()
     fetched_refs_no_id: set[str] = set()
@@ -577,12 +581,12 @@ def merge_ci_receipts(
     for item in caller_receipts:
         run_id = item.get("check_run_id")
         if isinstance(run_id, int) and not isinstance(run_id, bool):
-            if run_id in fetched_run_ids:
-                continue
-        else:
-            ref = item.get("receipt_ref")
-            if isinstance(ref, str) and ref in fetched_refs_no_id:
-                continue
+            # API check-run list is authoritative for GitHub check_run_ids on
+            # head_sha: drop duplicates and fabricated/unfetched run IDs.
+            continue
+        ref = item.get("receipt_ref")
+        if isinstance(ref, str) and ref in fetched_refs_no_id:
+            continue
         merged.append(item)
     return tuple(merged)
 
