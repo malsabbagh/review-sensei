@@ -1,0 +1,115 @@
+{
+  "contract_version": "1.0.0",
+  "layout_version": 1,
+  "manager_124_commit_pin": "bf93672",
+  "manager_124_fixture_manifest_sha256": "584dc8d27c5d8ce72bed08627381fc5aaebee57e47be092ccd1ebe33d7e5f075",
+  "capabilities": {
+    "authoritative_store": "local session ledger / hosted v6 PR ledger",
+    "contract_version": "1.0.0",
+    "product": "review-sensei",
+    "product_version": "6.0.0",
+    "schema": "sensei.workspace.capabilities/1.0",
+    "stages": [
+      {
+        "hold": "supported",
+        "inspect": "supported",
+        "notes": "Standalone LocalSessionLedger remains authoritative; replays return retained exact-head results with zero model calls.",
+        "read_only_copy_resumable": false,
+        "reconcile": "supported",
+        "replay": "supported",
+        "resume": "conditional",
+        "stage_id": "review:local-session"
+      },
+      {
+        "hold": "supported",
+        "inspect": "supported",
+        "notes": "Completed authenticated PR-resident batches are reusable; incomplete or ambiguous batches hold.",
+        "read_only_copy_resumable": false,
+        "reconcile": "supported",
+        "replay": "supported",
+        "resume": "conditional",
+        "stage_id": "review:batch"
+      },
+      {
+        "hold": "supported",
+        "inspect": "supported",
+        "notes": "Reconciles original PR check/review ID against native App readback; ambiguous write intents remain held.",
+        "read_only_copy_resumable": false,
+        "reconcile": "supported",
+        "replay": "supported",
+        "resume": "conditional",
+        "stage_id": "review:publish"
+      },
+      {
+        "hold": "supported",
+        "inspect": "supported",
+        "notes": "Read-only exact-head verification of native GitHub App check run, review verdict, and resolved thread IDs.",
+        "read_only_copy_resumable": false,
+        "reconcile": "supported",
+        "replay": "supported",
+        "resume": "unsupported",
+        "stage_id": "review:check-readback"
+      }
+    ],
+    "supports_standalone_without_peers": true,
+    "unsupported_lanes": [
+      "local_sqlite_as_hosted_authority",
+      "actions_cache_as_hosted_authority",
+      "mid_provider_call_resume",
+      "cross_head_approval_reuse",
+      "read_only_replica_writer_resume",
+      "sibling_finding_coarse_resolution"
+    ]
+  },
+  "root_resolution_cases": [
+    {
+      "name": "cli_overrides_env_and_config",
+      "cli_sensei_dir": "/tmp/ws-cli",
+      "env": {"SENSEI_DIR": "/tmp/ws-env"},
+      "config_data": {"workspace": {"root": "/tmp/ws-cfg"}},
+      "expect_configured": true,
+      "expect_source": "cli",
+      "expect_root": "/tmp/ws-cli",
+      "expected": "valid"
+    },
+    {
+      "name": "env_overrides_config",
+      "env": {"SENSEI_DIR": "/tmp/ws-env"},
+      "config_data": {"workspace": {"root": "/tmp/ws-cfg"}},
+      "expect_configured": true,
+      "expect_source": "env",
+      "expect_root": "/tmp/ws-env",
+      "expected": "valid"
+    },
+    {
+      "name": "config_relative_anchored_to_config_dir",
+      "env": {},
+      "config_path": "/opt/projects/demo/.reviewsensei.yml",
+      "config_data": {"workspace": {"root": "../sensei-ws"}},
+      "expect_configured": true,
+      "expect_source": "config",
+      "expect_root": "/opt/projects/sensei-ws",
+      "expected": "valid"
+    },
+    {
+      "name": "unset_preserves_standalone_default",
+      "env": {},
+      "expect_configured": false,
+      "expect_source": "unset",
+      "expected": "valid"
+    },
+    {
+      "name": "conflicting_explicit_roots_refused",
+      "explicit_roots": ["/tmp/ws-a", "/tmp/ws-b"],
+      "env": {},
+      "expected": "invalid",
+      "expected_error_code": "conflicting_workspace_root"
+    },
+    {
+      "name": "empty_env_refused",
+      "env": {"SENSEI_DIR": "   "},
+      "expected": "invalid",
+      "expected_error_code": "invalid_workspace_root"
+    }
+  ]
+}

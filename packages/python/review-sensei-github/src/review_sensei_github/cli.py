@@ -33,6 +33,7 @@ _PUBLIC = (
     "resolve-hosted-openrouter",
     "doctor",
     "setup",
+    "workspace",
 )
 _HELP = {
     "autofix": "inspect an enrolled PR finding or create a private repair preview",
@@ -44,6 +45,7 @@ _HELP = {
     "resolve-hosted-openrouter": "resolve the hosted OpenRouter model",
     "doctor": "run hosted diagnostics",
     "setup": "inspect, diff, or migrate the installed caller workflow",
+    "workspace": "inspect or verify hosted v6 durable workspace projections",
 }
 
 
@@ -244,6 +246,88 @@ def main(argv: list[str] | None = None) -> int:
         return 130
 
 
+def _workspace(arguments: list[str]) -> int:
+    import argparse
+    import json
+    import os
+    from pathlib import Path
+
+    from review_sensei.workspace_checkpoint import (
+        WorkspaceContractError,
+        inspect_workspace_run,
+        resolve_sensei_root,
+        review_sensei_capability_matrix,
+        verify_read_only_export,
+        write_derived_status_views,
+    )
+
+    from .v6_workspace_projection import inspect_v6_workspace_offline
+
+    parser = argparse.ArgumentParser(
+        prog="review-sensei-github workspace",
+        description="Inspect hosted v6 durable workspace projections (read-only).",
+    )
+    sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("capabilities")
+
+    p_inspect = sub.add_parser("inspect")
+    p_inspect.add_argument("--sensei-dir", action="append", default=None)
+    p_inspect.add_argument("--run-namespace", required=True)
+
+    p_offline = sub.add_parser("offline-status")
+    p_offline.add_argument("--sensei-dir", action="append", default=None)
+    p_offline.add_argument("--run-namespace", required=True)
+
+    p_rebuild = sub.add_parser("rebuild-status")
+    p_rebuild.add_argument("--sensei-dir", action="append", default=None)
+
+    p_verify = sub.add_parser("verify-export")
+    p_verify.add_argument("--bundle-dir", type=Path, required=True)
+
+    try:
+        parsed = parser.parse_args(arguments)
+        if parsed.action == "capabilities":
+            payload = review_sensei_capability_matrix()
+        elif parsed.action == "verify-export":
+            payload = verify_read_only_export(parsed.bundle_dir)
+        else:
+            resolved = resolve_sensei_root(
+                explicit_roots=parsed.sensei_dir,
+                env=os.environ,
+                check_filesystem=True,
+            )
+            if not resolved["configured"] or resolved["root"] is None:
+                raise WorkspaceContractError(
+                    "invalid_workspace_root",
+                    "No workspace root configured; pass --sensei-dir or SENSEI_DIR.",
+                )
+            root = resolved["root"]
+            if parsed.action == "inspect":
+                payload = inspect_workspace_run(root, parsed.run_namespace)
+            elif parsed.action == "offline-status":
+                payload = inspect_v6_workspace_offline(root, parsed.run_namespace)
+            elif parsed.action == "rebuild-status":
+                payload = write_derived_status_views(root)
+            else:
+                raise WorkspaceContractError(
+                    "invalid_workspace_contract",
+                    f"Unsupported workspace action: {parsed.action}",
+                )
+        sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        return 0
+    except WorkspaceContractError as exc:
+        sys.stderr.write(
+            json.dumps(
+                {"ok": False, "code": exc.code, "error": str(exc)}, sort_keys=True
+            )
+            + "\n"
+        )
+        return 2
+    except (OSError, ValueError, TypeError, ReviewSenseiError) as exc:
+        _print_offline_error(exc)
+        return 2
+
+
 def _main(argv: list[str] | None = None) -> int:
     args = _normalize(list(argv) if argv is not None else sys.argv[1:])
     if not args or args[0] in {"-h", "--help"}:
@@ -278,6 +362,8 @@ def _main(argv: list[str] | None = None) -> int:
         return _doctor(rest)
     if command == "setup":
         return _setup(rest)
+    if command == "workspace":
+        return _workspace(rest)
     print(
         f"review-sensei: unknown command {command}",
         file=sys.stderr,

@@ -102,6 +102,70 @@ from .subcommands import (
 )
 
 
+def _resolve_cli_workspace_root(
+    args: Any, work_configuration: Any
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Resolve optional Sensei workspace root without altering unset defaults."""
+    explicit_roots = getattr(args, "sensei_dir", None)
+    cfg_ws_root = getattr(getattr(work_configuration, "workspace", None), "root", None)
+    has_env = "SENSEI_DIR" in os.environ
+    if explicit_roots is None and not has_env and cfg_ws_root is None:
+        return None, None
+    from ..workspace_checkpoint import resolve_sensei_root
+
+    cfg_path = getattr(args, "config", None)
+    if cfg_path is None and work_configuration.source is not None:
+        cfg_path = Path(work_configuration.source)
+    cfg_data = {"workspace": {"root": cfg_ws_root}} if cfg_ws_root is not None else None
+    resolved = resolve_sensei_root(
+        explicit_roots=explicit_roots,
+        env=os.environ,
+        config_path=cfg_path,
+        config_data=cfg_data,
+        check_filesystem=True,
+    )
+    if not resolved["configured"]:
+        return None, None
+    return resolved, getattr(args, "workspace_id", None)
+
+
+def _project_cli_local_workspace(
+    *,
+    workspace_root: str | None,
+    workspace_id: str | None,
+    authority_mode: str,
+    adopted_from: str | None,
+    ledger_root: Path | None,
+    repository: str | None,
+    pull_request: int | None,
+    base_sha: str | None,
+    head_sha: str | None,
+    provider_calls: int | None,
+) -> None:
+    if (
+        workspace_root is None
+        or ledger_root is None
+        or not repository
+        or pull_request is None
+        or not head_sha
+    ):
+        return
+    from ..session import LocalSessionLedger, SessionIdentity
+    from ..workspace_checkpoint import project_local_session_run
+
+    project_local_session_run(
+        workspace_root,
+        ledger=LocalSessionLedger(ledger_root),
+        identity=SessionIdentity(repository=repository, pull_request=pull_request),
+        base_sha=base_sha,
+        head_sha=head_sha,
+        workspace_id=workspace_id,
+        authority_mode=authority_mode,
+        adopted_from=adopted_from,
+        provider_calls=provider_calls,
+    )
+
+
 def main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) -> int:
     """Normalize cancellation after command-specific cleanup has unwound."""
     try:
@@ -224,6 +288,9 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
             )
         if local_session:
             _prepare_local_session(args, hosted_session_ledger=hosted_session_ledger)
+        explicit_session_ledger_arg = "--session-ledger" in getattr(
+            args, "_explicit_cli_options", ()
+        )
         if not hosted_session_ledger:
             for flag, value in (
                 ("--oidc-token", getattr(args, "oidc_token", None)),
@@ -280,6 +347,48 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
             )
         limits = _facade().DEFAULT_REVIEW_LIMITS
         work_configuration = load_configuration(getattr(args, "config", None))
+        workspace_info, workspace_id = _resolve_cli_workspace_root(
+            args, work_configuration
+        )
+        workspace_root: str | None = (
+            workspace_info["root"] if workspace_info is not None else None
+        )
+        workspace_authority_mode = "native_authoritative"
+        workspace_adopted_from: str | None = None
+        if (
+            workspace_root is not None
+            and not hosted_session_ledger
+            and transaction_requested
+            and args.repository
+            and args.pull_request is not None
+        ):
+            from ..workspace_checkpoint import (
+                PRODUCT_NAME as _WS_PRODUCT,
+            )
+            from ..workspace_checkpoint import (
+                derive_run_namespace as _ws_derive_ns,
+            )
+            from ..workspace_checkpoint import (
+                run_directory as _ws_run_dir,
+            )
+
+            _ws_repo_id = (
+                args.repository
+                if ":" in args.repository
+                else f"local:{args.repository}"
+            )
+            _ws_ns = _ws_derive_ns(f"pr-{args.pull_request}", _ws_repo_id)
+            _ws_rdir = _ws_run_dir(workspace_root, _WS_PRODUCT, _ws_ns)
+            if not explicit_session_ledger_arg:
+                _ws_ledger = _ws_rdir / "checkpoints" / "native-ledger"
+                _ws_ledger.mkdir(parents=True, exist_ok=True)
+                args.session_ledger = _ws_ledger
+                workspace_authority_mode = "native_authoritative"
+            else:
+                workspace_authority_mode = "adopted_native"
+                workspace_adopted_from = str(
+                    Path(args.session_ledger).resolve(strict=False)
+                )
         if (
             getattr(args, "profile", None)
             and get_provider_profile(args.profile).endpoint_scope == "local"
@@ -1238,6 +1347,22 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                     provider_calls=0,
                 )
                 _facade().emit_host_outcome(outcome, output_path=args.outcome)
+                _project_cli_local_workspace(
+                    workspace_root=workspace_root,
+                    workspace_id=workspace_id,
+                    authority_mode=workspace_authority_mode,
+                    adopted_from=workspace_adopted_from,
+                    ledger_root=(
+                        Path(args.session_ledger)
+                        if args.session_ledger is not None and not hosted_session_ledger
+                        else None
+                    ),
+                    repository=args.repository,
+                    pull_request=args.pull_request,
+                    base_sha=resolved_base_sha,
+                    head_sha=head_sha,
+                    provider_calls=outcome.provider_calls,
+                )
                 if publication_recovery_required:
                     print(
                         "review-sensei: analysis already committed; publication "
@@ -1969,6 +2094,22 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                 "admission context requires an admitted review transaction"
             )
         _facade().emit_host_outcome(outcome, output_path=args.outcome)
+        _project_cli_local_workspace(
+            workspace_root=workspace_root,
+            workspace_id=workspace_id,
+            authority_mode=workspace_authority_mode,
+            adopted_from=workspace_adopted_from,
+            ledger_root=(
+                Path(args.session_ledger)
+                if args.session_ledger is not None and not hosted_session_ledger
+                else None
+            ),
+            repository=args.repository,
+            pull_request=args.pull_request,
+            base_sha=outcome.base_sha,
+            head_sha=outcome.head_sha,
+            provider_calls=outcome.provider_calls,
+        )
         rendered = render_review(result, output_format=args.format)
         if args.output:
             args.output.write_text(rendered, encoding="utf-8")
