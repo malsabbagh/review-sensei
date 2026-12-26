@@ -90,23 +90,22 @@
           <span class="pill">model: fixture-v1</span>
         </div>
         <h2>1. A sanitized change produces a specific finding</h2>
-        <p>The <code>off-by-one</code> case changes pagination in synthetic <code>src/pagination.py</code>. The fixture provider replays a deterministic response; the engine validates locations against the supplied diff and emits a review result with per-file coverage (legacy evidence policy on this corpus).</p>
+        <p>The <code>off-by-one</code> case changes pagination in synthetic <code>src/pagination.py</code>. From the root of a checkout matching your <a href="/getting-started/#panel-cli" style="color:var(--red-soft);font-weight:700">installed CLI</a>, replay the fixture response without a live model. Use <code>--format json</code> to write JSON. The file extension alone leaves the output in plain text.</p>
         <div class="command" aria-label="Reproduction command">review-sensei --provider fixture \
   --fixture-response evaluation/v1/responses/off-by-one.json \
   --diff evaluation/v1/diffs/off-by-one.patch \
   --model fixture-v1 \
   --no-learning-proposals \
+  --format json \
   --output /tmp/review-sensei-off-by-one.json</div>
-        <p>The written document is a <strong>superset</strong> of the corpus baseline below: a run also emits the additive outcome fields <code>review_status</code>, <code>coverage</code>, and <code>finding_lifecycles</code>, so it is not byte-identical to the expected fixture. Compare the deterministic review content instead:</p>
-        <div class="command" aria-label="Comparison command">jq -S '{summary,comments,provider,model,learning_proposals,evidence_policy}' \
-  /tmp/review-sensei-off-by-one.json &gt; /tmp/actual.json
-
-jq -S . evaluation/v1/expected/off-by-one.review.json &gt; /tmp/expected.json
-
-diff /tmp/actual.json /tmp/expected.json</div>
+        <p>Use <code>jq</code> to check for a complete review with full coverage and compare the six fields in the expected fixture. Other runtime fields can vary. A match prints <code>true</code> and exits with status 0.</p>
+        <div class="command" aria-label="Comparison command">jq -e --slurpfile expected evaluation/v1/expected/off-by-one.review.json \
+  '.review_status == "complete" and .coverage.fully_reviewed == true and
+   ({summary, comments, provider, model, learning_proposals, evidence_policy} == $expected[0])' \
+  /tmp/review-sensei-off-by-one.json</div>
         <p>The authoritative check is the corpus evaluator, which normalizes derived metadata (<code>finding_lifecycles</code>, a <code>complete</code> <code>review_status</code>, and default coverage) before comparing against the expected fixture:</p>
         <div class="command" aria-label="Corpus evaluation command">python -m review_sensei evaluate --mode fixture --corpus evaluation/v1/corpus.json</div>
-        <p><code>--no-learning-proposals</code> is what keeps <code>learning_proposals</code> empty here; omit it and proposals from the fixture response are retained, as in section 3. Expected review content (schema: <code>review-result</code>):</p>
+        <p>This fixture contains no learning proposals, even if you omit <code>--no-learning-proposals</code>. Section 3 illustrates that separate workflow. The expected review content follows the <code>review-result</code> schema.</p>
         <script type="application/json" data-schema="review-result" id="example-off-by-one">{
   "summary": "The pagination change introduces an off-by-one error for page numbers greater than one.",
   "comments": [
@@ -253,7 +252,7 @@ diff /tmp/actual.json /tmp/expected.json</div>
           <span class="pill">approval withheld</span>
         </div>
         <h2>4. Partial / budget-limited review retains findings and blocks approval</h2>
-        <p>When per-file coverage is present, <code>budget-exhausted</code> and other incomplete outcomes are explicit. Valid findings from reviewed paths are retained, but automatic approval is withheld when coverage is partial or <code>fully_reviewed</code> is false. There is no fabricated confidence score — only outcome fields.</p>
+        <p>When per-file coverage is present, <code>budget-exhausted</code> and other incomplete outcomes are explicit. Valid findings from reviewed paths are retained. By default, partial coverage or <code>fully_reviewed</code> set to false withholds automatic approval. The <a href="https://github.com/malsabbagh/review-sensei/issues/114#issuecomment-5987840260" style="color:var(--red-soft);font-weight:700">publication regression test for #114</a> used a published wheel and a simulated GitHub transport. The JSON below illustrates the outcome.</p>
         <script type="application/json" data-schema="review-result" id="example-partial">{
   "summary": "Partial review: findings retained from reviewed paths before the provider-call budget was exhausted.",
   "comments": [
@@ -303,7 +302,7 @@ diff /tmp/actual.json /tmp/expected.json</div>
   --json
 
 review-sensei doctor --json</div>
-        <p>Approval blockers for this shape include <code>coverage-partial</code> and <code>review-partial</code> when publication and approval controls are enabled; <code>incomplete</code> enumeration raises <code>coverage-incomplete</code> / <code>review-incomplete</code> instead. These identifiers are defined in <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/public-contracts.md" style="color:var(--red-soft);font-weight:700">public contracts</a> — treat that document, not this page, as their source of truth. Coverage blockers are independent of the blocking-finding finalizer, which separately withholds approval while unresolved blocking findings exist. See <a href="/security/" style="color:var(--red-soft);font-weight:700">security &amp; data flow</a> for what approval does and does not guarantee.</p>
+        <p>Approval blockers for this shape include <code>coverage-partial</code> and <code>review-partial</code> when publication and approval controls are enabled; <code>incomplete</code> enumeration raises <code>coverage-incomplete</code> / <code>review-incomplete</code> instead. These identifiers are defined in <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/public-contracts.md" style="color:var(--red-soft);font-weight:700">public contracts</a> — treat that document, not this page, as their source of truth. Coverage blockers are independent of the blocking-finding finalizer, which separately withholds approval while unresolved blocking findings exist. In v6, explicit acceptance of coverage uncertainty or confirmation of eligible media satisfies only the coverage requirement. See <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/approval-recovery.md" style="color:var(--red-soft);font-weight:700">approval recovery</a> and <a href="/security/" style="color:var(--red-soft);font-weight:700">security &amp; data flow</a>.</p>
       </article>
 
       <div class="content-block">

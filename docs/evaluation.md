@@ -19,17 +19,26 @@ manifest and report are public v1 schemas. Reports intentionally omit raw
 diffs, prompts, responses, secrets, environment values, and monetary cost
 claims.
 
-For an exact, standalone fixture-provider check, run the same review entry point
-with the pinned fixture model and compare its validated JSON result with the
-corpus oracle:
+Run from the checkout root with the matching ReviewSensei version and
+`jq` installed. Select `--format json` explicitly. A `.json` file extension
+alone leaves the output in plain text. The comparison requires a complete
+review with full coverage and checks the six fields in the expected fixture.
+Additional runtime fields can vary. A match prints `true` and exits with
+status 0.
 
 ```bash
-env -u OLLAMA_API_KEY review-sensei \
-  --provider fixture --fixture-response evaluation/v1/responses/off-by-one.json \
-  --diff evaluation/v1/diffs/off-by-one.patch --model fixture-v1 \
-  --no-learning-proposals --output /tmp/review-sensei-off-by-one.json
-cmp /tmp/review-sensei-off-by-one.json \
-  evaluation/v1/expected/off-by-one.review.json
+review-sensei --provider fixture \
+  --fixture-response evaluation/v1/responses/off-by-one.json \
+  --diff evaluation/v1/diffs/off-by-one.patch \
+  --model fixture-v1 \
+  --no-learning-proposals \
+  --format json \
+  --output /tmp/review-sensei-off-by-one.json
+
+jq -e --slurpfile expected evaluation/v1/expected/off-by-one.review.json \
+  '.review_status == "complete" and .coverage.fully_reviewed == true and
+   ({summary, comments, provider, model, learning_proposals, evidence_policy} == $expected[0])' \
+  /tmp/review-sensei-off-by-one.json
 ```
 
 The explicit `fixture-v1` model is part of the oracle contract; omitting it

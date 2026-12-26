@@ -1,14 +1,22 @@
 from __future__ import annotations
 
+import io
 import json
+import os
 import re
+import shlex
+import tempfile
 import unittest
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import urlparse
 
+from review_sensei.cli import main
 from review_sensei.schemas import validate_public_document
+from tests.cli.test_local_cli_contract import clean_host_environment
 
 ROOT = Path(__file__).resolve().parents[2]
 SITE_ROOT = ROOT / "docs" / "site"
@@ -327,6 +335,85 @@ class SiteExamplesTests(unittest.TestCase):
             with self.subTest(schema=schema_name):
                 document = json.loads(payload.strip())
                 validate_public_document(document, schema_name)
+
+    def test_documented_fixture_command_emits_the_expected_json(self) -> None:
+        html = EXAMPLES_PAGE.read_text(encoding="utf-8")
+
+        def snippet(label: str) -> str:
+            matches = re.findall(
+                rf'aria-label="{label} command">(.*?)</div>', html, re.S
+            )
+            self.assertEqual(len(matches), 1)
+            return unescape(matches[0]).strip()
+
+        example = snippet("Reproduction")
+        comparison = snippet("Comparison")
+        command, *args = shlex.split(example.replace("\\\n", " "))
+        self.assertEqual(command, "review-sensei")
+        # Bind the only permitted inputs before running any CLI code from the page.
+        self.assertEqual(
+            args,
+            shlex.split(
+                "--provider fixture --fixture-response evaluation/v1/responses/off-by-one.json "
+                "--diff evaluation/v1/diffs/off-by-one.patch --model fixture-v1 "
+                "--no-learning-proposals --format json --output /tmp/review-sensei-off-by-one.json"
+            ),
+        )
+        for flag in ("--diff", "--fixture-response"):
+            index = args.index(flag) + 1
+            args[index] = str(ROOT / args[index])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            output = work / "review.json"
+            args[-1] = str(output)
+            errors = io.StringIO()
+            with (
+                chdir(work),
+                patch.dict(os.environ, clean_host_environment(work), clear=True),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(errors),
+            ):
+                self.assertEqual(main(args), 0, errors.getvalue())
+            result = json.loads(output.read_text(encoding="utf-8"))
+        validate_public_document(result, "review-result")
+        self.assertEqual(result["review_status"], "complete")
+        self.assertIs(result["coverage"]["fully_reviewed"], True)
+        expected = json.loads(
+            (ROOT / "evaluation/v1/expected/off-by-one.review.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual({key: result[key] for key in expected}, expected)
+        # Keep the displayed projection in sync with the fields we just checked.
+        steps = shlex.split(comparison.replace("\\\n", " "))
+        self.assertEqual(
+            steps,
+            [
+                "jq",
+                "-e",
+                "--slurpfile",
+                "expected",
+                "evaluation/v1/expected/off-by-one.review.json",
+                '.review_status == "complete" and .coverage.fully_reviewed == true and\n'
+                "   ({" + ", ".join(expected) + "} == $expected[0])",
+                "/tmp/review-sensei-off-by-one.json",
+            ],
+        )
+        for doc in ("docs/evaluation.md", "evaluation/v1/README.md"):
+            with self.subTest(doc=doc):
+                self.assertIn(
+                    example + "\n\n" + comparison,
+                    (ROOT / doc).read_text(encoding="utf-8"),
+                )
+
+    def test_partial_coverage_links_to_publication_regression(self) -> None:
+        for doc in (HOMEPAGE, GETTING_STARTED_PAGE, EXAMPLES_PAGE):
+            with self.subTest(doc=doc):
+                self.assertIn(
+                    'href="https://github.com/malsabbagh/review-sensei/issues/114#issuecomment-5987840260"',
+                    doc.read_text(encoding="utf-8"),
+                )
 
     def test_off_by_one_fixture_matches_evaluation_expected(self) -> None:
         html = EXAMPLES_PAGE.read_text(encoding="utf-8")

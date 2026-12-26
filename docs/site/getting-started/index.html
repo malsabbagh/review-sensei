@@ -258,7 +258,7 @@ github:
               <tr>
                 <td><code>auto-approve</code> (default)</td>
                 <td>Published</td>
-                <td>Enforces via the <code>ReviewSensei</code> check run; approves clean, fully covered heads and withholds approval on partial coverage or unresolved findings</td>
+                <td>Enforces via the <code>ReviewSensei</code> check run; approves clean, fully covered heads and withholds approval on unaccepted partial coverage or unresolved blocking findings</td>
                 <td>High-velocity repos with strict deterministic coverage rules</td>
               </tr>
             </tbody>
@@ -348,7 +348,7 @@ review-sensei plan --diff pr.patch --json</pre>
           <tr>
             <td><code>github.reviews</code></td>
             <td class="opt">auto-approve</td>
-            <td>Selects <code>advisory</code> (neutral check), <code>blocking</code> (check-run enforcement, no auto-approve), or <code>auto-approve</code> (default; enforces via the check run, approves clean fully covered heads, and withholds approval on partial coverage or unresolved findings).</td>
+            <td>Selects <code>advisory</code> (neutral check), <code>blocking</code> (check-run enforcement, no auto-approve), or <code>auto-approve</code> (default; enforces via the check run, approves clean fully covered heads, and withholds approval on unaccepted partial coverage or unresolved blocking findings).</td>
           </tr>
           <tr>
             <td><code>github.mentions</code></td>
@@ -394,7 +394,7 @@ review-sensei plan --diff pr.patch --json</pre>
         <p>Check that the selected backend's Actions secret name is set (<code>OLLAMA_API_KEY</code>, <code>OPENROUTER_API_KEY</code>, or <code>OPENAI_API_KEY</code>) or that <code>qwen3.5:4b</code> is pulled on the Ollama runner. For an offline check with zero network egress, run <code>review-sensei doctor --json</code> and <code>review-sensei plan --diff pr.patch --json</code>.</p>
       </section>
       <section id="review-evidence"><h4>Approval withheld on a clean-looking diff</h4>
-        <p>Check whether <code>github.reviews</code> is <code>advisory</code> or <code>blocking</code>, or whether <code>coverage.fully_reviewed</code> is <code>false</code> (<code>coverage-partial</code> / <code>budget-exhausted</code>). Partial runs retain valid findings but never auto-approve. See <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/approval-recovery.md">approval recovery</a>.</p>
+        <p>Check whether <code>github.reviews</code> is <code>advisory</code> or <code>blocking</code>, or whether <code>coverage.fully_reviewed</code> is <code>false</code> (<code>coverage-partial</code> / <code>budget-exhausted</code>). Partial reviews retain valid findings and withhold approval by default. See the <a href="https://github.com/malsabbagh/review-sensei/issues/114#issuecomment-5987840260" style="color:var(--red-soft);font-weight:700">publication regression test for #114</a>. In v6, explicitly accepting coverage uncertainty or confirming eligible media can satisfy the coverage requirement. Unresolved blocking findings still prevent approval. See <a href="https://github.com/malsabbagh/review-sensei/blob/main/docs/approval-recovery.md" style="color:var(--red-soft);font-weight:700">approval recovery</a>.</p>
       </section>
       <section id="review-throttle"><h4>HTTP 429 rate limited</h4>
         <p>HTTP 429 (or 403 with <code>Retry-After</code> or zero remaining quota) is GitHub rate throttling. Wait until the reported UTC retry timestamp, then rerun only the eligible downstream <code>v6</code> delivery job.</p>
