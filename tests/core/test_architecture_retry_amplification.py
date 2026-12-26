@@ -183,9 +183,19 @@ def _make_setup(
     return req, roots, (gw, svc, cli), doc_pin["commit"], doc_sha
 
 
-def _no_retry(fn: str, *, trap: bool = False) -> str:
-    prefix = 'raise RuntimeError("MUST NOT EXECUTE")\n' if trap else ""
-    return f"{prefix}def {fn}():\n    return 'ok'\n"
+_HOPS = {
+    "handle_payment": ("from service.billing import charge_ledger\n", "charge_ledger"),
+    "charge_ledger": ("from client.ledger import post_ledger\n", "post_ledger"),
+    "post_ledger": ("", "ledger_transport"),
+}
+_TERMINAL = '\n\ndef ledger_transport():\n    raise TimeoutError("fixed failure")\n'
+
+
+def _no_retry(fn: str) -> str:
+    imports, child = _HOPS[fn]
+    return f"{imports}\ndef {fn}():\n    return {child}()\n" + (
+        _TERMINAL if fn == "post_ledger" else ""
+    )
 
 
 def _with_retries(
@@ -195,35 +205,35 @@ def _with_retries(
     unit: str = "retries",
     backoff: str | None = "True",
     jitter: str | None = "True",
-    predicate: str | None = '"5xx_timeout"',
-    budget_id: str | None = None,
-    budget_scope: str | None = None,
+    predicate: str = "TimeoutError",
     leading_blank_lines: int = 0,
-    operation: str | None = None,
-    dependency: str | None = None,
-    swallow: bool = False,
+    unused_policy: str = "",
 ) -> str:
-    lines = ["\n" * leading_blank_lines] if leading_blank_lines else []
-    fields = [f'    "{unit}": {count},']
-    if backoff is not None:
-        fields.append(f'    "backoff": {backoff},')
-    if jitter is not None:
-        fields.append(f'    "jitter": {jitter},')
-    if predicate is not None:
-        fields.append(f'    "retryable_predicate": {predicate},')
-    if budget_id is not None:
-        fields.append(f'    "budget_id": "{budget_id}",')
-    if budget_scope is not None:
-        fields.append(f'    "budget_scope": "{budget_scope}",')
-    if operation is not None:
-        fields.append(f'    "operation": "{operation}",')
-    if dependency is not None:
-        fields.append(f'    "dependency": "{dependency}",')
-    if swallow:
-        fields.append('    "swallows_error": True,')
-    body = "\n".join(fields)
-    lines.append(f"RETRY_POLICY = {{\n{body}\n}}\n\ndef {fn}():\n    return 'ok'\n")
-    return "".join(lines)
+    imports, child = _HOPS[fn]
+    imports += "import time\nimport random\n"
+    count_expr = f'RETRY_POLICY["{unit}"]' + (" + 1" if unit == "retries" else "")
+    if backoff == "False":
+        delay = "time.sleep(0)"
+    elif backoff == "True" and jitter == "True":
+        delay = "time.sleep(random.uniform(0.000001, 0.000002))"
+    elif backoff == "True":
+        delay = "time.sleep(0.000001)"
+    else:
+        delay = "pass"
+    return (
+        "\n" * leading_blank_lines
+        + imports
+        + unused_policy
+        + f'\nRETRY_POLICY = {{"{unit}": {count}}}\n'
+        + f"\ndef {fn}():\n"
+        + f"    for _ in range({count_expr}):\n"
+        + "        try:\n"
+        + f"            return {child}()\n"
+        + f"        except {predicate}:\n"
+        + f"            {delay}\n"
+        + f'    raise {predicate}("exhausted")\n'
+        + (_TERMINAL if fn == "post_ledger" else "")
+    )
 
 
 @pytest.mark.parametrize(
@@ -240,9 +250,12 @@ def _with_retries(
         ("unknown_bound", None, "unknown", "incomplete", "unknown_delta"),
     ],
 )
-def test_golden_r6_fixtures(
+def test_historical_r6_reports_remain_valid_v1_wire_examples(
     name, expected_bound, expected_status, expected_conclusion, expected_cmp
 ):
+    # These immutable cross-tool examples have no source trees and cannot
+    # qualify the current proof. Current native output and independent counts
+    # are covered by test_progression_* and test_r6_proves_actual_* instead.
     baseline = json.loads((R6_FIXTURES / "baseline.json").read_bytes())
     validate_public_document(baseline, "architecture-baseline-v1")
     doc = json.loads((R6_FIXTURES / f"{name}.json").read_bytes())
@@ -297,11 +310,13 @@ def test_invalid_retry_policy_rejected(tmp_path):
 
 
 def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
+    from tests.core.test_architecture_retry_invocation import observe
+
     req, roots, (gw, svc, cli), doc_commit, doc_sha = _make_setup(
         tmp_path,
-        gw_src=_no_retry("handle_payment", trap=True),
-        svc_src=_no_retry("charge_ledger", trap=True),
-        cli_src=_no_retry("post_ledger", trap=True),
+        gw_src=_no_retry("handle_payment"),
+        svc_src=_no_retry("charge_ledger"),
+        cli_src=_no_retry("post_ledger"),
     )
 
     step = 0
@@ -375,6 +390,7 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
         req["snapshot"] = sorted(new_snap, key=lambda x: x["repo_id"])
 
     # Step 1: 1 attempt (standalone snapshot report)
+    assert observe(roots) == 1
     r1, q1_path, rc1 = run_cli(req)
     assert r1["conclusion"] == "aligned"
     ra1 = r1["retry_assessments"][0]
@@ -386,6 +402,7 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
 
     # Step 2: 3 attempts (gateway retries=2)
     update_snap(gw_s=_with_retries("handle_payment", 2), msg="gw retries=2")
+    assert observe(roots) == 3
     r3_raw, q3_path, rc3_raw = run_cli(req)
     r3, _, _ = run_cli(req, r1, p1, q1_path, rc1)
     assert r3["conclusion"] == "aligned"
@@ -397,6 +414,7 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
 
     # Step 3: 9 attempts (service retries=2) -> introduced (+200%)
     update_snap(svc_s=_with_retries("charge_ledger", 2), msg="svc retries=2")
+    assert observe(roots) == 9
     r9_raw, q9_path, rc9_raw = run_cli(req)
     r9, _, _ = run_cli(req, r3_raw, p3, q3_path, rc3_raw)
     assert r9["conclusion"] == "drift"
@@ -415,6 +433,7 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
         cli_s=_with_retries("post_ledger", 2),
         msg="cli retries=2",
     )
+    assert observe(roots) == 27
     r27_raw, q27_path, rc27_raw = run_cli(req)
     r27, _, _ = run_cli(req, r9_raw, p9, q9_path, rc9_raw)
     assert r27["conclusion"] == "drift"
@@ -430,6 +449,7 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
 
     # Step 5: 27 -> 9 (remove client retries) -> STILL VIOLATING (NOT resolved!)
     update_snap(cli_s=_no_retry("post_ledger"), msg="remove cli retries")
+    assert observe(roots) == 9
     r9a_raw, q9a_path, rc9a_raw = run_cli(req)
     r9_again, _, _ = run_cli(req, r27_raw, p27, q27_path, rc27_raw)
     assert r9_again["conclusion"] == "drift"
@@ -443,6 +463,7 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
 
     # Step 6: 9 -> 3 (remove service retries) -> RESOLVED with complete evidence!
     update_snap(svc_s=_no_retry("charge_ledger"), msg="remove svc retries")
+    assert observe(roots) == 3
     r3_res, _, _ = run_cli(req, r9a_raw, p9a, q9a_path, rc9a_raw)
     assert r3_res["conclusion"] == "aligned"
     ra3r = r3_res["retry_assessments"][0]
@@ -541,6 +562,59 @@ def test_progression_1_3_9_27_9_3_and_stable_finding_ids(tmp_path, capsys):
         )
         == 2
     )
+    no_revision = {
+        key: value
+        for key, value in rc9a_data["config"].items()
+        if key != "cache_revision"
+    }
+    malformed_result = tmp_path / "malformed-result.json"
+    capsys.readouterr()
+    for invalid_config in (None, [], "invalid", {}, no_revision):
+        malformed = dict(rc9a_data)
+        if invalid_config is None:
+            malformed.pop("config")
+        else:
+            malformed["config"] = invalid_config
+        bad_rc.write_text(json.dumps(malformed))
+        invalid_comparison = [
+            *base_cmp[:-2],
+            "--receipt",
+            str(malformed_result),
+            "--previous-request",
+            str(q9a_path),
+            "--previous-receipt",
+            str(bad_rc),
+            "--previous-receipt-digest",
+            digest(malformed),
+        ]
+        assert main(invalid_comparison) == 2
+        captured = capsys.readouterr()
+        assert "invalid input, binding, receipt or unavailable resource" in captured.err
+        assert captured.out == ""
+        assert not malformed_result.exists()
+
+    # The old algorithm's receipts cannot be used as an R6 comparison basis.
+    old_proof_receipt = tmp_path / "old_proof.json"
+    old_proof = {
+        **rc9a_data,
+        "config": {**rc9a_data["config"], "cache_revision": 4},
+    }
+    old_proof_receipt.write_text(json.dumps(old_proof))
+    assert (
+        main(
+            [
+                *base_cmp,
+                "--previous-request",
+                str(q9a_path),
+                "--previous-receipt",
+                str(old_proof_receipt),
+                "--previous-receipt-digest",
+                digest(old_proof),
+            ]
+        )
+        == 2
+    )
+
     # Crafted prior report (tampered proven_bound with recomputed digest + matching receipt fields)
     crafted = json.loads(json.dumps(r9a_raw))
     crafted["retry_assessments"][0]["proven_bound"] = 27
@@ -624,10 +698,10 @@ def test_unauthorized_owner_fails_even_under_limit(tmp_path):
 
 
 def test_backoff_and_jitter_independent_and_unknown(tmp_path):
-    # Disabled backoff fails independently even when 3 <= 3
+    # A zero-length sleep is independently disabled, not a positive delay.
     req, roots, _, _, _ = _make_setup(
         tmp_path / "disabled",
-        gw_src=_with_retries("handle_payment", 2, backoff="False", jitter="True"),
+        gw_src=_with_retries("handle_payment", 2, backoff="False"),
         svc_src=_no_retry("charge_ledger"),
         cli_src=_no_retry("post_ledger"),
     )
@@ -636,99 +710,75 @@ def test_backoff_and_jitter_independent_and_unknown(tmp_path):
     assert ra["proven_bound"] == 3
     assert ra["obligations"]["budget"] == "pass"
     assert ra["obligations"]["backoff"] == "fail"
-    assert ra["obligations"]["jitter"] == "pass"
+    assert ra["obligations"]["jitter"] == "fail"
     assert r["conclusion"] == "drift"
 
-    # Missing jitter evidence stays unknown even when numeric cap proven
+    # A fixed positive delay is backoff, not jitter.
     req2, roots2, _, _, _ = _make_setup(
-        tmp_path / "missing_jitter",
-        gw_src=_with_retries("handle_payment", 2, backoff="True", jitter=None),
+        tmp_path / "fixed",
+        gw_src=_with_retries("handle_payment", 2, jitter=None),
         svc_src=_no_retry("charge_ledger"),
         cli_src=_no_retry("post_ledger"),
     )
-    r2 = evaluate(req2, inventory(req2, roots2), Route())
-    ra2 = r2["retry_assessments"][0]
+    ra2 = evaluate(req2, inventory(req2, roots2), Route())["retry_assessments"][0]
     assert ra2["proven_bound"] == 3
-    assert ra2["bound_status"] == "proven"
-    assert ra2["obligations"]["budget"] == "pass"
     assert ra2["obligations"]["backoff"] == "pass"
-    assert ra2["obligations"]["jitter"] == "unknown"
-    assert "missing_jitter_evidence:gateway" in ra2["unknown_reasons"]
-    assert r2["execution"] == "partial"
-    assert r2["conclusion"] == "incomplete"
+    assert ra2["obligations"]["jitter"] == "fail"
+
+    # An undocumented wait is not evidence either way; keep the numeric proof.
+    req3, roots3, _, _, _ = _make_setup(
+        tmp_path / "missing_evidence",
+        gw_src=_with_retries("handle_payment", 2, backoff=None),
+        svc_src=_no_retry("charge_ledger"),
+        cli_src=_no_retry("post_ledger"),
+    )
+    r3 = evaluate(req3, inventory(req3, roots3), Route())
+    ra3 = r3["retry_assessments"][0]
+    assert ra3["proven_bound"] == 3
+    assert ra3["bound_status"] == "proven"
+    assert ra3["obligations"]["budget"] == "pass"
+    assert ra3["obligations"]["backoff"] == ra3["obligations"]["jitter"] == "unknown"
+    assert "missing_jitter_evidence:gateway" in ra3["unknown_reasons"]
+    assert r3["execution"] == "partial"
+    assert r3["conclusion"] == "incomplete"
 
 
 def test_non_multiplying_cases(tmp_path):
-    # 1. Shared global retry counter: max(3, 3) = 3, NOT 9
+    # Named but unused shared budget metadata cannot masquerade as shared state.
+    shared = 'SHARED = {"budget_id": "req_budget", "retries": 2}\n'
     req, roots, _, _, _ = _make_setup(
-        tmp_path / "shared",
-        gw_src=_with_retries("handle_payment", 2, budget_id="req_budget"),
-        svc_src=_with_retries("charge_ledger", 2, budget_id="req_budget"),
+        tmp_path / "not_shared",
+        gw_src=_with_retries("handle_payment", 2, unused_policy=shared),
+        svc_src=_with_retries("charge_ledger", 2, unused_policy=shared),
         cli_src=_no_retry("post_ledger"),
         max_retry_layers=2,
     )
     ra = evaluate(req, inventory(req, roots), Route())["retry_assessments"][0]
-    assert ra["proven_bound"] == 3
-    assert ra["obligations"]["budget"] == "pass"
+    assert ra["proven_bound"] == 9
+    assert ra["obligations"]["budget"] == "fail"
 
-    # 2. Disjoint failure predicates: 5xx_timeout vs 429_rate_limit -> max(3, 3) = 3, NOT 9
+    # A ValueError handler never retries the observed TimeoutError.
     req2, roots2, _, _, _ = _make_setup(
         tmp_path / "disjoint",
-        gw_src=_with_retries("handle_payment", 2, predicate='"5xx_timeout"'),
-        svc_src=_with_retries("charge_ledger", 2, predicate='"429_rate_limit"'),
+        gw_src=_with_retries("handle_payment", 2),
+        svc_src=_with_retries("charge_ledger", 2, predicate="ValueError"),
         cli_src=_no_retry("post_ledger"),
         max_retry_layers=2,
     )
     ra2 = evaluate(req2, inventory(req2, roots2), Route())["retry_assessments"][0]
     assert ra2["proven_bound"] == 3
+    assert ra2["active_retry_layers"] == 1
 
-    # 3. Separate operation ignored -> 3 * 1 = 3
-    req3, roots3, _, _, _ = _make_setup(
-        tmp_path / "sep_op",
-        gw_src=_with_retries("handle_payment", 2, operation="POST /v1/payments"),
-        svc_src=_with_retries("charge_ledger", 5, operation="GET /v1/health"),
-        cli_src=_no_retry("post_ledger"),
-    )
-    ra3 = evaluate(req3, inventory(req3, roots3), Route())["retry_assessments"][0]
-    assert ra3["proven_bound"] == 3
-
-    # 4. Non-retryable predicate -> factor 1
-    req4, roots4, _, _, _ = _make_setup(
-        tmp_path / "non_retryable",
-        gw_src=_with_retries("handle_payment", 2),
-        svc_src=_with_retries("charge_ledger", 5, predicate='"non_retryable"'),
-        cli_src=_no_retry("post_ledger"),
-    )
-    ra4 = evaluate(req4, inventory(req4, roots4), Route())["retry_assessments"][0]
-    assert ra4["proven_bound"] == 3
-
-    # 5. Mutually exclusive handlers -> max(3, 2) = 3, NOT 6
-    branch_src = (
-        "def handle_payment(fast):\n"
-        "    if fast:\n"
-        "        return retry_call(fn, retries=2, backoff=True, jitter=True)\n"
-        "    else:\n"
-        "        return retry_call(fn, retries=1, backoff=True, jitter=True)\n"
-    )
-    req5, roots5, _, _, _ = _make_setup(
-        tmp_path / "branches",
-        gw_src=branch_src,
-        svc_src=_no_retry("charge_ledger"),
-        cli_src=_no_retry("post_ledger"),
-    )
-    ra5 = evaluate(req5, inventory(req5, roots5), Route())["retry_assessments"][0]
-    assert ra5["proven_bound"] == 3
-
-    # 6. Error swallowing stops propagation to upstream retry layer -> 3, NOT 9
-    # Also verify obligations derive from the same post-barrier slice (RS-4F7DA0 / RS-B81A0E).
+    # Caught target failure stops propagation to the upstream retry layer.
     swallow_src = (
+        "from client.ledger import post_ledger\n"
         "def charge_ledger():\n"
         "    try:\n"
         "        return post_ledger()\n"
         "    except TimeoutError:\n"
         "        return None\n"
     )
-    req6, roots6, _, _, _ = _make_setup(
+    req3, roots3, _, _, _ = _make_setup(
         tmp_path / "swallow",
         gw_src=_with_retries("handle_payment", 2),
         svc_src=swallow_src,
@@ -736,14 +786,13 @@ def test_non_multiplying_cases(tmp_path):
         max_retry_layers=1,
         retry_owner="client",
     )
-    ra6 = evaluate(req6, inventory(req6, roots6), Route())["retry_assessments"][0]
-    assert ra6["proven_bound"] == 3
-    assert ra6["active_retry_layers"] == 1
-    assert ra6["obligations"]["retry_layers"] == "pass"
-    assert ra6["obligations"]["owner"] == "pass"
+    ra3 = evaluate(req3, inventory(req3, roots3), Route())["retry_assessments"][0]
+    assert ra3["proven_bound"] == 3
+    assert ra3["active_retry_layers"] == 1
+    assert ra3["obligations"]["retry_layers"] == "pass"
+    assert ra3["obligations"]["owner"] == "pass"
 
-    # When upstream non-owner is completely neutralized by downstream swallow -> bound=1, all pass
-    req7, roots7, _, _, _ = _make_setup(
+    req4, roots4, _, _, _ = _make_setup(
         tmp_path / "swallow_neutralize",
         gw_src=_with_retries("handle_payment", 2),
         svc_src=swallow_src,
@@ -751,14 +800,25 @@ def test_non_multiplying_cases(tmp_path):
         max_retry_layers=1,
         retry_owner="client",
     )
-    ra7 = evaluate(req7, inventory(req7, roots7), Route())["retry_assessments"][0]
-    assert ra7["proven_bound"] == 1
-    assert ra7["active_retry_layers"] == 0
-    assert ra7["obligations"]["budget"] == "pass"
-    assert ra7["obligations"]["retry_layers"] == "pass"
-    assert ra7["obligations"]["owner"] == "pass"
-    assert ra7["obligations"]["backoff"] == "not_applicable"
-    assert ra7["obligations"]["jitter"] == "not_applicable"
+    ra4 = evaluate(req4, inventory(req4, roots4), Route())["retry_assessments"][0]
+    assert ra4["proven_bound"] == 1
+    assert ra4["active_retry_layers"] == 0
+    assert ra4["obligations"]["budget"] == "pass"
+    assert ra4["obligations"]["retry_layers"] == "pass"
+    assert ra4["obligations"]["owner"] == "pass"
+    assert ra4["obligations"]["backoff"] == "not_applicable"
+    assert ra4["obligations"]["jitter"] == "not_applicable"
+
+    # Catching a different failure does not neutralize the upstream retry.
+    req5, roots5, _, _, _ = _make_setup(
+        tmp_path / "unrelated_catch",
+        gw_src=_with_retries("handle_payment", 2),
+        svc_src=swallow_src.replace("TimeoutError", "ValueError"),
+        cli_src=_with_retries("post_ledger", 2),
+    )
+    ra5 = evaluate(req5, inventory(req5, roots5), Route())["retry_assessments"][0]
+    assert ra5["proven_bound"] == 9
+    assert ra5["active_retry_layers"] == 2
 
 
 def test_unknown_sdk_default_dynamic_and_missing_peer(tmp_path):
@@ -1077,6 +1137,18 @@ def test_multi_repo_incremental_full_parity(tmp_path):
     assert r1_inc["retry_assessments"][0]["proven_bound"] == 3
     assert len(plan(req, inventory(req, roots), 256)["batches"]) >= 1
 
+    # Historical numeric proofs are invalidated even when the tree is unchanged.
+    old_state = json.loads(cache.read_bytes())
+    old_state["config"]["cache_revision"] = 4
+    old_state.pop("digest")
+    cache.write_text(json.dumps({**old_state, "digest": digest(old_state)}))
+    refreshed, refresh_receipt = run(
+        req, roots, inventory(req, roots), Route(), cache, full=False
+    )
+    assert refreshed == r1_full
+    assert refresh_receipt["run"] == "incompatible"
+    assert not refresh_receipt["work"][0]["reused"]
+
     # Change peer repo (service) to add retries=2 -> incremental must invalidate and match full!
     new_svc = _commit(
         svc, {"service/billing.py": _with_retries("charge_ledger", 2)}, "svc retries"
@@ -1096,10 +1168,14 @@ def test_multi_repo_incremental_full_parity(tmp_path):
 
 
 def test_review_fixes_scope_predicates_nested_and_sensitive_peer(tmp_path):
-    # RS-4FEC92: single-attempt layer with budget_scope="unknown" must not flip report to incomplete
+    # RS-4FEC92: single-attempt layer with unused_policy='UNUSED_BUDGET = {"budget_scope": "unknown"}\n' must not flip report to incomplete
     req, roots, _, _, _ = _make_setup(
         tmp_path / "single_unknown_scope",
-        gw_src=_with_retries("handle_payment", 0, budget_scope="unknown"),
+        gw_src=_with_retries(
+            "handle_payment",
+            0,
+            unused_policy='UNUSED_BUDGET = {"budget_scope": "unknown"}\n',
+        ),
         svc_src=_no_retry("charge_ledger"),
         cli_src=_no_retry("post_ledger"),
     )
@@ -1110,10 +1186,12 @@ def test_review_fixes_scope_predicates_nested_and_sensitive_peer(tmp_path):
 
     # RS-C9AFCE: nested helper def inside entry function must not be attributed to outer function
     nested_src = (
+        "from client.ledger import post_ledger\n"
         "def charge_ledger():\n"
         "    def _unused_helper():\n"
-        "        return retry_call(fn, retries=5, backoff=True, jitter=True)\n"
-        "    return 'ok'\n"
+        "        post_ledger = None\n"
+        "        return retry_call(post_ledger, retries=5, backoff=True, jitter=True)\n"
+        "    return post_ledger()\n"
     )
     req2, roots2, _, _, _ = _make_setup(
         tmp_path / "nested",
@@ -1177,11 +1255,13 @@ def test_review_fixes_scope_predicates_nested_and_sensitive_peer(tmp_path):
     assert _predicates_overlap("non_retryable", None) is False
     assert _predicates_overlap("non_retryable", "5xx_timeout") is False
 
-    # RS-BB553A: retrying layer with budget_scope="unknown" stays consistent with backoff/jitter
+    # An unconsumed budget declaration does not obscure the actual local loop.
     req_bs, roots_bs, _, _, _ = _make_setup(
-        tmp_path / "active_unknown_scope",
+        tmp_path / "active_unused_budget_scope",
         gw_src=_with_retries(
-            "handle_payment", 2, backoff="True", jitter="True", budget_scope="unknown"
+            "handle_payment",
+            2,
+            unused_policy='UNUSED_BUDGET = {"budget_scope": "unknown"}\n',
         ),
         svc_src=_no_retry("charge_ledger"),
         cli_src=_no_retry("post_ledger"),
@@ -1189,31 +1269,15 @@ def test_review_fixes_scope_predicates_nested_and_sensitive_peer(tmp_path):
     ra_bs = evaluate(req_bs, inventory(req_bs, roots_bs), Route())["retry_assessments"][
         0
     ]
-    assert ra_bs["bound_status"] == "unknown"
-    assert "unknown_budget_scope:gateway" in ra_bs["unknown_reasons"]
-    assert ra_bs["obligations"]["budget"] == "unknown"
+    assert ra_bs["bound_status"] == "proven"
+    assert ra_bs["proven_bound"] == 3
+    assert ra_bs["ordered_factors"][0]["budget_scope"] == "local"
     assert ra_bs["obligations"]["backoff"] == "pass"
     assert ra_bs["obligations"]["jitter"] == "pass"
 
-    req_bs2, roots_bs2, _, _, _ = _make_setup(
-        tmp_path / "active_unknown_scope_missing_bj",
-        gw_src=_with_retries(
-            "handle_payment", 2, backoff=None, jitter=None, budget_scope="unknown"
-        ),
-        svc_src=_no_retry("charge_ledger"),
-        cli_src=_no_retry("post_ledger"),
-    )
-    ra_bs2 = evaluate(req_bs2, inventory(req_bs2, roots_bs2), Route())[
-        "retry_assessments"
-    ][0]
-    assert ra_bs2["obligations"]["backoff"] == "unknown"
-    assert ra_bs2["obligations"]["jitter"] == "unknown"
-    assert "missing_backoff_evidence:gateway" in ra_bs2["unknown_reasons"]
-    assert "missing_jitter_evidence:gateway" in ra_bs2["unknown_reasons"]
-    assert "unknown_budget_scope:gateway" in ra_bs2["unknown_reasons"]
-
     # RS-EEEBE2 / RS-C488D9: swallowing barrier + unknown non-owner upstream must NOT pass owner/retry_layers
     swallow_src = (
+        "from client.ledger import post_ledger\n"
         "def charge_ledger():\n"
         "    try:\n"
         "        return post_ledger()\n"

@@ -19,6 +19,22 @@ MANIFESTS = {"pyproject.toml", "package.json", "requirements.txt"}
 EXCLUDED = {"vendor", "node_modules", "generated", ".venv", "dist", "__pycache__"}
 
 
+Key = tuple[str, str]
+
+
+def module_name(path: str) -> str | None:
+    """Use explicit root-relative or src-layout module names, never suffix matching."""
+    p = PurePosixPath(path)
+    if p.suffix != ".py":
+        return None
+    parts = list(p.with_suffix("").parts)
+    if len(parts) > 1 and parts[0] == "src":
+        parts.pop(0)
+    if parts[-1] == "__init__":
+        parts.pop()
+    return ".".join(parts) if parts and all(p.isidentifier() for p in parts) else None
+
+
 @dataclass
 class Source:
     path: str
@@ -239,6 +255,7 @@ class Inventory:
     obligations: list[tuple[str, str]]
     layer_files: dict[tuple[str, str], Source] = field(default_factory=dict)
     present_repos: set[str] = field(default_factory=set)
+    layer_modules: dict[str, set[Key]] = field(default_factory=dict)
 
     @property
     def inventory_gaps(self) -> list[str]:
@@ -331,11 +348,35 @@ def inventory(q: Record, roots: dict[str, Path]) -> Inventory:
     peers = {}
     layer_files: dict[tuple[str, str], Source] = {}
     present_repos: set[str] = set()
+    layer_modules: dict[str, set[Key]] = defaultdict(set)
+    retry_names = {
+        name
+        for r in rules.values()
+        if r["kind"] == "retry_amplification"
+        for binding in r["retry_policy"]["path"]
+        if (name := module_name(binding["module"])) is not None
+    }
+    candidate_names = {
+        ".".join(name.split(".")[:depth])
+        for name in retry_names
+        for depth in range(1, name.count(".") + 2)
+    }
+    if retry_names:
+        prefixes = tuple(candidate_names)
+        candidate_names.update(("time", "random"))
+        candidate_names.update(
+            f"{prefix}.{name}" for prefix in prefixes for name in ("time", "random")
+        )
     for r_id, pin in pins.items():
         if r_id in roots and roots[r_id].is_dir():
             try:
-                entries(roots[r_id], pin["commit"], pin["tree"], path=None)
+                pinned = entries(roots[r_id], pin["commit"], pin["tree"], path=None)
                 present_repos.add(r_id)
+                if candidate_names:
+                    for path in pinned:
+                        name = module_name(path)
+                        if name is not None and name in candidate_names:
+                            layer_modules[name].add((r_id, path))
             except (KeyError, ValueError, OSError):
                 pass
     obligations: list[tuple[str, str]] = []
@@ -402,4 +443,5 @@ def inventory(q: Record, roots: dict[str, Path]) -> Inventory:
         obligations,
         layer_files=layer_files,
         present_repos=present_repos,
+        layer_modules=dict(layer_modules),
     )

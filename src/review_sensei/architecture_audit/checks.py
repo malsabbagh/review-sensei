@@ -13,7 +13,16 @@ from ..models import ProviderRequest
 from ..providers.base import ReviewProvider
 from ..request_packing import complete_primary, pack_primary
 from ..schemas import validate_public_document
-from .contract import Record, digest, finding, parse, report, require, retry_finding
+from .contract import (
+    RETRY_EVIDENCE_LINES_PER_LAYER,
+    Record,
+    digest,
+    finding,
+    parse,
+    report,
+    require,
+    retry_finding,
+)
 from .inventory import MANIFESTS, Inventory, Source
 from .planner import semantic_frames
 from .retry_amplification import (
@@ -149,13 +158,15 @@ def check(q: Record, inv: Inventory, rid: str, path: str, route: Route) -> Recor
                 src.reason if src is not None else "",
                 repo_present,
             )
-        assessment, _ = assess_retry_amplification(q, rule, layer_sources)
+        assessment, witness = assess_retry_amplification(
+            q, rule, layer_sources, inv.layer_modules
+        )
         has_unknown = assessment["bound_status"] == "unknown" or any(
             v == "unknown" for v in assessment["obligations"].values()
         )
         has_fail = any(v == "fail" for v in assessment["obligations"].values())
         anchors: list[Record] = []
-        for f in assessment["ordered_factors"]:
+        for f in witness:
             if f["line"] is not None:
                 src = inv.layer_files.get((f["repo"], f["file"]))
                 if src is not None and not src.reason:
@@ -250,7 +261,9 @@ def validate_evidence(
     is_cycle = kind == "no_cycles" and result == "violation"
     if kind == "retry_amplification":
         require(
-            1 <= len(anchors) <= len(rule["retry_policy"]["path"]),
+            1
+            <= len(anchors)
+            <= RETRY_EVIDENCE_LINES_PER_LAYER * len(rule["retry_policy"]["path"]),
             "wrong evidence count",
         )
         for a in anchors:

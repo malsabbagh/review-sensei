@@ -96,6 +96,19 @@ cannot prove project-wide coverage.
   `peer` and `target` path by Git blob identity. Both ends are mandatory.
   The producer must be a distinct registered repository. Missing pins
   produce incomplete snapshot coverage. A missing peer stays unknown. This checks byte equality only.
+- `retry_amplification` checks an ordered Python invocation path in the pinned
+  snapshot vector. A declared layer or a retry setting alone does not prove
+  that the layer invokes the next entry, uses the retry setting, or retries
+  the same failure. Supported proofs use unambiguous imports, direct calls
+  and same-module helpers, literal bounded `range` loops or module constants
+  actually consumed by those loops, and matching built-in catch/exhaustion.
+  The policy's final entry must call a modeled terminal operation. Numeric
+  bounds are static for a repeatable failure, not an observed runtime count.
+  Shared mutable budgets, unknown SDKs, ambiguous dispatch, unresolved branches
+  and recursion remain incomplete. Only the matching failure and an actually
+  reached delay contribute to retry, backoff and jitter conclusions. The
+  existing v1 report schemas are unchanged; regenerate historical R6 reports
+  and cache records before comparing against this proof revision.
 - `semantic` uses a separately selected named `--provider-profile` with
   `profile: semantic-v1` or a credential-free `--fixture-response FILE`.
   No provider is selected by default. Remote named profiles also require

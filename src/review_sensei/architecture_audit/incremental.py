@@ -16,6 +16,8 @@ from .git import git
 from .inventory import Inventory
 from .planner import lens
 
+CACHE_REVISION = 5
+
 
 def save(path: Path, record: Record) -> None:
     data = canonical(record)
@@ -53,7 +55,7 @@ def identity(q: Record, route: Route) -> Record:
         schema="architecture-cache/v1",
         tool_version=version,
         analyzer=VERSION,
-        cache_revision=4,
+        cache_revision=CACHE_REVISION,
         parser=list(sys.version_info[:3]),
         lens=digest(lens()),
         project=q["project_id"],
@@ -99,6 +101,9 @@ def evidence_key(q: Record, inv: Inventory, rid: str, path: str) -> str:
                 path,
                 inv.files[path].oid if path in inv.files else None,
                 layer_state,
+                # A newly competing pinned module may be in a repository
+                # outside the declared layers. It still affects import proof.
+                {name: sorted(keys) for name, keys in inv.layer_modules.items()},
             ]
         )
     endpoint = next(

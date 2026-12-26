@@ -18,7 +18,7 @@ from ..providers.registry import (
 from ..validation import read_bounded_utf8
 from .checks import Route, replay, validate_execution
 from .contract import Record, digest, read, require, validate_request
-from .incremental import run, save
+from .incremental import CACHE_REVISION, run, save
 from .inventory import inventory
 from .planner import plan
 
@@ -308,20 +308,29 @@ def main(argv: list[str]) -> int:
                 if args.previous_receipt is not None
                 else None
             )
-            previous_config = prior["config"] if prior is not None else None
+            previous_config = prior.get("config") if prior is not None else None
+            require(
+                prior is None or isinstance(previous_config, dict),
+                "invalid prior execution configuration",
+            )
+            has_retry = bool(
+                q.get("baseline")
+                and any(
+                    rule["kind"] == "retry_amplification"
+                    for rule in q["baseline"].get("rules", [])
+                )
+            )
+            if has_retry and previous_config is not None:
+                require(
+                    previous_config.get("cache_revision") == CACHE_REVISION,
+                    "prior R6 proof revision is incompatible; regenerate the prior report",
+                )
             previous = None
             cross_snapshot_compare = False
             prev_retry_by_rule: dict[str, Record] | None = None
             if args.compare or args.verify:
                 previous = read(args.compare or args.verify)
                 if args.compare and previous.get("request_digest") != digest(q):
-                    has_retry = bool(
-                        q.get("baseline")
-                        and any(
-                            r["kind"] == "retry_amplification"
-                            for r in q["baseline"].get("rules", [])
-                        )
-                    )
                     require(
                         has_retry
                         and q["profile"] == "static-v1"
