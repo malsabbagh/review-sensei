@@ -260,6 +260,12 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
         def details(**counts):
             return lambda r: r["usage"].update(completion_tokens_details=counts)
 
+        def prompt(**counts):
+            return lambda r: r["usage"].update(prompt_tokens_details=counts)
+
+        def filters(**categories):
+            return lambda r: r["choices"][0].update(content_filter_results=categories)
+
         default_cap = ProviderSettings(name=route.backend).wire_output_tokens
         for case, edit in (
             ("complete", None),
@@ -269,6 +275,36 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
             ("streaming", lambda r: r.update(stream=True)),
             ("delta", lambda r: r["choices"][0].update(delta={})),
             ("null delta", lambda r: r["choices"][0].update(delta=None)),
+            ("unfiltered", filters(hate={"filtered": False, "severity": "safe"})),
+            (
+                "filtered",
+                filters(hate={"filtered": False}, violence={"filtered": True}),
+            ),
+            ("invalid flag", filters(hate={"filtered": "false"})),
+            (
+                "malformed filters",
+                lambda r: r["choices"][0].update(content_filter_results=True),
+            ),
+            ("blocklist", filters(custom_blocklists={"details": [{"filtered": True}]})),
+            (
+                "prompt filtered",
+                lambda r: r.update(
+                    prompt_filter_results=[
+                        {"content_filter_results": {"hate": {"filtered": True}}}
+                    ]
+                ),
+            ),
+            ("cached prompt", prompt(cached_tokens=20, text_tokens=20)),
+            (
+                "invalid prompt details",
+                lambda r: r["usage"].update(prompt_tokens_details=[]),
+            ),
+            ("cached too many", prompt(cached_tokens=21)),
+            ("negative audio", prompt(audio_tokens=-1)),
+            ("boolean write", prompt(cache_write_tokens=True)),
+            ("text too many", prompt(text_tokens=21)),
+            ("invalid image", prompt(image_tokens="1")),
+            ("modality total", prompt(text_tokens=20, image_tokens=1)),
             ("non-JSON NaN", lambda r: r.update(extra={"ignored": float("nan")})),
             ("non-JSON infinity", lambda r: r.update(extra=[float("inf")])),
             ("non-JSON negative infinity", lambda r: r.update(extra=-float("inf"))),
@@ -388,6 +424,8 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                 if case in {
                     "complete",
                     "completion object",
+                    "unfiltered",
+                    "cached prompt",
                     "no calls",
                     "higher cap",
                     "provider default",

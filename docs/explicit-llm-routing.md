@@ -182,7 +182,10 @@ Both hosted Chat selectors require HTTP 200, a complete body, an explicit
 exactly, and integer `prompt_tokens`, `completion_tokens` and `total_tokens`
 that add up. An explicit `object` must be `chat.completion`. A streaming
 response or a choice with `delta` cannot supply a review, even if a full
-message is also present. Generated text requires a positive completion count within the
+message is also present. A filtering flag on the prompt or completion
+stops approval even when the finish reason is `stop`. Reported input
+token counts must fit the prompt total. Cache counts can overlap text,
+image and audio counts. Generated text requires a positive completion count within the
 request's output limit. At least one completion token must remain for text
 after deducting reported reasoning, rejected prediction and audio tokens.
 Accepted prediction tokens count toward the text. The HTTP response must have

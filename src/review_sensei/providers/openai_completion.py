@@ -35,6 +35,49 @@ def _counter(value: object) -> int | None:
     )
 
 
+def _valid_prompt_details(details: object, prompt: int) -> bool:
+    if details is None:
+        return True
+    if not isinstance(details, dict):
+        return False
+    # Cache counts can overlap the input modalities. Check them independently.
+    remaining = prompt
+    for key in ("cached_tokens", "cache_write_tokens"):
+        count = _counter(details.get(key, 0))
+        if count is None or count > prompt:
+            return False
+    for key in ("audio_tokens", "image_tokens", "text_tokens"):
+        count = _counter(details.get(key, 0))
+        if count is None or count > remaining:
+            return False
+        remaining -= count
+    return True
+
+
+def _filter_blocks_review(data: dict[str, Any], choice: dict[str, Any]) -> bool:
+    # Only examine filter metadata. Never scan the assistant's review text.
+    # Gateways can nest filtered flags in per-category or blocklist details.
+    pending: list[Any] = []
+    for value, container in (
+        (choice.get("content_filter_results"), dict),
+        (data.get("content_filter_results"), dict),
+        (data.get("prompt_filter_results"), list),
+    ):
+        if value is not None:
+            if not isinstance(value, container):
+                return True
+            pending.append(value)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            if node.get("filtered", False) is not False:
+                return True
+            pending.extend(node.values())
+        elif isinstance(node, list):
+            pending.extend(node)
+    return False
+
+
 def _has_text_budget(details: dict[str, Any], completion: int) -> bool:
     # Rejected predictions are billed, but never appear in the assistant text.
     remaining = completion
@@ -142,6 +185,10 @@ class ChatEvidence:
             or usage.completion_tokens is None
             or usage.completion_tokens == 0
             or usage.total_tokens != usage.prompt_tokens + usage.completion_tokens
+            or not isinstance(raw, dict)
+            or not _valid_prompt_details(
+                raw.get("prompt_tokens_details"), usage.prompt_tokens
+            )
             or (details is not None and not isinstance(details, dict))
             or (
                 isinstance(details, dict)
@@ -244,6 +291,7 @@ class ChatEvidence:
             or incomplete
             or choice.get("status", "completed") != "completed"
             or choice.get("error") is not None
+            or _filter_blocks_review(data, choice)
             or has_calls
             or (
                 isinstance(message, dict)

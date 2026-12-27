@@ -166,6 +166,11 @@ class ObservedEnvironment(dict):
             self.lookups.append(name)
         return super().__getitem__(name)
 
+    def __contains__(self, name):
+        if isinstance(name, str) and name.endswith("_KEY"):
+            self.lookups.append(name)
+        return super().__contains__(name)
+
     def get(self, name, default=None):
         try:
             return self[name]
@@ -231,13 +236,15 @@ class HostedChatRouteTest(unittest.TestCase):
         ):
             with self.subTest(selector=selector, host=host):
                 self.environment.lookups.clear()
+                planning = ObservedEnvironment(**_planning_environment())
                 planned = bind_routes(
                     parse_configuration_text(policy),
-                    environ=_planning_environment(),
+                    environ=planning,
                     stages=(),
                 )
-                self.assertEqual(self.environment.lookups, [])
                 digest = workflow_plan_digest(planned)
+                self.assertEqual(planning.lookups, [])
+                self.assertEqual(self.environment.lookups, [])
                 identities.add(digest)
                 plan, settings = self.resolve(policy, expected_plan_sha=digest)
                 self.assertEqual(self.environment.lookups, [key])
