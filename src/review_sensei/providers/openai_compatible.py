@@ -15,8 +15,9 @@ import re
 import ssl
 import stat
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
+from email.message import Message
 from http.client import HTTPException, HTTPResponse
 from pathlib import Path
 from typing import Any
@@ -147,25 +148,52 @@ def _verified_error_head(error: HTTPError) -> bool:
     return length is None or bool(re.fullmatch(r"[ \t]*[0-9]+[ \t]*", length))
 
 
-def _read_hosted_body(response: HTTPResponse, maximum: int) -> bytearray:
+def _framing_header(response: Any, name: str) -> str | None:
+    """Accept a local reader without headers, but never ambiguous framing."""
+    headers = getattr(response, "headers", None)
+    if isinstance(headers, (Message, Mapping)):
+        values = [
+            value
+            for key, value in headers.items()
+            if isinstance(key, str) and key.lower() == name.lower()
+        ]
+        if not values:
+            return None
+        if len(values) != 1 or not isinstance(values[0], str):
+            raise ProviderError("Chat response has ambiguous framing")
+        return values[0]
+    getheader = getattr(response, "getheader", None)
+    value = getheader(name) if callable(getheader) else None
+    if value is not None and not isinstance(value, str):
+        raise ProviderError("Chat response has invalid framing")
+    return value
+
+
+def _read_chat_body(response: Any, maximum: int, *, hosted: bool) -> bytearray:
     """A valid JSON prefix is insufficient without a complete HTTP message."""
-    if response.headers.defects:
-        raise ProviderError("Hosted Chat response has malformed headers")
-    declared = response.getheader("Content-Length")
-    transfer = response.getheader("Transfer-Encoding")
+    if isinstance(response, HTTPResponse) and response.headers.defects:
+        raise ProviderError("Chat response has malformed headers")
+    declared = _framing_header(response, "Content-Length")
+    transfer = _framing_header(response, "Transfer-Encoding")
     label = "OpenAI-compatible response"
     if transfer is not None:
-        if not _valid_chunked_head(response, transfer, declared):
-            raise ProviderError("Hosted Chat response has ambiguous framing")
+        if not isinstance(response, HTTPResponse) or not _valid_chunked_head(
+            response, transfer, declared
+        ):
+            raise ProviderError("Chat response has ambiguous framing")
         return _read_chunked_body(response, maximum)
-    # Connection close alone cannot distinguish success from a dropped reply.
-    # getheader joins duplicate values with commas, so reject non-decimal text.
+    # Only local readers can omit framing. Check any explicit length against
+    # the bytes received, even if a sized read silently stopped at EOF.
+    if declared is None and not hosted:
+        return read_bounded_body(response, maximum, label=label)
     length = (declared or "").strip(" \t")
     if not length.isascii() or not length.isdecimal():
-        raise ProviderError("Hosted Chat response needs one declared length")
+        raise ProviderError("Chat response needs one declared length")
     body = read_bounded_body(response, maximum, label=label)
-    if response.length or (length.lstrip("0") or "0") != str(len(body)):
-        raise ProviderError("Hosted Chat response length does not match its body")
+    if (isinstance(response, HTTPResponse) and response.length) or (
+        length.lstrip("0") or "0"
+    ) != str(len(body)):
+        raise ProviderError("Chat response length does not match its body")
     return body
 
 
@@ -619,18 +647,17 @@ class OpenAICompatibleProvider:
                         raise ProviderError(
                             "OpenAI-compatible response has an unexpected HTTP status"
                         )
-                    if self._require_completion_metadata:
-                        if not has_request_deadline(response):
-                            raise ProviderError(
-                                "Hosted Chat response lacks a deadline-bound HTTP reader"
-                            )
-                        body = _read_hosted_body(response, request.max_response_bytes)
-                    else:
-                        body = read_bounded_body(
-                            response,
-                            request.max_response_bytes,
-                            label="OpenAI-compatible response",
+                    if self._require_completion_metadata and not has_request_deadline(
+                        response
+                    ):
+                        raise ProviderError(
+                            "Hosted Chat response lacks a deadline-bound HTTP reader"
                         )
+                    body = _read_chat_body(
+                        response,
+                        request.max_response_bytes,
+                        hosted=self._require_completion_metadata,
+                    )
         except ProviderError:
             raise
         except HTTPError as exc:

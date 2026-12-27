@@ -1,9 +1,10 @@
+import io
 import json
 import os
 import ssl
 import tempfile
 import unittest
-from http.client import RemoteDisconnected
+from http.client import HTTPResponse, RemoteDisconnected
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 
@@ -72,6 +73,8 @@ class ChatCompletionEvidenceTest(unittest.TestCase):
             self.sent.append(request.full_url)
             if isinstance(reply, Exception):
                 raise reply
+            if isinstance(reply, (HTTPResponse, _Response)):
+                return reply
             body = reply if isinstance(reply, bytes) else json.dumps(reply).encode()
             if status is None:
                 return _Response(body)
@@ -107,6 +110,72 @@ class ChatCompletionEvidenceTest(unittest.TestCase):
         self.assertNotIn("No actionable findings", str(logs.output))
         [record] = logs.records
         return json.loads(record.getMessage().split("provider_diagnostic ", 1)[1])
+
+    def test_local_declared_framing_must_cover_the_entire_review(self):
+        body = json.dumps({"choices": [{"message": {"content": self.clean}}]}).encode()
+        exact = f"Content-Length: {len(body)}\r\n".encode()
+        chunked = b"Transfer-Encoding: chunked\r\n"
+        chunks = f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n\r\n"
+        for headers, wire, complete in (
+            (b"", body, True),
+            (exact, body, True),
+            (chunked, chunks, True),
+            (f"Content-Length: {len(body) + 1}\r\n".encode(), body, False),
+            (b"Content-Length: -1\r\n", body, False),
+            (exact + exact, body, False),
+            (exact + chunked, chunks, False),
+            (chunked, chunks[:-2], False),
+        ):
+            for selector in (True, False):
+                with self.subTest(
+                    headers=headers, selector=selector, complete=complete
+                ):
+                    sock = Mock()
+                    sock.makefile.return_value = io.BytesIO(
+                        b"HTTP/1.1 200 OK\r\n" + headers + b"\r\n" + wire
+                    )
+                    response = HTTPResponse(sock, method="POST")
+                    response.begin()
+                    if complete:
+                        self.assertEqual(
+                            self.dispatch(response, first_party_only=selector).text,
+                            self.clean,
+                        )
+                    else:
+                        self.assertEqual(
+                            self.failure(response, first_party_only=selector)[
+                                "category"
+                            ],
+                            "response_read",
+                        )
+                    self.assertTrue(response.isclosed())
+
+    def test_injected_local_readers_cannot_hide_a_declared_short_body(self):
+        body = json.dumps({"choices": [{"message": {"content": self.clean}}]}).encode()
+        size = str(len(body))
+
+        class WithHeaders(_Response):
+            def __init__(self, headers):
+                super().__init__(body)
+                self.headers = headers
+
+        class WithGetHeader(_Response):
+            def __init__(self, length):
+                super().__init__(body)
+                self.length = length
+
+            def getheader(self, name):
+                return self.length if name == "Content-Length" else None
+
+        for reply in (WithHeaders({"CONTENT-LENGTH": size}), WithGetHeader(size)):
+            self.assertEqual(self.dispatch(reply).text, self.clean)
+        for reply in (
+            WithHeaders({"content-length": str(len(body) + 1)}),
+            WithHeaders({"Content-Length": size, "content-length": size}),
+            WithGetHeader(len(body)),
+            WithGetHeader(str(len(body) + 1)),
+        ):
+            self.assertEqual(self.failure(reply)["category"], "response_read")
 
     def test_local_complete_text_cannot_turn_partial_http_into_a_review(self):
         reply = {"choices": [{"index": 0, "message": {"content": self.clean}}]}

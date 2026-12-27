@@ -185,6 +185,9 @@ A server error cannot prove that generation never started.
 Both Chat selectors expect one choice. If supplied, its `index` must be
 the integer zero. A local opener may omit HTTP status. An explicit status
 must be 200 even when a partial response contains parseable review text.
+Local readers may omit framing metadata. If they supply a `Content-Length`,
+it must match the bytes received. Chunked HTTP requires a complete final
+chunk and trailer terminator. Mixed or duplicate framing stops the review.
 Both hosted Chat selectors require HTTP 200, a complete body, an explicit
 `assistant` message, `finish_reason: stop`, a model matching the requested identifier
 exactly, and positive integer `prompt_tokens`, `completion_tokens` and `total_tokens`
