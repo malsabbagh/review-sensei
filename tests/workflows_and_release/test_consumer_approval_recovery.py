@@ -186,6 +186,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.base_file = self.file
         self.review = "pulls/7/reviews?per_page=100"
         self.later = None
+        self.other_publications = []
         self.env = {
             "GITHUB_REPOSITORY": SLUG,
             "GITHUB_REPOSITORY_ID": str(RID),
@@ -310,7 +311,11 @@ class ConsumerApprovalTest(unittest.TestCase):
             f"contents/{CALLER}?ref={HEAD}": self.file,
             f"contents/{CALLER}?ref={BASE}": self.base_file,
             f"commits/{HEAD}/check-runs?app_id=4619866&check_name=ReviewSensei&filter=all&per_page=100": self.checks,
-            self.review: [[self.approval], [self.later] if self.later else []],
+            self.review: [
+                [self.approval],
+                [self.later] if self.later else [],
+                self.other_publications,
+            ],
             "pulls/7": self.live,
         }[path]
 
@@ -746,7 +751,9 @@ class ConsumerApprovalTest(unittest.TestCase):
 
     def test_log_deadline_kills_and_reaps_stalled_partial_downloads(self):
         self.provider_failure()
-        # The short fallback sleep bounds the test even if the watchdog breaks.
+        # The child stalls until stdin closes, with a bounded fallback. Simulate
+        # an interval timer firing while the monotonic clock is still one tick
+        # short of the nominal deadline, as can happen on a Windows runner.
         for job in (self.rescan_jobs["jobs"][1], self.job):
             with (
                 self.subTest(conclusion=job["conclusion"]),
@@ -756,8 +763,10 @@ class ConsumerApprovalTest(unittest.TestCase):
                         "-I",
                         "-B",
                         "-c",
-                        "import sys,time; sys.stdout.buffer.write(b'!partial'); sys.stdout.flush(); time.sleep(2)",
+                        "import sys,threading,os; threading.Timer(5, os._exit, (2,)).start(); "
+                        "sys.stdout.buffer.write(b'!partial'); sys.stdout.flush(); sys.stdin.buffer.read(1)",
                     ],
+                    stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                 ) as child,
@@ -766,9 +775,11 @@ class ConsumerApprovalTest(unittest.TestCase):
                     self.assertEqual(child.stdout.read(1), b"!")
                     with (
                         patch.object(policy, "LOG_TIMEOUT", 0.1),
+                        patch.object(policy, "time") as clock,
                         patch.object(subprocess, "Popen", return_value=child),
                         self.assertRaisesRegex(policy.Ineligible, "timed out"),
                     ):
+                        clock.monotonic.return_value = 42.0
                         self.read_outcome(SLUG, job)
                     self.assertIsNotNone(child.returncode)
                     self.assertNotEqual(child.returncode, 0)
@@ -1006,6 +1017,78 @@ class ConsumerApprovalTest(unittest.TestCase):
                 policy.Ineligible, "No unique successful rescan"
             ):
                 self.probe(verify=verify)
+
+    def test_same_revision_requires_a_distinct_prior_nonapproving_publication(self):
+        self.provider_failure()
+        other = dict(self.rescan, id=45)
+        self.rescans = {"total_count": 2, "workflow_runs": [other, self.rescan]}
+        self.rescan_outcome.update(generation=3, lease_epoch=3)
+        self.save_rescan()
+        scope = dict(policy.attestation(RID, 7, HEAD, BASE, 45), event=other["event"])
+        prior = self.other_result
+        del prior["consumer_rescan_binding"], prior["approval_review_id"]
+        prior.update(
+            consumer_command_scope=scope,
+            check_conclusion="neutral",
+            github_effect_id=92,
+            receipt_record_id="receipt:prior",
+        )
+        publication = dict(
+            self.approval_effect, id=92, submitted_at="2026-12-15T00:03:15Z"
+        )
+        self.other_publications = [publication]
+        # The same head legitimately reuses check 71, even when the two
+        # publications land in one second or arrive in reverse list order.
+        for check, verdict, state in (
+            ("neutral", 0, "COMMENTED"),
+            ("success", 0, "COMMENTED"),
+            ("failure", 1, "CHANGES_REQUESTED"),
+        ):
+            with (
+                self.subTest(check=check),
+                patch.dict(
+                    prior, check_conclusion=check, published_review_verdict=verdict
+                ),
+                patch.dict(publication, state=state),
+            ):
+                self.rescans["workflow_runs"].reverse()
+                self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
+                self.assertEqual(self.probe(verify=True), "approved")
+        with (
+            patch.dict(publication, submitted_at=self.approval["submitted_at"]),
+            patch.dict(
+                self.approval_effect, submitted_at=self.approval["submitted_at"]
+            ),
+        ):
+            self.assertEqual(self.probe(verify=True), "approved")
+        for obj, changes in (
+            (scope, {"run_id": 41}),
+            (scope, {"base": TAG}),
+            (prior, {"check_run_id": 72}),
+            (prior, {"approval_review_id": None}),
+            (prior, {"approval_review_id": 83}),
+            (prior, {"slot_key": "wrong"}),
+            (prior, {"consumer_rescan_binding": None}),
+            (prior, {"github_effect_id": 82}),
+            (prior, {"github_effect_id": 83}),
+            (prior, {"receipt_record_id": "receipt:2"}),
+            (prior, {"generation": 3}),
+            (prior, {"lease_epoch": 4}),
+            (prior, {"lease_released": False}),
+            (prior, {"diagnostic": "unknown"}),
+            (publication, {"id": 99}),
+            (publication, {"state": "CHANGES_REQUESTED"}),
+            (publication, {"submitted_at": TIME}),
+            (publication, {"submitted_at": "2026-12-15T00:03:59Z"}),
+            (self.rescans, {"workflow_runs": [other], "total_count": 1}),
+        ):
+            for verify in (False, True):
+                with (
+                    self.subTest(changes=changes, verify=verify),
+                    patch.dict(obj, changes),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=verify)
 
     def test_command_scope_excludes_only_a_distinct_settled_publication(self):
         self.provider_failure()
@@ -1768,6 +1851,24 @@ class ConsumerApprovalTest(unittest.TestCase):
         expected_scope = dict(
             policy.attestation(RID, 7, HEAD, BASE, 41), event="issue_comment"
         )
+        blocking = replace(
+            success,
+            approval_review_id=None,
+            published_review_verdict=1,
+            check_conclusion="failure",
+        )
+        with patch.object(runner, "run_v6_pilot", return_value=blocking):
+            rc, published = self.cli("pull_request", review, attempt=1)
+        self.assertEqual(rc, 0)
+        self.assertIsNone(published["diagnostic"])
+        self.assertEqual(published["published_review_verdict"], 1)
+        self.assertEqual(published["check_conclusion"], "failure")
+        with patch.dict(self.original, conclusion="success"):
+            self.assertEqual(self.probe(verify=True), "review")
+        # A reported failure paired with this zero-exit payload is contradictory.
+        with patch.object(self, "log_bytes", terminal(published)):
+            with self.assertRaises(policy.Ineligible):
+                self.probe(verify=True)
         ordinary_review = replace(
             rescan, full_rescan=False, command_body="@reviewsensei review"
         )

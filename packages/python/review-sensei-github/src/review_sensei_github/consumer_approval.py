@@ -294,6 +294,7 @@ class Approval(NamedTuple):
     submitted_at: datetime
     check_id: int | None
     publications: dict[int, datetime]
+    change_requests: dict[int, datetime]
 
 
 class Rescan(NamedTuple):
@@ -376,6 +377,11 @@ def current_approval(target, job, *, ctx):
             number(r["id"]): timestamp(r["submitted_at"])
             for r in app_reviews
             if r["state"] == "COMMENTED"
+        },
+        {
+            number(r["id"]): timestamp(r["submitted_at"])
+            for r in app_reviews
+            if r["state"] == "CHANGES_REQUESTED"
         },
     )
 
@@ -501,7 +507,15 @@ def read_job_outcome(repository, job):
         # A timeout on wait() alone cannot wake a blocked read or readline.
         # Closing the writer on expiry works for both Unix and Windows pipes.
         deadline = time.monotonic() + LOG_TIMEOUT
-        watchdog = threading.Timer(LOG_TIMEOUT, process.kill)
+        expired = threading.Event()
+
+        def expire():
+            # A pipe closed by the watchdog is never an ordinary EOF, even
+            # if the timer and the monotonic deadline differ by a clock tick.
+            expired.set()
+            process.kill()
+
+        watchdog = threading.Timer(LOG_TIMEOUT, expire)
         try:
             watchdog.start()
             assert process.stdout is not None
@@ -515,7 +529,8 @@ def read_job_outcome(repository, job):
             require(code == 0, "Original job diagnostic could not be read.")
         except (Ineligible, OSError, subprocess.TimeoutExpired) as error:
             if (
-                isinstance(error, subprocess.TimeoutExpired)
+                expired.is_set()
+                or isinstance(error, subprocess.TimeoutExpired)
                 or time.monotonic() >= deadline
             ):
                 raise Ineligible("Job diagnostic timed out.") from None
@@ -527,7 +542,10 @@ def read_job_outcome(repository, job):
             if process.poll() is None:
                 process.kill()
                 process.wait()
-        require(time.monotonic() < deadline, "Job diagnostic timed out.")
+        require(
+            not expired.is_set() and time.monotonic() < deadline,
+            "Job diagnostic timed out.",
+        )
         return result
 
 
@@ -930,10 +948,57 @@ def excluded_command(result, expected, original, approval):
         and settled_publication(result)
         and result["check_run_id"] != approval.check_id
         and all(
-            value != approval.review_id and value not in approval.publications
+            value != approval.review_id
+            and value not in approval.publications
+            and value not in approval.change_requests
             for value in (result.get("approval_review_id"), result["github_effect_id"])
         )
     )
+
+
+def prior_publication_time(result, step, original, approval):
+    """Only a settled, independently visible nonapproval can share the check."""
+    require(
+        settled_publication(result)
+        and "approval_review_id" not in result
+        and result.get("slot_key") == original["slot_key"]
+        and result["check_run_id"] == approval.check_id,
+        "Unconfirmed same-revision command.",
+    )
+    records = (
+        approval.change_requests
+        if result["published_review_verdict"] == 1
+        else approval.publications
+    )
+    published = records.get(result["github_effect_id"])
+    require(
+        published is not None
+        and timestamp(step["started_at"])
+        <= published
+        <= timestamp(step["completed_at"]),
+        "Missing or conflicting prior App publication.",
+    )
+    return published
+
+
+def verify_prior_publications(prior, matched, approval):
+    """The same App check can be updated more than once in a single second."""
+    if not prior:
+        return
+    ordered = sorted(prior, key=lambda item: item[0]["generation"])
+    ordered.append((matched, approval.publications[matched["github_effect_id"]]))
+    for key in ("receipt_record_id", "github_effect_id"):
+        require(
+            len({result[key] for result, _ in ordered}) == len(ordered),
+            "Reused same-revision publication.",
+        )
+    for (earlier, first), (later, last) in zip(ordered, ordered[1:]):
+        require(
+            earlier["generation"] < later["generation"]
+            and earlier["lease_epoch"] < later["lease_epoch"]
+            and first <= last,
+            "Conflicting same-revision publication order.",
+        )
 
 
 def completed_rescan(ctx, target, job, original, approval):
@@ -1002,12 +1067,29 @@ def completed_rescan(ctx, target, job, original, approval):
         )
 
     matches = []
+    prior = []
     for run, rescan, step in candidates:
         run_id = number(run["id"])
         confirm_workflow(run, head, base, ctx=ctx)
         expected = rescan_binding(ctx, target, job, run_id, run["event"])
         result = read_job_outcome(ctx.repository, rescan)
         if excluded_command(result, expected, original, approval):
+            continue
+        if "consumer_rescan_binding" not in result:
+            # Recheck the full scope. A conflicting command for a different
+            # target also falls through excluded_command and must fail closed.
+            scope = {
+                k: v
+                for k, v in expected.items()
+                if k not in ("original_run", "original_job")
+            }
+            require(
+                exact_binding(result.get("consumer_command_scope"), scope),
+                "Unconfirmed same-revision scope.",
+            )
+            prior.append(
+                (result, prior_publication_time(result, step, original, approval))
+            )
             continue
         require(
             exact_binding(result.get("consumer_rescan_binding"), expected),
@@ -1021,9 +1103,11 @@ def completed_rescan(ctx, target, job, original, approval):
             <= timestamp(step["completed_at"]),
             "App publications fall outside the confirmed rescan step.",
         )
-        matches.append(run_id)
+        matches.append((run_id, result))
     require(len(matches) == 1, "No unique successful rescan for this approval.")
-    return matches[0]
+    run_id, matched = matches[0]
+    verify_prior_publications(prior, matched, approval)
+    return run_id
 
 
 def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
@@ -1144,6 +1228,8 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
             "Unconfirmed original provider hold.",
         )
     elif not deferred(result):
+        # Both completed verdicts (including requested changes) exit zero
+        # in the signed CLI. A failed step still needs its own diagnostic.
         require(
             bool(result.get("diagnostic"))
             and result["diagnostic"] != "v6_published_verdict_unverified",

@@ -746,7 +746,11 @@ own Actions job is not replayed. A missing PR base holds before review.
   a different commit of the same PR. The check and review IDs must be
   distinct from the current approval. Only a different PR, such as a
   stacked PR targeting its parent branch, can supply its own base for
-  exclusion.
+  exclusion. Two commands on the same revision may share the App check.
+  An earlier command can be excluded only when its signed receipt shows
+  no approval, a distinct live comment or change request in its review
+  step, and an earlier generation and lease epoch than the approving rescan.
+  An earlier command can never supply the approval.
   A pre-publication policy skip or a read-only analysis can also rule
   out a command. A pause or uncertain write cannot.
   The matching rescan still needs the exact PR head, original base,
