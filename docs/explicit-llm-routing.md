@@ -248,11 +248,13 @@ review-sensei config show --explain --max-output-tokens 8192 --max-retries 0
 The other flags are `--context-output-reserve-tokens`, `--timeout-seconds`
 and `--max-calls`. Check `wire_output_tokens`, the source labels, effective
 calls, transport retries, output corrections, deadline and byte allowances.
-With no configured allowance, ordinary OpenAI-compatible, Gemini, OpenRouter
-and Ollama requests omit the output token field. The provider chooses its own
-limit, which can increase cost relative to the previous 2,048-token default.
-Set `max_output_tokens: 2048` explicitly to keep that ceiling. Use
-`provider_default` to clear an inherited integer on a supporting route.
+Ordinary OpenAI-compatible, Gemini and OpenRouter routes request 32,768
+output tokens by default. The [packaged generation policy](../src/review_sensei/schemas/review-provider-profiles-v1.json)
+lists the affected backends and the value shown by `config show --explain`.
+Ordinary Ollama routes leave the field unset. A larger allowance can increase
+cost and does not establish model capacity. Set `max_output_tokens: 2048`
+explicitly to keep the previous ceiling or use `provider_default` to omit
+the field on a supporting adapter. Explicit integers can exceed 32,768.
 Named profiles keep their declared limits. A route that requires a numeric
 ceiling rejects an omitted limit before transport.
 

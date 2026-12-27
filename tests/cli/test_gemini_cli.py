@@ -217,7 +217,7 @@ class GeminiCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
         self.assertEqual(
             review["generationConfig"]["responseMimeType"], "application/json"
         )
-        self.assertLessEqual(review["generationConfig"]["maxOutputTokens"], 2048)
+        self.assertEqual(review["generationConfig"]["maxOutputTokens"], 32768)
         self.assertIn("+count = step", review["contents"][0]["parts"][0]["text"])
         _, decision, timeout = self.calls[1]
         self.assertGreater(timeout, 0)
@@ -519,8 +519,8 @@ class GeminiCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 def review(payload):
                     if len(self.calls) == 1:
                         return generation(FINDING)
-                    self.assertLessEqual(
-                        payload["generationConfig"]["maxOutputTokens"], 1024
+                    self.assertEqual(
+                        payload["generationConfig"]["maxOutputTokens"], 32768
                     )
                     return witnessed_review(payload, valid=valid)
 

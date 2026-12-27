@@ -14,7 +14,7 @@ from review_sensei.stage_limits import StageLimits
 from review_sensei.validation import ReviewLimits
 
 
-def test_default_hosted_primary_omits_wire_cap_and_preserves_explicit_caps(monkeypatch):
+def test_hosted_primary_uses_packaged_default_and_preserves_explicit_caps(monkeypatch):
     import os
 
     from review_sensei_github.v6_fresh_analysis import v6_provider_settings
@@ -39,10 +39,10 @@ inference:
     )
     request = ProviderRequest("synthetic", max_response_bytes=4096)
     for configured, expected in (
-        (None, None),
+        (None, 32768),
         ("provider_default", None),
         ("2048", 2048),
-        ("32768", 32768),
+        ("65536", 65536),
     ):
         if configured is not None:
             monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_MAX_OUTPUT_TOKENS", configured)

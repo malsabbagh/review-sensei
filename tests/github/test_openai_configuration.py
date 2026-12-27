@@ -107,7 +107,7 @@ class OpenAIConfigurationTests(IsolatedWorkingDirectoryMixin, unittest.TestCase)
     def write_config(self, text=None):
         Path(".reviewsensei.yml").write_text(text or configuration(), encoding="utf-8")
 
-    def assert_wire(self, endpoint, model="configured-model"):
+    def assert_wire(self, endpoint, model="configured-model", *, output_tokens=32768):
         self.assertTrue(self.requests)
         for request, timeout, context in self.requests:
             payload = json.loads(request.data)
@@ -125,7 +125,7 @@ class OpenAIConfigurationTests(IsolatedWorkingDirectoryMixin, unittest.TestCase)
                 if endpoint == "https://api.openai.com/v1"
                 else "max_tokens"
             )
-            self.assertGreater(payload[token_cap], 0)
+            self.assertEqual(payload[token_cap], output_tokens)
             self.assertEqual(payload["response_format"], {"type": "json_object"})
             self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
             self.assertTrue(context.check_hostname)
@@ -272,7 +272,7 @@ class OpenAIConfigurationTests(IsolatedWorkingDirectoryMixin, unittest.TestCase)
             ["--profile", "fast-triage", "--model", "gpt-4o-mini"]
         )
         self.assertEqual(status, 0, error)
-        self.assert_wire("https://api.openai.com/v1", "gpt-4o-mini")
+        self.assert_wire("https://api.openai.com/v1", "gpt-4o-mini", output_tokens=2048)
         self.assertFalse(self.adapters[0].allow_custom_endpoint)
         self.requests.clear()
         for options in (["--base-url", GATEWAY], ["--allow-custom-endpoint"]):

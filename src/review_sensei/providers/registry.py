@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ..errors import ProviderError
-from ..stage_limits import StageLimits
+from ..stage_limits import GENERATION_POLICY, StageLimits
 from .base import ReviewProvider, validate_provider_contract
 from .fixture import FixtureProvider
 from .gemini import GEMINI_BASE_URL, GeminiProvider
@@ -81,7 +81,9 @@ class ProviderSettings:
     def wire_output_tokens(self) -> int | None:
         if self.max_output_tokens is not None or self.profile is not None:
             return self.max_output_tokens
-        return self.stage_limits.wire_output_tokens
+        if self.stage_limits.max_output_tokens is not None:
+            return self.stage_limits.wire_output_tokens
+        return GENERATION_POLICY.output_default(self.name.strip().lower())
 
     @classmethod
     def for_profile(

@@ -144,10 +144,17 @@ def resolve_limits(
     layers: tuple[RouteLayer, ...], *, backend: str, default_timeout: float | None
 ) -> StageLimits:
     """Independent fields inherit separately, including across provider changes."""
+    output = GENERATION_POLICY.output_default(backend)
     defaults = StageLimits(
+        max_output_tokens=output,
         timeout_seconds=default_timeout,
         sources=(
-            ("max_output_tokens", "packaged provider default"),
+            (
+                "max_output_tokens",
+                "packaged generation_policy.default_output_tokens"
+                if output is not None
+                else "packaged provider default",
+            ),
             ("timeout_seconds", "packaged transport timeout"),
         ),
     )

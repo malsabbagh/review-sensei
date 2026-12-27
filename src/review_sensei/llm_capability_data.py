@@ -52,9 +52,17 @@ def _read_document(name: str, schema: str) -> Mapping[str, Any]:
 @dataclass(frozen=True)
 class GenerationPolicy:
     optional_output_field: frozenset[str]
+    bounded_by_default: frozenset[str]
+    default_output_tokens: int
     assessment_planning_tokens: int
     assessment_framing_tokens: int
     assessment_tokens_per_finding: int
+
+    def output_default(self, backend: str) -> int | None:
+        """Return the packaged wire request, independent of model capacity."""
+        return (
+            self.default_output_tokens if backend in self.bounded_by_default else None
+        )
 
 
 def packaged_generation_policy() -> GenerationPolicy:
@@ -64,7 +72,7 @@ def packaged_generation_policy() -> GenerationPolicy:
         raise _invalid()
     fields = dict(row)
     for name, value in row.items():
-        if name == "optional_output_field":
+        if name in {"optional_output_field", "bounded_by_default"}:
             if not isinstance(value, list) or not all(
                 type(item) is str and item for item in value
             ):

@@ -49,21 +49,22 @@ def test_wire_allowance_and_explicit_provider_default(name, model, key):
     )
     direct = type(adapter)(model=model, api_key=settings.api_key, **kwargs)
     ordinary = direct.encode_request(request)
-    assert ordinary.output_tokens is None
-    assert key not in json.dumps(json.loads(ordinary.body))
+    default = None if name == "ollama" else 32768
+    assert ordinary.output_tokens == default
+    assert (key in json.dumps(json.loads(ordinary.body))) == (default is not None)
     for requested, expected in ((None, 32768), (20000, 20000), (46000, 32768)):
         encoded = adapter.encode_request(replace(request, max_output_tokens=requested))
         payload = json.loads(encoded.body)
         fields = payload.get("generationConfig", payload.get("options", payload))
         assert encoded.output_tokens == fields[key] == expected
-    for base in (
-        settings,
-        settings.with_limits(StageLimits(max_output_tokens="provider_default")),
+    for base, expected in (
+        (settings, default),
+        (settings.with_limits(StageLimits(max_output_tokens="provider_default")), None),
     ):
         native = registry.create(base)
         encoded = native.encode_request(request)
-        assert encoded.output_tokens is None
-        assert key not in json.dumps(json.loads(encoded.body))
+        assert encoded.output_tokens == expected
+        assert (key in json.dumps(json.loads(encoded.body))) == (expected is not None)
         bounded = native.encode_request(replace(request, max_output_tokens=8192))
         assert bounded.output_tokens == 8192
         assert request.max_response_bytes == 100
@@ -130,8 +131,11 @@ def test_omitted_and_invalid_overrides_do_not_turn_into_free_calls(
     monkeypatch.chdir(tmp_path)
     env = {"SENSEI_PROVIDER": "openai-compatible", "SENSEI_MODEL": "synthetic"}
     route = resolve_inference(environ=env)
-    assert route.limits.max_output_tokens is None
-    assert route.limits.source("max_output_tokens") == "packaged provider default"
+    assert route.limits.max_output_tokens == 32768
+    assert (
+        route.limits.source("max_output_tokens")
+        == "packaged generation_policy.default_output_tokens"
+    )
     for key, value in (
         ("MAX_RETRIES", "-1"),
         ("MAX_CALLS", "0"),
@@ -153,6 +157,7 @@ def test_required_output_field_needs_an_explicit_integer(monkeypatch, tmp_path):
         replace(
             policy,
             optional_output_field=policy.optional_output_field - {"openai-compatible"},
+            bounded_by_default=policy.bounded_by_default - {"openai-compatible"},
         ),
     )
     env = {"SENSEI_PROVIDER": "openai-compatible", "SENSEI_MODEL": "synthetic"}
@@ -288,9 +293,12 @@ def test_shared_allowance_is_independent_for_registered_stages_on_the_same_route
     assert mapping["first"].model == mapping["second"].model == primary.model
 
 
-@pytest.mark.parametrize("allowance", [None, 2048, 33000])
+@pytest.mark.parametrize(
+    "allowance,expected",
+    [(None, 32768), ("provider_default", None), (2048, 2048), (33000, 33000)],
+)
 def test_cli_stage_budget_only_override_freezes_exact_wire_and_effective_preview(
-    tmp_path, monkeypatch, capsys, allowance
+    tmp_path, monkeypatch, capsys, allowance, expected
 ):
     from functools import partial
     from io import BytesIO
@@ -327,7 +335,7 @@ def test_cli_stage_budget_only_override_freezes_exact_wire_and_effective_preview
     argv = ["--stages-dir", str(stages)]
     assert cli.main(["config", "show", "--explain", *argv]) == 0
     preview = capsys.readouterr().out.split('discovery "Inspect":')[1]
-    assert f"wire_output_tokens: {allowance or 'omitted'}" in preview
+    assert f"wire_output_tokens: {expected or 'omitted'}" in preview
     assert "effective_max_calls: 8" in preview
     if allowance is not None:
         assert "SENSEI_REVIEW_PRIMARY_API_CHECK_MAX_OUTPUT_TOKENS" in preview
@@ -360,8 +368,8 @@ def test_cli_stage_budget_only_override_freezes_exact_wire_and_effective_preview
     [(wire, timeout)] = calls
     assert wire["model"] == "synthetic"
     assert "max_tokens" not in wire
-    assert ("max_completion_tokens" in wire) == (allowance is not None)
-    assert wire.get("max_completion_tokens") == allowance
+    assert ("max_completion_tokens" in wire) == (expected is not None)
+    assert wire.get("max_completion_tokens") == expected
     assert timeout == 13
 
 
