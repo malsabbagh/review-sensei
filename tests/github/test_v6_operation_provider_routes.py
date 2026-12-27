@@ -625,7 +625,7 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                     self.assertEqual(outcome["check_conclusion"], "success")
                 else:
                     self.assertNotEqual(rc, 0, outcome)
-                    self.assertNotIn("APPROVED", states)
+                    self.assertEqual(states, [], case)
                     self.assertEqual(check["conclusion"], "action_required")
                     self.assertEqual(outcome["model_calls_started"], 1)
 

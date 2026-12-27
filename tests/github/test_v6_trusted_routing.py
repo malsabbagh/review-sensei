@@ -447,6 +447,27 @@ class HostedChatRouteTest(unittest.TestCase):
         self.assertEqual(conflict.exception.diagnostic, "llm_route_conflict")
         self.assertEqual(self.environment.lookups, [])
 
+    def test_gateway_rejects_first_party_idna_host_before_lookup(self):
+        # Ideographic full stops map to DNS label separators under IDNA.
+        host = "api\u3002openai\u3002com"
+        self.assertEqual(host.encode("idna"), b"api.openai.com")
+        for name, diagnostic in (
+            (host, "llm_route_incompatible"),
+            (host + ".", "v6_invalid_provider_endpoint"),
+        ):
+            with self.subTest(trailing_dot=name.endswith(".")):
+                policy = _GATEWAY.replace("gateway.example.invalid", name)
+                config = parse_configuration_text(policy)
+                with self.assertRaises(ReviewInputError) as preview:
+                    plan_hosted_execution(config, environ=self.environment)
+                with self.assertRaises(ReviewInputError) as workflow:
+                    self.resolve(policy)
+                self.assertEqual(preview.exception.diagnostic, diagnostic)
+                self.assertEqual(
+                    workflow.exception.diagnostic, preview.exception.diagnostic
+                )
+                self.assertEqual(self.environment.lookups, [])
+
     def test_host_preview_and_workflow_reject_unsupported_gateway_keys_before_lookup(
         self,
     ):
