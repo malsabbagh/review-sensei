@@ -180,8 +180,10 @@ Both hosted Chat selectors require HTTP 200, a complete body, an explicit
 exactly, and integer `prompt_tokens`, `completion_tokens` and `total_tokens`
 that add up. Generated text requires a positive completion count within the
 request's output limit. If the provider reports reasoning usage, at least
-one completion token must remain for the text. A truncated or ambiguously
-framed response retains its reservation and cannot approve a review.
+one completion token must remain for the text. The HTTP response must have
+one exact `Content-Length` or a complete chunked transfer, including the
+empty line after the trailers. Connection close alone cannot prove delivery.
+An incomplete response retains its reservation and cannot approve a review.
 If an alias returns a different identifier, choose a supported model that
 the service echoes exactly. A missing or inconsistent
 receipt withholds approval even when the text contains a valid empty review.

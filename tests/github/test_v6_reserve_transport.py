@@ -64,20 +64,27 @@ class ReserveTransportTests(unittest.TestCase):
             ).encode()
             # Exercise the actual sized reader. A short body can itself be a
             # complete, valid empty review even when the server promised more.
+            endings = {
+                "chunked": b"0\r\n\r\n",
+                "trailers": b"0\r\nX-Receipt: complete\r\n\r\n",
+                "short_chunk": b"",
+                "missing_blank": b"0\r\n",
+                "missing_trailer_end": b"0\r\nX-Receipt: incomplete\r\n",
+                "bare_lf": b"0\r\n\n",
+                "mixed": b"0\r\n\r\n",
+                "duplicate": b"0\r\n\r\n",
+            }
             headers = {
                 "exact": f"Content-Length: {len(body)}",
+                "close": "Connection: close",
                 "short": f"Content-Length: {len(body) + 1}",
                 "conflict": f"Content-Length: {len(body)}\r\nContent-Length: {len(body) + 1}",
                 "invalid": "Content-Length: invalid",
-                "chunked": "Transfer-Encoding: chunked",
-                "short_chunk": "Transfer-Encoding: chunked",
                 "mixed": f"Transfer-Encoding: chunked\r\nContent-Length: {len(body)}",
                 "duplicate": "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked",
-            }[framing]
-            if framing in {"chunked", "short_chunk", "mixed", "duplicate"}:
-                body = f"{len(body):x}\r\n".encode() + body + b"\r\n"
-                if framing != "short_chunk":
-                    body += b"0\r\n\r\n"
+            }.get(framing, "Transfer-Encoding: chunked")
+            if framing in endings:
+                body = f"{len(body):x}\r\n".encode() + body + b"\r\n" + endings[framing]
             sock = Mock()
             sock.makefile.return_value = io.BytesIO(
                 f"HTTP/1.1 200 OK\r\n{headers}\r\n\r\n".encode() + body
@@ -137,6 +144,11 @@ class ReserveTransportTests(unittest.TestCase):
         for framing in (
             "exact",
             "chunked",
+            "trailers",
+            "close",
+            "missing_blank",
+            "missing_trailer_end",
+            "bare_lf",
             "short",
             "conflict",
             "invalid",
@@ -147,7 +159,7 @@ class ReserveTransportTests(unittest.TestCase):
             with self.subTest(framing=framing):
                 result, usage = self._run([200], reserve=1, framing=framing)
                 self.assertEqual(usage.transport_retries, 0)
-                if framing in {"exact", "chunked"}:
+                if framing in {"exact", "chunked", "trailers"}:
                     self.assertEqual(result.status, "completed", result.diagnostic)
                     self.assertEqual(usage.output_reserved, 0)
                 else:

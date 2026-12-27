@@ -18,7 +18,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from http.client import HTTPException, HTTPResponse
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import (
@@ -63,31 +63,53 @@ DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 OPENAI_CHAT_BACKENDS = frozenset({"openai", "openai-compatible"})
 
 
-def _require_complete_body(response: HTTPResponse, size: int) -> None:
-    """Sized reads can reach EOF with a valid JSON prefix and bytes still due."""
+class _ChunkFraming:
+    """Observe framing lines while http.client owns all chunk decoding."""
+
+    def __init__(self, stream: Any) -> None:
+        self.stream = stream
+        self.terminated = False
+
+    def readline(self, limit: int = -1) -> bytes:
+        # HTTPResponse tolerates EOF and lone LF after the zero-size chunk.
+        # Only a real empty CRLF line proves that the trailers ended.
+        line = self.stream.readline(limit)
+        if not line.endswith(b"\r\n"):
+            raise ProviderError("Hosted Chat chunk framing is incomplete")
+        self.terminated = line == b"\r\n"
+        return line
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.stream, name)
+
+
+def _read_hosted_body(response: HTTPResponse, maximum: int) -> bytearray:
+    """A valid JSON prefix is insufficient without a complete HTTP message."""
     declared = response.getheader("Content-Length")
     transfer = response.getheader("Transfer-Encoding")
-    if declared is not None:
-        declared = declared.strip(" \t")
-    # getheader joins duplicate values with commas. Require one unambiguous
-    # length and compare as decimal text without parsing an untrusted integer.
-    if (
-        response.length
-        or (
+    label = "OpenAI-compatible response"
+    if transfer is not None:
+        if (
             declared is not None
-            and (
-                transfer is not None
-                or not declared.isascii()
-                or not declared.isdecimal()
-                or (declared.lstrip("0") or "0") != str(size)
-            )
-        )
-        or (
-            transfer is not None
-            and (transfer.lower() != "chunked" or not response.chunked)
-        )
-    ):
-        raise ProviderError("Hosted Chat response framing is incomplete or invalid")
+            or transfer.lower() != "chunked"
+            or not response.chunked
+        ):
+            raise ProviderError("Hosted Chat response has ambiguous framing")
+        framing = _ChunkFraming(response.fp)
+        response.fp = cast(Any, framing)
+        body = read_bounded_body(response, maximum, label=label)
+        if not framing.terminated:
+            raise ProviderError("Hosted Chat chunk termination is unconfirmed")
+        return body
+    # Connection close alone cannot distinguish success from a dropped reply.
+    # getheader joins duplicate values with commas, so reject non-decimal text.
+    length = (declared or "").strip(" \t")
+    if not length.isascii() or not length.isdecimal():
+        raise ProviderError("Hosted Chat response needs one declared length")
+    body = read_bounded_body(response, maximum, label=label)
+    if response.length or (length.lstrip("0") or "0") != str(len(body)):
+        raise ProviderError("Hosted Chat response length does not match its body")
+    return body
 
 
 def _openai_endpoint_has_userinfo(parsed: Any) -> bool:
@@ -518,15 +540,16 @@ class OpenAICompatibleProvider:
                     raise ProviderError(
                         "OpenAI-compatible response has an unexpected HTTP status"
                     )
-                body = read_bounded_body(
-                    response,
-                    request.max_response_bytes,
-                    label="OpenAI-compatible response",
-                )
                 if self._require_completion_metadata and isinstance(
                     response, HTTPResponse
                 ):
-                    _require_complete_body(response, len(body))
+                    body = _read_hosted_body(response, request.max_response_bytes)
+                else:
+                    body = read_bounded_body(
+                        response,
+                        request.max_response_bytes,
+                        label="OpenAI-compatible response",
+                    )
         except ProviderError:
             raise
         except HTTPError as exc:
