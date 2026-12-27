@@ -860,11 +860,12 @@ def excluded_command(result, expected, original, approval):
         isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head),
         "Invalid command head.",
     )
-    # The command workflow runs on the default branch. Its PR can target
-    # another branch. Only a separate signed scope may establish that fact
-    # for exclusion. The recovering PR still needs its exact original base.
+    # An older head can still be inspecting its publication when a new
+    # review starts on this PR. Only a separate signed scope can establish
+    # a different target base. The approving receipt needs the original base.
+    same_revision = (pr, head) == (expected["pr"], expected["head"])
     base = expected["base"]
-    if pr != expected["pr"] and (unpublished or "consumer_command_scope" in result):
+    if not same_revision and (unpublished or "consumer_command_scope" in result):
         base = ref.get("base")
         require(
             isinstance(base, str) and re.fullmatch(r"[0-9a-f]{40}", base),
@@ -880,7 +881,6 @@ def excluded_command(result, expected, original, approval):
         payload.pop("consumer_nonpublication_scope")
         require(
             exact_binding(ref, scope)
-            and (pr != expected["pr"] or head == expected["head"])
             and result.get("slot_key") in (None, slot)
             and confirmed_nonpublication(payload),
             "Unconfirmed nonpublishing command.",
@@ -891,7 +891,7 @@ def excluded_command(result, expected, original, approval):
             exact_binding(result["consumer_command_scope"], scope),
             "Conflicting command scope.",
         )
-    if pr == expected["pr"]:
+    if same_revision:
         return False
     if recovery:
         run, job = number(ref.get("original_run")), number(ref.get("original_job"))

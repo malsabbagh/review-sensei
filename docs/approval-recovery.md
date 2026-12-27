@@ -742,10 +742,13 @@ own Actions job is not replayed. A missing PR base holds before review.
   pipe and waiting for the GitHub CLI to exit. A timeout stops recovery.
   The history query and the first-attempt check both require the trusted
   default branch. A separate signed record can exclude a completed
-  publication on another PR, including a stacked PR with its own base.
+  publication on another PR or a different commit of the same PR. The
+  check and review IDs must be distinct from the current approval. This
+  also covers a stacked PR with its own base.
   A pre-publication policy skip or a read-only analysis can also rule
   out a command. A pause or uncertain write cannot.
-  The matching rescan still needs the original base, failed run and job.
+  The matching rescan still needs the exact PR head, original base,
+  failed run and job.
   Each terminal diagnostic must fit in 16 KiB. Too many candidates or
   missing, oversized or ambiguous records stop recovery.
   No log content is saved, printed or sent to a provider.

@@ -855,6 +855,50 @@ class ConsumerApprovalTest(unittest.TestCase):
                     with self.assertRaises(policy.Ineligible):
                         self.probe(verify=verify)
 
+    def test_previous_head_only_excludes_a_settled_distinct_publication(self):
+        self.provider_failure()
+        older = dict(self.rescan, id=45)
+        self.rescans = {"total_count": 2, "workflow_runs": [older, self.rescan]}
+        scope = dict(policy.attestation(RID, 7, TAG, BASE, 45), event=older["event"])
+        self.other_result.pop("consumer_rescan_binding")
+        self.other_result.update(
+            consumer_command_scope=scope,
+            approval_review_id=93,
+            github_effect_id=92,
+            check_run_id=72,
+        )
+        for recovery in (False, True):
+            if recovery:
+                self.other_result["consumer_rescan_binding"] = dict(
+                    scope, original_run=27, original_job=36
+                )
+            with self.subTest(recovery=recovery):
+                self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
+                self.assertEqual(self.probe(verify=True), "approved")
+            for obj, changes in (
+                (scope, {"head": HEAD}),
+                (scope, {"head": "bad"}),
+                (self.other_result, {"slot_key": "wrong"}),
+                (self.other_result, {"lease_released": False}),
+                (self.other_result, {"approval_review_id": 83}),
+                (self.other_result, {"github_effect_id": 82}),
+                (self.other_result, {"check_run_id": 71}),
+            ):
+                with (
+                    self.subTest(recovery=recovery, changes=changes),
+                    patch.dict(obj, changes),
+                ):
+                    for verify in (False, True):
+                        with self.assertRaises(policy.Ineligible):
+                            self.probe(verify=verify)
+        # Even a settled older approval cannot authorize the current retry.
+        self.rescans = {"total_count": 1, "workflow_runs": [older]}
+        for verify in (False, True):
+            with self.assertRaisesRegex(
+                policy.Ineligible, "No unique successful rescan"
+            ):
+                self.probe(verify=verify)
+
     def test_command_scope_excludes_only_a_distinct_settled_publication(self):
         self.provider_failure()
         other = dict(self.rescan, id=45, event="workflow_dispatch")
@@ -1014,7 +1058,11 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
         self.assertEqual(self.probe(verify=True), "approved")
         scope = self.other_result["consumer_nonpublication_scope"]
+        with patch.dict(scope, head=TAG):
+            self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
+            self.assertEqual(self.probe(verify=True), "approved")
         for obj, changes in (
+            (scope, {"head": "bad"}),
             (scope, {"run_id": 41}),
             (scope, {"base": TAG}),
             (scope, {"attempt": True}),
