@@ -211,37 +211,43 @@ class ChatEvidence:
         if isinstance(details, dict):
             self.reasoning_tokens = _counter(details.get("reasoning_tokens"))
 
-    def _require_metadata(self, data: dict[str, Any]) -> None:
-        if data.get("model") != self.expected_model:
-            self.category = "model_mismatch"
-            raise ProviderError("Chat completion model does not match the request")
+    def _usage_matches_text(self, raw: object, *, strict: bool) -> bool:
+        """Validate reported counters without filling in missing local counts."""
         usage = self.tokens
-        raw = data.get("usage")
-        details = (
-            raw.get("completion_tokens_details") if isinstance(raw, dict) else None
-        )
-        if (
-            usage is None
-            or usage.prompt_tokens is None
-            or usage.completion_tokens is None
-            or usage.completion_tokens == 0
-            or usage.total_tokens != usage.prompt_tokens + usage.completion_tokens
-            or not isinstance(raw, dict)
-            or not _valid_prompt_details(
-                raw.get("prompt_tokens_details"), usage.prompt_tokens
-            )
-            or (details is not None and not isinstance(details, dict))
-            or (
-                isinstance(details, dict)
-                and not _has_text_budget(details, usage.completion_tokens)
-            )
-            or (
-                self.output_limit is not None
-                and usage.completion_tokens > self.output_limit
-            )
+        if usage is None or not isinstance(raw, dict):
+            return False
+        prompt = usage.prompt_tokens
+        completion = usage.completion_tokens
+        total = usage.total_tokens
+        for key, value in (
+            ("prompt_tokens", prompt),
+            ("completion_tokens", completion),
+            ("total_tokens", total),
         ):
-            self.category = "invalid_usage"
-            raise ProviderError("Chat completion token accounting is invalid")
+            if value == 0 or (value is None and (strict or key in raw)):
+                return False
+        # Both the review prompt and its visible reply are nonempty.
+        # Partial reports must still leave room for the missing component.
+        if total is not None:
+            if prompt is not None and completion is not None:
+                if total != prompt + completion:
+                    return False
+            elif total < (prompt or 1) + (completion or 1):
+                return False
+        if completion is not None and self.output_limit is not None:
+            if completion > self.output_limit:
+                return False
+        inputs = raw.get("prompt_tokens_details")
+        if inputs is not None and (
+            prompt is None or not _valid_prompt_details(inputs, prompt)
+        ):
+            return False
+        details = raw.get("completion_tokens_details")
+        return details is None or (
+            completion is not None
+            and isinstance(details, dict)
+            and _has_text_budget(details, completion)
+        )
 
     def decode(self, body: bytearray) -> tuple[dict[str, Any], str]:
         self.category = "invalid_json"
@@ -344,8 +350,14 @@ class ChatEvidence:
         if refused:
             self.category = "refusal"
             raise ProviderError("OpenAI-compatible response was refused")
-        if strict:
-            self._require_metadata(data)
+        if strict and data.get("model") != self.expected_model:
+            self.category = "model_mismatch"
+            raise ProviderError("Chat completion model does not match the request")
+        if not self._usage_matches_text(data.get("usage"), strict=strict):
+            if strict:
+                self.category = "invalid_usage"
+                raise ProviderError("Chat completion token accounting is invalid")
+            self.tokens = None
         text = message.get("content") if isinstance(message, dict) else None
         if not isinstance(text, str) or not text.strip():
             self.category = "empty_content"

@@ -175,6 +175,35 @@ class ChatCompletionEvidenceTest(unittest.TestCase):
             "incomplete_generation",
         )
 
+    def test_local_usage_is_optional_and_cannot_publish_contradictory_counts(self):
+        reply = {"choices": [{"message": {"content": self.clean}}]}
+        self.assertIsNone(self.dispatch(reply).token_usage)
+        for usage in (
+            {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 1},
+            {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 151},
+            {"prompt_tokens": 100, "total_tokens": 100},
+            {"completion_tokens": 50, "total_tokens": 49},
+            {"prompt_tokens": 0, "completion_tokens": 50, "total_tokens": 50},
+            {"prompt_tokens": 100, "completion_tokens": 0},
+            {"prompt_tokens": True, "completion_tokens": 50},
+            {"prompt_tokens": 4, "prompt_tokens_details": {"cached_tokens": 5}},
+            {
+                "completion_tokens": 4,
+                "completion_tokens_details": {"reasoning_tokens": 4},
+            },
+        ):
+            with self.subTest(usage=usage):
+                result = self.dispatch(dict(reply, usage=usage))
+                self.assertEqual(result.text, self.clean)
+                self.assertIsNone(result.token_usage)
+                self.assertEqual(len(self.sent), 1)
+        partial = self.dispatch(
+            dict(reply, usage={"prompt_tokens": 100, "total_tokens": 150})
+        ).token_usage
+        self.assertEqual(partial.prompt_tokens, 100)
+        self.assertEqual(partial.total_tokens, 150)
+        self.assertIsNone(partial.completion_tokens)
+
     def test_untrusted_metadata_and_ambiguous_replies_never_escape(self):
         choice = {"message": {"content": self.clean}}
         usage = {

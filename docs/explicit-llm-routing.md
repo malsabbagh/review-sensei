@@ -181,7 +181,7 @@ This includes a gateway 429. The adapter does not read the error body.
 
 Both hosted Chat selectors require HTTP 200, a complete body, an explicit
 `assistant` message, `finish_reason: stop`, a model matching the requested identifier
-exactly, and integer `prompt_tokens`, `completion_tokens` and `total_tokens`
+exactly, and positive integer `prompt_tokens`, `completion_tokens` and `total_tokens`
 that add up. An explicit `object` must be `chat.completion`. A streaming
 response or a choice with `delta` cannot supply a review, even if a full
 message is also present. A filtering flag on the prompt or completion
@@ -209,7 +209,9 @@ cannot approve a review.
 If an alias returns a different identifier, choose a supported model that
 the service echoes exactly. A missing or inconsistent
 receipt withholds approval even when the text contains a valid empty review.
-The local compatibility mode allows gateways to omit these fields.
+Local gateways may omit these fields. Missing counters stay unknown.
+If reported counts contradict one another or the nonempty prompt and
+reply, the local adapter returns the text without usage metadata.
 
 ### Stage settings
 

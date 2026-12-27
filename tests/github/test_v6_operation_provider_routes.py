@@ -339,6 +339,10 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                 lambda r: r["usage"].update(completion_tokens=0, total_tokens=20),
             ),
             (
+                "zero prompt",
+                lambda r: r["usage"].update(prompt_tokens=0, total_tokens=8),
+            ),
+            (
                 "no calls",
                 lambda r: r["choices"][0]["message"].update(
                     refusal=None, tool_calls=[], function_call=None
