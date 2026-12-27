@@ -674,9 +674,16 @@ class BootstrapContracts(unittest.TestCase):
     def test_current_operation_receipts_require_the_declared_inventory(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "results.json"
-            for name, count in (("operations", 60), ("operation_state", 89)):
+            for name, count in (("operations", 61), ("operation_state", 89)):
                 ids = operation_inventory(name)
                 self.assertEqual(len(ids), count)
+                if name == "operations":
+                    self.assertIn(
+                        "tests.github.test_v6_operation_provider_routes."
+                        "InstalledOperationProviderRoutesTest."
+                        "test_first_party_empty_findings_require_a_complete_generation",
+                        ids,
+                    )
                 if name == "operation_state":
                     expected = {
                         "tests.github.test_v6_wave2b_integration.V6Wave2BIntegrationTests."
