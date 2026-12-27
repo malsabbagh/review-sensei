@@ -1292,7 +1292,16 @@ diff --git a/src/helper.py b/src/helper.py
                 json.dumps({"summary": "ok", "comments": []}), encoding="utf-8"
             )
             provider = RecordingProvider()
+            # Keep the synthetic profile independent of the checkout's Decision policy.
+            config_path = root / "fixture-config.yml"
+            config_path.write_text(
+                "schema: 1\ninference:\n  backend: cloud-ollama\n"
+                f"  model: {provider.model}\n",
+                encoding="utf-8",
+            )
             argv = [
+                "--config",
+                str(config_path),
                 "--diff",
                 str(diff_path),
                 "--provider",
