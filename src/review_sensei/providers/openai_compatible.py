@@ -117,6 +117,7 @@ def _read_chunked_body(response: HTTPResponse, maximum: int) -> bytearray:
         if line == b"\r\n":
             return body
         if not _TRAILER.fullmatch(line) or line.partition(b":")[0].lower() in {
+            b"content-encoding",
             b"content-length",
             b"content-type",
             b"transfer-encoding",
@@ -186,6 +187,11 @@ def _read_chat_body(response: Any, maximum: int, *, hosted: bool) -> bytearray:
     media_type = _framing_header(response, "Content-Type")
     if media_type is not None and not _CHAT_MEDIA_TYPE.fullmatch(media_type):
         raise ProviderError("Chat response does not declare a JSON completion")
+    encoding = _framing_header(response, "Content-Encoding")
+    if encoding is not None and not re.fullmatch(
+        r"[ \t]*identity[ \t]*", encoding, re.ASCII | re.IGNORECASE
+    ):
+        raise ProviderError("Chat response uses an unsupported content encoding")
     declared = _framing_header(response, "Content-Length")
     transfer = _framing_header(response, "Transfer-Encoding")
     label = "OpenAI-compatible response"

@@ -168,6 +168,8 @@ class ReserveTransportTests(unittest.TestCase):
                 "length_trailer": b"0\r\nX-Receipt: yes\r\ncOnTeNt-LeNgTh: 0\r\n\r\n",
                 "transfer_trailer": b"0\r\nTRANSFER-encoding: chunked\r\n\r\n",
                 "stream_trailer": b"0\r\nContent-Type: text/event-stream\r\n\r\n",
+                "encoding_trailer": b"0\r\nContent-Encoding: gzip\r\n\r\n",
+                "encoded_chunk": b"0\r\n\r\n",
                 "chunked_stream": b"0\r\n\r\n",
                 "signed_zero": b"-0\r\n\r\n",
                 "mixed": b"0\r\n\r\n",
@@ -175,6 +177,11 @@ class ReserveTransportTests(unittest.TestCase):
             }
             headers = {
                 "json": f"Content-Length: {len(body)}\r\nContent-Type: application/json",
+                "identity": f"Content-Length: {len(body)}\r\nContent-Encoding: \tIdEnTiTy ",
+                "gzip": f"Content-Length: {len(body)}\r\nContent-Encoding: gzip",
+                "encoded_chunk": "Transfer-Encoding: chunked\r\nContent-Encoding: br",
+                "duplicate_encoding": f"Content-Length: {len(body)}\r\nContent-Encoding: identity\r\ncontent-encoding: identity",
+                "combined_encoding": f"Content-Length: {len(body)}\r\nContent-Encoding: gzip, identity",
                 "json_utf8": f'Content-Length: {len(body)}\r\nCONTENT-type: Application/JSON; Charset="UTF-8"',
                 "stream": f"Content-Length: {len(body)}\r\nContent-Type: text/event-stream",
                 "chunked_stream": "Transfer-Encoding: chunked\r\ncOntent-Type: Text/Event-Stream; charset=utf-8",
@@ -290,13 +297,18 @@ class ReserveTransportTests(unittest.TestCase):
         if framing in {"oversize_trailers", "oversize_framing"}:
             self.assertGreater(unread[0], 0, "stop when the metadata budget runs out")
         if framing in {
+            "gzip",
+            "encoded_chunk",
+            "duplicate_encoding",
+            "combined_encoding",
             "stream",
             "chunked_stream",
             "conflicting_types",
             "combined_types",
         }:
             self.assertFalse(
-                wire_reads, "reject stream headers before reading review data"
+                wire_reads,
+                "reject an unsupported representation before reading review data",
             )
         if framing in {"neg", "too_large"}:
             self.assertFalse(
@@ -381,6 +393,7 @@ class ReserveTransportTests(unittest.TestCase):
                 fresh_analysis_context_loader=lambda: fresh,
             )
             original_check = dict(check)
+            self.assertEqual(original_check["conclusion"], "action_required")
             with patch.object(
                 adapter, "_send", side_effect=AssertionError("duplicate submission")
             ) as resend:
@@ -414,6 +427,12 @@ class ReserveTransportTests(unittest.TestCase):
     def test_incomplete_http_response_retains_output_even_with_valid_review_json(self):
         for framing in (
             "json",
+            "identity",
+            "gzip",
+            "encoded_chunk",
+            "encoding_trailer",
+            "duplicate_encoding",
+            "combined_encoding",
             "json_utf8",
             "stream",
             "chunked_stream",
@@ -455,10 +474,13 @@ class ReserveTransportTests(unittest.TestCase):
             "duplicate",
         ):
             with self.subTest(framing=framing):
-                result, usage = self._run([200], reserve=1, framing=framing)
+                result, usage = self._run(
+                    [200], reserve=1, framing=framing, restart=framing == "short"
+                )
                 self.assertEqual(usage.transport_retries, 0)
                 if framing in {
                     "json",
+                    "identity",
                     "json_utf8",
                     "exact",
                     "chunked",
