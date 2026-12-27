@@ -736,7 +736,12 @@ own Actions job is not replayed. A missing PR base holds before review.
   This reads canonical workflow bytes as data, executes no PR files and makes
   no writes. It streams the failed job's log and, for provider recovery,
   up to four signed first-attempt jobs with overlapping review steps.
-  Every other candidate must have a settled binding to a different PR.
+  The history query and the first-attempt check both require the trusted
+  default branch. Every other candidate must have a settled binding to
+  a different PR. The signed runner records the scope of an ordinary
+  completed publication even when that PR needs no recovery. This scope
+  can exclude another PR but cannot authorize a retry. The matching rescan
+  must identify the original failed run and job.
   Each terminal diagnostic must fit in 16 KiB. Too many candidates or
   missing, oversized or ambiguous records stop recovery.
   No log content is saved, printed or sent to a provider.

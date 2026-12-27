@@ -5255,6 +5255,24 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
     )
     payload = outcome.to_dict()
     if downstream and operation is not None:
+        # This signed command scope only rules out publications for other PRs.
+        # It must survive an ineligible probe or the absence of a failed PR job.
+        if (
+            run_attempt == 1
+            and options.event in consumer_approval.RESCAN_EVENTS
+            and operation.base_sha
+            and consumer_approval.settled_publication(payload)
+        ):
+            payload["consumer_command_scope"] = dict(
+                consumer_approval.attestation(
+                    options.repository_id,
+                    options.pull_request,
+                    operation.head_sha,
+                    operation.base_sha,
+                    run_id,
+                ),
+                event=options.event,
+            )
         if options.event == "pull_request" and run_attempt == 1:
             # Printed by the frozen runner itself, not a workflow step in customer YAML.
             payload["consumer_retry_binding"] = consumer_approval.attestation(

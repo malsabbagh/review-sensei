@@ -126,9 +126,13 @@ PR run. Read each candidate's first attempt independently of later reruns.
 A queued command can predate a failure, so check when the review step
 started. Exclude proven skips and nonoverlapping steps before validating
 the signed workflow. Require one matching receipt and a complete listing
-of at most 100 runs created by the approval time on the exact base. An
-overlapping job can be excluded only with a distinct, settled binding to
-another PR. Offline qualification follows one failed provider call and
+of at most 100 runs created by the approval time on the exact base and
+default branch. Recheck the first attempt's branch independently. A
+settled command from the signed runner can identify another PR even if
+it had no failed job to recover. This scope can only exclude unrelated
+publications. Recovery still requires the original run and job binding
+and the current App approval. If both records are present they must agree.
+Offline qualification follows one failed provider call and
 one full rescan through the same coordinator and App check, then verifies
 the retry without a new lease or model call.
 

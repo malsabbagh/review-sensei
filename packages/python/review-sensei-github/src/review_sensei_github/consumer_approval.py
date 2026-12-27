@@ -629,8 +629,11 @@ def rescan_binding(ctx, target, job, run_id, event):
     )
 
 
-def settled_rescan(result):
-    """Only a complete publication can identify or exclude an overlapping job."""
+def settled_publication(result):
+    """A signed command may have published a verdict without granting approval."""
+    verdict = result.get("published_review_verdict")
+    check = result.get("check_conclusion")
+    native = result.get("approval_review_id")
     return (
         result.get("protocol") == "v6"
         and result.get("status") == "completed"
@@ -638,23 +641,33 @@ def settled_rescan(result):
         and result["diagnostic"] is None
         and result.get("coordinator_state") == "IDLE"
         and result.get("lease_released") is True
-        and result.get("check_conclusion") == "success"
-        and type(result.get("published_review_verdict")) is int
-        and result["published_review_verdict"] == 0
+        and type(verdict) is int
+        and (
+            (verdict == 0 and check in ("success", "neutral"))
+            or (verdict == 1 and check == "failure")
+        )
+        and (
+            "approval_review_id" not in result
+            or (check == "success" and type(native) is int and native > 0)
+        )
         and isinstance(result.get("receipt_record_id"), str)
         and bool(result["receipt_record_id"].strip())
         and all(
             type(result.get(key)) is int and result[key] > 0
             for key in (
                 "check_run_id",
-                "approval_review_id",
                 "github_effect_id",
                 "generation",
                 "lease_epoch",
             )
         )
-        and result["approval_review_id"] != result["github_effect_id"]
+        and native != result["github_effect_id"]
     )
+
+
+def settled_rescan(result):
+    """Only the successful approval path can supply a recovery receipt."""
+    return settled_publication(result) and "approval_review_id" in result
 
 
 def verify_rescan_result(result, original, approval):
@@ -750,31 +763,48 @@ def first_rescan_attempt(ctx, listed, base):
     return run
 
 
-def other_pr_rescan(result, expected, original, approval):
-    """Exclude only a signed terminal binding unambiguously for another PR."""
-    ref = result.get("consumer_rescan_binding")
-    if not isinstance(ref, dict) or ref.get("pr") == expected["pr"]:
-        return False
-    pr = number(ref.get("pr"))
-    other = dict(
-        expected,
-        pr=pr,
-        head=ref.get("head"),
-        original_run=number(ref.get("original_run")),
-        original_job=number(ref.get("original_job")),
+def other_pr_publication(result, expected, original, approval):
+    """A command scope can exclude a different PR, never identify the rescan."""
+    recovery = "consumer_rescan_binding" in result
+    ref = result.get(
+        "consumer_rescan_binding" if recovery else "consumer_command_scope"
     )
+    require(type(ref) is dict, "Missing signed command identity.")
+    pr = number(ref.get("pr"))
+    head = ref.get("head")
+    require(
+        isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head),
+        "Invalid command head.",
+    )
+    scope = dict(
+        attestation(
+            expected["repository_id"], pr, head, expected["base"], expected["run_id"]
+        ),
+        event=expected["event"],
+    )
+    if "consumer_command_scope" in result:
+        require(
+            exact_binding(result["consumer_command_scope"], scope),
+            "Conflicting command scope.",
+        )
+    if pr == expected["pr"]:
+        return False
+    if recovery:
+        run, job = number(ref.get("original_run")), number(ref.get("original_job"))
+        require(
+            exact_binding(ref, dict(scope, original_run=run, original_job=job))
+            and run not in (expected["original_run"], expected["run_id"])
+            and job != expected["original_job"]
+            and settled_rescan(result),
+            "Conflicting recovery binding.",
+        )
     return (
-        exact_binding(ref, other)
-        and isinstance(other["head"], str)
-        and re.fullmatch(r"[0-9a-f]{40}", other["head"])
-        and other["original_run"] not in (expected["original_run"], expected["run_id"])
-        and other["original_job"] != expected["original_job"]
-        and result.get("slot_key") == original["slot_key"].rsplit(":", 1)[0] + f":{pr}"
-        and settled_rescan(result)
+        result.get("slot_key") == original["slot_key"].rsplit(":", 1)[0] + f":{pr}"
+        and settled_publication(result)
         and result["check_run_id"] != approval.check_id
         and all(
             value != approval.review_id and value not in approval.publications
-            for value in (result["approval_review_id"], result["github_effect_id"])
+            for value in (result.get("approval_review_id"), result["github_effect_id"])
         )
     )
 
@@ -790,7 +820,12 @@ def completed_rescan(ctx, target, job, original, approval):
     approved_at = approval.submitted_at
     # An approving run can queue before the failure, but cannot be created
     # after the approval. Exclude those later runs before bounding the page.
-    cutoff = urlencode({"created": "<=" + approved_at.isoformat(timespec="seconds")})
+    cutoff = urlencode(
+        {
+            "branch": ctx.default_branch,
+            "created": "<=" + approved_at.isoformat(timespec="seconds"),
+        }
+    )
     data = api(
         f"actions/workflows/{ctx.workflow_id}/runs?head_sha={base}&per_page=100&{cutoff}",
         repository=ctx.repository,
@@ -845,7 +880,7 @@ def completed_rescan(ctx, target, job, original, approval):
         confirm_workflow(run, head, base, ctx=ctx)
         expected = rescan_binding(ctx, target, job, run_id, run["event"])
         result = read_job_outcome(ctx.repository, rescan)
-        if other_pr_rescan(result, expected, original, approval):
+        if other_pr_publication(result, expected, original, approval):
             continue
         require(
             exact_binding(result.get("consumer_rescan_binding"), expected),

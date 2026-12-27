@@ -9,6 +9,7 @@ import tomllib
 import unittest
 from contextlib import redirect_stdout
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -619,6 +620,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         for path in listings:
             query = parse_qs(urlsplit(path).query)
             self.assertEqual(query["per_page"], ["100"])
+            self.assertEqual(query.get("branch"), ["master"])
             self.assertEqual(query.get("created"), ["<=2026-12-15T00:04:00+00:00"])
         step = self.rescan_jobs["jobs"][1]["steps"][6]
         for start in (self.rescan["created_at"], TIME):
@@ -756,6 +758,79 @@ class ConsumerApprovalTest(unittest.TestCase):
                 for verify in (False, True):
                     with self.assertRaises(policy.Ineligible):
                         self.probe(verify=verify)
+
+    def test_command_scope_excludes_only_a_distinct_settled_publication(self):
+        self.provider_failure()
+        other = dict(self.rescan, id=45, event="workflow_dispatch")
+        self.rescans = {"total_count": 2, "workflow_runs": [other, self.rescan]}
+        scope = dict(policy.attestation(RID, 8, TAG, BASE, 45), event=other["event"])
+        del self.other_result["consumer_rescan_binding"]
+        self.other_result.update(
+            slot_key=SLOT.removesuffix(":7") + ":8",
+            approval_review_id=93,
+            github_effect_id=92,
+            check_run_id=72,
+            consumer_command_scope=scope,
+        )
+        for verdict, check, native in (
+            (0, "success", 93),
+            (0, "neutral", None),
+            (1, "failure", None),
+        ):
+            with (
+                self.subTest(check=check),
+                patch.dict(
+                    self.other_result,
+                    published_review_verdict=verdict,
+                    check_conclusion=check,
+                ),
+            ):
+                if native is None:
+                    self.other_result.pop("approval_review_id")
+                self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
+                self.assertEqual(self.probe(verify=True), "approved")
+        for obj, changes in (
+            (scope, {"repository_id": RID + 1}),
+            (scope, {"event": "issue_comment"}),
+            (scope, {"pr": 7}),
+            (scope, {"attempt": True}),
+            (scope, {"head": "bad"}),
+            (scope, {"base": HEAD}),
+            (scope, {"run_id": 41}),
+            (self.other_result, {"consumer_rescan_binding": None}),
+            (
+                self.other_result,
+                {
+                    "consumer_rescan_binding": self.rescan_outcome[
+                        "consumer_rescan_binding"
+                    ]
+                },
+            ),
+            (self.other_result, {"slot_key": SLOT}),
+            (self.other_result, {"check_run_id": 71}),
+            (self.other_result, {"github_effect_id": 82}),
+            (self.other_result, {"approval_review_id": 83}),
+            (self.other_result, {"coordinator_state": "RECONCILING"}),
+            (self.other_result, {"lease_released": False}),
+        ):
+            with self.subTest(changes=changes), patch.dict(obj, changes):
+                for verify in (False, True):
+                    with self.assertRaises(policy.Ineligible):
+                        self.probe(verify=verify)
+        self.rescans = {"total_count": 1, "workflow_runs": [self.rescan]}
+        self.rescan_outcome["consumer_command_scope"] = scope
+        self.save_rescan()
+        for verify in (False, True):
+            with self.assertRaises(policy.Ineligible):
+                self.probe(verify=verify)
+        self.rescan_outcome["consumer_command_scope"] = dict(
+            policy.attestation(RID, 7, HEAD, BASE, 41), event="issue_comment"
+        )
+        del self.rescan_outcome["consumer_rescan_binding"]
+        self.save_rescan()
+        for verify in (False, True):
+            with self.assertRaises(policy.Ineligible):
+                self.probe(verify=verify)
 
     def test_overlap_limit_holds_before_reading_candidate_logs(self):
         self.provider_failure()
@@ -1325,9 +1400,56 @@ class ConsumerApprovalTest(unittest.TestCase):
                 False,
             ),
         )
+        expected_scope = dict(
+            policy.attestation(RID, 7, HEAD, BASE, 41), event="issue_comment"
+        )
+        ordinary_review = replace(
+            rescan, full_rescan=False, command_body="@reviewsensei review"
+        )
+        with (
+            patch.object(runner, "run_v6_pilot", return_value=success),
+            patch.object(
+                policy, "probe", side_effect=policy.Ineligible("No earlier failed job.")
+            ),
+        ):
+            rc, ordinary = self.cli(
+                "issue_comment", ordinary_review, attempt=1, run_id=41
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(ordinary["consumer_command_scope"], expected_scope)
+            self.assertNotIn("consumer_rescan_binding", ordinary)
+        for command, scoped in (
+            (
+                replace(success, approval_review_id=None, check_conclusion="neutral"),
+                True,
+            ),
+            (
+                replace(
+                    success,
+                    approval_review_id=None,
+                    published_review_verdict=1,
+                    check_conclusion="failure",
+                ),
+                True,
+            ),
+            (hold, False),
+        ):
+            with (
+                self.subTest(check=command.check_conclusion),
+                patch.object(runner, "run_v6_pilot", return_value=command),
+            ):
+                _, record = self.cli(
+                    "issue_comment", ordinary_review, attempt=1, run_id=41
+                )
+                self.assertEqual(
+                    record.get("consumer_command_scope"),
+                    expected_scope if scoped else None,
+                )
+                self.assertNotIn("consumer_rescan_binding", record)
         with patch.object(runner, "run_v6_pilot", return_value=success):
             rc, result = self.cli("issue_comment", rescan, attempt=1, run_id=41)
         self.assertEqual(rc, 0)
+        self.assertEqual(result["consumer_command_scope"], expected_scope)
         self.assertEqual(
             result["consumer_rescan_binding"],
             self.rescan_outcome["consumer_rescan_binding"],
