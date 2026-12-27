@@ -261,18 +261,23 @@ class ConsumerApprovalTest(unittest.TestCase):
         return policy.terminal_outcome(raw, job)
 
     def probe(self, verify=False, inspect=False, *, attempt=2):
-        evidence = policy.probe(
-            SLUG,
-            RID,
-            7,
-            HEAD,
-            retry=(21, attempt, os.environ["TRIGGERING_ACTOR"], BASE)
-            if verify
-            else None,
-            approval_id=None
-            if verify or inspect
-            else self.outcome["approval_review_id"],
-        )
+        # The live run is still on attempt one at inspection time. The
+        # archived attempt stays unchanged when a retry starts.
+        with patch.object(
+            self, "current", self.current if verify else deepcopy(self.original)
+        ):
+            evidence = policy.probe(
+                SLUG,
+                RID,
+                7,
+                HEAD,
+                retry=(21, attempt, os.environ["TRIGGERING_ACTOR"], BASE)
+                if verify
+                else None,
+                approval_id=None
+                if verify or inspect
+                else self.outcome["approval_review_id"],
+            )
         if inspect:
             return json.dumps(evidence)
         if evidence["mode"] != "review":
@@ -741,6 +746,28 @@ class ConsumerApprovalTest(unittest.TestCase):
                             self.probe(verify=verify)
         self.assertTrue(all(c.args[1]["run_id"] != 45 for c in self.log.call_args_list))
 
+    def test_inspector_cannot_offer_a_retry_started_during_the_final_census(self):
+        self.provider_failure()
+        pages = []
+
+        def start_retry(path, **kwargs):
+            response = self.read(path, **kwargs)
+            if path.startswith(self.review):
+                pages.append(path)
+                if len(pages) == 2:
+                    self.current.update(
+                        run_attempt=2, status="in_progress", conclusion=None
+                    )
+            return response
+
+        with (
+            patch.object(policy, "api", start_retry),
+            self.assertRaises(policy.Ineligible),
+        ):
+            self.probe(inspect=True)
+        self.assertEqual(len(pages), 2)
+        self.assertEqual(self.original["run_attempt"], 1)
+
     def test_check_must_still_pass_after_the_final_review_page(self):
         self.provider_failure()
         check = self.checks["check_runs"][0]
@@ -1086,6 +1113,24 @@ class ConsumerApprovalTest(unittest.TestCase):
         ):
             policy.rescan_step_outcome(valid, job)
 
+    def test_late_upload_failure_cannot_hide_an_overlapping_publication(self):
+        self.provider_failure()
+        other = dict(self.rescan, id=45)
+        self.rescans = {"total_count": 2, "workflow_runs": [self.rescan, other]}
+        job = self.other_jobs["jobs"][1]
+        review, upload = job["steps"][6], job["steps"][8]
+        self.assertEqual(review["conclusion"], "success")
+        for conclusion in ("failure", "cancelled", "timed_out"):
+            other["conclusion"] = job["conclusion"] = upload["conclusion"] = conclusion
+            for verify in (False, True):
+                with (
+                    self.subTest(conclusion=conclusion, verify=verify),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=verify, inspect=not verify)
+            with patch.dict(review, completed_at="2026-12-15T00:03:59Z"):
+                self.assertEqual(self.probe(verify=True), "approved")
+
     def test_successful_rerun_cannot_identify_the_approving_rescan(self):
         self.provider_failure()
         other = dict(self.rescan, id=45, run_attempt=2)
@@ -1094,10 +1139,13 @@ class ConsumerApprovalTest(unittest.TestCase):
         # attempt cannot be the successful first-attempt publication.
         self.other_first = dict(other, run_attempt=1, conclusion="failure")
         self.other_jobs["jobs"][1]["conclusion"] = "failure"
+        self.other_jobs["jobs"][1]["steps"][6].update(
+            conclusion="failure", completed_at="2026-12-15T00:03:59Z"
+        )
         self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
         self.assertEqual(self.probe(verify=True), "approved")
         self.assertIn(("actions/runs/45/attempts/1", SLUG), self.reads)
-        self.assertNotIn(
+        self.assertIn(
             ("actions/runs/45/attempts/1/jobs?per_page=100", SLUG), self.reads
         )
         for attempt in (None, 0, True, "2", 1):
@@ -2339,7 +2387,8 @@ class ConsumerApprovalTest(unittest.TestCase):
         )
         self.save_rescan()
         before = deepcopy((h.store.calls, h.pr.comments, h.pr.reviews, h.pr.check_runs))
-        evidence = policy.probe(h.slug, REPO_ID, PR_NUMBER, HEAD)
+        with patch.object(self, "current", deepcopy(self.original)):
+            evidence = policy.probe(h.slug, REPO_ID, PR_NUMBER, HEAD)
         self.assertEqual((evidence["mode"], evidence["rescan_run"]), ("eligible", 41))
         with patch.object(
             h.pr, "handle_app", side_effect=AssertionError("unexpected App call")
@@ -2440,11 +2489,20 @@ class ConsumerApprovalTest(unittest.TestCase):
         result = runner.V6PilotRunOutcome(
             status="completed", lease_released=True, approval_review_id=83
         )
-        with patch.object(runner, "run_v6_pilot", return_value=result):
+        with (
+            patch.object(self, "current", deepcopy(self.original)),
+            patch.object(runner, "run_v6_pilot", return_value=result),
+        ):
             rc, data = self.cli("issue_comment", command, attempt=1)
             self.assertEqual(rc, 0)
             self.assertEqual(data["approval_review_id"], 83)
             self.assertIn("has not been retried", (self.t / "summary").read_text())
+        # The command's own approval still stands once attempt two starts,
+        # but it must no longer advertise another retry.
+        with patch.object(runner, "run_v6_pilot", return_value=result):
+            rc, data = self.cli("issue_comment", command, attempt=1)
+            self.assertEqual((rc, data["approval_review_id"]), (0, 83))
+            self.assertIn("No failed first attempt", (self.t / "summary").read_text())
 
     def test_bound_record_cannot_be_reused_for_another_pr_run_or_base(self):
         for field, wrong in (

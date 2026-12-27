@@ -907,18 +907,23 @@ def first_rescan_attempt(ctx, listed, base, approved_at, read):
         if started > approved_at:
             return None
     require(run["status"] == "completed", "Unfinished overlapping command.")
-    if run["conclusion"] in (
-        "failure",
-        "skipped",
-        "cancelled",
-        "timed_out",
-        "neutral",
-        "stale",
-        "action_required",
-        "startup_failure",
-    ):
-        return None
-    require(run["conclusion"] == "success", "Unknown rescan outcome.")
+    # The review can publish before a later upload or cleanup fails.
+    # Inspect the actual job and step interval even on unsuccessful runs.
+    require(
+        run["conclusion"]
+        in (
+            "success",
+            "failure",
+            "skipped",
+            "cancelled",
+            "timed_out",
+            "neutral",
+            "stale",
+            "action_required",
+            "startup_failure",
+        ),
+        "Unknown rescan outcome.",
+    )
     return run
 
 
@@ -1153,6 +1158,10 @@ def completed_rescan(ctx, target, job, original, approval):
         )
         if step is None:
             continue
+        require(
+            run["conclusion"] == "success",
+            "An unsuccessful command could have published during approval.",
+        )
         review = review_job(candidate_id, base, jobs, success=True)
         candidates.append((run, review, step))
         require(
@@ -1376,6 +1385,15 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
         current_approval(target, job, ctx=ctx, reads=reads) == approval,
         "App evidence changed during recovery verification.",
     )
+    if retry is None:
+        # Listing history and reading reviews can take several pages. Check
+        # the live run itself last, not its immutable first-attempt record.
+        selected = api(f"actions/runs/{run_id}", repository=slug)
+        require(
+            selected["id"] == run_id and run_binding(selected, ctx=ctx) == target,
+            "Selected workflow changed during inspection.",
+        )
+        require_failed_first_attempt(selected)
     return {
         **extra,
         "mode": "approved" if retry else "eligible",

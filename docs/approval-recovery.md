@@ -764,12 +764,15 @@ own Actions job is not replayed. A missing PR base holds before review.
   failed run and job. An in-progress command can be excluded only when
   its authenticated first attempt started strictly after approval.
   A rescan may begin after the failed review step while cleanup runs.
+  A failed, cancelled or timed-out command may already have published.
+  Its job and review intervals must exclude it from the approval window.
   Approval must still postdate the entire failed job. After reading the
   archives, the inspector and retry confirm the original run remains unique.
   The same App check must pass before and after the final read of the
   native reviews and live PR.
-  The inspector also confirms the run still reports a failed first
-  attempt. It cannot recommend a retry that has already started.
+  The inspector finishes by checking that the selected live run still
+  reports a failed first attempt. Inspection is a read-only snapshot.
+  The retry verifies the evidence again when it runs.
   Each terminal diagnostic must fit in 16 KiB. Too many candidates or
   missing, oversized or ambiguous records stop recovery.
   No log content is saved, printed or sent to a provider.
