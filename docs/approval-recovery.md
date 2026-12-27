@@ -755,13 +755,21 @@ holds before review.
   A record in an adjacent step never qualifies, even in the same second. The
   compressed archive and the expanded step each have a 16 MiB limit.
   Each log download has a 30-second deadline that includes reading the
-  pipe and waiting for the GitHub CLI to exit. A timeout stops recovery.
+  pipe and waiting for the downloader to exit. A timeout stops recovery.
+  Installed retries use the existing workflow token only on the GitHub
+  API request. The downloader accepts one HTTPS redirect to Actions log
+  storage, sends no API credentials there and stops on any further redirect
+  or failed response. A local inspector using only the GitHub CLI keyring
+  delegates the download to that CLI and counts the two reserved requests
+  without observing its internal HTTP attempts.
   One counter covers all recovery reads. It charges each metadata query
   and reserves two requests for each log endpoint and its redirect,
   including the optional whole-job log. The standalone inspector has a
   ceiling of 512. The installed verifier also applies the trusted
   `api_request_limit` after reserving up to three attempts each for the
-  initial and final PR reads. A fresh search never resets this counter.
+  initial and final PR reads. An authenticated human retry that continues
+  to ordinary review shares the remaining allowance across event checks,
+  workflow reads and App operations. A fresh search never resets it.
   Exhaustion stops verification before another request or a model call.
   Discovery filters by command event and accepts at most 100 runs across
   issue comments and manual dispatches combined. Each workflow search
@@ -772,8 +780,9 @@ holds before review.
   All review searches and closing reads by ID share 60 seconds of API time.
   Up to four command receipts can each supply a review and an approval.
   The verifier checks every review ID used to order those receipts.
-  It checks a tied change request both before and after looking up the
-  approval, even when the request is on an earlier page. It then checks the
+  It rechecks those IDs after looking up the selected approval, including
+  earlier approvals and tied change requests on previous pages. A retry
+  must still have the same attempt number and triggering actor. It then checks the
   workflow inventory, PR, App check and final review page once more.
   A full final page requires another read to confirm the end of history.
   Exhausted limits, overlapping pages or a missing verdict stop recovery.

@@ -141,8 +141,10 @@ and lease epoch. A tied dismissal cannot be disambiguated this way.
 An earlier approving command also requires its own live comment and
 distinct approval within its review step. Verify the publication order,
 then reread every relied-on review by ID under the shared review deadline.
-A tied change request must still be live after the selected approval
-lookup, including when it appeared on a previous page.
+Recheck every relied-on review after the selected approval lookup,
+including earlier approvals and tied change requests on previous pages.
+Require the authenticated retry attempt in the closing inventory and
+recheck its triggering actor by ID, login and type.
 Recheck the workflow inventory, PR, App check and end of the review
 history after reading the command receipts' review IDs and again after
 the selected approval lookup. Finish the independent original job lookup
@@ -150,7 +152,11 @@ within workflow discovery before reading command archives. Share one
 request counter across all searches, final checks and log downloads,
 including redirects and the whole-job fallback. Cap the inspector at 512.
 On retry, reserve both event reads including transient attempts within
-the trusted request limit before allocating the verifier's share.
+the trusted request limit before allocating the verifier's share. On
+an ordinary human retry, carry forward the remaining allowance for
+event checks and both GitHub transports. The installed log downloader
+uses a single API request and one credential-free storage request.
+Reject further redirects and failed responses without retrying.
 Any exhausted allowance stops recovery. Stop if multiple
 native approvals share the latest timestamp. The signed command attests
 only to its own intent. It cannot supply the original job ID as proof.

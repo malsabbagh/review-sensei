@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Literal, NoReturn
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener, urlopen
 
 from review_sensei.configuration import ProductConfiguration, default_configuration
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
@@ -128,6 +128,7 @@ from .v6_workflow_event import (
     COMMENT_EVENTS,
     EVENT_READ_ATTEMPTS,
     WorkflowOperation,
+    _NoRedirect,
     analyze_mention,
     read_event_payload,
     read_workflow_event,
@@ -4686,6 +4687,39 @@ def run_v6_pilot(
     return outcome
 
 
+class _OrdinaryRetryRequests:
+    """Share the caller's remaining GitHub requests across both credentials."""
+
+    def __init__(self, remaining: int, api_url: str) -> None:
+        self.remaining = remaining
+        self.api_url = api_url
+        self.opener = build_opener(_NoRedirect())
+
+    def reserve(self, count: int) -> None:
+        if count > self.remaining:
+            raise ReviewInputError(
+                "Retry request limit exhausted.", diagnostic="v6_retry_request_limit"
+            )
+        self.remaining -= count
+
+    def open(self, request: Request, *, timeout: float) -> Any:
+        self.reserve(1)
+        return self.opener.open(request, timeout=timeout)
+
+    def app_transport(self, grant: V6LeaseGrant) -> DualCredentialTransport:
+        return UrllibGitHubTransport(
+            token=grant.token, api_url=self.api_url, opener=self.open
+        )
+
+    def bind(self, operation: WorkflowOperation) -> WorkflowOperation:
+        def verify() -> None:
+            # The event reader can repeat its live PR read on transient 5xx.
+            self.reserve(EVENT_READ_ATTEMPTS)
+            operation.verify()
+
+        return replace(operation, verify=verify)
+
+
 def run_v6_pilot_cli(argv: Sequence[str]) -> int:
     """CLI handler for ``review-sensei-github v6-pilot-run``."""
 
@@ -4837,6 +4871,7 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         and os.environ.get("GITHUB_REPOSITORY") != consumer_approval.REPO
     )
     retry_limit = 0
+    retry_requests = None
     if options.workflow_event_path is not None:
         if (
             options.policy_root is None
@@ -5005,6 +5040,20 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
                 return 0
             if verified["mode"] != "review":
                 raise consumer_approval.Ineligible("Unknown consumer retry mode.")
+            used = verified["requests_used"]
+            if type(used) is not int or not 0 < used <= retry_limit:
+                raise consumer_approval.Ineligible("Invalid retry request accounting.")
+            # The initial PR read is already reserved. Carry the other
+            # reservation into ordinary review for its first event recheck.
+            retry_requests = _OrdinaryRetryRequests(
+                retry_limit - used + EVENT_READ_ATTEMPTS, options.github_api_url
+            )
+            operation = retry_requests.bind(operation)
+            wf_transport = UrllibGitHubTransport(
+                token=gh_token,
+                api_url=options.github_api_url,
+                opener=retry_requests.open,
+            )
         except consumer_approval.READ_ERRORS as error:
             reason = (
                 str(error)
@@ -5265,6 +5314,7 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         config,
         coordinator=coordinator,
         workflow_token_transport=wf_transport,
+        app_transport_factory=retry_requests.app_transport if retry_requests else None,
         github_api_url=options.github_api_url,
     )
     payload = outcome.to_dict()

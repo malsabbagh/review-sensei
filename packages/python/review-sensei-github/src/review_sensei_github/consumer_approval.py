@@ -5,19 +5,22 @@ canonical same-repository PRs. Raw historical logs never leave the process.
 """
 
 import base64
+import http.client
 import io
 import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 import zipfile
 import zlib
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NamedTuple
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 REPO = "malsabbagh/review-sensei"
 REPO_ID = 1336322077
@@ -119,10 +122,12 @@ class RecoveryRequests:
     def __init__(self, limit):
         require(type(limit) is int and limit > 0, "Invalid recovery request limit.")
         self.remaining = min(limit, MAX_RECOVERY_REQUESTS)
+        self.spent = 0
 
     def reserve(self, count):
         require(self.remaining >= count, "Recovery request limit exhausted.")
         self.remaining -= count
+        self.spent += count
 
     def read(self, path, *, repository=REPO, timeout=30):
         self.reserve(1)
@@ -293,17 +298,17 @@ def require_failed_first_attempt(run):
     )
 
 
-def confirm_original_pr_run(ctx, target, run_id, *, inspecting):
+def confirm_original_pr_run(ctx, target, run_id, *, attempt):
     pr, head, _ = target
     found, inventory = unique_pr_run(ctx, pr, head)
     require(
         found["id"] == run_id and run_binding(found, ctx=ctx) == target,
         "Original PR history changed.",
     )
-    # Inspection can advertise one retry. Attempt two is already in progress
-    # and authenticates its own attempt and actor independently.
-    if inspecting:
+    if attempt is None:
         require_failed_first_attempt(found)
+    else:
+        require(found["run_attempt"] == attempt, "PR retry attempt changed.")
     return inventory
 
 
@@ -715,16 +720,73 @@ def read_job_outcome(repository, job):
     )
 
 
+def download_log(endpoint, sink):
+    """Use exactly the two reserved GETs, with no retries or automatic redirects."""
+    require(
+        re.fullmatch(
+            r"repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/"
+            r"(?:runs/[1-9][0-9]*/attempts/1|jobs/[1-9][0-9]*)/logs",
+            endpoint,
+        )
+        and not {".", ".."}.intersection(endpoint.split("/")),
+        "Unexpected log endpoint.",
+    )
+    headers = {
+        "User-Agent": "ReviewSensei",
+        "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+    }
+    with closing(
+        http.client.HTTPSConnection("api.github.com", timeout=LOG_TIMEOUT)
+    ) as api:
+        api.request("GET", "/" + endpoint, headers=headers)
+        with api.getresponse() as reply:
+            locations = reply.headers.get_all("Location", [])
+            require(
+                reply.status == 302 and len(locations) == 1, "Missing log redirect."
+            )
+            target = urlsplit(locations[0])
+
+    # The signed URL is the only grant on the second connection. Never copy
+    # the API headers, follow another Location, retry or print the URL.
+    require(
+        target.scheme == "https"
+        and re.fullmatch(
+            r"(?:[a-z0-9]+\.blob\.core\.windows\.net|results-receiver\.actions\.githubusercontent\.com)",
+            target.netloc,
+        )
+        and target.path.startswith("/")
+        and not target.fragment,
+        "Unexpected log redirect.",
+    )
+    with closing(
+        http.client.HTTPSConnection(target.netloc, timeout=LOG_TIMEOUT)
+    ) as logs:
+        logs.request("GET", target.path + ("?" + target.query if target.query else ""))
+        with logs.getresponse() as body:
+            require(body.status == 200, "Log download failed.")
+            while chunk := body.read(CHUNK_BYTES):
+                sink.write(chunk)
+            require(not body.length, "Incomplete log download.")
+
+
 def read_log(repository, path, decode):
     """Bound the whole pipe read and child exit in Actions and local inspection."""
-    command = [
-        "gh",
-        "api",
-        "--allow-escape-sequences",  # Raw log bytes: private pipe, never rendered.
-        f"repos/{repository}/{path}",
-    ]
+    env = gh_env()
+    endpoint = f"repos/{repository}/{path}"
+    # Installed retries always supply the workflow token. Local, read-only
+    # inspection without an environment token retains the CLI's keyring.
+    command = (
+        [sys.executable, "-I", "-B", __file__, endpoint]
+        if "GH_TOKEN" in env
+        else [
+            "gh",
+            "api",
+            "--allow-escape-sequences",  # Raw log bytes: private pipe, never rendered.
+            endpoint,
+        ]
+    )
     with subprocess.Popen(
-        command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=gh_env()
+        command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env
     ) as process:
         # A timeout on wait() alone cannot wake a blocked read or readline.
         # Closing the writer on expiry works for both Unix and Windows pipes.
@@ -1565,6 +1627,8 @@ def probe(
         "Invalid PR head.",
     )
     human = False
+    attempt = None
+    retry_actor = None
     if retry:
         run_id, attempt, login, expected_base = retry
         run_id, attempt = number(run_id), number(attempt)
@@ -1573,6 +1637,7 @@ def probe(
         require(
             attempt > 1
             and current["id"] == run_id
+            and type(current["run_attempt"]) is int
             and current["run_attempt"] == attempt
             and user["login"] == login,
             "Could not verify current retry identity.",
@@ -1584,6 +1649,7 @@ def probe(
             and number(user["id"]) not in {APP[1], ACTIONS[1]}
         )
         require(human or actor(user) in (APP, ACTIONS), "Unknown retry actor.")
+        retry_actor = actor(user)
         target = run_binding(current, ctx=ctx)
         require(target == (pr, head, expected_base), "Retry event changed.")
     else:
@@ -1591,6 +1657,23 @@ def probe(
         target = run_binding(found, ctx=ctx)
         require_failed_first_attempt(found)
         run_id = number(found["id"])
+
+    def confirm_retry_identity(read):
+        live = read(f"actions/runs/{run_id}")
+        require(
+            live["id"] == run_id
+            and run_binding(live, ctx=ctx) == target
+            and type(live["run_attempt"]) is int
+            and live["run_attempt"] == attempt
+            and actor(live["triggering_actor"]) == retry_actor,
+            "Current retry identity changed.",
+        )
+
+    def ordinary_review():
+        require(human, "An ordinary retry requires a verified human.")
+        confirm_retry_identity(lambda path: requests.read(path, repository=slug))
+        return {"mode": "review", "requests_used": requests.spent}
+
     original = requests.read(f"actions/runs/{run_id}/attempts/1", repository=slug)
     require(
         original["id"] == run_id
@@ -1600,9 +1683,7 @@ def probe(
         "Original workflow attempt not confirmed.",
     )
     if original["conclusion"] != "failure" and human:
-        return {
-            "mode": "review"
-        }  # A deliberate human retry, not a late-approval success.
+        return ordinary_review()
     require(original["conclusion"] == "failure", "Original run did not fail.")
     data = requests.read(
         f"actions/runs/{run_id}/attempts/1/jobs?per_page=100", repository=slug
@@ -1614,9 +1695,7 @@ def probe(
         if s["conclusion"] not in {"success", "skipped"}
     ]
     if human and REVIEW not in failed:
-        return {
-            "mode": "review"
-        }  # The first English-named review step was not the failed step.
+        return ordinary_review()
     job = review_job(run_id, head, data)
     source = confirm_workflow(original, head, target[2], ctx=ctx)
     expected = attestation(rid, pr, head, target[2], run_id)
@@ -1627,7 +1706,7 @@ def probe(
             raise
         requests.reserve(2)  # The separate whole-job log and its redirect.
         require_ordinary_failure(ctx.repository, job, expected)
-        return {"mode": "review"}
+        return ordinary_review()
     binding = result.get("consumer_retry_binding")
     bound = exact_binding(binding, expected)
     legacy = (
@@ -1681,7 +1760,7 @@ def probe(
             "Original deferred-verdict evidence is incomplete.",
         )
         if human:
-            return {"mode": "review"}  # Positively identified as a different failure.
+            return ordinary_review()
         raise Ineligible("First failure was not a deferred verdict.")
     if retry:
         require(
@@ -1689,7 +1768,7 @@ def probe(
         )
         # Only an approval-only retry depends on the complete PR history.
         # An ordinary human retry has already authenticated its selected run.
-        confirm_original_pr_run(ctx, target, run_id, inspecting=False)
+        confirm_original_pr_run(ctx, target, run_id, attempt=attempt)
     # Only an enrolled provider hold can be superseded by a later full
     # rescan during artifact upload. The original job must already have
     # finished with just the review step failed before we can bind it.
@@ -1736,9 +1815,7 @@ def probe(
     # Each observation must match the original evidence. Never retry a
     # mismatch or replenish the shared review budget.
     for final in (False, True):
-        inventory = confirm_original_pr_run(
-            ctx, target, run_id, inspecting=retry is None
-        )
+        inventory = confirm_original_pr_run(ctx, target, run_id, attempt=attempt)
         closing_read = discovery_reader(ctx)
         require(
             current_approval(
@@ -1794,11 +1871,12 @@ def probe(
         and timestamp(native["submitted_at"]) == approval.submitted_at,
         "Selected App approval changed during recovery verification.",
     )
-    # A tied change request can be dismissed on an earlier page during
-    # the selected lookup. The last page alone cannot show that change.
+    # Any earlier publication used to order the receipts may be dismissed
+    # during the selected lookup, even on a page outside the final tail.
     for review_id in sorted(witnesses):
-        if approval.change_requests.get(review_id) == approval.submitted_at:
-            confirm_witness(review_id)
+        confirm_witness(review_id)
+    if retry_actor is not None:
+        confirm_retry_identity(closing_read)
     # A later verdict need not dismiss this approval. Cover changes that
     # arrived during this lookup within the same bounded observation.
     confirm_closing_state()
@@ -1845,3 +1923,11 @@ READ_ERRORS = (
     IndexError,
     AttributeError,
 )
+
+
+if __name__ == "__main__":
+    # The parent owns the pipe deadline and treats every nonzero exit as a hold.
+    try:
+        download_log(sys.argv[1], sys.stdout.buffer)
+    except (*READ_ERRORS, http.client.HTTPException):
+        raise SystemExit(1) from None

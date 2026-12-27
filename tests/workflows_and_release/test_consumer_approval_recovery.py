@@ -1,5 +1,6 @@
 """Exercise downstream recovery offline, including a synthetic two-run publication."""
 
+import http.client
 import io
 import json
 import os
@@ -170,6 +171,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         g = GitHub("verify")
         self.original = downstream(g.run)
         self.current = downstream(g.current)
+        self.list_running_attempt = True
         self.current["triggering_actor"] = USER
         self.jobs = downstream(g.jobs)
         self.runs = {"total_count": 1, "workflow_runs": [self.original]}
@@ -263,8 +265,11 @@ class ConsumerApprovalTest(unittest.TestCase):
     def probe(self, verify=False, inspect=False, *, attempt=2, **options):
         # The live run is still on attempt one at inspection time. The
         # archived attempt stays unchanged when a retry starts.
-        with patch.object(
-            self, "current", self.current if verify else deepcopy(self.original)
+        with (
+            patch.object(
+                self, "current", self.current if verify else deepcopy(self.original)
+            ),
+            patch.object(self, "list_running_attempt", verify),
         ):
             evidence = policy.probe(
                 SLUG,
@@ -327,6 +332,26 @@ class ConsumerApprovalTest(unittest.TestCase):
             if hasattr(self, "other_first"):
                 return self.other_first
             return next(r for r in self.rescans["workflow_runs"] if r["id"] == 45)
+        if (
+            path
+            == f"actions/workflows/{WORKFLOW}/runs?event=pull_request&head_sha={HEAD}&per_page=100"
+        ):
+            # The workflow listing contains the running attempt. The
+            # attempts/1 endpoint continues to return the original failure.
+            return dict(
+                self.runs,
+                workflow_runs=[
+                    dict(
+                        item,
+                        run_attempt=self.current["run_attempt"],
+                        status=self.current["status"],
+                        conclusion=self.current["conclusion"],
+                    )
+                    if item is self.original and self.list_running_attempt
+                    else item
+                    for item in self.runs["workflow_runs"]
+                ],
+            )
         return {
             "": {"id": RID, "full_name": SLUG, "default_branch": "master"},
             "actions/workflows/review-sensei-review.yml": {
@@ -335,7 +360,6 @@ class ConsumerApprovalTest(unittest.TestCase):
             },
             "actions/runs/21": self.current,
             "actions/runs/21/attempts/1": self.original,
-            f"actions/workflows/{WORKFLOW}/runs?event=pull_request&head_sha={HEAD}&per_page=100": self.runs,
             "actions/runs/20/attempts/1/jobs?per_page=100": self.skipped,
             "actions/runs/21/attempts/1/jobs?per_page=100": self.jobs,
             f"contents/{CALLER}?ref={HEAD}": self.file,
@@ -1999,6 +2023,55 @@ class ConsumerApprovalTest(unittest.TestCase):
                         with self.assertRaises(policy.Ineligible):
                             self.probe(verify=verify, inspect=not verify)
 
+        self.other_publications.extend(
+            dict(self.approval_effect, id=1200 + i, commit_id=TAG) for i in range(98)
+        )
+        for verify in (False, True):
+
+            def dismiss_prior(path, **kwargs):
+                row = self.read(path, **kwargs)
+                if path == "pulls/7/reviews/83":
+                    approved["state"] = "DISMISSED"
+                return row
+
+            with patch.dict(approved, {}), patch.object(policy, "api", dismiss_prior):
+                with self.assertRaises(policy.Ineligible):
+                    self.probe(verify=verify, inspect=not verify)
+                self.assertEqual(approved["state"], "DISMISSED")
+                self.assertEqual(self.approval["state"], "APPROVED")
+
+    def test_retry_binds_the_live_attempt_and_actor_through_closing_reads(self):
+        for change in (
+            "listed_attempt",
+            "current_attempt",
+            "actor_id",
+            "actor_login",
+            "actor_type",
+        ):
+
+            def mutate(path, **kwargs):
+                row = self.read(path, **kwargs)
+                if change == "listed_attempt" and "runs?event=pull_request" in path:
+                    row = deepcopy(row)
+                    row["workflow_runs"][0]["run_attempt"] = 3
+                if path == "pulls/7/reviews/83":
+                    if change == "current_attempt":
+                        self.current["run_attempt"] = 3
+                    elif change.startswith("actor_"):
+                        field = change.removeprefix("actor_")
+                        self.current["triggering_actor"] = dict(
+                            USER, **{field: 987 if field == "id" else "Bot"}
+                        )
+                return row
+
+            with (
+                self.subTest(change=change),
+                patch.dict(self.current, {}),
+                patch.object(policy, "api", mutate),
+            ):
+                with self.assertRaises(policy.Ineligible):
+                    self.probe(verify=True)
+
     def test_dismissed_tied_request_on_an_earlier_page_cannot_order_receipts(self):
         self.provider_failure()
         self.rescan_outcome.update(generation=3, lease_epoch=3)
@@ -2205,6 +2278,118 @@ class ConsumerApprovalTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(policy.Ineligible):
                 self.probe(verify=True, request_limit=bad)
             self.assertFalse(self.reads)
+
+    def test_archive_transport_cannot_spend_a_third_request_on_retry(self):
+        self.provider_failure()
+        operation = WorkflowOperation(HEAD, "review", lambda: None, base_sha=BASE)
+        config = self.t / ".reviewsensei.yml"
+        sent = []
+        location = b"https://logs.blob.core.windows.net/run/archive?fixture=only"
+        redirect = b"HTTP/1.1 302 Found\r\nLocation: " + location + b"\r\n\r\n"
+
+        def connect(connection):
+            # Exercise HTTP serialization and response parsing offline. Any
+            # third connection fails even if the verifier hides the error.
+            sock = connection.sock = MagicMock()
+            sock.sendall.side_effect = lambda data: sent.append((connection.host, data))
+            sock.makefile.return_value = io.BytesIO(responses.pop(0))
+
+        def download(command, **kwargs):
+            self.assertEqual(command[:4], [sys.executable, "-I", "-B", policy.__file__])
+            self.assertEqual(
+                command[-1], f"repos/{SLUG}/actions/runs/21/attempts/1/logs"
+            )
+            child = MagicMock()
+            child.__enter__.return_value = child
+            child.stdout = io.BytesIO()
+            with patch.dict(os.environ, kwargs["env"], clear=True):
+                try:
+                    policy.download_log(command[-1], child.stdout)
+                except policy.Ineligible:
+                    child.wait.return_value = 1
+                else:
+                    child.wait.return_value = 0
+            child.stdout.seek(0)
+            return child
+
+        # Find the exact share required to reach the first archive.
+        before = []
+
+        def stop(*_):
+            before.append(len(self.reads))
+            raise policy.Ineligible("boundary")
+
+        with (
+            patch.object(policy, "read_job_outcome", stop),
+            self.assertRaisesRegex(ReviewInputError, "boundary"),
+        ):
+            self.cli("pull_request", operation)
+        reserved = 2 * runner.EVENT_READ_ATTEMPTS + before[0]
+        for extra, response in (
+            (1, redirect),
+            (2, redirect),
+            (2, b"HTTP/1.1 503 Busy\r\n\r\n"),
+        ):
+            responses = [redirect, response]
+            sent.clear()
+            self.reads.clear()
+            config.write_text(f"schema: 1\napi_request_limit: {reserved + extra}\n")
+            with (
+                self.subTest(extra=extra, response=response[:12]),
+                patch.object(policy, "read_job_outcome", self.read_outcome),
+                patch.object(subprocess, "Popen", side_effect=download),
+                patch.object(http.client.HTTPSConnection, "connect", connect),
+                patch.object(
+                    runner, "run_v6_pilot", side_effect=AssertionError("model")
+                ),
+                patch.object(
+                    runner, "V6CoordinatorClient", side_effect=AssertionError("lease")
+                ),
+                self.assertRaises(ReviewInputError),
+            ):
+                self.cli("pull_request", operation)
+            self.assertEqual(len(self.reads), before[0])
+            if extra == 1:
+                self.assertEqual(sent, [])
+                continue
+            self.assertEqual(
+                [host for host, _ in sent],
+                ["api.github.com", "logs.blob.core.windows.net"],
+            )
+            self.assertIn(b"Authorization: Bearer fixture-only", sent[0][1])
+            self.assertNotIn(b"Authorization:", sent[1][1])
+            self.assertTrue(
+                sent[1][1].startswith(b"GET /run/archive?fixture=only HTTP/1.1")
+            )
+            self.assertFalse((self.t / "cli.json").exists())
+
+        # A successful pair returns exactly the archived review step. The
+        # same path rejects an incomplete stream or an unrelated destination.
+        archive = self.attempt_archive(self.log_bytes)
+        body = (
+            f"HTTP/1.1 200 OK\r\nContent-Length: {len(archive)}\r\n\r\n".encode()
+            + archive
+        )
+        with (
+            patch.dict(os.environ, GITHUB_TOKEN="fixture-only"),
+            patch.object(subprocess, "Popen", side_effect=download),
+            patch.object(http.client.HTTPSConnection, "connect", connect),
+        ):
+            for first, second, count in (
+                (redirect, body, 2),
+                (redirect, body[:-1], 2),
+                (redirect.replace(b".windows.net/", b".windows.net.invalid/"), body, 1),
+            ):
+                responses = [first, second]
+                sent.clear()
+                if first == redirect and second == body:
+                    self.assertEqual(
+                        self.read_outcome(SLUG, self.job), self.original_outcome
+                    )
+                else:
+                    with self.assertRaises(policy.Ineligible):
+                        self.read_outcome(SLUG, self.job)
+                self.assertEqual(len(sent), count)
 
     def test_original_job_discovery_does_not_charge_archive_time(self):
         self.provider_failure()
@@ -2911,8 +3096,14 @@ class ConsumerApprovalTest(unittest.TestCase):
             self.assertEqual(paths, [archive_path, job_path])
             full_cost = len(self.reads) + 4
             paths.clear()
+            # One request short prevents the final live attempt and actor
+            # check. Two short cannot reserve the whole-job download pair.
             with self.assertRaisesRegex(policy.Ineligible, "request limit"):
                 self.probe(verify=True, request_limit=full_cost - 1)
+            self.assertEqual(paths, [archive_path, job_path])
+            paths.clear()
+            with self.assertRaisesRegex(policy.Ineligible, "request limit"):
+                self.probe(verify=True, request_limit=full_cost - 2)
             self.assertEqual(paths, [archive_path])
             job_exit = 1
             with self.assertRaisesRegex(policy.Ineligible, "could not be read"):
@@ -3127,6 +3318,43 @@ class ConsumerApprovalTest(unittest.TestCase):
                 ]
             )
         return rc, json.loads(output.getvalue())
+
+    def test_ordinary_retry_carries_probe_spend_into_both_github_transports(self):
+        # The original review step succeeded. A human retry must classify
+        # the actual first attempt before entering ordinary review.
+        review = WorkflowOperation(HEAD, "review", MagicMock(), base_sha=BASE)
+        config = self.t / ".reviewsensei.yml"
+        limit = 16
+        config.write_text(f"schema: 1\napi_request_limit: {limit}\n")
+        reads = []
+
+        def open_fixture(request, **_):
+            reads.append(request.full_url)
+            return io.BytesIO(b"{}")
+
+        def exercise(
+            config, *, workflow_token_transport, app_transport_factory=None, **_
+        ):
+            self.assertIsNotNone(app_transport_factory)
+            app = app_transport_factory(MagicMock(token="synthetic-app"))
+            config.workflow_operation.verify()
+            for _ in range(limit):
+                workflow_token_transport.request("GET", "/user")
+                app.request("GET", "/installation")
+            self.fail("an ordinary review reset the request allowance")
+
+        with (
+            patch.dict(self.original, conclusion="success"),
+            patch.object(runner, "run_v6_pilot", side_effect=exercise),
+            patch("urllib.request.OpenerDirector.open", side_effect=open_fixture),
+            self.assertRaisesRegex(ReviewInputError, "request limit"),
+        ):
+            self.cli("pull_request", review)
+        review.verify.assert_called_once_with()
+        self.assertGreaterEqual(len(reads), 2)
+        self.assertEqual(
+            len(reads) + len(self.reads) + 2 * runner.EVENT_READ_ATTEMPTS, limit
+        )
 
     def test_retry_enforces_the_trusted_request_limit_before_new_effects(self):
         self.provider_failure()
