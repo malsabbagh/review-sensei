@@ -187,6 +187,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             g.tag,
         )
         self.file = g.file
+        self.checks["check_runs"][0]["id"] = 71
         self.base_file = self.file
         self.review = "pulls/7/reviews?per_page=100"
         self.later = None
@@ -476,7 +477,6 @@ class ConsumerApprovalTest(unittest.TestCase):
 
     def provider_failure(self, diagnostic="v6_batch_partial:provider_failed"):
         self._configure_rescan_runs()
-        self.checks["check_runs"][0]["id"] = 71
         self.original_outcome = {
             "protocol": "v6",
             "status": "hold",
@@ -1012,13 +1012,18 @@ class ConsumerApprovalTest(unittest.TestCase):
 
     def test_rescan_may_start_after_failure_during_original_job_cleanup(self):
         self.provider_failure()
-        # Review failed at 00:00, rescan started at 00:01, cleanup finished
-        # at 00:02, and the native approval arrived at 00:04.
-        self.job["completed_at"] = "2026-12-15T00:02:00Z"
-        self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
-        self.assertEqual(self.probe(verify=True), "approved")
+        # Review failed at 00:00. The rescan started at 00:01 and published
+        # approval at 00:04. Its receipt was bound at 00:04:30, after the
+        # original job finished in each case.
+        for end in ("00:02:00", "00:04:00", "00:04:15"):
+            with self.subTest(cleanup=end):
+                self.job["completed_at"] = f"2026-12-15T{end}Z"
+                self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
+                self.assertEqual(self.probe(verify=True), "approved")
         for obj, changes in (
-            (self.job, {"completed_at": self.approval["submitted_at"]}),
+            (self.job, {"status": "in_progress"}),
+            (self.job, {"completed_at": "2026-12-14T23:59:59Z"}),
+            (self.job["steps"][-1], {"conclusion": "failure"}),
             (self.job["steps"][6], {"completed_at": self.rescan["created_at"]}),
             (self.job["steps"][6], {"completed_at": self.approval["submitted_at"]}),
             (self.job["steps"][6], {"status": "in_progress"}),
@@ -2505,6 +2510,29 @@ class ConsumerApprovalTest(unittest.TestCase):
             with self.subTest(verify=verify), self.assertRaises(policy.Ineligible):
                 self.probe(verify=verify)
 
+    def test_live_check_requires_a_positive_integer_id_even_for_deferred_recovery(self):
+        for provider in (False, True):
+            if provider:
+                self.provider_failure()
+            check = self.checks["check_runs"][0]
+            for verify, value in product(
+                (False, True), (None, False, True, 0, -1, "71", 71.0)
+            ):
+                with (
+                    self.subTest(provider=provider, verify=verify, value=value),
+                    patch.dict(check, id=value),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=verify, inspect=not verify)
+            with patch.dict(check, {}):
+                del check["id"]
+                for verify in (False, True):
+                    with (
+                        self.subTest(provider=provider, verify=verify, missing=True),
+                        self.assertRaises(policy.Ineligible),
+                    ):
+                        self.probe(verify=verify, inspect=not verify)
+
     def test_duplicate_app_checks_are_ambiguous_even_if_both_pass(self):
         self.checks["check_runs"].append(dict(self.checks["check_runs"][0], id=999))
         self.checks["total_count"] = 2
@@ -2910,6 +2938,9 @@ class ConsumerApprovalTest(unittest.TestCase):
                     expected_scope if scoped else None,
                 )
                 self.assertNotIn("consumer_rescan_binding", record)
+        # The App approved at 00:04. The original job finished uploading
+        # artifacts before this rescan wrote its binding at 00:04:30.
+        self.job["completed_at"] = "2026-12-15T00:04:15Z"
         with patch.object(runner, "run_v6_pilot", return_value=success):
             rc, result = self.cli("issue_comment", rescan, attempt=1, run_id=41)
         self.assertEqual(rc, 0)
@@ -2945,8 +2976,10 @@ class ConsumerApprovalTest(unittest.TestCase):
                 (receipt["model_calls_started"], receipt["publication_writes"]), (0, 0)
             )
             for bad in (b"", self.rescan_log + b"\n" + self.rescan_log):
-                self.rescan_log = bad
-                with self.assertRaises(ReviewInputError):
+                with (
+                    patch.object(self, "rescan_log", bad),
+                    self.assertRaises(ReviewInputError),
+                ):
                     self.cli("pull_request", review)
             del original["consumer_provider_retry_version"]
             self.log_bytes = terminal(original)

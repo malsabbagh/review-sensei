@@ -125,9 +125,14 @@ or new permission.
 An explicitly chosen human retry authenticates its own run and first
 attempt before classification. Only approval recovery requires a unique
 PR run. Read each candidate's first attempt independently of later reruns.
-A queued command can predate a failure, so check when the review step
-started. Exclude proven skips and nonoverlapping steps before validating
-the signed workflow. Require one matching receipt and a complete listing
+A queued command can predate a failure. Order a provider rescan and its
+approval after the original failed review step, even if the original job
+was still uploading diagnostics. Bind only after confirming the completed
+job and its isolated failure. Require a positive live check ID throughout.
+Exclude a verified empty attempt or a skipped zero-step caller. For an
+overlapping attempt with a reusable job, verify the signed workflow and
+its complete job layout before excluding skipped or nonoverlapping steps.
+Require one matching receipt and a complete listing
 of at most 100 runs created by the approval time on the exact base and
 default branch. Recheck the first attempt's branch independently. A
 settled command from the signed runner can identify another PR even if

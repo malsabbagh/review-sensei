@@ -348,7 +348,7 @@ def review_job(run_id, head, data, *, success=False):
 class Approval(NamedTuple):
     review_id: int
     submitted_at: datetime
-    check_id: int | None
+    check_id: int
     publications: dict[int, datetime]
     change_requests: dict[int, datetime]
     coincident_effects: frozenset[int]
@@ -444,12 +444,15 @@ def current_check(target, ctx, read):
         "&filter=all&per_page=100",
     )
     require(
-        checks["total_count"] == len(checks["check_runs"]) == 1,
+        type(checks["total_count"]) is int
+        and checks["total_count"] == len(checks["check_runs"]) == 1,
         "Missing or ambiguous App check.",
     )
     check = checks["check_runs"][0]
     require(
-        check["app"]["id"] == APP_ID
+        type(check.get("id")) is int
+        and check["id"] > 0
+        and check["app"]["id"] == APP_ID
         and check["name"] == "ReviewSensei"
         and check["external_id"] == "reviewsensei-review-v1"
         and check["head_sha"] == head
@@ -459,7 +462,7 @@ def current_check(target, ctx, read):
         and binding(check["pull_requests"][0], ctx) == target,
         "App check is not a unique success for this PR and commit.",
     )
-    return check.get("id")
+    return check["id"]
 
 
 def confirm_live_target(target, ctx, check_id, read):
@@ -476,7 +479,7 @@ def confirm_live_target(target, ctx, check_id, read):
     )
 
 
-def current_approval(target, job, *, ctx, reads, read, final_snapshot=None):
+def current_approval(target, failed_at, *, ctx, reads, read, final_snapshot=None):
     pr, head, _ = target
     check_id = current_check(target, ctx, read)
     app_reviews = [
@@ -511,7 +514,7 @@ def current_approval(target, job, *, ctx, reads, read, final_snapshot=None):
     # GitHub may report several events in the same second. A review ID
     # cannot establish the order of conflicting verdicts or job completion.
     require(
-        latest["state"] == "APPROVED" and submitted > timestamp(job["completed_at"]),
+        latest["state"] == "APPROVED" and submitted > failed_at,
         "No current App approval after the failure.",
     )
     require(
@@ -1238,8 +1241,9 @@ def prior_publication_time(result, step, original, approval):
         and result["check_run_id"] == approval.check_id,
         "Unconfirmed same-revision command.",
     )
-    # The signed v6 post-delivery verifier issues verdict 1 only after
-    # matching a native CHANGES_REQUESTED review to this exact effect.
+    # A failed check enforces a block even with a COMMENTED review, but
+    # v6_post_delivery only emits published_review_verdict=1 for a verified
+    # CHANGES_REQUESTED effect. A comment-only hold has no settled verdict.
     records = (
         approval.change_requests
         if result["published_review_verdict"] == 1
@@ -1276,6 +1280,16 @@ def verify_prior_publications(prior, matched, approval):
         )
 
 
+def failed_review_time(job):
+    """The original job is complete and review_job isolated its only failure."""
+    failed = next(step for step in job["steps"] if step["name"] == REVIEW)
+    require(failed.get("status") == "completed", "Unconfirmed review failure.")
+    _, end = rescan_interval(
+        failed, (timestamp(job["started_at"]), timestamp(job["completed_at"]))
+    )
+    return end
+
+
 def completed_approval_command(ctx, target, job, original, approval):
     """Check every plausible first attempt for one matching publication.
 
@@ -1286,13 +1300,7 @@ def completed_approval_command(ctx, target, job, original, approval):
     # A deferred verdict already has its own original publication. A command
     # receipt can explain a simultaneous comment, never a provider failure.
     accounting_only = deferred(original)
-    # review_job already authenticated one failed review step. Uploads and
-    # cleanup can overlap the next review, but approval must postdate the job.
-    failed = next(step for step in job["steps"] if step["name"] == REVIEW)
-    require(failed.get("status") == "completed", "Unconfirmed review failure.")
-    _, failed_at = rescan_interval(
-        failed, (timestamp(job["started_at"]), timestamp(job["completed_at"]))
-    )
+    failed_at = failed_review_time(job)
     approved_at = approval.submitted_at
     # An approving run can queue before the failure, but cannot be created
     # after the approval. Exclude those later runs before bounding the page.
@@ -1574,9 +1582,15 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
         # Only an approval-only retry depends on the complete PR history.
         # An ordinary human retry has already authenticated its selected run.
         confirm_original_pr_run(ctx, target, run_id, inspecting=False)
+    # Only an enrolled provider hold can be superseded by a later full
+    # rescan during artifact upload. The original job must already have
+    # finished with just the review step failed before we can bind it.
+    failed_at = (
+        failed_review_time(job) if provider_failure else timestamp(job["completed_at"])
+    )
     reads = ReviewReads()
     approval = current_approval(
-        target, job, ctx=ctx, reads=reads, read=discovery_reader(ctx)
+        target, failed_at, ctx=ctx, reads=reads, read=discovery_reader(ctx)
     )
     approved = approval.review_id
     require(
@@ -1586,8 +1600,7 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
     extra = {}
     if provider_failure:
         require(
-            type(approval.check_id) is int
-            and approval.check_id == result["check_run_id"],
+            approval.check_id == result["check_run_id"],
             "The original App check changed.",
         )
         if rescan is not None:
@@ -1635,7 +1648,7 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
         require(
             current_approval(
                 target,
-                job,
+                failed_at,
                 ctx=ctx,
                 reads=reads,
                 read=closing_read,

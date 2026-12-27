@@ -805,8 +805,13 @@ own Actions job is not replayed. A missing PR base holds before review.
   planning job and at most one review job. A plan cannot contain a
   review step. An extra or unknown job stops recovery even when the
   named review job was skipped or finished before approval.
-  Approval must still postdate the entire failed job. After reading the
-  archives, the inspector and retry each make two bounded checks of the
+  For an enrolled provider failure, approval may arrive while the
+  original job uploads diagnostics. Before binding the rescan, the
+  verifier must observe a completed first attempt with only the review
+  step failed. A deferred verdict still requires approval after the
+  whole job. Each live App check must have the same positive integer ID.
+  After reading the archives, the inspector and retry each make two
+  bounded checks of the
   workflow history followed by the full review history. Each must
   confirm the original run is unique and the same approval remains
   current. An older approval can remain visible after a newer verdict.
