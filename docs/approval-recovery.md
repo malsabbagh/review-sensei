@@ -754,8 +754,10 @@ own Actions job is not replayed. A missing PR base holds before review.
   A pre-publication policy skip or a read-only analysis can also rule
   out a command. A pause or uncertain write cannot.
   The matching rescan still needs the exact PR head, original base,
-  failed run and job. After reading the archives, the inspector and retry
-  recheck the App evidence and confirm the original run remains unique.
+  failed run and job. An in-progress command can be excluded only when
+  its authenticated first attempt started strictly after approval.
+  After reading the archives, the inspector and retry confirm the original
+  run remains unique, then recheck the live App check, approval and PR.
   The inspector also confirms the run still reports a failed first
   attempt. It cannot recommend a retry that has already started.
   Each terminal diagnostic must fit in 16 KiB. Too many candidates or

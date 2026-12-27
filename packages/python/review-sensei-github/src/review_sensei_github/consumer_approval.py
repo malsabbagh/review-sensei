@@ -811,7 +811,7 @@ def candidate_review_step(run_id, base, data, *, window, approved_at, failed_at)
     return step
 
 
-def first_rescan_attempt(ctx, listed, base):
+def first_rescan_attempt(ctx, listed, base, approved_at):
     """The workflow list describes the latest attempt, even for an old approval."""
     attempt = listed.get("run_attempt")
     require(type(attempt) is int and attempt > 0, "Unconfirmed rescan attempt.")
@@ -828,10 +828,25 @@ def first_rescan_attempt(ctx, listed, base):
         and run["head_sha"] == base
         and type(run["run_attempt"]) is int
         and run["run_attempt"] == 1
-        and run["status"] == "completed"
         and (attempt > 1 or run["conclusion"] == listed["conclusion"]),
         "Rescan workflow or revision changed.",
     )
+    # A queued command can start after the approval. Use attempt one's
+    # own timestamp, never the start time of a later retry in the listing.
+    if run["status"] == "in_progress" and run["conclusion"] is None:
+        start = run.get("run_started_at")
+        require(isinstance(start, str), "Missing first-attempt start.")
+        try:
+            started = timestamp(start)
+        except ValueError:
+            raise Ineligible("Invalid first-attempt start.") from None
+        require(
+            timestamp(run["created_at"]) <= started <= timestamp(run["updated_at"]),
+            "Inconsistent first-attempt timing.",
+        )
+        if started > approved_at:
+            return None
+    require(run["status"] == "completed", "Unfinished overlapping command.")
     if run["conclusion"] in (
         "failure",
         "skipped",
@@ -1034,9 +1049,11 @@ def completed_rescan(ctx, target, job, original, approval):
         created = timestamp(candidate["created_at"])
         updated = timestamp(candidate["updated_at"])
         require(created <= updated, "Invalid rescan workflow interval.")
-        if not created <= approved_at <= updated:
+        if created > approved_at or (
+            candidate["status"] == "completed" and updated < approved_at
+        ):
             continue
-        run = first_rescan_attempt(ctx, candidate, base)
+        run = first_rescan_attempt(ctx, candidate, base, approved_at)
         if run is None:
             continue
         updated = timestamp(run["updated_at"])
@@ -1273,13 +1290,15 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
                 ),
             }
         extra["rescan_run"] = completed_rescan(ctx, target, job, result, approval)
-        require(
-            current_approval(target, job, ctx=ctx) == approval,
-            "App evidence changed during rescan verification.",
-        )
     # A competing run or a retry of the same run can appear during log
     # downloads before the App check or native review has changed.
     confirm_original_pr_run(ctx, target, run_id, inspecting=retry is None)
+    # Even a skipped caller requires another job read. Recheck the live
+    # check, approval and PR after those reads, on both recovery paths.
+    require(
+        current_approval(target, job, ctx=ctx) == approval,
+        "App evidence changed during recovery verification.",
+    )
     return {
         **extra,
         "mode": "approved" if retry else "eligible",

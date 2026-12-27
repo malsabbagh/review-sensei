@@ -729,6 +729,66 @@ class ConsumerApprovalTest(unittest.TestCase):
                             self.probe(verify=verify)
         self.assertTrue(all(c.args[1]["run_id"] != 45 for c in self.log.call_args_list))
 
+    def test_final_history_read_cannot_hide_lost_approval(self):
+        self.provider_failure()
+        for verify in (False, True):
+            for obj, change in (
+                (self.approval, {"state": "DISMISSED"}),
+                (self.checks["check_runs"][0], {"conclusion": "failure"}),
+                (self.live, {"state": "closed"}),
+            ):
+                calls = []
+
+                def live_read(path, *, repository=REPO, pages=False):
+                    result = self.read(path, repository=repository, pages=pages)
+                    if path == "actions/runs/20/attempts/1/jobs?per_page=100":
+                        calls.append(path)
+                        if len(calls) == 2:
+                            obj.update(change)
+                    return result
+
+                with (
+                    self.subTest(verify=verify, change=change),
+                    patch.dict(obj, {}),
+                    patch.object(policy, "api", live_read),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=verify, inspect=not verify)
+                self.assertEqual(len(calls), 2)
+
+    def test_only_authenticated_late_start_excludes_an_unfinished_command(self):
+        self.provider_failure()
+        other = dict(
+            self.rescan,
+            id=45,
+            status="in_progress",
+            conclusion=None,
+            run_started_at="2026-12-15T00:04:01Z",
+        )
+        self.rescans = {"total_count": 2, "workflow_runs": [other, self.rescan]}
+        self.other_first = deepcopy(other)
+        self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
+        self.assertEqual(self.probe(verify=True), "approved")
+        self.assertNotIn(
+            ("actions/runs/45/attempts/1/jobs?per_page=100", SLUG), self.reads
+        )
+        for changes in (
+            {"run_started_at": None},
+            {"run_started_at": self.approval["submitted_at"]},
+            {"run_started_at": "2026-12-15T00:03:50Z"},
+            {"run_started_at": "2026-12-15T00:05:01Z"},
+            {"head_sha": TAG},
+            {"run_attempt": 2},
+            {"workflow_id": WORKFLOW + 1},
+        ):
+            for verify in (False, True):
+                with (
+                    self.subTest(verify=verify, changes=changes),
+                    patch.dict(self.other_first, changes),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=verify, inspect=not verify)
+
     def test_queued_rescan_is_ordered_by_review_start_and_not_creation(self):
         self.provider_failure()
         self.rescan["created_at"] = "2026-12-14T23:59:00Z"
