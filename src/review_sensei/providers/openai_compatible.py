@@ -11,6 +11,7 @@ import errno
 import json
 import math
 import os
+import re
 import ssl
 import stat
 import unicodedata
@@ -18,7 +19,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from http.client import HTTPException, HTTPResponse
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import (
@@ -63,24 +64,54 @@ DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 OPENAI_CHAT_BACKENDS = frozenset({"openai", "openai-compatible"})
 
 
-class _ChunkFraming:
-    """Observe framing lines while http.client owns all chunk decoding."""
+# RFC 9112 section 7.1. Bound framing separately from generated content.
+_CHUNK_FRAMING_BYTES = 64 * 1024
+_TRAILER_BYTES = 16 * 1024
+_TOKEN = rb"[!#$%&'*+.^_\x60|~0-9A-Za-z-]++"
+_QUOTED = rb'"(?:[\t !#-\x5b\x5d-\x7e\x80-\xff]|\\[\t \x21-\x7e\x80-\xff])*+"'
+_CHUNK_HEADER = re.compile(
+    rb"([0-9a-fA-F]++)"
+    rb"(?:[ \t]*+;[ \t]*+"
+    + _TOKEN
+    + rb"(?:[ \t]*+=[ \t]*+(?:"
+    + _TOKEN
+    + rb"|"
+    + _QUOTED
+    + rb"))?)*+\r\n"
+)
+_TRAILER = re.compile(_TOKEN + rb":[\t \x21-\x7e\x80-\xff]*+\r\n")
 
-    def __init__(self, stream: Any) -> None:
-        self.stream = stream
-        self.terminated = False
 
-    def readline(self, limit: int = -1) -> bytes:
-        # HTTPResponse tolerates EOF and lone LF after the zero-size chunk.
-        # Only a real empty CRLF line proves that the trailers ended.
-        line = self.stream.readline(limit)
-        if not line.endswith(b"\r\n"):
-            raise ProviderError("Hosted Chat chunk framing is incomplete")
-        self.terminated = line == b"\r\n"
-        return line
+def _read_chunked_body(response: HTTPResponse, maximum: int) -> bytearray:
+    """Read the buffered wire once, before http.client discards delimiters."""
+    stream = response.fp
+    body = bytearray()
+    remaining = _CHUNK_FRAMING_BYTES
+    while True:
+        header = stream.readline(remaining)
+        match = _CHUNK_HEADER.fullmatch(header)
+        if not match:
+            raise ProviderError("Hosted Chat chunk header is invalid or too long")
+        remaining -= len(header)
+        size = int(match[1], 16)
+        if not size:
+            break
+        if size > maximum - len(body) or remaining < 2:
+            raise ProviderError("Hosted Chat chunk exceeds the configured limit")
+        chunk = stream.read(size)
+        if len(chunk) != size or stream.read(2) != b"\r\n":
+            raise ProviderError("Hosted Chat chunk is incomplete")
+        remaining -= 2
+        body.extend(chunk)
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self.stream, name)
+    remaining = _TRAILER_BYTES
+    while True:
+        line = stream.readline(remaining)
+        if line == b"\r\n":
+            return body
+        if not _TRAILER.fullmatch(line):
+            raise ProviderError("Hosted Chat trailer is invalid or too long")
+        remaining -= len(line)
 
 
 def _read_hosted_body(response: HTTPResponse, maximum: int) -> bytearray:
@@ -95,12 +126,7 @@ def _read_hosted_body(response: HTTPResponse, maximum: int) -> bytearray:
             or not response.chunked
         ):
             raise ProviderError("Hosted Chat response has ambiguous framing")
-        framing = _ChunkFraming(response.fp)
-        response.fp = cast(Any, framing)
-        body = read_bounded_body(response, maximum, label=label)
-        if not framing.terminated:
-            raise ProviderError("Hosted Chat chunk termination is unconfirmed")
-        return body
+        return _read_chunked_body(response, maximum)
     # Connection close alone cannot distinguish success from a dropped reply.
     # getheader joins duplicate values with commas, so reject non-decimal text.
     length = (declared or "").strip(" \t")

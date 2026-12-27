@@ -28,6 +28,17 @@ class ReserveTransportTests(unittest.TestCase):
         config, _, decision = harness._prepare([0], cap=1)
         context = config.fresh_analysis_context_loader()
         requests, messages = [], []
+        wire_reads, unread = [], []
+
+        class TrackedWire(io.BytesIO):
+            def read(self, size=-1):
+                wire_reads.append(size)
+                return super().read(size)
+
+            def close(self):
+                if not self.closed:
+                    unread.append(len(self.getvalue()) - self.tell())
+                super().close()
 
         def open_fixture(request, **_):
             assert_transport_admission(request)
@@ -71,6 +82,10 @@ class ReserveTransportTests(unittest.TestCase):
                 "missing_blank": b"0\r\n",
                 "missing_trailer_end": b"0\r\nX-Receipt: incomplete\r\n",
                 "bare_lf": b"0\r\n\n",
+                "oversize_trailers": b"0\r\n" + b"X-Receipt: 123\r\n" * 1500 + b"\r\n",
+                "exact_trailers": b"0\r\nX:" + b"x" * (16 * 1024 - 6) + b"\r\n\r\n",
+                "bad_trailer": b"0\r\nno colon\r\n\r\n",
+                "signed_zero": b"-0\r\n\r\n",
                 "mixed": b"0\r\n\r\n",
                 "duplicate": b"0\r\n\r\n",
             }
@@ -85,8 +100,40 @@ class ReserveTransportTests(unittest.TestCase):
             }.get(framing, "Transfer-Encoding: chunked")
             if framing in endings:
                 body = f"{len(body):x}\r\n".encode() + body + b"\r\n" + endings[framing]
+            elif framing == "oversize_framing":
+                extension = b";x=" + b"a" * 32768 + b"\r\n"
+                body = (
+                    b"2"
+                    + extension
+                    + body[:2]
+                    + b"\r\n"
+                    + f"{len(body) - 2:x}".encode()
+                    + extension
+                    + body[2:]
+                    + b"\r\n0\r\n\r\n"
+                )
+            elif framing == "split":
+                body = (
+                    b'2;id="a;b"\r\n'
+                    + body[:2]
+                    + b"\r\n"
+                    + f"{len(body) - 2:X};foo=bar\r\n".encode()
+                    + body[2:]
+                    + b"\r\n00;last\r\n\r\n"
+                )
+            elif headers == "Transfer-Encoding: chunked":
+                size = f"{len(body):x}".encode()
+                header = {
+                    "signed": b"+" + size,
+                    "neg": b"-1",
+                    "bad_extension": size + b";x=",
+                    "bad_delimiter": size,
+                    "too_large": b"F" * 128,
+                }[framing]
+                delimiter = b"!!" if framing == "bad_delimiter" else b"\r\n"
+                body = header + b"\r\n" + body + delimiter + b"0\r\n\r\n"
             sock = Mock()
-            sock.makefile.return_value = io.BytesIO(
+            sock.makefile.return_value = TrackedWire(
                 f"HTTP/1.1 200 OK\r\n{headers}\r\n\r\n".encode() + body
             )
             response = HTTPResponse(sock, method="POST")
@@ -117,6 +164,12 @@ class ReserveTransportTests(unittest.TestCase):
             step_summary_sink=messages.append,
         )
         result = harness.fixture.run_pilot(config)
+        if framing in {"oversize_trailers", "oversize_framing"}:
+            self.assertGreater(unread[0], 0, "stop when the metadata budget runs out")
+        if framing in {"neg", "too_large"}:
+            self.assertFalse(
+                wire_reads, "reject an invalid size before reading chunk data"
+            )
         self.assertEqual(len(requests), len(statuses))
         self.assertFalse(decision.requests)
         self.assertEqual(result.operation_model_calls_total, len(requests))
@@ -145,6 +198,17 @@ class ReserveTransportTests(unittest.TestCase):
             "exact",
             "chunked",
             "trailers",
+            "split",
+            "signed",
+            "neg",
+            "signed_zero",
+            "too_large",
+            "oversize_trailers",
+            "exact_trailers",
+            "oversize_framing",
+            "bad_delimiter",
+            "bad_extension",
+            "bad_trailer",
             "close",
             "missing_blank",
             "missing_trailer_end",
@@ -159,7 +223,13 @@ class ReserveTransportTests(unittest.TestCase):
             with self.subTest(framing=framing):
                 result, usage = self._run([200], reserve=1, framing=framing)
                 self.assertEqual(usage.transport_retries, 0)
-                if framing in {"exact", "chunked", "trailers"}:
+                if framing in {
+                    "exact",
+                    "chunked",
+                    "trailers",
+                    "split",
+                    "exact_trailers",
+                }:
                     self.assertEqual(result.status, "completed", result.diagnostic)
                     self.assertEqual(usage.output_reserved, 0)
                 else:

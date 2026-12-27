@@ -182,7 +182,10 @@ that add up. Generated text requires a positive completion count within the
 request's output limit. If the provider reports reasoning usage, at least
 one completion token must remain for the text. The HTTP response must have
 one exact `Content-Length` or a complete chunked transfer, including the
-empty line after the trailers. Connection close alone cannot prove delivery.
+empty line after the trailers. The reader validates hexadecimal sizes and
+each chunk delimiter before accepting the response. It allows up to 64 KiB
+of chunk headers and delimiters in total and 16 KiB of trailers including
+the final empty line. Connection close alone cannot prove delivery.
 An incomplete response retains its reservation and cannot approve a review.
 If an alias returns a different identifier, choose a supported model that
 the service echoes exactly. A missing or inconsistent
