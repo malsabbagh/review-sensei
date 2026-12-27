@@ -8,6 +8,8 @@ Decision owner: ReviewSensei maintainers
 
 Related issue: Maintainer request following [PR #747](https://github.com/malsabbagh/review-sensei/pull/747)
 
+[PR #909](https://github.com/malsabbagh/review-sensei/pull/909) extends recovery to downstream callers.
+
 ## Context
 
 When a disposition clears the last finding, the App can approve a commit
@@ -101,8 +103,8 @@ publication with the specific unverified-verdict diagnostic.
 
 Ignore a skipped caller only after proving its sole first-attempt job ran
 zero steps on the exact PR and revisions. Repeat this check on retry.
-Treat an enrolled partial or unverified provider failure as unresolved until
-a later full rescan publishes a complete verdict. Preserve the original
+Treat an enrolled direct, partial or unverified provider failure as
+unresolved until a later full rescan publishes a complete verdict. Preserve the original
 failure and usage records. The rescan writes a binding in its existing
 terminal outcome and cannot certify its own eventual Actions success.
 
@@ -114,6 +116,14 @@ the repository, PR, head, base, run and job IDs. Read only the two bounded
 terminal records. Reject missing evidence before any new lease, provider
 call or publication. Older provider failures stay ineligible even after a
 channel update. This adds no automatic restart or new permission.
+
+An explicitly chosen human retry authenticates its own run and first
+attempt before classification. Only approval recovery requires a unique
+PR run. A later successful rerun of a command cannot be the first-attempt
+rescan. Match the review step to the approval time and reject ambiguous
+matches or incomplete evidence. Offline qualification follows one failed
+provider call and one full rescan through the same coordinator and App
+check, then verifies the retry without a new lease or model call.
 
 ### Historical deferred verdicts
 

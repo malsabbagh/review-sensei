@@ -689,7 +689,9 @@ own Actions job is not replayed. A missing PR base holds before review.
   one matching PR run. It can disregard a skipped draft caller only when
   GitHub confirms one skipped `review` job on attempt one with zero steps,
   on the same repository, PR, head and base. The retry checks that history
-  again. Any competing execution or incomplete listing stops recovery.
+  again. Any competing execution or incomplete listing stops approval
+  recovery. An ordinary human retry of a different failure checks its own
+  selected run first and retains its normal behavior.
 - For an eligible unverified verdict, use **Re-run failed jobs** on the
   original workflow. The signed CLI must have printed the released, unverified
   verdict and its repository, PR, head, base and run ID in its final diagnostic.
@@ -698,9 +700,11 @@ own Actions job is not replayed. A missing PR base holds before review.
   inference or publish another review. Only attempt two can succeed by this route.
 - For a provider failure, both the original job and a later successful full
   rescan must have run a signed version supporting provider recovery. The
-  rescan is a separate, potentially paid review. An approval or green App
-  check alone cannot qualify the retry. Wait for the rescan to finish and
-  run the inspector. Only an eligible `rerun-failed-job` result permits
+  rescan is a separate, potentially paid review. A command that succeeds
+  only on a later attempt cannot supply the first-attempt rescan receipt.
+  An approval or green App check alone cannot qualify the retry. Wait for
+  the rescan to finish and run the inspector. Only an eligible
+  `rerun-failed-job` result permits
   **Re-run failed jobs** on the original PR run. Attempt two verifies both
   published reviews, the original App check and the settled rescan receipt
   before acquiring a lease. It reports the original job and rescan run with

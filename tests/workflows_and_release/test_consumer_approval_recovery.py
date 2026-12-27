@@ -1,4 +1,4 @@
-"""Downstream approval recovery: substitute GitHub reads, never a provider or writer."""
+"""Exercise downstream recovery offline, including a synthetic two-run publication."""
 
 import io
 import json
@@ -455,6 +455,24 @@ class ConsumerApprovalTest(unittest.TestCase):
             ):
                 self.probe(verify=verify)
 
+    def test_successful_rerun_cannot_identify_the_approving_rescan(self):
+        self.provider_failure()
+        other = dict(self.rescan, id=45, run_attempt=2)
+        self.rescans = {"total_count": 2, "workflow_runs": [other, self.rescan]}
+        # The query reports the last attempt's success. Its failed first
+        # attempt cannot be the successful first-attempt publication.
+        self.other_jobs["jobs"][1]["conclusion"] = "failure"
+        self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
+        self.assertEqual(self.probe(verify=True), "approved")
+        self.assertNotIn(
+            ("actions/runs/45/attempts/1/jobs?per_page=100", SLUG), self.reads
+        )
+        for attempt in (None, 0, True, "2", 1):
+            with self.subTest(attempt=attempt), patch.dict(other, run_attempt=attempt):
+                for verify in (False, True):
+                    with self.assertRaises(policy.Ineligible):
+                        self.probe(verify=verify)
+
     def test_provider_failure_uses_only_fresh_completed_rescan_on_retry(self):
         self.provider_failure()
         with (
@@ -468,6 +486,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             ),
         ):
             for diagnosis in (
+                "provider_failed",
                 "v6_batch_partial:provider_failed",
                 "v6_batch_unverified:provider_failed",
             ):
@@ -815,6 +834,46 @@ class ConsumerApprovalTest(unittest.TestCase):
             self.probe(verify=True)
         self.assertFalse((self.t / "summary").exists())
 
+    def test_ordinary_human_retry_classifies_selected_run_before_listing_history(self):
+        for history in (
+            [self.original],
+            [self.original, dict(self.original, id=22)],
+        ):
+            self.runs = {"total_count": 2, "workflow_runs": history}
+            with self.subTest(listed=len(history)):
+                self.reads.clear()
+                with patch.dict(self.original, conclusion="success"):
+                    self.assertEqual(self.probe(verify=True), "review")
+                with patch.dict(self.job["steps"][6], conclusion="skipped"):
+                    self.assertEqual(self.probe(verify=True), "review")
+                with patch.object(
+                    self,
+                    "log_bytes",
+                    terminal(
+                        dict(
+                            self.history,
+                            diagnostic="credential_unavailable",
+                            consumer_retry_binding=policy.attestation(
+                                RID, 7, HEAD, BASE, 21
+                            ),
+                        )
+                    ),
+                ):
+                    self.assertEqual(self.probe(verify=True), "review")
+                self.assertFalse(
+                    any("runs?event=pull_request" in p for p, _ in self.reads)
+                )
+                # The same histories still cannot authorize approval-only success.
+                for verify in (False, True):
+                    with self.assertRaises(policy.Ineligible):
+                        self.probe(verify=verify)
+                with (
+                    patch.dict(self.current, head_sha=TAG),
+                    patch.dict(self.original, conclusion="success"),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=True)
+
     def test_missing_command_approval_does_not_use_another_native_review(self):
         self.outcome["approval_review_id"] = 82
         self.store_outcome()
@@ -1001,6 +1060,152 @@ class ConsumerApprovalTest(unittest.TestCase):
             self.log_bytes = terminal(original)
             with self.assertRaisesRegex(ReviewInputError, "predates provider-failure"):
                 self.cli("pull_request", review)
+
+    def test_real_provider_hold_and_rescan_share_the_check_before_zero_call_retry(self):
+        from functools import partial
+        from urllib.error import HTTPError
+
+        from review_sensei.providers.ollama import OllamaProvider
+        from tests.github.test_v6_wave2b_integration import _Wave2BHarness
+        from tests.support.v6_fixture_identity import (
+            APP_ID,
+            BOT_LOGIN,
+            BOT_USER_ID,
+            PR_NUMBER,
+            REPO_ID,
+        )
+
+        # Keep one simulated GitHub, ledger and coordinator across all three
+        # CLI invocations. The harness delegates to the real run_v6_pilot.
+        self.provider_failure()
+        h = _Wave2BHarness()
+        self.addCleanup(h.doCleanups)
+        h.setUp()
+        self.enterContext(patch.object(policy, "APP_ID", APP_ID))
+        self.enterContext(patch.object(policy, "APP", (BOT_LOGIN, BOT_USER_ID, "Bot")))
+        for run in [self.current, self.rescan, *self.runs["workflow_runs"]]:
+            run.update(repository=h.repo_info, head_repository=h.repo_info)
+            if run["event"] == "pull_request":
+                run["pull_requests"] = [deepcopy(h.pull)]
+        self.rescan["head_branch"] = h.repo_info["default_branch"]
+        self.current["triggering_actor"] = h.actor
+
+        def read(path, *, repository=REPO, pages=False):
+            if repository == REPO:
+                return self.read(path)
+            self.assertEqual(repository, h.slug)
+            if not path:
+                return h.repo_info
+            if path == f"pulls/{PR_NUMBER}":
+                return h.pull
+            # Simulate the GitHub read-side associations and timestamps
+            # omitted by the in-memory writer. IDs and states come from it.
+            if path == f"pulls/{PR_NUMBER}/reviews?per_page=100":
+                return [
+                    [
+                        dict(r, submitted_at=self.approval["submitted_at"])
+                        for r in h.pr.reviews
+                    ]
+                ]
+            if path.startswith(f"commits/{HEAD}/check-runs?app_id={APP_ID}&"):
+                checks = [dict(c, pull_requests=[h.pull]) for c in h.pr.check_runs]
+                return {"total_count": len(checks), "check_runs": checks}
+            return self.read(path, repository=SLUG, pages=pages)
+
+        self.enterContext(patch.object(policy, "api", side_effect=read))
+        blobs, actions = runner.UrllibGitHubTransport(), h.pr.handle_wf
+
+        def workflow_read(call):
+            if "/compare/" in call["path"] or "/git/" in call["path"]:
+                return blobs.request(**call)
+            return actions(call)
+
+        h.pr.handle_wf = workflow_read
+        calls = []
+
+        def wire(request, **kwargs):
+            calls.append(h.pr.run_id)
+            if len(calls) == 1:
+                raise HTTPError(request.full_url, 400, "fixture", {}, None)
+            return io.BytesIO(
+                json.dumps(
+                    {
+                        "model": json.loads(request.data)["model"],
+                        "done": True,
+                        "done_reason": "stop",
+                        "eval_count": 1,
+                        "response": '{"summary":"Checked the fixture.","comments":[]}',
+                    }
+                ).encode()
+            )
+
+        self.enterContext(
+            patch(
+                "review_sensei.providers.registry.OllamaProvider",
+                partial(OllamaProvider, opener=wire),
+            )
+        )
+
+        def invoke(kind, run_id, attempt=1):
+            h.pr.run_id, h.pr.run_attempt = run_id, attempt
+            output = io.StringIO()
+            with (
+                patch.dict(
+                    os.environ,
+                    GITHUB_ACTIONS="true",
+                    GITHUB_RUN_ID=str(run_id),
+                    GITHUB_RUN_ATTEMPT=str(attempt),
+                ),
+                patch(
+                    "tests.github.test_v6_wave2b_integration.redirect_stdout",
+                    return_value=redirect_stdout(output),
+                ),
+            ):
+                rc, _ = h._invoke_cli(kind, require_published_verdict=True)
+            return rc, json.loads(output.getvalue())
+
+        rc, first = invoke("pull_request", 21)
+        self.assertEqual(
+            (rc, first["diagnostic"], h.store.state),
+            (1, "provider_failed", "RECONCILING"),
+        )
+        self.assertEqual(first["check_conclusion"], "action_required")
+        self.assertEqual(first.get("consumer_provider_retry_version"), 1)
+        self.log_bytes = terminal(first)
+        h.source_comment.update(id=99, body="@reviewsensei rescan")
+        rc, self.rescan_outcome = invoke("issue_comment", 41)
+        self.assertEqual((rc, h.store.state), (0, "IDLE"))
+        self.assertEqual(self.rescan_outcome["check_run_id"], first["check_run_id"])
+        self.assertEqual(
+            [(c["id"], c["conclusion"]) for c in h.pr.check_runs],
+            [(first["check_run_id"], "success")],
+        )
+        self.save_rescan()
+        before = deepcopy((h.store.calls, h.pr.comments, h.pr.reviews, h.pr.check_runs))
+        evidence = policy.probe(h.slug, REPO_ID, PR_NUMBER, HEAD)
+        self.assertEqual((evidence["mode"], evidence["rescan_run"]), ("eligible", 41))
+        with patch.object(
+            h.pr, "handle_app", side_effect=AssertionError("unexpected App call")
+        ):
+            rc, retry = invoke("pull_request", 21, 2)
+        self.assertEqual((rc, retry["original_job"], retry["rescan_run"]), (0, 32, 41))
+        self.assertEqual(
+            retry["approval_review_id"], self.rescan_outcome["approval_review_id"]
+        )
+        self.assertEqual(
+            (retry["model_calls_started"], retry["publication_writes"]), (0, 0)
+        )
+        self.assertEqual(calls, [21, 41])
+        self.assertEqual(
+            before, (h.store.calls, h.pr.comments, h.pr.reviews, h.pr.check_runs)
+        )
+        # Earlier runners did not declare support, even for this exact failure.
+        del first["consumer_provider_retry_version"]
+        self.log_bytes = terminal(first)
+        with self.assertRaisesRegex(policy.Ineligible, "predates provider-failure"):
+            policy.probe(
+                h.slug, REPO_ID, PR_NUMBER, HEAD, retry=(21, 2, "maintainer", BASE)
+            )
 
     def test_rescan_receipt_cannot_be_reused_after_a_live_approval_change(self):
         self.provider_failure()

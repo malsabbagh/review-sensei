@@ -21,6 +21,7 @@ MARKER = "Route ReviewSensei approval-only retry v1"
 REVIEW = "Run ReviewSensei v6 review"
 PROVIDER_FAILURES = frozenset(
     {
+        "provider_failed",
         "v6_batch_partial:provider_failed",
         "v6_batch_unverified:provider_failed",
     }
@@ -643,6 +644,12 @@ def completed_rescan(ctx, target, job, original, approval):
         updated = timestamp(candidate["updated_at"])
         if not failed_at < created <= approved_at <= updated:
             continue
+        # The success filter describes the latest attempt. Only an original
+        # first-attempt command can attest a new approval in this protocol.
+        attempt = candidate.get("run_attempt")
+        require(type(attempt) is int and attempt > 0, "Unconfirmed rescan attempt.")
+        if attempt > 1:
+            continue
         # Workflow cleanup can overlap another run's approval. Narrow the
         # candidates by the actual review step before reading any rescan log.
         candidate_id = number(candidate["id"])
@@ -706,8 +713,6 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
         "Invalid PR head.",
     )
     human = False
-    found = unique_pr_run(ctx, pr, head)
-    target = run_binding(found, ctx=ctx)
     if retry:
         run_id, attempt, login, expected_base = retry
         run_id, attempt = number(run_id), number(attempt)
@@ -727,13 +732,11 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
             and number(user["id"]) not in {APP[1], ACTIONS[1]}
         )
         require(human or actor(user) in (APP, ACTIONS), "Unknown retry actor.")
-        require(
-            found["id"] == run_id
-            and run_binding(current, ctx=ctx) == target
-            and target == (pr, head, expected_base),
-            "Retry event changed.",
-        )
+        target = run_binding(current, ctx=ctx)
+        require(target == (pr, head, expected_base), "Retry event changed.")
     else:
+        found = unique_pr_run(ctx, pr, head)
+        target = run_binding(found, ctx=ctx)
         require(
             found["status"] == "completed"
             and found["conclusion"] == "failure"
@@ -832,8 +835,17 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
         if human:
             return {"mode": "review"}  # Positively identified as a different failure.
         raise Ineligible("First failure was not a deferred verdict.")
-    if retry and attempt != 2:
-        raise Ineligible("An approval-only recovery is eligible only on attempt two.")
+    if retry:
+        require(
+            attempt == 2, "An approval-only recovery is eligible only on attempt two."
+        )
+        # Only an approval-only retry depends on the complete PR history.
+        # An ordinary human retry has already authenticated its selected run.
+        found = unique_pr_run(ctx, pr, head)
+        require(
+            found["id"] == run_id and run_binding(found, ctx=ctx) == target,
+            "Original PR history changed.",
+        )
     approval = current_approval(target, job, ctx=ctx)
     approved = approval.review_id
     require(
