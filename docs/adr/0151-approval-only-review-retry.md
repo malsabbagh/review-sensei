@@ -143,6 +143,9 @@ distinct approval within its review step. Verify the publication order,
 then reread every relied-on review by ID under the shared review deadline.
 Recheck every relied-on review after the selected approval lookup,
 including earlier approvals and tied change requests on previous pages.
+Confirm the selected approval after those reads, by ID for an earlier page.
+Compare both filtered command listings against their initial identities,
+attempts and intervals at each closing check after the archive downloads.
 Require the authenticated retry attempt in the closing inventory and
 recheck its triggering actor by ID, login and type.
 Recheck the workflow inventory, PR, App check and end of the review
@@ -156,7 +159,8 @@ the trusted request limit before allocating the verifier's share. On
 an ordinary human retry, carry forward the remaining allowance for
 event checks and both GitHub transports. The installed log downloader
 uses a single API request and one credential-free storage request.
-Reject further redirects and failed responses without retrying.
+Reject further redirects and failed responses without retrying. Installed
+metadata reads allow a single request with no redirect.
 Any exhausted allowance stops recovery. Stop if multiple
 native approvals share the latest timestamp. The signed command attests
 only to its own intent. It cannot supply the original job ID as proof.

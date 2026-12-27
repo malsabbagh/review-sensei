@@ -215,6 +215,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             "approval_review_id": 83,
         }
         self.reads = []
+        self.live_api = policy.api
         self.enterContext(patch.object(policy, "api", side_effect=self.read))
         self.read_outcome = policy.read_job_outcome
         self.log = self.enterContext(
@@ -629,6 +630,30 @@ class ConsumerApprovalTest(unittest.TestCase):
                 ):
                     self.probe(verify=verify, inspect=not verify)
                 self.assertIsNot(self.runs, initial)
+
+    def test_command_inventory_stays_unique_during_archive_reads(self):
+        self.provider_failure()
+        for verify, event in product((False, True), sorted(policy.RESCAN_EVENTS)):
+
+            def add_competitor(repo, job):
+                result = self.recorded_outcome(repo, job)
+                if job["run_id"] == 41:
+                    competitor = dict(self.rescan, id=45, event=event)
+                    self.rescans.update(
+                        total_count=2, workflow_runs=[self.rescan, competitor]
+                    )
+                return result
+
+            with (
+                self.subTest(verify=verify, event=event),
+                patch.dict(self.rescans, {}),
+                patch.object(policy, "read_job_outcome", add_competitor),
+            ):
+                with self.assertRaisesRegex(
+                    policy.Ineligible, "Command history changed"
+                ):
+                    self.probe(verify=verify, inspect=not verify)
+                self.assertEqual(self.rescans["total_count"], 2)
 
     def test_inspection_cannot_advertise_a_retry_that_has_already_started(self):
         self.provider_failure()
@@ -1538,10 +1563,12 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
         self.assertEqual(self.probe(verify=True), "approved")
         listings = [p for p, _ in self.reads if f"runs?head_sha={BASE}" in p]
-        self.assertEqual(len(listings), 4)
+        # Inspector and retry each use discovery plus three closing reads
+        # of the same two bounded command-event listings.
+        self.assertEqual(len(listings), 2 * 4 * 2)
         self.assertEqual(
             [parse_qs(urlsplit(p).query)["event"][0] for p in listings],
-            ["issue_comment", "workflow_dispatch"] * 2,
+            ["issue_comment", "workflow_dispatch"] * (2 * 4),
         )
         for path in listings:
             query = parse_qs(urlsplit(path).query)
@@ -1907,6 +1934,25 @@ class ConsumerApprovalTest(unittest.TestCase):
             ):
                 self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
                 self.assertEqual(self.probe(verify=True), "approved")
+        # Keep scope, intent and slot consistent. A bad identity must fail
+        # independently of the mismatch controls below.
+        for changes in (
+            {"pr": True},
+            {"pr": "8"},
+            {"run_id": 41},
+            {"repository_id": RID + 1},
+            {"attempt": 2},
+        ):
+            with self.subTest(mirrored=changes), patch.dict(self.other_result, {}):
+                invalid = dict(ref, **changes)
+                self.other_result.update(
+                    consumer_command_scope=invalid,
+                    slot_key=SLOT.rsplit(":", 1)[0] + f":{int(invalid['pr'])}",
+                )
+                self.add_intent(self.other_result)
+                for verify in (False, True):
+                    with self.assertRaises(policy.Ineligible):
+                        self.probe(verify=verify)
         for obj, changes in (
             (ref, {"run_id": 41}),
             (ref, {"pr": True}),
@@ -2040,6 +2086,32 @@ class ConsumerApprovalTest(unittest.TestCase):
                 self.assertEqual(approved["state"], "DISMISSED")
                 self.assertEqual(self.approval["state"], "APPROVED")
 
+    def test_selected_approval_on_an_earlier_page_can_change_during_witness_read(self):
+        self.provider_failure()
+        self.other_publications = [
+            dict(self.approval_effect, id=1200 + i, commit_id=TAG) for i in range(100)
+        ]
+        for verify in (False, True):
+            order = []
+
+            def dismiss_selected(path, **kwargs):
+                row = deepcopy(self.read(path, **kwargs))
+                if path in ("pulls/7/reviews/82", "pulls/7/reviews/83"):
+                    order.append(row["id"])
+                    if order == [82, 83, 82]:
+                        self.approval["state"] = "DISMISSED"
+                return row
+
+            with (
+                patch.dict(self.approval, {}),
+                patch.object(policy, "api", dismiss_selected),
+            ):
+                with self.assertRaisesRegex(
+                    policy.Ineligible, "App publication changed"
+                ):
+                    self.probe(verify=verify, inspect=not verify)
+                self.assertEqual(order, [82, 83, 82, 83])
+
     def test_retry_binds_the_live_attempt_and_actor_through_closing_reads(self):
         for change in (
             "listed_attempt",
@@ -2048,20 +2120,33 @@ class ConsumerApprovalTest(unittest.TestCase):
             "actor_login",
             "actor_type",
         ):
+            injected = []
+            selected = False
 
             def mutate(path, **kwargs):
+                nonlocal selected
                 row = self.read(path, **kwargs)
-                if change == "listed_attempt" and "runs?event=pull_request" in path:
+                if (
+                    selected
+                    and change == "listed_attempt"
+                    and "runs?event=pull_request" in path
+                ):
                     row = deepcopy(row)
-                    row["workflow_runs"][0]["run_attempt"] = 3
+                    next(r for r in row["workflow_runs"] if r["id"] == 21)[
+                        "run_attempt"
+                    ] = 3
+                    injected.append(change)
                 if path == "pulls/7/reviews/83":
+                    selected = True
                     if change == "current_attempt":
                         self.current["run_attempt"] = 3
+                        injected.append(change)
                     elif change.startswith("actor_"):
                         field = change.removeprefix("actor_")
                         self.current["triggering_actor"] = dict(
                             USER, **{field: 987 if field == "id" else "Bot"}
                         )
+                        injected.append(change)
                 return row
 
             with (
@@ -2071,6 +2156,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             ):
                 with self.assertRaises(policy.Ineligible):
                     self.probe(verify=True)
+                self.assertEqual(injected, [change])
 
     def test_dismissed_tied_request_on_an_earlier_page_cannot_order_receipts(self):
         self.provider_failure()
@@ -2279,6 +2365,56 @@ class ConsumerApprovalTest(unittest.TestCase):
                 self.probe(verify=True, request_limit=bad)
             self.assertFalse(self.reads)
 
+    def test_installed_metadata_uses_one_get_and_refuses_redirects(self):
+        sent = []
+
+        def connect(connection):
+            sock = connection.sock = MagicMock()
+            sock.sendall.side_effect = lambda data: sent.append((connection.host, data))
+            sock.makefile.return_value = io.BytesIO(response)
+
+        def run(command, **kwargs):
+            self.assertEqual(
+                command[:5], [sys.executable, "-I", "-B", policy.__file__, "--metadata"]
+            )
+            self.assertEqual(command[-1], f"repos/{SLUG}")
+            sink = io.BytesIO()
+            with patch.dict(os.environ, kwargs["env"], clear=True):
+                policy.download_metadata(command[-1], sink)
+            return subprocess.CompletedProcess(command, 0, sink.getvalue())
+
+        for response, ok in (
+            (
+                b"HTTP/1.1 301 Moved\r\nLocation: https://api.github.com/repos/other/name\r\n\r\n",
+                False,
+            ),
+            (b"HTTP/1.1 503 Busy\r\n\r\n", False),
+            (b'HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n{"id":1}', True),
+        ):
+            sent.clear()
+            requests = policy.RecoveryRequests(1)
+            with (
+                self.subTest(status=response[:12]),
+                patch.dict(os.environ, GITHUB_TOKEN="fixture-only"),
+                patch.object(policy, "api", self.live_api),
+                patch.object(subprocess, "run", run),
+                patch.object(http.client.HTTPSConnection, "connect", connect),
+            ):
+                if ok:
+                    self.assertEqual(requests.read("", repository=SLUG), {"id": 1})
+                else:
+                    with self.assertRaisesRegex(
+                        policy.Ineligible, "Metadata request failed"
+                    ):
+                        requests.read("", repository=SLUG)
+                with self.assertRaisesRegex(policy.Ineligible, "request limit"):
+                    requests.read("", repository=SLUG)
+                self.assertEqual(requests.spent, 1)
+                self.assertEqual([host for host, _ in sent], ["api.github.com"])
+                self.assertTrue(
+                    sent[0][1].startswith(f"GET /repos/{SLUG} HTTP/1.1".encode())
+                )
+
     def test_archive_transport_cannot_spend_a_third_request_on_retry(self):
         self.provider_failure()
         operation = WorkflowOperation(HEAD, "review", lambda: None, base_sha=BASE)
@@ -2438,7 +2574,9 @@ class ConsumerApprovalTest(unittest.TestCase):
                 self.assertEqual(
                     events, [("job", 11), ("archive", 11), ("archive", 36)]
                 )
-                self.assertEqual(now[0], 61)
+                # Discovery and the two archive downloads still end at 61.
+                # Three closing inventories each charge the same 11 seconds.
+                self.assertEqual(now[0], 61 + 3 * 11)
 
     def test_command_scope_excludes_only_a_distinct_settled_publication(self):
         self.provider_failure()

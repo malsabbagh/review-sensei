@@ -16,7 +16,7 @@ import threading
 import time
 import zipfile
 import zlib
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -104,14 +104,20 @@ def gh_env():
 
 
 def api(path, *, repository=REPO, timeout=30):
+    endpoint = f"repos/{repository}/{path}".rstrip("/")
+    env = gh_env()
+    command = (
+        [sys.executable, "-I", "-B", __file__, "--metadata", endpoint]
+        if "GH_TOKEN" in env
+        else ["gh", "api", endpoint]
+    )
     return json.loads(
         subprocess.run(
-            ["gh", "api", f"repos/{repository}/{path}".rstrip("/")],
+            command,
             check=True,
             capture_output=True,
-            text=True,
             timeout=timeout,
-            env=gh_env(),
+            env=env,
         ).stdout
     )
 
@@ -720,6 +726,28 @@ def read_job_outcome(repository, job):
     )
 
 
+@contextmanager
+def github_response(endpoint):
+    """One authenticated request to GitHub, with no redirects or retries."""
+    require(endpoint.startswith("repos/"), "Unexpected GitHub endpoint.")
+    headers = {
+        "User-Agent": "ReviewSensei",
+        "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+    }
+    with closing(
+        http.client.HTTPSConnection("api.github.com", timeout=LOG_TIMEOUT)
+    ) as api:
+        api.request("GET", "/" + endpoint, headers=headers)
+        with api.getresponse() as reply:
+            yield reply
+
+
+def download_metadata(endpoint, sink):
+    with github_response(endpoint) as reply:
+        require(reply.status == 200, "Metadata request failed.")
+        sink.write(reply.read())
+
+
 def download_log(endpoint, sink):
     """Use exactly the two reserved GETs, with no retries or automatic redirects."""
     require(
@@ -731,20 +759,10 @@ def download_log(endpoint, sink):
         and not {".", ".."}.intersection(endpoint.split("/")),
         "Unexpected log endpoint.",
     )
-    headers = {
-        "User-Agent": "ReviewSensei",
-        "Authorization": "Bearer " + os.environ["GH_TOKEN"],
-    }
-    with closing(
-        http.client.HTTPSConnection("api.github.com", timeout=LOG_TIMEOUT)
-    ) as api:
-        api.request("GET", "/" + endpoint, headers=headers)
-        with api.getresponse() as reply:
-            locations = reply.headers.get_all("Location", [])
-            require(
-                reply.status == 302 and len(locations) == 1, "Missing log redirect."
-            )
-            target = urlsplit(locations[0])
+    with github_response(endpoint) as reply:
+        locations = reply.headers.get_all("Location", [])
+        require(reply.status == 302 and len(locations) == 1, "Missing log redirect.")
+        target = urlsplit(locations[0])
 
     # The signed URL is the only grant on the second connection. Never copy
     # the API headers, follow another Location, retry or print the URL.
@@ -1415,18 +1433,8 @@ def failed_review_time(job):
     return end
 
 
-def completed_approval_command(ctx, target, job, original, approval):
-    """Check every plausible first attempt for one matching publication.
-
-    Times narrow the list of jobs. Only the signed runner's bound record,
-    the live App review and the original check ID can qualify the result.
-    """
-    _, head, base = target
-    # A deferred verdict already has its own original publication. A command
-    # receipt can explain a simultaneous comment, never a provider failure.
-    accounting_only = deferred(original)
-    failed_at = failed_review_time(job)
-    approved_at = approval.submitted_at
+def command_listing(ctx, base, approved_at, read):
+    """Snapshot each run's identity and interval, independent of listing order."""
     # An approving run can queue before the failure, but cannot be created
     # after the approval. Exclude those later runs before bounding the page.
     cutoff = urlencode(
@@ -1436,8 +1444,7 @@ def completed_approval_command(ctx, target, job, original, approval):
         }
     )
     commands: list[dict[str, Any]] = []
-    seen = set()
-    read = discovery_reader(ctx)
+    inventory = {}
     for event in sorted(RESCAN_EVENTS):
         data = read(
             f"actions/workflows/{ctx.workflow_id}/runs?head_sha={base}&per_page=100&event={event}&{cutoff}",
@@ -1452,11 +1459,37 @@ def completed_approval_command(ctx, target, job, original, approval):
         for run in runs:
             run_id = number(run["id"])
             require(
-                run["event"] == event and run_id not in seen,
+                run["event"] == event and run_id not in inventory,
                 "Ambiguous command history.",
             )
-            seen.add(run_id)
+            inventory[run_id] = json.dumps(
+                [
+                    event,
+                    run["created_at"],
+                    run["updated_at"],
+                    run["status"],
+                    run.get("conclusion"),
+                    run.get("run_attempt"),
+                    run.get("head_sha"),
+                    run.get("head_branch"),
+                    run.get("workflow_id"),
+                    run.get("path"),
+                    run.get("repository", {}).get("id"),
+                    run.get("head_repository", {}).get("id"),
+                ]
+            )
             commands.append(run)
+    return commands, inventory
+
+
+def completed_approval_command(ctx, target, job, original, approval):
+    """Check every plausible first attempt for one matching publication."""
+    _, head, base = target
+    accounting_only = deferred(original)
+    failed_at = failed_review_time(job)
+    approved_at = approval.submitted_at
+    read = discovery_reader(ctx)
+    commands, command_inventory = command_listing(ctx, base, approved_at, read)
     candidates = []
     for candidate in commands:
         created = timestamp(candidate["created_at"])
@@ -1584,7 +1617,7 @@ def completed_approval_command(ctx, target, job, original, approval):
         for result, _ in prior
         if "approval_review_id" in result
     )
-    return run_id, accounted
+    return run_id, accounted, command_inventory
 
 
 def original_review_job(data, run_id, head):
@@ -1786,12 +1819,13 @@ def probe(
     )
     extra = {}
     witnesses: set[int] = set()
+    commands = None
     if provider_failure:
         require(
             approval.check_id == result["check_run_id"],
             "The original App check changed.",
         )
-        extra["rescan_run"], witnesses = completed_approval_command(
+        extra["rescan_run"], witnesses, commands = completed_approval_command(
             ctx, target, job, result, approval
         )
     elif approval.coincident_effects:
@@ -1808,7 +1842,9 @@ def probe(
             ),
             "Missing original binding for simultaneous App publication.",
         )
-        _, witnesses = completed_approval_command(ctx, target, job, result, approval)
+        _, witnesses, commands = completed_approval_command(
+            ctx, target, job, result, approval
+        )
     # Require two matching observations after archive reads. A competing
     # workflow can appear during review pagination, and checking skipped
     # jobs can overlap a newer verdict without dismissing an old approval.
@@ -1843,6 +1879,11 @@ def probe(
     # same workflow inventory, PR, check and review tail around the bounded
     # witness reads, using the original deadlines. No REST read is a lock.
     def confirm_closing_state():
+        if commands is not None:
+            _, current = command_listing(
+                ctx, target[2], approval.submitted_at, closing_read
+            )
+            require(current == commands, "Command history changed.")
         _, final_runs = pr_run_listing(ctx, pr, head, closing_read)
         require(final_runs == inventory, "Original PR history changed.")
         confirm_live_target(target, ctx, approval.check_id, closing_read)
@@ -1875,6 +1916,10 @@ def probe(
     # during the selected lookup, even on a page outside the final tail.
     for review_id in sorted(witnesses):
         confirm_witness(review_id)
+    # The closing tail covers the latest page. A selected approval on an
+    # earlier page may have been dismissed during the second witness pass.
+    if witnesses and reads.tail and all(row[0] != approved for row in reads.tail[1]):
+        confirm_witness(approved)
     if retry_actor is not None:
         confirm_retry_identity(closing_read)
     # A later verdict need not dismiss this approval. Cover changes that
@@ -1928,6 +1973,11 @@ READ_ERRORS = (
 if __name__ == "__main__":
     # The parent owns the pipe deadline and treats every nonzero exit as a hold.
     try:
-        download_log(sys.argv[1], sys.stdout.buffer)
+        if len(sys.argv) == 3 and sys.argv[1] == "--metadata":
+            download_metadata(sys.argv[2], sys.stdout.buffer)
+        elif len(sys.argv) == 2:
+            download_log(sys.argv[1], sys.stdout.buffer)
+        else:
+            raise SystemExit(1)
     except (*READ_ERRORS, http.client.HTTPException):
         raise SystemExit(1) from None
