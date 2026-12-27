@@ -119,7 +119,14 @@ class ChatCompletionEvidenceTest(unittest.TestCase):
         for headers, wire, complete in (
             (b"", body, True),
             (exact, body, True),
+            (exact + b"Content-Type: application/json; charset=utf-8\r\n", body, True),
+            (exact + b"Content-Type: text/event-stream\r\n", body, False),
             (chunked, chunks, True),
+            (
+                chunked + b"Content-Type: Text/Event-Stream; charset=UTF-8\r\n",
+                chunks,
+                False,
+            ),
             (f"Content-Length: {len(body) + 1}\r\n".encode(), body, False),
             (b"Content-Length: -1\r\n", body, False),
             (exact + exact, body, False),

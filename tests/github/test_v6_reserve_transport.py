@@ -61,7 +61,7 @@ class ReserveTransportTests(unittest.TestCase):
                             self.getvalue().index(b"\r\n", header_end) + 2 - header_end
                         )
                         return super().readinto(memoryview(buf)[:size_line])
-                    wire_reads.append(len(buf))
+                wire_reads.append(len(buf))
                 if not slow:
                     return super().readinto(memoryview(buf)[:128])
                 elapsed[0] += 0.4
@@ -166,11 +166,19 @@ class ReserveTransportTests(unittest.TestCase):
                 "bad_trailer": b"0\r\nno colon\r\n\r\n",
                 "length_trailer": b"0\r\nX-Receipt: yes\r\ncOnTeNt-LeNgTh: 0\r\n\r\n",
                 "transfer_trailer": b"0\r\nTRANSFER-encoding: chunked\r\n\r\n",
+                "stream_trailer": b"0\r\nContent-Type: text/event-stream\r\n\r\n",
+                "chunked_stream": b"0\r\n\r\n",
                 "signed_zero": b"-0\r\n\r\n",
                 "mixed": b"0\r\n\r\n",
                 "duplicate": b"0\r\n\r\n",
             }
             headers = {
+                "json": f"Content-Length: {len(body)}\r\nContent-Type: application/json",
+                "json_utf8": f'Content-Length: {len(body)}\r\nCONTENT-type: Application/JSON; Charset="UTF-8"',
+                "stream": f"Content-Length: {len(body)}\r\nContent-Type: text/event-stream",
+                "chunked_stream": "Transfer-Encoding: chunked\r\ncOntent-Type: Text/Event-Stream; charset=utf-8",
+                "conflicting_types": f"Content-Length: {len(body)}\r\nContent-Type: application/json\r\ncontent-type: text/event-stream",
+                "combined_types": f"Content-Length: {len(body)}\r\nContent-Type: application/json; charset=utf-8, text/event-stream",
                 "chunked_ows": "Transfer-Encoding: \tChUnKeD \t",
                 "exact": f"Content-Length: {len(body)}",
                 "untimed": f"Content-Length: {len(body)}",
@@ -280,6 +288,15 @@ class ReserveTransportTests(unittest.TestCase):
             self.assertTrue(0 < timeouts[-1] <= 0.21)
         if framing in {"oversize_trailers", "oversize_framing"}:
             self.assertGreater(unread[0], 0, "stop when the metadata budget runs out")
+        if framing in {
+            "stream",
+            "chunked_stream",
+            "conflicting_types",
+            "combined_types",
+        }:
+            self.assertFalse(
+                wire_reads, "reject stream headers before reading review data"
+            )
         if framing in {"neg", "too_large"}:
             self.assertFalse(
                 wire_reads, "reject an invalid size before reading chunk data"
@@ -346,6 +363,13 @@ class ReserveTransportTests(unittest.TestCase):
 
     def test_incomplete_http_response_retains_output_even_with_valid_review_json(self):
         for framing in (
+            "json",
+            "json_utf8",
+            "stream",
+            "chunked_stream",
+            "conflicting_types",
+            "combined_types",
+            "stream_trailer",
             "exact",
             "unframed",
             "untimed",
@@ -384,6 +408,8 @@ class ReserveTransportTests(unittest.TestCase):
                 result, usage = self._run([200], reserve=1, framing=framing)
                 self.assertEqual(usage.transport_retries, 0)
                 if framing in {
+                    "json",
+                    "json_utf8",
                     "exact",
                     "chunked",
                     "chunked_ows",

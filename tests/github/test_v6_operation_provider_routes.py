@@ -68,7 +68,9 @@ KEYS = {
 
 class InstalledOperationProviderRoutesTest(unittest.TestCase):
     @contextmanager
-    def fixture(self, route, kind, *, edit_response=None, http_status=200):
+    def fixture(
+        self, route, kind, *, edit_response=None, http_status=200, content_type=None
+    ):
         h = _Wave2BHarness()
         try:
             h.setUp()
@@ -200,6 +202,8 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                 )
                 if http_status is None:
                     response.status = None
+                if content_type is not None:
+                    response.headers["Content-Type"] = content_type
                 return response
 
             h.sandbox.enter_context(
@@ -294,6 +298,7 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
         default_cap = ProviderSettings(name=route.backend).wire_output_tokens
         for case, edit in (
             ("complete", None),
+            ("event stream", None),
             ("requested choice", choice(0)),
             ("another choice", choice(1)),
             ("negative choice", choice(-1)),
@@ -543,6 +548,9 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                     http_status={"partial HTTP": 206, "missing HTTP status": None}.get(
                         case, 200
                     ),
+                    content_type="text/event-stream"
+                    if case == "event stream"
+                    else "application/json",
                 ) as (
                     h,
                     requests,
@@ -564,6 +572,12 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                     )
                 self.assertEqual(h.wire_caps, [expected])
                 states = [r["state"] for r in h.pr.reviews]
+                (check,) = h.pr.check_runs
+                self.assertEqual(check["name"], "ReviewSensei")
+                self.assertEqual(check["head_sha"], HEAD_A)
+                self.assertEqual(check["id"], outcome["check_run_id"])
+                self.assertEqual(check["status"], "completed")
+                self.assertEqual(check["conclusion"], outcome["check_conclusion"])
                 if case in {
                     "complete",
                     "requested choice",
@@ -588,9 +602,7 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                 else:
                     self.assertNotEqual(rc, 0, outcome)
                     self.assertNotIn("APPROVED", states)
-                    self.assertNotIn(
-                        "success", [c["conclusion"] for c in h.pr.check_runs]
-                    )
+                    self.assertEqual(check["conclusion"], "action_required")
                     self.assertEqual(outcome["model_calls_started"], 1)
 
     def test_reviews_and_mentions_use_only_the_selected_route(self):

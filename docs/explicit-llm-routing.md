@@ -188,6 +188,9 @@ must be 200 even when a partial response contains parseable review text.
 Local readers may omit framing metadata. If they supply a `Content-Length`,
 it must match the bytes received. Chunked HTTP requires a complete final
 chunk and trailer terminator. Mixed or duplicate framing stops the review.
+When present, a single `Content-Type` must declare `application/json` with
+an optional UTF-8 charset. An event stream cannot establish completion,
+even when its body happens to be a complete JSON object.
 Both hosted Chat selectors require HTTP 200, a complete body, an explicit
 `assistant` message, `finish_reason: stop`, a model matching the requested identifier
 exactly, and positive integer `prompt_tokens`, `completion_tokens` and `total_tokens`
@@ -211,7 +214,7 @@ Accepted prediction tokens count toward the text. The HTTP response must have
 one exact `Content-Length` or a complete chunked transfer, including the
 empty line after the trailers. The reader validates hexadecimal sizes and
 each chunk delimiter before accepting the response. Trailers cannot
-redeclare `Content-Length` or `Transfer-Encoding`. It allows up to 64 KiB
+redeclare `Content-Type`, `Content-Length` or `Transfer-Encoding`. It allows up to 64 KiB
 of chunk headers and delimiters in total and 16 KiB of trailers including
 the final empty line. Connection close alone cannot prove delivery.
 Hosted Chat uses the built-in HTTPS transport. It rejects custom openers,

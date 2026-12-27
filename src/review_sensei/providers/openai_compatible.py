@@ -83,6 +83,10 @@ _CHUNK_HEADER = re.compile(
     + rb"))?)*+\r\n"
 )
 _TRAILER = re.compile(_TOKEN + rb":[\t \x21-\x7e\x80-\xff]*+\r\n")
+_CHAT_MEDIA_TYPE = re.compile(
+    r'[ \t]*application/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?[ \t]*',
+    re.ASCII | re.IGNORECASE,
+)
 
 
 def _read_chunked_body(response: HTTPResponse, maximum: int) -> bytearray:
@@ -114,6 +118,7 @@ def _read_chunked_body(response: HTTPResponse, maximum: int) -> bytearray:
             return body
         if not _TRAILER.fullmatch(line) or line.partition(b":")[0].lower() in {
             b"content-length",
+            b"content-type",
             b"transfer-encoding",
         }:
             raise ProviderError("Chat trailer is invalid or too long")
@@ -176,6 +181,11 @@ def _read_chat_body(response: Any, maximum: int, *, hosted: bool) -> bytearray:
     """A valid JSON prefix is insufficient without a complete HTTP message."""
     if isinstance(response, HTTPResponse) and response.headers.defects:
         raise ProviderError("Chat response has malformed headers")
+    # A single event can itself contain a plausible, fully formed completion.
+    # Check the representation before reading either fixed or chunked data.
+    media_type = _framing_header(response, "Content-Type")
+    if media_type is not None and not _CHAT_MEDIA_TYPE.fullmatch(media_type):
+        raise ProviderError("Chat response does not declare a JSON completion")
     declared = _framing_header(response, "Content-Length")
     transfer = _framing_header(response, "Transfer-Encoding")
     label = "OpenAI-compatible response"
