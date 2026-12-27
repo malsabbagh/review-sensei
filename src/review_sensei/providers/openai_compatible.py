@@ -334,8 +334,16 @@ class OpenAICompatibleProvider:
             "model": model,
             "messages": [{"role": "user", "content": request.prompt}],
             "stream": False,
-            "max_tokens": output_tokens,
         }
+        # Use the supported first-party Chat Completions cap without sending
+        # sampling controls that reasoning models can reject. Custom services
+        # retain the older OpenAI-compatible contract they already receive.
+        token_field = (
+            "max_completion_tokens"
+            if is_allowlisted_openai_compatible_endpoint(self.base_url)
+            else "max_tokens"
+        )
+        payload[token_field] = output_tokens
         if request.json_mode:
             # The adapter returns message.content as text; ReviewService validates JSON.
             payload["response_format"] = {"type": "json_object"}

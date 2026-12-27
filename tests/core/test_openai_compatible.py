@@ -62,7 +62,7 @@ class _EnterTypeErrorResponse:
 class OpenAICompatibleProviderTests(unittest.TestCase):
     def test_requires_explicit_api_key(self):
         with self.assertRaisesRegex(ValueError, "requires an API key"):
-            OpenAICompatibleProvider(api_key=None)
+            OpenAICompatibleProvider(model="gpt-4o-mini", api_key=None)
 
     def test_api_key_rejects_control_characters_without_echoing_credential(self):
         for api_key in (
@@ -74,7 +74,7 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
                 with self.assertRaisesRegex(
                     ValueError, "contains a forbidden control character"
                 ) as raised:
-                    OpenAICompatibleProvider(api_key=api_key)
+                    OpenAICompatibleProvider(model="gpt-4o-mini", api_key=api_key)
                 self.assertNotIn(api_key, str(raised.exception))
 
     def test_api_key_is_bounded_without_echoing_credential(self):
@@ -82,12 +82,12 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
         with self.assertRaisesRegex(
             ValueError, "exceeds the configured size limit"
         ) as raised:
-            OpenAICompatibleProvider(api_key=api_key)
+            OpenAICompatibleProvider(model="gpt-4o-mini", api_key=api_key)
         self.assertNotIn(api_key, str(raised.exception))
 
     def test_api_key_rejects_non_ascii_values(self):
         with self.assertRaisesRegex(ValueError, "only ASCII"):
-            OpenAICompatibleProvider(api_key="secret-é")
+            OpenAICompatibleProvider(model="gpt-4o-mini", api_key="secret-é")
 
     def test_sends_bounded_chat_completion_request(self):
         captured = {}
@@ -120,10 +120,47 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
         self.assertEqual(payload["model"], "triage")
         self.assertEqual(payload["messages"], [{"role": "user", "content": "review"}])
         self.assertEqual(payload["max_tokens"], 123)
+        self.assertNotIn("max_completion_tokens", payload)
+        self.assertNotIn("temperature", payload)
         self.assertEqual(captured["request"].headers["Authorization"], "Bearer secret")
+
+    def test_first_party_chat_completion_uses_supported_token_cap(self):
+        received = []
+
+        def opener(request, timeout, context):
+            received.append(json.loads(request.data))
+            return _Response(b'{"choices":[{"message":{"content":"ok"}}]}')
+
+        for model in ("o3", "gpt-5", "gpt-4o-mini"):
+            with self.subTest(model=model):
+                adapter = OpenAICompatibleProvider(
+                    model=model,
+                    api_key="synthetic-key",
+                    max_output_tokens=123,
+                    opener=opener,
+                )
+                request = ProviderRequest(
+                    prompt="Review", max_output_tokens=87, json_mode=False
+                )
+                adapter.complete(request)
+                payload = received[-1]
+                self.assertEqual(
+                    payload,
+                    {
+                        "model": model,
+                        "messages": [{"role": "user", "content": "Review"}],
+                        "stream": False,
+                        "max_completion_tokens": 87,
+                    },
+                )
+                self.assertEqual(
+                    json.loads(adapter.encode_request(request).body), payload
+                )
+        self.assertEqual(len(received), 3)
 
     def test_malformed_envelope_is_sanitized(self):
         provider = OpenAICompatibleProvider(
+            model="gpt-4o-mini",
             api_key="secret",
             opener=lambda request, timeout, context: _Response(b"{}"),
         )
@@ -133,12 +170,14 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
     def test_custom_endpoint_requires_explicit_egress_opt_in(self):
         with self.assertRaisesRegex(ValueError, "not allowlisted"):
             OpenAICompatibleProvider(
+                model="gpt-4o-mini",
                 base_url="https://example.test/v1",
                 api_key="secret",
                 opener=lambda request, timeout, context: _Response(b"{}"),
             )
 
         provider = OpenAICompatibleProvider(
+            model="gpt-4o-mini",
             base_url="https://example.test/v1",
             api_key="secret",
             allow_custom_endpoint=True,
@@ -158,13 +197,16 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
         ):
             with self.subTest(endpoint=endpoint):
                 with self.assertRaises(ValueError):
-                    OpenAICompatibleProvider(api_key="secret", base_url=endpoint)
+                    OpenAICompatibleProvider(
+                        model="gpt-4o-mini", api_key="secret", base_url=endpoint
+                    )
 
     def test_response_that_ignores_read_size_is_rejected_before_buffer_growth(self):
         response = _IgnoringSizeResponse(
             b'{"choices":[{"message":{"content":"' + (b"x" * 40) + b'"}}]}'
         )
         provider = OpenAICompatibleProvider(
+            model="gpt-4o-mini",
             api_key="secret",
             opener=lambda request, timeout, context: response,
         )
@@ -179,7 +221,9 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
             contexts.append(context)
             return _Response(b'{"choices":[{"message":{"content":"ok"}}]}')
 
-        provider = OpenAICompatibleProvider(api_key="secret", opener=opener)
+        provider = OpenAICompatibleProvider(
+            model="gpt-4o-mini", api_key="secret", opener=opener
+        )
         provider.complete(ProviderRequest(prompt="one"))
         provider.complete(ProviderRequest(prompt="two"))
         self.assertEqual(len(contexts), 2)
@@ -189,7 +233,9 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
         def opener(request):
             return _Response(b'{"choices":[{"message":{"content":"ok"}}]}')
 
-        provider = OpenAICompatibleProvider(api_key="secret", opener=opener)
+        provider = OpenAICompatibleProvider(
+            model="gpt-4o-mini", api_key="secret", opener=opener
+        )
         with self.assertRaisesRegex(
             ProviderError, "must accept timeout and context kwargs"
         ):
@@ -197,6 +243,7 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
 
     def test_response_reader_type_error_is_not_reported_as_opener_error(self):
         provider = OpenAICompatibleProvider(
+            model="gpt-4o-mini",
             api_key="secret",
             opener=lambda request, timeout, context: _ReadTypeErrorResponse(b"{}"),
         )
@@ -205,6 +252,7 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
 
     def test_context_manager_type_error_is_sanitized(self):
         provider = OpenAICompatibleProvider(
+            model="gpt-4o-mini",
             api_key="secret",
             opener=lambda request, timeout, context: _EnterTypeErrorResponse(),
         )
@@ -221,6 +269,7 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
                 return b"{}"
 
         provider = OpenAICompatibleProvider(
+            model="gpt-4o-mini",
             api_key="secret",
             opener=lambda request, timeout, context: ResponseWithoutContextManager(),
         )
@@ -229,6 +278,7 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
 
     def test_http_protocol_failure_is_sanitized(self):
         provider = OpenAICompatibleProvider(
+            model="gpt-4o-mini",
             api_key="secret",
             opener=lambda request, timeout, context: (_ for _ in ()).throw(
                 RemoteDisconnected("private prompt")
@@ -243,6 +293,7 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
 
         secret_reason = "dns failure with credential=private-secret"
         provider = OpenAICompatibleProvider(
+            model="gpt-4o-mini",
             api_key="secret",
             opener=lambda request, timeout, context: (_ for _ in ()).throw(
                 URLError(socket.gaierror(socket.EAI_AGAIN, secret_reason))
@@ -260,7 +311,7 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
                 with self.assertRaisesRegex(
                     ProviderError, "SSL_CERT_FILE is missing"
                 ) as raised:
-                    OpenAICompatibleProvider(api_key="secret")
+                    OpenAICompatibleProvider(model="gpt-4o-mini", api_key="secret")
             self.assertNotIn(missing, str(raised.exception))
 
     def test_ssl_context_uses_certifi_when_ssl_cert_file_is_unset(self):
@@ -271,6 +322,7 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
                 return_value=dummy,
             ) as create:
                 provider = OpenAICompatibleProvider(
+                    model="gpt-4o-mini",
                     api_key="secret",
                     opener=lambda request, timeout, context: _Response(
                         b'{"choices":[{"message":{"content":"ok"}}]}'
@@ -318,7 +370,7 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
         )
 
     def test_builtin_transport_pins_tls_hostname_verification(self):
-        provider = OpenAICompatibleProvider(api_key="secret")
+        provider = OpenAICompatibleProvider(model="gpt-4o-mini", api_key="secret")
         self.assertEqual(provider._expected_hostname, "api.openai.com")
         self.assertTrue(provider._ssl_context.check_hostname)
         self.assertEqual(provider._ssl_context.verify_mode, ssl.CERT_REQUIRED)
@@ -329,6 +381,7 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
         for code in (429, 500, 503):
             with self.subTest(code=code):
                 provider = OpenAICompatibleProvider(
+                    model="gpt-4o-mini",
                     api_key="secret",
                     opener=lambda request, timeout, context: (_ for _ in ()).throw(
                         HTTPError("https://api.openai.com/v1", code, "err", {}, None)
@@ -345,6 +398,7 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
         headers = Message()
         headers["Retry-After"] = "8"
         provider = OpenAICompatibleProvider(
+            model="gpt-4o-mini",
             api_key="secret",
             opener=lambda request, timeout, context: (_ for _ in ()).throw(
                 HTTPError("https://api.openai.com/v1", 429, "err", headers, None)

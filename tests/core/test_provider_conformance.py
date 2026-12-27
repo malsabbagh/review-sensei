@@ -59,6 +59,7 @@ def _ollama(opener, **kwargs):
 
 def _openai(opener, **kwargs):
     return OpenAICompatibleProvider(
+        model="gpt-4o-mini",
         api_key=kwargs.get("api_key", "secret"),
         opener=opener,
     )
@@ -101,7 +102,9 @@ class ProviderConformanceTests(unittest.TestCase):
                 self.assertEqual(
                     payload["options"]["num_predict"]
                     if factory is _ollama
-                    else payload["max_tokens"],
+                    else payload[
+                        "max_completion_tokens" if factory is _openai else "max_tokens"
+                    ],
                     512,
                 )
                 provider.complete(ProviderRequest(prompt="review"))
@@ -113,7 +116,12 @@ class ProviderConformanceTests(unittest.TestCase):
                         ProviderRequest(prompt="review", max_output_tokens=16384)
                     )
                     self.assertEqual(
-                        calls[-1][0]["max_tokens"], provider.max_output_tokens
+                        calls[-1][0][
+                            "max_completion_tokens"
+                            if factory is _openai
+                            else "max_tokens"
+                        ],
+                        provider.max_output_tokens,
                     )
 
     def test_pure_encoding_matches_post_body_for_primary_routes(self):
@@ -166,7 +174,14 @@ class ProviderConformanceTests(unittest.TestCase):
                     self.assertEqual(
                         payload["response_format"], {"type": "json_object"}
                     )
-                    self.assertEqual(payload["max_tokens"], 19)
+                    self.assertEqual(
+                        payload[
+                            "max_completion_tokens"
+                            if factory is _openai
+                            else "max_tokens"
+                        ],
+                        19,
+                    )
                 if factory is _openrouter:
                     self.assertEqual(
                         payload["provider"],
@@ -221,7 +236,7 @@ class ProviderConformanceTests(unittest.TestCase):
         def opener(sent, timeout, context):
             self.fail("the unadmitted request reached the opener")
 
-        provider = DriftProvider(opener=opener)
+        provider = DriftProvider(opener=opener, model="qwen3.5:4b")
         request = ProviderRequest("admitted prompt")
         resource = ResourceBudget.create(max_provider_calls=3)
         budgets = replace(
@@ -586,7 +601,7 @@ class ProviderConformanceTests(unittest.TestCase):
 
     def test_missing_credentials_fail_before_request(self) -> None:
         with self.assertRaisesRegex(ValueError, "API key"):
-            OpenAICompatibleProvider(api_key=None)
+            OpenAICompatibleProvider(model="gpt-4o-mini", api_key=None)
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "ok.json"
             path.write_text("{}", encoding="utf-8")
