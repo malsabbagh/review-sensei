@@ -301,6 +301,18 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
             )
 
         default_cap = ProviderSettings(name=route.backend).wire_output_tokens
+        self.assertIsInstance(default_cap, int)
+
+        def at_default_cap(extra):
+            def edit(reply):
+                usage = reply["usage"]
+                usage["completion_tokens"] = default_cap + extra
+                usage["total_tokens"] = (
+                    usage["prompt_tokens"] + usage["completion_tokens"]
+                )
+
+            return edit
+
         for case, edit in (
             ("complete", None),
             ("event stream", None),
@@ -551,6 +563,8 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                     completion_tokens_details={"reasoning_tokens": 9}
                 ),
             ),
+            ("at implicit cap", at_default_cap(0)),
+            ("over implicit cap", at_default_cap(1)),
             ("over cap", large_completion),
             ("higher cap", large_completion),
             ("provider default", large_completion),
@@ -586,6 +600,8 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                 ),
                 patch.dict(os.environ, environment),
             ):
+                if cap is None:
+                    os.environ.pop("SENSEI_REVIEW_PRIMARY_MAX_OUTPUT_TOKENS", None)
                 plan = self.plan(h, "pull_request")
                 self.assertEqual(plan["credential"], route.credential)
                 with patch.dict(os.environ, {"V6_EXPECTED_PLAN_SHA": plan["plan_sha"]}):
@@ -617,6 +633,7 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                 ]
                 self.assertEqual(len(batches), 1, case)
                 self.assertEqual(batches[0].provider_calls, 1)
+                self.assertEqual(outcome["operation_model_calls_total"], 1)
                 if case in {
                     "complete",
                     "requested choice",
@@ -630,6 +647,7 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                     "cached prompt",
                     "no calls",
                     "no incomplete details",
+                    "at implicit cap",
                     "higher cap",
                     "provider default",
                     "one visible token",
