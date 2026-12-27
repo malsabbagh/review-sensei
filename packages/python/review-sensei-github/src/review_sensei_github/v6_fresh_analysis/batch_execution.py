@@ -405,17 +405,28 @@ def prepare_v6_fresh_analysis_context(
         budget_kwargs["timeout_ms"] = review_deadline_seconds * 1000
     resource_budget = ResourceBudget.create(**budget_kwargs)
 
-    service = _facade().ReviewService(
-        review_provider,
-        stages=resolved_stages,
-        stage_providers=stage_providers,
-        work_budgets=configuration.advanced.review_work,
-        budget=resource_budget,
-        decision_configuration=real_decision,
-        decision_provider=decision_provider,
-        verification_provider=evidence_provider,
-        generated_mirrors=mirror_rules,
-    )
+    try:
+        service = _facade().ReviewService(
+            review_provider,
+            stages=resolved_stages,
+            stage_providers=stage_providers,
+            work_budgets=configuration.advanced.review_work,
+            budget=resource_budget,
+            decision_configuration=real_decision,
+            decision_provider=decision_provider,
+            verification_provider=evidence_provider,
+            generated_mirrors=mirror_rules,
+        )
+    except ReviewInputError as exc:
+        # Only construction precedes review dispatch. Keep typed failures and
+        # their accounting intact, and never persist arbitrary adapter messages.
+        if type(exc) is not ReviewInputError:
+            raise
+        raise V6FreshAnalysisError(
+            "v6_service_setup_rejected",
+            "review_service_configuration",
+            provider_calls=0,
+        ) from None
 
     effective_work_budget: EffectiveWorkBudget = (
         configuration.advanced.review_work.effective(
