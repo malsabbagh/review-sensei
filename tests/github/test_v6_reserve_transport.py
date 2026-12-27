@@ -30,6 +30,7 @@ class ReserveTransportTests(unittest.TestCase):
         context = config.fresh_analysis_context_loader()
         requests, messages = [], []
         wire_reads, unread = [], []
+        error_body = b"do not read"
         elapsed, timeouts = [0.0], []
         slow = framing in {"slow_fixed", "slow_chunked", "slow_headers"}
 
@@ -37,7 +38,8 @@ class ReserveTransportTests(unittest.TestCase):
             def readinto1(self, buf):
                 # Deliver the headers separately, then dribble out a byte per
                 # receive. Every individual read is within the initial timeout.
-                header_end = self.getvalue().index(b"\r\n\r\n") + 4
+                end = self.getvalue().find(b"\r\n\r\n")
+                header_end = len(self.getvalue()) if end < 0 else end + 4
                 if self.tell() < header_end and framing != "slow_headers":
                     return super().readinto(memoryview(buf)[: header_end - self.tell()])
                 if framing in {"neg", "too_large"}:
@@ -78,12 +80,37 @@ class ReserveTransportTests(unittest.TestCase):
             if status is None:
                 raise TimeoutError("lost response")
             if status != 200:
+                if framing == "no_error_wire":
+                    raise HTTPError(request.full_url, status, "no wire", {}, None)
+                prefix = f"HTTP/1.1 {status} Error\r\nRetry-After: {retry_after}\r\n".encode()
+                fixed = f"Content-Length: {len(error_body)}\r\n".encode()
+                tail = {
+                    "error_eof": b"",
+                    "error_partial": b"X-Pending: v",
+                    "error_defect": b"broken header\r\n",
+                    "error_mixed": b"Transfer-Encoding: chunked\r\n",
+                    "error_duplicate": fixed,
+                    "error_folded": b" another line\r\n",
+                    "error_control": b"X-Type: test\x00text\r\n",
+                    "error_retry": b"Retry-After: 1\r\n",
+                }.get(framing, b"")
+                data = prefix + fixed + tail
+                if framing not in {"error_eof", "error_partial"}:
+                    data += b"\r\n" + error_body
+                if framing == "error_status":
+                    data = data.replace(b" 429 ", b" +429 ")
+                sock = Mock()
+                sock.makefile.return_value = TrackedWire(data)
+                response = _CancellationSafeHTTPSConnection.response_class(
+                    sock, method="POST"
+                )
+                try:
+                    response.begin()
+                except BaseException:
+                    response.close()
+                    raise
                 raise HTTPError(
-                    request.full_url,
-                    status,
-                    "synthetic rejection",
-                    {"Retry-After": str(retry_after)},
-                    None,
+                    request.full_url, status, "error", response.headers, response
                 )
             body = json.dumps(
                 {
@@ -235,6 +262,12 @@ class ReserveTransportTests(unittest.TestCase):
                 wire_reads, "reject an invalid size before reading chunk data"
             )
         self.assertEqual(len(requests), len(statuses))
+        if statuses[0] == 429 and framing not in {
+            "no_error_wire",
+            "error_eof",
+            "error_partial",
+        }:
+            self.assertGreaterEqual(unread[0], len(error_body))
         self.assertFalse(decision.requests)
         self.assertEqual(result.operation_model_calls_total, len(requests))
         record = (
@@ -322,6 +355,26 @@ class ReserveTransportTests(unittest.TestCase):
         self.assertEqual(result.status, "completed", result.diagnostic)
         self.assertEqual(usage.transport_retries, 1)
         self.assertEqual(usage.output_reserved, 0)
+
+    def test_first_party_rate_limit_requires_a_complete_http_head(self):
+        for framing in (
+            "no_error_wire",
+            "error_eof",
+            "error_partial",
+            "error_defect",
+            "error_mixed",
+            "error_duplicate",
+            "error_folded",
+            "error_control",
+            "error_status",
+            "error_retry",
+        ):
+            with self.subTest(framing=framing):
+                result, usage = self._run([429], reserve=1, framing=framing)
+                self.assertEqual(result.status, "hold")
+                self.assertGreater(usage.output_reserved, 0)
+                self.assertEqual(usage.transport_retries, 0)
+                self.assertEqual(usage.metered_calls, 1)
 
     def test_custom_gateway_cannot_prove_pre_execution_rejection_by_status(self):
         for status in (400, 408, 429):

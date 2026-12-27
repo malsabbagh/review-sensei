@@ -359,7 +359,9 @@ bodies unread. Either hosted Chat endpoint can return HTTP 5xx after a
 submission. A custom gateway can also return an error such as HTTP 429
 after forwarding the request. ReviewSensei keeps the reservation for all
 hosted 5xx responses and all custom gateway errors, with no automatic
-retry. Reported usage cannot release a reservation for uncertain output.
+retry. First-party rate-limit retries require a complete status line and
+headers from the active request. Malformed or truncated headers keep the
+reservation. Reported usage cannot release a reservation for uncertain output.
 
 ## Google Gemini Developer API
 

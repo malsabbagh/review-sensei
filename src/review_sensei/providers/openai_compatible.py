@@ -116,6 +116,25 @@ def _read_chunked_body(response: HTTPResponse, maximum: int) -> bytearray:
         remaining -= len(line)
 
 
+def _verified_error_head(error: HTTPError) -> bool:
+    """Confirm the actual first-party HTTP rejection without reading its body."""
+    response = error.fp
+    if (
+        not isinstance(response, HTTPResponse)
+        or not has_request_deadline(response)
+        or response.status != error.code
+        or response.headers is not error.headers
+        or response.headers.defects
+        or len(response.headers.get_all("Retry-After", [])) > 1
+    ):
+        return False
+    length = response.getheader("Content-Length")
+    transfer = response.getheader("Transfer-Encoding")
+    if transfer is not None:
+        return length is None and transfer.lower() == "chunked" and response.chunked
+    return length is None or bool(re.fullmatch(r"[ \t]*[0-9]+[ \t]*", length))
+
+
 def _read_hosted_body(response: HTTPResponse, maximum: int) -> bytearray:
     """A valid JSON prefix is insufficient without a complete HTTP message."""
     if response.headers.defects:
@@ -557,12 +576,20 @@ class OpenAICompatibleProvider:
         evidence: ChatEvidence,
     ) -> ProviderResponse:
         opened = False
+        verified_head = not self._require_completion_metadata
         try:
             with response_read_deadline(
                 timeout if self._require_completion_metadata else None
             ):
                 if self._opener is urlopen:
-                    response_ctx = self._safe_opener.open(http_request, timeout=timeout)
+                    try:
+                        response_ctx = self._safe_opener.open(
+                            http_request, timeout=timeout
+                        )
+                    except HTTPError as error:
+                        # Check the reader while the request deadline is live.
+                        verified_head = verified_head or _verified_error_head(error)
+                        raise
                 elif self._require_completion_metadata:
                     raise ProviderError(
                         "Hosted Chat requires the built-in HTTPS transport"
@@ -614,7 +641,7 @@ class OpenAICompatibleProvider:
                     or gateway
                 )
             )
-            rejected = not opened and status >= 300 and not uncertain
+            rejected = not opened and verified_head and status >= 300 and not uncertain
             if uncertain:
                 evidence.category = "gateway_uncertain"
             else:

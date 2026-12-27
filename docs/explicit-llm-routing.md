@@ -174,7 +174,9 @@ require canonical caller bytes cannot attest a customized caller.
 checking key availability. A hosted Chat HTTP 5xx or any custom gateway
 HTTP error can follow a submission. ReviewSensei keeps the reservation
 and does not retry that request automatically. This includes a gateway
-429. A first-party 429 remains subject to normal retry limits.
+429. A first-party 429 can use the normal retry allowance only with a
+complete, well-formed HTTP status line and header block. The adapter
+does not read the error body.
 
 Both hosted Chat selectors require HTTP 200, a complete body, an explicit
 `assistant` message, `finish_reason: stop`, a model matching the requested identifier

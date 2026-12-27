@@ -179,6 +179,36 @@ class _DeadlineReader(io.RawIOBase):
             super().close()
 
 
+_STATUS_LINE = re.compile(rb"HTTP/1\.[01] ([1-5][0-9]{2}) [\t \x21-\x7e\x80-\xff]*\r\n")
+_FIELD_LINE = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+:[\t \x21-\x7e\x80-\xff]*\r\n")
+
+
+class _ResponseBuffer(io.BufferedReader):
+    """Check each status and header line consumed by http.client, including EOF."""
+
+    status: int | None = None
+    complete = False
+
+    def readline(self, size: Any = -1, /) -> bytes:
+        line = super().readline(size)
+        if self.complete:
+            return line
+        if self.status is None:
+            match = _STATUS_LINE.fullmatch(line)
+            if not match:
+                raise http.client.HTTPException("Malformed HTTP status line")
+            self.status = int(match[1])
+        elif line == b"\r\n":
+            if self.status == 100:
+                self.status = None
+            else:
+                self.complete = True
+        elif not _FIELD_LINE.fullmatch(line):
+            # http.client accepts EOF in place of the final blank line.
+            raise http.client.HTTPException("Incomplete or malformed HTTP headers")
+        return line
+
+
 class _CancellationSafeHTTPResponse(http.client.HTTPResponse):
     # A signal can interrupt __init__ before sock.makefile() assigns fp.
     # IOBase finalization still calls close()/flush(), which expect fp to exist.
@@ -191,7 +221,7 @@ class _CancellationSafeHTTPResponse(http.client.HTTPResponse):
         super().__init__(sock, *args, **kwargs)
         deadline = _RESPONSE_DEADLINE.get()
         if deadline is not None:
-            self.fp = io.BufferedReader(_DeadlineReader(self.fp, sock, deadline))
+            self.fp = _ResponseBuffer(_DeadlineReader(self.fp, sock, deadline))
 
 
 class _CancellationSafeHTTPConnection(http.client.HTTPConnection):
@@ -202,10 +232,14 @@ def has_request_deadline(response: object) -> bool:
     """Only the live request's timed reader can prove bounded HTTP delivery."""
     if not isinstance(response, _CancellationSafeHTTPResponse):
         return False
-    reader = getattr(response.fp, "raw", None)
+    stream = response.fp
     return (
-        isinstance(reader, _DeadlineReader)
-        and reader.deadline == _RESPONSE_DEADLINE.get()
+        isinstance(stream, _ResponseBuffer)
+        and stream.complete
+        and stream.status == response.status
+        and isinstance(stream.raw, _DeadlineReader)
+        and stream.raw.deadline == _RESPONSE_DEADLINE.get()
+        and monotonic() < stream.raw.deadline
     )
 
 
