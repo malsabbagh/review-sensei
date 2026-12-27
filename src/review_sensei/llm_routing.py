@@ -258,6 +258,23 @@ def resolve_route(
     return provider, model
 
 
+def options_apply_to_route(
+    layers: tuple[RouteLayer, ...], index: int, *, backend: str, model: str
+) -> bool:
+    """Apply standalone preferences or exact pair-bound options, not stale ones."""
+    origin = layers[index]
+    if origin.provider is None and origin.model is None:
+        return True
+    lower = layers[index:]
+    origin_provider = next(
+        (row.provider for row in lower if row.provider is not None), None
+    )
+    origin_model = next((row.model for row in lower if row.model is not None), None)
+    return (
+        origin_provider is None or origin_provider.value.casefold() == backend
+    ) and (origin_model is None or origin_model.value == model)
+
+
 def parse_provider_options(raw: object) -> Mapping[str, Mapping[str, object]]:
     """Read a bounded provider-keyed configuration map without forwarding it."""
     if not isinstance(raw, dict) or len(raw) > 16:

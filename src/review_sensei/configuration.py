@@ -28,6 +28,7 @@ from .llm_routing import (
     RouteLayer,
     RouteValue,
     SharedRoutes,
+    options_apply_to_route,
     parse_shared_routes,
     resolve_route,
     review_environment_layers,
@@ -2408,20 +2409,6 @@ def resolve_inference(
             diagnostic="llm_route_incompatible",
         )
 
-    def matches_originating_route(index: int) -> bool:
-        origin = layers[index]
-        if origin.provider is None and origin.model is None:
-            # A standalone portable preference does not declare an old pair.
-            return True
-        lower = layers[index:]
-        origin_provider = next(
-            (row.provider for row in lower if row.provider is not None), None
-        )
-        origin_model = next((row.model for row in lower if row.model is not None), None)
-        return (
-            origin_provider is None or origin_provider.value.casefold() == backend
-        ) and (origin_model is None or origin_model.value == model)
-
     discarded: list[Provenance] = []
     reasoning_value: RouteValue | None = None
     option_values: Mapping[str, object] = {}
@@ -2429,14 +2416,14 @@ def resolve_inference(
     have_native_options = False
     for index, layer in enumerate(layers):
         if reasoning_value is None and layer.reasoning is not None:
-            if matches_originating_route(index):
+            if options_apply_to_route(layers, index, backend=backend, model=model):
                 reasoning_value = layer.reasoning
             else:
                 discarded.append(
                     Provenance(layer.reasoning.source, layer.reasoning.detail)
                 )
         if not have_native_options and backend in layer.provider_options:
-            if matches_originating_route(index):
+            if options_apply_to_route(layers, index, backend=backend, model=model):
                 option_values = layer.provider_options[backend]
                 option_source = layer.options_source
                 have_native_options = True

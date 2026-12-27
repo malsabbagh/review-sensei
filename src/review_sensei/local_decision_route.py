@@ -12,6 +12,7 @@ from .llm_routing import (
     LLMRouteError,
     RouteLayer,
     RouteValue,
+    options_apply_to_route,
     resolve_route,
     review_environment_layers,
 )
@@ -51,24 +52,26 @@ def resolve_local_decision_model(
                 "llm_route_incompatible",
                 "Decision shadow does not support an independently bound route",
             )
+    layers = (
+        *decision_layers,
+        RouteLayer(
+            RouteValue(backend, "configuration file", "decision.provider"),
+            RouteValue(admitted.model, "configuration file", "decision.model"),
+        ),
+    )
+    selected, model = resolve_route(layers, stage="decision")
+    selected_backend = selected.value.casefold()
     if any(
-        layer.reasoning is not None or backend in layer.provider_options
-        for layer in decision_layers
+        (layer.reasoning is not None or selected_backend in layer.provider_options)
+        and options_apply_to_route(
+            layers, index, backend=selected_backend, model=model.value
+        )
+        for index, layer in enumerate(layers)
     ):
         raise LLMRouteError(
             "llm_route_incompatible",
-            "the admitted Decision adapter does not support reasoning options",
+            "explicit reasoning is not qualified for the admitted native Decision protocol",
         )
-    selected, model = resolve_route(
-        (
-            *decision_layers,
-            RouteLayer(
-                RouteValue(backend, "configuration file", "decision.provider"),
-                RouteValue(admitted.model, "configuration file", "decision.model"),
-            ),
-        ),
-        stage="decision",
-    )
     if selected.value.casefold() != backend:
         raise LLMRouteError(
             "llm_route_incompatible",

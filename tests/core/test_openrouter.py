@@ -505,3 +505,38 @@ class ProviderConfigTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_openrouter_keeps_qualified_requested_and_observed_upstreams_separate():
+    for upstream, expected in (
+        (None, None),
+        ("anthropic", "anthropic"),
+        ("anthropic/fast", "anthropic/fast"),
+        ("Anthropic (fast)", None),
+    ):
+        requests = []
+
+        def opener(request, timeout, context):
+            requests.append(json.loads(request.data))
+            document = {"choices": [{"message": {"content": "ok"}}]}
+            if upstream is not None:
+                document["provider"] = upstream
+            return _Response(json.dumps(document).encode())
+
+        adapter = OpenRouterProvider(
+            model="anthropic/claude-3.5-sonnet",
+            api_key="synthetic",
+            routing_policy=OpenRouterRoutingPolicy("anthropic/fast"),
+            _test_opener=opener,
+        )
+        response = adapter.complete(ProviderRequest(prompt="Synthetic review"))
+        [payload] = requests
+        assert payload["model"] == "anthropic/claude-3.5-sonnet"
+        assert payload["provider"]["order"] == ["anthropic/fast"]
+        assert payload["provider"]["allow_fallbacks"] is False
+        assert payload["provider"]["require_parameters"] is True
+        assert (
+            adapter.routing_policy.identity_fields()["upstream_provider"]
+            == "anthropic/fast"
+        )
+        assert response.observed_upstream == expected
