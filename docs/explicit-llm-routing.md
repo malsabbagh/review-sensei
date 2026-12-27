@@ -285,6 +285,13 @@ a recognized provider error code and bounded provider-reported token counts.
 HTTP rejections leave the error body unread. A 429 alone cannot identify a
 quota problem. Missing counts stay unknown.
 
+If a transient failure leaves too little local output space for a retry,
+the log also records `transport_retry_stopped` with the call count, decoded
+output bytes and reserved bytes. For example, a lost response can leave
+zero decoded bytes and the full response allowance reserved. The resulting
+`v6_batch_unverified:output_budget` says why another call could not start.
+It does not establish that the provider hit a completion token limit.
+
 A completion marked `length`, filtered, refused or incomplete cannot produce
 an approval even if its text contains valid JSON with zero findings. A
 completed answer with zero findings still passes through the ordinary

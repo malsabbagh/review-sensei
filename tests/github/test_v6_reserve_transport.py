@@ -408,9 +408,10 @@ class ReserveTransportTests(unittest.TestCase):
             self.assertFalse(cold_decision.requests)
             self.assertEqual(resumed.status, "hold")
             self.assertEqual(resumed.model_calls_started, 0)
-            self.assertEqual(resumed.operation_model_calls_total, 1)
+            self.assertEqual(resumed.operation_model_calls_total, len(statuses))
             ((retained, _),) = cold.fixture.checkpoints(BatchAttemptRecord)
             self.assertEqual(retained, output)
+            self.assertEqual(retained.accounting.usage.metered_calls, len(statuses))
             self.assertGreater(usage.output_reserved, 0)
             self.assertEqual(
                 retained.accounting.usage.output_reserved, usage.output_reserved
@@ -511,6 +512,16 @@ class ReserveTransportTests(unittest.TestCase):
                 self.assertEqual(result.status, "completed", result.diagnostic)
                 self.assertEqual(usage.transport_retries, 1)
                 self.assertEqual(usage.output_reserved, 0)
+
+    def test_cold_restart_after_framed_rate_limit_and_lost_retry_keeps_both_calls(self):
+        # A verified first-party rejection releases only its own reservation.
+        # The second send loses its response and must never be replayed.
+        result, usage = self._run([429, None], reserve=1, restart=True)
+        self.assertEqual(result.status, "hold")
+        self.assertEqual(result.model_calls_started, 2)
+        self.assertEqual(usage.metered_calls, 2)
+        self.assertEqual(usage.transport_retries, 1)
+        self.assertGreater(usage.output_reserved, 0)
 
     def test_actual_opener_retries_a_framed_rate_limit_using_the_reserve(self):
         harness = pilot.PrimaryCallBudgetTests()
@@ -710,7 +721,29 @@ class ReserveTransportTests(unittest.TestCase):
         self.assertEqual(tracker.admit_transport_retry(5.0), "deadline_exceeded")
 
     def test_lost_response_retains_unknown_output_even_with_full_reserve(self):
-        result, usage = self._run([None], reserve=32)
+        with self.assertLogs("review_sensei", level="WARNING") as captured:
+            result, usage = self._run([None], reserve=32)
         self.assertEqual(result.diagnostic, "v6_batch_unverified:output_budget")
         self.assertGreater(usage.output_reserved, 0)
+        self.assertEqual(usage.output_bytes, 0)
         self.assertEqual(usage.transport_retries, 0)
+        self.assertEqual(usage.metered_calls, 1)
+        messages = [record.getMessage() for record in captured.records]
+
+        def diagnostic(name):
+            prefix = f"review-sensei: {name} "
+            (value,) = [
+                m.removeprefix(prefix) for m in messages if m.startswith(prefix)
+            ]
+            return json.loads(value)
+
+        self.assertEqual(diagnostic("provider_diagnostic"), {"category": "timeout"})
+        self.assertEqual(
+            diagnostic("transport_retry_stopped"),
+            {
+                "stopped_by": "output_budget",
+                "call": 1,
+                "output_bytes": 0,
+                "output_reserved": usage.output_reserved,
+            },
+        )
