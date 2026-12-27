@@ -211,6 +211,16 @@ advanced:
     assert work.diff_resource_limit(999999) == 524288
 
 
+def test_smaller_inner_diff_target_preserves_outer_checkpoint_boundaries():
+    work = ReviewWorkBudgets(mode="unified", batch_diff_bytes=75_000)
+    assert work.diff_resource_limit() == 256 * 1024
+    assert work.diff_resource_limit(64 * 1024) == 64 * 1024
+    inner = work.effective(
+        limits=ReviewLimits(), resource=ResourceBudget.create(), mode="discovery"
+    )
+    assert inner.batch_diff_bytes == 75_000
+
+
 def test_adaptive_stage_allocation_preserves_room_for_unvisited_stages():
     from review_sensei.discovery_work import stage_batch_allowance
     from review_sensei.outcomes import ResourceBudgetTracker

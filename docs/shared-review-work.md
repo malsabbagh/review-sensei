@@ -60,8 +60,11 @@ per-batch admission, GitHub transport and durable ledger capacity.
 Unified reviews default to a 256 KiB batch prompt and diff target. An explicit
 prompt target can use up to the 4 MiB public ceiling and a diff target up to
 1 MiB. A smaller caller or qualified provider ceiling still wins. The new
-tracker honors an explicit prompt target above its usual 1 MiB window. The
-hosted partition and inner planner use the same configured diff target.
+tracker honors an explicit prompt target above its usual 1 MiB window.
+Hosted checkpoints default to 256 KiB. A smaller diff target splits work
+inside each checkpoint so completed sibling batches keep their identity on
+resume. A larger target expands both the checkpoint and the inner window
+within the caller's ceiling.
 The call and chunk plan follows the admitted review limit. Each discovery
 stage can use remaining calls while reserving one opportunity per later
 stage when possible. Work outside the admission window stays unprocessed.

@@ -347,10 +347,10 @@ class ReviewWorkBudgets:
         )
 
     def diff_resource_limit(self, caller_limit: int | None = None) -> int:
-        configured = (
-            self.batch_diff_bytes if self.mode == "unified" else MIN_PROMPT_BYTES
-        )
-        return configured if caller_limit is None else min(configured, caller_limit)
+        """Keep outer checkpoints stable when inner discovery chunks shrink."""
+        target = self.batch_diff_bytes if self.mode == "unified" else 0
+        outer = max(MIN_PROMPT_BYTES, target)
+        return outer if caller_limit is None else min(outer, caller_limit)
 
     def effective(
         self,
