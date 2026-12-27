@@ -957,7 +957,13 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
             "EVENT_KIND": "pull_request",
         }
         backend_cases = (
-            ("default-local", "schema: 1\n", {}, "local", ""),
+            (
+                "declared-local",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\n",
+                {},
+                "local",
+                "",
+            ),
             (
                 "cloud-ollama-override",
                 "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\n",
@@ -1366,7 +1372,7 @@ class V6DisabledControlsPreservationTests(_MatrixTestBase):
 
         # 1. github.writes: false + automatic_reviews: true -> read-only summary, zero App calls.
         (policy_root / ".reviewsensei.yml").write_text(
-            "schema: 1\ngithub:\n  writes: false\n  automatic_reviews: true\n",
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: false\n  automatic_reviews: true\n",
             encoding="utf-8",
             newline="\n",
         )
@@ -1439,7 +1445,7 @@ class V6DisabledControlsPreservationTests(_MatrixTestBase):
         cases = (
             (
                 "auto-reviews-disabled",
-                "schema: 1\ngithub:\n  writes: false\n  automatic_reviews: false\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: false\n  automatic_reviews: false\n",
                 "pull_request",
                 "@reviewsensei explain",
                 "false",
@@ -1447,7 +1453,7 @@ class V6DisabledControlsPreservationTests(_MatrixTestBase):
             ),
             (
                 "mentions-disabled",
-                "schema: 1\ngithub:\n  writes: true\n  mentions: false\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n  mentions: false\n",
                 "issue_comment",
                 "@reviewsensei explain",
                 "false",
@@ -1455,7 +1461,7 @@ class V6DisabledControlsPreservationTests(_MatrixTestBase):
             ),
             (
                 "mentions-disabled-allows-rescan",
-                "schema: 1\ngithub:\n  writes: true\n  mentions: false\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n  mentions: false\n",
                 "issue_comment",
                 "@sensei rescan",
                 "true",
@@ -1463,7 +1469,7 @@ class V6DisabledControlsPreservationTests(_MatrixTestBase):
             ),
             (
                 "operation-entry-disabled-pr",
-                "schema: 1\ngithub:\n  operation_entry: disabled\n  writes: true\n  automatic_reviews: true\n  mentions: true\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  operation_entry: disabled\n  writes: true\n  automatic_reviews: true\n  mentions: true\n",
                 "pull_request",
                 "@reviewsensei explain",
                 "false",
@@ -1471,7 +1477,7 @@ class V6DisabledControlsPreservationTests(_MatrixTestBase):
             ),
             (
                 "operation-entry-disabled-dispatch",
-                "schema: 1\ngithub:\n  operation_entry: disabled\n  writes: true\n  automatic_reviews: true\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  operation_entry: disabled\n  writes: true\n  automatic_reviews: true\n",
                 "workflow_dispatch",
                 "@reviewsensei explain",
                 "false",
