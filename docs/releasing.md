@@ -592,9 +592,16 @@ key are used only by the separate promotion job; no new key, permission or
 review exception is required. The job checks the exact main commit again
 immediately before a one-ref push with the old tag object as its lease. It
 requires GitHub to verify the same new annotated object and source afterwards.
-The App push starts the normal downstream major-channel validator; its green
-result is separate from the signed readback. A failure or uncertain write never
-permits a retry with another source or a lease reset.
+If GitHub still reports the exact previous signed object and commit, the job
+checks protected main and the signed tag up to twice more, waiting 15 seconds
+before each check. Any other mismatch or verification error stops the job
+immediately. The job never repeats the push.
+
+The App push starts the independent major-channel validator. A failed readback
+can follow a successful push. Compare the prepared object and source with the
+[current signed channel and validator receipt](major-tag-validation.md#actual-promotion-mechanism).
+A failure or uncertain write never permits a retry with another source or a
+lease reset.
 
 This automatic lane is for forward source updates. An unchanged source is a
 no-op. Ordinary Release Marshal version bumps, including a matching update
