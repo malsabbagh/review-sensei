@@ -677,13 +677,13 @@ See [ADR 0151](adr/0151-approval-only-review-retry.md) for rollout and rollback.
 #### Downstream callers: an approval is not a rerun
 
 Once the signed channel includes the updated hosted `v6-run` command,
-an approval-producing command such as a maintainer's disposition
-checks the original PR run **read-only**. Its job summary shows the exact job
-and which retry is eligible. Neither the calling workflow nor the shared
-reusable YAML needs to change; no new event or service is required. This
-read alone does not change the historical Actions result. Only the original
-`pull_request` run is a retry target: a command publishes evidence, but its
-own Actions job is not replayed. A missing PR base holds before review.
+its job summary directs maintainers to the read-only inspector after both
+workflows finish. The command makes zero recovery requests after publication.
+It cannot certify its own final job result or spend an unknown remainder of
+the caller's GitHub request budget. Only the inspector identifies an eligible
+retry on the original `pull_request` run. Do not replay the approving command.
+This requires no new workflow, service or permission. A missing PR base
+holds before review.
 
 - Before choosing a retry, run the read-only inspector below. It must find
   one matching PR run. The complete listing counts every run on the commit.
@@ -761,8 +761,10 @@ own Actions job is not replayed. A missing PR base holds before review.
   has a 60-second deadline including nested attempt and job reads.
   Three live review searches and three rereads of the last page share a
   limit of 20 pages of 100 reviews.
-  All searches and the final read of the selected approval by ID share
-  a total of 60 seconds of API time.
+  All review searches and closing reads by ID share 60 seconds of API time.
+  Up to four command receipts can each supply a review and an approval.
+  The verifier checks every review ID used to order those receipts and
+  checks the selected approval last.
   A full final page requires another read to confirm the end of history.
   Exhausted limits, overlapping pages or a missing verdict stop recovery.
   Downstream recovery only accepts PRs targeting the repository's default
@@ -775,9 +777,12 @@ own Actions job is not replayed. A missing PR base holds before review.
   distinct from the current approval. Only a different PR, such as a
   stacked PR targeting its parent branch, can supply its own base for
   exclusion. Two commands on the same revision may share the App check.
-  An earlier command can be excluded only when its signed receipt shows
-  no approval, a distinct live comment or change request in its review
-  step, and an earlier generation and lease epoch than the approving rescan.
+  Excluding an earlier command requires its own signed receipt, a distinct
+  live comment or change request within its review step, and an earlier
+  generation and lease epoch. If it also approved, its distinct native
+  approval must still be visible within that step, after or at the time of
+  its comment and no later than the next publication. Its approval cannot
+  stand in for the selected rescan.
   For a settled blocking verdict (`published_review_verdict=1`), the
   verifier in `v6_post_delivery.py` requires a failed check and a matching
   native change request. The [App review policy](github-app-auth.md)
@@ -786,7 +791,6 @@ own Actions job is not replayed. A missing PR base holds before review.
   leave the runner on hold without a verified verdict, even with a
   receipt for the comment itself. That receipt confirms delivery only.
   It cannot prove that this earlier command settled.
-  An earlier command can never supply the approval.
   A pre-publication policy skip or a read-only analysis can also rule
   out a command. A pause or uncertain write cannot.
   The matching rescan still needs the exact PR head, original base,
@@ -806,11 +810,12 @@ own Actions job is not replayed. A missing PR base holds before review.
   review step. An extra or unknown job stops recovery even when the
   named review job was skipped or finished before approval.
   For an enrolled provider failure, approval may arrive while the
-  original job uploads diagnostics. If the rescan finishes first, it
-  can record `consumer_rescan_intent` with the original run and job IDs
-  in its signed terminal output. This record identifies the full rescan.
-  It cannot certify the original failure or authorize a retry. Both the
-  inspector and retry must still verify the completed first attempt,
+  original job uploads diagnostics. The signed terminal output records
+  `consumer_rescan_intent` with the rescan's own scope, full-review flag,
+  check and approval IDs. It cannot certify the original failure or
+  authorize a retry. Both the inspector and retry bind the original run
+  and job independently after completion. They compare the attempt's
+  unique failed review job against GitHub's job record by ID and verify
   its isolated review failure and the successful rescan receipt. An
   ordinary command scope alone cannot supply that proof. A deferred
   verdict still requires approval after the whole job. Each live App
@@ -825,8 +830,8 @@ own Actions job is not replayed. A missing PR base holds before review.
   once more after the closing workflow, PR and App check reads. Review
   IDs, states, commits, times, authors and publication markers must match.
   A new verdict can leave the old approval in place. A dismissal of that
-  approval on an earlier page can leave the last page unchanged, so the
-  verifier also checks the selected review by ID at the end. These
+  approval or an earlier change request can leave the last page unchanged,
+  so the verifier checks the reviews used for ordering by ID as well. These
   separate API reads cannot lock GitHub against later changes. The retry
   independently verifies the evidence. Live approval and CI still apply.
   A later App review with a v6 publication marker blocks recovery even

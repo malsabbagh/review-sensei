@@ -308,9 +308,14 @@ class ConsumerApprovalTest(unittest.TestCase):
                 *([self.later] if self.later else []),
                 *self.other_publications,
             ]
-            return rows[100 * (page - 1) : 100 * page]
-        if path == f"pulls/7/reviews/{self.approval['id']}":
-            return self.approval
+            # Each GitHub read returns its own snapshot. A later dismissal
+            # must be detected by a new read, never by aliased fixture state.
+            return deepcopy(rows[100 * (page - 1) : 100 * page])
+        for review in (self.approval, self.later, *self.other_publications):
+            if review and path == f"pulls/7/reviews/{review['id']}":
+                return review
+        if path.startswith("actions/jobs/"):
+            return dict(self.job, id=32)
         if path == "actions/runs/41/attempts/1/jobs?per_page=100":
             return self.rescan_jobs
         if path == "actions/runs/45/attempts/1/jobs?per_page=100":
@@ -1890,6 +1895,98 @@ class ConsumerApprovalTest(unittest.TestCase):
             ):
                 self.probe(verify=verify)
 
+    def test_prior_approval_needs_both_live_ids_and_strict_receipt_order(self):
+        self.provider_failure()
+        self.rescan_outcome.update(generation=3, lease_epoch=3)
+        self.save_rescan()
+        self.rescans = {
+            "total_count": 2,
+            "workflow_runs": [self.rescan, dict(self.rescan, id=45)],
+        }
+        prior = self.other_result
+        prior.update(
+            receipt_record_id="receipt:prior",
+            github_effect_id=80,
+            approval_review_id=81,
+            consumer_command_scope=dict(
+                policy.attestation(RID, 7, HEAD, BASE, 45), event="issue_comment"
+            ),
+        )
+        effect = dict(self.approval_effect, id=80, submitted_at="2026-12-15T00:02:40Z")
+        approved = dict(self.approval, id=81, submitted_at="2026-12-15T00:03:00Z")
+        self.other_publications = [effect, approved]
+        binding = prior.pop("consumer_rescan_binding")
+        for verify, bound in product((False, True), repeat=2):
+            with self.subTest(verify=verify, bound=bound), patch.dict(prior, {}):
+                if bound:
+                    prior["consumer_rescan_binding"] = binding
+                self.assertEqual(
+                    self.probe(verify=verify), "approved" if verify else "eligible"
+                )
+                for record, edit in (
+                    (prior, {"approval_review_id": 83}),
+                    (prior, {"check_run_id": 72}),
+                    (prior, {"generation": 3}),
+                    (prior, {"lease_epoch": 3}),
+                    (prior, {"receipt_record_id": "receipt:2"}),
+                    (approved, {"state": "DISMISSED"}),
+                    (approved, {"user": USER}),
+                    (approved, {"commit_id": TAG}),
+                    (approved, {"submitted_at": "2026-12-15T00:03:59Z"}),
+                    (effect, {"submitted_at": "2026-12-15T00:03:10Z"}),
+                    (effect, {"id": 90}),
+                    (
+                        self.rescans,
+                        {"total_count": 1, "workflow_runs": [dict(self.rescan, id=45)]},
+                    ),
+                ):
+                    with self.subTest(edit=edit), patch.dict(record, edit):
+                        with self.assertRaises(policy.Ineligible):
+                            self.probe(verify=verify, inspect=not verify)
+
+    def test_dismissed_tied_request_on_an_earlier_page_cannot_order_receipts(self):
+        self.provider_failure()
+        self.rescan_outcome.update(generation=3, lease_epoch=3)
+        self.save_rescan()
+        self.rescans = {
+            "total_count": 2,
+            "workflow_runs": [self.rescan, dict(self.rescan, id=45)],
+        }
+        prior = self.other_result
+        del prior["consumer_rescan_binding"], prior["approval_review_id"]
+        prior.update(
+            consumer_command_scope=dict(
+                policy.attestation(RID, 7, HEAD, BASE, 45), event="issue_comment"
+            ),
+            check_conclusion="failure",
+            published_review_verdict=1,
+            github_effect_id=92,
+            receipt_record_id="receipt:prior",
+        )
+        self.approval_effect["submitted_at"] = self.approval["submitted_at"]
+        change = dict(self.approval, id=92, state="CHANGES_REQUESTED")
+        self.other_publications = [change] + [
+            dict(self.approval_effect, id=1000 + i, commit_id=TAG) for i in range(98)
+        ]
+        for verify in (False, True):
+            self.assertEqual(
+                self.probe(verify=verify), "approved" if verify else "eligible"
+            )
+            tails = []
+
+            def withdraw(path, **kwargs):
+                rows = self.read(path, **kwargs)
+                if path == self.review + "&page=2":
+                    tails.append(path)
+                    if len(tails) == 6:
+                        change["state"] = "DISMISSED"
+                return rows
+
+            with patch.dict(change, {}), patch.object(policy, "api", withdraw):
+                with self.assertRaises(policy.Ineligible):
+                    self.probe(verify=verify, inspect=not verify)
+                self.assertEqual(len(tails), 6)
+
     def test_same_revision_requires_a_distinct_prior_nonapproving_publication(self):
         self.provider_failure()
         other = dict(self.rescan, id=45)
@@ -2911,7 +3008,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         with (
             patch.object(runner, "run_v6_pilot", return_value=success),
             patch.object(
-                policy, "probe", side_effect=policy.Ineligible("No earlier failed job.")
+                policy, "probe", side_effect=AssertionError("post-verdict probe")
             ),
         ):
             rc, ordinary = self.cli(
@@ -2977,7 +3074,8 @@ class ConsumerApprovalTest(unittest.TestCase):
                 )
                 self.assertNotIn("consumer_rescan_binding", record)
         # The full rescan can finish before the original uploads complete.
-        # It records only the two run identities, never retry eligibility.
+        # It records just its own settled identities without spending more
+        # of the caller's GitHub budget, even if the original is still active.
         with (
             patch.dict(self.original, status="in_progress", conclusion=None),
             patch.dict(
@@ -2985,12 +3083,25 @@ class ConsumerApprovalTest(unittest.TestCase):
             ),
             patch.object(runner, "run_v6_pilot", return_value=success),
         ):
-            rc, early = self.cli("issue_comment", rescan, attempt=1, run_id=41)
+            with (
+                patch.object(policy, "api", side_effect=AssertionError("GitHub read")),
+                patch.object(
+                    policy,
+                    "read_job_outcome",
+                    side_effect=AssertionError("archive read"),
+                ),
+            ):
+                rc, early = self.cli("issue_comment", rescan, attempt=1, run_id=41)
             self.assertEqual(rc, 0)
             self.assertNotIn("consumer_rescan_binding", early)
             self.assertEqual(
                 early.get("consumer_rescan_intent"),
-                dict(expected_scope, original_run=21, original_job=32),
+                dict(
+                    expected_scope,
+                    full_rescan=True,
+                    check_run_id=71,
+                    approval_review_id=83,
+                ),
             )
             with self.assertRaises(policy.Ineligible):
                 self.probe(inspect=True)
@@ -3000,7 +3111,7 @@ class ConsumerApprovalTest(unittest.TestCase):
                 self.assertNotIn("consumer_rescan_binding", other)
             with patch.dict(self.jobs, total_count=3):
                 _, incomplete = self.cli("issue_comment", rescan, attempt=1, run_id=41)
-                self.assertNotIn("consumer_rescan_intent", incomplete)
+                self.assertEqual(incomplete, early)
                 self.assertNotIn("consumer_rescan_binding", incomplete)
         with (
             patch.dict(self.job, completed_at="2026-12-15T00:06:00Z"),
@@ -3023,6 +3134,7 @@ class ConsumerApprovalTest(unittest.TestCase):
                 (self.job["steps"][-1], {"conclusion": "failure"}),
                 (self.job["steps"][6], {"completed_at": self.rescan["created_at"]}),
                 (self.job, {"id": 36}),
+                (self.jobs, {"total_count": 3}),
             ):
                 with self.subTest(change=change), patch.dict(record, change):
                     for verify in (False, True):
@@ -3030,6 +3142,26 @@ class ConsumerApprovalTest(unittest.TestCase):
                             self.probe(verify=verify, inspect=not verify)
             for edit in (
                 {"consumer_rescan_intent": None},
+                {
+                    "consumer_rescan_intent": dict(
+                        early["consumer_rescan_intent"], full_rescan=1
+                    )
+                },
+                {
+                    "consumer_rescan_intent": dict(
+                        early["consumer_rescan_intent"], check_run_id=72
+                    )
+                },
+                {
+                    "consumer_rescan_intent": dict(
+                        early["consumer_rescan_intent"], approval_review_id=82
+                    )
+                },
+                {
+                    "consumer_rescan_intent": dict(
+                        early["consumer_rescan_intent"], base=TAG
+                    )
+                },
                 {
                     "consumer_rescan_intent": dict(
                         early["consumer_rescan_intent"], original_job=33
@@ -3050,17 +3182,20 @@ class ConsumerApprovalTest(unittest.TestCase):
                         with self.assertRaises(policy.Ineligible):
                             self.probe(verify=verify, inspect=not verify)
         # The App approved at 00:04. The original job finished uploading
-        # artifacts before this rescan wrote its binding at 00:04:30.
+        # artifacts before this rescan wrote its outcome at 00:04:30.
         self.job["completed_at"] = "2026-12-15T00:04:15Z"
-        with patch.object(runner, "run_v6_pilot", return_value=success):
+        with (
+            patch.object(runner, "run_v6_pilot", return_value=success),
+            patch.object(policy, "api", side_effect=AssertionError("GitHub read")),
+            patch.object(
+                policy, "read_job_outcome", side_effect=AssertionError("archive read")
+            ),
+        ):
             rc, result = self.cli("issue_comment", rescan, attempt=1, run_id=41)
         self.assertEqual(rc, 0)
         self.assertEqual(result["consumer_command_scope"], expected_scope)
-        self.assertEqual(
-            result["consumer_rescan_binding"],
-            self.rescan_outcome["consumer_rescan_binding"],
-        )
-        self.assertIn("After this rescan succeeds", (self.t / "summary").read_text())
+        self.assertEqual(result, early)
+        self.assertIn("inspect-consumer", (self.t / "summary").read_text())
         self.assertNotIn("Re-run failed jobs", (self.t / "summary").read_text())
         self.rescan_outcome = result
         self.save_rescan()
@@ -3365,7 +3500,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             with self.assertRaises(ReviewInputError):
                 self.cli("pull_request", operation)
 
-    def test_first_attempt_preserves_red_and_command_reports_eligibility_independently(
+    def test_first_attempt_preserves_red_and_commands_never_advertise_a_retry(
         self,
     ):
         operation = WorkflowOperation(HEAD, "review", lambda: None, base_sha=BASE)
@@ -3394,20 +3529,29 @@ class ConsumerApprovalTest(unittest.TestCase):
         result = runner.V6PilotRunOutcome(
             status="completed", lease_released=True, approval_review_id=83
         )
-        with (
-            patch.object(self, "current", deepcopy(self.original)),
-            patch.object(runner, "run_v6_pilot", return_value=result),
-        ):
-            rc, data = self.cli("issue_comment", command, attempt=1)
-            self.assertEqual(rc, 0)
-            self.assertEqual(data["approval_review_id"], 83)
-            self.assertIn("has not been retried", (self.t / "summary").read_text())
-        # The command's own approval still stands once attempt two starts,
-        # but it must no longer advertise another retry.
-        with patch.object(runner, "run_v6_pilot", return_value=result):
-            rc, data = self.cli("issue_comment", command, attempt=1)
-            self.assertEqual((rc, data["approval_review_id"]), (0, 83))
-            self.assertIn("No failed first attempt", (self.t / "summary").read_text())
+        summary = self.t / "summary"
+        self.assertEqual(self.probe(), "eligible")
+        self.assertIn("Re-run failed jobs", summary.read_text())
+        for current in (self.original, self.current):
+            summary.write_text("")
+            with (
+                self.subTest(attempt=current["run_attempt"]),
+                patch.object(self, "current", current),
+                patch.object(runner, "run_v6_pilot", return_value=result),
+                patch.object(policy, "api", side_effect=AssertionError("GitHub read")),
+                patch.object(
+                    policy,
+                    "read_job_outcome",
+                    side_effect=AssertionError("archive read"),
+                ),
+            ):
+                rc, data = self.cli("issue_comment", command, attempt=1)
+                self.assertEqual((rc, data["approval_review_id"]), (0, 83))
+                notice = summary.read_text()
+                self.assertIn("inspect-consumer", notice)
+                self.assertNotIn("Re-run failed jobs", notice)
+                self.assertNotIn("Re-run all jobs", notice)
+                self.assertNotIn("has not been retried", notice)
 
     def test_bound_record_cannot_be_reused_for_another_pr_run_or_base(self):
         for field, wrong in (

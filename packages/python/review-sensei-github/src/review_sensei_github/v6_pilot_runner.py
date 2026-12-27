@@ -5255,8 +5255,8 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
     )
     payload = outcome.to_dict()
     if downstream and operation is not None:
-        # These signed command scopes only rule out unrelated or nonpublishing jobs.
-        # It must survive an ineligible probe or the absence of a failed PR job.
+        # The runner can attest to its own publication, never another job's
+        # result. It has no remaining caller allowance for discovery reads.
         if (
             run_attempt == 1
             and options.event in consumer_approval.RESCAN_EVENTS
@@ -5274,6 +5274,15 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
             )
             if consumer_approval.settled_publication(payload):
                 payload["consumer_command_scope"] = command_scope
+                if (
+                    operation.operation == "review"
+                    and operation.full_rescan
+                    and not operation.review_remaining
+                    and consumer_approval.settled_rescan(payload)
+                ):
+                    payload["consumer_rescan_intent"] = consumer_approval.rescan_intent(
+                        command_scope, payload
+                    )
             elif consumer_approval.confirmed_nonpublication(payload):
                 payload["consumer_nonpublication_scope"] = command_scope
         if options.event == "pull_request" and run_attempt == 1:
@@ -5297,41 +5306,12 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
             and outcome.lease_released
             and outcome.approval_review_id
         ):
-            # A command's verdict is already durable. Discovery is read-only and a
-            # failed discovery must not undo or misreport that command's own verdict.
-            try:
-                rescan = None
-                if (
-                    run_attempt == 1
-                    and options.event in consumer_approval.RESCAN_EVENTS
-                    and operation.operation == "review"
-                    and operation.full_rescan
-                    and not operation.review_remaining
-                    and operation.base_sha
-                ):
-                    rescan = consumer_approval.Rescan(
-                        run_id, options.event, operation.base_sha, payload
-                    )
-                evidence = consumer_approval.probe(
-                    options.repository,
-                    options.repository_id,
-                    options.pull_request,
-                    operation.head_sha,
-                    approval_id=outcome.approval_review_id,
-                    rescan=rescan,
-                )
-                if evidence["mode"] == "pending":
-                    payload["consumer_rescan_binding"] = evidence["binding"]
-                elif evidence["mode"] == "intent":
-                    payload["consumer_rescan_intent"] = evidence["binding"]
-                notice = consumer_approval.describe(evidence)
-            except consumer_approval.READ_ERRORS as error:
-                reason = (
-                    str(error)
-                    if isinstance(error, consumer_approval.Ineligible)
-                    else "GitHub evidence unavailable."
-                )
-                notice = f"Original Actions job unchanged. {reason}"
+            # Only the standalone inspector can recommend a retry. Do not
+            # start another GitHub request or read an archive after settlement.
+            notice = (
+                "Original Actions job unchanged. After both workflows finish, "
+                "use inspect-consumer to check eligibility."
+            )
             if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
                 try:
                     with Path(summary).open("a", encoding="utf-8") as sink:

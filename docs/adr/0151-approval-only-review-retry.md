@@ -105,11 +105,12 @@ Ignore a skipped caller only after proving its sole first-attempt job ran
 zero steps on the exact PR and revisions. Repeat this check on retry.
 Treat an enrolled direct, partial or unverified provider failure as
 unresolved until a later full rescan publishes a complete verdict. Preserve the original
-failure and usage records. The rescan writes a binding in its existing
-terminal outcome and cannot certify its own eventual Actions success.
-While the original run is still active, a settled full rescan may
-instead record intent with the exact original run and job IDs. The
-inspector and retry bind that intent only after both workflows finish.
+failure and usage records. A settled full rescan records its own signed
+scope, full-rescan flag, check ID and approval ID in its terminal outcome.
+There is no verified remaining caller request allowance after publication.
+The command performs zero recovery reads and gives no retry instruction.
+Only after both workflows finish can the inspector and retry bind the
+intent to a unique original run and independently confirm its job by ID.
 Conflicting records, an ordinary command scope alone or missing job
 identity cannot establish eligibility.
 
@@ -137,6 +138,9 @@ job and its isolated failure. Require a positive live check ID throughout.
 If a change request shares the approval timestamp, require its exact
 publication receipt on that check with a strictly earlier generation
 and lease epoch. A tied dismissal cannot be disambiguated this way.
+An earlier approving command also requires its own live comment and
+distinct approval within its review step. Verify the publication order,
+then reread every relied-on review by ID under the shared review deadline.
 Exclude a verified empty attempt or a skipped zero-step caller. For an
 overlapping attempt with a reusable job, verify the signed workflow and
 its complete job layout before excluding skipped or nonoverlapping steps.
