@@ -759,12 +759,14 @@ holds before review.
   Discovery filters by command event and accepts at most 100 runs across
   issue comments and manual dispatches combined. Each workflow search
   has a 60-second deadline including nested attempt and job reads.
-  Three live review searches and up to four rereads of the last page share a
+  Discovery checks the original job by ID before downloading command logs.
+  Three live review searches and up to five rereads of the last page share a
   limit of 20 pages of 100 reviews.
   All review searches and closing reads by ID share 60 seconds of API time.
   Up to four command receipts can each supply a review and an approval.
   The verifier checks every review ID used to order those receipts and
-  checks the selected approval last.
+  checks the selected approval last among those IDs. It then checks the
+  workflow inventory, PR, App check and final review page once more.
   A full final page requires another read to confirm the end of history.
   Exhausted limits, overlapping pages or a missing verdict stop recovery.
   Downstream recovery only accepts PRs targeting the repository's default

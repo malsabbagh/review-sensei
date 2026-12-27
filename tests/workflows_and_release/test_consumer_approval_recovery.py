@@ -1180,17 +1180,28 @@ class ConsumerApprovalTest(unittest.TestCase):
                         self.checks["check_runs"][0]["conclusion"], "success"
                     )
 
-    def test_last_witness_read_cannot_hide_a_new_publication_or_failed_check(self):
+    def test_closing_review_reads_cannot_hide_new_publications_or_changed_targets(self):
         self.provider_failure()
-        for verify, event in product((False, True), ("check", "publication", "pr")):
+        for verify, review_id, event in product(
+            (False, True), (82, 83), ("check", "publication", "pr", "workflow")
+        ):
             reads = []
+            review_path = f"pulls/7/reviews/{review_id}"
 
             def change(path, **kwargs):
                 response = self.read(path, **kwargs)
-                if path == "pulls/7/reviews/82":
+                if path == review_path:
                     reads.append(path)
                     if event == "check":
                         self.checks["check_runs"][0]["conclusion"] = "failure"
+                    elif event == "workflow":
+                        competitor = dict(
+                            self.original, id=99, status="in_progress", conclusion=None
+                        )
+                        self.runs.update(
+                            total_count=self.runs["total_count"] + 1,
+                            workflow_runs=[*self.runs["workflow_runs"], competitor],
+                        )
                     elif event == "publication":
                         self.other_publications.append(
                             dict(
@@ -1205,15 +1216,17 @@ class ConsumerApprovalTest(unittest.TestCase):
                 return response
 
             with (
-                self.subTest(verify=verify, event=event),
+                self.subTest(verify=verify, review_id=review_id, event=event),
                 patch.dict(self.checks["check_runs"][0], {}),
                 patch.dict(self.live, {}),
+                patch.dict(self.runs, {}),
                 patch.object(self, "other_publications", []),
                 patch.object(policy, "api", change),
             ):
                 with self.assertRaises(policy.Ineligible):
                     self.probe(verify=verify, inspect=not verify)
-                self.assertEqual(reads, ["pulls/7/reviews/82"])
+                self.assertEqual(reads, [review_path])
+                self.assertEqual(self.approval["state"], "APPROVED")
 
     def test_closing_live_checks_detect_changes_during_the_preceding_page(self):
         self.provider_failure()
@@ -1538,9 +1551,9 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.other_publications = [
             dict(self.approval_effect, id=1000 + i, commit_id=TAG) for i in range(100)
         ]
-        # Three two-page searches and four tail reads, including the
-        # closing read after witness verification, share one page budget.
-        with patch.object(policy, "REVIEW_PAGE_LIMIT", 10):
+        # Three two-page searches and five tail reads, including the
+        # closing read after approval verification, share one page budget.
+        with patch.object(policy, "REVIEW_PAGE_LIMIT", 11):
             self.assertEqual(self.probe(verify=True), "approved")
         # A later page can conflict with page one's apparent approval.
         with (
@@ -1561,7 +1574,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         # Page one contains the approval but is full. A census that cannot
         # fetch the final page cannot establish the current verdict.
         for verify in (False, True):
-            for limit in (3, 4, 5, 6, 7, 8, 9):
+            for limit in range(3, 11):
                 with (
                     self.subTest(verify=verify, limit=limit),
                     patch.object(policy, "REVIEW_PAGE_LIMIT", limit),
@@ -2145,6 +2158,55 @@ class ConsumerApprovalTest(unittest.TestCase):
                     self.assertRaises(policy.Ineligible),
                 ):
                     self.probe(verify=verify)
+
+    def test_original_job_discovery_does_not_charge_archive_time(self):
+        self.provider_failure()
+        other = dict(self.rescan, id=45)
+        self.rescans = {"total_count": 2, "workflow_runs": [other, self.rescan]}
+        del self.other_result["consumer_rescan_intent"]
+        self.other_result.update(
+            slot_key=SLOT.removesuffix(":7") + ":8",
+            approval_review_id=93,
+            github_effect_id=92,
+            check_run_id=72,
+            consumer_command_scope=dict(
+                policy.attestation(RID, 8, TAG, BASE, 45), event=other["event"]
+            ),
+        )
+        for verify in (False, True):
+            events = []
+            now = [0.0]
+
+            def read(path, **kwargs):
+                if (
+                    path.startswith(
+                        f"actions/workflows/{WORKFLOW}/runs?head_sha={BASE}&"
+                    )
+                    and "event=issue_comment" in path
+                ):
+                    now[0] += 11
+                if path == "actions/jobs/32":
+                    events.append(("job", now[0]))
+                return self.read(path, **kwargs)
+
+            def archive(repo, job):
+                if job["run_id"] != 21:
+                    events.append(("archive", now[0]))
+                    now[0] += 25
+                return self.recorded_outcome(repo, job)
+
+            with (
+                self.subTest(verify=verify),
+                patch.object(policy, "api", read),
+                patch.object(policy, "time") as clock,
+                patch.object(policy, "read_job_outcome", archive),
+            ):
+                clock.monotonic.side_effect = lambda: now[0]
+                self.probe(verify=verify, inspect=not verify)
+                self.assertEqual(
+                    events, [("job", 11), ("archive", 11), ("archive", 36)]
+                )
+                self.assertEqual(now[0], 61)
 
     def test_command_scope_excludes_only_a_distinct_settled_publication(self):
         self.provider_failure()
@@ -3181,6 +3243,10 @@ class ConsumerApprovalTest(unittest.TestCase):
                 _, incomplete = self.cli("issue_comment", rescan, attempt=1, run_id=41)
                 self.assertEqual(incomplete, early)
                 self.assertNotIn("consumer_rescan_binding", incomplete)
+        # Both ordinary-command histories above were checked for inspection
+        # and retry. Each looked up the original job before opening any logs.
+        self.assertEqual(self.reads.count(("actions/jobs/32", SLUG)), 4)
+        start = len(self.reads)
         with (
             patch.dict(self.job, completed_at="2026-12-15T00:06:00Z"),
             patch.object(self, "rescan_log", self.rescan_bytes(early)),
@@ -3194,7 +3260,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             self.assertEqual(
                 (rc, receipt["original_job"], receipt["rescan_run"]), (0, 32, 41)
             )
-            self.assertEqual(self.reads.count(("actions/jobs/32", SLUG)), 2)
+            self.assertEqual(self.reads[start:].count(("actions/jobs/32", SLUG)), 2)
             for job in (None, {}, dict(self.job, run_id=99), dict(self.job, id=33)):
 
                 def missing_job(path, **kwargs):
@@ -3463,7 +3529,6 @@ class ConsumerApprovalTest(unittest.TestCase):
                 (comment["id"], comment["body"], record)
                 for comment in h.pr.comments
                 for record in extract_v6_record_markers(comment["body"])
-                if isinstance(record, (BatchAttemptRecord, DurableHoldRecord))
             ]
 
         original_entries = ledger_entries()
@@ -3489,19 +3554,38 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.assertIs(self.rescan_outcome["lease_released"], True)
         self.assertEqual(self.rescan_outcome["coordinator_state"], "IDLE")
         self.assertEqual(calls, [21, 41])
-        # A successful rescan may append records. It must preserve every
-        # original charge and hold in its original comment, byte for byte.
+        # Keep every original ledger comment byte for byte, including
+        # dispatches, charges, holds and the first check's intent and receipt.
         self.assertCountEqual(
             [entry for entry in ledger_entries() if entry[2].record_id in original_ids],
             original_entries,
         )
         self.assertEqual(self.rescan_outcome["check_run_id"], first["check_run_id"])
+        self.assertNotIn("consumer_rescan_binding", self.rescan_outcome)
+        self.assertEqual(
+            self.rescan_outcome["consumer_rescan_intent"],
+            dict(
+                policy.attestation(REPO_ID, PR_NUMBER, HEAD, BASE, 41),
+                event="issue_comment",
+                full_rescan=True,
+                check_run_id=first["check_run_id"],
+                approval_review_id=self.rescan_outcome["approval_review_id"],
+            ),
+        )
         self.assertEqual(
             [(c["id"], c["conclusion"]) for c in h.pr.check_runs],
             [(first["check_run_id"], "success")],
         )
         self.save_rescan()
         before = deepcopy((h.store.calls, h.pr.comments, h.pr.reviews, h.pr.check_runs))
+        missing_intent = dict(self.rescan_outcome)
+        del missing_intent["consumer_rescan_intent"]
+        with (
+            patch.object(self, "current", deepcopy(self.original)),
+            patch.object(self, "rescan_log", self.rescan_bytes(missing_intent)),
+            self.assertRaisesRegex(policy.Ineligible, "ordinary command"),
+        ):
+            policy.probe(h.slug, REPO_ID, PR_NUMBER, HEAD)
         with patch.object(self, "current", deepcopy(self.original)):
             evidence = policy.probe(h.slug, REPO_ID, PR_NUMBER, HEAD)
         self.assertEqual((evidence["mode"], evidence["rescan_run"]), ("eligible", 41))

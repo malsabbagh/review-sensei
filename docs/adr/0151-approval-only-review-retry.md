@@ -142,7 +142,9 @@ An earlier approving command also requires its own live comment and
 distinct approval within its review step. Verify the publication order,
 then reread every relied-on review by ID under the shared review deadline.
 Recheck the workflow inventory, PR, App check and end of the review
-history after reading the command receipts' review IDs. Stop if multiple
+history after reading the command receipts' review IDs and again after
+the selected approval lookup. Finish the independent original job lookup
+within workflow discovery before reading command archives. Stop if multiple
 native approvals share the latest timestamp. The signed command attests
 only to its own intent. It cannot supply the original job ID as proof.
 Exclude a verified empty attempt or a skipped zero-step caller. For an

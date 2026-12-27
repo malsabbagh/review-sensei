@@ -1407,6 +1407,31 @@ def completed_approval_command(ctx, target, job, original, approval):
             len(candidates) <= MAX_RESCAN_RECEIPTS, "Too many overlapping rescan jobs."
         )
 
+    # The command cannot attest to its original job. Finish that independent
+    # lookup under the discovery deadline, before the per-archive deadlines.
+    job_id = number(job["id"])
+    actual = read(f"actions/jobs/{job_id}")
+    require(
+        type(actual) is dict
+        and type(actual.get("id")) is int
+        and actual["id"] == job_id
+        and type(actual.get("run_attempt")) is int
+        and actual["run_attempt"] == 1
+        and all(
+            actual.get(key) == job[key]
+            for key in (
+                "run_id",
+                "head_sha",
+                "name",
+                "status",
+                "conclusion",
+                "completed_at",
+                "steps",
+            )
+        ),
+        "Original review job changed.",
+    )
+
     matches = []
     prior = []
     for run, rescan, step in candidates:
@@ -1460,31 +1485,6 @@ def completed_approval_command(ctx, target, job, original, approval):
         approval.coincident_effects <= accounted,
         "Ambiguous simultaneous App publication.",
     )
-    # Intent attests to the command alone. Bind the exact original job now,
-    # after both workflows finish, against its independent GitHub record.
-    if not accounting_only or "consumer_rescan_intent" in matched:
-        job_id = number(job["id"])
-        actual = read(f"actions/jobs/{job_id}")
-        require(
-            type(actual) is dict
-            and type(actual.get("id")) is int
-            and actual["id"] == job_id
-            and type(actual.get("run_attempt")) is int
-            and actual["run_attempt"] == 1
-            and all(
-                actual.get(key) == job[key]
-                for key in (
-                    "run_id",
-                    "head_sha",
-                    "name",
-                    "status",
-                    "conclusion",
-                    "completed_at",
-                    "steps",
-                )
-            ),
-            "Original review job changed.",
-        )
     accounted.update(
         result["approval_review_id"]
         for result, _ in prior
@@ -1746,6 +1746,9 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None):
         and timestamp(native["submitted_at"]) == approval.submitted_at,
         "Selected App approval changed during recovery verification.",
     )
+    # A later verdict need not dismiss this approval. Cover changes that
+    # arrived during this lookup within the same bounded observation.
+    confirm_closing_state()
     return {
         **extra,
         "mode": "approved" if retry else "eligible",
