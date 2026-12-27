@@ -319,12 +319,38 @@ class ConsumerApprovalTest(unittest.TestCase):
 
     def test_draft_with_one_proven_zero_step_caller_does_not_compete(self):
         self.add_skipped_draft()
-        self.assertEqual(self.probe(), "eligible")
-        self.reads.clear()
-        self.assertEqual(self.probe(verify=True), "approved")
-        self.assertIn(
-            ("actions/runs/20/attempts/1/jobs?per_page=100", SLUG), self.reads
-        )
+        draft = self.runs["workflow_runs"][0]
+        for conclusion in ("skipped", "success"):
+            with (
+                self.subTest(conclusion=conclusion),
+                patch.dict(draft, conclusion=conclusion),
+            ):
+                self.assertEqual(self.probe(), "eligible")
+                self.reads.clear()
+                self.assertEqual(self.probe(verify=True), "approved")
+                self.assertIn(
+                    ("actions/runs/20/attempts/1/jobs?per_page=100", SLUG), self.reads
+                )
+
+    def test_successful_pr_run_must_prove_its_only_job_was_skipped(self):
+        self.add_skipped_draft()
+        draft = self.runs["workflow_runs"][0]
+        draft["conclusion"] = "success"
+        job = self.skipped["jobs"][0]
+        for record, changes in (
+            (draft, {"status": "in_progress"}),
+            (draft, {"run_attempt": 2}),
+            (draft, {"run_attempt": True}),
+            (job, {"conclusion": "success"}),
+            (job, {"steps": [{"name": "review"}]}),
+            (job, {"head_sha": BASE}),
+            (self.skipped, {"total_count": 2}),
+            (self.skipped, {"jobs": [job, dict(job, name="other")], "total_count": 2}),
+        ):
+            with self.subTest(changes=changes), patch.dict(record, changes):
+                for verify in (False, True):
+                    with self.assertRaises(policy.Ineligible):
+                        self.probe(verify=verify)
 
     def test_skip_is_checked_again_and_real_competitors_hold(self):
         self.add_skipped_draft()
@@ -338,7 +364,6 @@ class ConsumerApprovalTest(unittest.TestCase):
             (self.runs["workflow_runs"][0], {"run_attempt": 2}),
             (self.runs["workflow_runs"][0], {"status": "in_progress"}),
             (self.runs["workflow_runs"][0], {"conclusion": "failure"}),
-            (self.runs["workflow_runs"][0], {"conclusion": "success"}),
             (self.runs["workflow_runs"][0]["pull_requests"][0], {"number": 9}),
             (self.runs["workflow_runs"][0]["pull_requests"][0]["base"], {"sha": TAG}),
         ):
@@ -414,6 +439,7 @@ class ConsumerApprovalTest(unittest.TestCase):
                 run_id=41,
                 head_sha=BASE,
                 conclusion="success",
+                started_at=self.rescan["created_at"],
                 completed_at=self.rescan["updated_at"],
             )
         self.rescan_jobs["jobs"][1]["steps"][6].update(
@@ -457,6 +483,34 @@ class ConsumerApprovalTest(unittest.TestCase):
                 policy.Ineligible, "No unique successful rescan"
             ):
                 self.probe(verify=verify)
+
+    def test_older_job_layout_requires_proof_it_could_not_have_approved(self):
+        self.provider_failure()
+        other = dict(self.rescan, id=45)
+        self.rescans = {"total_count": 2, "workflow_runs": [other, self.rescan]}
+        job = self.other_jobs["jobs"][1]
+        job["steps"] = [{"name": "Earlier review step", "conclusion": "success"}]
+        for changes in (
+            {"completed_at": "2026-12-15T00:03:59Z"},
+            {"started_at": "2026-12-15T00:04:01Z"},
+        ):
+            with self.subTest(changes=changes), patch.dict(job, changes):
+                self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
+                self.assertEqual(self.probe(verify=True), "approved")
+        self.assertTrue(all(c.args[1]["run_id"] != 45 for c in self.log.call_args_list))
+        for changes in (
+            {"completed_at": self.approval["submitted_at"]},
+            {"started_at": self.approval["submitted_at"]},
+            {"started_at": None, "completed_at": "2026-12-15T00:03:59Z"},
+            {"started_at": "2026-12-15T00:04:01Z", "completed_at": None},
+            {"started_at": "2026-12-15T00:06:00Z"},
+            {"completed_at": TIME},
+            {"completed_at": "2026-12-15T00:03:59Z", "head_sha": HEAD},
+        ):
+            with self.subTest(changes=changes), patch.dict(job, changes):
+                for verify in (False, True):
+                    with self.assertRaises(policy.Ineligible):
+                        self.probe(verify=verify)
 
     def test_skipped_or_finished_command_does_not_need_a_rescan_contract(self):
         self.provider_failure()
@@ -522,6 +576,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         before = "2026-12-14T23:59:00Z"
         other = dict(self.rescan, id=45, created_at=before)
         self.rescans = {"total_count": 2, "workflow_runs": [other, self.rescan]}
+        self.other_jobs["jobs"][1]["started_at"] = before
         step = self.other_jobs["jobs"][1]["steps"][6]
         for start in (before, TIME):
             with self.subTest(start=start), patch.dict(step, started_at=start):
@@ -538,6 +593,7 @@ class ConsumerApprovalTest(unittest.TestCase):
     def test_queued_rescan_is_ordered_by_review_start_and_not_creation(self):
         self.provider_failure()
         self.rescan["created_at"] = "2026-12-14T23:59:00Z"
+        self.rescan_jobs["jobs"][1]["started_at"] = self.rescan["created_at"]
         self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
         self.assertEqual(self.probe(verify=True), "approved")
         listings = [p for p, _ in self.reads if f"runs?head_sha={BASE}" in p]

@@ -688,7 +688,8 @@ own Actions job is not replayed. A missing PR base holds before review.
 - Before choosing a retry, run the read-only inspector below. It must find
   one matching PR run. It can disregard a skipped draft caller only when
   GitHub confirms one skipped `review` job on attempt one with zero steps,
-  on the same repository, PR, head and base. The retry checks that history
+  on the same repository, PR, head and base. This proof is required whether
+  the workflow reports `skipped` or `success`. The retry checks that history
   again. Any competing execution or incomplete listing stops approval
   recovery. An ordinary human retry of a different failure checks its own
   selected run first and retains its normal behavior.
@@ -705,8 +706,10 @@ own Actions job is not replayed. A missing PR base holds before review.
   The command may queue before the failure, but its review step must
   start afterward and cover the approval. The inspector checks up to 100
   successful workflow runs at the exact base commit. It ignores proven
-  skips and nonoverlapping review steps. An incomplete listing or ambiguous
-  match stops recovery. An approval or green App check alone cannot qualify
+  skips and reviews whose job or step ran outside the approval time. An
+  older step name is harmless only when the job timing rules it out.
+  Missing timing, an incomplete listing or an ambiguous match stops
+  recovery. An approval or green App check alone cannot qualify
   the retry. Wait for the rescan to finish and run the inspector.
   Only an eligible `rerun-failed-job` result permits
   **Re-run failed jobs** on the original PR run. Attempt two verifies both

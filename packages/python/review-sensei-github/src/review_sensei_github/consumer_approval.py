@@ -172,21 +172,24 @@ def unique_pr_run(ctx, pr, head):
         )
         seen.add(run_id)
         targets.add(target)
-        if run["conclusion"] != "skipped":
+        # GitHub may report success when the caller job was gated off. Neither
+        # workflow conclusion alone proves that this run did no review work.
+        if run["conclusion"] not in ("skipped", "success"):
             active.append(run)
             continue
         require(
-            run["status"] == "completed" and run["run_attempt"] == 1,
+            run["status"] == "completed"
+            and type(run["run_attempt"]) is int
+            and run["run_attempt"] == 1,
             "Unconfirmed skipped caller.",
         )
         jobs = api(
             f"actions/runs/{run_id}/attempts/1/jobs?per_page=100",
             repository=ctx.repository,
         )
-        require(
-            skipped_caller(first_attempt_jobs(run_id, head, jobs)),
-            "Skipped caller executed steps or did not match the run.",
-        )
+        if not skipped_caller(first_attempt_jobs(run_id, head, jobs)):
+            require(run["conclusion"] != "skipped", "Unconfirmed skipped caller.")
+            active.append(run)
     require(len(targets) == len(active) == 1, "No unique original PR review run.")
     return active[0]
 
@@ -627,7 +630,19 @@ def verify_rescan_result(result, original, approval):
     )
 
 
-def candidate_review_step(run_id, base, data):
+def rescan_interval(record, window):
+    """A job or step may only narrow its parent's confirmed time interval."""
+    start, end = record.get("started_at"), record.get("completed_at")
+    require(isinstance(start, str) and isinstance(end, str), "Missing rescan timing.")
+    try:
+        start, end = timestamp(start), timestamp(end)
+    except ValueError:
+        raise Ineligible("Invalid rescan timing.") from None
+    require(window[0] <= start <= end <= window[1], "Invalid rescan interval.")
+    return start, end
+
+
+def candidate_review_step(run_id, base, data, *, window, approved_at, failed_at):
     """Determine whether an authenticated attempt could have run the review."""
     jobs = first_attempt_jobs(run_id, base, data)
     if skipped_caller(jobs):
@@ -637,10 +652,18 @@ def candidate_review_step(run_id, base, data):
     review = reviews[0]
     if review["conclusion"] == "skipped" and review["steps"] == []:
         return None
+    # Older jobs may use another step name. Only a job running at the
+    # approval instant needs to prove the current review-step contract.
+    interval = rescan_interval(review, window)
+    if not interval[0] <= approved_at <= interval[1]:
+        return None
     steps = [step for step in review["steps"] if step["name"] == REVIEW]
     require(len(steps) == 1, "Missing or ambiguous rescan step.")
     step = steps[0]
     if step["conclusion"] == "skipped":
+        return None
+    started, completed = rescan_interval(step, interval)
+    if not failed_at < started <= approved_at <= completed:
         return None
     require(step["conclusion"] == "success", "Unconfirmed rescan step outcome.")
     return step
@@ -687,17 +710,15 @@ def completed_rescan(ctx, target, job, original, approval):
             f"actions/runs/{candidate_id}/attempts/1/jobs?per_page=100",
             repository=ctx.repository,
         )
-        step = candidate_review_step(candidate_id, base, jobs)
-        if step is None:
-            continue
-        started = timestamp(step["started_at"])
-        completed = timestamp(step["completed_at"])
-        require(
-            created <= started <= completed <= updated, "Invalid rescan step interval."
+        step = candidate_review_step(
+            candidate_id,
+            base,
+            jobs,
+            window=(created, updated),
+            approved_at=approved_at,
+            failed_at=failed_at,
         )
-        # Another command can overlap approval while predating the failure.
-        # Only a later review can attest recovery of this particular job.
-        if not failed_at < started <= approved_at <= completed:
+        if step is None:
             continue
         review = review_job(candidate_id, base, jobs, success=True)
         matches.append((candidate, review, step))
