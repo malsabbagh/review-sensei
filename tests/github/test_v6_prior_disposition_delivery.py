@@ -137,7 +137,12 @@ decision:
         self.current = FIXED
         self.result_status = "complete"
         config = self.tmp / ".reviewsensei.yml"
-        config.write_text(config.read_text() + self.inference_policy)
+        # This scenario has a separately admitted Decision and matching Review
+        # adapter. Replace the base harness model rather than adding a second
+        # inference mapping to the trusted synthetic policy.
+        _head, marker, publication = config.read_text().partition("github:")
+        self.assertTrue(marker)
+        config.write_text("schema: 1\n" + self.inference_policy + marker + publication)
         wf = self.pr.handle_wf
 
         def read(call):

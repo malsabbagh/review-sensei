@@ -122,3 +122,12 @@ are discarded and `config show --explain` reports the source. A standalone
 portable preference can inherit but still must validate against the selected
 model and exact wire profile. The explain output identifies the capability
 profile and catalog digest for an admitted reasoning preference.
+
+An already admitted OpenAI Decision uses the separate typed `/v1/decisions`
+protocol. It does not accept this release's Chat or Responses reasoning
+options. A higher explicit Decision pair can keep that independent route and
+displace an old pair's reasoning; a standalone reasoning preference that
+still applies to Decision is refused before dispatch. ReviewSensei's OpenRouter
+adapter retains its requested endpoint order, no-fallback and required-parameter
+policy. An omitted or malformed observed upstream is unknown, not assumed to
+be the requested family or endpoint variant.

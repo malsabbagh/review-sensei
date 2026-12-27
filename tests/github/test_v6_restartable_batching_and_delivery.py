@@ -1322,6 +1322,8 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
             },
         )
         cfg = V6PilotRunConfig(
+            provider="local-ollama",
+            model="qwen3.5:4b",
             owner=OWNER,
             repo=REPO,
             repository_id=REPO_ID,
@@ -3246,6 +3248,8 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                     broker_fence_verifier=_fence_verifier,
                 ).run(
                     V6PilotRunConfig(
+                        provider="local-ollama",
+                        model="qwen3.5:4b",
                         owner=OWNER,
                         repo=REPO,
                         repository_id=REPO_ID,
@@ -3292,6 +3296,8 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                     broker_fence_verifier=_fence_verifier,
                 ).run(
                     V6PilotRunConfig(
+                        provider="local-ollama",
+                        model="qwen3.5:4b",
                         owner=OWNER,
                         repo=REPO,
                         repository_id=REPO_ID,
@@ -3506,6 +3512,8 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                         broker_fence_verifier=_fence_verifier,
                     ).run(
                         V6PilotRunConfig(
+                            provider="local-ollama",
+                            model="qwen3.5:4b",
                             owner=OWNER,
                             repo=REPO,
                             repository_id=REPO_ID,
@@ -3542,6 +3550,8 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                     broker_fence_verifier=_fence_verifier,
                 ).run(
                     V6PilotRunConfig(
+                        provider="local-ollama",
+                        model="qwen3.5:4b",
                         owner=OWNER,
                         repo=REPO,
                         repository_id=REPO_ID,
@@ -3896,6 +3906,8 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                         broker_fence_verifier=_fence_verifier,
                     ).run(
                         V6PilotRunConfig(
+                            provider="local-ollama",
+                            model="qwen3.5:4b",
                             owner=OWNER,
                             repo=REPO,
                             repository_id=REPO_ID,
@@ -3934,6 +3946,8 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                     broker_fence_verifier=_fence_verifier,
                 ).run(
                     V6PilotRunConfig(
+                        provider="local-ollama",
+                        model="qwen3.5:4b",
                         owner=OWNER,
                         repo=REPO,
                         repository_id=REPO_ID,
@@ -4004,6 +4018,8 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
             sleeper=lambda _s: None,
         ).run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -4199,6 +4215,8 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                 broker_fence_verifier=_fence_verifier,
             ).run(
                 V6PilotRunConfig(
+                    provider="local-ollama",
+                    model="qwen3.5:4b",
                     owner=OWNER,
                     repo=REPO,
                     repository_id=REPO_ID,
@@ -4341,6 +4359,8 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                 broker_fence_verifier=_fence_verifier,
             ).run(
                 V6PilotRunConfig(
+                    provider="local-ollama",
+                    model="qwen3.5:4b",
                     owner=OWNER,
                     repo=REPO,
                     repository_id=REPO_ID,
@@ -4896,6 +4916,8 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                 broker_fence_verifier=_fence_verifier,
             ).run(
                 V6PilotRunConfig(
+                    provider="local-ollama",
+                    model="qwen3.5:4b",
                     owner=OWNER,
                     repo=REPO,
                     repository_id=REPO_ID,
@@ -4921,6 +4943,8 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
         with self.assertRaises(ReviewInputError):
             _build_fresh_analysis_context_loader(
                 V6PilotRunConfig(
+                    provider="local-ollama",
+                    model="qwen3.5:4b",
                     owner=OWNER,
                     repo=REPO,
                     repository_id=REPO_ID,
@@ -5244,6 +5268,8 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
             broker_fence_verifier=_fence_verifier,
         ).run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,

@@ -945,6 +945,8 @@ class ZeroCallMentionHoldRunnerIntegrationTests(unittest.TestCase):
 
     def _command_config(self) -> V6PilotRunConfig:
         return V6PilotRunConfig(
+            provider="local-ollama",
+            model="qwen3.5:4b",
             owner=OWNER,
             repo=REPO,
             repository_id=REPO_ID,
