@@ -284,14 +284,15 @@ is operator-gated and is not a required CI job.
 
 ## Configuration
 
-A repository selects its backend and policy in `.reviewsensei.yml` at the
-repository root; `--config` selects another path, and a repository without the
-file uses the packaged defaults:
+A repository records review policy in root `.reviewsensei.yml`; `--config`
+selects another path. Local builds also read root `.sensei.yml` for shared
+routing. Without an explicit provider and model in the supported sources,
+live inference fails before calling a provider. Unrelated policy defaults remain:
 
 | Field | Default | Purpose |
 | --- | --- | --- |
-| `inference.backend` | `local-ollama` | `local-ollama`, `cloud-ollama`, `openrouter`, `openai-compatible`, or [`gemini` in the core CLI](gemini.md) |
-| `inference.model` | backend default | Model slug; a slug of the wrong shape for the selected backend fails closed |
+| `inference.backend` | none | `local-ollama`, `cloud-ollama`, `openrouter`, `openai-compatible`, or [`gemini` in the core CLI](gemini.md) |
+| `inference.model` | none | Model slug; a slug of the wrong shape for the selected backend fails closed |
 | `github.automatic_reviews` | `true` | Automatic review of eligible pull requests |
 | `github.writes` | `false` | Publication of the validated result to GitHub |
 | `github.reviews` | `auto-approve` | Review policy: `auto-approve`, `blocking`, or `advisory` |
@@ -301,28 +302,26 @@ file uses the packaged defaults:
 | `github.publication_inventory` | `legacy` | `legacy` emits at most 64 findings; `complete` permits up to 250 within existing byte/path limits after every reader has been upgraded. See [rollout and recovery](validation/default-publication-recovery.md). |
 | `github.operation_entry` | `enabled` | Shared operation routing and receipts. `disabled` does not disable mandatory result retention for identity-bound GitHub session-ledger publications. The measured P1 profile does not fit 60 ordinary dispatches (#267). Caps stay 60/64 and 60 seconds. |
 
-The packaged model for the selected backend applies unless `inference.model`
-names another one. `REVIEWSENSEI_PROVIDER` and `REVIEWSENSEI_MODEL` are the
-only supported environment overrides: they map to `inference.backend` and
-`inference.model`, an explicit `--provider` or `--model` wins over them, and
-`.reviewsensei.yml` is the source of record. The retired
-`REVIEWSENSEI_PROVIDER_MODE`, `OLLAMA_MODEL`, `REVIEWSENSEI_LOCAL_MODEL`, and
-`REVIEWSENSEI_CLOUD_MODEL` settings have no effect; `review-sensei config`
-reports each one with its replacement instead of reading it.
+Local resolution checks explicit flags, stage environment variables, Review
+tool variables, global variables, `.sensei.yml`, then native routing in
+`.reviewsensei.yml`. See the [routing matrix](explicit-llm-routing.md).
+`REVIEWSENSEI_PROVIDER` and `REVIEWSENSEI_MODEL` are primary-stage aliases
+locally and remain the two overrides handled by the existing signed workflow.
+The older provider-mode and backend-specific model variables do not select routes.
 `review-sensei config validate` checks the file and the effective
 provider/model combination, and `review-sensei config show [--explain]` prints
 the effective configuration with optional provenance.
 
-The packaged backend defaults are:
+Common adapter choices and example model IDs (not fallback models):
 
-| `inference.backend` | Where it runs | Credential | Default model |
+| `inference.backend` | Where it runs | Credential | Example model |
 | --- | --- | --- | --- |
-| `local-ollama` (default) | Self-hosted runner labelled `ollama`, loopback API | none required | `qwen3.5:4b` |
+| `local-ollama` | Self-hosted runner labelled `ollama`, loopback API | none required | `qwen3.5:4b` |
 | `cloud-ollama` | `ubuntu-latest` + Ollama Cloud | `OLLAMA_API_KEY` | `deepseek-v4.1-flash:cloud` |
 | `openrouter` | `ubuntu-latest` + OpenRouter | `OPENROUTER_API_KEY` | `deepseek/deepseek-v4.1-flash` |
 | `openai-compatible` | `ubuntu-latest` + a gateway you select | `OPENAI_API_KEY`, or `advanced.endpoint.credential_env` | `gpt-4o-mini` |
 
-The default configuration is local-first and leaves `OLLAMA_API_KEY` empty.
+An explicit `local-ollama` route does not require `OLLAMA_API_KEY`.
 Cloud egress is explicit opt-in: select `cloud-ollama` and provide
 `OLLAMA_API_KEY`. A custom gateway is declared in `.reviewsensei.yml` under
 `advanced.endpoint` with `allow_custom_endpoint: true`, the gateway `base_url`,
@@ -337,9 +336,9 @@ slug must match the selected backend shape (Ollama slugs for local/cloud,
 `vendor/model` slugs for OpenRouter); a cross-backend value fails closed before
 any provider call.
 
-Both local and hosted execution resolve `inference.backend` and
-`inference.model` from canonical YAML, with `REVIEWSENSEI_PROVIDER` and
-`REVIEWSENSEI_MODEL` overrides. Explicit local CLI flags take precedence.
+The signed GitHub workflow still uses its current trusted
+`.reviewsensei.yml` policy snapshot and existing environment bridge. New
+local resolution settings do not expand hosted provider or credential authority.
 `REVIEWSENSEI_PROVIDER_MODE` is retired and cannot select a backend.
 
 Endpoint, timeout, and credential selection come from the selected canonical
@@ -367,15 +366,15 @@ registration and secrets guidance.
 
 Optional CLI `--profile` selects a named preset (`local-private`,
 `fast-triage`, `deep-verification`, `openrouter-sonnet`, `openrouter-gpt`)
-without changing the configuration file. A preset is a complete selection:
-`--provider`, `--model`, `--base-url`, `--api-key-env`, and `--timeout-seconds`
-are optional, and a value that disagrees with the preset fails closed. Installed
+without changing the configuration file. A profile fixes the destination,
+credentials policy, and allowed model membership. You must explicitly select
+a model through the normal routing hierarchy. Any value that disagrees with the
+qualified profile fails closed. Installed
 GitHub workflows never pass `--profile`. `fast-triage` is an explicit CLI/OpenAI
 path and requires `OPENAI_API_KEY`; it is not enabled by the reusable workflow.
 Hosted OpenRouter accepts only the published allowlist in
-`provider_config.HOSTED_OPENROUTER_DEFAULTS` (default
-`deepseek/deepseek-v4.1-flash`, plus `anthropic/claude-3.5-sonnet` and
-`openai/gpt-4o-mini`).
+`provider_config.HOSTED_OPENROUTER_DEFAULTS` (`deepseek/deepseek-v4.1-flash`, `anthropic/claude-3.5-sonnet`, and
+`openai/gpt-4o-mini`; none is selected automatically).
 
 OpenRouter credentials and routing (used with `--provider openrouter`, the
 `openrouter-sonnet` / `openrouter-gpt` profiles, and hosted workflow lanes):
@@ -384,7 +383,7 @@ OpenRouter credentials and routing (used with `--provider openrouter`, the
 | --- | --- | --- |
 | `OPENROUTER_API_KEY` | empty | Required bearer credential for OpenRouter modes |
 | `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | Allowlisted OpenRouter API root |
-| `OPENROUTER_MODEL` | `deepseek/deepseek-v4.1-flash` | Default model for unprofiled OpenRouter CLI runs |
+| `OPENROUTER_MODEL` | retired | Use an explicit route or `--model` |
 | `OPENROUTER_TIMEOUT_SECONDS` | `120` | Request timeout |
 | `REVIEWSENSEI_OPENROUTER_TIMEOUT_SECONDS` | unset | Overrides `OPENROUTER_TIMEOUT_SECONDS` when set |
 
