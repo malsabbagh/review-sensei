@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tomllib
 import unittest
 import zipfile
@@ -635,6 +636,40 @@ class ConsumerApprovalTest(unittest.TestCase):
                 for verify in (False, True):
                     with self.assertRaises(policy.Ineligible):
                         self.probe(verify=verify)
+
+    def test_log_deadline_kills_and_reaps_stalled_partial_downloads(self):
+        self.provider_failure()
+        # The short fallback sleep bounds the test even if the watchdog breaks.
+        for job in (self.rescan_jobs["jobs"][1], self.job):
+            with (
+                self.subTest(conclusion=job["conclusion"]),
+                subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-B",
+                        "-c",
+                        "import sys,time; sys.stdout.buffer.write(b'!partial'); sys.stdout.flush(); time.sleep(2)",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                ) as child,
+            ):
+                try:
+                    self.assertEqual(child.stdout.read(1), b"!")
+                    with (
+                        patch.object(policy, "LOG_TIMEOUT", 0.1),
+                        patch.object(subprocess, "Popen", return_value=child),
+                        self.assertRaisesRegex(policy.Ineligible, "timed out"),
+                    ):
+                        self.read_outcome(SLUG, job)
+                    self.assertIsNotNone(child.returncode)
+                    self.assertNotEqual(child.returncode, 0)
+                    self.assertTrue(child.stdout.closed)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                    child.wait()
 
     def test_whole_job_log_cannot_authenticate_an_upload_boundary(self):
         self.provider_failure()

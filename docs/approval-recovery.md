@@ -738,6 +738,8 @@ own Actions job is not replayed. A missing PR base holds before review.
   at most four overlapping first-attempt archives in memory, one at a time.
   Only GitHub's numbered review step can supply a rescan receipt. The
   compressed archive and the expanded step each have a 16 MiB limit.
+  Each log download has a 30-second deadline that includes reading the
+  pipe and waiting for the GitHub CLI to exit. A timeout stops recovery.
   The history query and the first-attempt check both require the trusted
   default branch. A separate signed record can exclude a completed
   publication on another PR, including a stacked PR with its own base.

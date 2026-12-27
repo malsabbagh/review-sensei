@@ -10,6 +10,8 @@ import json
 import os
 import re
 import subprocess
+import threading
+import time
 import zipfile
 import zlib
 from datetime import datetime
@@ -431,6 +433,7 @@ OUTCOME_MEMORY = 16 * 1024
 MAX_RESCAN_RECEIPTS = 4
 MAX_ATTEMPT_ARCHIVE = 16 * 1024 * 1024
 MAX_REVIEW_STEP = 16 * 1024 * 1024
+LOG_TIMEOUT = 30
 CHUNK_BYTES = 64 * 1024
 STAMP = re.compile(rb"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{1,9}Z) (.*)")
 EXIT = b"##[error]Process completed with exit code 1."
@@ -451,7 +454,7 @@ def job_lines(stream):
 
 
 def read_job_outcome(repository, job):
-    """Read only this exact job. The host's job timeout bounds a stalled transport."""
+    """Bound the whole pipe read and child exit in Actions and local inspection."""
     success = job.get("conclusion") == "success"
     # Job logs concatenate steps with second-precision timestamps. GitHub's
     # attempt archive keeps their streams separate, even in the same second.
@@ -472,7 +475,12 @@ def read_job_outcome(repository, job):
     with subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=gh_env()
     ) as process:
+        # A timeout on wait() alone cannot wake a blocked read or readline.
+        # Closing the writer on expiry works for both Unix and Windows pipes.
+        deadline = time.monotonic() + LOG_TIMEOUT
+        watchdog = threading.Timer(LOG_TIMEOUT, process.kill)
         try:
+            watchdog.start()
             assert process.stdout is not None
             if success:
                 result = rescan_step_outcome(
@@ -480,14 +488,24 @@ def read_job_outcome(repository, job):
                 )
             else:
                 result = terminal_outcome(job_lines(process.stdout), job)
-            require(
-                process.wait(timeout=30) == 0,
-                "Original job diagnostic could not be read.",
-            )
-            return result
+            code = process.wait(timeout=max(0, deadline - time.monotonic()))
+            require(code == 0, "Original job diagnostic could not be read.")
+        except (Ineligible, OSError, subprocess.TimeoutExpired) as error:
+            if (
+                isinstance(error, subprocess.TimeoutExpired)
+                or time.monotonic() >= deadline
+            ):
+                raise Ineligible("Job diagnostic timed out.") from None
+            raise
         finally:
+            watchdog.cancel()
+            if watchdog.ident is not None:
+                watchdog.join()
             if process.poll() is None:
                 process.kill()
+                process.wait()
+        require(time.monotonic() < deadline, "Job diagnostic timed out.")
+        return result
 
 
 def rescan_step_outcome(data, job):
