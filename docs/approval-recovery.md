@@ -756,6 +756,13 @@ holds before review.
   compressed archive and the expanded step each have a 16 MiB limit.
   Each log download has a 30-second deadline that includes reading the
   pipe and waiting for the GitHub CLI to exit. A timeout stops recovery.
+  One counter covers all recovery reads. It charges each metadata query
+  and reserves two requests for each log endpoint and its redirect,
+  including the optional whole-job log. The standalone inspector has a
+  ceiling of 512. The installed verifier also applies the trusted
+  `api_request_limit` after reserving up to three attempts each for the
+  initial and final PR reads. A fresh search never resets this counter.
+  Exhaustion stops verification before another request or a model call.
   Discovery filters by command event and accepts at most 100 runs across
   issue comments and manual dispatches combined. Each workflow search
   has a 60-second deadline including nested attempt and job reads.
@@ -764,8 +771,9 @@ holds before review.
   limit of 20 pages of 100 reviews.
   All review searches and closing reads by ID share 60 seconds of API time.
   Up to four command receipts can each supply a review and an approval.
-  The verifier checks every review ID used to order those receipts and
-  checks the selected approval last among those IDs. It then checks the
+  The verifier checks every review ID used to order those receipts.
+  It checks a tied change request both before and after looking up the
+  approval, even when the request is on an earlier page. It then checks the
   workflow inventory, PR, App check and final review page once more.
   A full final page requires another read to confirm the end of history.
   Exhausted limits, overlapping pages or a missing verdict stop recovery.

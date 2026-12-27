@@ -126,6 +126,7 @@ from .v6_transport import (
 )
 from .v6_workflow_event import (
     COMMENT_EVENTS,
+    EVENT_READ_ATTEMPTS,
     WorkflowOperation,
     analyze_mention,
     read_event_payload,
@@ -4829,6 +4830,13 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         raise ReviewInputError(
             "--require-published-verdict requires a verified workflow event"
         )
+    downstream = bool(
+        options.workflow_event_path is not None
+        and options.require_published_verdict
+        and os.environ.get("GITHUB_ACTIONS") == "true"
+        and os.environ.get("GITHUB_REPOSITORY") != consumer_approval.REPO
+    )
+    retry_limit = 0
     if options.workflow_event_path is not None:
         if (
             options.policy_root is None
@@ -4839,6 +4847,17 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
             raise ReviewInputError(
                 "installed workflow requires trusted fresh-analysis configuration"
             )
+        retry_policy = None
+        if downstream and options.event == "pull_request" and run_attempt > 1:
+            retry_policy = _load_trusted_configuration(options.policy_root)
+            # Reserve all attempts for the initial live PR read and the
+            # verification just before returning an approval-only result.
+            retry_limit = retry_policy.api_request_limit - 2 * EVENT_READ_ATTEMPTS
+            if retry_limit <= 0:
+                raise ReviewInputError(
+                    "Recovery request limit exhausted.",
+                    diagnostic="v6_retry_approval_unverified",
+                )
         operation = read_workflow_event(
             options.workflow_event_path,
             event=GitHubEventKind(options.event),
@@ -4856,7 +4875,7 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
             "V6_EXPECTED_PLAN_SHA" in os.environ
             or "V6_EXPECTED_POLICY_COMMIT" in os.environ
         ):
-            trusted = _load_trusted_configuration(options.policy_root)
+            trusted = retry_policy or _load_trusted_configuration(options.policy_root)
             current = bind_routes(
                 trusted,
                 stages=_resolve_trusted_v6_stages(
@@ -4914,12 +4933,6 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
     # The canonical consumer already invokes this installed entry point after
     # reading its trusted policy. Do not ask the coordinator for a lease or
     # contact a provider to verify a result the App has already published.
-    downstream = bool(
-        operation is not None
-        and options.require_published_verdict
-        and os.environ.get("GITHUB_ACTIONS") == "true"
-        and os.environ.get("GITHUB_REPOSITORY") != consumer_approval.REPO
-    )
     if downstream:
         if (
             options.repository != os.environ.get("GITHUB_REPOSITORY")
@@ -4958,6 +4971,7 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
                 options.repository_id,
                 options.pull_request,
                 operation.head_sha,
+                request_limit=retry_limit,
                 retry=(
                     run_id,
                     run_attempt,

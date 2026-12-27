@@ -141,10 +141,17 @@ and lease epoch. A tied dismissal cannot be disambiguated this way.
 An earlier approving command also requires its own live comment and
 distinct approval within its review step. Verify the publication order,
 then reread every relied-on review by ID under the shared review deadline.
+A tied change request must still be live after the selected approval
+lookup, including when it appeared on a previous page.
 Recheck the workflow inventory, PR, App check and end of the review
 history after reading the command receipts' review IDs and again after
 the selected approval lookup. Finish the independent original job lookup
-within workflow discovery before reading command archives. Stop if multiple
+within workflow discovery before reading command archives. Share one
+request counter across all searches, final checks and log downloads,
+including redirects and the whole-job fallback. Cap the inspector at 512.
+On retry, reserve both event reads including transient attempts within
+the trusted request limit before allocating the verifier's share.
+Any exhausted allowance stops recovery. Stop if multiple
 native approvals share the latest timestamp. The signed command attests
 only to its own intent. It cannot supply the original job ID as proof.
 Exclude a verified empty attempt or a skipped zero-step caller. For an

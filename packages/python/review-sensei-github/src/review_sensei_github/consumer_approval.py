@@ -39,6 +39,9 @@ RESCAN_EVENTS = frozenset({"issue_comment", "workflow_dispatch"})
 REVIEW_PAGE_LIMIT = 20
 REVIEW_READ_SECONDS = 60.0
 DISCOVERY_SECONDS = 60.0
+# The standalone inspector runs without the product package or a policy checkout.
+# An installed retry can only reduce this independent verifier ceiling.
+MAX_RECOVERY_REQUESTS = 512
 # This immutable runner emitted its serialized final outcome immediately before exit 1.
 # No other pre-marker format is admitted without independent qualification.
 LEGACY_DEFERRED_SOURCES = {
@@ -110,21 +113,43 @@ def api(path, *, repository=REPO, timeout=30):
     )
 
 
+class RecoveryRequests:
+    """One allowance across all metadata reads and redirected log downloads."""
+
+    def __init__(self, limit):
+        require(type(limit) is int and limit > 0, "Invalid recovery request limit.")
+        self.remaining = min(limit, MAX_RECOVERY_REQUESTS)
+
+    def reserve(self, count):
+        require(self.remaining >= count, "Recovery request limit exhausted.")
+        self.remaining -= count
+
+    def read(self, path, *, repository=REPO, timeout=30):
+        self.reserve(1)
+        return api(path, repository=repository, timeout=timeout)
+
+    def outcome(self, repository, job):
+        # Reserve the Actions endpoint and signed download before either I/O.
+        self.reserve(2)
+        return read_job_outcome(repository, job)
+
+
 class Context(NamedTuple):
     repository: str
     repository_id: int
     default_branch: str
     workflow_id: int
+    requests: RecoveryRequests
 
 
-def consumer_context(slug, rid):
+def consumer_context(slug, rid, requests):
     # Ignore workflow inputs: only GitHub's built-ins and independent API metadata.
     require(
         re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", slug)
         and not {".", ".."}.intersection(slug.split("/")),
         "Invalid repository.",
     )
-    meta = api("", repository=slug)
+    meta = requests.read("", repository=slug)
     default = meta.get("default_branch")
     require(
         meta["full_name"].casefold() == slug.casefold()
@@ -133,9 +158,11 @@ def consumer_context(slug, rid):
         and bool(default),
         "Unbound repository.",
     )
-    workflow = api("actions/workflows/review-sensei-review.yml", repository=slug)
+    workflow = requests.read(
+        "actions/workflows/review-sensei-review.yml", repository=slug
+    )
     require(workflow["path"] == CALLER, "Unbound consumer workflow.")
-    return Context(slug, number(meta["id"]), default, number(workflow["id"]))
+    return Context(slug, number(meta["id"]), default, number(workflow["id"]), requests)
 
 
 def binding(pr, ctx, *, selected_pr=None):
@@ -180,7 +207,9 @@ def discovery_reader(ctx):
         remaining = deadline - time.monotonic()
         require(remaining > 0, "Workflow discovery timed out.")
         try:
-            result = api(path, repository=repository, timeout=min(30, remaining))
+            result = ctx.requests.read(
+                path, repository=repository, timeout=min(30, remaining)
+            )
         except subprocess.TimeoutExpired:
             raise Ineligible("Workflow discovery timed out.") from None
         require(time.monotonic() < deadline, "Workflow discovery timed out.")
@@ -365,7 +394,8 @@ def marked_publication(review):
 class ReviewReads:
     """Share the request and time limits across all live approval reads."""
 
-    def __init__(self):
+    def __init__(self, requests):
+        self.requests = requests
         self.pages = REVIEW_PAGE_LIMIT
         self.seconds = REVIEW_READ_SECONDS
         self.tail: tuple[str, tuple] | None = None
@@ -374,7 +404,9 @@ class ReviewReads:
         require(self.seconds > 0, "App review history timed out.")
         start = time.monotonic()
         try:
-            result = api(path, repository=repository, timeout=min(30, self.seconds))
+            result = self.requests.read(
+                path, repository=repository, timeout=min(30, self.seconds)
+            )
         except subprocess.TimeoutExpired:
             raise Ineligible("App review history timed out.") from None
         self.seconds -= time.monotonic() - start
@@ -590,7 +622,7 @@ def confirm_workflow(run, head, base, *, ctx, read=None):
     # run its contents. The immutable signed reference, not today's moving tag,
     # identifies the reusable workflow selected for this job.
     if read is None:
-        read = api
+        read = ctx.requests.read
     caller = (Path(__file__).with_name("fixtures") / "v6-caller.yml").read_bytes()
     refs = run["referenced_workflows"]
     require(len(refs) == 1, "Unexpected reusable workflow.")
@@ -1437,7 +1469,7 @@ def completed_approval_command(ctx, target, job, original, approval):
     for run, rescan, step in candidates:
         run_id = number(run["id"])
         expected = rescan_scope(ctx, target, job, run_id, run["event"])
-        result = read_job_outcome(ctx.repository, rescan)
+        result = ctx.requests.outcome(ctx.repository, rescan)
         if excluded_command(result, expected, original, approval):
             continue
         require(
@@ -1514,9 +1546,19 @@ def original_review_job(data, run_id, head):
     return next(j for j in jobs if j["name"] == "review / v6")
 
 
-def probe(slug, rid, pr, head, *, retry=None, approval_id=None):
+def probe(
+    slug,
+    rid,
+    pr,
+    head,
+    *,
+    retry=None,
+    approval_id=None,
+    request_limit=MAX_RECOVERY_REQUESTS,
+):
     """Return approved/eligible or an ordinary human retry; all network calls are reads."""
-    ctx = consumer_context(slug, rid)
+    requests = RecoveryRequests(request_limit)
+    ctx = consumer_context(slug, rid, requests)
     pr = number(pr)
     require(
         isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head),
@@ -1526,7 +1568,7 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None):
     if retry:
         run_id, attempt, login, expected_base = retry
         run_id, attempt = number(run_id), number(attempt)
-        current = api(f"actions/runs/{run_id}", repository=slug)
+        current = requests.read(f"actions/runs/{run_id}", repository=slug)
         user = current["triggering_actor"]
         require(
             attempt > 1
@@ -1549,7 +1591,7 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None):
         target = run_binding(found, ctx=ctx)
         require_failed_first_attempt(found)
         run_id = number(found["id"])
-    original = api(f"actions/runs/{run_id}/attempts/1", repository=slug)
+    original = requests.read(f"actions/runs/{run_id}/attempts/1", repository=slug)
     require(
         original["id"] == run_id
         and original["run_attempt"] == 1
@@ -1562,7 +1604,9 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None):
             "mode": "review"
         }  # A deliberate human retry, not a late-approval success.
     require(original["conclusion"] == "failure", "Original run did not fail.")
-    data = api(f"actions/runs/{run_id}/attempts/1/jobs?per_page=100", repository=slug)
+    data = requests.read(
+        f"actions/runs/{run_id}/attempts/1/jobs?per_page=100", repository=slug
+    )
     actual = original_review_job(data, run_id, head)
     failed = [
         s["name"]
@@ -1577,10 +1621,11 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None):
     source = confirm_workflow(original, head, target[2], ctx=ctx)
     expected = attestation(rid, pr, head, target[2], run_id)
     try:
-        result = read_job_outcome(ctx.repository, job)
+        result = requests.outcome(ctx.repository, job)
     except ApprovalLogTooLarge:
         if not human:
             raise
+        requests.reserve(2)  # The separate whole-job log and its redirect.
         require_ordinary_failure(ctx.repository, job, expected)
         return {"mode": "review"}
     binding = result.get("consumer_retry_binding")
@@ -1651,7 +1696,7 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None):
     failed_at = (
         failed_review_time(job) if provider_failure else timestamp(job["completed_at"])
     )
-    reads = ReviewReads()
+    reads = ReviewReads(requests)
     approval = current_approval(
         target, failed_at, ctx=ctx, reads=reads, read=discovery_reader(ctx)
     )
@@ -1726,15 +1771,18 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None):
         confirm_live_target(target, ctx, approval.check_id, closing_read)
         reads.confirm_tail(ctx.repository)
 
+    def confirm_witness(review_id):
+        review = reads.read(ctx.repository, f"pulls/{pr}/reviews/{review_id}")
+        require(
+            reads.page_identity([review]) == (approval.identities[review_id],),
+            "App publication changed during recovery verification.",
+        )
+
     reads.confirm_tail(ctx.repository)
     confirm_closing_state()
     if witnesses:
         for review_id in sorted(witnesses):
-            review = reads.read(ctx.repository, f"pulls/{pr}/reviews/{review_id}")
-            require(
-                reads.page_identity([review]) == (approval.identities[review_id],),
-                "App publication changed during recovery verification.",
-            )
+            confirm_witness(review_id)
         confirm_closing_state()
     native = reads.read(ctx.repository, f"pulls/{pr}/reviews/{approved}")
     require(
@@ -1746,6 +1794,11 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None):
         and timestamp(native["submitted_at"]) == approval.submitted_at,
         "Selected App approval changed during recovery verification.",
     )
+    # A tied change request can be dismissed on an earlier page during
+    # the selected lookup. The last page alone cannot show that change.
+    for review_id in sorted(witnesses):
+        if approval.change_requests.get(review_id) == approval.submitted_at:
+            confirm_witness(review_id)
     # A later verdict need not dismiss this approval. Cover changes that
     # arrived during this lookup within the same bounded observation.
     confirm_closing_state()

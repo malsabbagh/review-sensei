@@ -260,7 +260,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         archive = self.attempt_archive(raw, getattr(self, "post_step_log", b""))
         return policy.review_step_outcome(archive, job)
 
-    def probe(self, verify=False, inspect=False, *, attempt=2):
+    def probe(self, verify=False, inspect=False, *, attempt=2, **options):
         # The live run is still on attempt one at inspection time. The
         # archived attempt stays unchanged when a retry starts.
         with patch.object(
@@ -277,6 +277,7 @@ class ConsumerApprovalTest(unittest.TestCase):
                 approval_id=None
                 if verify or inspect
                 else self.outcome["approval_review_id"],
+                **options,
             )
         if inspect:
             return json.dumps(evidence)
@@ -2041,6 +2042,21 @@ class ConsumerApprovalTest(unittest.TestCase):
                     self.probe(verify=verify, inspect=not verify)
                 self.assertEqual(len(tails), 6)
 
+            def withdraw_at_approval(path, **kwargs):
+                response = self.read(path, **kwargs)
+                if path == "pulls/7/reviews/83":
+                    change["state"] = "DISMISSED"
+                return response
+
+            with (
+                patch.dict(change, {}),
+                patch.object(policy, "api", withdraw_at_approval),
+            ):
+                with self.assertRaises(policy.Ineligible):
+                    self.probe(verify=verify, inspect=not verify)
+                self.assertEqual(change["state"], "DISMISSED")
+                self.assertEqual(self.approval["state"], "APPROVED")
+
     def test_same_revision_requires_a_distinct_prior_nonapproving_publication(self):
         self.provider_failure()
         other = dict(self.rescan, id=45)
@@ -2158,6 +2174,37 @@ class ConsumerApprovalTest(unittest.TestCase):
                     self.assertRaises(policy.Ineligible),
                 ):
                     self.probe(verify=verify)
+
+    def test_one_request_limit_covers_every_search_archive_and_closing_read(self):
+        self.provider_failure()
+        for verify in (False, True):
+            self.reads.clear()
+            self.log.reset_mock()
+            self.probe(verify=verify, inspect=not verify)
+            self.assertEqual(self.log.call_count, 2)
+            # Each log endpoint returns a redirect to the download.
+            cost = len(self.reads) + 2 * self.log.call_count
+            for limit in (1, cost // 2, cost - 1, cost):
+                with self.subTest(verify=verify, limit=limit):
+                    self.reads.clear()
+                    self.log.reset_mock()
+                    if limit == cost:
+                        self.probe(
+                            verify=verify, inspect=not verify, request_limit=limit
+                        )
+                    else:
+                        with self.assertRaisesRegex(policy.Ineligible, "request limit"):
+                            self.probe(
+                                verify=verify, inspect=not verify, request_limit=limit
+                            )
+                    self.assertLessEqual(
+                        len(self.reads) + 2 * self.log.call_count, limit
+                    )
+        for bad in (True, 0, -1, None, 5.5):
+            self.reads.clear()
+            with self.subTest(bad=bad), self.assertRaises(policy.Ineligible):
+                self.probe(verify=True, request_limit=bad)
+            self.assertFalse(self.reads)
 
     def test_original_job_discovery_does_not_charge_archive_time(self):
         self.provider_failure()
@@ -2859,13 +2906,32 @@ class ConsumerApprovalTest(unittest.TestCase):
             patch.object(policy, "read_job_outcome", self.read_outcome),
             patch.object(subprocess, "Popen", side_effect=download),
         ):
+            self.reads.clear()
             self.assertEqual(self.probe(verify=True), "review")
             self.assertEqual(paths, [archive_path, job_path])
+            full_cost = len(self.reads) + 4
+            paths.clear()
+            with self.assertRaisesRegex(policy.Ineligible, "request limit"):
+                self.probe(verify=True, request_limit=full_cost - 1)
+            self.assertEqual(paths, [archive_path])
             job_exit = 1
             with self.assertRaisesRegex(policy.Ineligible, "could not be read"):
                 self.probe(verify=True)
             self.assertEqual(paths[-2:], [archive_path, job_path])
             job_exit = 0
+            # A complete record from an earlier step cannot classify this
+            # review. The review interval itself has no terminal record.
+            job_log = (
+                terminal(ordinary).replace(
+                    SUMMARY.encode(), b"2026-12-14T23:59:59.1234567Z "
+                )
+                + b"\n"
+                + SUMMARY.encode()
+                + b"review step has no result"
+            )
+            with self.assertRaises(policy.Ineligible):
+                self.probe(verify=True)
+            self.assertEqual(paths[-2:], [archive_path, job_path])
             for rejected in (
                 dict(self.history, consumer_retry_binding=binding),
                 dict(ordinary, diagnostic="provider_failed"),
@@ -3061,6 +3127,29 @@ class ConsumerApprovalTest(unittest.TestCase):
                 ]
             )
         return rc, json.loads(output.getvalue())
+
+    def test_retry_enforces_the_trusted_request_limit_before_new_effects(self):
+        self.provider_failure()
+        review = WorkflowOperation(HEAD, "review", lambda: None, base_sha=BASE)
+        config = self.t / ".reviewsensei.yml"
+        for limit in (1, 7, 20):
+            config.write_text(f"schema: 1\napi_request_limit: {limit}\n")
+            self.reads.clear()
+            self.log.reset_mock()
+            with (
+                self.subTest(limit=limit),
+                patch.object(
+                    runner, "run_v6_pilot", side_effect=AssertionError("model")
+                ),
+                patch.object(
+                    runner, "V6CoordinatorClient", side_effect=AssertionError("lease")
+                ),
+                self.assertRaisesRegex(ReviewInputError, "request limit"),
+            ):
+                self.cli("pull_request", review)
+            self.assertLessEqual(
+                len(self.reads) + 2 * self.log.call_count, max(0, limit - 6)
+            )
 
     def test_signed_runner_binds_full_rescan_then_verifies_without_another_call(self):
         self.provider_failure()
