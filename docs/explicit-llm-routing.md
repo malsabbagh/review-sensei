@@ -186,7 +186,10 @@ empty line after the trailers. The reader validates hexadecimal sizes and
 each chunk delimiter before accepting the response. It allows up to 64 KiB
 of chunk headers and delimiters in total and 16 KiB of trailers including
 the final empty line. Connection close alone cannot prove delivery.
-An incomplete response retains its reservation and cannot approve a review.
+Hosted Chat rejects header parsing defects before interpreting either
+framing header. The HTTP reader applies the time remaining in the same
+request budget to each receive, including headers and trailers. A slow
+or incomplete response retains its reservation and cannot approve a review.
 If an alias returns a different identifier, choose a supported model that
 the service echoes exactly. A missing or inconsistent
 receipt withholds approval even when the text contains a valid empty review.

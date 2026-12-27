@@ -13,6 +13,7 @@ from review_sensei.providers.transport import (
     CancellationSafeHTTPSHandler,
     DestinationBoundHTTPSHandler,
     read_bounded_body,
+    response_read_deadline,
 )
 
 
@@ -164,6 +165,24 @@ class ResponseConstructionTests(unittest.TestCase):
             ):
                 response.read()
             self.assertTrue(body.closed)
+
+    def test_urllib_deadline_consumes_setup_time_and_resets_after_timeout(self):
+        handler, scheme = self.handlers()[-1]
+        now, timeouts = [0.0], []
+        with patch("review_sensei.providers.transport.monotonic", lambda: now[0]):
+            with self.transport() as sock, response_read_deadline(1):
+                sock.settimeout = timeouts.append
+                now[0] += 0.25
+                with self.open(handler, scheme) as response:
+                    self.assertEqual(response.read(), b"abc")
+                self.assertEqual(timeouts[0], 0.75)
+                self.assertTrue(sock.file.closed)
+            with self.assertRaises(TimeoutError), response_read_deadline(1):
+                now[0] += 1
+            # A subsequent ordinary request has no deadline wrapper.
+            with self.transport() as ordinary, self.open(handler, scheme) as response:
+                self.assertEqual(response.read(), b"abc")
+                self.assertFalse(hasattr(ordinary, "settimeout"))
 
 
 if __name__ == "__main__":

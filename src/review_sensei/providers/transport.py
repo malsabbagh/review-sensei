@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import errno
 import http.client
+import io
 import math
 import re
 import socket
 import ssl
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from threading import TIMEOUT_MAX
+from time import monotonic
 from typing import Any
 from urllib.error import URLError
 from urllib.parse import urlsplit
@@ -114,6 +119,64 @@ def read_bounded_body(response: Any, maximum: int, *, label: str) -> bytearray:
     return body
 
 
+_RESPONSE_DEADLINE: ContextVar[float | None] = ContextVar(
+    "provider_response_deadline", default=None
+)
+
+
+def _remaining(deadline: float) -> float:
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Provider response deadline expired")
+    return remaining
+
+
+@contextmanager
+def response_read_deadline(timeout: float | None) -> Iterator[None]:
+    """Carry one opt-in deadline through urllib to its per-request response."""
+    if timeout is None:
+        yield
+        return
+    deadline = monotonic() + timeout
+    token = _RESPONSE_DEADLINE.set(deadline)
+    try:
+        yield
+        _remaining(deadline)
+    finally:
+        _RESPONSE_DEADLINE.reset(token)
+
+
+class _DeadlineReader(io.RawIOBase):
+    """Limit each receive, including those inside buffered read and readline."""
+
+    def __init__(self, stream: Any, sock: socket.socket, deadline: float) -> None:
+        self.stream = stream
+        self.sock = sock
+        self.deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        self.sock.settimeout(_remaining(self.deadline))
+        # A normal read may make many receives under one inactivity timeout.
+        # readinto1 performs at most one raw read and keeps prefetched bytes.
+        count: int = self.stream.readinto1(buffer)
+        _remaining(self.deadline)
+        return count
+
+    def close(self) -> None:
+        try:
+            # A signal can interrupt construction before stream is assigned.
+            if (
+                not self.closed
+                and (stream := getattr(self, "stream", None)) is not None
+            ):
+                stream.close()
+        finally:
+            super().close()
+
+
 class _CancellationSafeHTTPResponse(http.client.HTTPResponse):
     # A signal can interrupt __init__ before sock.makefile() assigns fp.
     # IOBase finalization still calls close()/flush(), which expect fp to exist.
@@ -121,6 +184,12 @@ class _CancellationSafeHTTPResponse(http.client.HTTPResponse):
     # initialization and cleanup continue to own the instance's file object.
     # typeshed omits the None state that HTTPResponse itself uses after close.
     fp = None  # type: ignore[assignment]
+
+    def __init__(self, sock: socket.socket, *args: Any, **kwargs: Any) -> None:
+        super().__init__(sock, *args, **kwargs)
+        deadline = _RESPONSE_DEADLINE.get()
+        if deadline is not None:
+            self.fp = io.BufferedReader(_DeadlineReader(self.fp, sock, deadline))
 
 
 class _CancellationSafeHTTPConnection(http.client.HTTPConnection):

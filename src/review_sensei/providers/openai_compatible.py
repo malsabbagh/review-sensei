@@ -50,6 +50,7 @@ from .transport import (
     bounded_transport_timeout,
     parse_retry_after_seconds,
     read_bounded_body,
+    response_read_deadline,
     urllib_error_is_transient,
 )
 
@@ -116,6 +117,8 @@ def _read_chunked_body(response: HTTPResponse, maximum: int) -> bytearray:
 
 def _read_hosted_body(response: HTTPResponse, maximum: int) -> bytearray:
     """A valid JSON prefix is insufficient without a complete HTTP message."""
+    if response.headers.defects:
+        raise ProviderError("Hosted Chat response has malformed headers")
     declared = response.getheader("Content-Length")
     transfer = response.getheader("Transfer-Encoding")
     label = "OpenAI-compatible response"
@@ -552,30 +555,37 @@ class OpenAICompatibleProvider:
     ) -> ProviderResponse:
         opened = False
         try:
-            if self._opener is urlopen:
-                response_ctx = self._safe_opener.open(http_request, timeout=timeout)
-            else:
-                response_ctx = self._call_custom_opener(http_request, timeout=timeout)
-            opened = True
-            evidence.category = "response_read"
-            with response_ctx as response:
-                evidence.status = http_status(getattr(response, "status", None))
-                if (self._require_completion_metadata and evidence.status != 200) or (
-                    evidence.status is not None and not 200 <= evidence.status < 300
-                ):
-                    raise ProviderError(
-                        "OpenAI-compatible response has an unexpected HTTP status"
-                    )
-                if self._require_completion_metadata and isinstance(
-                    response, HTTPResponse
-                ):
-                    body = _read_hosted_body(response, request.max_response_bytes)
+            with response_read_deadline(
+                timeout if self._require_completion_metadata else None
+            ):
+                if self._opener is urlopen:
+                    response_ctx = self._safe_opener.open(http_request, timeout=timeout)
                 else:
-                    body = read_bounded_body(
-                        response,
-                        request.max_response_bytes,
-                        label="OpenAI-compatible response",
+                    response_ctx = self._call_custom_opener(
+                        http_request, timeout=timeout
                     )
+                opened = True
+                evidence.category = "response_read"
+                with response_ctx as response:
+                    evidence.status = http_status(getattr(response, "status", None))
+                    if (
+                        self._require_completion_metadata and evidence.status != 200
+                    ) or (
+                        evidence.status is not None and not 200 <= evidence.status < 300
+                    ):
+                        raise ProviderError(
+                            "OpenAI-compatible response has an unexpected HTTP status"
+                        )
+                    if self._require_completion_metadata and isinstance(
+                        response, HTTPResponse
+                    ):
+                        body = _read_hosted_body(response, request.max_response_bytes)
+                    else:
+                        body = read_bounded_body(
+                            response,
+                            request.max_response_bytes,
+                            label="OpenAI-compatible response",
+                        )
         except ProviderError:
             raise
         except HTTPError as exc:

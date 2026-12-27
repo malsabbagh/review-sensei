@@ -5,7 +5,7 @@ import json
 import unittest
 from dataclasses import replace
 from http.client import HTTPResponse
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 from review_sensei_github.v6_recovery_ledger import (
@@ -18,6 +18,7 @@ from review_sensei.execution import execute_call
 from review_sensei.models import ProviderRequest
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.providers.openai_compatible import OpenAICompatibleProvider
+from review_sensei.providers.transport import _CancellationSafeHTTPSConnection
 from tests.github import test_v6_primary_call_budget as pilot
 from tests.support.provider_common_flow_contract import assert_transport_admission
 
@@ -29,11 +30,32 @@ class ReserveTransportTests(unittest.TestCase):
         context = config.fresh_analysis_context_loader()
         requests, messages = [], []
         wire_reads, unread = [], []
+        elapsed, timeouts = [0.0], []
+        slow = framing in {"slow_fixed", "slow_chunked", "slow_headers"}
 
         class TrackedWire(io.BytesIO):
+            def readinto1(self, buf):
+                # Deliver the headers separately, then dribble out a byte per
+                # receive. Every individual read is within the initial timeout.
+                header_end = self.getvalue().index(b"\r\n\r\n") + 4
+                if self.tell() < header_end and framing != "slow_headers":
+                    return super().readinto(memoryview(buf)[: header_end - self.tell()])
+                elapsed[0] += 0.4
+                return super().readinto(memoryview(buf)[:1])
+
             def read(self, size=-1):
+                if slow:
+                    elapsed[0] += 0.4 * min(size, len(self.getvalue()) - self.tell())
                 wire_reads.append(size)
                 return super().read(size)
+
+            def readline(self, size=-1):
+                line = super().readline(size)
+                if framing == "slow_headers" or (
+                    slow and self.tell() > self.getvalue().index(b"\r\n\r\n") + 4
+                ):
+                    elapsed[0] += 0.4 * len(line)
+                return line
 
             def close(self):
                 if not self.closed:
@@ -76,6 +98,7 @@ class ReserveTransportTests(unittest.TestCase):
             # Exercise the actual sized reader. A short body can itself be a
             # complete, valid empty review even when the server promised more.
             endings = {
+                "slow_chunked": b"0\r\n\r\n",
                 "chunked": b"0\r\n\r\n",
                 "trailers": b"0\r\nX-Receipt: complete\r\n\r\n",
                 "short_chunk": b"",
@@ -91,6 +114,9 @@ class ReserveTransportTests(unittest.TestCase):
             }
             headers = {
                 "exact": f"Content-Length: {len(body)}",
+                "slow_fixed": f"Content-Length: {len(body)}",
+                "slow_headers": f"Content-Length: {len(body)}",
+                "header_defect": f"Content-Length: {len(body)}\r\nbroken header",
                 "close": "Connection: close",
                 "short": f"Content-Length: {len(body) + 1}",
                 "conflict": f"Content-Length: {len(body)}\r\nContent-Length: {len(body) + 1}",
@@ -133,17 +159,30 @@ class ReserveTransportTests(unittest.TestCase):
                 delimiter = b"!!" if framing == "bad_delimiter" else b"\r\n"
                 body = header + b"\r\n" + body + delimiter + b"0\r\n\r\n"
             sock = Mock()
+            sock.settimeout.side_effect = timeouts.append
             sock.makefile.return_value = TrackedWire(
                 f"HTTP/1.1 200 OK\r\n{headers}\r\n\r\n".encode() + body
             )
-            response = HTTPResponse(sock, method="POST")
-            response.begin()
+            response_type = (
+                _CancellationSafeHTTPSConnection.response_class
+                if slow
+                else HTTPResponse
+            )
+            response = response_type(sock, method="POST")
+            try:
+                response.begin()
+            except BaseException:
+                response.close()
+                raise
+            if framing == "header_defect":
+                self.assertTrue(response.headers.defects)
             return response
 
         provider = OpenAICompatibleProvider(
             model="gpt-4o-mini",
             api_key="fixture",
             opener=open_fixture,
+            timeout_seconds=1 if slow else 120,
             require_completion_metadata=True,
             base_url="https://gateway.example.invalid/v1"
             if gateway
@@ -163,7 +202,16 @@ class ReserveTransportTests(unittest.TestCase):
             fresh_analysis_context_loader=lambda: context,
             step_summary_sink=messages.append,
         )
-        result = harness.fixture.run_pilot(config)
+        with patch("review_sensei.providers.transport.monotonic", lambda: elapsed[0]):
+            result = harness.fixture.run_pilot(config)
+        if slow:
+            self.assertGreaterEqual(elapsed[0], 1)
+            self.assertEqual(result.status, "hold")
+            self.assertEqual(len(unread), 1)
+            self.assertGreater(unread[0], 0)
+            self.assertGreaterEqual(len(timeouts), 3)
+            self.assertGreater(timeouts[0], timeouts[-1])
+            self.assertTrue(0 < timeouts[-1] <= 0.21)
         if framing in {"oversize_trailers", "oversize_framing"}:
             self.assertGreater(unread[0], 0, "stop when the metadata budget runs out")
         if framing in {"neg", "too_large"}:
@@ -196,6 +244,10 @@ class ReserveTransportTests(unittest.TestCase):
     def test_incomplete_http_response_retains_output_even_with_valid_review_json(self):
         for framing in (
             "exact",
+            "header_defect",
+            "slow_fixed",
+            "slow_chunked",
+            "slow_headers",
             "chunked",
             "trailers",
             "split",
