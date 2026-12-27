@@ -11,5 +11,5 @@ llm:
         # Retain the separately admitted native Decisions model.
         # A route is not permission to enable the stage or send data.
         decision:
-          provider: cloud-ollama
-          model: clef
+          provider: openai-compatible
+          model: gpt-6-luna
