@@ -18,7 +18,7 @@ from review_sensei_github.v6_workflow_event import plan_workflow
 from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.providers.openai_compatible import OpenAICompatibleProvider
 from review_sensei.providers.openrouter import OpenRouterProvider
-from review_sensei.providers.registry import default_registry
+from review_sensei.providers.registry import ProviderSettings, default_registry
 from tests.github.test_v6_wave2b_integration import (
     HEAD_A,
     PR_NUMBER,
@@ -246,6 +246,7 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
         def large_completion(reply):
             reply["usage"].update(completion_tokens=20000, total_tokens=20020)
 
+        default_cap = ProviderSettings(name=route.backend).wire_output_tokens
         for case, edit in (
             ("complete", None),
             (
@@ -291,6 +292,7 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
         ):
             environment = {"SENSEI_REVIEW_PRIMARY_REASONING": "medium"}
             cap = {
+                "over cap": "2048",
                 "higher cap": "32768",
                 "provider default": "provider_default",
                 "provider default truncated": "provider_default",
@@ -311,11 +313,13 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                     rc, outcome = h._invoke_cli("pull_request")
                 self.assertEqual(requests, [route.endpoint])
                 self.assertEqual(h.wire_efforts, ["medium"])
-                expected = (
-                    {}
-                    if cap == "provider_default"
-                    else {"max_completion_tokens": int(cap or 2048)}
-                )
+                expected = {"max_completion_tokens": default_cap}
+                if cap is not None:
+                    expected = (
+                        {}
+                        if cap == "provider_default"
+                        else {"max_completion_tokens": int(cap)}
+                    )
                 self.assertEqual(h.wire_caps, [expected])
                 states = [r["state"] for r in h.pr.reviews]
                 if case in {"complete", "no calls", "higher cap", "provider default"}:
