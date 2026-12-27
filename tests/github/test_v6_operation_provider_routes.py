@@ -455,6 +455,29 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                 "empty function",
                 lambda r: r["choices"][0]["message"].update(function_call={}),
             ),
+            (
+                "no incomplete details",
+                lambda r: (
+                    r.update(incomplete_details=None),
+                    r["choices"][0].update(incomplete_details=None),
+                    r["choices"][0]["message"].update(incomplete_details=None),
+                ),
+            ),
+            ("incomplete envelope", lambda r: r.update(incomplete_details={})),
+            (
+                "incomplete choice",
+                lambda r: r["choices"][0].update(
+                    incomplete_details={"reason": "length"}
+                ),
+            ),
+            (
+                "incomplete message",
+                lambda r: r["choices"][0]["message"].update(incomplete_details={}),
+            ),
+            (
+                "false incomplete message",
+                lambda r: r["choices"][0]["message"].update(incomplete_details=False),
+            ),
             ("length", lambda r: r["choices"][0].update(finish_reason="length")),
             ("missing finish", lambda r: r["choices"][0].pop("finish_reason")),
             ("missing model", lambda r: r.pop("model")),
@@ -553,6 +576,7 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                     "unfiltered prompt wrapper",
                     "cached prompt",
                     "no calls",
+                    "no incomplete details",
                     "higher cap",
                     "provider default",
                     "one visible token",

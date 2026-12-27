@@ -112,8 +112,11 @@ def _read_chunked_body(response: HTTPResponse, maximum: int) -> bytearray:
         line = stream.readline(remaining)
         if line == b"\r\n":
             return body
-        if not _TRAILER.fullmatch(line):
-            raise ProviderError("Hosted Chat trailer is invalid or too long")
+        if not _TRAILER.fullmatch(line) or line.partition(b":")[0].lower() in {
+            b"content-length",
+            b"transfer-encoding",
+        }:
+            raise ProviderError("Chat trailer is invalid or too long")
         remaining -= len(line)
 
 

@@ -193,7 +193,9 @@ Both hosted Chat selectors require HTTP 200, a complete body, an explicit
 exactly, and positive integer `prompt_tokens`, `completion_tokens` and `total_tokens`
 that add up. An explicit `object` must be `chat.completion`. A streaming
 response or a choice with `delta` cannot supply a review, even if a full
-message is also present. A filtering flag on the prompt or completion
+message is also present. Non-null `incomplete_details` on the response,
+choice or assistant message stops the review even with a normal finish.
+A filtering flag on the prompt or completion
 stops approval even when the finish reason is `stop`. An explicit
 `filtered` flag on the reply, prompt, choice or assistant message must
 be boolean false, even when the nested categories are clear. A recognized filter
@@ -208,7 +210,8 @@ after deducting reported reasoning, rejected prediction and audio tokens.
 Accepted prediction tokens count toward the text. The HTTP response must have
 one exact `Content-Length` or a complete chunked transfer, including the
 empty line after the trailers. The reader validates hexadecimal sizes and
-each chunk delimiter before accepting the response. It allows up to 64 KiB
+each chunk delimiter before accepting the response. Trailers cannot
+redeclare `Content-Length` or `Transfer-Encoding`. It allows up to 64 KiB
 of chunk headers and delimiters in total and 16 KiB of trailers including
 the final empty line. Connection close alone cannot prove delivery.
 Hosted Chat uses the built-in HTTPS transport. It rejects custom openers,

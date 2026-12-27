@@ -164,6 +164,8 @@ class ReserveTransportTests(unittest.TestCase):
                 "oversize_trailers": b"0\r\n" + b"X-Receipt: 123\r\n" * 1500 + b"\r\n",
                 "exact_trailers": b"0\r\nX:" + b"x" * (16 * 1024 - 6) + b"\r\n\r\n",
                 "bad_trailer": b"0\r\nno colon\r\n\r\n",
+                "length_trailer": b"0\r\nX-Receipt: yes\r\ncOnTeNt-LeNgTh: 0\r\n\r\n",
+                "transfer_trailer": b"0\r\nTRANSFER-encoding: chunked\r\n\r\n",
                 "signed_zero": b"-0\r\n\r\n",
                 "mixed": b"0\r\n\r\n",
                 "duplicate": b"0\r\n\r\n",
@@ -256,6 +258,9 @@ class ReserveTransportTests(unittest.TestCase):
         )
         config = replace(
             config,
+            # Exercise the same post-delivery check against the simulated
+            # PR as the hosted CLI. The accounting fixture omits it by default.
+            capabilities=(*config.capabilities, "check_publish"),
             fresh_analysis_context_loader=lambda: context,
             step_summary_sink=messages.append,
         )
@@ -288,6 +293,16 @@ class ReserveTransportTests(unittest.TestCase):
             self.assertGreaterEqual(unread[0], len(error_body))
         self.assertFalse(decision.requests)
         self.assertEqual(result.operation_model_calls_total, len(requests))
+        (check,) = harness.fixture.pr.check_runs
+        self.assertEqual(check["name"], "ReviewSensei")
+        self.assertEqual(check["head_sha"], config.head_sha)
+        self.assertEqual(check["id"], result.check_run_id)
+        self.assertEqual(check["status"], "completed")
+        self.assertEqual(check["conclusion"], result.check_conclusion)
+        self.assertEqual(
+            check["conclusion"],
+            "success" if result.status == "completed" else "action_required",
+        )
         record = (
             BatchOutputRecord if result.status == "completed" else BatchAttemptRecord
         )
@@ -352,6 +367,8 @@ class ReserveTransportTests(unittest.TestCase):
             "bad_delimiter",
             "bad_extension",
             "bad_trailer",
+            "length_trailer",
+            "transfer_trailer",
             "close",
             "missing_blank",
             "missing_trailer_end",

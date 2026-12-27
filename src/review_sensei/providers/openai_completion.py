@@ -159,6 +159,14 @@ def _has_text_budget(details: dict[str, Any], completion: int) -> bool:
     )
 
 
+def _incomplete(part: dict[str, Any]) -> bool:
+    """A normal stop cannot override a nested report of incomplete output."""
+    return (
+        part.get("status", "completed") != "completed"
+        or part.get("incomplete_details") is not None
+    )
+
+
 def http_status(value: object) -> int | None:
     return int(value) if isinstance(value, int) and 100 <= value <= 599 else None
 
@@ -309,10 +317,7 @@ class ChatEvidence:
             if isinstance(code, str) and code in _ERROR_CODES:
                 self.error_code = code
             raise ProviderError("OpenAI-compatible response reported an error")
-        incomplete = (
-            data.get("status", "completed") != "completed"
-            or data.get("incomplete_details") is not None
-        )
+        incomplete = _incomplete(data)
         choices = data.get("choices")
         if (
             not isinstance(choices, list)
@@ -371,14 +376,11 @@ class ChatEvidence:
             self.finish not in {None, "stop"}
             or (strict and self.finish != "stop")
             or incomplete
-            or choice.get("status", "completed") != "completed"
+            or _incomplete(choice)
             or choice.get("error") is not None
             or _filter_blocks_review(data, choice)
             or has_calls
-            or (
-                isinstance(message, dict)
-                and message.get("status", "completed") != "completed"
-            )
+            or (isinstance(message, dict) and _incomplete(message))
         ):
             self.category = "incomplete_generation"
             raise ProviderError("OpenAI-compatible generation was incomplete")
