@@ -16,6 +16,7 @@ from unittest.mock import patch
 import yaml
 from review_sensei_github import consumer_approval as policy
 from review_sensei_github import v6_pilot_runner as runner
+from review_sensei_github.v6_recovery_ledger import CompletionReceiptRecord
 from review_sensei_github.v6_workflow_event import WorkflowOperation
 
 from review_sensei.errors import ReviewInputError
@@ -34,6 +35,7 @@ from .test_approval_retry import (
 SLUG, RID, WORKFLOW = "example/consumer", 109, 37
 USER = {"login": "maintainer", "type": "User", "id": 87}
 TIME = "2026-12-15T00:00:00Z"
+SLOT = f"v6-pr:github.com:4619866:123:{RID}:7"
 SUMMARY = "2026-12-15T00:00:00.1234567Z "
 
 
@@ -165,6 +167,9 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.current = downstream(g.current)
         self.current["triggering_actor"] = USER
         self.jobs = downstream(g.jobs)
+        self.runs = {"total_count": 1, "workflow_runs": [self.original]}
+        self.skipped = downstream(g.skipped)
+        self.rescans = {"total_count": 0, "workflow_runs": []}
         self.job = self.jobs["jobs"][1]
         self.job["steps"][6].update(started_at=TIME, completed_at=TIME)
         self.approval = g.approval
@@ -204,7 +209,7 @@ class ConsumerApprovalTest(unittest.TestCase):
                 policy,
                 "read_job_outcome",
                 side_effect=lambda repo, job: policy.terminal_outcome(
-                    self.log_bytes, job
+                    self.log_bytes if job["run_id"] == 21 else self.rescan_log, job
                 ),
             )
         )
@@ -262,6 +267,12 @@ class ConsumerApprovalTest(unittest.TestCase):
             self.assertEqual(repository, REPO)
             return self.tag
         self.assertEqual(repository, SLUG)
+        if path.startswith(f"actions/workflows/{WORKFLOW}/runs?head_sha={BASE}&"):
+            return self.rescans
+        if path == "actions/runs/41/attempts/1/jobs?per_page=100":
+            return self.rescan_jobs
+        if path == "actions/runs/41":
+            return self.rescan
         return {
             "": {"id": RID, "full_name": SLUG, "default_branch": "master"},
             "actions/workflows/review-sensei-review.yml": {
@@ -270,10 +281,8 @@ class ConsumerApprovalTest(unittest.TestCase):
             },
             "actions/runs/21": self.current,
             "actions/runs/21/attempts/1": self.original,
-            f"actions/workflows/{WORKFLOW}/runs?event=pull_request&head_sha={HEAD}&per_page=100": {
-                "total_count": 1,
-                "workflow_runs": [self.original],
-            },
+            f"actions/workflows/{WORKFLOW}/runs?event=pull_request&head_sha={HEAD}&per_page=100": self.runs,
+            "actions/runs/20/attempts/1/jobs?per_page=100": self.skipped,
             "actions/runs/21/attempts/1/jobs?per_page=100": self.jobs,
             f"contents/{CALLER}?ref={HEAD}": self.file,
             f"contents/{CALLER}?ref={BASE}": self.base_file,
@@ -299,6 +308,207 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.tag["sha"] = annotated_tag
         self.original["referenced_workflows"][0]["sha"] = annotated_tag
         self.log_bytes = terminal(self.history)
+
+    def add_skipped_draft(self):
+        self.runs["workflow_runs"].insert(
+            0, dict(deepcopy(self.original), id=20, conclusion="skipped")
+        )
+        self.runs["total_count"] += 1
+
+    def test_draft_with_one_proven_zero_step_caller_does_not_compete(self):
+        self.add_skipped_draft()
+        self.assertEqual(self.probe(), "eligible")
+        self.reads.clear()
+        self.assertEqual(self.probe(verify=True), "approved")
+        self.assertIn(
+            ("actions/runs/20/attempts/1/jobs?per_page=100", SLUG), self.reads
+        )
+
+    def test_skip_is_checked_again_and_real_competitors_hold(self):
+        self.add_skipped_draft()
+        for record, changes in (
+            (self.skipped["jobs"][0], {"steps": [{"name": "review"}]}),
+            (self.skipped["jobs"][0], {"head_sha": TAG}),
+            (self.skipped["jobs"][0], {"name": "review / v6"}),
+            (self.skipped["jobs"][0], {"run_id": 21}),
+            (self.skipped, {"total_count": 2}),
+            (self.runs, {"total_count": 3}),
+            (self.runs["workflow_runs"][0], {"run_attempt": 2}),
+            (self.runs["workflow_runs"][0], {"status": "in_progress"}),
+            (self.runs["workflow_runs"][0], {"conclusion": "failure"}),
+            (self.runs["workflow_runs"][0], {"conclusion": "success"}),
+            (self.runs["workflow_runs"][0]["pull_requests"][0], {"number": 9}),
+            (self.runs["workflow_runs"][0]["pull_requests"][0]["base"], {"sha": TAG}),
+        ):
+            for verify in (False, True):
+                with (
+                    self.subTest(changes=changes, verify=verify),
+                    patch.dict(record, changes),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=verify)
+
+    def provider_failure(self, diagnostic="v6_batch_partial:provider_failed"):
+        self.add_skipped_draft()
+        self.checks["check_runs"][0]["id"] = 71
+        self.original_outcome = {
+            "protocol": "v6",
+            "status": "hold",
+            "diagnostic": diagnostic,
+            "blocker": diagnostic,
+            "check_run_id": 71,
+            "check_conclusion": "action_required",
+            "coordinator_state": "RECONCILING",
+            "lease_released": False,
+            "generation": 1,
+            "lease_epoch": 1,
+            "consumer_retry_binding": policy.attestation(RID, 7, HEAD, BASE, 21),
+            "consumer_provider_retry_version": 1,
+            "slot_key": SLOT,
+        }
+        self.log_bytes = terminal(self.original_outcome)
+        self.rescan = dict(
+            deepcopy(self.original),
+            id=41,
+            event="issue_comment",
+            head_sha=BASE,
+            head_branch="master",
+            pull_requests=[],
+            conclusion="success",
+            created_at="2026-12-15T00:01:00Z",
+            updated_at="2026-12-15T00:05:00Z",
+        )
+        self.rescans = {"total_count": 1, "workflow_runs": [self.rescan]}
+        self.rescan_jobs = deepcopy(self.jobs)
+        for job in self.rescan_jobs["jobs"]:
+            job.update(
+                id=job["id"] + 20,
+                run_id=41,
+                head_sha=BASE,
+                conclusion="success",
+                completed_at=self.rescan["updated_at"],
+            )
+        self.rescan_jobs["jobs"][1]["steps"][6].update(
+            started_at=self.rescan["created_at"],
+            completed_at=self.rescan["updated_at"],
+            conclusion="success",
+        )
+        self.rescan_outcome = dict(
+            self.outcome,
+            coordinator_state="IDLE",
+            check_run_id=71,
+            check_conclusion="success",
+            github_effect_id=82,
+            receipt_record_id="receipt:2",
+            slot_key=SLOT,
+            published_review_verdict=0,
+            generation=2,
+            lease_epoch=2,
+            consumer_rescan_binding=dict(
+                policy.attestation(RID, 7, HEAD, BASE, 41),
+                original_run=21,
+                original_job=32,
+                event="issue_comment",
+            ),
+        )
+        self.approval_effect = dict(
+            self.approval, id=82, state="COMMENTED", submitted_at="2026-12-15T00:03:30Z"
+        )
+        self.later = self.approval_effect
+        self.save_rescan()
+
+    def save_rescan(self):
+        self.rescan_log = b"\n".join(
+            ("2026-12-15T00:04:30.1234567Z " + line).encode()
+            for line in json.dumps(
+                self.rescan_outcome, sort_keys=True, indent=2
+            ).splitlines()
+        )
+
+    def test_provider_failure_uses_only_fresh_completed_rescan_on_retry(self):
+        self.provider_failure()
+        with (
+            patch.object(
+                runner, "V6CoordinatorClient", side_effect=AssertionError("lease")
+            ),
+            patch.object(
+                runner,
+                "run_v6_pilot",
+                side_effect=AssertionError("provider or publication"),
+            ),
+        ):
+            for diagnosis in (
+                "v6_batch_partial:provider_failed",
+                "v6_batch_unverified:provider_failed",
+            ):
+                self.log_bytes = terminal(
+                    dict(self.original_outcome, diagnostic=diagnosis, blocker=diagnosis)
+                )
+                self.assertEqual(self.probe(), "eligible")
+                rc, receipt = self.cli(
+                    "pull_request",
+                    WorkflowOperation(HEAD, "review", lambda: None, base_sha=BASE),
+                )
+                self.assertEqual(rc, 0)
+                self.assertEqual(receipt["approval_review_id"], 83)
+                self.assertEqual(receipt["original_run"], 21)
+                self.assertEqual(receipt["model_calls_started"], 0)
+                self.assertEqual(receipt["publication_writes"], 0)
+                self.assertEqual(receipt["rescan_run"], 41)
+
+    def test_provider_failure_never_falls_back_to_inference_on_incomplete_proof(self):
+        self.provider_failure()
+        for record, changes in (
+            (self.original_outcome, {"consumer_provider_retry_version": None}),
+            (self.original_outcome, {"check_run_id": 100}),
+            (self.original_outcome, {"check_conclusion": "failure"}),
+            (self.checks["check_runs"][0], {"id": 81}),
+            (self.approval, {"state": "DISMISSED"}),
+            (self.approval, {"commit_id": TAG}),
+            (self.approval, {"user": USER}),
+            (self.approval_effect, {"commit_id": TAG}),
+            (self.live["base"], {"sha": TAG}),
+            (self.rescans, {"total_count": 0, "workflow_runs": []}),
+            (
+                self.rescans,
+                {
+                    "total_count": 2,
+                    "workflow_runs": [self.rescan, dict(self.rescan, id=45)],
+                },
+            ),
+            (self.rescan, {"conclusion": "failure"}),
+            (self.rescan, {"head_sha": HEAD}),
+            (self.rescan, {"event": "pull_request"}),
+            (self.rescan, {"run_attempt": 2}),
+            (self.rescan, {"created_at": TIME}),
+            (self.rescan_jobs["jobs"][1], {"conclusion": "failure"}),
+            (self.rescan_jobs["jobs"][1], {"labels": ["self-hosted"]}),
+            (self.rescan_jobs["jobs"][1]["steps"][6], {"conclusion": "skipped"}),
+            (self.rescan_outcome, {"check_run_id": 100}),
+            (self.rescan_outcome, {"approval_review_id": 99}),
+            (self.rescan_outcome, {"published_review_verdict": 1}),
+            (self.rescan_outcome, {"github_effect_id": 86}),
+            (self.rescan_outcome, {"lease_released": False}),
+            (self.rescan_outcome, {"coordinator_state": "RECONCILING"}),
+            (self.rescan_outcome, {"receipt_record_id": ""}),
+            (self.rescan_outcome, {"generation": 1}),
+            (self.rescan_outcome, {"slot_key": SLOT + "1"}),
+            (self.rescan_outcome, {"lease_epoch": 1}),
+            (self.rescan_outcome, {"published_review_verdict": False}),
+            (self.rescan_outcome, {"consumer_rescan_binding": None}),
+            (self.rescan_outcome, {"diagnostic": "provider_failed"}),
+            (self.rescan_outcome["consumer_rescan_binding"], {"base": TAG}),
+            (self.rescan_outcome["consumer_rescan_binding"], {"pr": 8}),
+            (self.rescan_outcome["consumer_rescan_binding"], {"original_job": 22}),
+            (self.rescan_outcome["consumer_rescan_binding"], {"run_id": 44}),
+            (self.rescan_outcome["consumer_rescan_binding"], {"attempt": True}),
+        ):
+            with self.subTest(changes=changes), patch.dict(record, changes):
+                self.log_bytes = terminal(self.original_outcome)
+                self.save_rescan()
+                for verify in (False, True):
+                    with self.assertRaises(policy.Ineligible):
+                        self.probe(verify=verify)
 
     def test_theres_no_event_or_permission_change_and_historical_rerun_all_is_distinct(
         self,
@@ -608,7 +818,7 @@ class ConsumerApprovalTest(unittest.TestCase):
                     with self.assertRaises(policy.Ineligible):
                         self.probe(verify=True)
 
-    def cli(self, event, operation, *, attempt=2):
+    def cli(self, event, operation, *, attempt=2, run_id=21):
         # The pilot checks the real Actions event before the mocked GitHub reads.
         event_path = self.t / "event.json"
         payload = {
@@ -643,7 +853,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             GITHUB_REPOSITORY_ID=str(RID),
             GITHUB_EVENT_NAME=event,
             GITHUB_EVENT_PATH=str(event_path),
-            GITHUB_RUN_ID="21",
+            GITHUB_RUN_ID=str(run_id),
             GITHUB_RUN_ATTEMPT=str(attempt),
             GITHUB_TOKEN="fixture-only",
             GITHUB_WORKFLOW_SHA=TAG,
@@ -678,6 +888,103 @@ class ConsumerApprovalTest(unittest.TestCase):
                 ]
             )
         return rc, json.loads(output.getvalue())
+
+    def test_signed_runner_binds_full_rescan_then_verifies_without_another_call(self):
+        self.provider_failure()
+        review = WorkflowOperation(HEAD, "review", lambda: None, base_sha=BASE)
+        failure = self.original_outcome["diagnostic"]
+        hold = runner.V6PilotRunOutcome(
+            status="hold",
+            coordinator_state="RECONCILING",
+            generation=1,
+            lease_epoch=1,
+            slot_key=SLOT,
+            check_run_id=71,
+            check_conclusion="action_required",
+            diagnostic=failure,
+            recovery_outcome=runner.RecoveryHold("first", failure, ("batch",)),
+        )
+        with patch.object(runner, "run_v6_pilot", return_value=hold):
+            rc, original = self.cli("pull_request", review, attempt=1)
+        self.assertEqual(rc, 1)
+        self.assertEqual(original["consumer_provider_retry_version"], 1)
+        self.log_bytes = terminal(original)
+        rescan = WorkflowOperation(
+            HEAD,
+            "review",
+            lambda: None,
+            base_sha=BASE,
+            full_rescan=True,
+            source_id=99,
+            command_body="@reviewsensei rescan",
+        )
+        success = runner.V6PilotRunOutcome(
+            status="completed",
+            coordinator_state="IDLE",
+            generation=2,
+            lease_epoch=2,
+            slot_key=SLOT,
+            check_run_id=71,
+            check_conclusion="success",
+            lease_released=True,
+            approval_review_id=83,
+            published_review_verdict=0,
+            recovery_outcome=runner.RecoveryCompleted(
+                "rescan",
+                HEAD,
+                CompletionReceiptRecord("receipt:2", "rescan", 2, 82, "0" * 64, TIME),
+                82,
+                False,
+                False,
+            ),
+        )
+        with patch.object(runner, "run_v6_pilot", return_value=success):
+            rc, result = self.cli("issue_comment", rescan, attempt=1, run_id=41)
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            result["consumer_rescan_binding"],
+            self.rescan_outcome["consumer_rescan_binding"],
+        )
+        self.assertIn("After this rescan succeeds", (self.t / "summary").read_text())
+        self.assertNotIn("Re-run failed jobs", (self.t / "summary").read_text())
+        self.rescan_outcome = result
+        self.save_rescan()
+        self.rescan_log += b"\n2026-12-15T00:05:00.0000000Z Post job cleanup."
+        with (
+            patch.object(runner, "run_v6_pilot", side_effect=AssertionError("model")),
+            patch.object(
+                runner, "V6CoordinatorClient", side_effect=AssertionError("coordinator")
+            ),
+        ):
+            rc, receipt = self.cli("pull_request", review)
+            self.assertEqual(
+                (rc, receipt["original_job"], receipt["rescan_run"]), (0, 32, 41)
+            )
+            self.assertEqual(
+                (receipt["model_calls_started"], receipt["publication_writes"]), (0, 0)
+            )
+            for bad in (b"", self.rescan_log + b"\n" + self.rescan_log):
+                self.rescan_log = bad
+                with self.assertRaises(ReviewInputError):
+                    self.cli("pull_request", review)
+            del original["consumer_provider_retry_version"]
+            self.log_bytes = terminal(original)
+            with self.assertRaisesRegex(ReviewInputError, "predates provider-failure"):
+                self.cli("pull_request", review)
+
+    def test_rescan_receipt_cannot_be_reused_after_a_live_approval_change(self):
+        self.provider_failure()
+        read = self.log.side_effect
+
+        def withdraw(repo, job):
+            result = read(repo, job)
+            if job["run_id"] == 41:
+                self.approval["state"] = "DISMISSED"
+            return result
+
+        self.log.side_effect = withdraw
+        with self.assertRaises(policy.Ineligible):
+            self.probe(verify=True)
 
     def test_actual_hosted_cli_receipt_never_constructs_a_coordinator_or_starts_analysis(
         self,

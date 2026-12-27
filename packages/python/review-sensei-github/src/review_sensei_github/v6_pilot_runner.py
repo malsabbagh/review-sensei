@@ -4977,6 +4977,9 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
                     "publication_writes": 0,
                     "original_run": verified["original_run"],
                 }
+                if "rescan_run" in verified:
+                    receipt["rescan_run"] = verified["rescan_run"]
+                    receipt["original_job"] = verified["original_job"]
                 rendered = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
                 if options.outcome is not None:
                     options.outcome.write_text(rendered, encoding="utf-8")
@@ -5261,6 +5264,10 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
                 operation.base_sha,
                 run_id,
             )
+            if outcome.diagnostic in consumer_approval.PROVIDER_FAILURES:
+                # Job-specific retries use the original signed runner. Old jobs
+                # must never be advertised as supporting this recovery mode.
+                payload["consumer_provider_retry_version"] = 1
         elif (
             options.event
             in ("issue_comment", "pull_request_review_comment", "workflow_dispatch")
@@ -5272,13 +5279,28 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
             # A command's verdict is already durable. Discovery is read-only and a
             # failed discovery must not undo or misreport that command's own verdict.
             try:
+                rescan = None
+                if (
+                    run_attempt == 1
+                    and options.event in consumer_approval.RESCAN_EVENTS
+                    and operation.operation == "review"
+                    and operation.full_rescan
+                    and not operation.review_remaining
+                    and operation.base_sha
+                ):
+                    rescan = consumer_approval.Rescan(
+                        run_id, options.event, operation.base_sha, payload
+                    )
                 evidence = consumer_approval.probe(
                     options.repository,
                     options.repository_id,
                     options.pull_request,
                     operation.head_sha,
                     approval_id=outcome.approval_review_id,
+                    rescan=rescan,
                 )
+                if evidence["mode"] == "pending":
+                    payload["consumer_rescan_binding"] = evidence["binding"]
                 notice = consumer_approval.describe(evidence)
             except consumer_approval.READ_ERRORS as error:
                 reason = (

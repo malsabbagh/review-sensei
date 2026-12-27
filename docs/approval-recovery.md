@@ -685,13 +685,32 @@ read alone does not change the historical Actions result. Only the original
 `pull_request` run is a retry target: a command publishes evidence, but its
 own Actions job is not replayed. A missing PR base holds before review.
 
-- For an enrolled first attempt, use **Re-run failed jobs** on that original
-  workflow. The original signed CLI must have printed the released, unverified
+- Before choosing a retry, run the read-only inspector below. It must find
+  one matching PR run. It can disregard a skipped draft caller only when
+  GitHub confirms one skipped `review` job on attempt one with zero steps,
+  on the same repository, PR, head and base. The retry checks that history
+  again. Any competing execution or incomplete listing stops recovery.
+- For an eligible unverified verdict, use **Re-run failed jobs** on the
+  original workflow. The signed CLI must have printed the released, unverified
   verdict and its repository, PR, head, base and run ID in its final diagnostic.
   Before acquiring a lease, the retried CLI checks that isolated failure and
   the still-current native approval and successful App check. It does not start
   inference or publish another review. Only attempt two can succeed by this route.
-- An old, failed job uses its **old** reusable workflow on a job-specific
+- For a provider failure, both the original job and a later successful full
+  rescan must have run a signed version supporting provider recovery. The
+  rescan is a separate, potentially paid review. An approval or green App
+  check alone cannot qualify the retry. Wait for the rescan to finish and
+  run the inspector. Only an eligible `rerun-failed-job` result permits
+  **Re-run failed jobs** on the original PR run. Attempt two verifies both
+  published reviews, the original App check and the settled rescan receipt
+  before acquiring a lease. It reports the original job and rescan run with
+  zero inference and publication writes.
+- A provider failure whose original runner lacks
+  `consumer_provider_retry_version` stays red. Do not rerun it to clear CI.
+  Preserve the historical attempt and consult the current App verdict and
+  required checks. Moving a tag cannot retrofit a job-specific retry.
+- For the older **unverified-verdict** format only, a failed job uses its
+  **old** reusable workflow on a job-specific
   retry. For the supported, signed historical runner only, the read-only
   preflight can instead qualify **Re-run all jobs**, *after* the moving
   channel points to this verifier. This starts a new attempt of the same
@@ -702,10 +721,10 @@ own Actions job is not replayed. A missing PR base holds before review.
 - Check an open PR from a trusted checkout, using a logged-in, read-capable
   GitHub CLI, with `python3 -I scripts/ci/retry_approved_review.py inspect-consumer OWNER/REPO REPOSITORY_ID PR_NUMBER FULL_HEAD_SHA`.
   This reads canonical workflow bytes as data, executes no PR files and makes
-  no writes. For both formats it streams the exact failed job's log regardless
-  of total length, discarding unrelated output. Memory admission is limited to
-  one 16 KiB terminal diagnostic; an incomplete or oversized record holds rather
-  than passing. No log content is saved, printed or sent to a provider.
+  no writes. It streams the failed job's log and, for provider recovery,
+  the matching successful rescan job's log. Each terminal diagnostic must
+  fit in 16 KiB. Missing, oversized or ambiguous records stop recovery.
+  No log content is saved, printed or sent to a provider.
 - Fork PRs, changed caller bytes, a stale head or base, unrelated failures,
   and ambiguous runs, reviews or checks are ineligible. Keep normal CI and
   the native App check required. A successful historical attempt is not an

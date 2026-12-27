@@ -94,8 +94,28 @@ expected jobs; ReviewSensei's unique successful native App check; and the
 latest non-dismissed native App approval on that exact open PR, head and
 base. The approval must postdate the original isolated failure. The frozen CLI
 records its repository, PR, head, base, run and attempt in its serialized final
-outcome. Only a released lease and receipted publication with the specific
-unverified-verdict diagnostic qualifies; no passing check is manufactured.
+outcome. For a deferred verdict, require a released lease and receipted
+publication with the specific unverified-verdict diagnostic.
+
+### Downstream provider failures
+
+Ignore a skipped caller only after proving its sole first-attempt job ran
+zero steps on the exact PR and revisions. Repeat this check on retry.
+Treat an enrolled partial or unverified provider failure as unresolved until
+a later full rescan publishes a complete verdict. Preserve the original
+failure and usage records. The rescan writes a binding in its existing
+terminal outcome and cannot certify its own eventual Actions success.
+
+The read-only inspector and attempt two independently require a unique
+successful signed rescan on the trusted base, a newer settled generation
+and lease epoch for the same slot, a matching publication receipt, and
+the current designated App approval and successful original check. Bind
+the repository, PR, head, base, run and job IDs. Read only the two bounded
+terminal records. Reject missing evidence before any new lease, provider
+call or publication. Older provider failures stay ineligible even after a
+channel update. This adds no automatic restart or new permission.
+
+### Historical deferred verdicts
 
 For a pre-marker job, a single explicitly supported immutable runner version
 can be recognized from its original signed tag, exact steps and final

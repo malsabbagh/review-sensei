@@ -9,7 +9,7 @@ import json
 import os
 import re
 import subprocess
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
 
@@ -19,6 +19,13 @@ CALLER = ".github/workflows/review-sensei-review.yml"
 REUSABLE_PATH = f"{REPO}/.github/workflows/review-sensei-v6.yml"
 MARKER = "Route ReviewSensei approval-only retry v1"
 REVIEW = "Run ReviewSensei v6 review"
+PROVIDER_FAILURES = frozenset(
+    {
+        "v6_batch_partial:provider_failed",
+        "v6_batch_unverified:provider_failed",
+    }
+)
+RESCAN_EVENTS = frozenset({"issue_comment", "workflow_dispatch"})
 # This immutable runner emitted its serialized final outcome immediately before exit 1.
 # No other pre-marker format is admitted without independent qualification.
 LEGACY_DEFERRED_SOURCES = {
@@ -39,6 +46,7 @@ DECLARED_STEPS = (
 )
 HOSTED_SWITCH = b"      hosted_runner: ${{ toJSON(github.event.repository.private) == 'false' && 'ubuntu-latest' || 'ubicloud-standard-2' }}\n"
 APP = ("reviewsensei[bot]", 317764649, "Bot")
+APP_ID = 4619866
 ACTIONS = ("github-actions[bot]", 41898282, "Bot")
 
 
@@ -144,15 +152,57 @@ def run_binding(run, *, ctx):
     return target
 
 
-def failed_job(run_id, head, *, ctx, jobs_data=None):
-    data = (
-        jobs_data
-        if jobs_data is not None
-        else api(
+def unique_pr_run(ctx, pr, head):
+    """Prove a skipped draft caller ran no steps, including on the retry."""
+    data = api(
+        f"actions/workflows/{ctx.workflow_id}/runs?event=pull_request&head_sha={head}&per_page=100",
+        repository=ctx.repository,
+    )
+    runs = data["workflow_runs"]
+    require(data["total_count"] == len(runs), "Incomplete PR workflow history.")
+    active = []
+    targets = set()
+    seen = set()
+    for run in runs:
+        target = run_binding(run, ctx=ctx)
+        run_id = number(run["id"])
+        require(
+            target[:2] == (pr, head) and run_id not in seen, "Ambiguous PR history."
+        )
+        seen.add(run_id)
+        targets.add(target)
+        if run["conclusion"] != "skipped":
+            active.append(run)
+            continue
+        require(
+            run["status"] == "completed" and run["run_attempt"] == 1,
+            "Unconfirmed skipped caller.",
+        )
+        jobs = api(
             f"actions/runs/{run_id}/attempts/1/jobs?per_page=100",
             repository=ctx.repository,
         )
-    )
+        require(
+            jobs["total_count"] == len(jobs["jobs"]) == 1, "Ambiguous skipped caller."
+        )
+        job = jobs["jobs"][0]
+        require(
+            job["run_id"] == run_id
+            and job["head_sha"] == head
+            and job["run_attempt"] == 1
+            and job["name"] == "review"
+            and job["status"] == "completed"
+            and job["conclusion"] == "skipped"
+            and job["steps"] == [],
+            "Skipped caller executed steps or did not match the run.",
+        )
+    require(len(targets) == len(active) == 1, "No unique original PR review run.")
+    return active[0]
+
+
+def review_job(run_id, head, data, *, success=False):
+    """Authenticate the exact first-attempt plan and review steps on either run."""
+    conclusion = "success" if success else "failure"
     jobs = data["jobs"]
     require(
         data["total_count"] == len(jobs) == 2
@@ -164,8 +214,8 @@ def failed_job(run_id, head, *, ctx, jobs_data=None):
             for j in jobs
         )
         and {(j["name"], j["conclusion"]) for j in jobs}
-        == {("review / plan", "success"), ("review / v6", "failure")},
-        "Not an isolated first-attempt review failure.",
+        == {("review / plan", "success"), ("review / v6", conclusion)},
+        "Unexpected first-attempt review jobs.",
     )
     job = next(j for j in jobs if j["name"] == "review / v6")
     names = [step["name"] for step in job["steps"]]
@@ -187,16 +237,31 @@ def failed_job(run_id, head, *, ctx, jobs_data=None):
             for s in job["steps"]
             if s["conclusion"] not in ("success", "skipped")
         ]
-        == [(REVIEW, "failure")],
+        == ([] if success else [(REVIEW, "failure")])
+        and job["steps"][names.index(REVIEW)]["conclusion"] == conclusion,
         "Older workflow, unsupported runner or unrelated step failure.",
     )
     return job
 
 
+class Approval(NamedTuple):
+    review_id: int
+    submitted_at: datetime
+    check_id: int | None
+    publications: dict[int, datetime]
+
+
+class Rescan(NamedTuple):
+    run_id: int
+    event: str
+    base_sha: str
+    outcome: dict
+
+
 def current_approval(target, job, *, ctx):
     pr, head, _ = target
     checks = api(
-        f"commits/{head}/check-runs?app_id=4619866&check_name=ReviewSensei"
+        f"commits/{head}/check-runs?app_id={APP_ID}&check_name=ReviewSensei"
         "&filter=all&per_page=100",
         repository=ctx.repository,
     )
@@ -206,7 +271,7 @@ def current_approval(target, job, *, ctx):
     )
     check = checks["check_runs"][0]
     require(
-        check["app"]["id"] == 4619866
+        check["app"]["id"] == APP_ID
         and check["name"] == "ReviewSensei"
         and check["external_id"] == "reviewsensei-review-v1"
         and check["head_sha"] == head
@@ -216,16 +281,18 @@ def current_approval(target, job, *, ctx):
         and binding(check["pull_requests"][0], ctx) == target,
         "App check is not a unique success for this PR and commit.",
     )
-    verdicts = [
+    app_reviews = [
         r
         for page in api(
             f"pulls/{pr}/reviews?per_page=100", pages=True, repository=ctx.repository
         )
         for r in page
-        if r["user"]
-        and actor(r["user"]) == APP
-        and r["commit_id"] == head
-        and r["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")
+        if r["user"] and actor(r["user"]) == APP and r["commit_id"] == head
+    ]
+    verdicts = [
+        r
+        for r in app_reviews
+        if r["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")
     ]
     latest = max(
         verdicts,
@@ -256,7 +323,16 @@ def current_approval(target, job, *, ctx):
         and binding(live, ctx) == target,
         "PR closed, draft or no longer at the original head and base.",
     )
-    return number(latest["id"])
+    return Approval(
+        number(latest["id"]),
+        submitted,
+        check.get("id"),
+        {
+            number(r["id"]): timestamp(r["submitted_at"])
+            for r in app_reviews
+            if r["state"] == "COMMENTED"
+        },
+    )
 
 
 def caller_variants(source, channel):
@@ -376,8 +452,8 @@ def read_job_outcome(repository, job):
 
 
 def terminal_outcome(lines, job):
-    # Never search for a diagnostic substring. Authenticate the signed recorder
-    # first, then stream just its exact terminal outcome immediately before exit.
+    # Only a verified successful review step can omit GitHub's exit-1 marker.
+    success = job.get("conclusion") == "success"
     reviews = [s for s in job["steps"] if s["name"] == REVIEW]
     require(len(reviews) == 1, "Original review step is missing or ambiguous.")
     step = reviews[0]
@@ -398,7 +474,9 @@ def terminal_outcome(lines, job):
         payload = match[2]
         if payload == EXIT:
             exits += 1
-            require(exits == 1, "Original review step has ambiguous exits.")
+            require(
+                not success and exits == 1, "Original review step has ambiguous exits."
+            )
             require(
                 ready is not None and records == 1,
                 "Original terminal outcome missing, malformed, oversized or ambiguous.",
@@ -406,6 +484,10 @@ def terminal_outcome(lines, job):
             verified = ready
             continue
         if exits:
+            continue
+        if success and ready is not None and payload == b"Post job cleanup.":
+            # The first post-job line can share the review's last timestamp.
+            verified = ready
             continue
         # A record only counts if its closing brace is immediately before the
         # real exit. Ignore earlier nonterminal JSON and stray brace diagnostics.
@@ -438,6 +520,11 @@ def terminal_outcome(lines, job):
         except (ValueError, RecursionError):
             pass  # Ordinary log JSON is not an authenticated terminal outcome.
         raw = None
+    if success:
+        require(
+            records == 1 and (ready or verified), "No unique completed rescan receipt."
+        )
+        return ready or verified
     require(
         exits == 1 and verified is not None,
         "No unique terminal outcome at the failed step exit.",
@@ -471,7 +558,136 @@ def attestation(repo_id, pr, head, base, run_id):
     }
 
 
-def probe(slug, rid, pr, head, *, retry=None, approval_id=None):
+def exact_binding(binding, expected):
+    # Python considers True == 1. IDs and schema numbers must be actual integers.
+    return (
+        type(binding) is dict
+        and binding == expected
+        and all(type(binding[k]) is type(v) for k, v in expected.items())
+    )
+
+
+def rescan_binding(ctx, target, job, run_id, event):
+    pr, head, base = target
+    require(
+        event in RESCAN_EVENTS and run_id != job["run_id"],
+        "Not a separate full rescan.",
+    )
+    return dict(
+        attestation(ctx.repository_id, pr, head, base, run_id),
+        event=event,
+        original_run=job["run_id"],
+        original_job=number(job["id"]),
+    )
+
+
+def verify_rescan_result(result, original, approval):
+    """A later, settled publication must supersede the same App check."""
+    effect = result.get("github_effect_id")
+    require(
+        result.get("protocol") == "v6"
+        and result.get("status") == "completed"
+        and "diagnostic" in result
+        and result["diagnostic"] is None
+        and result.get("coordinator_state") == "IDLE"
+        and result.get("slot_key") == original["slot_key"]
+        and result.get("lease_released") is True
+        and result.get("check_conclusion") == "success"
+        and type(result.get("check_run_id")) is int
+        and result["check_run_id"] == approval.check_id
+        and type(result.get("published_review_verdict")) is int
+        and result["published_review_verdict"] == 0
+        and type(result.get("approval_review_id")) is int
+        and result["approval_review_id"] == approval.review_id
+        and isinstance(result.get("receipt_record_id"), str)
+        and result["receipt_record_id"].strip()
+        and type(effect) is int
+        and effect in approval.publications
+        and approval.publications[effect] <= approval.submitted_at
+        and all(
+            type(result.get(key)) is int
+            and type(original.get(key)) is int
+            and result[key] > original[key] > 0
+            for key in ("generation", "lease_epoch")
+        ),
+        "Missing or stale full-rescan publication receipt.",
+    )
+
+
+def completed_rescan(ctx, target, job, original, approval):
+    """Locate one completed base-branch run covering this exact App approval.
+
+    Times narrow the read to one job. Only the signed runner's bound record,
+    the live App review and the original check ID can qualify the result.
+    """
+    _, head, base = target
+    failed_at = timestamp(job["completed_at"])
+    approved_at = approval.submitted_at
+    start, end = (
+        t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for t in (failed_at, approved_at)
+    )
+    data = api(
+        f"actions/workflows/{ctx.workflow_id}/runs?head_sha={base}&status=success"
+        f"&created={start}..{end}&per_page=100",
+        repository=ctx.repository,
+    )
+    require(
+        data["total_count"] == len(data["workflow_runs"]), "Incomplete rescan history."
+    )
+    matches = [
+        run
+        for run in data["workflow_runs"]
+        if run["event"] in RESCAN_EVENTS
+        and failed_at
+        < timestamp(run["created_at"])
+        <= approved_at
+        <= timestamp(run["updated_at"])
+    ]
+    require(len(matches) == 1, "No unique successful rescan for this approval.")
+    listed = matches[0]
+    run_id = number(listed["id"])
+    run = api(f"actions/runs/{run_id}", repository=ctx.repository)
+    require(
+        run["id"] == run_id
+        and run["event"] == listed["event"]
+        and run["created_at"] == listed["created_at"]
+        and run["path"] == CALLER
+        and run["workflow_id"] == ctx.workflow_id
+        and run["repository"]["id"] == run["head_repository"]["id"] == ctx.repository_id
+        and run["head_branch"] == ctx.default_branch
+        and run["head_sha"] == base
+        and run["run_attempt"] == 1
+        and run["status"] == "completed"
+        and run["conclusion"] == "success",
+        "Rescan workflow or revision changed.",
+    )
+    confirm_workflow(run, head, base, ctx=ctx)
+    jobs = api(
+        f"actions/runs/{run_id}/attempts/1/jobs?per_page=100", repository=ctx.repository
+    )
+    rescan = review_job(run_id, base, jobs, success=True)
+    step = next(s for s in rescan["steps"] if s["name"] == REVIEW)
+    result = read_job_outcome(ctx.repository, rescan)
+    expected = rescan_binding(ctx, target, job, run_id, run["event"])
+    require(
+        exact_binding(result.get("consumer_rescan_binding"), expected),
+        "Rescan receipt does not match the failed job.",
+    )
+    verify_rescan_result(result, original, approval)
+    require(
+        timestamp(run["created_at"])
+        <= timestamp(step["started_at"])
+        <= approval.publications[result["github_effect_id"]]
+        <= approved_at
+        <= timestamp(step["completed_at"])
+        <= timestamp(run["updated_at"]),
+        "App publications fall outside the confirmed rescan step.",
+    )
+    return run_id
+
+
+def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
     """Return approved/eligible or an ordinary human retry; all network calls are reads."""
     ctx = consumer_context(slug, rid)
     pr = number(pr)
@@ -480,6 +696,8 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None):
         "Invalid PR head.",
     )
     human = False
+    found = unique_pr_run(ctx, pr, head)
+    target = run_binding(found, ctx=ctx)
     if retry:
         run_id, attempt, login, expected_base = retry
         run_id, attempt = number(run_id), number(attempt)
@@ -499,26 +717,19 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None):
             and number(user["id"]) not in {APP[1], ACTIONS[1]}
         )
         require(human or actor(user) in (APP, ACTIONS), "Unknown retry actor.")
-        target = run_binding(current, ctx=ctx)
-        require(target == (pr, head, expected_base), "Retry event changed.")
-    else:
-        runs = api(
-            f"actions/workflows/{ctx.workflow_id}/runs?event=pull_request&head_sha={head}&per_page=100",
-            repository=slug,
-        )
         require(
-            runs["total_count"] == len(runs["workflow_runs"]) == 1,
-            "No unique original PR review run.",
+            found["id"] == run_id
+            and run_binding(current, ctx=ctx) == target
+            and target == (pr, head, expected_base),
+            "Retry event changed.",
         )
-        found = runs["workflow_runs"][0]
+    else:
         require(
             found["status"] == "completed"
             and found["conclusion"] == "failure"
             and found["run_attempt"] == 1,
             "No failed first attempt to reconcile.",
         )
-        target = run_binding(found, ctx=ctx)
-        require(target[:2] == (pr, head), "Wrong PR for approval.")
         run_id = number(found["id"])
     original = api(f"actions/runs/{run_id}/attempts/1", repository=slug)
     require(
@@ -554,25 +765,58 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None):
         return {
             "mode": "review"
         }  # The first English-named review step was not the failed step.
-    job = failed_job(run_id, head, ctx=ctx, jobs_data=data)
+    job = review_job(run_id, head, data)
     source = confirm_workflow(original, head, target[2], ctx=ctx)
     result = read_job_outcome(ctx.repository, job)
     binding = result.get("consumer_retry_binding")
     expected = attestation(rid, pr, head, target[2], run_id)
-    bound = (
-        type(binding) is dict
-        and binding == expected
-        and all(type(binding[k]) is type(v) for k, v in expected.items())
-    )
+    bound = exact_binding(binding, expected)
     legacy = (
         LEGACY_DEFERRED_SOURCES.get(source)
         == original["referenced_workflows"][0]["sha"]
         and "consumer_retry_binding" not in result
     )
     require(bound or legacy, "Unknown or unbound historical review format.")
-    if not deferred(result):
+    provider_failure = result.get("diagnostic") in PROVIDER_FAILURES
+    require(
+        provider_failure
+        or (
+            "consumer_provider_retry_version" not in result
+            and result.get("blocker") not in PROVIDER_FAILURES
+        ),
+        "Inconsistent provider hold.",
+    )
+    if provider_failure:
         require(
-            result.get("diagnostic") != "v6_published_verdict_unverified",
+            bound
+            and type(result.get("consumer_provider_retry_version")) is int
+            and result["consumer_provider_retry_version"] == 1,
+            "This pinned job predates provider-failure recovery. Do not rerun it to clear CI.",
+        )
+        require(
+            result.get("status") == "hold"
+            and result.get("blocker") == result["diagnostic"]
+            and result.get("check_conclusion") == "action_required"
+            and result.get("coordinator_state") == "RECONCILING"
+            and result.get("lease_released") is False
+            and re.fullmatch(
+                rf"v6-pr:github\.com:{APP_ID}:[1-9][0-9]*:{ctx.repository_id}:{pr}",
+                result.get("slot_key", ""),
+            )
+            and (
+                not retry
+                or current["referenced_workflows"] == original["referenced_workflows"]
+            )
+            and type(result.get("check_run_id")) is int
+            and result["check_run_id"] > 0
+            and result.get("published_review_verdict") is None
+            and result.get("approval_review_id") is None,
+            "Unconfirmed original provider hold.",
+        )
+    elif not deferred(result):
+        require(
+            bool(result.get("diagnostic"))
+            and result["diagnostic"] != "v6_published_verdict_unverified",
             "Original deferred-verdict evidence is incomplete.",
         )
         if human:
@@ -580,12 +824,40 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None):
         raise Ineligible("First failure was not a deferred verdict.")
     if retry and attempt != 2:
         raise Ineligible("An approval-only recovery is eligible only on attempt two.")
-    approved = current_approval(target, job, ctx=ctx)
+    approval = current_approval(target, job, ctx=ctx)
+    approved = approval.review_id
     require(
         approval_id is None or number(approval_id) == approved,
         "Another native approval is current.",
     )
+    extra = {}
+    if provider_failure:
+        require(
+            type(approval.check_id) is int
+            and approval.check_id == result["check_run_id"],
+            "The original App check changed.",
+        )
+        if rescan is not None:
+            # The command cannot attest to its own future job success. Emit only
+            # a binding. A separate inspector and the retry verify completion.
+            require(
+                not retry and approval_id == approved and rescan.base_sha == target[2],
+                "Unbound rescan approval.",
+            )
+            verify_rescan_result(rescan.outcome, result, approval)
+            return {
+                "mode": "pending",
+                "binding": rescan_binding(
+                    ctx, target, job, rescan.run_id, rescan.event
+                ),
+            }
+        extra["rescan_run"] = completed_rescan(ctx, target, job, result, approval)
+        require(
+            current_approval(target, job, ctx=ctx) == approval,
+            "App evidence changed during rescan verification.",
+        )
     return {
+        **extra,
         "mode": "approved" if retry else "eligible",
         "repository": slug,
         "pr": pr,
@@ -600,6 +872,11 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None):
 
 
 def describe(evidence):
+    if evidence["mode"] == "pending":
+        return (
+            "Original Actions job unchanged. After this rescan succeeds, "
+            "use inspect-consumer to verify eligibility before retrying."
+        )
     if evidence["mode"] == "approved":
         return (
             f"Native App approval {evidence['native_review']} and passing check verified for "
