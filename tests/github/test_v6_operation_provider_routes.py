@@ -266,6 +266,9 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
         def filters(**categories):
             return lambda r: r["choices"][0].update(content_filter_results=categories)
 
+        def choice(index):
+            return lambda r: r["choices"][0].update(index=index)
+
         def indexed(*indexes):
             return lambda r: r.update(
                 prompt_filter_results=[
@@ -280,6 +283,13 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
         default_cap = ProviderSettings(name=route.backend).wire_output_tokens
         for case, edit in (
             ("complete", None),
+            ("requested choice", choice(0)),
+            ("another choice", choice(1)),
+            ("negative choice", choice(-1)),
+            ("boolean choice", choice(False)),
+            ("float choice", choice(0.0)),
+            ("null choice", choice(None)),
+            ("string choice", choice("0")),
             ("completion object", lambda r: r.update(object="chat.completion")),
             ("chunk", lambda r: r.update(object="chat.completion.chunk")),
             ("wrong object", lambda r: r.update(object="response")),
@@ -508,6 +518,7 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                 states = [r["state"] for r in h.pr.reviews]
                 if case in {
                     "complete",
+                    "requested choice",
                     "completion object",
                     "unfiltered",
                     "unknown extension",

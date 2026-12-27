@@ -316,6 +316,10 @@ class ChatEvidence:
                 "OpenAI-compatible response did not contain review text"
             )
         choice = choices[0]
+        # We request one choice. Never substitute a different choice,
+        # even if the response includes only one complete-looking message.
+        if _counter(choice.get("index", 0)) != 0:
+            raise ProviderError("Chat completion returned an unexpected choice index")
         # A complete-looking message can accompany a streaming fragment.
         # Omitted metadata remains compatible, but contradictory markers do not.
         if (

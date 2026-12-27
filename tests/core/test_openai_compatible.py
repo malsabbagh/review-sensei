@@ -65,16 +65,17 @@ class _EnterTypeErrorResponse:
 class ChatCompletionEvidenceTest(unittest.TestCase):
     clean = '{"summary":"No actionable findings.","comments":[]}'
 
-    def dispatch(self, reply, *, cap=None):
+    def dispatch(self, reply, *, cap=None, status=200):
         self.sent = []
 
         def opener(request, timeout, context):
             self.sent.append(request.full_url)
             if isinstance(reply, Exception):
                 raise reply
-            return framed_response(
-                reply if isinstance(reply, bytes) else json.dumps(reply).encode()
-            )
+            body = reply if isinstance(reply, bytes) else json.dumps(reply).encode()
+            if status is None:
+                return _Response(body)
+            return framed_response(body, status)
 
         self.tracker = ResourceBudgetTracker(
             ResourceBudget.create(max_provider_calls=2)
@@ -85,10 +86,10 @@ class ChatCompletionEvidenceTest(unittest.TestCase):
         )
         return dispatch_primary(adapter, self.request, self.tracker, require_wire=True)
 
-    def failure(self, reply, *, rejected=False):
+    def failure(self, reply, *, rejected=False, status=200):
         with self.assertLogs("review_sensei.providers", level="WARNING") as logs:
             with self.assertRaises(ProviderError) as held:
-                self.dispatch(reply)
+                self.dispatch(reply, status=status)
         self.assertEqual(isinstance(held.exception, ProviderHTTPRejected), rejected)
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(
@@ -100,6 +101,22 @@ class ChatCompletionEvidenceTest(unittest.TestCase):
         self.assertNotIn("No actionable findings", str(logs.output))
         [record] = logs.records
         return json.loads(record.getMessage().split("provider_diagnostic ", 1)[1])
+
+    def test_local_complete_text_cannot_turn_partial_http_into_a_review(self):
+        reply = {"choices": [{"index": 0, "message": {"content": self.clean}}]}
+        for status in (None, 200):
+            with self.subTest(status=status):
+                self.assertEqual(self.dispatch(reply, status=status).text, self.clean)
+        for status in (202, 206, 207):
+            with self.subTest(status=status):
+                diagnostic = self.failure(reply, status=status)
+                self.assertEqual(diagnostic["http_status"], status)
+        for index in (1, -1, False, 0.0, None, "0"):
+            with self.subTest(index=index):
+                with patch.dict(reply["choices"][0], index=index):
+                    self.assertEqual(
+                        self.failure(reply)["category"], "invalid_envelope"
+                    )
 
     def test_local_review_accepts_a_missing_role_but_not_a_contradictory_one(self):
         for role in ({}, {"role": "assistant"}):

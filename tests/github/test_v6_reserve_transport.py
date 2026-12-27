@@ -293,13 +293,16 @@ class ReserveTransportTests(unittest.TestCase):
         )
         ((output, _),) = harness.fixture.checkpoints(record)
         usage = output.accounting.usage
-        if statuses == [200] and result.status == "hold":
+        if len(statuses) == 1 and result.status == "hold":
             # Compare the durable charge with the actual admitted request.
             sent.assert_called_once()
             admitted = sent.call_args.args[1].max_response_bytes
             self.assertGreater(admitted, 0)
             self.assertEqual(usage.metered_calls, 1)
-            self.assertEqual(usage.output_reserved, admitted)
+            # Only the fully framed first-party rejection fixture proves
+            # no output was generated. All uncertain calls retain it all.
+            released = statuses == [429] and framing == "exact" and not gateway
+            self.assertEqual(usage.output_reserved, 0 if released else admitted)
         self.assertEqual(usage.metered_calls, len(requests))
         self.assertEqual(usage.input_bytes, sum(map(len, requests)))
         warnings = [m for m in messages if "Provider call reserve" in m]

@@ -609,11 +609,12 @@ class OpenAICompatibleProvider:
                 opened = True
                 evidence.category = "response_read"
                 with response_ctx as response:
-                    evidence.status = http_status(getattr(response, "status", None))
-                    if (
-                        self._require_completion_metadata and evidence.status != 200
-                    ) or (
-                        evidence.status is not None and not 200 <= evidence.status < 300
+                    # A local opener may omit HTTP metadata. An explicit
+                    # partial or pending response cannot prove completion.
+                    status = getattr(response, "status", None)
+                    evidence.status = http_status(status)
+                    if evidence.status != 200 and (
+                        self._require_completion_metadata or status is not None
                     ):
                         raise ProviderError(
                             "OpenAI-compatible response has an unexpected HTTP status"

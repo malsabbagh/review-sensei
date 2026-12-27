@@ -323,6 +323,52 @@ class HostedChatRouteTest(unittest.TestCase):
                     )
         self.assertEqual(len(identities), 3)
 
+    def test_real_opener_refuses_a_redirect_before_a_second_connection(self):
+        import io
+        from unittest.mock import Mock
+
+        from review_sensei.errors import ProviderError
+        from review_sensei.models import ProviderRequest
+        from review_sensei.providers.registry import default_registry
+        from review_sensei.providers.transport import _CancellationSafeHTTPSConnection
+
+        for policy, host in (
+            (_OPENAI.replace("openai-compatible", "openai"), "api.openai.com"),
+            (_OPENAI, "api.openai.com"),
+            (_GATEWAY, "gateway.example.invalid"),
+        ):
+            for status in (302, 307, 308):
+                destinations = []
+                sock = Mock()
+                sock.makefile.return_value = io.BytesIO(
+                    f"HTTP/1.1 {status} Redirect\r\n".encode("ascii")
+                    + b"Location: https://elsewhere.invalid/v1/chat/completions\r\n"
+                    + b"Content-Length: 0\r\n\r\n"
+                )
+
+                def connect(connection):
+                    destinations.append(connection.host)
+                    self.assertEqual(destinations, [host])
+                    connection.sock = sock
+
+                # Preserve urllib's request, response and redirect handlers.
+                # Only the HTTPS connection receives a synthetic socket.
+                with (
+                    self.subTest(host=host, status=status),
+                    patch("urllib.request.getproxies", return_value={}),
+                    patch(
+                        "socket.getaddrinfo",
+                        side_effect=AssertionError("unexpected DNS"),
+                    ),
+                    patch.object(_CancellationSafeHTTPSConnection, "connect", connect),
+                ):
+                    _, settings = self.resolve(policy)
+                    provider = default_registry().create(settings)
+                    with self.assertRaisesRegex(ProviderError, "redirected"):
+                        provider.complete(ProviderRequest(prompt="synthetic"))
+                    self.assertEqual(destinations, [host])
+                    self.assertTrue(sock.sendall.called)
+
     def test_legacy_flag_never_grants_gateway_authority(self):
         legacy = bind_routes(parse_configuration_text(_OPENAI), stages=(), environ={})
         original = workflow_plan_digest(replace(legacy, allow_custom_endpoint=True))

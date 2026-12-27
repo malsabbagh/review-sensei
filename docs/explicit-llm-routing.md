@@ -179,6 +179,9 @@ output reservation and permits the normal retry allowance. All other HTTP
 errors and redirects keep the reservation without automatic resubmission.
 This includes a gateway 429. The adapter does not read the error body.
 
+Both Chat selectors expect one choice. If supplied, its `index` must be
+the integer zero. A local opener may omit HTTP status. An explicit status
+must be 200 even when a partial response contains parseable review text.
 Both hosted Chat selectors require HTTP 200, a complete body, an explicit
 `assistant` message, `finish_reason: stop`, a model matching the requested identifier
 exactly, and positive integer `prompt_tokens`, `completion_tokens` and `total_tokens`
