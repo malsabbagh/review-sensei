@@ -72,3 +72,44 @@ expect the signed release to pick up `.sensei.yml` or new stage variables from
 this checkout. Ordinary retained GitHub **Verify** reuses existing evidence and
 does not acquire an inference route. ReviewSensei's Autofix invokes the separate
 CodeSensei workflow; a Review route is not a CodeSensei configuration.
+
+## Reasoning and provider-native options
+
+A route may add `reasoning: off|low|medium|high`. Use `--reasoning`,
+`SENSEI_REVIEW_<STAGE>_REASONING`, `SENSEI_REVIEW_REASONING`, or
+`SENSEI_REASONING` at the same precedence as provider/model. An omitted
+preference sends no reasoning parameter; `off` is explicit, never a synonym
+for a low effort value.
+
+Adapter-native options are configuration or invocation only:
+
+```yaml
+schema: 1
+llm:
+  tools:
+    review:
+      default:
+        provider: openai-compatible
+        model: gpt-5
+        provider_options:
+          openai-compatible:
+            reasoning_effort: minimal
+```
+
+The equivalent invocation option is
+`--provider-options '{"openai-compatible":{"reasoning_effort":"minimal"}}'`.
+These are validated adapter options, not arbitrary request fields. Only the
+effective provider's map is applied. A selected unknown field, an unsupported
+model/option pair, or a conflict between portable and native reasoning fails
+before inference; changing a route never forwards another provider's options.
+
+This slice supports exact first-party Chat Completions IDs `gpt-5`
+(`minimal`, `low`, `medium`, `high`) and `gpt-5.1` (`none`, `low`,
+`medium`, `high`). Portable `off` maps to `none` only where supported.
+Current coverage is local nontransaction Primary and live Evaluation using the
+first-party endpoint; custom endpoints, nonqualified models, transaction and
+recovery identities, independently bound discovery stages, Architecture
+Semantic and hosted stages cannot take an explicit reasoning option in this
+slice. First-party Chat sends `max_completion_tokens` without a temperature
+override; custom compatible endpoints retain their existing request shape.
+See the [OpenAI API parameter reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create).

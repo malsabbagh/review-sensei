@@ -412,3 +412,24 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_explicit_first_party_reasoning_is_encoded_exactly_without_fallback():
+    for model, effort in (("gpt-5", "minimal"), ("gpt-5.1", "none")):
+        seen = []
+
+        def opener(request, timeout, context):
+            seen.append(json.loads(request.data))
+            return _Response(b'{"choices":[{"message":{"content":"ok"}}]}')
+
+        adapter = OpenAICompatibleProvider(
+            model=model,
+            api_key="synthetic-key",
+            opener=opener,
+            reasoning_effort=effort,
+        )
+        adapter.complete(ProviderRequest(prompt="Review", model="not-the-bound-model"))
+        [payload] = seen
+        assert payload["model"] == model
+        assert payload["reasoning_effort"] == effort
+        assert "temperature" not in payload

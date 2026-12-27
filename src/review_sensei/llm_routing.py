@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -50,6 +51,11 @@ class RouteValue:
 class RouteLayer:
     provider: RouteValue | None = None
     model: RouteValue | None = None
+    reasoning: RouteValue | None = None
+    provider_options: Mapping[str, Mapping[str, object]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    options_source: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -72,7 +78,9 @@ def _fields(value: object, allowed: set[str] | frozenset[str], path: str) -> dic
 
 
 def _shared_layer(value: object, path: str) -> RouteLayer:
-    fields = _fields(value, {"provider", "model"}, path)
+    fields = _fields(
+        value, {"provider", "model", "reasoning", "provider_options"}, path
+    )
 
     def field_value(name: str) -> RouteValue | None:
         if name not in fields:
@@ -86,7 +94,13 @@ def _shared_layer(value: object, path: str) -> RouteLayer:
             raw.strip(), "shared configuration file", f".sensei.yml {path}.{name}"
         )
 
-    return RouteLayer(field_value("provider"), field_value("model"))
+    return RouteLayer(
+        field_value("provider"),
+        field_value("model"),
+        field_value("reasoning"),
+        parse_provider_options(fields.get("provider_options", {})),
+        ("shared configuration file", f".sensei.yml {path}.provider_options"),
+    )
 
 
 def parse_shared_routes(document: object) -> SharedRoutes:
@@ -130,7 +144,11 @@ def review_route_environment_names(stage: str = "primary") -> frozenset[str]:
     return frozenset(
         f"{prefix}_{name}"
         for prefix in _env_keys(stage)
-        for name in ("PROVIDER", "MODEL")
+        for name in (
+            ("PROVIDER", "MODEL")
+            if prefix == "REVIEWSENSEI"
+            else ("PROVIDER", "MODEL", "REASONING")
+        )
     )
 
 
@@ -143,7 +161,11 @@ def review_environment_layers(
             text = environment.get(key, "").strip()
             return RouteValue(text, "environment variable", key) if text else None
 
-        return RouteLayer(value("PROVIDER"), value("MODEL"))
+        return RouteLayer(
+            value("PROVIDER"),
+            value("MODEL"),
+            value("REASONING") if prefix != "REVIEWSENSEI" else None,
+        )
 
     layers = tuple(route(prefix) for prefix in _env_keys(stage))
     if stage != "primary":
@@ -159,7 +181,11 @@ def review_environment_layers(
                 f"conflicting {canonical.detail} and {alias.detail}",
             )
     return (
-        RouteLayer(scoped.provider or legacy.provider, scoped.model or legacy.model),
+        RouteLayer(
+            scoped.provider or legacy.provider,
+            scoped.model or legacy.model,
+            scoped.reasoning,
+        ),
         *broader,
     )
 
@@ -225,3 +251,52 @@ def resolve_route(
             f"{stage}: an OpenAI model is incompatible with the selected Ollama backend",
         )
     return provider, model
+
+
+def parse_provider_options(raw: object) -> Mapping[str, Mapping[str, object]]:
+    """Read a bounded provider-keyed configuration map without forwarding it."""
+    if not isinstance(raw, dict) or len(raw) > 16:
+        raise LLMRouteError(
+            "llm_route_invalid_config", "provider_options must be a mapping"
+        )
+    out: dict[str, Mapping[str, object]] = {}
+    for provider, values in raw.items():
+        if not isinstance(provider, str) or not STAGE_ID.fullmatch(provider):
+            raise LLMRouteError(
+                "llm_route_invalid_config", "invalid provider_options scope"
+            )
+        if (
+            not isinstance(values, dict)
+            or len(values) > 16
+            or any(
+                not isinstance(key, str)
+                or not STAGE_ID.fullmatch(key)
+                or type(value) not in (str, bool, int)
+                for key, value in values.items()
+            )
+        ):
+            raise LLMRouteError(
+                "llm_route_invalid_config", "invalid provider_options fields"
+            )
+        out[provider] = MappingProxyType(dict(values))
+    return MappingProxyType(out)
+
+
+def parse_invocation_provider_options(value: str) -> Mapping[str, Mapping[str, object]]:
+    def unique_pairs(rows: list[tuple[str, object]]) -> dict[str, object]:
+        result = dict(rows)
+        if len(result) != len(rows):
+            raise ValueError("duplicate option")
+        return result
+
+    if len(value.encode("utf-8")) > 4096:
+        raise LLMRouteError(
+            "llm_route_invalid_config", "--provider-options is too large"
+        )
+    try:
+        parsed = json.loads(value, object_pairs_hook=unique_pairs)
+    except (ValueError, RecursionError) as exc:
+        raise LLMRouteError(
+            "llm_route_invalid_config", "--provider-options requires unique-key JSON"
+        ) from exc
+    return parse_provider_options(parsed)

@@ -29,6 +29,18 @@ from .replay_and_session import (
 )
 
 
+def _add_reasoning_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--reasoning",
+        choices=("off", "low", "medium", "high"),
+        help="Portable reasoning preference for a supported provider/model",
+    )
+    parser.add_argument(
+        "--provider-options",
+        help="Provider-scoped JSON of adapter-declared options; not credential settings",
+    )
+
+
 def _parser(*, include_hosted: bool = False) -> argparse.ArgumentParser:
     parser = _ProviderArgumentParser(
         prog="review-sensei",
@@ -85,6 +97,7 @@ def _parser(*, include_hosted: bool = False) -> argparse.ArgumentParser:
     )
     parser.add_argument("--base-url", default=None)
     parser.add_argument("--model", default=None)
+    _add_reasoning_arguments(parser)
     parser.add_argument("--api-key-env", default=None)
     parser.add_argument(
         "--fixture-response",
@@ -485,6 +498,7 @@ def _evaluate_parser() -> argparse.ArgumentParser:
     parser.add_argument("--provider")
     parser.add_argument("--base-url")
     parser.add_argument("--model")
+    _add_reasoning_arguments(parser)
     parser.add_argument("--api-key-env")
     parser.add_argument("--timeout-seconds", type=_positive_float)
     _add_allow_custom_endpoint_argument(parser)
@@ -845,6 +859,7 @@ def _config_parser() -> argparse.ArgumentParser:
         subparser.add_argument(
             "--model", default=None, help="Preview an invocation model override"
         )
+        _add_reasoning_arguments(subparser)
         if name == "show":
             subparser.add_argument(
                 "--explain",

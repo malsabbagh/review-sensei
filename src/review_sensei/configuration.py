@@ -54,7 +54,11 @@ from .providers.gemini import (
     require_gemini_endpoint,
     valid_gemini_model,
 )
-from .providers.openai_compatible import validate_openai_compatible_endpoint
+from .providers.openai_compatible import (
+    is_allowlisted_openai_compatible_endpoint,
+    validate_openai_compatible_endpoint,
+)
+from .providers.openai_reasoning import openai_chat_reasoning_effort
 from .providers.openrouter import (
     DEFAULT_OPENROUTER_BASE_URL,
     OpenRouterRoutingPolicy,
@@ -952,14 +956,19 @@ def _parse_mapping(
                 "expected a 'key: value' entry", source=source, line=entry.number
             )
         key, value_text = split
-        shared_stage_key = (
+        shared_scoped_key = (
             shared_routing
-            and len(path) == 4
-            and path[:2] == ("llm", "tools")
-            and path[-1] == "stages"
+            and (
+                (
+                    len(path) == 4
+                    and path[:2] == ("llm", "tools")
+                    and path[-1] == "stages"
+                )
+                or (path[:1] == ("llm",) and path[-1:] == ("provider_options",))
+            )
             and re.fullmatch(r"[a-z][a-z0-9._-]{0,63}", key) is not None
         )
-        if not shared_stage_key:
+        if not shared_scoped_key:
             _validate_key(key, source=source, line=entry.number)
         field_path = _render_path(path + (key,))
         if key in mapping:
@@ -2214,6 +2223,8 @@ class ResolvedInference:
     upstream_provider: str | None
     timeout_seconds: float | None
     provenance: Mapping[str, Provenance]
+    reasoning: str | None = None
+    reasoning_effort: str | None = None
 
     def source_of(self, field_name: str) -> Provenance:
         return self.provenance[field_name]
@@ -2255,6 +2266,8 @@ def resolve_inference(
     *,
     cli_provider: str | None = None,
     cli_model: str | None = None,
+    cli_reasoning: str | None = None,
+    cli_provider_options: Mapping[str, Mapping[str, object]] | None = None,
     environ: Mapping[str, str] | None = None,
     defer_credentials: bool = False,
     stage: str = "primary",
@@ -2295,7 +2308,13 @@ def resolve_inference(
     try:
         layers = (
             RouteLayer(
-                explicit(cli_provider, "--provider"), explicit(cli_model, "--model")
+                explicit(cli_provider, "--provider"),
+                explicit(cli_model, "--model"),
+                explicit(cli_reasoning, "--reasoning"),
+                cli_provider_options or {},
+                ("command line", "--provider-options")
+                if cli_provider_options
+                else None,
             ),
             *review_environment_layers(environment, stage),
             *shared_layers,
@@ -2379,6 +2398,49 @@ def resolve_inference(
                 configuration, "advanced.endpoint.base_url", str(exc)
             ) from exc
 
+    reasoning_value = next(
+        (layer.reasoning for layer in layers if layer.reasoning is not None), None
+    )
+    if cli_provider_options and backend not in cli_provider_options:
+        raise ConfigurationError(
+            "llm_route_incompatible: invocation provider_options do not match the selected backend",
+            field=f"llm.{stage}",
+            diagnostic="llm_route_incompatible",
+        )
+    option_pick = next(
+        (
+            (layer.provider_options[backend], layer.options_source)
+            for layer in layers
+            if backend in layer.provider_options
+        ),
+        None,
+    )
+    # The canonical provider is an exact scope, not a forwarding destination:
+    # alternate provider maps stay out of the selected transport and receipt.
+    option_values, option_source = (
+        option_pick if option_pick is not None else ({}, None)
+    )
+    if reasoning_value is not None:
+        provenance["reasoning"] = Provenance(
+            reasoning_value.source, reasoning_value.detail
+        )
+    if option_source is not None:
+        provenance["provider_options"] = Provenance(*option_source)
+    try:
+        effective_reasoning = openai_chat_reasoning_effort(
+            model=model,
+            first_party=(
+                backend == "openai-compatible"
+                and is_allowlisted_openai_compatible_endpoint(base_url)
+            ),
+            reasoning=reasoning_value.value if reasoning_value else None,
+            provider_options=option_values,
+        )
+    except LLMRouteError as exc:
+        raise ConfigurationError(
+            str(exc), field=f"llm.{stage}", diagnostic=exc.diagnostic
+        ) from exc
+
     credential_env = defaults.credential_env
     configured_credential = configuration.advanced.endpoint.credential_env
     if configured_credential is not None:
@@ -2437,6 +2499,8 @@ def resolve_inference(
         upstream_provider=upstream_provider,
         timeout_seconds=timeout_seconds,
         provenance=provenance,
+        reasoning=reasoning_value.value if reasoning_value is not None else None,
+        reasoning_effort=effective_reasoning,
     )
 
 
@@ -3271,6 +3335,21 @@ def render_configuration(
     for label, value in inference_rows:
         lines.append(
             f"  {label}: {value}{_render_provenance(resolved, label, explain)}"
+        )
+    if resolved.reasoning is not None:
+        lines.append(
+            f"  reasoning: {resolved.reasoning}"
+            f"{_render_provenance(resolved, 'reasoning', explain)}"
+        )
+    if resolved.reasoning_effort is not None:
+        key = (
+            "provider_options"
+            if "provider_options" in resolved.provenance
+            else "reasoning"
+        )
+        lines.append(
+            f"  OpenAI reasoning_effort: {resolved.reasoning_effort}"
+            f"{_render_provenance(resolved, key, explain)}"
         )
     if resolved.upstream_provider is not None:
         provenance = Provenance("packaged default", "documented routing policy")

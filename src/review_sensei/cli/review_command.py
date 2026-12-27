@@ -349,6 +349,11 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
             args,
             args_list,
             include_shared_routing=use_local_llm_routes,
+            allow_reasoning=(
+                not transaction_requested
+                and getattr(args, "work_recovery_dir", None) is None
+                and getattr(args, "work_recovery_key_file", None) is None
+            ),
             configuration=work_configuration,
         )
         if args.stages_dir and args.stage_overlays_dir:
@@ -493,6 +498,20 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                 if isinstance(explicit_model, str)
                 else None,
             )
+            if provider_settings.reasoning_effort is not None and (
+                planned_models
+                or any(
+                    stage.provider_profile
+                    for stage in (
+                        stages if stages is not None else _facade().DEFAULT_STAGES
+                    )
+                )
+            ):
+                raise ReviewInputError(
+                    "llm_route_incompatible: reasoning with independently bound discovery "
+                    "stages is not supported by the current route identity",
+                    diagnostic="llm_route_incompatible",
+                )
             if planned_models and (transaction_requested or provider_settings.profile):
                 raise ReviewInputError(
                     "llm_route_incompatible: stage model override needs an unprofiled "

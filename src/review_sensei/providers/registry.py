@@ -29,12 +29,18 @@ class ProviderSettings:
     max_output_tokens: int | None = None
     profile: str | None = None
     freeze_model: bool = False
+    reasoning_effort: str | None = None
     allow_custom_endpoint: bool = False
     openrouter_policy: OpenRouterRoutingPolicy | None = None
 
     @classmethod
     def for_profile(
-        cls, profile: str, *, model: str, api_key: str | None = None
+        cls,
+        profile: str,
+        *,
+        model: str,
+        api_key: str | None = None,
+        reasoning_effort: str | None = None,
     ) -> "ProviderSettings":
         """Build settings from a named profile without reading the environment."""
 
@@ -64,6 +70,7 @@ class ProviderSettings:
         return cls(
             name=selected.provider,
             model=model,
+            reasoning_effort=reasoning_effort,
             base_url=selected.base_url,
             api_key=api_key,
             timeout_seconds=selected.timeout_seconds,
@@ -98,6 +105,10 @@ class ProviderRegistry:
         self, settings: ProviderSettings, *, stage_routed: bool
     ) -> ReviewProvider:
         name = settings.name.strip().lower()
+        if settings.reasoning_effort is not None and name != "openai-compatible":
+            raise ProviderError(
+                "llm_route_incompatible: adapter does not declare reasoning support"
+            )
         if name != "fixture" and (
             not isinstance(settings.model, str) or not settings.model.strip()
         ):
@@ -243,6 +254,7 @@ def default_registry() -> ProviderRegistry:
             base_url=settings.base_url or "https://api.openai.com/v1",
             model=_required_live_model(settings),
             api_key=settings.api_key,
+            reasoning_effort=settings.reasoning_effort,
             timeout_seconds=(
                 settings.timeout_seconds
                 if settings.timeout_seconds is not None

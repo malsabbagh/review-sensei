@@ -143,6 +143,12 @@ def plan_hosted_execution(
         environ=environ,
         defer_credentials=True,
     )
+    if resolved.reasoning_effort is not None:
+        raise ConfigurationError(
+            "llm_route_incompatible: hosted admission does not support reasoning route options",
+            source=configuration.source,
+            diagnostic="llm_route_incompatible",
+        )
     if resolved.backend == "gemini" or (
         configuration.decision.enabled and configuration.decision.provider == "gemini"
     ):

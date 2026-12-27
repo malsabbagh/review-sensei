@@ -34,6 +34,7 @@ from ..learnings import (
     load_repository_learnings,
     summarize_learning_feedback,
 )
+from ..llm_routing import parse_invocation_provider_options
 from ..outcomes import (
     ResourceBudget,
     RunOutcome,
@@ -66,6 +67,8 @@ def _run_evaluate(args: argparse.Namespace, *, argv: list[str]) -> int:
     )
 
     if args.mode == "fixture":
+        if args.reasoning is not None or args.provider_options is not None:
+            raise ReviewInputError("reasoning options require --mode live")
         if args.allow_live_model:
             raise ReviewInputError("--allow-live-model is only valid with --mode live")
         if args.allow_data_egress:
@@ -620,6 +623,12 @@ def _run_config_command(arguments: list[str]) -> int:
             configuration,
             cli_provider=args.provider,
             cli_model=args.model,
+            cli_reasoning=args.reasoning,
+            cli_provider_options=(
+                parse_invocation_provider_options(args.provider_options)
+                if args.provider_options is not None
+                else None
+            ),
         )
         retired = retired_environment_remedies(
             os.environ, include_provider_overrides=False

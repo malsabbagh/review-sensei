@@ -24,6 +24,7 @@ from ..configuration import (
 from ..errors import ReviewInputError, ReviewSenseiError
 from ..llm_routing import (
     LLMRouteError,
+    parse_invocation_provider_options,
     review_route_environment_names,
     stage_suffix,
     validate_stage_ids,
@@ -364,6 +365,7 @@ def _provider_settings_from_args(
             name=provider_name,
             profile=profile_name,
             model=args.model,
+            reasoning_effort=getattr(args, "_sensei_reasoning_effort", None),
             base_url=(
                 args.base_url
                 if argv is None
@@ -386,6 +388,7 @@ def _provider_settings_from_args(
     return ProviderSettings(
         name=provider_name,
         model=args.model,
+        reasoning_effort=getattr(args, "_sensei_reasoning_effort", None),
         base_url=args.base_url,
         api_key=api_key,
         fixture_response=fixture_response,
@@ -482,6 +485,7 @@ def resolve_review_inference(
     *,
     stage: str = "primary",
     include_shared_routing: bool = True,
+    allow_reasoning: bool = True,
     configuration: ProductConfiguration | None = None,
 ) -> tuple[ProviderSettings, str | None]:
     """Resolve one explicit route before existing transport and key checks."""
@@ -490,6 +494,20 @@ def resolve_review_inference(
     _warn_ignored_provider_environment()
     cli_provider = _explicit_cli_value(args, argv, "provider")
     cli_model = _explicit_cli_value(args, argv, "model")
+    cli_reasoning = _explicit_cli_value(args, argv, "reasoning")
+    cli_raw_options = _explicit_cli_value(args, argv, "provider-options")
+    if not include_shared_routing and (
+        cli_reasoning is not None or cli_raw_options is not None
+    ):
+        raise LLMRouteError(
+            "llm_route_incompatible",
+            "this admitted review path does not support reasoning route overrides",
+        )
+    cli_options = (
+        parse_invocation_provider_options(cli_raw_options)
+        if isinstance(cli_raw_options, str)
+        else None
+    )
     cli_base_url = _explicit_cli_value(args, argv, "base-url")
     cli_api_key_env = _explicit_cli_value(args, argv, "api-key-env")
     for option, value in (
@@ -505,6 +523,21 @@ def resolve_review_inference(
             getattr(args, "config", None),
             include_shared_routing=include_shared_routing,
         )
+
+    def bind_reasoning(effort: str | None, endpoint: str) -> None:
+        if effort is not None and not allow_reasoning:
+            raise LLMRouteError(
+                "llm_route_incompatible",
+                "reasoning is not supported by the current transaction or recovery identity",
+            )
+        if effort is not None and not is_allowlisted_openai_compatible_endpoint(
+            endpoint
+        ):
+            raise LLMRouteError(
+                "llm_route_incompatible",
+                "requested reasoning is not qualified for the selected endpoint",
+            )
+        args._sensei_reasoning_effort = effort
 
     def validate_evaluation_endpoint(base_url: str) -> None:
         if stage != "evaluation":
@@ -532,6 +565,8 @@ def resolve_review_inference(
             configuration,
             cli_provider=canonical_backend,
             cli_model=cli_model if isinstance(cli_model, str) else None,
+            cli_reasoning=cli_reasoning if isinstance(cli_reasoning, str) else None,
+            cli_provider_options=cli_options,
             environ=_review_environ(
                 stage, allow_local_overrides=include_shared_routing
             ),
@@ -545,6 +580,7 @@ def resolve_review_inference(
             raise ReviewInputError(
                 f"selected model is not the qualified model for profile '{profile.name}'"
             )
+        bind_reasoning(resolved_profile.reasoning_effort, profile.base_url)
         validate_evaluation_endpoint(profile.base_url)
         configuration.validate_role_credentials(
             cli_base_url if isinstance(cli_base_url, str) else profile.base_url,
@@ -564,6 +600,8 @@ def resolve_review_inference(
         configuration,
         cli_provider=cli_provider if isinstance(cli_provider, str) else None,
         cli_model=cli_model if isinstance(cli_model, str) else None,
+        cli_reasoning=cli_reasoning if isinstance(cli_reasoning, str) else None,
+        cli_provider_options=cli_options,
         environ=_review_environ(stage, allow_local_overrides=include_shared_routing),
         defer_credentials=True,
         stage=stage,
@@ -583,6 +621,7 @@ def resolve_review_inference(
         cli_api_key_env if isinstance(cli_api_key_env, str) else None
     ) or resolved.credential_env
     use_key = resolved.credential_required or cli_api_key_env is not None
+    bind_reasoning(resolved.reasoning_effort, args.base_url)
     validate_evaluation_endpoint(args.base_url)
     configuration.validate_role_credentials(
         args.base_url, args.api_key_env if use_key else None
@@ -666,9 +705,13 @@ def _plan_primary_stage_models(
         name
         for name in os.environ
         if name.startswith("SENSEI_REVIEW_PRIMARY_")
-        and name.endswith(("_MODEL", "_PROVIDER"))
+        and name.endswith(("_MODEL", "_PROVIDER", "_REASONING"))
         and name
-        not in ("SENSEI_REVIEW_PRIMARY_MODEL", "SENSEI_REVIEW_PRIMARY_PROVIDER")
+        not in (
+            "SENSEI_REVIEW_PRIMARY_MODEL",
+            "SENSEI_REVIEW_PRIMARY_PROVIDER",
+            "SENSEI_REVIEW_PRIMARY_REASONING",
+        )
         and os.environ.get(name, "").strip()
     }
     configured_suffixes = {
@@ -695,6 +738,11 @@ def _plan_primary_stage_models(
             defer_credentials=True,
             stage=stage_id,
         )
+        if selected.reasoning_effort is not None:
+            raise LLMRouteError(
+                "llm_route_incompatible",
+                "explicit reasoning is not supported for a custom discovery binding",
+            )
         if selected.backend != backend:
             raise LLMRouteError(
                 "llm_route_incompatible",

@@ -72,6 +72,10 @@ def configure(args: argparse.Namespace, q: Record) -> Route:
             defer_credentials=True,
         )
         require(
+            selected.reasoning_effort is None,
+            "reasoning effort is not supported by the semantic audit admission receipt",
+        )
+        require(
             selected.model == profile.model,
             "selected model is not the qualified model for the profile",
         )

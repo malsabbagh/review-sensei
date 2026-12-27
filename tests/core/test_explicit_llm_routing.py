@@ -442,3 +442,214 @@ decision:
         parse_configuration_text(text)
     parsed = parse_configuration_text(text + "  model: explicitly-selected-decision\n")
     assert parsed.decision.model == "explicitly-selected-decision"
+
+
+def test_reasoning_values_follow_stage_tool_and_global_precedence(tmp_path):
+    config = configuration(
+        tmp_path,
+        NATIVE,
+        """schema: 1
+llm:
+  default:
+    provider: openai-compatible
+    model: gpt-5.1
+    reasoning: off
+  tools:
+    review:
+      default:
+        reasoning: low
+      stages:
+        primary:
+          reasoning: medium
+""",
+    )
+    assert resolve_inference(config, environ={}, stage="primary").reasoning == "medium"
+    assert resolve_inference(config, environ={}, stage="evaluation").reasoning == "low"
+    env = {
+        "SENSEI_REASONING": "low",
+        "SENSEI_REVIEW_REASONING": "medium",
+        "SENSEI_REVIEW_PRIMARY_REASONING": "high",
+    }
+    selected = resolve_inference(config, environ=env, stage="primary")
+    assert selected.reasoning == "high"
+    assert selected.source_of("reasoning").detail == "SENSEI_REVIEW_PRIMARY_REASONING"
+    assert (
+        resolve_inference(
+            config,
+            environ=env,
+            stage="primary",
+            cli_reasoning="off",
+        ).reasoning
+        == "off"
+    )
+
+
+def test_incompatible_reasoning_stops_before_credentials_or_provider(
+    monkeypatch, tmp_path, capsys
+):
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SENSEI_PROVIDER", "openai-compatible")
+    monkeypatch.setenv("SENSEI_MODEL", "gpt-4o-mini")
+    monkeypatch.setenv("SENSEI_REASONING", "high")
+    factory = Mock(side_effect=AssertionError("provider dispatch"))
+    monkeypatch.setattr(cli, "default_registry", factory)
+    assert (
+        cli.main(
+            [
+                "evaluate",
+                "--corpus",
+                str(CORPUS),
+                "--mode",
+                "live",
+                "--allow-live-model",
+                "--allow-data-egress",
+                "--provider-version",
+                "mock",
+            ]
+        )
+        != 0
+    )
+    assert "llm_route_incompatible" in capsys.readouterr().err
+    factory.assert_not_called()
+
+
+def test_provider_native_reasoning_is_exact_and_portable_intent_cannot_conflict(
+    tmp_path,
+):
+    config = configuration(
+        tmp_path,
+        NATIVE,
+        """schema: 1
+llm:
+  default:
+    provider: openai-compatible
+    model: gpt-5
+    provider_options:
+      openai-compatible:
+        reasoning_effort: minimal
+""",
+    )
+    route = resolve_inference(config, environ={})
+    assert route.reasoning is None
+    assert route.reasoning_effort == "minimal"
+    assert route.source_of("provider_options").detail.endswith(
+        "llm.default.provider_options"
+    )
+    with pytest.raises(ConfigurationError, match="portable reasoning.*conflict"):
+        resolve_inference(config, environ={"SENSEI_REASONING": "high"})
+    with pytest.raises(ConfigurationError, match="native reasoning effort"):
+        resolve_inference(config, cli_model="gpt-5.1", environ={})
+    switched = resolve_inference(
+        config, environ={}, cli_provider="local-ollama", cli_model="local-model"
+    )
+    assert switched.reasoning_effort is None
+    assert "provider_options" not in switched.provenance
+
+
+def test_config_preview_accepts_scoped_invocation_options(
+    monkeypatch, tmp_path, capsys
+):
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    assert (
+        cli.main(
+            [
+                "config",
+                "show",
+                "--explain",
+                "--provider",
+                "openai-compatible",
+                "--model",
+                "gpt-5.1",
+                "--reasoning",
+                "off",
+                "--provider-options",
+                '{"openai-compatible":{"reasoning_effort":"none"}}',
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "reasoning: off [--reasoning]" in out
+    assert "reasoning_effort: none [--provider-options]" in out
+
+
+def test_reasoning_not_silently_ignored_by_hosted_plan():
+    from review_sensei.hosted import plan_hosted_execution
+
+    with pytest.raises(ConfigurationError, match="hosted admission does not support"):
+        plan_hosted_execution(
+            environ={
+                "SENSEI_PROVIDER": "openai-compatible",
+                "SENSEI_MODEL": "gpt-5.1",
+                "SENSEI_REASONING": "off",
+            }
+        )
+
+
+def test_yaml_off_is_distinct_from_omitted_and_boolean_false(tmp_path):
+    base = """schema: 1
+llm:
+  default:
+    provider: openai-compatible
+    model: gpt-5.1
+"""
+    omitted = configuration(tmp_path, NATIVE, base)
+    assert resolve_inference(omitted, environ={}).reasoning_effort is None
+    explicit = configuration(tmp_path, NATIVE, base + "    reasoning: off\n")
+    route = resolve_inference(explicit, environ={})
+    assert route.reasoning == "off"
+    assert route.reasoning_effort == "none"
+    with pytest.raises(ConfigurationError, match="reasoning must be a nonempty string"):
+        configuration(tmp_path, NATIVE, base + "    reasoning: false\n")
+    quoted_false = configuration(tmp_path, NATIVE, base + '    reasoning: "false"\n')
+    with pytest.raises(ConfigurationError, match="requested portable reasoning"):
+        resolve_inference(quoted_false, environ={})
+
+
+def test_live_evaluation_passes_the_admitted_stage_reasoning_to_adapter(
+    monkeypatch, tmp_path
+):
+    from types import SimpleNamespace
+
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    for name, value in {
+        "SENSEI_PROVIDER": "openai-compatible",
+        "SENSEI_MODEL": "gpt-5.1",
+        "SENSEI_REASONING": "high",
+        "SENSEI_REVIEW_EVALUATION_REASONING": "off",
+        "OPENAI_API_KEY": "synthetic-test-key",
+    }.items():
+        monkeypatch.setenv(name, value)
+    selected = Mock(return_value=SimpleNamespace(model="gpt-5.1"))
+    monkeypatch.setattr(
+        cli, "default_registry", lambda: SimpleNamespace(create=selected)
+    )
+    evaluation = Mock(return_value={"passed": True})
+    monkeypatch.setattr("review_sensei.evaluation.evaluate_live", evaluation)
+
+    assert (
+        cli.main(
+            [
+                "evaluate",
+                "--corpus",
+                str(CORPUS),
+                "--mode",
+                "live",
+                "--allow-live-model",
+                "--allow-data-egress",
+                "--provider-version",
+                "mock",
+            ]
+        )
+        == 0
+    )
+    settings = selected.call_args.args[0]
+    assert (settings.name, settings.model, settings.reasoning_effort) == (
+        "openai-compatible",
+        "gpt-5.1",
+        "none",
+    )
+    evaluation.assert_called_once()
