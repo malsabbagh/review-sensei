@@ -186,8 +186,9 @@ that add up. An explicit `object` must be `chat.completion`. A streaming
 response or a choice with `delta` cannot supply a review, even if a full
 message is also present. A filtering flag on the prompt or completion
 stops approval even when the finish reason is `stop`. A recognized filter
-category must be an object with a boolean `filtered` field. Optional
-categories can be absent. Reported input
+category must be an object with a boolean `filtered` field. The
+`prompt_filter_results` list is optional. Each supplied entry must
+include a `content_filter_results` object. Reported input
 token counts must fit the prompt total. Cache counts can overlap text,
 image and audio counts. Generated text requires a positive completion count within the
 request's output limit. At least one completion token must remain for text

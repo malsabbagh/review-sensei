@@ -112,10 +112,18 @@ def _filter_blocks_review(data: dict[str, Any], choice: dict[str, Any]) -> bool:
     prompts = data.get("prompt_filter_results", [])
     if not isinstance(prompts, list):
         return True
-    return any(
+    # Choice and response filters are optional. Each supplied prompt
+    # entry, however, must include the result it is reporting.
+    if any(
         not isinstance(item, dict)
-        or not _clear_filters(item.get("content_filter_results", {}))
-        for item in (choice, data, *prompts)
+        or not _clear_filters(item.get("content_filter_results"))
+        for item in prompts
+    ):
+        return True
+    return any(
+        "content_filter_results" in item
+        and not _clear_filters(item["content_filter_results"])
+        for item in (choice, data)
     )
 
 

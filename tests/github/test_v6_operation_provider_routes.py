@@ -292,6 +292,40 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
             ),
             ("invalid prompt entry", lambda r: r.update(prompt_filter_results=[False])),
             (
+                "missing prompt result",
+                lambda r: r.update(prompt_filter_results=[{"prompt_index": 0}]),
+            ),
+            (
+                "empty prompt entry",
+                lambda r: r.update(prompt_filter_results=[{}]),
+            ),
+            (
+                "null prompt result",
+                lambda r: r.update(
+                    prompt_filter_results=[{"content_filter_results": None}]
+                ),
+            ),
+            (
+                "mixed prompt results",
+                lambda r: r.update(
+                    prompt_filter_results=[
+                        {"content_filter_results": {"hate": {"filtered": False}}},
+                        {"prompt_index": 1},
+                    ]
+                ),
+            ),
+            (
+                "clear prompt result",
+                lambda r: r.update(
+                    prompt_filter_results=[
+                        {
+                            "prompt_index": 0,
+                            "content_filter_results": {"hate": {"filtered": False}},
+                        }
+                    ]
+                ),
+            ),
+            (
                 "invalid prompt filter",
                 lambda r: r.update(
                     prompt_filter_results=[{"content_filter_results": {"hate": "safe"}}]
@@ -452,6 +486,7 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                     "unfiltered",
                     "unknown extension",
                     "allowed blocklist",
+                    "clear prompt result",
                     "cached prompt",
                     "no calls",
                     "higher cap",
