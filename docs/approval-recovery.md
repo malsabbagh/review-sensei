@@ -749,6 +749,9 @@ own Actions job is not replayed. A missing PR base holds before review.
   recovery, up to four overlapping command archives in memory, one at a time.
   Only GitHub's numbered review step can supply the original failure or a
   rescan receipt. The failure and its exit marker must be in the same step.
+  With step debugging, a successful step may end with the runner's exact
+  `##[debug]Finishing: Run ReviewSensei v6 review` line immediately after
+  the receipt. Additional output after the receipt is otherwise rejected.
   A record in an adjacent step never qualifies, even in the same second. The
   compressed archive and the expanded step each have a 16 MiB limit.
   Each log download has a 30-second deadline that includes reading the
@@ -800,15 +803,15 @@ own Actions job is not replayed. A missing PR base holds before review.
   workflow history followed by the full review history. Each must
   confirm the original run is unique and the same approval remains
   current. An older approval can remain visible after a newer verdict.
-  After pagination, the verifier reads the workflow listing and final
-  review page twice in that order. Both pairs must agree with the run IDs,
-  PR bindings, attempt states and reviews already checked. These bounded
-  reads give a consistent observation window. They cannot lock GitHub
-  against later changes, so the retry repeats the inspection independently.
-  The second page check comes after the live PR, App check and any
-  selected-run read. It must still have the same IDs, states, commits and
-  times. A direct read of the selected approval immediately follows it
-  on both paths so a dismissal during the last page read also blocks recovery.
+  After pagination, the verifier checks the final review page twice.
+  Review IDs, states, commits, times, authors and publication markers
+  must match. Three workflow listings under one deadline surround these
+  two reads. They must agree with the authenticated inventory, including
+  run IDs, PR bindings and attempt states. The live PR and App check
+  must agree on both sides of the last page read. Finally, the verifier
+  checks the selected approval by ID for dismissal. These separate API
+  reads cannot lock GitHub against later changes. The retry independently
+  verifies the evidence and the live approval and CI gates still apply.
   A later App review with
   a v6 publication marker blocks recovery even if the check stayed green.
   Ordinary discussion does not count as a published verdict. A marked

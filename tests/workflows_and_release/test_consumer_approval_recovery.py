@@ -1122,6 +1122,69 @@ class ConsumerApprovalTest(unittest.TestCase):
                         self.checks["check_runs"][0]["conclusion"], "success"
                     )
 
+    def test_last_tail_cannot_hide_a_changed_pr_check_or_workflow(self):
+        self.provider_failure()
+        competitor = dict(self.original, id=99, status="in_progress", conclusion=None)
+        for verify in (False, True):
+            for record, change in (
+                (self.live, {"state": "closed"}),
+                (self.checks["check_runs"][0], {"conclusion": "failure"}),
+                (
+                    self.runs,
+                    {
+                        "total_count": self.runs["total_count"] + 1,
+                        "workflow_runs": [*self.runs["workflow_runs"], competitor],
+                    },
+                ),
+            ):
+                pages = []
+
+                def change_during_tail(path, **kwargs):
+                    response = self.read(path, **kwargs)
+                    if path.startswith(self.review):
+                        pages.append(path)
+                        if len(pages) == 5:
+                            record.update(change)
+                    return response
+
+                with (
+                    self.subTest(verify=verify, field=next(iter(change))),
+                    patch.dict(record, {}),
+                    patch.object(policy, "api", change_during_tail),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=verify, inspect=not verify)
+                self.assertEqual(len(pages), 5)
+
+    def test_tail_identity_includes_the_author_and_publication_marker(self):
+        self.provider_failure()
+        marked = effect_tag("later", "b" * 64)
+        for verify in (False, True):
+            for initial in ({"body": "Discussion"}, {"user": USER, "body": marked}):
+                comment = dict(
+                    self.approval_effect,
+                    id=94,
+                    submitted_at="2026-12-15T00:04:30Z",
+                    **initial,
+                )
+                self.other_publications = [comment]
+                pages = []
+
+                def edit(path, **kwargs):
+                    if path.startswith(self.review):
+                        pages.append(path)
+                        if len(pages) == 5:
+                            comment.update(user=self.approval["user"], body=marked)
+                    return self.read(path, **kwargs)
+
+                with (
+                    self.subTest(verify=verify, edit="user" in initial),
+                    patch.object(policy, "api", edit),
+                    self.assertRaisesRegex(policy.Ineligible, "Review history changed"),
+                ):
+                    self.probe(verify=verify, inspect=not verify)
+                self.assertEqual(len(pages), 5)
+
     def test_deferred_same_second_requires_the_approving_commands_exact_receipt(self):
         self.provider_failure()
         self.log_bytes = terminal(
@@ -1469,6 +1532,34 @@ class ConsumerApprovalTest(unittest.TestCase):
                     if child.poll() is None:
                         child.kill()
                     child.wait()
+
+    def test_numbered_success_step_allows_only_one_exact_runner_finish_line(self):
+        self.provider_failure()
+        job = self.rescan_jobs["jobs"][1]
+        stamp = b"\n2026-12-15T00:04:31.1234567Z "
+        finish = stamp + b"##[debug]Finishing: Run ReviewSensei v6 review"
+        log = self.rescan_log
+        self.rescan_log = log + finish
+        self.assertEqual(self.probe(verify=True), "approved")
+        self.assertEqual(self.probe(), "eligible")
+        with self.assertRaises(policy.Ineligible):
+            policy.review_step_outcome(
+                self.attempt_archive(finish.lstrip() + b"\n" + log), job
+            )
+        for trailer in (
+            stamp + b"##[debug]Finishing: different step",
+            stamp + b"##[debug]Finishing: Run ReviewSensei v6 review extra",
+            finish + finish,
+            finish + stamp + b"trailing output",
+            stamp + b"trailing output" + finish,
+            finish.replace(b"00:04:31", b"00:06:00"),
+            finish + b"\n" + log,
+        ):
+            with (
+                self.subTest(trailer=trailer[:48]),
+                self.assertRaises(policy.Ineligible),
+            ):
+                policy.review_step_outcome(self.attempt_archive(log + trailer), job)
 
     def test_whole_job_log_cannot_authenticate_an_upload_boundary(self):
         self.provider_failure()

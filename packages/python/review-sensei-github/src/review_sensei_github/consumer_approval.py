@@ -361,6 +361,12 @@ class Rescan(NamedTuple):
     outcome: dict
 
 
+def marked_publication(review):
+    return review.get("state") == "COMMENTED" and bool(
+        EFFECT_TRAILER.search((review.get("body") or "").rstrip())
+    )
+
+
 class ReviewReads:
     """Share the request and time limits across all live approval reads."""
 
@@ -390,7 +396,14 @@ class ReviewReads:
     @staticmethod
     def page_identity(rows):
         return tuple(
-            (number(r["id"]), r.get("state"), r.get("commit_id"), r.get("submitted_at"))
+            (
+                number(r["id"]),
+                r.get("state"),
+                r.get("commit_id"),
+                r.get("submitted_at"),
+                actor(r["user"]) if r.get("user") else None,
+                marked_publication(r),
+            )
             for r in rows
         )
 
@@ -424,12 +437,11 @@ class ReviewReads:
             page += 1
 
 
-def current_check(target, ctx):
+def current_check(target, ctx, read):
     _, head, _ = target
-    checks = api(
+    checks = read(
         f"commits/{head}/check-runs?app_id={APP_ID}&check_name=ReviewSensei"
         "&filter=all&per_page=100",
-        repository=ctx.repository,
     )
     require(
         checks["total_count"] == len(checks["check_runs"]) == 1,
@@ -450,9 +462,23 @@ def current_check(target, ctx):
     return check.get("id")
 
 
-def current_approval(target, job, *, ctx, reads, final_snapshot=None):
+def confirm_live_target(target, ctx, check_id, read):
+    live = read(f"pulls/{target[0]}")
+    require(
+        live["state"] == "open"
+        and live["draft"] is False
+        and binding(live, ctx) == target,
+        "PR closed, draft or no longer at the original head and base.",
+    )
+    require(
+        current_check(target, ctx, read) == check_id,
+        "App check changed while reading native reviews.",
+    )
+
+
+def current_approval(target, job, *, ctx, reads, read, final_snapshot=None):
     pr, head, _ = target
-    check_id = current_check(target, ctx)
+    check_id = current_check(target, ctx, read)
     app_reviews = [
         r
         for r in reads.reviews(ctx.repository, pr)
@@ -476,9 +502,7 @@ def current_approval(target, job, *, ctx, reads, final_snapshot=None):
     # Ordinary comments carry no such publication marker.
     coincident = set()
     for review in app_reviews:
-        if review["state"] != "COMMENTED" or not EFFECT_TRAILER.search(
-            (review.get("body") or "").rstrip()
-        ):
+        if not marked_publication(review):
             continue
         published = timestamp(review["submitted_at"])
         require(published <= submitted, "App publication superseded this approval.")
@@ -503,25 +527,13 @@ def current_approval(target, job, *, ctx, reads, final_snapshot=None):
         expected_review_id, inventory = final_snapshot
         require(review_id == expected_review_id, "Another native approval is current.")
         # Bracket the first tail read with identical workflow listings.
-        # The second tail read follows all live checks in probe(), just
-        # before retrieving the approval by ID. Neither budget is reset.
-        read = discovery_reader(ctx)
+        # The last page gets its own closing checks in probe().
         for first in (True, False):
             _, latest_runs = pr_run_listing(ctx, pr, head, read)
             require(latest_runs == inventory, "Original PR history changed.")
             if first:
                 reads.confirm_tail(ctx.repository)
-    live = api(f"pulls/{pr}", repository=ctx.repository)
-    require(
-        live["state"] == "open"
-        and live["draft"] is False
-        and binding(live, ctx) == target,
-        "PR closed, draft or no longer at the original head and base.",
-    )
-    require(
-        current_check(target, ctx) == check_id,
-        "App check changed while reading native reviews.",
-    )
+    confirm_live_target(target, ctx, check_id, read)
     return Approval(
         review_id,
         submitted,
@@ -620,6 +632,7 @@ LOG_TIMEOUT = 30
 CHUNK_BYTES = 64 * 1024
 STAMP = re.compile(rb"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{1,9}Z) (.*)")
 EXIT = b"##[error]Process completed with exit code 1."
+FINISH = f"##[debug]Finishing: {REVIEW}".encode("ascii")
 
 
 def job_lines(stream):
@@ -761,7 +774,9 @@ def terminal_outcome(lines, job, *, step_scoped=False):
     raw = None
     ready = verified = None
     records = exits = 0
+    finished = False
     for line in lines.splitlines() if isinstance(lines, bytes) else lines:
+        require(not finished, "Output after the runner finish line.")
         match = STAMP.fullmatch(line)
         if not match:
             raw = ready = None
@@ -771,6 +786,12 @@ def terminal_outcome(lines, job, *, step_scoped=False):
             raw = ready = None
             continue
         payload = match[2]
+        # With step debugging enabled, StepsRunner emits this exact final
+        # line after a successful script. Never skip arbitrary debug text.
+        if success and payload == FINISH:
+            require(ready is not None, "Runner finish line without a terminal outcome.")
+            finished = True
+            continue
         if payload == EXIT:
             exits += 1
             require(
@@ -784,8 +805,7 @@ def terminal_outcome(lines, job, *, step_scoped=False):
             continue
         if exits:
             continue
-        # Require the closing brace at the end of the isolated review step
-        # or immediately before the failed job's original exit marker.
+        # Any other traffic invalidates a pending receipt.
         ready = None
         if payload == b"{":
             raw = bytearray(b"{")
@@ -1550,7 +1570,9 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
         # An ordinary human retry has already authenticated its selected run.
         confirm_original_pr_run(ctx, target, run_id, inspecting=False)
     reads = ReviewReads()
-    approval = current_approval(target, job, ctx=ctx, reads=reads)
+    approval = current_approval(
+        target, job, ctx=ctx, reads=reads, read=discovery_reader(ctx)
+    )
     approved = approval.review_id
     require(
         approval_id is None or number(approval_id) == approved,
@@ -1604,12 +1626,14 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
         inventory = confirm_original_pr_run(
             ctx, target, run_id, inspecting=retry is None
         )
+        closing_read = discovery_reader(ctx)
         require(
             current_approval(
                 target,
                 job,
                 ctx=ctx,
                 reads=reads,
+                read=closing_read,
                 final_snapshot=(approved, inventory) if final else None,
             )
             == approval,
@@ -1618,16 +1642,20 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
     if retry is None:
         # Listing history and reading reviews can take several pages. Check
         # the live run itself, not its immutable first-attempt record.
-        selected = api(f"actions/runs/{run_id}", repository=slug)
+        selected = closing_read(f"actions/runs/{run_id}")
         require(
             selected["id"] == run_id and run_binding(selected, ctx=ctx) == target,
             "Selected workflow changed during inspection.",
         )
         require_failed_first_attempt(selected)
-    # A later verdict need not dismiss an earlier approval. End both
-    # paths with adjacent checks for supersession and dismissal, after
-    # the PR, App check and any selected workflow run have been reread.
+    # The final page is the observation point. Confirm the workflow
+    # inventory and live gates on both sides of it. These separate REST
+    # resources have no shared transaction. Reuse the deadline and never
+    # wait for a mismatch to become eligible.
     reads.confirm_tail(ctx.repository)
+    _, final_runs = pr_run_listing(ctx, pr, head, closing_read)
+    require(final_runs == inventory, "Original PR history changed.")
+    confirm_live_target(target, ctx, approval.check_id, closing_read)
     native = reads.read(ctx.repository, f"pulls/{pr}/reviews/{approved}")
     require(
         number(native["id"]) == approved
