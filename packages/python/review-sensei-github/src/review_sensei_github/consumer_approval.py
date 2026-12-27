@@ -635,17 +635,32 @@ def completed_rescan(ctx, target, job, original, approval):
     require(
         data["total_count"] == len(data["workflow_runs"]), "Incomplete rescan history."
     )
-    matches = [
-        run
-        for run in data["workflow_runs"]
-        if run["event"] in RESCAN_EVENTS
-        and failed_at
-        < timestamp(run["created_at"])
-        <= approved_at
-        <= timestamp(run["updated_at"])
-    ]
+    matches = []
+    for candidate in data["workflow_runs"]:
+        if candidate["event"] not in RESCAN_EVENTS:
+            continue
+        created = timestamp(candidate["created_at"])
+        updated = timestamp(candidate["updated_at"])
+        if not failed_at < created <= approved_at <= updated:
+            continue
+        # Workflow cleanup can overlap another run's approval. Narrow the
+        # candidates by the actual review step before reading any rescan log.
+        candidate_id = number(candidate["id"])
+        jobs = api(
+            f"actions/runs/{candidate_id}/attempts/1/jobs?per_page=100",
+            repository=ctx.repository,
+        )
+        review = review_job(candidate_id, base, jobs, success=True)
+        step = next(s for s in review["steps"] if s["name"] == REVIEW)
+        started = timestamp(step["started_at"])
+        completed = timestamp(step["completed_at"])
+        require(
+            created <= started <= completed <= updated, "Invalid rescan step interval."
+        )
+        if started <= approved_at <= completed:
+            matches.append((candidate, review, step))
     require(len(matches) == 1, "No unique successful rescan for this approval.")
-    listed = matches[0]
+    listed, rescan, step = matches[0]
     run_id = number(listed["id"])
     run = api(f"actions/runs/{run_id}", repository=ctx.repository)
     require(
@@ -663,11 +678,6 @@ def completed_rescan(ctx, target, job, original, approval):
         "Rescan workflow or revision changed.",
     )
     confirm_workflow(run, head, base, ctx=ctx)
-    jobs = api(
-        f"actions/runs/{run_id}/attempts/1/jobs?per_page=100", repository=ctx.repository
-    )
-    rescan = review_job(run_id, base, jobs, success=True)
-    step = next(s for s in rescan["steps"] if s["name"] == REVIEW)
     result = read_job_outcome(ctx.repository, rescan)
     expected = rescan_binding(ctx, target, job, run_id, run["event"])
     require(

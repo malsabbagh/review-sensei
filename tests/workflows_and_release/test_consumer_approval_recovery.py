@@ -271,6 +271,8 @@ class ConsumerApprovalTest(unittest.TestCase):
             return self.rescans
         if path == "actions/runs/41/attempts/1/jobs?per_page=100":
             return self.rescan_jobs
+        if path == "actions/runs/45/attempts/1/jobs?per_page=100":
+            return self.other_jobs
         if path == "actions/runs/41":
             return self.rescan
         return {
@@ -393,6 +395,9 @@ class ConsumerApprovalTest(unittest.TestCase):
             completed_at=self.rescan["updated_at"],
             conclusion="success",
         )
+        self.other_jobs = deepcopy(self.rescan_jobs)
+        for job in self.other_jobs["jobs"]:
+            job.update(id=job["id"] + 10, run_id=45)
         self.rescan_outcome = dict(
             self.outcome,
             coordinator_state="IDLE",
@@ -424,6 +429,31 @@ class ConsumerApprovalTest(unittest.TestCase):
                 self.rescan_outcome, sort_keys=True, indent=2
             ).splitlines()
         )
+
+    def test_overlapping_cleanup_does_not_compete_with_the_approving_review(self):
+        self.provider_failure()
+        self.rescans = {
+            "total_count": 2,
+            "workflow_runs": [dict(self.rescan, id=45), self.rescan],
+        }
+        # Both workflows finish at 00:05. Only run 41 is still reviewing
+        # when the App approves at 00:04.
+        step = self.other_jobs["jobs"][1]["steps"][6]
+        step["completed_at"] = "2026-12-15T00:03:59Z"
+        evidence = json.loads(self.probe(inspect=True))
+        self.assertEqual((evidence["mode"], evidence["rescan_run"]), ("eligible", 41))
+        self.assertEqual(self.probe(verify=True), "approved")
+        self.assertEqual(
+            [call.args[1]["run_id"] for call in self.log.call_args_list],
+            [21, 41, 21, 41],
+        )
+        # A second review covering the approval instant still blocks both paths.
+        step["completed_at"] = self.approval["submitted_at"]
+        for verify in (False, True):
+            with self.assertRaisesRegex(
+                policy.Ineligible, "No unique successful rescan"
+            ):
+                self.probe(verify=verify)
 
     def test_provider_failure_uses_only_fresh_completed_rescan_on_retry(self):
         self.provider_failure()
