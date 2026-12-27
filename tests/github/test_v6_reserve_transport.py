@@ -318,38 +318,28 @@ class ReserveTransportTests(unittest.TestCase):
                     self.assertGreater(usage.output_reserved, 0)
 
     def test_transient_rejection_costs_one_call_and_retry_uses_reserve(self):
-        for status in (429, 503):
-            with self.subTest(status=status):
-                result, usage = self._run([status, 200], reserve=1)
+        for gateway in (False, True):
+            with self.subTest(gateway=gateway):
+                result, usage = self._run([429, 200], reserve=1, gateway=gateway)
                 self.assertEqual(result.status, "completed", result.diagnostic)
                 self.assertEqual(usage.transport_retries, 1)
                 self.assertEqual(usage.output_reserved, 0)
 
-    def test_gateway_failure_retains_output_even_with_retry_capacity(self):
-        for status in (502, 504):
-            with self.subTest(status=status):
-                result, usage = self._run([status], reserve=1)
-                self.assertEqual(result.status, "hold")
-                self.assertGreater(usage.output_reserved, 0)
-                self.assertEqual(usage.transport_retries, 0)
-
-    def test_custom_gateway_5xx_never_retries_an_uncertain_generation(self):
-        for status in (500, 501, 502, 503, 504, 599):
-            with self.subTest(status=status):
-                result, usage = self._run([status], reserve=1, gateway=True)
-                self.assertEqual(result.status, "hold")
-                self.assertGreater(usage.output_reserved, 0)
-                self.assertEqual(usage.transport_retries, 0)
-        result, usage = self._run([429, 200], reserve=1, gateway=True)
-        self.assertEqual(result.status, "completed", result.diagnostic)
-        self.assertEqual(usage.transport_retries, 1)
-        self.assertEqual(usage.output_reserved, 0)
+    def test_hosted_5xx_never_retries_an_uncertain_generation(self):
+        for gateway in (False, True):
+            for status in (500, 501, 502, 503, 504, 599):
+                with self.subTest(status=status, gateway=gateway):
+                    result, usage = self._run([status], reserve=1, gateway=gateway)
+                    self.assertEqual(result.status, "hold")
+                    self.assertEqual(usage.metered_calls, 1)
+                    self.assertGreater(usage.output_reserved, 0)
+                    self.assertEqual(usage.transport_retries, 0)
 
     def test_call_limit_retry_limit_and_deadline_are_independent(self):
         for statuses, reserve, delay, reason, retries in (
             ([429], 0, 0, "provider_call_limit", 0),
             ([429, 429], 1, 0, "provider_call_limit", 1),
-            ([503, 503, 503], 32, 0, "transport_retry_exhausted", 2),
+            ([429, 429, 429], 32, 0, "transport_retry_exhausted", 2),
             ([429], 32, 300, "deadline_exceeded", 0),
             ([400], 32, 0, "provider_failed", 0),
         ):

@@ -602,14 +602,16 @@ class OpenAICompatibleProvider:
             # not open the error body or log HTTP reason text or headers.
             evidence.status = http_status(exc.code)
             status = evidence.status or 0
-            # A gateway may have forwarded the request and lost the upstream
-            # answer. Neither refund output nor send a second request.
-            gateway_uncertain = status in (502, 504) or (
-                500 <= status < 600
-                and not supports_first_party_chat_endpoint(self.base_url)
+            # Even a first-party server can fail after generation. Preserve
+            # the historical retry policy only for local compatibility mode.
+            uncertain = 500 <= status < 600 and (
+                self._require_completion_metadata
+                or self.name == "openai"
+                or status in (502, 504)
+                or not supports_first_party_chat_endpoint(self.base_url)
             )
-            rejected = not opened and status >= 300 and not gateway_uncertain
-            if gateway_uncertain:
+            rejected = not opened and status >= 300 and not uncertain
+            if uncertain:
                 evidence.category = "gateway_uncertain"
             else:
                 evidence.category = "http_rejected" if rejected else "response_read"

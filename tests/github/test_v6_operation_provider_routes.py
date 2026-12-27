@@ -257,6 +257,9 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
         def large_completion(reply):
             reply["usage"].update(completion_tokens=20000, total_tokens=20020)
 
+        def details(**counts):
+            return lambda r: r["usage"].update(completion_tokens_details=counts)
+
         default_cap = ProviderSettings(name=route.backend).wire_output_tokens
         for case, edit in (
             ("complete", None),
@@ -299,12 +302,24 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
             ("bool usage", lambda r: r["usage"].update(prompt_tokens=True)),
             ("too large", lambda r: r["usage"].update(total_tokens=2**64)),
             ("inconsistent", lambda r: r["usage"].update(total_tokens=29)),
+            ("one visible token", details(reasoning_tokens=7)),
             (
-                "one visible token",
-                lambda r: r["usage"].update(
-                    completion_tokens_details={"reasoning_tokens": 7}
+                "one accepted text token",
+                details(
+                    reasoning_tokens=6,
+                    rejected_prediction_tokens=1,
+                    text_tokens=1,
+                    accepted_prediction_tokens=1,
                 ),
             ),
+            ("only hidden", details(reasoning_tokens=7, rejected_prediction_tokens=1)),
+            ("only rejected", details(rejected_prediction_tokens=8)),
+            ("negative rejected", details(rejected_prediction_tokens=-1)),
+            ("boolean rejected", details(rejected_prediction_tokens=True)),
+            ("only audio", details(audio_tokens=8)),
+            ("zero text", details(text_tokens=0)),
+            ("too much text", details(text_tokens=2, reasoning_tokens=7)),
+            ("too many accepted", details(text_tokens=1, accepted_prediction_tokens=2)),
             (
                 "all reasoning",
                 lambda r: r["usage"].update(
@@ -370,6 +385,7 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                     "higher cap",
                     "provider default",
                     "one visible token",
+                    "one accepted text token",
                 }:
                     self.assertEqual(rc, 0, outcome)
                     self.assertEqual(states, ["COMMENTED", "APPROVED"])

@@ -204,8 +204,8 @@ class ChatCompletionEvidenceTest(unittest.TestCase):
             with self.subTest(category=category):
                 self.assertEqual(self.failure(reply)["category"], category)
 
-    def test_gateway_errors_keep_the_full_output_reservation(self):
-        for code in (502, 504):
+    def test_first_party_server_errors_keep_the_full_output_reservation(self):
+        for code in (500, 502, 503, 504, 599):
             with self.subTest(code=code):
                 body = Mock()
                 body.read.side_effect = AssertionError("unexpected error body read")

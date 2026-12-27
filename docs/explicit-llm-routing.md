@@ -171,7 +171,7 @@ callers under operator control. Managed migration and approval recovery that
 require canonical caller bytes cannot attest a customized caller.
 
 `host-plan` and the workflow reject other gateway credential names before
-checking key availability. If a custom gateway returns any HTTP 5xx status,
+checking key availability. If either hosted Chat endpoint returns HTTP 5xx,
 the request may already have reached the model. ReviewSensei retains the
 output reservation and does not retry that request automatically.
 
@@ -179,8 +179,9 @@ Both hosted Chat selectors require HTTP 200, a complete body, an explicit
 `assistant` message, `finish_reason: stop`, a model matching the requested identifier
 exactly, and integer `prompt_tokens`, `completion_tokens` and `total_tokens`
 that add up. Generated text requires a positive completion count within the
-request's output limit. If the provider reports reasoning usage, at least
-one completion token must remain for the text. The HTTP response must have
+request's output limit. At least one completion token must remain for text
+after deducting reported reasoning, rejected prediction and audio tokens.
+Accepted prediction tokens count toward the text. The HTTP response must have
 one exact `Content-Length` or a complete chunked transfer, including the
 empty line after the trailers. The reader validates hexadecimal sizes and
 each chunk delimiter before accepting the response. It allows up to 64 KiB

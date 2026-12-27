@@ -35,6 +35,25 @@ def _counter(value: object) -> int | None:
     )
 
 
+def _has_text_budget(details: dict[str, Any], completion: int) -> bool:
+    # Rejected predictions are billed, but never appear in the assistant text.
+    remaining = completion
+    for key in ("reasoning_tokens", "rejected_prediction_tokens", "audio_tokens"):
+        count = _counter(details.get(key, 0))
+        if count is None:
+            return False
+        remaining -= count
+    # Accepted predictions already contribute to the returned text.
+    text = _counter(details.get("text_tokens", remaining))
+    accepted = _counter(details.get("accepted_prediction_tokens", 0))
+    return (
+        text is not None
+        and 0 < text <= remaining
+        and accepted is not None
+        and accepted <= text
+    )
+
+
 def http_status(value: object) -> int | None:
     return int(value) if isinstance(value, int) and 100 <= value <= 599 else None
 
@@ -126,11 +145,7 @@ class ChatEvidence:
             or (details is not None and not isinstance(details, dict))
             or (
                 isinstance(details, dict)
-                and "reasoning_tokens" in details
-                and (
-                    self.reasoning_tokens is None
-                    or self.reasoning_tokens >= usage.completion_tokens
-                )
+                and not _has_text_budget(details, usage.completion_tokens)
             )
             or (
                 self.output_limit is not None

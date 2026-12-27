@@ -55,14 +55,14 @@ Reject explicit incomplete, filtered, refused or ambiguous Chat generations
 before interpreting findings. Both hosted Chat selectors require HTTP 200,
 a complete HTTP body, an assistant message, an explicit normal stop, an
 exact match to the requested model and bounded integer usage. Totals must
-agree and the completion must leave at least one non-reasoning token for
-text within the transmitted limit, if specified. This can withhold
+agree and the completion must leave at least one token for text after
+accounting for reasoning, rejected predictions and audio. Completions
+must stay within the transmitted limit, if specified. This can withhold
 approvals on aliases that return a different model identifier.
 Hosted text reviews reject malformed refusal and tool-call fields even
 when the response would otherwise contain no findings. Local compatibility
-mode still permits omitted metadata. Retain uncertain output reservations,
-including any HTTP 5xx from a custom gateway and HTTP 502 or 504 from the
-first-party service after a possible submission.
+mode still permits omitted metadata. Retain uncertain output reservations
+on any HTTP 5xx from either hosted Chat endpoint after a possible submission.
 Emit only fixed categories, known protocol values and bounded counters.
 
 ## Scope
