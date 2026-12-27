@@ -516,6 +516,70 @@ class ConsumerApprovalTest(unittest.TestCase):
                     self.probe(verify=verify, inspect=not verify)
                 self.assertIsNot(self.runs, initial)
 
+    def test_inspection_cannot_advertise_a_retry_that_has_already_started(self):
+        self.provider_failure()
+        initial = self.runs
+        for change in (
+            dict(run_attempt=2, status="in_progress", conclusion=None),
+            dict(run_attempt=2),
+            dict(run_attempt=True),
+            dict(status="in_progress"),
+            dict(conclusion="cancelled"),
+        ):
+            self.runs = initial
+
+            def during_read(repo, job, change=change):
+                record = self.recorded_outcome(repo, job)
+                if job["run_id"] == 41:
+                    # The original first-attempt record is immutable. Only the
+                    # list of current runs reflects the retry of that same ID.
+                    self.runs = {
+                        "total_count": 1,
+                        "workflow_runs": [dict(self.original, **change)],
+                    }
+                return record
+
+            with (
+                self.subTest(change=change),
+                patch.object(policy, "read_job_outcome", during_read),
+                self.assertRaises(policy.Ineligible),
+            ):
+                self.probe(inspect=True)
+            self.assertIsNot(self.runs, initial)
+
+        # Attempt two itself is expected to be active during verification.
+        self.runs = {
+            "total_count": 1,
+            "workflow_runs": [
+                dict(
+                    self.original, run_attempt=2, status="in_progress", conclusion=None
+                )
+            ],
+        }
+        self.assertEqual(self.probe(verify=True), "approved")
+
+    def test_deferred_inspection_rechecks_the_attempt_after_the_original_log(self):
+        def during_read(repo, job):
+            record = self.recorded_outcome(repo, job)
+            self.runs = {
+                "total_count": 1,
+                "workflow_runs": [
+                    dict(
+                        self.original,
+                        run_attempt=2,
+                        status="in_progress",
+                        conclusion=None,
+                    )
+                ],
+            }
+            return record
+
+        with (
+            patch.object(policy, "read_job_outcome", during_read),
+            self.assertRaisesRegex(policy.Ineligible, "No failed first attempt"),
+        ):
+            self.probe(inspect=True)
+
     def test_stacked_target_is_ineligible_before_searching_commands(self):
         self.provider_failure()
         # Downstream approval-only recovery requires the default branch even

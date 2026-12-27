@@ -752,6 +752,8 @@ own Actions job is not replayed. A missing PR base holds before review.
   The matching rescan still needs the exact PR head, original base,
   failed run and job. After reading the archives, the inspector and retry
   recheck the App evidence and confirm the original run remains unique.
+  The inspector also confirms the run still reports a failed first
+  attempt. It cannot recommend a retry that has already started.
   Each terminal diagnostic must fit in 16 KiB. Too many candidates or
   missing, oversized or ambiguous records stop recovery.
   No log content is saved, printed or sent to a provider.

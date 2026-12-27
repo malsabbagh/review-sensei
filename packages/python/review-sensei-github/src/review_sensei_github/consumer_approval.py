@@ -200,13 +200,27 @@ def unique_pr_run(ctx, pr, head):
     return active[0]
 
 
-def confirm_original_pr_run(ctx, target, run_id):
+def require_failed_first_attempt(run):
+    require(
+        run["status"] == "completed"
+        and run["conclusion"] == "failure"
+        and type(run["run_attempt"]) is int
+        and run["run_attempt"] == 1,
+        "No failed first attempt to reconcile.",
+    )
+
+
+def confirm_original_pr_run(ctx, target, run_id, *, inspecting):
     pr, head, _ = target
     found = unique_pr_run(ctx, pr, head)
     require(
         found["id"] == run_id and run_binding(found, ctx=ctx) == target,
         "Original PR history changed.",
     )
+    # Inspection can advertise one retry. Attempt two is already in progress
+    # and authenticates its own attempt and actor independently.
+    if inspecting:
+        require_failed_first_attempt(found)
 
 
 def first_attempt_jobs(run_id, head, data):
@@ -1045,12 +1059,7 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
     else:
         found = unique_pr_run(ctx, pr, head)
         target = run_binding(found, ctx=ctx)
-        require(
-            found["status"] == "completed"
-            and found["conclusion"] == "failure"
-            and found["run_attempt"] == 1,
-            "No failed first attempt to reconcile.",
-        )
+        require_failed_first_attempt(found)
         run_id = number(found["id"])
     original = api(f"actions/runs/{run_id}/attempts/1", repository=slug)
     require(
@@ -1149,7 +1158,7 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
         )
         # Only an approval-only retry depends on the complete PR history.
         # An ordinary human retry has already authenticated its selected run.
-        confirm_original_pr_run(ctx, target, run_id)
+        confirm_original_pr_run(ctx, target, run_id, inspecting=False)
     approval = current_approval(target, job, ctx=ctx)
     approved = approval.review_id
     require(
@@ -1182,9 +1191,9 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
             current_approval(target, job, ctx=ctx) == approval,
             "App evidence changed during rescan verification.",
         )
-        # A competing run can appear during the archive reads before it has
-        # updated the App check or posted a native review.
-        confirm_original_pr_run(ctx, target, run_id)
+    # A competing run or a retry of the same run can appear during log
+    # downloads before the App check or native review has changed.
+    confirm_original_pr_run(ctx, target, run_id, inspecting=retry is None)
     return {
         **extra,
         "mode": "approved" if retry else "eligible",
