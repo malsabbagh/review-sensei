@@ -112,17 +112,18 @@ class ProviderConformanceTests(unittest.TestCase):
                 if factory is _ollama:
                     self.assertNotIn("options", calls[-1][0])
                 else:
-                    provider.complete(
-                        ProviderRequest(prompt="review", max_output_tokens=16384)
+                    field = (
+                        "max_completion_tokens" if factory is _openai else "max_tokens"
                     )
-                    self.assertEqual(
-                        calls[-1][0][
-                            "max_completion_tokens"
-                            if factory is _openai
-                            else "max_tokens"
-                        ],
-                        provider.max_output_tokens,
-                    )
+                    self.assertEqual(provider.max_output_tokens, 32768)
+                    self.assertEqual(calls[-1][0][field], 32768)
+                    for requested, expected in ((16384, 16384), (65536, 32768)):
+                        provider.complete(
+                            ProviderRequest(
+                                prompt="review", max_output_tokens=requested
+                            )
+                        )
+                        self.assertEqual(calls[-1][0][field], expected)
 
     def test_pure_encoding_matches_post_body_for_primary_routes(self):
         for name, factory, flags in (

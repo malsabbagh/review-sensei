@@ -474,9 +474,10 @@ The following adapter examples require explicit model selection.
 | `openrouter` | `deepseek/deepseek-v4.1-flash` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` required; 120 s; default upstream `morph` |
 | `openai-compatible` | `gpt-4o-mini` | `https://api.openai.com/v1` | `OPENAI_API_KEY` required; canonical backend timeout 900 s (raw adapter default 120 s) |
 
-Adapter output-token caps and byte admission are separate. Ollama's raw adapter
-omits the token field by default. OpenAI-compatible, Gemini and OpenRouter
-retain a 2,048-token compatibility allowance unless explicitly overridden. Named profiles can supply different caps (`local-private`: 4,096,
+Adapter output-token caps and byte admission are separate. Ordinary
+OpenAI-compatible, Gemini and OpenRouter requests default to 32,768
+output tokens. Ordinary Ollama requests omit the field by default.
+Explicitly selected profiles supply their own caps (`local-private`: 4,096,
 `fast-triage`: 2,048, `deep-verification`: 8,192, `openrouter-sonnet`: 4,096,
 `openrouter-gpt`: 2,048). Use a positive exact integer for a wire ceiling or
 `provider_default` where supported. Model capacity and confirmed verification

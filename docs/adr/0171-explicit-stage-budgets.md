@@ -20,10 +20,14 @@ strand eligible work while the enclosing review still had capacity.
 Resolve the operational fields independently for each admitted generation
 stage. Use the [routing precedence](../explicit-llm-routing.md#operational-allowances)
 for each field. Report the source, requested value and effective bound.
-An explicit integer selects a wire ceiling. On a supporting adapter,
-`provider_default` omits the field. The packaged compatibility policy preserves
-existing spend when an operator has made neither choice. Immutable profiles
-keep their own limits. Require the existing provider and model selection.
+Use the versioned generation policy for a temporary 32,768-token default
+on ordinary OpenAI-compatible, Gemini and OpenRouter routes. Keep Ollama's
+ordinary output field unset. An explicit integer overrides the default.
+On supporting adapters, `provider_default` omits the wire field even when
+a parent supplies a numeric limit. Verification and evidence follow-ups use
+the same route policy. A required numeric limit must be present before
+dispatch. Immutable profiles keep their own limits. Require the
+existing provider and model selection.
 
 Keep context reservation, response bytes, stage calls and retries, aggregate
 calls, deadline and delivery limits separate. Only a qualified provider contract
@@ -48,15 +52,18 @@ rules, publishing, the signed channel and secrets remain outside this change.
 ## Consequences
 
 Operators can choose an allowance above the old application ceiling. The
-selected model and endpoint can still reject it. Omitting a wire field may
-increase cost and requires an explicit choice on previously bounded routes.
+selected model and endpoint can still reject it. A larger generation
+allowance may increase cost. Operators who want the previous ceiling can set
+`max_output_tokens: 2048` before upgrading.
 No retry can raise the requested allowance automatically. Reuse fails closed
 when the bound request or its policy changes. Existing metered work must
 retain its original counters and deadline.
 
 ## Alternatives considered
 
-A larger global default would change costs for unrelated reviews. A table of
+Omitting the field for every adapter would leave the maximum spend up to
+each provider. A hidden ceiling in the adapter would prevent operators
+from seeing or overriding the selected allowance. A table of
 model sizes would require the application to guess the capacity of gateways
 and private deployments. Equal stage shares would still strand capacity.
 Discarding evidence would make coverage unverifiable.

@@ -40,7 +40,7 @@ from ..models import (
 )
 from ..request_packing import EncodedRequest, consume_transport, primary_adapter
 from ..stage_limits import (
-    COMPATIBILITY_OUTPUT_TOKENS,
+    GENERATION_POLICY,
     StageLimits,
     output_limit,
     valid_tokens,
@@ -202,7 +202,7 @@ class OpenRouterProvider:
         api_key: str,
         routing_policy: OpenRouterRoutingPolicy,
         timeout_seconds: float = 120,
-        max_output_tokens: int | None = COMPATIBILITY_OUTPUT_TOKENS,
+        max_output_tokens: int | None = GENERATION_POLICY.output_default(name),
         stage_limits: StageLimits = StageLimits(),
         allow_model_override: bool = True,
         app_referer: str = DEFAULT_APP_REFERER,

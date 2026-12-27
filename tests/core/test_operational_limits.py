@@ -44,18 +44,30 @@ def test_wire_allowance_and_explicit_provider_default(name, model, key):
     registry = default_registry()
     adapter = registry.create(replace(settings, max_output_tokens=32768))
     request = ProviderRequest("synthetic request", max_response_bytes=100)
+    kwargs = (
+        {"routing_policy": settings.openrouter_policy} if name == "openrouter" else {}
+    )
+    direct = type(adapter)(model=model, api_key=settings.api_key, **kwargs)
+    ordinary = direct.encode_request(request)
+    default = None if name == "ollama" else 32768
+    assert ordinary.output_tokens == default
+    assert (key in json.dumps(json.loads(ordinary.body))) == (default is not None)
     for requested, expected in ((None, 32768), (20000, 20000), (46000, 32768)):
         encoded = adapter.encode_request(replace(request, max_output_tokens=requested))
         payload = json.loads(encoded.body)
         fields = payload.get("generationConfig", payload.get("options", payload))
         assert encoded.output_tokens == fields[key] == expected
-    native = registry.create(
-        settings.with_limits(StageLimits(max_output_tokens="provider_default"))
-    )
-    encoded = native.encode_request(request)
-    assert encoded.output_tokens is None
-    assert key not in json.dumps(json.loads(encoded.body))
-    assert request.max_response_bytes == 100
+    for base, expected in (
+        (settings, default),
+        (settings.with_limits(StageLimits(max_output_tokens="provider_default")), None),
+    ):
+        native = registry.create(base)
+        encoded = native.encode_request(request)
+        assert encoded.output_tokens == expected
+        assert (key in json.dumps(json.loads(encoded.body))) == (expected is not None)
+        bounded = native.encode_request(replace(request, max_output_tokens=8192))
+        assert bounded.output_tokens == 8192
+        assert request.max_response_bytes == 100
 
 
 @pytest.mark.parametrize("bad", [True, 0, -1, 2.5, 2**53])
@@ -119,8 +131,11 @@ def test_omitted_and_invalid_overrides_do_not_turn_into_free_calls(
     monkeypatch.chdir(tmp_path)
     env = {"SENSEI_PROVIDER": "openai-compatible", "SENSEI_MODEL": "synthetic"}
     route = resolve_inference(environ=env)
-    assert route.limits.max_output_tokens == 2048
-    assert "compatibility" in route.limits.source("max_output_tokens")
+    assert route.limits.max_output_tokens == 32768
+    assert (
+        route.limits.source("max_output_tokens")
+        == "packaged generation_policy.default_output_tokens"
+    )
     for key, value in (
         ("MAX_RETRIES", "-1"),
         ("MAX_CALLS", "0"),
@@ -129,6 +144,28 @@ def test_omitted_and_invalid_overrides_do_not_turn_into_free_calls(
     ):
         with pytest.raises(ConfigurationError, match="llm_route_invalid_config"):
             resolve_inference(environ={**env, "SENSEI_" + key: value})
+
+
+def test_required_output_field_needs_an_explicit_integer(monkeypatch, tmp_path):
+    from review_sensei import llm_routing
+
+    monkeypatch.chdir(tmp_path)
+    policy = llm_routing.GENERATION_POLICY
+    monkeypatch.setattr(
+        llm_routing,
+        "GENERATION_POLICY",
+        replace(
+            policy,
+            optional_output_field=policy.optional_output_field - {"openai-compatible"},
+            bounded_by_default=policy.bounded_by_default - {"openai-compatible"},
+        ),
+    )
+    env = {"SENSEI_PROVIDER": "openai-compatible", "SENSEI_MODEL": "synthetic"}
+    for override in ({}, {"SENSEI_MAX_OUTPUT_TOKENS": "provider_default"}):
+        with pytest.raises(ConfigurationError, match="llm_route_incompatible"):
+            resolve_inference(environ={**env, **override})
+    capped = resolve_inference(environ={**env, "SENSEI_MAX_OUTPUT_TOKENS": "32768"})
+    assert capped.limits.wire_output_tokens == 32768
 
 
 def test_platform_timeout_at_invocation_and_native_policy_limits_are_distinct(
@@ -256,8 +293,12 @@ def test_shared_allowance_is_independent_for_registered_stages_on_the_same_route
     assert mapping["first"].model == mapping["second"].model == primary.model
 
 
+@pytest.mark.parametrize(
+    "allowance,expected",
+    [(None, 32768), ("provider_default", None), (2048, 2048), (33000, 33000)],
+)
 def test_cli_stage_budget_only_override_freezes_exact_wire_and_effective_preview(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, allowance, expected
 ):
     from functools import partial
     from io import BytesIO
@@ -285,16 +326,19 @@ def test_cli_stage_budget_only_override_freezes_exact_wire_and_effective_preview
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic")
     monkeypatch.setenv("SENSEI_PROVIDER", "openai-compatible")
     monkeypatch.setenv("SENSEI_MODEL", "synthetic")
-    monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_API_CHECK_MAX_OUTPUT_TOKENS", "33000")
+    if allowance is not None:
+        monkeypatch.setenv(
+            "SENSEI_REVIEW_PRIMARY_API_CHECK_MAX_OUTPUT_TOKENS", str(allowance)
+        )
     monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_API_CHECK_MAX_CALLS", "32")
     monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_API_CHECK_TIMEOUT_SECONDS", "13")
     argv = ["--stages-dir", str(stages)]
     assert cli.main(["config", "show", "--explain", *argv]) == 0
     preview = capsys.readouterr().out.split('discovery "Inspect":')[1]
-    assert (
-        "wire_output_tokens: 33000" in preview and "effective_max_calls: 8" in preview
-    )
-    assert "SENSEI_REVIEW_PRIMARY_API_CHECK_MAX_OUTPUT_TOKENS" in preview
+    assert f"wire_output_tokens: {expected or 'omitted'}" in preview
+    assert "effective_max_calls: 8" in preview
+    if allowance is not None:
+        assert "SENSEI_REVIEW_PRIMARY_API_CHECK_MAX_OUTPUT_TOKENS" in preview
     calls = []
 
     def offline(request, timeout, context):
@@ -322,7 +366,10 @@ def test_cli_stage_budget_only_override_freezes_exact_wire_and_effective_preview
         capsys.readouterr().err
     )
     [(wire, timeout)] = calls
-    assert wire["model"] == "synthetic" and wire["max_completion_tokens"] == 33000
+    assert wire["model"] == "synthetic"
+    assert "max_tokens" not in wire
+    assert ("max_completion_tokens" in wire) == (expected is not None)
+    assert wire.get("max_completion_tokens") == expected
     assert timeout == 13
 
 

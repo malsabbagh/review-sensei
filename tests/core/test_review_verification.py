@@ -91,6 +91,7 @@ class _OfflineHTTP:
             model=self.model,
             allow_model_override=False,
             require_completion_metadata=True,
+            max_output_tokens=1024,
             opener=self.open,
         )
 
@@ -129,6 +130,37 @@ class SharedVerificationTests(unittest.TestCase):
             model=provider.model,
             limits=DEFAULT_REVIEW_LIMITS,
         )
+
+    def test_verification_and_followup_do_not_invent_an_output_allowance(self):
+        from review_sensei.review_decision import verification_request
+
+        for allowance in (None, 2048, 32768):
+            provider = OllamaProvider(model="verify-model", max_output_tokens=allowance)
+            [batch] = self._plan(_packets(), _work(), provider)
+            followup = verification_request(
+                "synthetic",
+                model=provider.model,
+                provider=provider,
+                prompt_cap=262144,
+                max_response_bytes=8192,
+            )
+            explicitly_bounded = verification_request(
+                "synthetic",
+                model=provider.model,
+                provider=provider,
+                prompt_cap=262144,
+                max_response_bytes=8192,
+                output_tokens=4096,
+            )
+            self.assertEqual(
+                explicitly_bounded.max_output_tokens, min(allowance or 4096, 4096)
+            )
+            for request in (batch.request, followup):
+                self.assertEqual(request.max_output_tokens, allowance)
+                payload = json.loads(provider.encode_request(request).body)
+                options = payload.get("options", {})
+                self.assertEqual("num_predict" in options, allowance is not None)
+                self.assertEqual(options.get("num_predict"), allowance)
 
     def test_serialize_admit_dispatch_and_charge_one_lossless_exact_body(self):
         packets = _packets()
@@ -439,6 +471,7 @@ class SharedVerificationTests(unittest.TestCase):
             model="verify-model",
             allow_model_override=False,
             require_completion_metadata=True,
+            max_output_tokens=1024,
             opener=open_truncated,
         )
         [item] = self._plan(pkt, _work(), prov_trunc)
@@ -457,6 +490,7 @@ class SharedVerificationTests(unittest.TestCase):
             model="verify-model",
             allow_model_override=False,
             require_completion_metadata=True,
+            max_output_tokens=1024,
             opener=open_rejected,
         )
         [item_rej] = self._plan(pkt, _work(), prov_rej)

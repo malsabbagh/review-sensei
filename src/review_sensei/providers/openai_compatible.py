@@ -32,7 +32,7 @@ from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
 from ..models import ProviderRequest, ProviderResponse
 from ..request_packing import EncodedRequest, consume_transport, primary_adapter
 from ..stage_limits import (
-    COMPATIBILITY_OUTPUT_TOKENS,
+    GENERATION_POLICY,
     StageLimits,
     output_limit,
     valid_tokens,
@@ -152,7 +152,7 @@ class OpenAICompatibleProvider:
         model: str,
         api_key: str | None = None,
         timeout_seconds: float = 120,
-        max_output_tokens: int | None = COMPATIBILITY_OUTPUT_TOKENS,
+        max_output_tokens: int | None = GENERATION_POLICY.output_default(name),
         stage_limits: StageLimits = StageLimits(),
         reasoning_effort: str | None = None,
         allow_model_override: bool = True,

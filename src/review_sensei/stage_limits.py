@@ -10,10 +10,7 @@ from .errors import ReviewInputError
 from .llm_capability_data import packaged_generation_policy
 from .validation import TOTAL_WORK_MAX_PROVIDER_CALLS_CEILING
 
-# Existing operators must opt in to a changed generation allowance. This
-# compatibility policy is neither model capacity nor a context estimate.
 GENERATION_POLICY = packaged_generation_policy()
-COMPATIBILITY_OUTPUT_TOKENS = GENERATION_POLICY.compatibility_output_tokens
 TIMEOUT_SECONDS_CEILING = 3_600.0
 MAX_STAGE_RETRIES = 2
 MAX_EXACT_INTEGER = (1 << 53) - 1
@@ -53,12 +50,6 @@ def output_limit(configured: int | None, requested: int | None) -> int | None:
     if configured is None:
         return requested
     return configured if requested is None else min(configured, requested)
-
-
-def compatibility_output(backend: str) -> int | None:
-    if backend in GENERATION_POLICY.compatibility_bounded:
-        return COMPATIBILITY_OUTPUT_TOKENS
-    return None
 
 
 @dataclass(frozen=True)
