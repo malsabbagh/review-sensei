@@ -29,6 +29,7 @@ _CLEAN_HOST_PREFIXES = (
     "OPENROUTER_",
     "REVIEWSENSEI_",
     "RUNNER_",
+    "SENSEI_",
 )
 
 
@@ -352,8 +353,9 @@ def run_smoke(
             standalone_env={"PATH": ""},
         ),
     ]
-    # The clean-host cases must not inherit the checkout's own configuration.
-    scratch = Path(tempfile.mkdtemp(prefix=".review-sensei-smoke-cwd-", dir=repository))
+    # Local routing discovers the enclosing Git root from any subdirectory.
+    # Run the clean-host cases outside the checkout and its review policy.
+    scratch = Path(tempfile.mkdtemp(prefix="review-sensei-smoke-cwd-"))
     try:
         if diff is not None and fixture_response is not None:
             diff = diff.resolve()

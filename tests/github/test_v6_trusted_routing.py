@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -583,10 +584,16 @@ class HostedRoutingWireTest(unittest.TestCase):
             next(r for r in operations.ROUTES if r.backend == "openai-compatible"),
             model="gpt-5.1",
         )
+        # The operation fixture clears the environment. Windows locates git.exe
+        # on the parent process PATH, even with a separate child environment.
+        git = shutil.which("git")
+        if git is None:
+            self.fail("The pinned policy fixture requires Git")
         for change in ("none", "stage", "policy", "missing-plan"):
             with (
                 self.subTest(change=change),
                 case.fixture(route, "pull_request") as (h, requests),
+                patch.dict(os.environ, {"PATH": str(Path(git).parent)}),
             ):
                 policy = h.tmp / ".reviewsensei.yml"
                 policy.write_text(
