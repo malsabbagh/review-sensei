@@ -496,7 +496,7 @@ class TargetedScopeValidator:
 CONTEXT_REQUEST_INSTRUCTION = (
     "You may optionally return context_requests (<=4, one per unique reference). "
     "Use exact keys only: reference (assigned finding fingerprint for reassessment, "
-    "or supplied path for discovery), kind (joint or discovery), required_paths "
+    "or exact path in this batch's diff for discovery), kind (joint or discovery), required_paths "
     "(1-8 canonical changed path strings), reason (<=512 UTF-8 bytes), plus "
     "head_ranges only when allowed. Request context for unresolved cross-file "
     "concerns; never resolve without evidence. Grants no permissions; one wave max.\n"

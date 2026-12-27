@@ -101,14 +101,14 @@ _TARGETED_OUTPUT_CORRECTION = """<review-output-correction>
 Return one valid stage JSON object without Markdown fences or prose.
 Report findings on the assigned diff. For invalid kind or reason, correct only
 those fields (joint or discovery, nonempty reason up to 512 UTF-8 bytes).
+Copy reference from the current diff, without the diff header prefix.
 Keep each approved reference, full diff and exact head range. For denied paths,
-replace each request using an assigned reference and permitted literal paths
-for the same concern. Omit head_ranges unless preserving an approved range.
+replace each request for the same concern. Preserve approved head_ranges only.
 Never guess lines or select a range on the reference. Narrow unavailable ranges
 or use another permitted path, including the assigned diff if sufficient.
 Never widen a range to a full diff. Keep unresolved requests if evidence
 is missing. Do not infer a clean result.
-Permitted literal changed paths (bounded list): {paths}
+Permitted required_paths (bounded list): {paths}
 </review-output-correction>"""
 
 _BRIDGE_OUTPUT_CORRECTION = """<review-output-correction>
@@ -177,12 +177,12 @@ def _initial_frame(
         sorted(targeted_paths), max_bytes=manifest_cap
     )
     return (
-        suffix + "Only request literal sibling paths from permitted changed PR files "
-        "(never unchanged repository files, dot-prefixed paths such as .github/ "
-        "or .agents/, or binary/unsupported files), and never include reference "
-        "itself in head_ranges. Only emit context_requests when a permitted "
-        "sibling changed diff is required to verify a concrete defect in this "
-        "batch; otherwise omit context_requests. "
+        suffix
+        + "Paths listed only for siblings belong in required_paths, never in reference. "
+        "Use literal changed paths only (never unchanged repository files, "
+        "dot-prefixed paths such as .github/ or .agents/, or binary/unsupported "
+        "files) and never include reference itself in head_ranges. Request a sibling "
+        "diff only to verify a concrete defect in this batch; otherwise omit context_requests. "
         'Omit "head_ranges" unless exact inclusive, one-based head line numbers '
         f"(at most {MAX_REQUESTED_HEAD_LINES}) inside a sibling PR hunk are "
         'already shown in this prompt (never emit "head_ranges" as {} or null '

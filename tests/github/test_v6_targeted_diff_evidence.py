@@ -1322,6 +1322,32 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         self.assertEqual(len(self.prompts), 4)
         self.assertTrue(all("+cents = 100" not in p for p in self.prompts))
 
+    def test_scope_repair_distinguishes_the_reference_from_a_sibling_path(self):
+        with self.assertLogs("review_sensei.execution") as logs:
+            rc, outcome = self.run_review(
+                [
+                    request_for("units.py", reference="units.py"),
+                    request_for("units.py", reference="app.py"),
+                    {},
+                ]
+            )
+        self.assertEqual((rc, outcome["status"]), (0, "completed"), outcome)
+        self.assertIn("reference_out_of_batch", str(logs.output))
+        first, corrected, evidence = self.prompts[:3]
+        for prompt in (first, corrected):
+            self.assertIn("Files in this batch (1): app.py", prompt)
+            self.assertIn("exact path in this batch's diff for discovery", prompt)
+            self.assertIn(
+                "Paths listed only for siblings belong in required_paths", prompt
+            )
+            self.assertNotIn("+cents = 100", prompt)
+        self.assertIn("Copy reference from the current diff", corrected)
+        self.assertIn("Permitted required_paths", corrected)
+        self.assertIn("app.py, notes.txt, units.py", corrected)
+        self.assertNotIn("Check the units used by the caller.", corrected)
+        self.assertIn("+cents = 100", evidence)
+        self.assertNotIn("UNRELATED_DIFF_BYTES", evidence)
+
     def test_sibling_cannot_be_the_reference_for_another_batch(self):
         with self.assertLogs("review_sensei.execution"):
             _, outcome = self.run_review(
@@ -2113,7 +2139,7 @@ class TargetedInventoryTests(unittest.TestCase):
             bridged[1].split("<review-output-correction>")[0].rstrip(),
             bridged[0].rstrip(),
         )
-        self.assertNotIn("Permitted literal changed paths", bridged[1])
+        self.assertNotIn("Permitted required_paths", bridged[1])
         self.assertNotEqual("COMPANION_0" in bridged[0], "COMPANION_0" in bridged[2])
 
     def _exercise_independent_origin_scopes(
