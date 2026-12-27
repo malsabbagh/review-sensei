@@ -601,11 +601,31 @@ no-op. Ordinary Release Marshal version bumps, including a matching update
 to the GitHub package's exact engine pin, do not hold bare `v6` once full CI
 is green. The gate compares parsed TOML values, permitting formatting-only
 differences without ignoring changes to other fields. The raw candidate files
-and installed entry points are still qualified. A change to either public
-workflow, another kind of manifest change, a missing or invalid signed old `v6`, or a rollback requires the
-manual owner procedure above. Workflow edits can change what executes in
-downstream repositories; full CI and a compatible entry point alone are
-not a substitute for cutover qualification.
+and installed entry points are still qualified.
+
+Workflow bytes may differ when both jobs can prove either a prose-only header
+edit (setup and channel markers stay byte-identical) or an appended callable
+input declaration that is optional, empty by default, and unobservable by
+the unchanged execution. The source validator still checks the exact managed
+caller and approved input surface. The read-only job independently checks the
+parsed YAML; the signer repeats the lexical proof without loading a parser or
+running the candidate's workflows. The logs report a proof class per path or
+a structured hold tied to the exact source and CI attempt:
+
+- `workflow-contract-incompatible`: an existing callable contract was removed
+  or changed incompatibly. Qualify the old and new consumer contracts.
+- `workflow-compatibility-unproven`: the diff is outside the automatic proof
+  (such as executable, routing, permission or dependency changes). This is
+  **not** a claim that consumers will break or that a writer is still active.
+- `workflow-contract-analysis-unavailable`: the workflow data could not be
+  interpreted consistently. Correct the data or the checker before retrying.
+
+Other manifest changes, a missing or invalid signed old `v6`, rollbacks and
+workflow holds still use the manual owner procedure. Full CI and compatible
+entry points alone are not a substitute for cross-version qualification or
+writer drainage. An automatic behavioral cutover would need the separately
+authorized affected-cohort drain interface in [ADR 0170](adr/0170-v6-source-compatibility-and-drain.md).
+GitHub job completion alone is not a settled coordinator lease.
 
 Keep the flag unset until read-only admission has been observed on a green
 main push. Turn it off and let any active promotion finish before a manual

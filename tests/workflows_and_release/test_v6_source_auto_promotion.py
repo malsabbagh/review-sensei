@@ -54,6 +54,23 @@ def hashes(files: dict[str, bytes]) -> dict[str, str]:
 
 BASELINE = fixture_files("0.9.4", "0.3.39")
 BUMPED = fixture_files("0.9.5", "0.3.40")
+CALLER = source.compatibility.CALLER
+CALLABLE = source.compatibility.CALLABLE
+OPTIONAL = (
+    b"      future_option:\n"
+    b"        description: Optional future input\n"
+    b"        required: false\n"
+    b"        default: ''\n"
+    b"        type: string\n"
+)
+
+
+def workflows() -> dict[str, bytes]:
+    return {name: (ROOT / name).read_bytes() for name in source.WORKFLOW_SURFACE}
+
+
+def add_optional(raw: bytes, block: bytes = OPTIONAL) -> bytes:
+    return raw.replace(b"    secrets:\n", block + b"    secrets:\n", 1)
 
 
 def run_payload() -> dict:
@@ -415,6 +432,91 @@ class AdmissionTests(unittest.TestCase):
                 with self.assertRaisesRegex(source.Refused, "manual cutover"):
                     source.admit(RUN, self.directory)
 
+    def test_existing_workflows_allow_proved_documentation_and_inert_input_changes(
+        self,
+    ):
+        prior = workflows()
+        self.files[BEFORE] = {**BASELINE, **prior}
+        self.set_candidate_files(
+            {
+                **BUMPED,
+                CALLER: b"# Reader-facing documentation\n" + prior[CALLER],
+                CALLABLE: add_optional(prior[CALLABLE]),
+            }
+        )
+        result = source.admit(RUN, self.directory)
+        self.assertIs(result["eligible"], True)
+        self.assertEqual(
+            result["workflow_compatibility"],
+            {
+                CALLER: "header-documentation-only",
+                CALLABLE: "unobserved-empty-default-inputs",
+            },
+        )
+        self.candidate.assert_called_once()
+
+    def test_contract_break_and_unproven_execution_drift_are_distinct_holds(self):
+        prior = workflows()
+        self.files[BEFORE] = {**BASELINE, **prior}
+        incompatible = prior[CALLABLE].replace(
+            b"        default: pull_request", b"        default: issue_comment", 1
+        )
+        behavior = add_optional(prior[CALLABLE]).replace(
+            b"          REPOSITORY: ${{ inputs.repository }}",
+            b"          REPOSITORY: ${{ inputs.future_option || inputs.repository }}",
+            1,
+        )
+        for raw, status in (
+            (incompatible, "workflow-contract-incompatible"),
+            (behavior, "workflow-compatibility-unproven"),
+            (b"on: [broken", "workflow-contract-analysis-unavailable"),
+        ):
+            with self.subTest(status=status):
+                self.set_candidate_files({**BUMPED, **prior, CALLABLE: raw})
+                with self.assertRaises(source.WorkflowHold) as caught:
+                    source.admit(RUN, self.directory)
+                self.assertEqual(caught.exception.status, status)
+                self.assertEqual(caught.exception.paths, [CALLABLE])
+        self.candidate.assert_not_called()
+
+    def test_hold_cli_reports_exact_ci_without_signer_outputs(self):
+        prior = workflows()
+        self.files[BEFORE] = {**BASELINE, **prior}
+        self.set_candidate_files({**BUMPED, **prior, CALLABLE: b"on: [broken"})
+        payload = self.directory / "event.json"
+        payload.write_text(json.dumps(event_payload()), encoding="utf-8")
+        output = self.directory / "output"
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    **env(),
+                    "GITHUB_EVENT_PATH": str(payload),
+                    "GITHUB_OUTPUT": str(output),
+                },
+                clear=True,
+            ),
+            patch.object(
+                sys,
+                "argv",
+                ["promote", "admit", "--output", str(self.directory / "candidate")],
+            ),
+            patch.object(sys.stdout, "write") as stdout,
+            patch.object(sys.stderr, "write"),
+        ):
+            self.assertEqual(source.main(), 1)
+        self.assertEqual(
+            json.loads("".join(call.args[0] for call in stdout.call_args_list)),
+            {
+                "source": CANDIDATE,
+                "run_id": RUN.run_id,
+                "run_attempt": RUN.run_attempt,
+                "status": "workflow-contract-analysis-unavailable",
+                "workflow_paths": [CALLABLE],
+            },
+        )
+        self.assertFalse(output.exists())
+
     def test_inconsistent_pin_and_wrong_candidate_surface_receipt_are_refused(self):
         self.set_candidate_files(
             {
@@ -568,6 +670,90 @@ class PromotionTests(unittest.TestCase):
         self.identity.assert_not_called()
         self.sign.assert_not_called()
         self.push.assert_not_called()
+
+    def test_signer_independently_repeats_compatible_change_proof(self):
+        prior = workflows()
+        self.files[BEFORE] = {**BASELINE, **prior}
+        self.files[CANDIDATE] = {
+            **BUMPED,
+            **prior,
+            CALLABLE: add_optional(prior[CALLABLE]),
+        }
+        result = self.invoke()
+        self.assertEqual(
+            result["workflow_compatibility"][CALLABLE],
+            "unobserved-empty-default-inputs",
+        )
+        self.push.assert_called_once()
+
+    def test_signer_refuses_input_addition_observable_by_existing_workflow(self):
+        original = workflows()
+        for old_expression in (
+            b"${{ toJSON(inputs) }}",
+            b"${{ inputs['future_option'] }}",
+            b"${{ inputs.future_option }}",
+            b"${{ INPUTS.Future_Option }}",
+            b"${{ inputs[vars.POLICY_INPUT] }}",
+        ):
+            with self.subTest(expression=old_expression):
+                old = original[CALLABLE].replace(
+                    b"${{ inputs.repository }}", old_expression, 1
+                )
+                self.files[BEFORE] = {**BASELINE, **original, CALLABLE: old}
+                self.files[CANDIDATE] = {
+                    **BUMPED,
+                    **original,
+                    CALLABLE: add_optional(old),
+                }
+                self.git.side_effect = [CANDIDATE, source.REPOSITORY_URL]
+                self.tags = iter([(OLD_TAG, BEFORE)])
+                with self.assertRaisesRegex(source.WorkflowHold, "unproven"):
+                    self.invoke()
+        self.sign.assert_not_called()
+        self.push.assert_not_called()
+
+    def test_signer_refuses_required_duplicate_or_nonempty_default_additions(self):
+        prior = workflows()
+        self.files[BEFORE] = {**BASELINE, **prior}
+        for raw in (
+            add_optional(prior[CALLABLE], OPTIONAL.replace(b"false", b"true")),
+            add_optional(prior[CALLABLE], OPTIONAL.replace(b"''", b"enabled")),
+            add_optional(
+                prior[CALLABLE], OPTIONAL.replace(b"future_option", b"repository")
+            ),
+            add_optional(prior[CALLABLE], OPTIONAL + OPTIONAL),
+        ):
+            with self.subTest(raw=raw[raw.index(b"    inputs:") :][:80]):
+                self.files[CANDIDATE] = {**BUMPED, **prior, CALLABLE: raw}
+                self.git.side_effect = [CANDIDATE, source.REPOSITORY_URL]
+                self.tags = iter([(OLD_TAG, BEFORE)])
+                with self.assertRaisesRegex(source.WorkflowHold, "unproven"):
+                    self.invoke()
+        self.sign.assert_not_called()
+        self.push.assert_not_called()
+
+    def test_proof_cannot_discard_setup_markers_or_shell_comments(self):
+        prior = workflows()
+        for path, current in (
+            (CALLER, prior[CALLER].replace(b"setup version: 5", b"setup version: 6")),
+            (
+                CALLABLE,
+                prior[CALLABLE].replace(
+                    b"          set -euo pipefail",
+                    b"          # Updated executable block\n          set -euo pipefail",
+                    1,
+                ),
+            ),
+            (
+                CALLER,
+                b"# not a plain ASCII comment\xc2\x85permissions: write-all\n"
+                + prior[CALLER],
+            ),
+        ):
+            with self.subTest(path=path):
+                self.assertIsNone(
+                    source.compatibility.prove(path, prior[path], current)
+                )
 
     def test_write_job_independently_refuses_missing_installed_smoke(self):
         self.smoke.side_effect = ValueError("installed v6 candidate smoke skipped")
