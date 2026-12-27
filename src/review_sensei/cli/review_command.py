@@ -73,7 +73,7 @@ from .inference_config import (
     _env_flag,
     _explicit_cli_value,
     _facade,
-    _plan_primary_stage_models,
+    _plan_primary_stage_routes,
     _review_exit_status,
     resolve_review_inference,
 )
@@ -511,8 +511,9 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                 categories_dir=args.categories_dir,
             )
         stage_models = {}
+        stage_efforts = {}
         if use_local_llm_routes:
-            planned_models = _plan_primary_stage_models(
+            routes = _plan_primary_stage_routes(
                 work_configuration,
                 stages=stages if stages is not None else _facade().DEFAULT_STAGES,
                 backend=args._sensei_backend,
@@ -523,28 +524,24 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                 explicit_model=explicit_model
                 if isinstance(explicit_model, str)
                 else None,
+                explicit_reasoning=args.reasoning,
+                explicit_options=getattr(args, "_sensei_provider_options", None),
+                run_profile=provider_settings.profile,
+                endpoint=args.base_url,
             )
-            if provider_settings.reasoning_effort is not None and (
-                planned_models
-                or any(
-                    stage.provider_profile
-                    for stage in (
-                        stages if stages is not None else _facade().DEFAULT_STAGES
-                    )
-                )
-            ):
+            for name, route in routes.items():
+                if (route.backend, route.model, route.reasoning_effort) != (
+                    args._sensei_backend,
+                    provider_settings.model,
+                    provider_settings.reasoning_effort,
+                ):
+                    stage_models[name] = route.model
+                    stage_efforts[name] = route.reasoning_effort
+            if stage_models and (transaction_requested or work_recovery is not None):
                 raise ReviewInputError(
-                    "llm_route_incompatible: reasoning with independently bound discovery "
-                    "stages is not supported by the current route identity",
+                    "llm_route_incompatible: stage overrides cannot change a transaction or recovery identity",
                     diagnostic="llm_route_incompatible",
                 )
-            if planned_models and (transaction_requested or provider_settings.profile):
-                raise ReviewInputError(
-                    "llm_route_incompatible: stage model override needs an unprofiled "
-                    "review without a transaction until stage identity is supported",
-                    diagnostic="llm_route_incompatible",
-                )
-            stage_models = dict(planned_models)
         from ..convergence import (
             OPERATOR_REVIEW_MODES,
             resolve_review_convergence_policy,
@@ -849,7 +846,11 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
             registry=_facade().default_registry(),
             settings=provider_settings,
             stages=stages if stages is not None else _facade().DEFAULT_STAGES,
-            **({"stage_models": stage_models} if stage_models else {}),
+            **(
+                {"stage_models": stage_models, "stage_efforts": stage_efforts}
+                if stage_models
+                else {}
+            ),
         )
 
         service = _facade().ReviewService(

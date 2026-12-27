@@ -12,7 +12,9 @@ from .errors import ReviewInputError
 from .llm_capability_data import known_first_party_chat_models
 
 SHARED_ROUTING_FILENAME = ".sensei.yml"
-STAGE_ID = re.compile(r"[a-z][a-z0-9._-]{0,63}\Z")
+OPTION_ID = re.compile(r"[a-z][a-z0-9._-]{0,63}\Z")
+# Stage.id is up to 64 characters. The routing namespace is additional.
+STAGE_ID = re.compile(r"(?:primary-[a-z0-9][a-z0-9._-]{0,63}|[a-z][a-z0-9._-]{0,63})\Z")
 _TOOLS = frozenset({"manager", "code", "qa", "review"})
 
 
@@ -283,7 +285,7 @@ def parse_provider_options(raw: object) -> Mapping[str, Mapping[str, object]]:
         )
     out: dict[str, Mapping[str, object]] = {}
     for provider, values in raw.items():
-        if not isinstance(provider, str) or not STAGE_ID.fullmatch(provider):
+        if not isinstance(provider, str) or not OPTION_ID.fullmatch(provider):
             raise LLMRouteError(
                 "llm_route_invalid_config", "invalid provider_options scope"
             )
@@ -292,7 +294,7 @@ def parse_provider_options(raw: object) -> Mapping[str, Mapping[str, object]]:
             or len(values) > 16
             or any(
                 not isinstance(key, str)
-                or not STAGE_ID.fullmatch(key)
+                or not OPTION_ID.fullmatch(key)
                 or type(value) not in (str, bool, int)
                 for key, value in values.items()
             )

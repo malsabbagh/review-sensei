@@ -860,6 +860,10 @@ def _config_parser() -> argparse.ArgumentParser:
             "--model", default=None, help="Preview an invocation model override"
         )
         _add_reasoning_arguments(subparser)
+        subparser.add_argument("--profile", help="Preview a named review profile")
+        subparser.add_argument("--stages-dir", type=Path)
+        subparser.add_argument("--stage-overlays-dir", type=Path)
+        subparser.add_argument("--categories-dir", type=Path)
         if name == "show":
             subparser.add_argument(
                 "--explain",

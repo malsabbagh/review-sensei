@@ -37,7 +37,8 @@ from .convergence import (
 )
 from .diff import analyze_diff
 from .errors import ReviewInputError, ReviewSenseiError
-from .llm_routing import review_route_environment_names
+from .llm_routing import LLMRouteError, review_route_environment_names
+from .local_decision_route import resolve_local_decision_model
 from .provider_config import (
     LOCAL_LOOPBACK_HOSTS,
     is_allowlisted_openrouter_endpoint,
@@ -98,6 +99,7 @@ def _diagnostic_provider_configuration(
         if value is not None and (not isinstance(value, str) or not value.strip()):
             raise ReviewInputError(f"--{name} requires a non-empty value")
     configuration_file = load_configuration(config, include_shared_routing=True)
+    decision = resolve_local_decision_model(configuration_file, environ=os.environ)
     routed = configuration_file.is_declared("routing")
 
     def credential_present(endpoint: str, key: str | None, required: bool) -> bool:
@@ -129,27 +131,18 @@ def _diagnostic_provider_configuration(
         selected_profile = (
             get_provider_profile(profile) if profile is not None else None
         )
-        canonical_provider = (
-            selected_profile.provider if selected_profile is not None else provider
-        )
+        canonical_provider = selected_profile.backend if selected_profile else provider
         if canonical_provider == "ollama":
-            canonical_provider = (
-                "cloud-ollama"
-                if (
-                    (
-                        selected_profile is not None
-                        and selected_profile.endpoint_scope == "remote"
-                    )
-                    or (selected_profile is None and mode == "cloud")
-                )
-                else "local-ollama"
+            canonical_provider = "cloud-ollama" if mode == "cloud" else "local-ollama"
+        if (
+            selected_profile
+            and provider is not None
+            and not selected_profile.accepts_provider(provider)
+        ):
+            raise LLMRouteError(
+                "llm_route_incompatible",
+                "provider does not match the qualified profile",
             )
-        if selected_profile is not None and provider is not None:
-            explicit_adapter = (
-                "ollama" if provider in {"local-ollama", "cloud-ollama"} else provider
-            )
-            if explicit_adapter != selected_profile.provider:
-                raise ReviewInputError("provider does not match the qualified profile")
         resolved_profile = resolve_inference(
             configuration_file,
             cli_provider=canonical_provider,
@@ -185,7 +178,7 @@ def _diagnostic_provider_configuration(
                 configuration["credential_env"],
                 configuration["credential_required"],
             )
-        configuration["decision"] = configuration_file.decision.to_dict()
+        configuration["decision"] = decision.to_dict()
         if configuration_file.autofix.enabled:
             configuration["autofix"] = configuration_file.autofix.requested()
         return mode, configuration
@@ -254,7 +247,7 @@ def _diagnostic_provider_configuration(
         "timeout_seconds": resolved.timeout_seconds,
         "qualification_status": "unknown",
         "provenance": provenance,
-        "decision": configuration_file.decision.to_dict(),
+        "decision": decision.to_dict(),
         **(
             {"autofix": configuration_file.autofix.requested()}
             if configuration_file.autofix.enabled

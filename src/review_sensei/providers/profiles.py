@@ -114,6 +114,17 @@ class ProviderProfile:
             {name: model for name, model in self.stage_models},
         )
 
+    @property
+    def backend(self) -> str:
+        """The canonical backend admitted by this profile's adapter and scope."""
+        if self.provider == "ollama":
+            return "local-ollama" if self.endpoint_scope == "local" else "cloud-ollama"
+        return self.provider
+
+    def accepts_provider(self, provider: str) -> bool:
+        """An adapter alias is allowed, but an explicit backend must match scope."""
+        return provider.strip().casefold() in (self.provider, self.backend)
+
     def model_for_stage(self, stage_name: str) -> str | None:
         """Return extra stage model qualification, never a default route."""
 

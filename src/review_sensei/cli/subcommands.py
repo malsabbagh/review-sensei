@@ -34,7 +34,7 @@ from ..learnings import (
     load_repository_learnings,
     summarize_learning_feedback,
 )
-from ..llm_routing import parse_invocation_provider_options
+from ..llm_routing import LLMRouteError, parse_invocation_provider_options
 from ..outcomes import (
     ResourceBudget,
     RunOutcome,
@@ -44,6 +44,7 @@ from ..validation import read_bounded_utf8
 from ..work_recovery import WorkRecoveryStore
 from .inference_config import (
     _facade,
+    _plan_primary_stage_routes,
     resolve_review_inference,
 )
 from .parsers import (
@@ -617,18 +618,68 @@ def _run_config_command(arguments: list[str]) -> int:
             resolve_inference,
             retired_environment_remedies,
         )
+        from ..local_decision_route import resolve_local_decision_route
+        from ..providers.profiles import get_provider_profile
+        from ..stages import load_stages_with_overlays
 
         configuration = load_configuration(args.config, include_shared_routing=True)
+        decision, decision_model = resolve_local_decision_route(
+            configuration, environ=os.environ
+        )
+        configuration = replace(configuration, decision=decision)
+        options = (
+            parse_invocation_provider_options(args.provider_options)
+            if args.provider_options is not None
+            else None
+        )
+        profile = get_provider_profile(args.profile) if args.profile else None
+        if profile and args.provider and not profile.accepts_provider(args.provider):
+            raise LLMRouteError(
+                "llm_route_incompatible",
+                "provider does not match the qualified profile",
+            )
         resolved = resolve_inference(
             configuration,
-            cli_provider=args.provider,
+            cli_provider=profile.backend if profile else args.provider,
             cli_model=args.model,
             cli_reasoning=args.reasoning,
-            cli_provider_options=(
-                parse_invocation_provider_options(args.provider_options)
-                if args.provider_options is not None
-                else None
-            ),
+            cli_provider_options=options,
+        )
+        if (
+            profile
+            and profile.endpoint_scope == "local"
+            and decision.enabled
+            and decision.provider != "ollama"
+        ):
+            raise LLMRouteError(
+                "llm_route_incompatible",
+                "a local-only review profile cannot enable remote decisions",
+            )
+        if profile and resolved.model != profile.model:
+            raise LLMRouteError(
+                "llm_route_incompatible",
+                "selected model is not qualified for the profile",
+            )
+        if args.categories_dir and not (args.stages_dir or args.stage_overlays_dir):
+            raise ReviewInputError(
+                "--categories-dir requires --stages-dir or --stage-overlays-dir"
+            )
+        stages = load_stages_with_overlays(
+            stages_dir=args.stages_dir,
+            stage_overlays_dir=args.stage_overlays_dir,
+            categories_dir=args.categories_dir,
+        )
+        routes = _plan_primary_stage_routes(
+            configuration,
+            stages=stages if stages is not None else _facade().DEFAULT_STAGES,
+            backend=resolved.backend,
+            model=resolved.model,
+            explicit_provider=args.provider,
+            explicit_model=args.model,
+            explicit_reasoning=args.reasoning,
+            explicit_options=options,
+            run_profile=args.profile,
+            endpoint=resolved.base_url,
         )
         retired = retired_environment_remedies(
             os.environ, include_provider_overrides=False
@@ -659,6 +710,15 @@ def _run_config_command(arguments: list[str]) -> int:
                 customization=customization,
             )
         )
+        if args.explain and decision_model is not None:
+            print(f"decision model: {decision_model.value} [{decision_model.detail}]")
+        for name, route in routes.items():
+            detail = f" [{route.source_of('model').detail}]" if args.explain else ""
+            print(
+                f"discovery {json.dumps(name)}: {route.backend} / {route.model}{detail}"
+            )
+            if route.reasoning_effort is not None:
+                print(f"  OpenAI reasoning_effort: {route.reasoning_effort}")
         return 0
     except (OSError, ValueError, TypeError, ReviewSenseiError) as exc:
         _print_offline_error(exc)

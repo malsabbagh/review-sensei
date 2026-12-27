@@ -23,7 +23,9 @@ from .decision_configuration import DecisionConfiguration
 from .errors import ReviewInputError
 from .llm_capability_data import CHAT_PROFILE, capability_catalog_sha256
 from .llm_routing import (
+    OPTION_ID,
     SHARED_ROUTING_FILENAME,
+    STAGE_ID,
     LLMRouteError,
     RouteLayer,
     RouteValue,
@@ -947,17 +949,18 @@ def _parse_mapping(
                 "expected a 'key: value' entry", source=source, line=entry.number
             )
         key, value_text = split
-        shared_scoped_key = (
-            shared_routing
-            and (
-                (
-                    len(path) == 4
-                    and path[:2] == ("llm", "tools")
-                    and path[-1] == "stages"
-                )
-                or (path[:1] == ("llm",) and path[-1:] == ("provider_options",))
+        shared_scoped_key = shared_routing and (
+            (
+                len(path) == 4
+                and path[:2] == ("llm", "tools")
+                and path[-1] == "stages"
+                and STAGE_ID.fullmatch(key) is not None
             )
-            and re.fullmatch(r"[a-z][a-z0-9._-]{0,63}", key) is not None
+            or (
+                path[:1] == ("llm",)
+                and path[-1:] == ("provider_options",)
+                and OPTION_ID.fullmatch(key) is not None
+            )
         )
         if not shared_scoped_key:
             _validate_key(key, source=source, line=entry.number)
@@ -1424,10 +1427,13 @@ def _build_inference(
     )
     model = _string_field(mapping.get("model"), "inference.model", None, fail=fail)
     if backend is not None and backend not in documented_backend_names():
-        raise fail(
-            "inference.backend",
-            f"'{_bounded_echo(backend)}' is not a canonical backend; use one of "
+        raise ConfigurationError(
+            f"llm_route_incompatible: '{_bounded_echo(backend)}' is not a canonical backend; use one of "
             f"{', '.join(documented_backend_names())}",
+            source=source,
+            field="inference.backend",
+            line=lines.get("inference.backend"),
+            diagnostic="llm_route_incompatible",
         )
     return InferenceSection(
         backend=backend,
@@ -2266,6 +2272,7 @@ def resolve_inference(
     defer_credentials: bool = False,
     stage: str = "primary",
     native_stage_route: RouteLayer | None = None,
+    inherited_primary: RouteLayer | None = None,
 ) -> ResolvedInference:
     """Resolve the effective backend and model from the documented precedence.
 
@@ -2317,6 +2324,9 @@ def resolve_inference(
                 native(native_backend, configuration.review_backend_path),
                 native(native_model, configuration.review_model_path),
             ),
+            # An opt-in discovery stage may specify only a model or effort.
+            # Its parent is the final fallback, never an executable default.
+            inherited_primary or RouteLayer(),
         )
         candidate = next(
             (layer.provider for layer in layers if layer.provider is not None), None
@@ -2579,9 +2589,22 @@ def _normalize_backend(
             f"supported; supported backends are "
             f"{', '.join(documented_backend_names())}{guidance}"
         )
-    if field_path is None:
-        raise ConfigurationError(message, source=provenance.source)
-    raise _located(configuration, field_path, message)
+    raise _incompatible_route(configuration, provenance, field_path, message)
+
+
+def _incompatible_route(
+    configuration: ProductConfiguration,
+    provenance: Provenance,
+    field_path: str | None,
+    message: str,
+) -> ConfigurationError:
+    return ConfigurationError(
+        f"llm_route_incompatible: {message}",
+        source=configuration.source if field_path else provenance.source,
+        field=field_path,
+        line=configuration.line_of(field_path) if field_path else None,
+        diagnostic="llm_route_incompatible",
+    )
 
 
 def _located(
@@ -2717,9 +2740,9 @@ def _model_error(
         f"{_MODEL_REQUIREMENTS.get(backend, '')}. "
         f"{remedy}"
     )
-    if from_file:
-        return _located(configuration, field_path, message)
-    return ConfigurationError(message)
+    return _incompatible_route(
+        configuration, provenance, field_path if from_file else None, message
+    )
 
 
 def _resolve_endpoint(

@@ -18,12 +18,15 @@ from ..configuration import (
     IGNORED_PROVIDER_ENVIRONMENT_SETTINGS,
     ProductConfiguration,
     ProviderEnvironment,
+    ResolvedInference,
     load_configuration,
     resolve_inference,
 )
-from ..errors import ReviewInputError, ReviewSenseiError
+from ..errors import ProviderError, ReviewInputError, ReviewSenseiError
 from ..llm_routing import (
     LLMRouteError,
+    RouteLayer,
+    RouteValue,
     parse_invocation_provider_options,
     review_route_environment_names,
     stage_suffix,
@@ -53,6 +56,7 @@ from ..providers.openrouter import (
     is_allowlisted_openrouter_endpoint,
 )
 from ..providers.profiles import get_provider_profile
+from ..providers.routing import resolve_stage_profile_name
 from ..stages import Stage
 
 DEFAULT_PROVIDER_MODE = "local"
@@ -183,18 +187,16 @@ def _validate_profile_cli_args(args: argparse.Namespace, argv: list[str]) -> Non
         )
     explicit = getattr(args, "_explicit_cli_options", None)
     if _cli_option_set(argv, "--provider", explicit=explicit):
-        provider_name = (
-            _adapter_for_provider(getattr(args, "provider", None))
-            or str(args.provider).strip().lower()
-        )
+        provider_name = str(args.provider).strip().lower()
         if provider_name == "fixture":
             raise ReviewInputError(
                 "--provider fixture cannot be combined with --profile"
             )
-        if provider_name != selected.provider:
-            raise ReviewInputError(
+        if not selected.accepts_provider(provider_name):
+            raise LLMRouteError(
+                "llm_route_incompatible",
                 f"--provider {provider_name} does not match profile "
-                f"'{selected.name}' (requires {selected.provider})"
+                f"'{selected.name}' (requires {selected.backend})",
             )
     if _cli_option_set(argv, "--api-key-env", explicit=explicit):
         actual = getattr(args, "api_key_env", None)
@@ -510,6 +512,7 @@ def resolve_review_inference(
         if isinstance(cli_raw_options, str)
         else None
     )
+    args._sensei_provider_options = cli_options
     cli_base_url = _explicit_cli_value(args, argv, "base-url")
     cli_api_key_env = _explicit_cli_value(args, argv, "api-key-env")
     for option, value in (
@@ -551,21 +554,16 @@ def resolve_review_inference(
 
     if getattr(args, "profile", None):
         profile = get_provider_profile(str(args.profile))
-        adapter = _adapter_for_provider(getattr(args, "provider", None))
-        if adapter is not None and adapter != profile.provider:
-            raise ReviewInputError(
-                f"--provider {args.provider} does not match profile "
-                f"'{profile.name}' (requires {profile.provider})"
+        if isinstance(cli_provider, str) and not profile.accepts_provider(cli_provider):
+            raise LLMRouteError(
+                "llm_route_incompatible",
+                f"--provider {cli_provider} does not match profile "
+                f"'{profile.name}' (requires {profile.backend})",
             )
         args.provider = profile.provider
-        canonical_backend = profile.provider
-        if canonical_backend == "ollama":
-            canonical_backend = (
-                "local-ollama" if profile.endpoint_scope == "local" else "cloud-ollama"
-            )
         resolved_profile = resolve_inference(
             configuration,
-            cli_provider=canonical_backend,
+            cli_provider=profile.backend,
             cli_model=cli_model if isinstance(cli_model, str) else None,
             cli_reasoning=cli_reasoning if isinstance(cli_reasoning, str) else None,
             cli_provider_options=cli_options,
@@ -579,8 +577,9 @@ def resolve_review_inference(
         args.model = resolved_profile.model
         args.base_url = profile.base_url
         if args.model != profile.model:
-            raise ReviewInputError(
-                f"selected model is not the qualified model for profile '{profile.name}'"
+            raise LLMRouteError(
+                "llm_route_incompatible",
+                f"selected model is not the qualified model for profile '{profile.name}'",
             )
         bind_reasoning(resolved_profile.reasoning_effort, profile.base_url)
         validate_evaluation_endpoint(profile.base_url)
@@ -669,16 +668,12 @@ def resolve_review_inference(
     )
 
 
-def _plan_primary_stage_models(
+def _configured_discovery_stages(
     configuration: ProductConfiguration,
-    *,
     stages: Sequence[Stage],
-    backend: str,
-    model: str | None,
-    explicit_provider: str | None,
-    explicit_model: str | None,
-) -> Mapping[str, str]:
-    """Freeze opt-in local stage models without changing admitted transport."""
+    run_profile: str | None,
+) -> dict[str, Stage]:
+    """Match scoped overrides only to explicitly registered native stage IDs."""
     declared = {
         f"primary-{stage.id}": stage for stage in stages if stage.id is not None
     }
@@ -702,7 +697,7 @@ def _plan_primary_stage_models(
         )
     prefix = "SENSEI_REVIEW_"
     # Inspect the shape of candidate names only; fetch actual values only for
-    # ordinary PROVIDER/MODEL settings in this one scope.
+    # ordinary provider, model and reasoning settings in this one scope.
     env_names = {
         name
         for name in os.environ
@@ -723,10 +718,58 @@ def _plan_primary_stage_models(
         raise LLMRouteError(
             "llm_route_invalid_stage", "routing contains an unknown primary stage ID"
         )
-    models: dict[str, str] = {}
-    for stage_id, stage in declared.items():
-        if stage_suffix(stage_id) not in configured_suffixes:
+    primary_profile = get_provider_profile(run_profile) if run_profile else None
+    for stage in stages:
+        if stage.provider_profile is None:
             continue
+        try:
+            name = resolve_stage_profile_name(
+                run_profile=run_profile, stage_profile=stage.provider_profile
+            )
+        except ProviderError as exc:
+            raise LLMRouteError("llm_route_incompatible", str(exc)) from exc
+        if (
+            primary_profile
+            and name != primary_profile.name
+            and (
+                stage.id is None
+                or stage_suffix(f"primary-{stage.id}") not in configured_suffixes
+            )
+        ):
+            raise LLMRouteError(
+                "llm_route_unconfigured",
+                "profile narrowing requires an explicit stage route",
+            )
+    return {
+        stage_id: stage
+        for stage_id, stage in declared.items()
+        if stage_suffix(stage_id) in configured_suffixes
+    }
+
+
+def _plan_primary_stage_routes(
+    configuration: ProductConfiguration,
+    *,
+    stages: Sequence[Stage],
+    backend: str,
+    model: str | None,
+    explicit_provider: str | None,
+    explicit_model: str | None,
+    explicit_reasoning: str | None = None,
+    explicit_options: Mapping[str, Mapping[str, object]] | None = None,
+    run_profile: str | None = None,
+    endpoint: str | None = None,
+) -> Mapping[str, ResolvedInference]:
+    """Resolve registered stages once, before creating any adapters."""
+    routes: dict[str, ResolvedInference] = {}
+    primary_profile = get_provider_profile(run_profile) if run_profile else None
+    inherited = RouteLayer(
+        RouteValue(backend, "primary", "admitted primary backend"),
+        RouteValue(model, "primary", "admitted primary model") if model else None,
+    )
+    for stage_id, stage in _configured_discovery_stages(
+        configuration, stages, run_profile
+    ).items():
         if backend == "fixture":
             raise LLMRouteError(
                 "llm_route_incompatible",
@@ -736,28 +779,49 @@ def _plan_primary_stage_models(
             configuration,
             cli_provider=explicit_provider,
             cli_model=explicit_model,
+            cli_reasoning=explicit_reasoning,
+            cli_provider_options=explicit_options,
             environ=_review_environ(stage_id),
             defer_credentials=True,
             stage=stage_id,
+            inherited_primary=inherited,
         )
-        if selected.reasoning_effort is not None:
-            raise LLMRouteError(
-                "llm_route_incompatible",
-                "explicit reasoning is not supported for a custom discovery binding",
+        if primary_profile is not None:
+            # Only the existing named-profile policy may narrow a remote run
+            # to an explicitly selected local stage. Never infer its model.
+            profile = (
+                get_provider_profile(stage.provider_profile)
+                if stage.provider_profile
+                else primary_profile
             )
-        if selected.backend != backend:
+            narrowing = profile.name != primary_profile.name
+            if (
+                selected.backend != profile.backend
+                or selected.base_url != profile.base_url
+                or selected.reasoning_effort is not None
+                or selected.model != (profile.model if narrowing else model)
+                or (narrowing and profile.endpoint_scope != "local")
+            ):
+                raise LLMRouteError(
+                    "llm_route_incompatible",
+                    "stage route is not qualified for the selected profile",
+                )
+        elif selected.backend != backend:
             raise LLMRouteError(
                 "llm_route_incompatible",
                 "review discovery stage cannot switch provider on an admitted route",
             )
-        if selected.model != model:
-            if stage.provider_profile is not None:
-                raise LLMRouteError(
-                    "llm_route_incompatible",
-                    "per-stage overrides require an unprofiled primary discovery stage",
-                )
-            models[stage.name] = selected.model
-    return MappingProxyType(models)
+        if (
+            selected.reasoning_effort is not None
+            and endpoint is not None
+            and not supports_first_party_chat_endpoint(endpoint)
+        ):
+            raise LLMRouteError(
+                "llm_route_incompatible",
+                "stage reasoning requires first-party OpenAI Chat",
+            )
+        routes[stage.name] = selected
+    return MappingProxyType(routes)
 
 
 DEFAULT_LOCAL_SESSION_SLOT = 1

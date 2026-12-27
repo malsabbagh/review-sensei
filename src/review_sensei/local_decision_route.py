@@ -25,9 +25,16 @@ def resolve_local_decision_model(
     configuration: ProductConfiguration, *, environ: Mapping[str, str]
 ) -> DecisionConfiguration:
     """Resolve a same-adapter model without adding role authority or egress."""
+    return resolve_local_decision_route(configuration, environ=environ)[0]
+
+
+def resolve_local_decision_route(
+    configuration: ProductConfiguration, *, environ: Mapping[str, str]
+) -> tuple[DecisionConfiguration, RouteValue | None]:
+    """Return the effective role and the origin of its explicit model."""
     admitted = configuration.decision
     if not admitted.enabled:
-        return admitted
+        return admitted, None
     assert admitted.provider is not None and admitted.model is not None
     backend = {"ollama": "local-ollama", "openai": "openai-compatible"}.get(
         admitted.provider, admitted.provider
@@ -78,7 +85,7 @@ def resolve_local_decision_model(
             "Decision cannot switch the admitted provider or endpoint",
         )
     if model.value == admitted.model:
-        return admitted
+        return admitted, model
     if admitted.provider != "ollama" or admitted.verdict_mode == "shadow":
         raise LLMRouteError(
             "llm_route_incompatible",
@@ -88,7 +95,7 @@ def resolve_local_decision_model(
     # The frozen configuration validates the selected model against
     # all existing Decision provider/endpoint requirements.
     try:
-        return replace(admitted, model=model.value)
+        return replace(admitted, model=model.value), model
     except ReviewInputError as exc:
         raise LLMRouteError(
             "llm_route_incompatible",

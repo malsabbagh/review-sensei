@@ -42,3 +42,8 @@ tests/fixtures/hosted-roles/*/.reviewsensei.yml text eol=lf
 # Freeze the exact bytes used to register and replay the comparison.
 tests/qualification/compare_autofix.py text eol=lf
 tests/fixtures/autofix-comparison/*.json text eol=lf
+
+# Shared routing evidence is hashed byte-for-byte on all platforms.
+src/review_sensei/schemas/llm-adapter-capabilities-v1.json text eol=lf
+tests/fixtures/sensei-llm-route-conformance-v1.json text eol=lf
+tests/fixtures/sensei-provider-capability-vectors-v1.json text eol=lf

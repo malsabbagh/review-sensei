@@ -135,6 +135,17 @@ def _block(value, level=0):
 @pytest.mark.parametrize("case", VECTORS["resolution"], ids=lambda case: case["id"])
 def test_common_resolution_vector(case, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    if case["id"] == "retained-operation":
+        from tests.support.route_replay import assert_replayed_route
+
+        assert_replayed_route(
+            tmp_path,
+            monkeypatch,
+            "openai-compatible",
+            "gpt-5.1",
+            {"SENSEI_PROVIDER": "cloud-ollama", "SENSEI_MODEL": "future-model"},
+        )
+        return
     error_if_called = Mock(side_effect=AssertionError("no provider calls"))
     monkeypatch.setattr("review_sensei.cli.default_registry", error_if_called)
     env = {}
@@ -149,17 +160,6 @@ def test_common_resolution_vector(case, tmp_path, monkeypatch):
             else:
                 config = load_configuration(include_shared_routing=True)
                 assert resolve_inference(config, environ=env).reasoning == expected
-    elif case["id"] == "retained-operation":
-        admitted = _route("gpt-5.1", reasoning="off")
-        monkeypatch.setenv("SENSEI_PROVIDER", "cloud-ollama")
-        monkeypatch.setenv("SENSEI_MODEL", "future-model")
-        later = resolve_inference(defer_credentials=True)
-        assert later.model != admitted.model
-        assert (admitted.backend, admitted.model, admitted.reasoning_effort) == (
-            "openai-compatible",
-            "gpt-5.1",
-            "none",
-        )
     else:
         for layer in case["layers_low_to_high"]:
             location = layer["source"]
@@ -213,3 +213,24 @@ def test_legacy_readback_never_invents_live_provider_or_model(provider, monkeypa
             provider=provider, defer_credentials=True
         )
     assert error.value.diagnostic == "llm_route_unconfigured"
+
+
+def test_shared_conformance_evidence_matches_reviewed_bytes():
+    from hashlib import sha256
+
+    fixtures = Path(__file__).parents[1] / "fixtures"
+    assert (
+        capability_catalog_sha256()
+        == "a7242fc947f456945a5566251934fd3379f4e5b0bea9aaaaadbe14203fbf416f"
+    )
+    for name, expected in (
+        (
+            "sensei-llm-route-conformance-v1.json",
+            "321582be83102f85af8529f6d4454af630df27fae87c1228720a4206730f7f42",
+        ),
+        (
+            "sensei-provider-capability-vectors-v1.json",
+            "d49e6896b76b09d17744ce65bc9dd88f54b549d54516be0acd12f1e40cdc1935",
+        ),
+    ):
+        assert sha256((fixtures / name).read_bytes()).hexdigest() == expected

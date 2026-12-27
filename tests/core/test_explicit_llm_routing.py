@@ -190,6 +190,17 @@ def test_common_route_conformance(vector, monkeypatch, tmp_path, capsys):
     _clear_route_env(monkeypatch)
     monkeypatch.chdir(tmp_path)
     expected = vector["expect"]
+    if vector["id"] == "replay_retains_original_identity":
+        from tests.support.route_replay import assert_replayed_route
+
+        assert_replayed_route(
+            tmp_path,
+            monkeypatch,
+            vector["admitted"]["provider"],
+            vector["admitted"]["model"],
+            vector["env_after_admission"],
+        )
+        return
     fail_if_inference = Mock(side_effect=AssertionError("network dispatch"))
     monkeypatch.setattr(cli, "default_registry", fail_if_inference)
     if vector.get("live") is False:
@@ -200,21 +211,6 @@ def test_common_route_conformance(vector, monkeypatch, tmp_path, capsys):
     if vector["id"] == "dynamic_id_collision":
         with pytest.raises(LLMRouteError, match="collide"):
             validate_stage_ids(vector["registeredStageIds"])
-        fail_if_inference.assert_not_called()
-        return
-    if vector["id"] == "replay_retains_original_identity":
-        admitted = resolve_inference(
-            environ={},
-            cli_provider=vector["admitted"]["provider"],
-            cli_model=vector["admitted"]["model"],
-            defer_credentials=True,
-        )
-        for key, value in vector["env_after_admission"].items():
-            monkeypatch.setenv(key, value)
-        assert (admitted.backend, admitted.model) == (
-            expected["provider"],
-            expected["model"],
-        )
         fail_if_inference.assert_not_called()
         return
     env = {
@@ -285,10 +281,16 @@ def test_local_config_cli_uses_os_env_and_shared_file(monkeypatch, tmp_path, cap
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".sensei.yml").write_text(SHARED, encoding="utf-8")
     (tmp_path / ".reviewsensei.yml").write_text(NATIVE, encoding="utf-8")
-    assert cli.main(["config", "validate"]) == 0
+    args = [
+        "config",
+        "validate",
+        "--stages-dir",
+        _discovery_dir(tmp_path, "custom-stage"),
+    ]
+    assert cli.main(args) == 0
     assert "shared-primary" in capsys.readouterr().out
     monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_MODEL", "shell-primary")
-    assert cli.main(["config", "validate"]) == 0
+    assert cli.main(args) == 0
     assert "shell-primary" in capsys.readouterr().out
 
 
@@ -319,7 +321,7 @@ def test_unconfigured_live_eval_exits_without_creating_provider(
 
 
 def test_discovery_stage_uses_registered_custom_model_only(monkeypatch, tmp_path):
-    from review_sensei.cli.inference_config import _plan_primary_stage_models
+    from review_sensei.cli.inference_config import _plan_primary_stage_routes
     from review_sensei.stages import Stage
 
     _clear_route_env(monkeypatch)
@@ -329,7 +331,7 @@ def test_discovery_stage_uses_registered_custom_model_only(monkeypatch, tmp_path
         Stage("custom", "{diff}", ("summary",), id="custom-stage"),
         Stage("prompt-only persona", "{diff}", ("summary",)),
     )
-    routes = _plan_primary_stage_models(
+    routes = _plan_primary_stage_routes(
         config,
         stages=stages,
         backend="local-ollama",
@@ -337,19 +339,23 @@ def test_discovery_stage_uses_registered_custom_model_only(monkeypatch, tmp_path
         explicit_provider=None,
         explicit_model=None,
     )
-    assert dict(routes) == {"custom": "custom-model"}
+    assert {name: route.model for name, route in routes.items()} == {
+        "custom": "custom-model"
+    }
     monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_CUSTOM_STAGE_MODEL", "later-model")
-    assert dict(routes) == {"custom": "custom-model"}
+    assert {name: route.model for name, route in routes.items()} == {
+        "custom": "custom-model"
+    }
 
 
 def test_unknown_dynamic_stage_is_refused_before_dispatch(monkeypatch, tmp_path):
-    from review_sensei.cli.inference_config import _plan_primary_stage_models
+    from review_sensei.cli.inference_config import _plan_primary_stage_routes
 
     _clear_route_env(monkeypatch)
     monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_UNKNOWN_MODEL", "nope")
     config = configuration(tmp_path, NATIVE, None)
     with pytest.raises(LLMRouteError, match="unknown.*stage"):
-        _plan_primary_stage_models(
+        _plan_primary_stage_routes(
             config,
             stages=(),
             backend="local-ollama",
@@ -360,7 +366,7 @@ def test_unknown_dynamic_stage_is_refused_before_dispatch(monkeypatch, tmp_path)
 
 
 def test_unqualified_cross_provider_custom_stage_does_not_bind(monkeypatch, tmp_path):
-    from review_sensei.cli.inference_config import _plan_primary_stage_models
+    from review_sensei.cli.inference_config import _plan_primary_stage_routes
     from review_sensei.stages import Stage
 
     _clear_route_env(monkeypatch)
@@ -368,7 +374,7 @@ def test_unqualified_cross_provider_custom_stage_does_not_bind(monkeypatch, tmp_
     monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_CUSTOM_MODEL", "gpt-4o-mini")
     config = configuration(tmp_path, NATIVE, None)
     with pytest.raises(LLMRouteError, match="cannot switch provider"):
-        _plan_primary_stage_models(
+        _plan_primary_stage_routes(
             config,
             stages=(Stage("custom", "{diff}", ("summary",), id="custom"),),
             backend="local-ollama",
@@ -720,3 +726,312 @@ def test_decision_route_never_enables_a_role_or_changes_its_provider(tmp_path):
     )
     with pytest.raises(LLMRouteError, match="cannot switch"):
         resolve_local_decision_model(config, environ=env)
+
+
+@pytest.mark.parametrize(
+    "provider,model",
+    [
+        ("unknown-backend", "example"),
+        ("openai-compatible", "other:cloud"),
+        ("local-ollama", "vendor/model"),
+    ],
+)
+def test_unsupported_route_has_machine_and_cli_diagnostics(
+    provider, model, monkeypatch, tmp_path, capsys
+):
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    env = {"SENSEI_PROVIDER": provider, "SENSEI_MODEL": model}
+    with pytest.raises(ConfigurationError) as error:
+        resolve_inference(environ=env, defer_credentials=True)
+    assert error.value.diagnostic == "llm_route_incompatible"
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    assert cli.main(["config", "validate"]) == 2
+    assert "llm_route_incompatible" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "key,value,reason",
+    [
+        ("SENSEI_REVIEW_DECISION_MODEL", "other:cloud", "llm_route_incompatible"),
+        ("SENSEI_REVIEW_PRIMARY_GHOST_MODEL", "other", "llm_route_invalid_stage"),
+    ],
+)
+def test_config_and_review_refuse_the_same_invalid_role_before_dispatch(
+    key, value, reason, tmp_path, monkeypatch, capsys
+):
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    configuration(
+        tmp_path,
+        NATIVE + "decision:\n  enabled: true\n  provider: ollama\n  model: first\n",
+        None,
+    )
+    monkeypatch.setenv(key, value)
+    diff = tmp_path / "input.patch"
+    diff.write_text("--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n")
+    for registry in ("default_registry", "default_decision_registry"):
+        monkeypatch.setattr(
+            cli, registry, Mock(side_effect=AssertionError("unexpected dispatch"))
+        )
+    for args in (
+        ["config", "validate"],
+        ["config", "show", "--explain"],
+        ["--diff", str(diff)],
+    ):
+        assert cli.main(args) == 2
+        assert reason in capsys.readouterr().err
+
+
+def test_config_explains_effective_enabled_decision(tmp_path, monkeypatch, capsys):
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    configuration(
+        tmp_path,
+        NATIVE + "decision:\n  enabled: true\n  provider: ollama\n  model: first\n",
+        None,
+    )
+    monkeypatch.setenv("SENSEI_REVIEW_DECISION_MODEL", "second")
+    assert cli.main(["config", "show", "--explain"]) == 0
+    out = capsys.readouterr().out
+    assert '"model": "second"' in out
+    assert "SENSEI_REVIEW_DECISION_MODEL" in out
+
+
+def _discovery_dir(root, stage_id):
+    directory = root / "stages"
+    directory.mkdir()
+    (directory / "stage.json").write_text(
+        json.dumps(
+            {
+                "id": stage_id,
+                "name": "Discovery",
+                "prompt_template": "{diff}",
+                "outputs": ["summary", "comments"],
+            }
+        )
+    )
+    return str(directory)
+
+
+@pytest.mark.parametrize("size", [56, 57, 64])
+def test_full_length_native_stage_ids_can_select_an_explicit_model(
+    tmp_path, monkeypatch, capsys, size
+):
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    suffix = "a" * size
+    directory = _discovery_dir(tmp_path, suffix)
+    configuration(
+        tmp_path,
+        NATIVE,
+        "schema: 1\nllm:\n  tools:\n    review:\n      stages:\n"
+        f"        primary-{suffix}:\n          model: from-shared\n",
+    )
+    args = ["config", "show", "--explain", "--stages-dir", directory]
+    assert cli.main(args) == 0
+    assert "from-shared" in capsys.readouterr().out
+    key = f"SENSEI_REVIEW_PRIMARY_{suffix.upper()}_MODEL"
+    monkeypatch.setenv(key, "from-env")
+    assert cli.main(args) == 0
+    out = capsys.readouterr().out
+    assert "from-env" in out and key in out
+
+
+@pytest.mark.parametrize(
+    "stage_model,stage_reasoning,effort",
+    [
+        ("gpt-6.2-sol", "medium", "medium"),
+        ("gpt-6.3-astra", "low", "low"),
+        ("gpt-6.2-sol", None, None),
+    ],
+)
+def test_cli_freezes_custom_discovery_reasoning_on_the_wire(
+    stage_model, stage_reasoning, effort, monkeypatch, tmp_path, capsys
+):
+    from functools import partial
+    from io import BytesIO
+
+    from review_sensei.providers import OpenAICompatibleProvider
+
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    directory = _discovery_dir(tmp_path, "style")
+    diff = tmp_path / "change.patch"
+    diff.write_text("--- a/file.py\n+++ b/file.py\n@@ -1 +1 @@\n-old\n+new\n")
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic")
+    monkeypatch.setenv("SENSEI_PROVIDER", "openai-compatible")
+    monkeypatch.setenv("SENSEI_MODEL", "gpt-6.3-astra")
+    monkeypatch.setenv("SENSEI_REASONING", "high")
+    monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_STYLE_MODEL", stage_model)
+    if stage_reasoning:
+        monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_STYLE_REASONING", stage_reasoning)
+    requests = []
+
+    def opener(request, *, timeout, context):
+        requests.append(json.loads(request.data))
+        return BytesIO(
+            json.dumps(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps({"summary": "ok", "comments": []})
+                            }
+                        }
+                    ]
+                }
+            ).encode()
+        )
+
+    monkeypatch.setattr(
+        "review_sensei.providers.registry.OpenAICompatibleProvider",
+        partial(OpenAICompatibleProvider, opener=opener),
+    )
+    assert (
+        cli.main(
+            ["--diff", str(diff), "--stages-dir", directory, "--no-learning-proposals"]
+        )
+        == 0
+    ), capsys.readouterr().err
+    [payload] = requests
+    assert payload["model"] == stage_model
+    if effort is None:
+        assert "reasoning_effort" not in payload
+    else:
+        assert payload["reasoning_effort"] == effort
+
+
+def test_cli_admits_only_the_explicit_local_model_for_named_narrowing(
+    tmp_path, monkeypatch, capsys
+):
+    from functools import partial
+    from io import BytesIO
+
+    from review_sensei.providers import OllamaProvider
+
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    directory = _discovery_dir(tmp_path, "style")
+    path = Path(directory) / "stage.json"
+    path.write_text(
+        json.dumps(
+            {**json.loads(path.read_text()), "provider_profile": "local-private"}
+        )
+    )
+    diff = tmp_path / "change.patch"
+    diff.write_text("--- a/file.py\n+++ b/file.py\n@@ -1 +1 @@\n-old\n+new\n")
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic")
+    monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_MODEL", "gpt-4o-mini")
+    monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_STYLE_PROVIDER", "local-ollama")
+    monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_STYLE_MODEL", "unqualified")
+    requests = []
+
+    def opener(request, **kwargs):
+        requests.append(json.loads(request.data))
+        assert request.get_header("Authorization") is None
+        return BytesIO(
+            json.dumps(
+                {"response": json.dumps({"summary": "ok", "comments": []})}
+            ).encode()
+        )
+
+    monkeypatch.setattr(
+        "review_sensei.providers.registry.OllamaProvider",
+        partial(OllamaProvider, opener=opener),
+    )
+    args = [
+        "--diff",
+        str(diff),
+        "--profile",
+        "fast-triage",
+        "--stages-dir",
+        directory,
+        "--no-learning-proposals",
+    ]
+    preview = [
+        "config",
+        "validate",
+        "--profile",
+        "fast-triage",
+        "--stages-dir",
+        directory,
+    ]
+    for command in (preview, args):
+        assert cli.main(command) == 2
+        assert "llm_route_incompatible" in capsys.readouterr().err
+    assert not requests
+    monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_STYLE_MODEL", "qwen3.5:4b")
+    assert cli.main(preview) == 0
+    assert not requests
+    assert cli.main(args) == 0, capsys.readouterr().err
+    [payload] = requests
+    assert payload["model"] == "qwen3.5:4b"
+
+
+def test_partial_discovery_route_uses_admitted_primary_as_last_resort(
+    tmp_path, monkeypatch, capsys
+):
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    directory = _discovery_dir(tmp_path, "style")
+    monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_PROVIDER", "openai-compatible")
+    monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_MODEL", "gpt-6.2-sol")
+    monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_STYLE_REASONING", "medium")
+    args = ["config", "show", "--explain", "--stages-dir", directory]
+    assert cli.main(args) == 0
+    out = capsys.readouterr().out
+    assert "gpt-6.2-sol [admitted primary model]" in out
+    assert "reasoning_effort: medium" in out
+    monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_STYLE_PROVIDER", "cloud-ollama")
+    assert cli.main(args) == 2
+    assert "llm_route_incompatible" in capsys.readouterr().err
+
+
+def test_stage_route_never_enables_transaction_overrides(tmp_path, monkeypatch, capsys):
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    directory = _discovery_dir(tmp_path, "style")
+    configuration(tmp_path, NATIVE, None)
+    monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_STYLE_MODEL", "changed")
+    diff = tmp_path / "change.patch"
+    diff.write_text("--- a/file.py\n+++ b/file.py\n@@ -1 +1 @@\n-old\n+new\n")
+    factory = Mock(side_effect=AssertionError("unexpected dispatch"))
+    monkeypatch.setattr(cli, "default_registry", factory)
+    args = [
+        "--diff",
+        str(diff),
+        "--stages-dir",
+        directory,
+        "--transaction",
+        "--session-ledger",
+        str(tmp_path / "ledger"),
+        "--repository",
+        "owner/repo",
+        "--pull-request",
+        "1",
+        "--head-sha",
+        "a" * 40,
+        "--base-sha",
+        "b" * 40,
+        "--review-mode",
+        "merge-focused",
+    ]
+    assert cli.main(args) == 2
+    assert "llm_route_incompatible" in capsys.readouterr().err
+    factory.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "profile,backend",
+    [("local-private", "cloud-ollama"), ("deep-verification", "local-ollama")],
+)
+def test_explicit_provider_scope_must_match_named_profile(
+    profile, backend, tmp_path, monkeypatch, capsys
+):
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    for command in (["config", "validate"], ["--diff", "unused.patch"]):
+        assert cli.main([*command, "--profile", profile, "--provider", backend]) == 2
+        assert "llm_route_incompatible" in capsys.readouterr().err

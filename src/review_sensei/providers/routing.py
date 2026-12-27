@@ -135,6 +135,7 @@ def bind_stage_providers(
     settings: ProviderSettings,
     stages: Sequence[Stage],
     stage_models: Mapping[str, str] | None = None,
+    stage_efforts: Mapping[str, str | None] | None = None,
 ) -> tuple[ReviewProvider, Mapping[str, ReviewProvider]]:
     """Create the run provider and any stage-specific providers.
 
@@ -150,6 +151,11 @@ def bind_stage_providers(
             "fixture provider cannot be combined with stage provider_profile"
         )
     selected_models = stage_models or {}
+    efforts = stage_efforts or {}
+    if set(efforts) - set(selected_models):
+        raise ProviderError(
+            "llm_route_incompatible: stage effort needs an explicit model"
+        )
     if selected_models and (
         _run_uses_fixture_provider(settings)
         or set(selected_models) - {stage.name for stage in stages}
@@ -170,9 +176,18 @@ def bind_stage_providers(
         if resolved is None:
             if model is not None:
                 mapping[stage.name] = registry.create_for_stage(
-                    replace(settings, model=model, freeze_model=True)
+                    replace(
+                        settings,
+                        model=model,
+                        freeze_model=True,
+                        reasoning_effort=efforts.get(stage.name),
+                    )
                 )
             continue
+        if efforts.get(stage.name) is not None:
+            raise ProviderError(
+                "llm_route_incompatible: named stages do not support reasoning overrides"
+            )
         if model is None:
             if resolved == run_profile_name:
                 continue
