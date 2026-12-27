@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import subprocess
 import time
 from collections import Counter
@@ -61,6 +60,7 @@ from review_sensei.outcomes import (
 from review_sensei.primary_diff_planner import (
     plan_primary_diff,
 )
+from review_sensei.providers.base import ReviewProvider
 from review_sensei.remaining_progress import (
     coverage_units,
     matches_remaining_coverage,
@@ -332,24 +332,61 @@ def prepare_v6_fresh_analysis_context(
         configuration.decision.verdict_mode == "enforce"
         and eligible_repository_change(pr_body, file_inventory, repository_id)
     )
-    real_decision = configuration.decision
-    if real_decision.verdict_mode == "shadow" or (
-        real_decision.verdict_mode == "enforce" and not exception_eligible
-    ):
-        real_decision = real_decision.legacy_configuration()
+    resolved_stages = _resolve_trusted_v6_stages(configuration, policy_root=policy_root)
     plan, settings = v6_provider_settings(
         configuration,
         provider=provider,
         model=model,
         provider_base_url=provider_base_url,
         allow_custom_endpoint=allow_custom_endpoint,
-    )
-    resolved_stages = _resolve_trusted_v6_stages(configuration, policy_root=policy_root)
-    review_provider, stage_providers = _facade().bind_stage_providers(
-        registry=_facade().default_registry(),
-        settings=settings,
         stages=resolved_stages,
     )
+    configuration = replace(configuration, decision=plan.decision)
+    real_decision = plan.decision
+    if real_decision.verdict_mode == "shadow" or (
+        real_decision.verdict_mode == "enforce" and not exception_eligible
+    ):
+        real_decision = real_decision.legacy_configuration()
+    registry = _facade().default_registry()
+    review_provider, stage_providers = _facade().bind_stage_providers(
+        registry=registry,
+        settings=settings,
+        stages=resolved_stages,
+        **plan.stage_options(),
+    )
+    # Share only the admitted slot. The Decision factory cannot discover another
+    # credential through the runner's process environment.
+    selected_key = (
+        {plan.credential_env: settings.api_key}
+        if real_decision.enabled
+        and plan.credential_env
+        and real_decision.api_key_env == plan.credential_env
+        and settings.api_key
+        else {}
+    )
+    decision_registry = _facade().default_decision_registry()
+    decision_provider = decision_registry.create(real_decision, selected_key)
+    equivalence = None
+    if real_decision.enabled:
+        equivalent_model = plan.route("finding-equivalence").model
+        if equivalent_model != real_decision.model:
+            equivalent = replace(real_decision, model=equivalent_model)
+            equivalent_provider = decision_registry.create(equivalent, selected_key)
+            if equivalent_provider is None:
+                raise ReviewInputError("hosted equivalence role is unavailable")
+            equivalence = (equivalent, equivalent_provider)
+
+    def review_role(role: str) -> ReviewProvider | None:
+        selected = plan.route(role)
+        if (selected.model, selected.effort) == (
+            settings.model,
+            settings.reasoning_effort,
+        ):
+            return None
+        return registry.create(plan.settings_for(role, settings))
+
+    prior_provider = review_role("prior-verification")
+    evidence_provider = review_role("evidence-verification")
     max_provider_calls = (
         configuration.advanced.resources.max_provider_calls
         or DEFAULT_TOTAL_WORK_MAX_PROVIDER_CALLS
@@ -370,9 +407,8 @@ def prepare_v6_fresh_analysis_context(
         work_budgets=configuration.advanced.review_work,
         budget=resource_budget,
         decision_configuration=real_decision,
-        decision_provider=_facade()
-        .default_decision_registry()
-        .create(real_decision, os.environ),
+        decision_provider=decision_provider,
+        verification_provider=evidence_provider,
         generated_mirrors=mirror_rules,
     )
 
@@ -404,6 +440,7 @@ def prepare_v6_fresh_analysis_context(
         timeout_seconds=settings.timeout_seconds,
         policy_root=policy_root,
         stages=resolved_stages,
+        bound_plan=plan,
     )
 
     mode_arg = "advisory" if configuration.github.reviews == "advisory" else None
@@ -993,6 +1030,12 @@ def prepare_v6_fresh_analysis_context(
         provider_name=settings.name,
         model_name=settings.model,
         service=service,
+        prior_verification=(
+            (prior_provider, plan.route("prior-verification").model)
+            if prior_provider is not None
+            else None
+        ),
+        equivalence=equivalence,
         instructions=instructions,
         has_unsupported=has_unsupported,
         review_deadline_seconds=review_deadline_seconds,
@@ -1780,6 +1823,9 @@ def verify_context_carried_forward_fixes(
         return {}, 0
     started = _facade().time.monotonic()
     provider = getattr(context.service, "provider", None)
+    prior_model = context.model_name
+    if prior_role := getattr(context, "prior_verification", None):
+        provider, prior_model = prior_role
     max_prompt_bytes = MAX_VERIFICATION_PROMPT_BYTES
     max_response_bytes = MAX_VERIFICATION_RESPONSE_BYTES
     effective_timeout = timeout_seconds
@@ -1811,7 +1857,7 @@ def verify_context_carried_forward_fixes(
         incremental_diff_covered_paths=context.incremental_diff_covered_paths,
         unsupported_paths=_unsupported_context_paths(context),
         provider=provider,
-        model=context.model_name,
+        model=prior_model,
         remaining_provider_calls=remaining_provider_calls,
         timeout_seconds=effective_timeout,
         max_prompt_bytes=max_prompt_bytes,

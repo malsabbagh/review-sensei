@@ -409,7 +409,7 @@ def test_exact_outgoing_wire_bytes_across_all_adapters(
             json.dumps({"response": '{"summary":"ok","comments":[]}'}).encode()
         )
 
-    ollama = OllamaProvider(opener=ollama_opener)
+    ollama = OllamaProvider(model="qwen3.5:4b", opener=ollama_opener)
     with sanitization_scope(task_id="wire-ollama", surface="primary_review"):
         ollama.complete(req)
     assert captured_ollama
@@ -459,7 +459,7 @@ def test_exact_outgoing_wire_bytes_across_all_adapters(
     assert captured_or
     _assert_no_sensitive(captured_or[0].data or b"")
 
-    gemini = GeminiProvider(api_key="synthetic-gemini-key")
+    gemini = GeminiProvider(model="gemini-3.8-flash", api_key="synthetic-gemini-key")
     encoded_gemini = encode_primary(gemini, req)
     assert encoded_gemini is not None
     _assert_no_sensitive(encoded_gemini.body)

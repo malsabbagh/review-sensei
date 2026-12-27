@@ -329,10 +329,10 @@ class ProviderDeadlineContractTests(unittest.TestCase):
 
             kwargs = {"timeout_seconds": 0.25}
             if name == "ollama":
-                provider = OllamaProvider(opener=opener, **kwargs)
+                provider = OllamaProvider(opener=opener, model="qwen3.5:4b", **kwargs)
             elif name == "openai":
                 provider = OpenAICompatibleProvider(
-                    api_key="synthetic", opener=opener, **kwargs
+                    api_key="synthetic", opener=opener, model="gpt-4o-mini", **kwargs
                 )
             else:
                 provider = OpenRouterProvider(
@@ -370,10 +370,15 @@ class ProviderDeadlineContractTests(unittest.TestCase):
     def test_adapter_timeout_range_is_validated_before_request_clamping(self):
         def construct(name, timeout, opener):
             if name == "ollama":
-                return OllamaProvider(timeout_seconds=timeout, opener=opener)
+                return OllamaProvider(
+                    model="qwen3.5:4b", timeout_seconds=timeout, opener=opener
+                )
             if name == "openai":
                 return OpenAICompatibleProvider(
-                    api_key="synthetic", timeout_seconds=timeout, opener=opener
+                    model="gpt-4o-mini",
+                    api_key="synthetic",
+                    timeout_seconds=timeout,
+                    opener=opener,
                 )
             return OpenRouterProvider(
                 api_key="synthetic",
@@ -444,7 +449,9 @@ class ProviderDeadlineContractTests(unittest.TestCase):
 
     def test_real_ollama_socket_obeys_remaining_review_deadline(self):
         with self.blocked_transport() as (endpoint, entered):
-            provider = OllamaProvider(base_url=endpoint, timeout_seconds=10)
+            provider = OllamaProvider(
+                model="qwen3.5:4b", base_url=endpoint, timeout_seconds=10
+            )
             service = ReviewService(provider)
             tracker = ResourceBudgetTracker(ResourceBudget.create(timeout_ms=150))
             opener = provider._safe_opener
@@ -507,7 +514,9 @@ class ProviderDeadlineContractTests(unittest.TestCase):
                     raise TimeoutError("synthetic socket timeout")
 
                 service = ReviewService(
-                    OllamaProvider(timeout_seconds=10, opener=opener)
+                    OllamaProvider(
+                        model="qwen3.5:4b", timeout_seconds=10, opener=opener
+                    )
                 )
                 run = service.run(ReviewRequest(diff=DIFF), tracker=tracker)
                 self.assert_pending(run, "legacy", diagnostic)

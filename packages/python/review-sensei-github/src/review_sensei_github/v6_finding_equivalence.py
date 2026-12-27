@@ -207,6 +207,8 @@ def assess_associations(
     )
     settings = getattr(context.service, "decision_configuration", None)
     provider = getattr(context.service, "decision_provider", None)
+    if equivalence := getattr(context, "equivalence", None):
+        settings, provider = equivalence
     if (
         (result.review_status != "complete" and not partial_claims)
         or not isinstance(settings, DecisionConfiguration)

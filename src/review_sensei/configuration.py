@@ -1,18 +1,10 @@
 """Canonical ReviewSensei configuration: bounded YAML, typed schema, resolution.
 
-The repository-root ``.reviewsensei.yml`` file owns product behavior. This
-module parses it with a bounded, dependency-free YAML subset parser, validates
-it against a versioned typed schema, and resolves the effective provider/model
-combination from exactly three sources of differing authority:
-
-    explicit invocation ``--provider``/``--model``
-        > the two supported non-empty environment overrides
-        > the selected YAML file
-        > documented packaged backend defaults
-
-Only ``REVIEWSENSEI_PROVIDER`` and ``REVIEWSENSEI_MODEL`` are supported
-overrides. Everything else is YAML or a packaged default; there is no second
-configuration hierarchy, no environment interpolation, and no executable YAML.
+The repository-root ``.reviewsensei.yml`` file owns product policy. Its
+inference selection is below explicitly selected shared ``.sensei.yml``
+routing and environment/invocation overrides. Live operations require an
+explicit route; fixed adapter capabilities do not select a provider or model.
+The bounded, dependency-free YAML subset never expands environment values.
 """
 
 from __future__ import annotations
@@ -29,6 +21,20 @@ from .api_work import DEFAULT_API_REQUEST_LIMIT, MAX_API_REQUEST_LIMIT
 from .budgets import MAX_TOTAL_OUTPUT_BYTES, ReviewWorkBudgets
 from .decision_configuration import DecisionConfiguration
 from .errors import ReviewInputError
+from .llm_capability_data import CHAT_PROFILE, capability_catalog_sha256
+from .llm_routing import (
+    OPTION_ID,
+    SHARED_ROUTING_FILENAME,
+    STAGE_ID,
+    LLMRouteError,
+    RouteLayer,
+    RouteValue,
+    SharedRoutes,
+    options_apply_to_route,
+    parse_shared_routes,
+    resolve_route,
+    review_environment_layers,
+)
 from .outcomes import (
     DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS,
     RESOURCE_BUDGET_TIMEOUT_MS_CEILING,
@@ -36,23 +42,23 @@ from .outcomes import (
 )
 from .provider_config import (
     DEFAULT_CLOUD_BASE_URL,
-    DEFAULT_CLOUD_MODEL,
     DEFAULT_LOCAL_BASE_URL,
-    DEFAULT_LOCAL_MODEL,
     DEFAULT_OPENAI_BASE_URL,
-    DEFAULT_OPENAI_MODEL,
-    DEFAULT_OPENROUTER_MODEL,
     DEFAULT_OPENROUTER_UPSTREAM,
     hosted_openrouter_upstream,
     published_hosted_openrouter_models,
 )
 from .providers.gemini import (
-    DEFAULT_GEMINI_MODEL,
     GEMINI_BASE_URL,
     require_gemini_endpoint,
     valid_gemini_model,
 )
-from .providers.openai_compatible import validate_openai_compatible_endpoint
+from .providers.openai_compatible import (
+    is_allowlisted_openai_compatible_endpoint,
+    supports_first_party_chat_endpoint,
+    validate_openai_compatible_endpoint,
+)
+from .providers.openai_reasoning import openai_chat_reasoning_effort
 from .providers.openrouter import (
     DEFAULT_OPENROUTER_BASE_URL,
     OpenRouterRoutingPolicy,
@@ -309,6 +315,7 @@ class ConfigurationError(ReviewInputError):
         source: str | None = None,
         field: str | None = None,
         line: int | None = None,
+        diagnostic: str | None = None,
     ) -> None:
         self.source = source
         self.field = field
@@ -318,7 +325,7 @@ class ConfigurationError(ReviewInputError):
             location = source if line is None else f"{source}:{line}"
         prefix = f"{location}: " if location else ""
         path = f"{field}: " if field else ""
-        super().__init__(f"{prefix}{path}{message}")
+        super().__init__(f"{prefix}{path}{message}", diagnostic=diagnostic)
 
 
 @dataclass(frozen=True)
@@ -326,7 +333,6 @@ class BackendDefaults:
     """Documented packaged defaults for one canonical inference backend."""
 
     backend: str
-    model: str
     base_url: str
     credential_env: str | None
     credential_required: bool
@@ -339,7 +345,6 @@ class BackendDefaults:
 BACKEND_DEFAULTS: Mapping[str, BackendDefaults] = {
     "local-ollama": BackendDefaults(
         backend="local-ollama",
-        model=DEFAULT_LOCAL_MODEL,
         base_url=DEFAULT_LOCAL_BASE_URL,
         credential_env="OLLAMA_API_KEY",
         credential_required=False,
@@ -348,7 +353,6 @@ BACKEND_DEFAULTS: Mapping[str, BackendDefaults] = {
     ),
     "cloud-ollama": BackendDefaults(
         backend="cloud-ollama",
-        model=DEFAULT_CLOUD_MODEL,
         base_url=DEFAULT_CLOUD_BASE_URL,
         credential_env="OLLAMA_API_KEY",
         credential_required=True,
@@ -357,7 +361,6 @@ BACKEND_DEFAULTS: Mapping[str, BackendDefaults] = {
     ),
     "openrouter": BackendDefaults(
         backend="openrouter",
-        model=DEFAULT_OPENROUTER_MODEL,
         base_url=DEFAULT_OPENROUTER_BASE_URL,
         credential_env="OPENROUTER_API_KEY",
         credential_required=True,
@@ -367,7 +370,6 @@ BACKEND_DEFAULTS: Mapping[str, BackendDefaults] = {
     ),
     "openai-compatible": BackendDefaults(
         backend="openai-compatible",
-        model=DEFAULT_OPENAI_MODEL,
         base_url=DEFAULT_OPENAI_BASE_URL,
         credential_env="OPENAI_API_KEY",
         credential_required=True,
@@ -376,7 +378,6 @@ BACKEND_DEFAULTS: Mapping[str, BackendDefaults] = {
     ),
     "gemini": BackendDefaults(
         backend="gemini",
-        model=DEFAULT_GEMINI_MODEL,
         base_url=GEMINI_BASE_URL,
         credential_env="GEMINI_API_KEY",
         credential_required=True,
@@ -385,7 +386,6 @@ BACKEND_DEFAULTS: Mapping[str, BackendDefaults] = {
     ),
     "fixture": BackendDefaults(
         backend="fixture",
-        model="fixture-v1",
         base_url="",
         credential_env=None,
         credential_required=False,
@@ -426,7 +426,7 @@ def backend_defaults(backend: str) -> BackendDefaults:
 
 @dataclass(frozen=True)
 class InferenceSection:
-    backend: str = "local-ollama"
+    backend: str | None = None
     model: str | None = None
 
 
@@ -586,6 +586,7 @@ class ProductConfiguration:
     decision: DecisionConfiguration = field(default_factory=DecisionConfiguration)
     autofix: AutofixConfiguration = field(default_factory=AutofixConfiguration)
     workspace: WorkspaceSection = field(default_factory=WorkspaceSection)
+    shared_routes: SharedRoutes | None = None
 
     @property
     def review_backend_path(self) -> str:
@@ -650,24 +651,68 @@ def default_configuration(*, root: Path | None = None) -> ProductConfiguration:
     )
 
 
-def load_configuration(path: Path | None = None) -> ProductConfiguration:
-    """Load one configuration file, or packaged defaults when none is present."""
+def _project_config_root(directory: Path) -> Path:
+    """Find an enclosing Git root, or use the explicitly selected directory."""
+    directory = directory.resolve()
+    for candidate in (directory, *directory.parents):
+        marker = candidate / ".git"
+        if marker.is_dir() or marker.is_file():
+            return candidate
+    return directory
 
+
+def load_configuration(
+    path: Path | None = None, *, include_shared_routing: bool = False
+) -> ProductConfiguration:
+    """Load native policy and, if requested, sibling repository routing."""
+    root = _project_config_root(Path.cwd()) if include_shared_routing else Path.cwd()
     if path is None:
-        candidate = Path(DEFAULT_CONFIG_FILENAME)
-        if not candidate.exists() and not candidate.is_symlink():
-            return default_configuration()
-        path = candidate
+        candidate = (
+            root / DEFAULT_CONFIG_FILENAME
+            if root != Path.cwd()
+            else Path(DEFAULT_CONFIG_FILENAME)
+        )
+        path = candidate if candidate.exists() or candidate.is_symlink() else None
     elif not path.exists() and not path.is_symlink():
         raise ConfigurationError(f"configuration file not found: {path}")
-    if path.is_symlink():
-        raise ConfigurationError(
-            f"configuration file must not be a symbolic link: {path}"
+    if path is None:
+        configuration = default_configuration(root=root)
+    else:
+        if path.is_symlink():
+            raise ConfigurationError(
+                f"configuration file must not be a symbolic link: {path}"
+            )
+        text = read_bounded_utf8(path, maximum=MAX_CONFIG_BYTES, label="configuration")
+        configuration = parse_configuration_text(
+            text, source=str(path), root=path.resolve().parent
         )
-    text = read_bounded_utf8(path, maximum=MAX_CONFIG_BYTES, label="configuration")
-    # the file's directory is the trusted root for the conventional directories,
-    # so it is resolved once, here, rather than at each lookup
-    return parse_configuration_text(text, source=str(path), root=path.resolve().parent)
+    if not include_shared_routing:
+        return configuration
+    shared = _project_config_root(configuration.root) / SHARED_ROUTING_FILENAME
+    if shared.is_symlink():
+        raise ConfigurationError("shared routing file must not be a symbolic link")
+    if not shared.exists():
+        return configuration
+    raw = read_bounded_utf8(
+        shared, maximum=MAX_CONFIG_BYTES, label="shared routing configuration"
+    )
+    return with_shared_routing(configuration, raw)
+
+
+def with_shared_routing(
+    configuration: ProductConfiguration, text: str
+) -> ProductConfiguration:
+    """Attach explicitly supplied checked-in route data, not native policy."""
+    values, _ = _parse_document(
+        text, source=SHARED_ROUTING_FILENAME, shared_routing=True
+    )
+    try:
+        routes = parse_shared_routes(values)
+    except LLMRouteError as exc:
+        raise ConfigurationError(
+            str(exc), source=SHARED_ROUTING_FILENAME, diagnostic=exc.diagnostic
+        ) from exc
+    return replace(configuration, shared_routes=routes)
 
 
 def parse_configuration_text(
@@ -689,7 +734,7 @@ def parse_configuration_text(
 
 
 def _parse_document(
-    text: object, *, source: str
+    text: object, *, source: str, shared_routing: bool = False
 ) -> tuple[dict[str, Any], dict[str, int]]:
     if not isinstance(text, str):
         raise ConfigurationError("configuration text must be a string", source=source)
@@ -723,6 +768,7 @@ def _parse_document(
         lines,
         source=source,
         depth=1,
+        shared_routing=shared_routing,
     )
     if position != len(entries):
         raise ConfigurationError(
@@ -806,6 +852,7 @@ def _parse_block(
     *,
     source: str,
     depth: int,
+    shared_routing: bool = False,
 ) -> tuple[Any, int]:
     if depth > MAX_CONFIG_DEPTH:
         raise ConfigurationError(
@@ -816,7 +863,14 @@ def _parse_block(
     if _is_sequence_entry(entries[position].content):
         return _parse_sequence(entries, position, indent, path, lines, source=source)
     return _parse_mapping(
-        entries, position, indent, path, lines, source=source, depth=depth
+        entries,
+        position,
+        indent,
+        path,
+        lines,
+        source=source,
+        depth=depth,
+        shared_routing=shared_routing,
     )
 
 
@@ -878,6 +932,7 @@ def _parse_mapping(
     *,
     source: str,
     depth: int,
+    shared_routing: bool = False,
 ) -> tuple[dict[str, Any], int]:
     mapping: dict[str, Any] = {}
     while position < len(entries):
@@ -894,7 +949,21 @@ def _parse_mapping(
                 "expected a 'key: value' entry", source=source, line=entry.number
             )
         key, value_text = split
-        _validate_key(key, source=source, line=entry.number)
+        shared_scoped_key = shared_routing and (
+            (
+                len(path) == 4
+                and path[:2] == ("llm", "tools")
+                and path[-1] == "stages"
+                and STAGE_ID.fullmatch(key) is not None
+            )
+            or (
+                path[:1] == ("llm",)
+                and path[-1:] == ("provider_options",)
+                and OPTION_ID.fullmatch(key) is not None
+            )
+        )
+        if not shared_scoped_key:
+            _validate_key(key, source=source, line=entry.number)
         field_path = _render_path(path + (key,))
         if key in mapping:
             raise ConfigurationError(
@@ -920,6 +989,7 @@ def _parse_mapping(
                     lines,
                     source=source,
                     depth=depth + 1,
+                    shared_routing=shared_routing,
                 )
             else:
                 value = None
@@ -1357,13 +1427,16 @@ def _build_inference(
     )
     model = _string_field(mapping.get("model"), "inference.model", None, fail=fail)
     if backend is not None and backend not in documented_backend_names():
-        raise fail(
-            "inference.backend",
-            f"'{_bounded_echo(backend)}' is not a canonical backend; use one of "
+        raise ConfigurationError(
+            f"llm_route_incompatible: '{_bounded_echo(backend)}' is not a canonical backend; use one of "
             f"{', '.join(documented_backend_names())}",
+            source=source,
+            field="inference.backend",
+            line=lines.get("inference.backend"),
+            diagnostic="llm_route_incompatible",
         )
     return InferenceSection(
-        backend=backend if backend is not None else "local-ollama",
+        backend=backend,
         model=model,
     )
 
@@ -2147,6 +2220,11 @@ class ResolvedInference:
     upstream_provider: str | None
     timeout_seconds: float | None
     provenance: Mapping[str, Provenance]
+    reasoning: str | None = None
+    reasoning_effort: str | None = None
+    discarded_option_sources: tuple[Provenance, ...] = ()
+    capability_profile: str | None = None
+    capability_catalog_digest: str | None = None
 
     def source_of(self, field_name: str) -> Provenance:
         return self.provenance[field_name]
@@ -2188,8 +2266,13 @@ def resolve_inference(
     *,
     cli_provider: str | None = None,
     cli_model: str | None = None,
+    cli_reasoning: str | None = None,
+    cli_provider_options: Mapping[str, Mapping[str, object]] | None = None,
     environ: Mapping[str, str] | None = None,
     defer_credentials: bool = False,
+    stage: str = "primary",
+    native_stage_route: RouteLayer | None = None,
+    inherited_primary: RouteLayer | None = None,
 ) -> ResolvedInference:
     """Resolve the effective backend and model from the documented precedence.
 
@@ -2203,71 +2286,95 @@ def resolve_inference(
     environment = os.environ if environ is None else environ
     _reject_retired_provider_environment(environment)
 
-    backend_path = configuration.review_backend_path
-    model_path = configuration.review_model_path
-    provenance: dict[str, Provenance] = {}
-    backend_choice = _first_non_empty(
-        (
-            (cli_provider, Provenance("command line", "--provider")),
-            (
-                environment.get("REVIEWSENSEI_PROVIDER"),
-                Provenance("environment variable", "REVIEWSENSEI_PROVIDER"),
-            ),
-            (
-                configuration.inference.backend
-                if configuration.is_declared("inference.backend")
-                else None,
-                Provenance(
-                    "configuration file", f"{configuration.source} {backend_path}"
-                ),
-            ),
+    def explicit(raw: str | None, option: str) -> RouteValue | None:
+        choice = _first_non_empty(((raw, Provenance("command line", option)),))
+        return (
+            RouteValue(choice[0], choice[1].source, choice[1].detail)
+            if choice
+            else None
         )
-    )
-    if backend_choice is None:
-        backend = "local-ollama"
-        provenance["backend"] = Provenance(
-            "packaged default", "packaged default ('local-ollama')"
-        )
-    else:
-        raw_backend, backend_provenance = backend_choice
-        backend = _normalize_backend(
-            raw_backend, provenance=backend_provenance, configuration=configuration
-        )
-        provenance["backend"] = backend_provenance
-    defaults = backend_defaults(backend)
 
-    model_choice = _first_non_empty(
-        (
-            (cli_model, Provenance("command line", "--model")),
-            (
-                environment.get("REVIEWSENSEI_MODEL"),
-                Provenance("environment variable", "REVIEWSENSEI_MODEL"),
-            ),
-            (
-                configuration.inference.model
-                if configuration.is_declared("inference.model")
-                else None,
-                Provenance(
-                    "configuration file", f"{configuration.source} {model_path}"
-                ),
-            ),
-        )
+    def native(raw: str | None, path: str) -> RouteValue | None:
+        if raw is None:
+            return None
+        return RouteValue(raw, "configuration file", f"{configuration.source} {path}")
+
+    native_backend = configuration.inference.backend
+    native_model = configuration.inference.model
+    shared_layers = (
+        configuration.shared_routes.layers(stage)
+        if configuration.shared_routes is not None
+        else ()
     )
-    if model_choice is None:
-        model = defaults.model
-        provenance["model"] = Provenance(
-            "packaged default", f"packaged default for backend '{backend}'"
+    try:
+        layers = (
+            RouteLayer(
+                explicit(cli_provider, "--provider"),
+                explicit(cli_model, "--model"),
+                explicit(cli_reasoning, "--reasoning"),
+                cli_provider_options or {},
+                ("command line", "--provider-options")
+                if cli_provider_options
+                else None,
+            ),
+            *review_environment_layers(environment, stage),
+            *shared_layers,
+            native_stage_route or RouteLayer(),
+            RouteLayer(
+                native(native_backend, configuration.review_backend_path),
+                native(native_model, configuration.review_model_path),
+            ),
+            # An opt-in discovery stage may specify only a model or effort.
+            # Its parent is the final fallback, never an executable default.
+            inherited_primary or RouteLayer(),
         )
-    else:
-        model, model_provenance = model_choice
-        provenance["model"] = model_provenance
-        _validate_model(
-            model,
-            backend=backend,
-            defaults=defaults,
-            provenance=model_provenance,
-            configuration=configuration,
+        candidate = next(
+            (layer.provider for layer in layers if layer.provider is not None), None
         )
+        if candidate is not None:
+            _normalize_backend(
+                candidate.value,
+                provenance=Provenance(candidate.source, candidate.detail),
+                configuration=configuration,
+            )
+            if (
+                candidate.value.casefold() == "fixture"
+                and candidate.source != "command line"
+            ):
+                raise LLMRouteError(
+                    "llm_route_incompatible",
+                    "fixture routes require explicit invocation selection",
+                )
+        provider_value, model_value = resolve_route(layers, stage=stage)
+    except LLMRouteError as exc:
+        raise ConfigurationError(
+            str(exc), field=f"llm.{stage}", diagnostic=exc.diagnostic
+        ) from exc
+    provenance = {
+        "backend": Provenance(provider_value.source, provider_value.detail),
+        "model": Provenance(model_value.source, model_value.detail),
+    }
+    backend = provider_value.value.casefold()
+    # Transport options in native policy do not automatically migrate to a
+    # different explicitly selected backend. Refuse the incompatible config;
+    # never borrow the endpoint or credential alias from the old route.
+    if native_backend != backend and (
+        configuration.advanced.endpoint.base_url is not None
+        or configuration.advanced.endpoint.credential_env is not None
+    ):
+        raise ConfigurationError(
+            "llm_route_incompatible: provider override conflicts with a configured native endpoint or credential slot",
+            field=f"llm.{stage}",
+            diagnostic="llm_route_incompatible",
+        )
+    defaults = backend_defaults(backend)
+    model = model_value.value
+    _validate_model(
+        model,
+        backend=backend,
+        provenance=provenance["model"],
+        configuration=configuration,
+    )
 
     base_url, base_url_provenance = _resolve_endpoint(
         configuration, backend=backend, defaults=defaults
@@ -2293,6 +2400,65 @@ def resolve_inference(
             raise _located(
                 configuration, "advanced.endpoint.base_url", str(exc)
             ) from exc
+
+    if (
+        backend == "openai-compatible"
+        and is_allowlisted_openai_compatible_endpoint(base_url)
+        and not supports_first_party_chat_endpoint(base_url)
+    ):
+        raise ConfigurationError(
+            "llm_route_incompatible: first-party profile must use Chat Completions",
+            field=f"llm.{stage}",
+            diagnostic="llm_route_incompatible",
+        )
+
+    if cli_provider_options and backend not in cli_provider_options:
+        raise ConfigurationError(
+            "llm_route_incompatible: invocation provider_options do not match the selected backend",
+            field=f"llm.{stage}",
+            diagnostic="llm_route_incompatible",
+        )
+
+    discarded: list[Provenance] = []
+    reasoning_value: RouteValue | None = None
+    option_values: Mapping[str, object] = {}
+    option_source: tuple[str, str] | None = None
+    have_native_options = False
+    for index, layer in enumerate(layers):
+        if reasoning_value is None and layer.reasoning is not None:
+            if options_apply_to_route(layers, index, backend=backend, model=model):
+                reasoning_value = layer.reasoning
+            else:
+                discarded.append(
+                    Provenance(layer.reasoning.source, layer.reasoning.detail)
+                )
+        if not have_native_options and backend in layer.provider_options:
+            if options_apply_to_route(layers, index, backend=backend, model=model):
+                option_values = layer.provider_options[backend]
+                option_source = layer.options_source
+                have_native_options = True
+            elif layer.options_source is not None:
+                discarded.append(Provenance(*layer.options_source))
+    if reasoning_value is not None:
+        provenance["reasoning"] = Provenance(
+            reasoning_value.source, reasoning_value.detail
+        )
+    if option_source is not None:
+        provenance["provider_options"] = Provenance(*option_source)
+    try:
+        effective_reasoning = openai_chat_reasoning_effort(
+            model=model,
+            first_party=(
+                backend == "openai-compatible"
+                and supports_first_party_chat_endpoint(base_url)
+            ),
+            reasoning=reasoning_value.value if reasoning_value else None,
+            provider_options=option_values,
+        )
+    except LLMRouteError as exc:
+        raise ConfigurationError(
+            str(exc), field=f"llm.{stage}", diagnostic=exc.diagnostic
+        ) from exc
 
     credential_env = defaults.credential_env
     configured_credential = configuration.advanced.endpoint.credential_env
@@ -2352,6 +2518,13 @@ def resolve_inference(
         upstream_provider=upstream_provider,
         timeout_seconds=timeout_seconds,
         provenance=provenance,
+        reasoning=reasoning_value.value if reasoning_value is not None else None,
+        reasoning_effort=effective_reasoning,
+        discarded_option_sources=tuple(discarded),
+        capability_profile=CHAT_PROFILE if effective_reasoning is not None else None,
+        capability_catalog_digest=(
+            capability_catalog_sha256() if effective_reasoning is not None else None
+        ),
     )
 
 
@@ -2416,9 +2589,22 @@ def _normalize_backend(
             f"supported; supported backends are "
             f"{', '.join(documented_backend_names())}{guidance}"
         )
-    if field_path is None:
-        raise ConfigurationError(message, source=provenance.source)
-    raise _located(configuration, field_path, message)
+    raise _incompatible_route(configuration, provenance, field_path, message)
+
+
+def _incompatible_route(
+    configuration: ProductConfiguration,
+    provenance: Provenance,
+    field_path: str | None,
+    message: str,
+) -> ConfigurationError:
+    return ConfigurationError(
+        f"llm_route_incompatible: {message}",
+        source=configuration.source if field_path else provenance.source,
+        field=field_path,
+        line=configuration.line_of(field_path) if field_path else None,
+        diagnostic="llm_route_incompatible",
+    )
 
 
 def _located(
@@ -2458,7 +2644,6 @@ def _validate_model(
     model: str,
     *,
     backend: str,
-    defaults: BackendDefaults,
     provenance: Provenance,
     configuration: ProductConfiguration,
 ) -> None:
@@ -2467,7 +2652,6 @@ def _validate_model(
             configuration,
             provenance,
             backend,
-            defaults,
             "model exceeds the supported size",
         )
     if model.startswith("-"):
@@ -2475,7 +2659,6 @@ def _validate_model(
             configuration,
             provenance,
             backend,
-            defaults,
             "model must not start with '-'",
         )
     if backend == "gemini" and not valid_gemini_model(model):
@@ -2483,7 +2666,6 @@ def _validate_model(
             configuration,
             provenance,
             backend,
-            defaults,
             "Gemini requires a bare model ID",
         )
     if backend == "openrouter":
@@ -2492,7 +2674,6 @@ def _validate_model(
                 configuration,
                 provenance,
                 backend,
-                defaults,
                 "an Ollama cloud model cannot be reinterpreted as an openrouter model",
             )
         if not _OPENROUTER_MODEL_PATTERN.fullmatch(model):
@@ -2500,7 +2681,6 @@ def _validate_model(
                 configuration,
                 provenance,
                 backend,
-                defaults,
                 "an Ollama model slug cannot be reinterpreted as an openrouter model",
             )
         return
@@ -2510,7 +2690,6 @@ def _validate_model(
                 configuration,
                 provenance,
                 backend,
-                defaults,
                 "an openrouter slug cannot be reinterpreted as an Ollama model",
             )
         if ":cloud" in model and backend == "local-ollama":
@@ -2518,7 +2697,6 @@ def _validate_model(
                 configuration,
                 provenance,
                 backend,
-                defaults,
                 "a ':cloud' model requires backend 'cloud-ollama'",
             )
         if not _OLLAMA_MODEL_PATTERN.fullmatch(model):
@@ -2526,7 +2704,6 @@ def _validate_model(
                 configuration,
                 provenance,
                 backend,
-                defaults,
                 "model is not a valid Ollama model slug",
             )
         return
@@ -2535,7 +2712,6 @@ def _validate_model(
             configuration,
             provenance,
             backend,
-            defaults,
             "a ':cloud' model requires backend 'cloud-ollama'",
         )
 
@@ -2544,7 +2720,6 @@ def _model_error(
     configuration: ProductConfiguration,
     provenance: Provenance,
     backend: str,
-    defaults: BackendDefaults,
     problem: str,
 ) -> ConfigurationError:
     from_file = provenance.source == "configuration file"
@@ -2562,12 +2737,12 @@ def _model_error(
     )
     message = (
         f"{origin} is not valid for backend '{backend}': {problem}; "
-        f"{_MODEL_REQUIREMENTS.get(backend, '')}, for example '{defaults.model}'. "
+        f"{_MODEL_REQUIREMENTS.get(backend, '')}. "
         f"{remedy}"
     )
-    if from_file:
-        return _located(configuration, field_path, message)
-    return ConfigurationError(message)
+    return _incompatible_route(
+        configuration, provenance, field_path if from_file else None, message
+    )
 
 
 def _resolve_endpoint(
@@ -3146,6 +3321,37 @@ def _select_customization_directory(path: Path) -> Path | None:
     return path
 
 
+def render_route_options(resolved: ResolvedInference, *, explain: bool) -> list[str]:
+    """Show admitted reasoning and the sources of effective or discarded options."""
+    lines: list[str] = []
+    if resolved.reasoning is not None:
+        lines.append(
+            f"  reasoning: {resolved.reasoning}"
+            f"{_render_provenance(resolved, 'reasoning', explain)}"
+        )
+    if resolved.reasoning_effort is not None:
+        key = (
+            "provider_options"
+            if "provider_options" in resolved.provenance
+            else "reasoning"
+        )
+        lines.append(
+            f"  OpenAI reasoning_effort: {resolved.reasoning_effort}"
+            f"{_render_provenance(resolved, key, explain)}"
+        )
+    if resolved.capability_profile is not None:
+        lines.append(f"  capability profile: {resolved.capability_profile}")
+        lines.append(
+            f"  capability catalog sha256: {resolved.capability_catalog_digest}"
+        )
+    if explain and resolved.discarded_option_sources:
+        for discarded in resolved.discarded_option_sources:
+            lines.append(
+                f"  discarded options bound to a different route [{discarded.detail}]"
+            )
+    return lines
+
+
 def render_configuration(
     configuration: ProductConfiguration,
     resolved: ResolvedInference,
@@ -3187,6 +3393,7 @@ def render_configuration(
         lines.append(
             f"  {label}: {value}{_render_provenance(resolved, label, explain)}"
         )
+    lines.extend(render_route_options(resolved, explain=explain))
     if resolved.upstream_provider is not None:
         provenance = Provenance("packaged default", "documented routing policy")
         if configuration.advanced.routing.upstream_provider is not None:

@@ -23,8 +23,6 @@ _DECISION_PROFILES: dict[str, tuple[str, str | None]] = {
     "openai-compatible": ("openai", "OPENAI_API_KEY"),
     "gemini": ("gemini", "GEMINI_API_KEY"),
 }
-# The local Decision default remains stable even if Review changes models.
-_DECISION_MODEL_DEFAULTS = {"local-ollama": "qwen3.5:4b", "cloud-ollama": "clef"}
 _ALIASES = {"ollama-cloud": "cloud-ollama", "ollama-local": "local-ollama"}
 
 
@@ -291,13 +289,9 @@ def expand_role_routing(
     if picked is not None:
         _, key = _DECISION_PROFILES[picked]
         if dc.get("model") is None:
-            model = _DECISION_MODEL_DEFAULTS.get(picked)
-            if model is None:
-                raise fields.error(
-                    selector,
-                    f"set routing.decision.model or decision.model for {picked}",
-                )
-            dc["model"] = model
+            raise fields.error(
+                selector, f"set routing.decision.model or decision.model for {picked}"
+            )
         if key is not None:
             dc.setdefault("api_key_env", key)
     vals["decision"] = dc

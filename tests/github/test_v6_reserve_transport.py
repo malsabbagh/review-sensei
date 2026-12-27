@@ -57,7 +57,9 @@ class ReserveTransportTests(unittest.TestCase):
                 ).encode()
             )
 
-        provider = OpenAICompatibleProvider(api_key="fixture", opener=open_fixture)
+        provider = OpenAICompatibleProvider(
+            model="gpt-4o-mini", api_key="fixture", opener=open_fixture
+        )
         context.service.provider = provider
         context = replace(
             context,
@@ -125,7 +127,9 @@ class ReserveTransportTests(unittest.TestCase):
             bodies.append(req.data)
             raise HTTPError(req.full_url, 429, "busy", {"Retry-After": "5"}, None)
 
-        provider = OpenAICompatibleProvider(api_key="fixture", opener=reject)
+        provider = OpenAICompatibleProvider(
+            model="gpt-4o-mini", api_key="fixture", opener=reject
+        )
         body = provider.encode_request(request).body
         for shortfall in (1, 0):
             with self.subTest(shortfall=shortfall):

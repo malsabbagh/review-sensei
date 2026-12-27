@@ -49,7 +49,7 @@ class DiagnosticsTests(unittest.TestCase):
             chdir(temporary),
             patch.dict("os.environ", {}, clear=True),
         ):
-            report = run_doctor()
+            report = run_doctor(provider="local-ollama", model="qwen3.5:4b")
             self.assertEqual(report["schema_version"], "v1")
             self.assertEqual(report["status"], "pass")
             self.assertTrue(
@@ -58,7 +58,9 @@ class DiagnosticsTests(unittest.TestCase):
                     for check in report["checks"]
                 )
             )
-            session_report = run_doctor(include_session=True)
+            session_report = run_doctor(
+                include_session=True, provider="local-ollama", model="qwen3.5:4b"
+            )
             self.assertEqual(session_report["status"], "action")
             self.assertIn(
                 ("automation-admission", "action"),
@@ -201,6 +203,8 @@ class DiagnosticsTests(unittest.TestCase):
             )
             with chdir(root), patch.dict("os.environ", {}, clear=True):
                 report = run_doctor(
+                    provider="local-ollama",
+                    model="qwen3.5:4b",
                     stages_dir=stages_dir,
                     categories_dir=categories_dir,
                     context_root=context_dir,
@@ -223,7 +227,10 @@ class DiagnosticsTests(unittest.TestCase):
                     "review_sensei.diagnostics.load_stages_from_dir"
                 ) as load_stages:
                     skipped = run_doctor(
-                        stages_dir=stages_dir, categories_dir=categories_dir
+                        provider="local-ollama",
+                        model="qwen3.5:4b",
+                        stages_dir=stages_dir,
+                        categories_dir=categories_dir,
                     )
                 self.assertTrue(
                     all(
@@ -271,7 +278,7 @@ class DiagnosticsTests(unittest.TestCase):
     def test_resolve_openrouter_profile_reports_remote_inference_without_secret(self):
         with patch.dict("os.environ", {"OPENROUTER_API_KEY": "router-secret"}):
             config = resolve_effective_provider_configuration(
-                profile="openrouter-sonnet"
+                profile="openrouter-sonnet", model="anthropic/claude-3.5-sonnet"
             )
         self.assertEqual(config["provider"], "openrouter")
         self.assertEqual(config["inference_location"], "remote")
@@ -294,7 +301,9 @@ class DiagnosticsTests(unittest.TestCase):
             },
             clear=True,
         ):
-            config = resolve_effective_provider_configuration(provider="openrouter")
+            config = resolve_effective_provider_configuration(
+                provider="openrouter", model="openai/gpt-4o-mini"
+            )
         self.assertEqual(config["provider"], "openrouter")
         self.assertEqual(config["timeout_seconds"], 300.0)
         self.assertEqual(
@@ -306,6 +315,7 @@ class DiagnosticsTests(unittest.TestCase):
         with self.assertRaisesRegex(ReviewInputError, "not allowlisted"):
             resolve_effective_provider_configuration(
                 provider="openrouter",
+                model="anthropic/claude-3.5-sonnet",
                 base_url="https://evil.example/api/v1",
             )
 
@@ -313,6 +323,7 @@ class DiagnosticsTests(unittest.TestCase):
         with self.assertRaisesRegex(ReviewInputError, "does not match profile"):
             resolve_effective_provider_configuration(
                 profile="openrouter-sonnet",
+                model="anthropic/claude-3.5-sonnet",
                 provider="ollama",
             )
 
@@ -320,6 +331,7 @@ class DiagnosticsTests(unittest.TestCase):
         doctor = run_doctor(
             include_network=True,
             profile="openrouter-sonnet",
+            model="anthropic/claude-3.5-sonnet",
             provider="openrouter",
             allow_data_egress=False,
         )
@@ -330,7 +342,11 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertIn("data-egress authorization", endpoint["detail"])
 
     def test_doctor_reports_missing_openrouter_credential(self):
-        doctor = run_doctor(profile="openrouter-sonnet", provider="openrouter")
+        doctor = run_doctor(
+            profile="openrouter-sonnet",
+            model="anthropic/claude-3.5-sonnet",
+            provider="openrouter",
+        )
         credential = next(
             check for check in doctor["checks"] if check["name"] == "credential"
         )
@@ -341,7 +357,12 @@ class DiagnosticsTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         config = root / "fixture-config.yml"
         config.write_text("schema: 1\n", encoding="utf-8")
-        doctor = run_doctor(config=config, profile="local-private", provider="ollama")
+        doctor = run_doctor(
+            config=config,
+            profile="local-private",
+            provider="ollama",
+            model="qwen3.5:4b",
+        )
         self.assertIn("provider_configuration", doctor)
         self.assertEqual(doctor["provider_configuration"]["provider"], "ollama")
         self.assertEqual(
@@ -352,6 +373,7 @@ class DiagnosticsTests(unittest.TestCase):
             config=config,
             diff=DIFF,
             profile="openrouter-sonnet",
+            model="anthropic/claude-3.5-sonnet",
             provider="openrouter",
         )
         self.assertEqual(plan["provider_configuration"]["provider"], "openrouter")
@@ -516,6 +538,7 @@ class DiagnosticProbeTests(unittest.TestCase):
                 opener=opener,
                 model="qwen3.5:4b",
                 provider_mode="local",
+                provider="local-ollama",
                 base_url="http://127.0.0.1:11434/api",
             )
         self.assertEqual(report["status"], "pass")

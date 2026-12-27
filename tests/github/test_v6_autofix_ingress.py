@@ -161,7 +161,7 @@ class HostedAutofixIngressTest(unittest.TestCase):
                 for name in (
                     "workflow_reader",
                     "_load_trusted_configuration",
-                    "plan_hosted_execution",
+                    "bind_routes",
                     "default_registry",
                     "ConversationPublisher",
                 )

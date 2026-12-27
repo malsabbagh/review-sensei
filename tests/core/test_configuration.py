@@ -104,7 +104,7 @@ class ConfigurationDocumentTests(unittest.TestCase):
         configuration = parse(
             "schema: 1\ninference:\n  backend:\n  model: qwen3.5:4b\n"
         )
-        self.assertEqual(configuration.inference.backend, "local-ollama")
+        self.assertIsNone(configuration.inference.backend)
         self.assertFalse(configuration.is_declared("inference.backend"))
         self.assertTrue(configuration.is_declared("inference.model"))
 
@@ -181,7 +181,10 @@ class ConfigurationDocumentTests(unittest.TestCase):
         )
         with self.assertRaises(ConfigurationError) as error:
             resolve_inference(
-                parse("schema: 1\ninference:\n  model: ${OLLAMA_MODEL}\n")
+                parse(
+                    "schema: 1\ninference:\n  backend: local-ollama\n  model: ${OLLAMA_MODEL}\n"
+                ),
+                environ={},
             )
         self.assertIn("not valid for backend 'local-ollama'", str(error.exception))
 
@@ -277,7 +280,9 @@ class ConfigurationDocumentTests(unittest.TestCase):
 
 class ConfigurationResolutionTests(unittest.TestCase):
     def test_none_configuration_is_defaulted_before_endpoint_validation(self):
-        resolved = resolve_inference(None, cli_provider="openai-compatible", environ={})
+        resolved = resolve_inference(
+            None, cli_provider="openai-compatible", cli_model="gpt-4o-mini", environ={}
+        )
         self.assertEqual(resolved.base_url, "https://api.openai.com/v1")
         self.assertFalse(resolved.allow_custom_endpoint)
         with (
@@ -287,14 +292,19 @@ class ConfigurationResolutionTests(unittest.TestCase):
             ),
             self.assertRaises(ConfigurationError) as error,
         ):
-            resolve_inference(None, cli_provider="openai-compatible", environ={})
+            resolve_inference(
+                None,
+                cli_provider="openai-compatible",
+                cli_model="gpt-4o-mini",
+                environ={},
+            )
         self.assertIn("advanced.endpoint.base_url", str(error.exception))
         self.assertIn("synthetic endpoint rejection", str(error.exception))
 
     def test_endpoint_permission_requires_exact_url_except_trailing_slashes(self):
         resolved = resolve_inference(
             parse(
-                "schema: 1\ninference:\n  backend: openai-compatible\n"
+                "schema: 1\ninference:\n  backend: openai-compatible\n  model: gpt-4o-mini\n"
                 "advanced:\n  endpoint:\n"
                 "    base_url: https://gateway.example/v1\n"
                 "    allow_custom_endpoint: true\n"
@@ -328,7 +338,7 @@ class ConfigurationResolutionTests(unittest.TestCase):
         for name in documented_backend_names():
             defaults = BACKEND_DEFAULTS[name]
             self.assertEqual(defaults.backend, name)
-            self.assertTrue(defaults.model)
+            self.assertTrue(defaults.base_url)
             self.assertFalse(defaults.internal)
 
     def test_no_override_uses_the_configuration_file(self):
@@ -341,15 +351,10 @@ class ConfigurationResolutionTests(unittest.TestCase):
         self.assertEqual(resolved.inference_location, "remote")
         self.assertEqual(resolved.source_of("backend").source, "configuration file")
 
-    def test_packaged_defaults_apply_without_a_configuration_file(self):
-        resolved = resolve_inference(default_configuration(), environ={})
-        defaults = BACKEND_DEFAULTS["local-ollama"]
-        self.assertEqual(resolved.backend, "local-ollama")
-        self.assertEqual(resolved.model, defaults.model)
-        self.assertEqual(resolved.base_url, defaults.base_url)
-        self.assertEqual(resolved.runner_kind, "local")
-        self.assertEqual(resolved.inference_location, "local")
-        self.assertEqual(resolved.source_of("model").source, "packaged default")
+    def test_live_route_without_configuration_is_refused(self):
+        with self.assertRaises(ConfigurationError) as error:
+            resolve_inference(default_configuration(), environ={})
+        self.assertEqual(error.exception.diagnostic, "llm_route_unconfigured")
 
     def test_model_only_override_keeps_the_configured_backend(self):
         configuration = parse(MINIMAL)
@@ -360,32 +365,26 @@ class ConfigurationResolutionTests(unittest.TestCase):
         self.assertEqual(resolved.model, "qwen3.6:8b")
         self.assertEqual(resolved.source_of("model").detail, "REVIEWSENSEI_MODEL")
 
-    def test_provider_only_override_uses_the_backend_default_model(self):
-        configuration = parse("schema: 1\ninference:\n  backend: local-ollama\n")
-        resolved = resolve_inference(
-            configuration, environ={"REVIEWSENSEI_PROVIDER": "cloud-ollama"}
-        )
-        self.assertEqual(resolved.backend, "cloud-ollama")
-        self.assertEqual(resolved.model, BACKEND_DEFAULTS["cloud-ollama"].model)
-        self.assertEqual(resolved.base_url, "https://ollama.com/api")
+    def test_provider_only_override_needs_a_configured_model(self):
+        config = parse("schema: 1\ninference:\n  backend: local-ollama\n")
+        with self.assertRaises(ConfigurationError) as error:
+            resolve_inference(config, environ={"REVIEWSENSEI_PROVIDER": "cloud-ollama"})
+        self.assertEqual(error.exception.diagnostic, "llm_route_unconfigured")
 
-    def test_provider_only_override_keeps_a_model_valid_for_the_new_backend(self):
+    def test_matching_provider_override_keeps_its_configured_model(self):
         resolved = resolve_inference(
-            parse(MINIMAL), environ={"REVIEWSENSEI_PROVIDER": "cloud-ollama"}
+            parse(MINIMAL), environ={"REVIEWSENSEI_PROVIDER": "local-ollama"}
         )
-        self.assertEqual(resolved.backend, "cloud-ollama")
+        self.assertEqual(resolved.backend, "local-ollama")
         self.assertEqual(resolved.model, "qwen3.5:4b")
 
-    def test_provider_only_override_explains_an_invalid_model(self):
+    def test_provider_only_override_refuses_to_inherit_another_backends_model(self):
         with self.assertRaises(ConfigurationError) as error:
             resolve_inference(
                 parse(MINIMAL), environ={"REVIEWSENSEI_PROVIDER": "openrouter"}
             )
-        message = str(error.exception)
-        self.assertIn("inference.model", message)
-        self.assertIn("not valid for backend 'openrouter'", message)
-        self.assertIn("vendor/model", message)
-        self.assertIn("REVIEWSENSEI_MODEL", message)
+        self.assertEqual(error.exception.diagnostic, "llm_route_incompatible")
+        self.assertIn("compatible explicit model", str(error.exception))
 
     def test_provider_and_model_override_together(self):
         resolved = resolve_inference(
@@ -456,7 +455,7 @@ class ConfigurationResolutionTests(unittest.TestCase):
         self.assertIn("not a canonical backend", str(error.exception))
         resolved = resolve_inference(parse(MINIMAL), cli_provider="fixture", environ={})
         self.assertEqual(resolved.backend, "fixture")
-        self.assertEqual(resolved.model, "qwen3.5:4b")
+        self.assertEqual(resolved.model, "fixture-v1")
         self.assertEqual(resolved.source_of("backend").source, "command line")
         self.assertEqual(resolved.inference_location, "local")
 
@@ -486,7 +485,7 @@ class ConfigurationResolutionTests(unittest.TestCase):
         with self.assertRaises(ConfigurationError) as error:
             resolve_inference(
                 parse(
-                    "schema: 1\nadvanced:\n  endpoint:\n"
+                    MINIMAL + "advanced:\n  endpoint:\n"
                     "    base_url: http://127.0.0.1:11434/api\n"
                 ),
                 environ={},
@@ -494,7 +493,7 @@ class ConfigurationResolutionTests(unittest.TestCase):
         self.assertIn("allow_custom_endpoint", str(error.exception))
         resolved = resolve_inference(
             parse(
-                "schema: 1\nadvanced:\n  endpoint:\n"
+                MINIMAL + "advanced:\n  endpoint:\n"
                 "    base_url: http://127.0.0.1:11434/api\n"
                 "    allow_custom_endpoint: true\n"
             ),
@@ -507,7 +506,7 @@ class ConfigurationResolutionTests(unittest.TestCase):
         with self.assertRaises(ConfigurationError) as error:
             resolve_inference(
                 parse(
-                    "schema: 1\nadvanced:\n  endpoint:\n"
+                    MINIMAL + "advanced:\n  endpoint:\n"
                     "    base_url: http://reviewer.example.com/api\n"
                     "    allow_custom_endpoint: true\n"
                 ),
@@ -522,7 +521,7 @@ class ConfigurationResolutionTests(unittest.TestCase):
             with self.assertRaises(ConfigurationError):
                 resolve_inference(
                     parse(
-                        "schema: 1\nadvanced:\n  endpoint:\n"
+                        MINIMAL + "advanced:\n  endpoint:\n"
                         f"    base_url: {base_url}\n"
                         "    allow_custom_endpoint: true\n"
                     ),
@@ -536,7 +535,7 @@ class ConfigurationResolutionTests(unittest.TestCase):
         ):
             resolved = resolve_inference(
                 parse(
-                    "schema: 1\nadvanced:\n  endpoint:\n"
+                    MINIMAL + "advanced:\n  endpoint:\n"
                     f"    base_url: {base_url}\n"
                     "    allow_custom_endpoint: true\n"
                 ),
@@ -569,9 +568,7 @@ class ConfigurationResolutionTests(unittest.TestCase):
     def test_credential_reference_is_only_configurable_for_openai_compatible(self):
         with self.assertRaises(ConfigurationError) as error:
             resolve_inference(
-                parse(
-                    "schema: 1\nadvanced:\n  endpoint:\n    credential_env: MY_KEY\n"
-                ),
+                parse(MINIMAL + "advanced:\n  endpoint:\n    credential_env: MY_KEY\n"),
                 environ={},
             )
         self.assertIn(
@@ -579,7 +576,7 @@ class ConfigurationResolutionTests(unittest.TestCase):
         )
         resolved = resolve_inference(
             parse(
-                "schema: 1\ninference:\n  backend: openai-compatible\n"
+                "schema: 1\ninference:\n  backend: openai-compatible\n  model: gpt-4o-mini\n"
                 "advanced:\n  endpoint:\n    credential_env: MY_GATEWAY_KEY\n"
             ),
             environ={"MY_GATEWAY_KEY": "secret"},
@@ -592,7 +589,7 @@ class ConfigurationResolutionTests(unittest.TestCase):
         with self.assertRaises(ConfigurationError) as error:
             resolve_inference(
                 parse(
-                    "schema: 1\nadvanced:\n  routing:\n    upstream_provider: morph\n"
+                    MINIMAL + "advanced:\n  routing:\n    upstream_provider: morph\n"
                 ),
                 environ={},
             )
@@ -620,14 +617,14 @@ class ConfigurationResolutionTests(unittest.TestCase):
     def test_explicit_egress_and_resource_opt_ins_stay_explicit(self):
         resolved = resolve_inference(
             parse(
-                "schema: 1\nadvanced:\n  egress:\n    allow_data_egress: true\n"
+                MINIMAL + "advanced:\n  egress:\n    allow_data_egress: true\n"
                 "  resources:\n    timeout_seconds: 30\n"
                 "    max_provider_calls: 4\n"
             ),
             environ={},
         )
         configuration = parse(
-            "schema: 1\nadvanced:\n  egress:\n    allow_data_egress: true\n"
+            MINIMAL + "advanced:\n  egress:\n    allow_data_egress: true\n"
             "  resources:\n    timeout_seconds: 30\n"
             "    max_provider_calls: 4\n"
         )
@@ -788,7 +785,7 @@ class ConfigurationRenderingTests(unittest.TestCase):
 
     def test_explain_reports_declared_advanced_fields(self):
         configuration = parse(
-            "schema: 1\nadvanced:\n  egress:\n    allow_data_egress: true\n"
+            MINIMAL + "advanced:\n  egress:\n    allow_data_egress: true\n"
             "  large_changes:\n    orchestrate: true\n"
         )
         resolved = resolve_inference(configuration, environ={})
@@ -799,7 +796,7 @@ class ConfigurationRenderingTests(unittest.TestCase):
 
     def test_explain_reports_declared_symbol_context_fields_when_disabled(self):
         configuration = parse(
-            "schema: 1\nadvanced:\n  context:\n    symbol_context:\n"
+            MINIMAL + "advanced:\n  context:\n    symbol_context:\n"
             "      enabled: false\n      max_files: 4\n"
         )
         resolved = resolve_inference(configuration, environ={})
@@ -860,18 +857,20 @@ class ConfigurationCliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = self._write(tmp, MINIMAL)
             stderr = io.StringIO()
-            with patch.dict("os.environ", {"REVIEWSENSEI_PROVIDER": "openrouter"}):
+            with patch.dict(
+                "os.environ", {"REVIEWSENSEI_PROVIDER": "openrouter"}, clear=True
+            ):
                 with redirect_stderr(stderr):
                     with patch("sys.stdout", io.StringIO()):
                         status = main(["config", "validate", "--config", str(path)])
             self.assertEqual(status, 2)
-            self.assertIn("not valid for backend 'openrouter'", stderr.getvalue())
+            self.assertIn("compatible explicit model", stderr.getvalue())
 
     def test_config_validate_rejects_retired_environment_settings(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = self._write(tmp, MINIMAL)
             stderr = io.StringIO()
-            with patch.dict("os.environ", {"AUTO_APPROVE": "true"}):
+            with patch.dict("os.environ", {"AUTO_APPROVE": "true"}, clear=True):
                 with redirect_stderr(stderr):
                     with patch("sys.stdout", io.StringIO()):
                         status = main(["config", "validate", "--config", str(path)])
@@ -885,7 +884,7 @@ class ConfigurationCliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = self._write(tmp, MINIMAL)
             stderr = io.StringIO()
-            with patch.dict("os.environ", {"OLLAMA_MODEL": "qwen3.5:4b"}):
+            with patch.dict("os.environ", {"OLLAMA_MODEL": "qwen3.5:4b"}, clear=True):
                 with redirect_stderr(stderr):
                     with patch("sys.stdout", io.StringIO()):
                         status = main(["config", "validate", "--config", str(path)])
@@ -967,7 +966,9 @@ class ConfigurationCliTests(unittest.TestCase):
 
 class ConfigurationScalarTests(unittest.TestCase):
     def test_quoted_scalars_decode_supported_escapes(self):
-        configuration = parse('schema: 1\ninference:\n  model: "qwen3\\u002e5:4b"\n')
+        configuration = parse(
+            'schema: 1\ninference:\n  backend: local-ollama\n  model: "qwen3\\u002e5:4b"\n'
+        )
         self.assertEqual(configuration.inference.model, "qwen3.5:4b")
         resolved = resolve_inference(configuration, environ={})
         self.assertEqual(resolved.model, "qwen3.5:4b")
@@ -1023,7 +1024,7 @@ class ConfigurationScalarTests(unittest.TestCase):
         self.assertIn("inference.backend", str(number_field.exception))
         self.assertIn("must be a string", str(number_field.exception))
         null_field = parse("schema: 1\ninference:\n  backend: null\n")
-        self.assertEqual(null_field.inference.backend, "local-ollama")
+        self.assertIsNone(null_field.inference.backend)
         self.assertFalse(null_field.is_declared("inference.backend"))
         with self.assertRaises(ConfigurationError) as negative:
             parse("schema: 1\nadvanced:\n  resources:\n    max_provider_calls: -1\n")

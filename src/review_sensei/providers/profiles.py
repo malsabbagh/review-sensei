@@ -1,7 +1,7 @@
 """Deterministic, named provider profiles.
 
 Profiles are configuration presets, not failover routes.  Selecting one chooses
-exactly one provider endpoint and model; callers must provide a credential when
+one qualified endpoint and allowed model set; callers explicitly select a model and provide a credential when
 the profile requires one.  Optional per-stage models stay on that same adapter
 and endpoint.  No environment lookup happens in this module.
 """
@@ -12,8 +12,8 @@ from dataclasses import dataclass, field
 from typing import Literal, Mapping
 
 from ..errors import ProviderError, UnknownProviderProfileError
+from ..llm_capability_data import packaged_profile_rows
 from .openrouter import (
-    DEFAULT_OPENROUTER_BASE_URL,
     OpenRouterRoutingPolicy,
     is_allowlisted_openrouter_endpoint,
 )
@@ -114,13 +114,24 @@ class ProviderProfile:
             {name: model for name, model in self.stage_models},
         )
 
-    def model_for_stage(self, stage_name: str) -> str:
-        """Return the profile model for ``stage_name``, defaulting to the run model."""
+    @property
+    def backend(self) -> str:
+        """The canonical backend admitted by this profile's adapter and scope."""
+        if self.provider == "ollama":
+            return "local-ollama" if self.endpoint_scope == "local" else "cloud-ollama"
+        return self.provider
+
+    def accepts_provider(self, provider: str) -> bool:
+        """An adapter alias is allowed, but an explicit backend must match scope."""
+        return provider.strip().casefold() in (self.provider, self.backend)
+
+    def model_for_stage(self, stage_name: str) -> str | None:
+        """Return extra stage model qualification, never a default route."""
 
         if not isinstance(stage_name, str) or not stage_name.strip():
             raise ValueError("stage name must be a non-empty string")
         mapping: Mapping[str, str] = self._stage_models_map
-        return mapping.get(stage_name.strip(), self.model)
+        return mapping.get(stage_name.strip())
 
     def allowed_models(self) -> frozenset[str]:
         """Return the closed set of models this profile may select."""
@@ -135,68 +146,21 @@ class ProviderProfile:
         return dict(self.openrouter_policy.identity_fields())
 
 
-PROVIDER_PROFILES: dict[str, ProviderProfile] = {
-    "local-private": ProviderProfile(
-        name="local-private",
-        provider="ollama",
-        model="qwen3.5:4b",
-        base_url="http://127.0.0.1:11434/api",
-        endpoint_scope="local",
-        timeout_seconds=900,
-        max_output_tokens=4096,
-    ),
-    "fast-triage": ProviderProfile(
-        name="fast-triage",
-        provider="openai-compatible",
-        model="gpt-4o-mini",
-        base_url="https://api.openai.com/v1",
-        endpoint_scope="remote",
-        timeout_seconds=120,
-        max_output_tokens=2048,
-        api_key_env="OPENAI_API_KEY",
-        requires_api_key=True,
-    ),
-    # deepseek-v4.1-flash:cloud is the documented Ollama Cloud default across README,
-    # workflows, and installation docs; it requires a provisioned Ollama Cloud
-    # account and OLLAMA_API_KEY rather than a local model pull.
-    "deep-verification": ProviderProfile(
-        name="deep-verification",
-        provider="ollama",
-        model="deepseek-v4.1-flash:cloud",
-        base_url="https://ollama.com/api",
-        endpoint_scope="remote",
-        timeout_seconds=900,
-        max_output_tokens=8192,
-        api_key_env="OLLAMA_API_KEY",
-        requires_api_key=True,
-    ),
-    "openrouter-sonnet": ProviderProfile(
-        name="openrouter-sonnet",
-        provider="openrouter",
-        model="anthropic/claude-3.5-sonnet",
-        base_url=DEFAULT_OPENROUTER_BASE_URL,
-        endpoint_scope="remote",
-        timeout_seconds=120,
-        max_output_tokens=4096,
-        api_key_env="OPENROUTER_API_KEY",
-        requires_api_key=True,
-        openrouter_policy=OpenRouterRoutingPolicy(upstream_provider="anthropic"),
-        qualification_status="unqualified",
-    ),
-    "openrouter-gpt": ProviderProfile(
-        name="openrouter-gpt",
-        provider="openrouter",
-        model="openai/gpt-4o-mini",
-        base_url=DEFAULT_OPENROUTER_BASE_URL,
-        endpoint_scope="remote",
-        timeout_seconds=120,
-        max_output_tokens=2048,
-        api_key_env="OPENROUTER_API_KEY",
-        requires_api_key=True,
-        openrouter_policy=OpenRouterRoutingPolicy(upstream_provider="openai"),
-        qualification_status="unqualified",
-    ),
-}
+def _load_profiles() -> dict[str, ProviderProfile]:
+    profiles: dict[str, ProviderProfile] = {}
+    for name, row in packaged_profile_rows().items():
+        fields = dict(row)
+        upstream = fields.pop("openrouter_upstream", None)
+        if upstream is not None:
+            fields["openrouter_policy"] = OpenRouterRoutingPolicy(
+                upstream_provider=upstream
+            )
+        # The packaged model is a qualified member, not an invocation default.
+        profiles[name] = ProviderProfile(name=name, **fields)
+    return profiles
+
+
+PROVIDER_PROFILES = _load_profiles()
 
 _ALIASES = {
     "local": "local-private",

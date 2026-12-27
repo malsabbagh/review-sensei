@@ -44,6 +44,7 @@ from ..failure_observation import (
 from ..learnings import (
     load_repository_learnings,
 )
+from ..local_decision_route import resolve_local_decision_model
 from ..models import (
     LearningEntry,
     ReviewRequest,
@@ -70,7 +71,9 @@ from ..validation import read_bounded_utf8
 from ..workflow import prepare_diff
 from .inference_config import (
     _env_flag,
+    _explicit_cli_value,
     _facade,
+    _plan_primary_stage_routes,
     _review_exit_status,
     resolve_review_inference,
 )
@@ -336,7 +339,49 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                     "(--session-ledger or --github-session-ledger), "
                     "repository/PR identity, and 40-character base/head SHAs"
                 )
-        provider_settings, api_key = resolve_review_inference(args, args_list)
+        use_local_llm_routes = hosted_hooks is None and not hosted_session_ledger
+        work_configuration = load_configuration(
+            getattr(args, "config", None),
+            include_shared_routing=use_local_llm_routes,
+        )
+        if use_local_llm_routes:
+            # Respect the union of exact Decision and shadow option names;
+            # neither source can replace a key, endpoint or permission.
+            from ..configuration import ProviderEnvironment
+            from ..llm_routing import review_route_environment_names
+
+            decision_environment = ProviderEnvironment(
+                os.environ,
+                review_route_environment_names("decision")
+                | review_route_environment_names("decision-shadow"),
+            )
+            decision = resolve_local_decision_model(
+                work_configuration, environ=decision_environment
+            )
+            if decision != work_configuration.decision:
+                if (
+                    transaction_requested
+                    or getattr(args, "work_recovery_dir", None) is not None
+                ):
+                    raise ReviewInputError(
+                        "llm_route_incompatible: local Decision overrides do not change "
+                        "an existing transaction or recovery identity",
+                        diagnostic="llm_route_incompatible",
+                    )
+                work_configuration = replace(work_configuration, decision=decision)
+        explicit_provider = _explicit_cli_value(args, args_list, "provider")
+        explicit_model = _explicit_cli_value(args, args_list, "model")
+        provider_settings, api_key = resolve_review_inference(
+            args,
+            args_list,
+            include_shared_routing=use_local_llm_routes,
+            allow_reasoning=(
+                not transaction_requested
+                and getattr(args, "work_recovery_dir", None) is None
+                and getattr(args, "work_recovery_key_file", None) is None
+            ),
+            configuration=work_configuration,
+        )
         if args.stages_dir and args.stage_overlays_dir:
             raise ReviewInputError(
                 "--stages-dir and --stage-overlays-dir cannot both be specified"
@@ -346,7 +391,6 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                 "--categories-dir requires --stages-dir or --stage-overlays-dir"
             )
         limits = _facade().DEFAULT_REVIEW_LIMITS
-        work_configuration = load_configuration(getattr(args, "config", None))
         workspace_info, workspace_id = _resolve_cli_workspace_root(
             args, work_configuration
         )
@@ -466,6 +510,38 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                 stage_overlays_dir=args.stage_overlays_dir,
                 categories_dir=args.categories_dir,
             )
+        stage_models = {}
+        stage_efforts = {}
+        if use_local_llm_routes:
+            routes = _plan_primary_stage_routes(
+                work_configuration,
+                stages=stages if stages is not None else _facade().DEFAULT_STAGES,
+                backend=args._sensei_backend,
+                model=provider_settings.model,
+                explicit_provider=explicit_provider
+                if isinstance(explicit_provider, str)
+                else None,
+                explicit_model=explicit_model
+                if isinstance(explicit_model, str)
+                else None,
+                explicit_reasoning=args.reasoning,
+                explicit_options=getattr(args, "_sensei_provider_options", None),
+                run_profile=provider_settings.profile,
+                endpoint=args.base_url,
+            )
+            for name, route in routes.items():
+                if (route.backend, route.model, route.reasoning_effort) != (
+                    args._sensei_backend,
+                    provider_settings.model,
+                    provider_settings.reasoning_effort,
+                ):
+                    stage_models[name] = route.model
+                    stage_efforts[name] = route.reasoning_effort
+            if stage_models and (transaction_requested or work_recovery is not None):
+                raise ReviewInputError(
+                    "llm_route_incompatible: stage overrides cannot change a transaction or recovery identity",
+                    diagnostic="llm_route_incompatible",
+                )
         from ..convergence import (
             OPERATOR_REVIEW_MODES,
             resolve_review_convergence_policy,
@@ -770,6 +846,11 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
             registry=_facade().default_registry(),
             settings=provider_settings,
             stages=stages if stages is not None else _facade().DEFAULT_STAGES,
+            **(
+                {"stage_models": stage_models, "stage_efforts": stage_efforts}
+                if stage_models
+                else {}
+            ),
         )
 
         service = _facade().ReviewService(

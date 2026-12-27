@@ -90,8 +90,8 @@ running `qwen3.5:4b`):
 
 ```bash
 review-sensei prepare-diff --repository . --base-ref main --head-ref HEAD --output pr.patch
-review-sensei plan --diff pr.patch --json
-review-sensei --diff pr.patch --format json --output review.json
+review-sensei plan --diff pr.patch --provider local-ollama --model qwen3.5:4b --json
+review-sensei --diff pr.patch --provider local-ollama --model qwen3.5:4b --format json --output review.json
 ```
 
 Verify local workstation readiness offline with `review-sensei doctor --json`
@@ -144,25 +144,27 @@ callers still honor `api_request_limit` (default `512`; see
 Select a backend on the command line when one run needs a different one:
 
 ```bash
-review-sensei --diff pr.patch --provider local-ollama
+review-sensei --diff pr.patch --provider local-ollama --model qwen3.5:4b
 review-sensei --diff pr.patch --provider local-ollama --model qwen3.5:8b
 ```
 
 Hosted backends are explicit, and each one requires its own credential:
 
 ```bash
-OLLAMA_API_KEY="your-key" review-sensei --diff pr.patch --provider cloud-ollama
-OPENROUTER_API_KEY="your-key" review-sensei --diff pr.patch --provider openrouter
-OPENAI_API_KEY="your-key" review-sensei --diff pr.patch --provider openai-compatible
+OLLAMA_API_KEY="your-key" review-sensei --diff pr.patch --provider cloud-ollama --model deepseek-v4.1-flash:cloud
+OPENROUTER_API_KEY="your-key" review-sensei --diff pr.patch --provider openrouter --model deepseek/deepseek-v4.1-flash
+OPENAI_API_KEY="your-key" review-sensei --diff pr.patch --provider openai-compatible --model gpt-4o-mini
 ```
 
 A backend that needs no credential never receives one implicitly: a key
 exported for another backend does not travel to `local-ollama`.
 
-The packaged model for the selected backend applies unless `inference.model`
-names another one. `REVIEWSENSEI_PROVIDER` and `REVIEWSENSEI_MODEL` remain the
-only supported environment overrides; retired variables are reported with their
-replacements by `review-sensei config`.
+Live review requires an explicitly configured provider and model. Local
+ReviewSensei supports shared repo routing in `.sensei.yml`, with higher priority
+than native inference fields when both files exist. Explicit CLI options and
+stage, tool, or global environment variables take precedence over both files.
+See the [routing matrix](docs/explicit-llm-routing.md) for local stage support
+and the separate GitHub Actions contract.
 
 Repository context, learnings, and an explicit change identity are optional.
 
@@ -588,15 +590,15 @@ See [ADR 0036](docs/adr/archive/0036-learning-lifecycle-diagnostics-and-feedback
 
 ## Local Ollama
 
-A local review defaults to the `local-ollama` backend and needs no credential.
-State it explicitly in `.reviewsensei.yml` when the repository should not rely
-on the packaged default:
+The `local-ollama` backend needs no credential. Configure both the backend and
+model in `.reviewsensei.yml` if you do not use a shared or environment route:
 
 ```yaml
 schema: 1
 
 inference:
   backend: local-ollama
+  model: qwen3.5:4b
 ```
 
 ```bash
@@ -611,7 +613,7 @@ requests unless `--api-key-env` names it.
 
 ## Providers
 
-Local Ollama (`qwen3.5:4b`) is the default CLI primary reviewer. The core
+Local Ollama (`qwen3.5:4b`) is one selectable CLI primary reviewer. The core
 registry adapters are `ollama`, `openai-compatible`, `openrouter`, `gemini`,
 and the `fixture` test seam. Canonical backends — `local-ollama`,
 `cloud-ollama`, `openai-compatible`, `openrouter`, `gemini`, and `fixture` — are

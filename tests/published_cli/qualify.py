@@ -141,6 +141,9 @@ def cases(
         ),
     }
 
+    # A valid explicit pair isolates the field under test. Keep these fixtures
+    # local to config probes so review cases still exercise their own routes.
+    local_route = {"inference.backend": "local-ollama", "inference.model": "synthetic"}
     # Acceptance uses config validate to avoid spending inference work on maxima.
     for field, (default, maximum, kind) in numeric.items():
         vals = {
@@ -173,7 +176,7 @@ def cases(
                 "yaml-numeric",
                 ["config", "validate", "--config", "config.yml"],
                 0 if accepted else 2,
-                fields=fields,
+                fields={**local_route, **fields},
             )
     for field, default in BOOLS.items():
         for label, v, ok in [
@@ -190,16 +193,31 @@ def cases(
                 "yaml-bool",
                 ["config", "validate", "--config", "config.yml"],
                 0 if ok else 2,
-                fields={} if v is None else {field: None if v == "NULL" else v},
+                fields={
+                    **local_route,
+                    **({} if v is None else {field: None if v == "NULL" else v}),
+                },
             )
     for field, legal in ENUMS.items():
         for v in legal + ["invalid", 0, False, None]:
+            route = local_route
+            env = {}
+            if field == "inference.backend":
+                model = {
+                    "cloud-ollama": "synthetic:cloud",
+                    "openrouter": "custom/model",
+                }.get(v, "synthetic")
+                route = {"inference.model": model}
+                if v is None:
+                    # Null parses as unset. Supply the provider for this case only.
+                    env = {"REVIEWSENSEI_PROVIDER": "local-ollama"}
             add(
                 field + "-" + str(v),
                 "yaml-enum",
                 ["config", "validate", "--config", "config.yml"],
                 0 if v in legal or v is None else 2,
-                fields={field: v},
+                fields={**route, field: v},
+                env=env,
             )
     for field, valid, invalid in [
         ("inference.model", ["ab", "fixture-v1"], ["", True, 1]),
@@ -227,6 +245,7 @@ def cases(
                 ["config", "validate", "--config", "config.yml"],
                 0 if index < len(valid) or v == [] else 2,
                 fields={
+                    **local_route,
                     **(
                         {
                             "inference.backend": "openrouter",
@@ -258,8 +277,9 @@ def cases(
             2,
             config=text,
         )
+    header = yaml_fields(local_route)
     for n in [65535, 65536, 65537]:
-        text = "schema: 1\n" + ("#" + ("x" * (n - 12)) + "\n")
+        text = header + "#" + "x" * (n - len(header) - 2) + "\n"
         assert len(text) == n
         add(
             "config-bytes-" + str(n),
@@ -274,7 +294,7 @@ def cases(
             "yaml-parser",
             ["config", "validate", "--config", "config.yml"],
             0 if n <= 2000 else 2,
-            config="schema: 1\n" + "#\n" * (n - 1),
+            config=header + "#\n" * (n - len(header.splitlines())),
         )
     for n in [4093, 4094, 4095, 4096, 4097]:
         add(
@@ -282,7 +302,7 @@ def cases(
             "yaml-parser",
             ["config", "validate", "--config", "config.yml"],
             0 if n <= 4094 else 2,
-            fields={"inference.model": "a" * n},
+            fields={**local_route, "inference.model": "a" * n},
         )
     for n in [127, 128, 129]:
         add(
@@ -290,7 +310,10 @@ def cases(
             "yaml-parser",
             ["config", "validate", "--config", "config.yml"],
             0 if n <= 128 else 2,
-            fields={"advanced.context.symbol_context.allowed_paths": ["x.py"] * n},
+            fields={
+                **local_route,
+                "advanced.context.symbol_context.allowed_paths": ["x.py"] * n,
+            },
         )
     for field, limit in [
         ("title", 4096),
@@ -663,7 +686,7 @@ def cases(
             "precedence-" + label,
             "config-precedence",
             ["config", "show", "--config", "config.yml", "--explain"],
-            fields={"inference.model": "yaml-v1"},
+            fields={**local_route, "inference.model": "yaml-v1"},
             env=env,
             stdout_contains="model: env-v1" if label == "env" else "model: yaml-v1",
         )
@@ -671,7 +694,7 @@ def cases(
         "precedence-cli",
         "config-precedence",
         ["config", "show", "--config", "config.yml", "--model", "cli-v1", "--explain"],
-        fields={"inference.model": "yaml-v1"},
+        fields={**local_route, "inference.model": "yaml-v1"},
         env={"REVIEWSENSEI_MODEL": "env-v1"},
         stdout_contains="model: cli-v1",
     )

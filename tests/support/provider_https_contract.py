@@ -98,6 +98,7 @@ class ProviderHTTPSContractTests(unittest.TestCase):
                 routing_policy=OpenRouterRoutingPolicy("openai"),
             )
         return OpenAICompatibleProvider(
+            model="gpt-4o-mini",
             base_url=base_url,
             api_key="synthetic-key",
             allow_custom_endpoint="api.openai.com" not in base_url,

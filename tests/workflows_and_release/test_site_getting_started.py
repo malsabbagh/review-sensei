@@ -235,7 +235,13 @@ class GettingStartedSiteTests(unittest.TestCase):
             commands,
             [
                 ["review-sensei", "doctor", "--json"],
-                ["review-sensei", "plan", "--diff", "pr.patch", "--json"],
+                [
+                    "review-sensei",
+                    "plan",
+                    "--diff",
+                    "pr.patch",
+                    "--json",
+                ],
             ],
         )
         with tempfile.TemporaryDirectory() as tmp:

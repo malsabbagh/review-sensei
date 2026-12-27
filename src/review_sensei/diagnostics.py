@@ -37,6 +37,8 @@ from .convergence import (
 )
 from .diff import analyze_diff
 from .errors import ReviewInputError, ReviewSenseiError
+from .llm_routing import LLMRouteError, review_route_environment_names
+from .local_decision_route import resolve_local_decision_model
 from .provider_config import (
     LOCAL_LOOPBACK_HOSTS,
     is_allowlisted_openrouter_endpoint,
@@ -45,6 +47,7 @@ from .provider_config import (
 )
 from .providers.gemini import require_gemini_endpoint
 from .providers.openai_compatible import validate_openai_compatible_endpoint
+from .providers.profiles import get_provider_profile
 from .release_manifest import validate_compatibility_manifest
 from .service import DEFAULT_CATEGORY_CATALOG, DEFAULT_STAGES
 from .session import (
@@ -95,7 +98,8 @@ def _diagnostic_provider_configuration(
     ):
         if value is not None and (not isinstance(value, str) or not value.strip()):
             raise ReviewInputError(f"--{name} requires a non-empty value")
-    configuration_file = load_configuration(config)
+    configuration_file = load_configuration(config, include_shared_routing=True)
+    decision = resolve_local_decision_model(configuration_file, environ=os.environ)
     routed = configuration_file.is_declared("routing")
 
     def credential_present(endpoint: str, key: str | None, required: bool) -> bool:
@@ -104,6 +108,18 @@ def _diagnostic_provider_configuration(
         configuration_file.validate_role_credentials(endpoint, key)
         return bool(key and os.environ.get(key, "").strip())
 
+    # Only provider and model overrides participate in selecting the route.
+    # Read the selected key after validating the final CLI endpoint and name.
+    environment = ProviderEnvironment(
+        os.environ,
+        frozenset(
+            review_route_environment_names()
+            | (
+                RETIRED_ENVIRONMENT_SETTINGS.keys()
+                - IGNORED_PROVIDER_ENVIRONMENT_SETTINGS.keys()
+            )
+        ),
+    )
     # Explicit legacy mode is a display-only compatibility seam. The normal
     # CLI path shares review's canonical file/environment/default resolution.
     if profile is not None or provider_mode is not None:
@@ -112,13 +128,37 @@ def _diagnostic_provider_configuration(
                 "--allow-custom-endpoint cannot be combined with --profile or --provider-mode"
             )
         mode = provider_mode_default(provider_mode or "local")
+        selected_profile = (
+            get_provider_profile(profile) if profile is not None else None
+        )
+        canonical_provider = selected_profile.backend if selected_profile else provider
+        if canonical_provider == "ollama":
+            canonical_provider = "cloud-ollama" if mode == "cloud" else "local-ollama"
+        if (
+            selected_profile
+            and provider is not None
+            and not selected_profile.accepts_provider(provider)
+        ):
+            raise LLMRouteError(
+                "llm_route_incompatible",
+                "provider does not match the qualified profile",
+            )
+        resolved_profile = resolve_inference(
+            configuration_file,
+            cli_provider=canonical_provider,
+            cli_model=model,
+            environ=environment,
+            defer_credentials=True,
+        )
         configuration = resolve_effective_provider_configuration(
             profile=profile,
             provider=(
-                "ollama" if provider in {"local-ollama", "cloud-ollama"} else provider
+                selected_profile.provider
+                if selected_profile is not None
+                else resolved_profile.backend
             ),
             base_url=base_url,
-            model=model,
+            model=resolved_profile.model,
             api_key_env=api_key_env,
             provider_mode=mode,
             defer_credentials=routed,
@@ -138,22 +178,10 @@ def _diagnostic_provider_configuration(
                 configuration["credential_env"],
                 configuration["credential_required"],
             )
-        configuration["decision"] = configuration_file.decision.to_dict()
+        configuration["decision"] = decision.to_dict()
         if configuration_file.autofix.enabled:
             configuration["autofix"] = configuration_file.autofix.requested()
         return mode, configuration
-    # Only provider and model overrides participate in selecting the route.
-    # Read the selected key after validating the final CLI endpoint and name.
-    environment = ProviderEnvironment(
-        os.environ,
-        frozenset(
-            {"REVIEWSENSEI_PROVIDER", "REVIEWSENSEI_MODEL"}
-            | (
-                RETIRED_ENVIRONMENT_SETTINGS.keys()
-                - IGNORED_PROVIDER_ENVIRONMENT_SETTINGS.keys()
-            )
-        ),
-    )
     resolved = resolve_inference(
         configuration_file,
         cli_provider=provider,
@@ -219,7 +247,7 @@ def _diagnostic_provider_configuration(
         "timeout_seconds": resolved.timeout_seconds,
         "qualification_status": "unknown",
         "provenance": provenance,
-        "decision": configuration_file.decision.to_dict(),
+        "decision": decision.to_dict(),
         **(
             {"autofix": configuration_file.autofix.requested()}
             if configuration_file.autofix.enabled

@@ -137,9 +137,13 @@ class OllamaCompletionGuardTests(unittest.TestCase):
 
     def test_strict_configuration_and_runtime_mutations_refuse_before_transport(self):
         with self.assertRaises(ValueError):
-            OllamaProvider(require_completion_metadata="yes")
+            OllamaProvider(model="qwen3.5:4b", require_completion_metadata="yes")
         with self.assertRaises(ValueError):
-            OllamaProvider(require_completion_metadata=True, allow_model_override=True)
+            OllamaProvider(
+                model="qwen3.5:4b",
+                require_completion_metadata=True,
+                allow_model_override=True,
+            )
         for attribute, value in [
             ("base_url", "https://other.example/api"),
             ("model", "other"),
@@ -157,7 +161,7 @@ class OllamaCompletionGuardTests(unittest.TestCase):
         self.assertEqual(calls, [])
         for cap in (True, 1.5, 0, -1, 16385):
             with self.subTest(cap=cap), self.assertRaises(ValueError):
-                OllamaProvider(max_output_tokens=cap)
+                OllamaProvider(model="qwen3.5:4b", max_output_tokens=cap)
 
     def test_strict_response_failures_are_sanitized_and_nontransient(self):
         instance, calls = provider(

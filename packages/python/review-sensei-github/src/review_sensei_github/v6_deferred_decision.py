@@ -787,7 +787,15 @@ def _run_deferred_decision_pass_impl(
     decision_provider: ReviewDecisionProvider | None = getattr(
         context.service, "decision_provider", None
     )
-    review_provider = getattr(context.service, "provider", None)
+    verification_provider = getattr(context.service, "verification_provider", None)
+    review_provider = verification_provider or getattr(
+        context.service, "provider", None
+    )
+    verification_model = (
+        verification_provider.model
+        if verification_provider is not None
+        else context.model_name
+    )
 
     if not (
         isinstance(settings, DecisionConfiguration)
@@ -2064,7 +2072,7 @@ def _run_deferred_decision_pass_impl(
                         repository=f"{context.owner}/{context.repo}",
                         base_sha=context.merge_base_sha,
                         head_sha=context.head_sha,
-                        model=context.model_name,
+                        model=verification_model,
                     ),
                     provider=decision_provider,
                     review_provider=review_provider,
@@ -2200,7 +2208,7 @@ def _run_deferred_decision_pass_impl(
                 prompt_cap,
                 work,
                 provider=review_provider,
-                model=context.model_name,
+                model=verification_model,
                 limits=DEFAULT_REVIEW_LIMITS,
                 require_wire=True,
             ):

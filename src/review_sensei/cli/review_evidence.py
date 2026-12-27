@@ -145,7 +145,7 @@ def run_evidence(args: argparse.Namespace, argv: list[str]) -> int:
     # Reuse ordinary provider and model validation. No remote profiles, keys,
     # custom endpoints or secondary routes are admitted by this operation.
     _validate_live_profile_gates(args, argv)
-    settings, key = resolve_review_inference(args, argv)
+    settings, key = resolve_review_inference(args, argv, include_shared_routing=False)
     require(
         settings.model == admission["model"]
         and key is None

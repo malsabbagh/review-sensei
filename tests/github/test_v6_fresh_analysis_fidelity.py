@@ -1950,7 +1950,9 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
                     policy_commit=policy_sha,
                 )
 
-            fake_registry.create.assert_called_once_with(config.decision, os.environ)
+            fake_registry.create.assert_called_once_with(
+                config.decision, {"OPENROUTER_API_KEY": "or-test"}
+            )
             self.assertEqual(captured_init["decision_configuration"], config.decision)
             self.assertIs(captured_init["decision_provider"], fake_dp)
             self.assertEqual(captured_init["generated_mirrors"], trusted_rules)

@@ -318,9 +318,17 @@ class DocumentedCommandExecutionTests(unittest.TestCase):
             timeout=120,
         )
 
+    @staticmethod
+    def _write_local_review_route(directory: Path) -> None:
+        (directory / ".reviewsensei.yml").write_text(
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\n",
+            encoding="utf-8",
+        )
+
     def test_documented_version_and_config_commands_run(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
+            self._write_local_review_route(directory)
             version = self._run(directory, "--version")
             self.assertEqual(version.returncode, 0, version.stderr)
             self.assertRegex(version.stdout.strip(), r"^\d+\.\d+\.\d+$")
@@ -334,7 +342,9 @@ class DocumentedCommandExecutionTests(unittest.TestCase):
 
     def test_documented_doctor_command_reports_json(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            result = self._run(Path(temporary), "doctor", "--json")
+            directory = Path(temporary)
+            self._write_local_review_route(directory)
+            result = self._run(directory, "doctor", "--json")
             self.assertEqual(result.returncode, 0, result.stderr)
             report = json.loads(result.stdout)
             self.assertEqual(report.get("status"), "pass")
@@ -357,6 +367,7 @@ class DocumentedCommandExecutionTests(unittest.TestCase):
     def test_documented_plan_command_runs_on_a_bounded_diff(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
+            self._write_local_review_route(directory)
             (directory / "pr.patch").write_text(
                 "diff --git a/a.py b/a.py\n"
                 "--- a/a.py\n"

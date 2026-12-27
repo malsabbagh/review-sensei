@@ -1,0 +1,170 @@
+{
+  "models": [
+    {
+      "coverage": "minimum shared conformance subset, not exhaustive provider support",
+      "evidence": [
+        "sol",
+        "reasoning",
+        "checklist",
+        "chat"
+      ],
+      "model": "gpt-6.2-sol",
+      "native_efforts": [
+        "medium"
+      ],
+      "portable_to_native": {
+        "medium": "medium"
+      },
+      "profile": "openai.chat.text.v1"
+    },
+    {
+      "coverage": "documented admitted subset",
+      "evidence": [
+        "sol",
+        "checklist",
+        "reasoning",
+        "responses"
+      ],
+      "model": "gpt-6.2-sol",
+      "native_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "portable_to_native": {
+        "high": "high",
+        "low": "low",
+        "medium": "medium"
+      },
+      "profile": "openai.responses.text.v1"
+    },
+    {
+      "coverage": "documented admitted subset",
+      "evidence": [
+        "astra",
+        "reasoning",
+        "chat"
+      ],
+      "model": "gpt-6.3-astra",
+      "native_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "portable_to_native": {
+        "high": "high",
+        "low": "low",
+        "medium": "medium"
+      },
+      "profile": "openai.chat.text.v1"
+    },
+    {
+      "coverage": "documented admitted subset",
+      "evidence": [
+        "astra",
+        "reasoning",
+        "checklist",
+        "responses"
+      ],
+      "model": "gpt-6.3-astra",
+      "native_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "portable_to_native": {
+        "high": "high",
+        "low": "low",
+        "medium": "medium"
+      },
+      "profile": "openai.responses.text.v1"
+    },
+    {
+      "coverage": "legacy capability for conformance, not a recommended runtime default",
+      "evidence": [
+        "legacy",
+        "reasoning",
+        "chat"
+      ],
+      "model": "gpt-5.1",
+      "native_efforts": [
+        "none",
+        "low",
+        "medium",
+        "high"
+      ],
+      "portable_to_native": {
+        "high": "high",
+        "low": "low",
+        "medium": "medium",
+        "off": "none"
+      },
+      "profile": "openai.chat.text.v1"
+    },
+    {
+      "coverage": "legacy capability for conformance, not a recommended runtime default",
+      "evidence": [
+        "legacy",
+        "reasoning",
+        "responses"
+      ],
+      "model": "gpt-5.1",
+      "native_efforts": [
+        "none",
+        "low",
+        "medium",
+        "high"
+      ],
+      "portable_to_native": {
+        "high": "high",
+        "low": "low",
+        "medium": "medium",
+        "off": "none"
+      },
+      "profile": "openai.responses.text.v1"
+    }
+  ],
+  "policy": {
+    "missing_effort": "omit native field; do not send null or synthesize a level",
+    "native_options": "keyed to canonical provider under admitted adapter/profile; unknown or contradictory options fail, no org/user config assertion can grant support alone",
+    "selection": "explicit provider/model input required; this catalog never supplies runtime defaults",
+    "snapshot": "receipts bind version/digest and actually resolved profile; stale or unavailable venue stays separate from mock evidence",
+    "transport_contract": "fixed first-party identity; a compatible protocol on another origin is not this profile",
+    "unknown_capability": "requested setting needs a matching admitted row or typed no-call refusal; no blanket rejection of model-only first-party requests solely because absent from this minimal catalog"
+  },
+  "profiles": {
+    "openai.chat.text.v1": {
+      "api": "chat-completions",
+      "effort_field": "reasoning_effort",
+      "endpoint": "https://api.openai.com/v1/chat/completions",
+      "output_budget_field": "max_completion_tokens",
+      "provider_identity": "openai",
+      "scope": "structured text; no tools"
+    },
+    "openai.responses.text.v1": {
+      "api": "responses",
+      "effort_field": "reasoning.effort",
+      "endpoint": "https://api.openai.com/v1/responses",
+      "output_budget_field": "max_output_tokens",
+      "provider_identity": "openai",
+      "scope": "structured text; no tools"
+    }
+  },
+  "schema": "sensei.provider-capability-catalog/1",
+  "sources": {
+    "astra": "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+    "chat": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+    "checklist": "https://developers.openai.com/api/docs/guides/deployment-checklist",
+    "legacy": "https://developers.openai.com/api/docs/models/gpt-5.1",
+    "persistent": "https://developers.openai.com/api/docs/guides/persistent-reasoning",
+    "reasoning": "https://developers.openai.com/api/docs/guides/reasoning",
+    "responses": "https://developers.openai.com/api/reference/resources/responses/methods/create",
+    "sol": "https://developers.openai.com/api/docs/models/gpt-6.2-sol"
+  },
+  "status": "documented-contract-not-live-qualified"
+}

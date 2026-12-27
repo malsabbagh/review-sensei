@@ -18,7 +18,7 @@ from review_sensei.diagnostics import build_plan, run_doctor
 from review_sensei.errors import ReviewInputError
 from review_sensei.hosted import plan_hosted_execution
 
-ROUTED = "schema: 1\nrouting:\n  default_profile: openai-compatible\n"
+ROUTED = "schema: 1\nrouting:\n  default_profile: openai-compatible\n  review:\n    model: gpt-4o-mini\n"
 GATEWAY = "https://example.test/v1"
 
 
@@ -80,11 +80,16 @@ class RoleRoutingBoundaries(unittest.TestCase):
 
     def test_profile_checks_decision_binding_before_credential_lookup(self):
         self.config.write_text(
-            ROUTED + "decision:\n  enabled: true\n  provider: cloud-ollama\n"
+            ROUTED
+            + "decision:\n  enabled: true\n  provider: cloud-ollama\n  model: clef\n"
             "  allow_remote: true\n  api_key_env: OPENROUTER_API_KEY\n"
         )
         with self.assertRaisesRegex(ReviewInputError, "origin"):
-            build_plan(config=self.config, profile="openrouter-sonnet")
+            build_plan(
+                config=self.config,
+                profile="openrouter-sonnet",
+                model="anthropic/claude-3.5-sonnet",
+            )
         self.assertEqual(self.env.reads, [])
 
     def test_hosted_rejects_a_different_origin_even_with_decisions_off(self):
@@ -98,9 +103,9 @@ class RoleRoutingBoundaries(unittest.TestCase):
 
     def test_decision_only_route_keeps_legacy_review_but_refuses_shared_key(self):
         text = (
-            "schema: 1\ninference:\n  backend: openai-compatible\n"
+            "schema: 1\ninference:\n  backend: openai-compatible\n  model: gpt-4o-mini\n"
             "routing:\n  decision:\n    profile: cloud-ollama\n"
-            "decision:\n  enabled: true\n  allow_remote: true\n  api_key_env: GATEWAY_KEY\n"
+            "decision:\n  enabled: true\n  allow_remote: true\n  model: clef\n  api_key_env: GATEWAY_KEY\n"
         )
         self.config.write_text(text)
         with self.assertRaisesRegex(ReviewInputError, "different role origins"):
@@ -118,7 +123,7 @@ class RoleRoutingBoundaries(unittest.TestCase):
         env = filtered_hosted_environ(self.env)
         self.assertNotIn("GATEWAY_KEY", set(env))
         rejected = ROUTED + (
-            "decision:\n  enabled: true\n  provider: cloud-ollama\n  allow_remote: true\n"
+            "decision:\n  enabled: true\n  provider: cloud-ollama\n  model: clef\n  allow_remote: true\n"
         )
         with self.assertRaisesRegex(ReviewInputError, "same provider"):
             plan_hosted_execution(parse_configuration_text(rejected), environ=env)
@@ -135,7 +140,9 @@ class RoleRoutingBoundaries(unittest.TestCase):
         self.assertNotIn("synthetic-", str(plan.to_dict()))
 
     def test_local_preview_and_hosted_ollama_leave_cloud_keys_untouched(self):
-        config = ROUTED.replace("openai-compatible", "local-ollama")
+        config = ROUTED.replace("openai-compatible", "local-ollama").replace(
+            "gpt-4o-mini", "qwen3.5:4b"
+        )
         self.config.write_text(config)
         plan = build_plan(config=self.config)
         self.assertFalse(plan["provider_configuration"]["credential_present"])

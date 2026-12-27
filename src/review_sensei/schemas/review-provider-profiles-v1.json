@@ -1,0 +1,62 @@
+{
+  "schema": "reviewsensei.provider-profiles/1",
+  "openrouter_hosted_model_upstreams": {
+    "deepseek/deepseek-v4.1-flash": "morph",
+    "anthropic/claude-3.5-sonnet": "anthropic",
+    "openai/gpt-4o-mini": "openai"
+  },
+  "profiles": {
+    "local-private": {
+      "provider": "ollama",
+      "model": "qwen3.5:4b",
+      "base_url": "http://127.0.0.1:11434/api",
+      "endpoint_scope": "local",
+      "timeout_seconds": 900,
+      "max_output_tokens": 4096
+    },
+    "fast-triage": {
+      "provider": "openai-compatible",
+      "model": "gpt-4o-mini",
+      "base_url": "https://api.openai.com/v1",
+      "endpoint_scope": "remote",
+      "timeout_seconds": 120,
+      "max_output_tokens": 2048,
+      "api_key_env": "OPENAI_API_KEY",
+      "requires_api_key": true
+    },
+    "deep-verification": {
+      "provider": "ollama",
+      "model": "deepseek-v4.1-flash:cloud",
+      "base_url": "https://ollama.com/api",
+      "endpoint_scope": "remote",
+      "timeout_seconds": 900,
+      "max_output_tokens": 8192,
+      "api_key_env": "OLLAMA_API_KEY",
+      "requires_api_key": true
+    },
+    "openrouter-sonnet": {
+      "provider": "openrouter",
+      "model": "anthropic/claude-3.5-sonnet",
+      "base_url": "https://openrouter.ai/api/v1",
+      "endpoint_scope": "remote",
+      "timeout_seconds": 120,
+      "max_output_tokens": 4096,
+      "api_key_env": "OPENROUTER_API_KEY",
+      "requires_api_key": true,
+      "openrouter_upstream": "anthropic",
+      "qualification_status": "unqualified"
+    },
+    "openrouter-gpt": {
+      "provider": "openrouter",
+      "model": "openai/gpt-4o-mini",
+      "base_url": "https://openrouter.ai/api/v1",
+      "endpoint_scope": "remote",
+      "timeout_seconds": 120,
+      "max_output_tokens": 2048,
+      "api_key_env": "OPENROUTER_API_KEY",
+      "requires_api_key": true,
+      "openrouter_upstream": "openai",
+      "qualification_status": "unqualified"
+    }
+  }
+}

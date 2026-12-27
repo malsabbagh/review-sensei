@@ -293,7 +293,7 @@ class ResultPersistenceWorkflowTests(_Wave2BHarness):
             rc, blocked = self.dispatch(5003, remaining=False)
             self.assertEqual((rc, blocked.get("status")), (1, "hold"), blocked)
             (self.tmp / ".reviewsensei.yml").write_text(
-                "schema: 1\ngithub:\n  writes: true\n  reviews: advisory\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n  reviews: advisory\n",
                 encoding="utf-8",
             )
             rc, blocked = self.dispatch(5004, remaining=True)

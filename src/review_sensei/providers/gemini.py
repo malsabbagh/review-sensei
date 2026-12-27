@@ -26,7 +26,6 @@ from .transport import (
 
 GEMINI_HOST = "generativelanguage.googleapis.com"
 GEMINI_BASE_URL = f"https://{GEMINI_HOST}/v1beta"
-DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 
 
 def valid_gemini_model(model: object) -> TypeGuard[str]:
@@ -161,7 +160,7 @@ class GeminiProvider:
     def __init__(
         self,
         *,
-        model: str = DEFAULT_GEMINI_MODEL,
+        model: str,
         api_key: str | None,
         base_url: str = GEMINI_BASE_URL,
         timeout_seconds: float = 120,

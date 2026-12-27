@@ -145,7 +145,7 @@ class OpenRouterCLIContract(IsolatedWorkingDirectoryMixin):
         self.environment["REVIEWSENSEI_PROVIDER"] = "cloud-ollama"
         status, _, error = self.invoke()
         self.assertEqual(status, 2)
-        self.assertIn("inference.model", error)
+        self.assertIn("llm_route_incompatible", error)
         self.assertEqual(self.requests, [])
 
     def test_malformed_response_remains_incomplete_and_redacts_all_sentinels(self):

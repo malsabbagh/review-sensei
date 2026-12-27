@@ -1087,6 +1087,8 @@ class V6DecisionPartialAndRescanTests(unittest.TestCase):
                     clock=lambda: now,
                 )
                 cfg = V6PilotRunConfig(
+                    provider="local-ollama",
+                    model="qwen3.5:4b",
                     owner=OWNER,
                     repo=REPO,
                     repository_id=REPO_ID,

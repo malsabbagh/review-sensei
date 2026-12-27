@@ -7,7 +7,7 @@ from pathlib import Path
 from ..errors import ProviderError
 from .base import ReviewProvider, validate_provider_contract
 from .fixture import FixtureProvider
-from .gemini import DEFAULT_GEMINI_MODEL, GEMINI_BASE_URL, GeminiProvider
+from .gemini import GEMINI_BASE_URL, GeminiProvider
 from .ollama import OllamaProvider
 from .openai_compatible import OpenAICompatibleProvider
 from .openrouter import (
@@ -28,16 +28,25 @@ class ProviderSettings:
     timeout_seconds: float | None = None
     max_output_tokens: int | None = None
     profile: str | None = None
+    freeze_model: bool = False
+    reasoning_effort: str | None = None
     allow_custom_endpoint: bool = False
     openrouter_policy: OpenRouterRoutingPolicy | None = None
 
     @classmethod
     def for_profile(
-        cls, profile: str, *, api_key: str | None = None
+        cls,
+        profile: str,
+        *,
+        model: str,
+        api_key: str | None = None,
+        reasoning_effort: str | None = None,
     ) -> "ProviderSettings":
         """Build settings from a named profile without reading the environment."""
 
         selected = get_provider_profile(profile)
+        if not isinstance(model, str) or not model.strip():
+            raise ProviderError("llm_route_unconfigured: configure an explicit model")
         if selected.requires_api_key and (
             not isinstance(api_key, str) or not api_key.strip()
         ):
@@ -60,7 +69,8 @@ class ProviderSettings:
             )
         return cls(
             name=selected.provider,
-            model=selected.model,
+            model=model,
+            reasoning_effort=reasoning_effort,
             base_url=selected.base_url,
             api_key=api_key,
             timeout_seconds=selected.timeout_seconds,
@@ -94,6 +104,15 @@ class ProviderRegistry:
     def _create(
         self, settings: ProviderSettings, *, stage_routed: bool
     ) -> ReviewProvider:
+        name = settings.name.strip().lower()
+        if settings.reasoning_effort is not None and name != "openai-compatible":
+            raise ProviderError(
+                "llm_route_incompatible: adapter does not declare reasoning support"
+            )
+        if name != "fixture" and (
+            not isinstance(settings.model, str) or not settings.model.strip()
+        ):
+            raise ProviderError("llm_route_unconfigured: configure an explicit model")
         if settings.profile is not None:
             profile = get_provider_profile(settings.profile)
             if settings.allow_custom_endpoint:
@@ -159,7 +178,6 @@ class ProviderRegistry:
             settings = replace(
                 settings,
                 name=profile.provider,
-                model=settings.model if settings.model is not None else profile.model,
                 base_url=profile.base_url,
                 timeout_seconds=profile.timeout_seconds,
                 max_output_tokens=profile.max_output_tokens,
@@ -184,13 +202,19 @@ class ProviderRegistry:
         return validate_provider_contract(factory(settings))
 
 
+def _required_live_model(settings: ProviderSettings) -> str:
+    if not isinstance(settings.model, str) or not settings.model.strip():
+        raise ProviderError("llm_route_unconfigured: configure an explicit model")
+    return settings.model
+
+
 def default_registry() -> ProviderRegistry:
     registry = ProviderRegistry()
 
     def ollama_factory(settings: ProviderSettings) -> ReviewProvider:
         return OllamaProvider(
             base_url=settings.base_url or "http://127.0.0.1:11434/api",
-            model=settings.model or "qwen3.5:4b",
+            model=_required_live_model(settings),
             api_key=settings.api_key,
             timeout_seconds=(
                 settings.timeout_seconds
@@ -198,7 +222,7 @@ def default_registry() -> ProviderRegistry:
                 else 900
             ),
             max_output_tokens=settings.max_output_tokens,
-            allow_model_override=settings.profile is None,
+            allow_model_override=settings.profile is None and not settings.freeze_model,
         )
 
     registry.register("ollama", ollama_factory)
@@ -207,8 +231,8 @@ def default_registry() -> ProviderRegistry:
         if settings.allow_custom_endpoint:
             raise ProviderError("Gemini requires its fixed HTTPS endpoint")
         return GeminiProvider(
-            allow_model_override=settings.profile is None,
-            model=DEFAULT_GEMINI_MODEL if settings.model is None else settings.model,
+            allow_model_override=settings.profile is None and not settings.freeze_model,
+            model=_required_live_model(settings),
             base_url=GEMINI_BASE_URL
             if settings.base_url is None
             else settings.base_url,
@@ -228,8 +252,9 @@ def default_registry() -> ProviderRegistry:
             raise ProviderError("openai-compatible provider requires an API key")
         return OpenAICompatibleProvider(
             base_url=settings.base_url or "https://api.openai.com/v1",
-            model=settings.model or "gpt-4o-mini",
+            model=_required_live_model(settings),
             api_key=settings.api_key,
+            reasoning_effort=settings.reasoning_effort,
             timeout_seconds=(
                 settings.timeout_seconds
                 if settings.timeout_seconds is not None
@@ -240,7 +265,7 @@ def default_registry() -> ProviderRegistry:
                 if settings.max_output_tokens is not None
                 else 2048
             ),
-            allow_model_override=settings.profile is None,
+            allow_model_override=settings.profile is None and not settings.freeze_model,
             allow_custom_endpoint=settings.allow_custom_endpoint,
         )
 
@@ -271,7 +296,7 @@ def default_registry() -> ProviderRegistry:
                 if settings.max_output_tokens is not None
                 else 2048
             ),
-            allow_model_override=settings.profile is None,
+            allow_model_override=settings.profile is None and not settings.freeze_model,
         )
 
     registry.register("openrouter", openrouter_factory)

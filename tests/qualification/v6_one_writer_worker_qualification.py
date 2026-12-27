@@ -2520,6 +2520,10 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             argv.extend(["--initial-findings-json", str(initial_findings_path)])
         if analyze_fresh_pr:
             argv.append("--analyze-fresh-pr")
+        else:
+            # Supplied findings and their cold replays need the same explicit
+            # route for the configuration digest, even without inference.
+            argv.extend(["--provider", "local-ollama", "--model", "fixture-review"])
         if policy_root is not None:
             argv.extend(["--policy-root", str(policy_root)])
         return argv

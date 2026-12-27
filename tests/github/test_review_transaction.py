@@ -228,7 +228,7 @@ class ReviewTransactionTests(SessionFixtureClockMixin, unittest.TestCase):
                 baseline,
             )
 
-    def test_transaction_model_uses_named_profile_default(self):
+    def test_transaction_identity_does_not_invent_a_named_profile_model(self):
         args = _parser().parse_args(
             ["--provider", "ollama", "--profile", "deep-verification"]
         )
@@ -245,10 +245,15 @@ class ReviewTransactionTests(SessionFixtureClockMixin, unittest.TestCase):
             provider_identity["base_url"],
             "https://ollama.com/api",
         )
-        self.assertEqual(
-            model,
-            "deepseek-v4.1-flash:cloud",
+        self.assertIsNone(model)
+        _, explicit = _transaction_provider_identity(
+            ProviderSettings(
+                name=args.provider,
+                profile=args.profile,
+                model="deepseek-v4.1-flash:cloud",
+            )
         )
+        self.assertEqual(explicit, "deepseek-v4.1-flash:cloud")
 
     def test_configuration_digest_is_canonical_across_mapping_order(self):
         reordered = {

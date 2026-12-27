@@ -75,6 +75,10 @@ def plan(
         commits={}, trees=trees, blobs=blobs, compare_handler=compare
     )
     with TemporaryDirectory() as policy:
+        (Path(policy) / ".reviewsensei.yml").write_text(
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\n",
+            encoding="utf-8",
+        )
         context = prepare_v6_fresh_analysis_context(
             owner=OWNER,
             repo=REPO,

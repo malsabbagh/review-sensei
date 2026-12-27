@@ -99,11 +99,11 @@ class OllamaProviderTests(unittest.TestCase):
                 with self.assertRaisesRegex(
                     ValueError, "must not contain control characters"
                 ):
-                    OllamaProvider(api_key=api_key)
+                    OllamaProvider(model="qwen3.5:4b", api_key=api_key)
 
     def test_api_key_rejects_non_ascii_values(self):
         with self.assertRaisesRegex(ValueError, "only ASCII"):
-            OllamaProvider(api_key="secret-é")
+            OllamaProvider(model="qwen3.5:4b", api_key="secret-é")
 
     def test_transport_errors_do_not_echo_api_key(self):
         secret = "private-secret"
@@ -112,7 +112,7 @@ class OllamaProviderTests(unittest.TestCase):
             raise ProviderError(f"transport failed for {secret}")
 
         with self.assertRaisesRegex(ProviderError, "Ollama request failed") as raised:
-            OllamaProvider(api_key=secret, opener=opener).complete(
+            OllamaProvider(model="qwen3.5:4b", api_key=secret, opener=opener).complete(
                 ProviderRequest(prompt="review")
             )
         self.assertNotIn(secret, str(raised.exception))
@@ -124,7 +124,7 @@ class OllamaProviderTests(unittest.TestCase):
             raise ProviderError(f"transport failed for {secret.lower()}")
 
         with self.assertRaisesRegex(ProviderError, "Ollama request failed") as raised:
-            OllamaProvider(api_key=secret, opener=opener).complete(
+            OllamaProvider(model="qwen3.5:4b", api_key=secret, opener=opener).complete(
                 ProviderRequest(prompt="review")
             )
         self.assertNotIn(secret, str(raised.exception))
@@ -137,9 +137,10 @@ class OllamaProviderTests(unittest.TestCase):
         headers = Message()
         headers["Retry-After"] = "4"
         provider = OllamaProvider(
+            model="qwen3.5:4b",
             opener=lambda request, timeout, context: (_ for _ in ()).throw(
                 HTTPError("http://127.0.0.1/api/generate", 429, "err", headers, None)
-            )
+            ),
         )
         with self.assertRaises(ProviderError) as raised:
             provider.complete(ProviderRequest(prompt="review"))
@@ -208,7 +209,8 @@ class OllamaProviderTests(unittest.TestCase):
 
     def test_unsized_response_read_fails_without_an_unbounded_retry(self):
         provider = OllamaProvider(
-            opener=lambda request, timeout, context: UnsizedOnlyResponse(b"{}")
+            model="qwen3.5:4b",
+            opener=lambda request, timeout, context: UnsizedOnlyResponse(b"{}"),
         )
         with self.assertRaisesRegex(ProviderError, "body could not be read"):
             provider.complete(ProviderRequest(prompt="private prompt"))
@@ -234,7 +236,7 @@ class OllamaProviderTests(unittest.TestCase):
             raise TimeoutError("timed out")
 
         with self.assertRaisesRegex(ProviderError, "Ollama request timed out"):
-            OllamaProvider(opener=opener).complete(
+            OllamaProvider(model="qwen3.5:4b", opener=opener).complete(
                 ProviderRequest(prompt="private diff contents", model=None)
             )
 
@@ -245,7 +247,7 @@ class OllamaProviderTests(unittest.TestCase):
             return response
 
         limits = ReviewLimits(max_provider_response_bytes=64)
-        provider = OllamaProvider(opener=opener)
+        provider = OllamaProvider(model="qwen3.5:4b", opener=opener)
         provider.complete(
             ProviderRequest(
                 prompt="review",
@@ -263,7 +265,7 @@ class OllamaProviderTests(unittest.TestCase):
             return response
 
         limits = ReviewLimits(max_provider_response_bytes=64)
-        provider = OllamaProvider(opener=opener)
+        provider = OllamaProvider(model="qwen3.5:4b", opener=opener)
         result = provider.complete(
             ProviderRequest(
                 prompt="review",
@@ -282,7 +284,7 @@ class OllamaProviderTests(unittest.TestCase):
             return response
 
         limits = ReviewLimits(max_provider_response_bytes=8)
-        provider = OllamaProvider(opener=opener)
+        provider = OllamaProvider(model="qwen3.5:4b", opener=opener)
         with self.assertRaises(ProviderError) as raised:
             provider.complete(
                 ProviderRequest(
@@ -304,7 +306,8 @@ class OllamaProviderTests(unittest.TestCase):
         for body in bodies:
             with self.subTest(body=body):
                 provider = OllamaProvider(
-                    opener=lambda request, timeout, body=body: SizedFakeResponse(body)
+                    model="qwen3.5:4b",
+                    opener=lambda request, timeout, body=body: SizedFakeResponse(body),
                 )
                 with self.assertRaises(ProviderError) as raised:
                     provider.complete(

@@ -669,6 +669,8 @@ def test_profile_opt_in_and_cache_binding(roots, tmp_path, monkeypatch):
         max_bytes=4096,
         fixture_response=None,
         provider_profile="local",
+        model="qwen3.5:4b",
+        config=None,
         verify=None,
         allow_data_egress=None,
     )
@@ -689,6 +691,7 @@ def test_profile_opt_in_and_cache_binding(roots, tmp_path, monkeypatch):
     assert run(q, roots, inv, moved, cache)[1]["run"] == "incompatible"
     for name in ("openrouter-gpt", "fast-triage", "deep-verification"):
         args.provider_profile = name
+        args.model = PROVIDER_PROFILES[name].model
         args.allow_data_egress = None
         key = PROVIDER_PROFILES[name].api_key_env
         monkeypatch.setenv(key, "test-only")
@@ -711,7 +714,7 @@ def test_profile_opt_in_and_cache_binding(roots, tmp_path, monkeypatch):
         assert configure(args, q).config_digest == route.config_digest
         assert route.calls == 0
         assert run(q, roots, inv, route, cache)[1]["run"] == "incompatible"
-    selected = ProviderSettings.for_profile(name, api_key="test")
+    selected = ProviderSettings.for_profile(name, model=args.model, api_key="test")
     for patch in (
         dict(base_url="https://example.invalid/api"),
         dict(model="wrong"),

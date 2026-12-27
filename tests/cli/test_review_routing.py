@@ -17,15 +17,23 @@ from review_sensei.configuration import (
 )
 from review_sensei.errors import ReviewInputError
 
-OPENAI = "schema: 1\nrouting:\n  default_profile: openai-compatible\n"
+OPENAI = "schema: 1\nrouting:\n  default_profile: openai-compatible\n  review:\n    model: gpt-4o-mini\n"
+MODELS = {
+    "cloud-ollama": "deepseek-v4.1-flash:cloud",
+    "openai-compatible": "gpt-4o-mini",
+    "openrouter": "deepseek/deepseek-v4.1-flash",
+    "gemini": "gemini-3.8-flash",
+}
 LOCAL = """schema: 1
 routing:
   default_profile: cloud-ollama
   review:
     profile: local-ollama
+    model: qwen3.5:4b
 decision:
   enabled: true
   allow_remote: true
+  model: clef
 """
 CUSTOM = """advanced:
   endpoint:
@@ -78,11 +86,13 @@ class ReviewRoutingTests(unittest.TestCase):
             with self.subTest(backend=backend):
                 self.env.reads.clear()
                 settings, key = self.review(
-                    OPENAI.replace("openai-compatible", backend)
+                    OPENAI.replace("openai-compatible", backend).replace(
+                        "gpt-4o-mini", MODELS[backend]
+                    )
                 )
                 self.assertEqual(self.env.reads, [defaults.credential_env])
                 self.assertEqual(key, self.env.keys_by_name[defaults.credential_env])
-                self.assertEqual(settings.model, defaults.model)
+                self.assertEqual(settings.model, MODELS[backend])
 
     def test_local_review_never_probes_the_cloud_decision_key(self):
         self.assertFalse(
@@ -119,11 +129,13 @@ class ReviewRoutingTests(unittest.TestCase):
             """schema: 1
 inference:
   backend: openai-compatible
+  model: gpt-4o-mini
 routing:
   default_profile: cloud-ollama
 decision:
   enabled: true
   allow_remote: true
+  model: clef
 """
             + CUSTOM
         )

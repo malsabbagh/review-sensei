@@ -148,6 +148,10 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
             key.write_bytes(b"k" * 32)
             key.chmod(0o600)
             arguments = [
+                "--provider",
+                "local-ollama",
+                "--model",
+                "qwen3.5:4b",
                 "--config",
                 str(config),
                 "--diff",
@@ -192,7 +196,14 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
             {"REVIEWSENSEI_PROVIDER_MODE": "cloud", "OLLAMA_API_KEY": "secret"},
             clear=True,
         ):
-            argv = ["--diff", "review.patch"]
+            argv = [
+                "--provider",
+                "local-ollama",
+                "--model",
+                "qwen3.5:4b",
+                "--diff",
+                "review.patch",
+            ]
             args = _parser().parse_args(argv)
             settings, api_key = resolve_review_inference(args, argv)
         self.assertEqual(settings.name, "ollama")
@@ -205,7 +216,14 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
             {"REVIEWSENSEI_PROVIDER_MODE": "local", "OLLAMA_API_KEY": "secret"},
             clear=True,
         ):
-            argv = ["--diff", "review.patch", "--provider", "cloud-ollama"]
+            argv = [
+                "--model",
+                "deepseek-v4.1-flash:cloud",
+                "--diff",
+                "review.patch",
+                "--provider",
+                "cloud-ollama",
+            ]
             args = _parser().parse_args(argv)
             settings, api_key = resolve_review_inference(args, argv)
         self.assertEqual(settings.name, "ollama")
@@ -213,16 +231,15 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
         self.assertEqual(settings.model, "deepseek-v4.1-flash:cloud")
         self.assertEqual(api_key, "secret")
 
-    def test_provider_defaults_follow_openai_compatible_adapter(self):
+    def test_parser_does_not_invent_an_openai_route(self):
         args = _parser().parse_args(["--provider", "openai-compatible"])
-        self.assertEqual(args.base_url, "https://api.openai.com/v1")
-        self.assertEqual(args.model, "gpt-4o-mini")
-        self.assertEqual(args.api_key_env, "OPENAI_API_KEY")
-        self.assertEqual(args.timeout_seconds, 120.0)
+        self.assertIsNone(args.base_url)
+        self.assertIsNone(args.model)
+        self.assertIsNone(args.api_key_env)
 
-    def test_provider_defaults_follow_fixture_adapter(self):
+    def test_parser_does_not_invent_a_fixture_model(self):
         args = _parser().parse_args(["--provider", "fixture"])
-        self.assertEqual(args.model, "fixture-v1")
+        self.assertIsNone(args.model)
         self.assertIsNone(args.api_key_env)
 
     def test_cli_option_set_detects_space_separated_values(self):
@@ -232,12 +249,14 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
         )
         self.assertTrue(_cli_option_set(["--model=gpt-4o"], "--model"))
 
-    def test_openai_timeout_rejects_invalid_environment_value(self):
+    def test_openai_timeout_warns_about_retired_environment_value(self):
         with patch.dict("os.environ", {"OPENAI_TIMEOUT_SECONDS": "abc"}, clear=True):
             stderr = io.StringIO()
             with redirect_stderr(stderr):
                 status = main(
                     [
+                        "--model",
+                        "gpt-4o-mini",
                         "--diff",
                         "review.patch",
                         "--provider",
@@ -247,7 +266,7 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
         self.assertEqual(status, 2)
         self.assertIn("reason=invalid-input", stderr.getvalue())
         self.assertIn(
-            "OPENAI_TIMEOUT_SECONDS must be a positive number", stderr.getvalue()
+            "OPENAI_TIMEOUT_SECONDS has no effect on a review", stderr.getvalue()
         )
 
     def test_operational_help_matches_partial_and_skipped_exit_statuses(self):
@@ -266,7 +285,7 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 self.assertEqual(_review_exit_status(args, RunOutcome(status)), 0)
         self.assertEqual(_review_exit_status(args, RunOutcome("action_required")), 1)
 
-    def test_operational_semantics_classify_spellings_after_a_parse_error(self):
+    def test_operational_semantics_classify_spellings_after_a_route_error(self):
         for spelling in (
             ["--exit-semantics", "operational"],
             ["--exit-semantics=operational"],
@@ -280,6 +299,7 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                     with redirect_stderr(stderr):
                         status = main(
                             [
+                                "--model=-bad-model",
                                 "--diff",
                                 "review.patch",
                                 "--provider",
@@ -290,9 +310,7 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 error_text = stderr.getvalue()
             self.assertEqual(status, 1)
             self.assertNotIn("reason=invalid-input", error_text)
-            self.assertIn(
-                "OPENAI_TIMEOUT_SECONDS must be a positive number", error_text
-            )
+            self.assertIn("model must not start", error_text)
 
     def test_review_timeout_ignores_the_retired_provider_environment(self):
         with patch.dict(
@@ -304,7 +322,14 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
             },
             clear=True,
         ):
-            argv = ["--diff", "review.patch", "--provider", "openai-compatible"]
+            argv = [
+                "--model",
+                "gpt-4o-mini",
+                "--diff",
+                "review.patch",
+                "--provider",
+                "openai-compatible",
+            ]
             args = _parser().parse_args(argv)
             settings, _ = resolve_review_inference(args, argv)
             self.assertEqual(settings.timeout_seconds, 900.0)
@@ -354,6 +379,8 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 with redirect_stderr(stderr):
                     status = main(
                         [
+                            "--model",
+                            "gpt-4o-mini",
                             "--diff",
                             str(diff_path),
                             "--profile",
@@ -448,6 +475,8 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 ):
                     status = main(
                         [
+                            "--model",
+                            "gpt-4o-mini",
                             "--diff",
                             str(diff_path),
                             "--profile",
@@ -463,13 +492,15 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(created[0].api_key, "openai-secret")
 
-    def test_evaluate_rejects_invalid_openai_timeout_environment_value(self):
+    def test_evaluate_warns_about_retired_openai_timeout_environment_value(self):
         with patch.dict("os.environ", {"OPENAI_TIMEOUT_SECONDS": "abc"}, clear=True):
             stderr = io.StringIO()
             with redirect_stderr(stderr):
                 status = main(
                     [
                         "evaluate",
+                        "--model",
+                        "gpt-4o-mini",
                         "--mode",
                         "live",
                         "--provider",
@@ -482,7 +513,7 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 )
         self.assertEqual(status, 1)
         self.assertIn(
-            "OPENAI_TIMEOUT_SECONDS must be a positive number", stderr.getvalue()
+            "OPENAI_TIMEOUT_SECONDS has no effect on a review", stderr.getvalue()
         )
 
     def test_profile_supplies_its_provider_without_an_explicit_selection(self):
@@ -504,6 +535,8 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 ):
                     status = main(
                         [
+                            "--model",
+                            "gpt-4o-mini",
                             "--diff",
                             str(diff_path),
                             "--profile",
@@ -538,6 +571,8 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 ):
                     status = main(
                         [
+                            "--model",
+                            "gpt-4o-mini",
                             "--diff",
                             str(diff_path),
                             "--profile",
@@ -550,7 +585,7 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
 
         self.assertEqual(status, 0)
         self.assertEqual(created[0].profile, "fast-triage")
-        self.assertIsNone(created[0].model)
+        self.assertEqual(created[0].model, "gpt-4o-mini")
         self.assertIsNone(created[0].base_url)
         self.assertIsNone(created[0].timeout_seconds)
         self.assertEqual(created[0].api_key, "openai-secret")
@@ -596,6 +631,8 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 ):
                     status = main(
                         [
+                            "--model",
+                            "deepseek-v4.1-flash:cloud",
                             "--diff",
                             str(diff_path),
                             "--profile",
@@ -688,6 +725,8 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 ):
                     status = main(
                         [
+                            "--model",
+                            "gpt-4o-mini",
                             "--diff",
                             str(diff_path),
                             "--provider",
@@ -707,6 +746,8 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
         ):
             status = main(
                 [
+                    "--model",
+                    "gpt-4o-mini",
                     "--diff",
                     "review.patch",
                     "--provider",
@@ -737,6 +778,8 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 ):
                     status = main(
                         [
+                            "--model",
+                            "gpt-4o-mini",
                             "--diff",
                             str(diff_path),
                             "--provider",
@@ -773,6 +816,8 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 ):
                     status = main(
                         [
+                            "--model",
+                            "gpt-4o-mini",
                             "--diff",
                             str(diff_path),
                             "--provider",
@@ -957,6 +1002,8 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
         with redirect_stderr(stderr):
             status = main(
                 [
+                    "--model",
+                    "qwen3.5:4b",
                     "--diff",
                     "review.patch",
                     "--fixture-response",
@@ -983,7 +1030,14 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
         )
 
     def test_retired_provider_variables_warn_without_moving_the_backend(self):
-        argv = ["--diff", "review.patch"]
+        argv = [
+            "--provider",
+            "local-ollama",
+            "--model",
+            "qwen3.5:4b",
+            "--diff",
+            "review.patch",
+        ]
         stderr = io.StringIO()
         with (
             patch.dict(
@@ -1012,7 +1066,14 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
         self.assertIn("OLLAMA_BASE_URL has no effect on a review", stderr.getvalue())
 
     def test_review_inference_stays_quiet_without_retired_variables(self):
-        argv = ["--diff", "review.patch"]
+        argv = [
+            "--provider",
+            "local-ollama",
+            "--model",
+            "qwen3.5:4b",
+            "--diff",
+            "review.patch",
+        ]
         stderr = io.StringIO()
         with (
             patch.dict("os.environ", {"HOME": str(Path.home())}, clear=True),
@@ -1130,6 +1191,10 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 status = main(
                     [
                         "evaluate",
+                        "--provider",
+                        "cloud-ollama",
+                        "--model",
+                        "deepseek-v4.1-flash:cloud",
                         "--mode",
                         "live",
                         "--corpus",
@@ -1160,6 +1225,8 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 status = main(
                     [
                         "evaluate",
+                        "--model",
+                        "gpt-4o-mini",
                         "--mode",
                         "live",
                         "--corpus",
@@ -1197,6 +1264,8 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                         status = main(
                             [
                                 "evaluate",
+                                "--model",
+                                "qwen3.5:4b",
                                 "--mode",
                                 "live",
                                 "--corpus",
@@ -1229,6 +1298,8 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 status = main(
                     [
                         "evaluate",
+                        "--model",
+                        "deepseek-v4.1-flash:cloud",
                         "--mode",
                         "live",
                         "--corpus",
@@ -1330,6 +1401,10 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
             ):
                 status = main(
                     [
+                        "--provider",
+                        "local-ollama",
+                        "--model",
+                        "qwen3.5:4b",
                         "--diff",
                         str(diff_path),
                         "--learning-root",
@@ -1366,6 +1441,10 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
             ):
                 status = main(
                     [
+                        "--provider",
+                        "local-ollama",
+                        "--model",
+                        "qwen3.5:4b",
                         "--diff",
                         str(diff_path),
                         "--learning-root",
@@ -1399,6 +1478,10 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
             ):
                 status = main(
                     [
+                        "--provider",
+                        "local-ollama",
+                        "--model",
+                        "qwen3.5:4b",
                         "--diff",
                         str(diff_path),
                         "--learning-root",
@@ -1438,6 +1521,10 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
             with redirect_stderr(stderr):
                 status = main(
                     [
+                        "--provider",
+                        "local-ollama",
+                        "--model",
+                        "qwen3.5:4b",
                         "--diff",
                         str(diff_path),
                         "--enable-symbol-context",
@@ -1458,6 +1545,10 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                     with redirect_stderr(stderr):
                         status = main(
                             [
+                                "--provider",
+                                "local-ollama",
+                                "--model",
+                                "qwen3.5:4b",
                                 "--diff",
                                 str(diff_path),
                                 "--learning-root",
@@ -1495,6 +1586,10 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                         with redirect_stderr(stderr):
                             status = main(
                                 [
+                                    "--provider",
+                                    "local-ollama",
+                                    "--model",
+                                    "qwen3.5:4b",
                                     "--diff",
                                     str(diff_path),
                                     "--learning-root",
@@ -1530,6 +1625,10 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
             ):
                 status = main(
                     [
+                        "--provider",
+                        "local-ollama",
+                        "--model",
+                        "qwen3.5:4b",
                         "--diff",
                         str(diff_path),
                         "--learning-root",
@@ -1564,6 +1663,10 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
             with redirect_stderr(stderr):
                 status = main(
                     [
+                        "--provider",
+                        "local-ollama",
+                        "--model",
+                        "qwen3.5:4b",
                         "--diff",
                         str(diff_path),
                         "--learning-root",
@@ -1586,6 +1689,10 @@ class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
         with redirect_stderr(stderr):
             status = main(
                 [
+                    "--provider",
+                    "local-ollama",
+                    "--model",
+                    "qwen3.5:4b",
                     "--diff",
                     "unused.patch",
                     "--categories-dir",
@@ -1695,7 +1802,16 @@ class DoctorPlanCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
             stdout = io.StringIO()
             with redirect_stderr(io.StringIO()):
                 with patch("sys.stdout", stdout):
-                    status = main(["doctor", "--json"])
+                    status = main(
+                        [
+                            "doctor",
+                            "--provider",
+                            "local-ollama",
+                            "--model",
+                            "qwen3.5:4b",
+                            "--json",
+                        ]
+                    )
             self.assertEqual(status, 0)
             payload = json.loads(stdout.getvalue())
             self.assertEqual(payload["schema_version"], "v1")
@@ -1714,7 +1830,17 @@ class DoctorPlanCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                     session_stdout = io.StringIO()
                     with redirect_stderr(io.StringIO()):
                         with patch("sys.stdout", session_stdout):
-                            session_status = main(["doctor", flag, "--json"])
+                            session_status = main(
+                                [
+                                    "doctor",
+                                    "--provider",
+                                    "local-ollama",
+                                    "--model",
+                                    "qwen3.5:4b",
+                                    flag,
+                                    "--json",
+                                ]
+                            )
                     self.assertEqual(session_status, 2)
                     session_payload = json.loads(session_stdout.getvalue())
                     self.assertEqual(session_payload["status"], "action")
@@ -1736,7 +1862,16 @@ class DoctorPlanCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
             env_stdout = io.StringIO()
             with redirect_stderr(io.StringIO()):
                 with patch("sys.stdout", env_stdout):
-                    env_status = main(["doctor", "--json"])
+                    env_status = main(
+                        [
+                            "doctor",
+                            "--provider",
+                            "local-ollama",
+                            "--model",
+                            "qwen3.5:4b",
+                            "--json",
+                        ]
+                    )
             self.assertEqual(env_status, 2)
             env_payload = json.loads(env_stdout.getvalue())
             self.assertEqual(env_payload["status"], "action")
@@ -1757,6 +1892,10 @@ class DoctorPlanCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                         status = main(
                             [
                                 "doctor",
+                                "--provider",
+                                "local-ollama",
+                                "--model",
+                                "qwen3.5:4b",
                                 "--network",
                                 "--json",
                                 "--base-url",
@@ -1783,6 +1922,10 @@ class DoctorPlanCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                     status = main(
                         [
                             "plan",
+                            "--provider",
+                            "local-ollama",
+                            "--model",
+                            "qwen3.5:4b",
                             "--diff",
                             str(diff_path),
                             "--repository",
@@ -1805,7 +1948,9 @@ class DoctorPlanCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
         stdout = io.StringIO()
         with redirect_stderr(io.StringIO()):
             with patch("sys.stdout", stdout):
-                status = main(["plan"])
+                status = main(
+                    ["plan", "--provider", "local-ollama", "--model", "qwen3.5:4b"]
+                )
         self.assertEqual(status, 3)
         self.assertIn("incomplete", stdout.getvalue())
 
@@ -2181,6 +2326,8 @@ class PromotionCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 with redirect_stderr(stderr):
                     status = main(
                         [
+                            "--model",
+                            "deepseek/deepseek-v4.1-flash",
                             "--diff",
                             str(diff_path),
                             "--provider",
@@ -2205,6 +2352,8 @@ class PromotionCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 with redirect_stderr(stderr):
                     status = main(
                         [
+                            "--model",
+                            "deepseek/deepseek-v4.1-flash",
                             "--diff",
                             str(diff_path),
                             "--provider",
@@ -2241,6 +2390,8 @@ class PromotionCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 ):
                     status = main(
                         [
+                            "--model",
+                            "deepseek/deepseek-v4.1-flash",
                             "--diff",
                             str(diff_path),
                             "--provider",
@@ -2275,6 +2426,8 @@ class PromotionCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 ):
                     status = main(
                         [
+                            "--model",
+                            "deepseek/deepseek-v4.1-flash",
                             "--diff",
                             str(diff_path),
                             "--provider",
@@ -2310,6 +2463,8 @@ class PromotionCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 ):
                     status = main(
                         [
+                            "--model",
+                            "deepseek/deepseek-v4.1-flash",
                             "--diff",
                             str(diff_path),
                             "--provider",
@@ -2321,6 +2476,8 @@ class PromotionCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                     self.assertEqual(created[0].timeout_seconds, 120.0)
 
                     explicit = [
+                        "--model",
+                        "deepseek/deepseek-v4.1-flash",
                         "--diff",
                         str(diff_path),
                         "--provider",
@@ -2354,6 +2511,8 @@ class PromotionCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 ):
                     status = main(
                         [
+                            "--model",
+                            "deepseek/deepseek-v4.1-flash",
                             "--diff",
                             str(diff_path),
                             "--provider",
@@ -2385,6 +2544,8 @@ class PromotionCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                 ):
                     status = main(
                         [
+                            "--model",
+                            "anthropic/claude-3.5-sonnet",
                             "--diff",
                             str(diff_path),
                             "--profile",

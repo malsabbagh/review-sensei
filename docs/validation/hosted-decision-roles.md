@@ -41,7 +41,7 @@ policy inspection. The fixture digest covers the exact bytes of
 
 ```sh
 root=tests/fixtures/hosted-roles/isolated
-digest=88c3bc4ca438590ddf1c1679de3e09d73b0bf9cd32662757bae1d42adcda103c
+digest=aafdbe4e073ea1932f3ec16f421391556543f3fb2d3628ede6f5bcd7049dd3a3
 review-sensei-github check-hosted-routes --policy-root "$root" --policy-sha256 "$digest"
 python -I -m review_sensei_github.v6_workflow_event check-hosted-routes \
   --policy-root "$root" --policy-sha256 "$digest"
@@ -59,8 +59,8 @@ digest. Both inspection entrypoints and ordinary `host-plan` exit 0.
 
 | Root under `tests/fixtures/hosted-roles/` | Policy SHA-256 | Inspection diagnostic |
 | --- | --- | --- |
-| [shared](../../tests/fixtures/hosted-roles/shared/.reviewsensei.yml) | `433d498349fc52aa549e806e279986035c99b92741d87959a7e5386c167804fc` | `v6_same_origin` |
-| [disabled](../../tests/fixtures/hosted-roles/disabled/.reviewsensei.yml) | `3b0f84c1505b856a800ebd4630db1951e16c1b983efa9014e7de673281dfac77` | `v6_decision_disabled` |
+| [shared](../../tests/fixtures/hosted-roles/shared/.reviewsensei.yml) | `33dc4676df363873afe3521e6f22d8754db7aa76dbcb069f8212b87c5677eb4a` | `v6_same_origin` |
+| [disabled](../../tests/fixtures/hosted-roles/disabled/.reviewsensei.yml) | `334680686abf447c4661569736870aa6a71c665fb7c1e45d449a3a87511ec977` | `v6_decision_disabled` |
 
 Every inspection reports separate configuration identities and selected models.
 No effort is configured. Observed model, effort and token counts are unknown.

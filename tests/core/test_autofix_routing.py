@@ -130,7 +130,12 @@ def test_independent_precedence_and_no_unselected_account_reads(
     )
     assert diagnostic["cost"] is None and diagnostic["controller_submissions"] == 0
     assert diagnostic["constraints"]["attempt_seconds"] == 1200
-    assert diagnostic["model"] != resolve_inference(parsed, environ={}).model
+    assert (
+        diagnostic["model"]
+        != resolve_inference(
+            parsed, cli_provider="local-ollama", cli_model="qwen3.5:4b", environ={}
+        ).model
+    )
 
 
 @pytest.mark.parametrize(
@@ -326,7 +331,12 @@ def test_code_disabled_is_lazy_and_legacy_review_remains_independent():
             execution="local",
             now=9,
         )
-    assert resolve_inference(cfg, environ={}).backend == "local-ollama"
+    assert (
+        resolve_inference(
+            cfg, cli_provider="local-ollama", cli_model="qwen3.5:4b", environ={}
+        ).backend
+        == "local-ollama"
+    )
 
 
 def test_plan_and_doctor_show_only_requested_code_without_runtime_or_credentials(
@@ -335,7 +345,7 @@ def test_plan_and_doctor_show_only_requested_code_without_runtime_or_credentials
     cfg = tmp_path / "config"
     cfg.write_text(
         SHARED
-        + "  code:\n    model: code:cloud\ndecision:\n  enabled: true\n  allow_remote: true\n"
+        + "  code:\n    model: code:cloud\ndecision:\n  enabled: true\n  allow_remote: true\n  model: clef\ninference:\n  model: deepseek-v4.1-flash:cloud\n"
     )
     _, detail = _diagnostic_provider_configuration(
         config=cfg,

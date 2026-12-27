@@ -277,6 +277,16 @@ out or executed, and repository secrets are never exposed to fork workflows.
 Enabling automatic fork-triggered review would require a separate security review
 of secrets, untrusted head behavior, and provider data egress.
 
+## Hosted routing inputs
+
+In the [v6 source candidate](explicit-llm-routing.md#hosted-v6-candidate),
+treat caller repository variables and shared route files as public settings.
+Keep keys, tokens, private URLs and prompts out of them. The workflow passes
+only named route variables and a bounded stage map. The planner emits a plan
+digest and a symbolic credential name. Only the admitted credential is
+available to the provider factory. Decision cannot request a second key or
+another origin. Recovery compares route identities without storing key values.
+
 ## Optional review decisions
 
 The decision pass is disabled by default. When enabled, it sends bounded

@@ -57,6 +57,7 @@ from review_sensei_github.v6_workflow_event import WorkflowOperation, analyze_me
 
 from review_sensei.configuration import (
     GitHubSection,
+    InferenceSection,
     ProductConfiguration,
     default_configuration,
 )
@@ -2054,7 +2055,10 @@ class V6PostDeliveryTests(unittest.TestCase):
                 body="Looks fixed now.", resolve=True
             )
             with tempfile.TemporaryDirectory() as tmpdir:
-                cfg = _config_with_reviews("auto-approve")
+                cfg = replace(
+                    _config_with_reviews("auto-approve"),
+                    inference=InferenceSection(backend="local-ollama", model="fixture"),
+                )
                 payloads, digests = analyze_mention(
                     op,
                     cfg,

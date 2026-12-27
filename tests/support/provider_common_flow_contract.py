@@ -101,7 +101,7 @@ class AdapterCase:
     settings: ProviderSettings
     constructor: str
     cli_backend: str
-    cli_inference_yaml: str = ""
+    chat_token_field: str = "max_tokens"
     credential_env: str | None = None
     cli_advanced_yaml: str = ""
     cli_negative_overrides: tuple[str, ...] = ()
@@ -113,8 +113,7 @@ class AdapterCase:
         return (
             "schema: 1\ninference:\n  backend: "
             + self.cli_backend
-            + "\n"
-            + self.cli_inference_yaml
+            + f"\n  model: {json.dumps(self.settings.model)}\n"
             + "advanced:\n  egress:\n    allow_data_egress: true\n"
             + (self.cli_advanced_yaml if advanced_yaml is None else advanced_yaml)
         )
@@ -138,11 +137,13 @@ class AdapterCase:
         )
 
     def output_tokens(self, payload):
-        return (
-            payload["options"]["num_predict"]
-            if self.ollama_envelope
-            else payload["max_tokens"]
-        )
+        if self.ollama_envelope:
+            return payload["options"]["num_predict"]
+        if set(payload) & {"max_tokens", "max_completion_tokens"} != {
+            self.chat_token_field
+        }:
+            raise AssertionError("unexpected output token field for this Chat adapter")
+        return payload[self.chat_token_field]
 
     @contextmanager
     def transport_scope(self, transport):
@@ -206,7 +207,6 @@ ADAPTER_CASES = (
         ),
         "OllamaProvider",
         cli_backend="cloud-ollama",
-        cli_inference_yaml="  model: glm-5.3:cloud\n",
         credential_env="OLLAMA_API_KEY",
         ollama_envelope=True,
     ),
@@ -222,6 +222,7 @@ ADAPTER_CASES = (
         ),
         "OpenAICompatibleProvider",
         cli_backend="openai-compatible",
+        chat_token_field="max_completion_tokens",
         credential_env="OPENAI_API_KEY",
     ),
     AdapterCase(

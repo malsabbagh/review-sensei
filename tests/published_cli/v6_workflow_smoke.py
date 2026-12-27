@@ -65,7 +65,8 @@ def smoke(work: Path, workflow_sha: str, wheel: Path, github_wheel: Path):
         json.dumps({"action": "opened", "repository": repo, "pull_request": pull})
     )
     (work / ".reviewsensei.yml").write_text(
-        "schema: 1\ngithub:\n  automatic_reviews: false\n  writes: false\n"
+        "schema: 1\ninference:\n  backend: local-ollama\n  model: smoke-model\n"
+        "github:\n  automatic_reviews: false\n  writes: false\n"
     )
     output = work / "plan"
     outcome = work / "outcome.json"

@@ -1554,6 +1554,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         summary_buf: list[str] = []
         outcome = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -2010,6 +2012,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         issued_once = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -2180,6 +2184,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         outcome = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -2238,6 +2244,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             )
             outcome = runner.run(
                 V6PilotRunConfig(
+                    provider="local-ollama",
+                    model="qwen3.5:4b",
                     owner=OWNER,
                     repo=REPO,
                     repository_id=REPO_ID,
@@ -2319,6 +2327,10 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             code = github_main(
                 [
                     "v6-pilot-run",
+                    "--provider",
+                    "local-ollama",
+                    "--model",
+                    "qwen3.5:4b",
                     "--repository",
                     f"{OWNER}/{REPO}",
                     "--repository-id",
@@ -2381,6 +2393,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         outcome = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -2616,6 +2630,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             clock=lambda: now,
         )
         config = V6PilotRunConfig(
+            provider="local-ollama",
+            model="qwen3.5:4b",
             owner=OWNER,
             repo=REPO,
             repository_id=REPO_ID,
@@ -2769,6 +2785,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         outcome = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -2901,6 +2919,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                     clock=lambda: now,
                 )
                 config = V6PilotRunConfig(
+                    provider="local-ollama",
+                    model="qwen3.5:4b",
                     owner=OWNER,
                     repo=REPO,
                     repository_id=REPO_ID,
@@ -2976,6 +2996,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         outcome = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -3071,6 +3093,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         first_run = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -3116,6 +3140,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         # Successor takes over from RECONCILING -> Gate 2 (proved_not_submitted) -> IDLE -> acquires Gen 2 -> publishes ONCE -> Gate 1 + Gate 2 -> IDLE!
         second_run = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -3366,6 +3392,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         self.assertEqual(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -3540,6 +3568,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         outcome = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -3648,6 +3678,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         hold_outcome = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -3842,6 +3874,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         outcome = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -4092,6 +4126,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         self.assertNotEqual(op1, op_b)
 
         cfg_no_transport = V6PilotRunConfig(
+            provider="local-ollama",
+            model="qwen3.5:4b",
             owner=OWNER,
             repo=REPO,
             repository_id=REPO_ID,
@@ -4292,6 +4328,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         outcome = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -4324,6 +4362,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         bad_outcome = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -4713,6 +4753,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         outcome = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -4799,6 +4841,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         cold_outcome = runner_cold.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -4854,6 +4898,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         orphan_outcome = runner_orphan.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -4910,6 +4956,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         out_413 = runner_413.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -4978,6 +5026,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         out = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -5047,6 +5097,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         ok_outcome = runner_ok.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -5120,6 +5172,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         out = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -5203,6 +5257,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         out1 = runner1.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -5266,6 +5322,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         out2 = runner2.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -5365,6 +5423,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         out_sup = runner_sup.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -5443,6 +5503,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         out_closed = runner_closed.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -5494,7 +5556,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             pdir = Path(tmpdir)
             (pdir / ".reviewsensei.yml").write_text(
-                "schema: 1\ngithub:\n  writes: false\n  automatic_reviews: true\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: false\n  automatic_reviews: true\n",
                 encoding="utf-8",
             )
             out_writes_off = runner.run(
@@ -5513,7 +5575,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             self.assertEqual(coord_calls, [])
 
             (pdir / ".reviewsensei.yml").write_text(
-                "schema: 1\ngithub:\n  writes: true\n  automatic_reviews: false\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n  automatic_reviews: false\n",
                 encoding="utf-8",
             )
             out_auto_off = runner.run(
@@ -5536,7 +5598,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
 
             # operation_entry: disabled skips even when writes=false & analyze_fresh_pr=True
             (pdir / ".reviewsensei.yml").write_text(
-                "schema: 1\ngithub:\n  operation_entry: disabled\n  writes: false\n  automatic_reviews: true\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  operation_entry: disabled\n  writes: false\n  automatic_reviews: true\n",
                 encoding="utf-8",
             )
             out_entry_off = runner.run(
@@ -5560,7 +5622,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
 
             # mentions: false skips reply operations, not explicit issue_comment rescans.
             (pdir / ".reviewsensei.yml").write_text(
-                "schema: 1\ngithub:\n  writes: true\n  mentions: false\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n  mentions: false\n",
                 encoding="utf-8",
             )
             out_reply_off = runner.run(
@@ -6021,7 +6083,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             policy_dir = Path(tmpdir)
             (policy_dir / ".reviewsensei.yml").write_text(
-                "schema: 1\ngithub:\n  writes: true\n  reviews: auto-approve\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n  reviews: auto-approve\n",
                 encoding="utf-8",
             )
             outcome = runner.run(
@@ -6087,7 +6149,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             policy_dir = Path(tmpdir)
             (policy_dir / ".reviewsensei.yml").write_text(
-                "schema: 1\ngithub:\n  writes: true\n", encoding="utf-8"
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n",
+                encoding="utf-8",
             )
             with (
                 mock.patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_test_token"}),
@@ -6289,6 +6352,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 ):
                     outcome = runner.run(
                         V6PilotRunConfig(
+                            provider="local-ollama",
+                            model="qwen3.5:4b",
                             owner=OWNER,
                             repo=REPO,
                             repository_id=REPO_ID,
@@ -6353,6 +6418,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         pr_same, coord_same, _, _ = _setup_held_orphaned_pr(live_head_sha=HEAD_A)
         out_same = _make_runner(pr_same, coord_same).run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -6386,6 +6453,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         out_uncl = _make_runner(pr_uncl, coord_uncl).run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -6460,6 +6529,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         ):
             out_land = runner_land.run(
                 V6PilotRunConfig(
+                    provider="local-ollama",
+                    model="qwen3.5:4b",
                     owner=OWNER,
                     repo=REPO,
                     repository_id=REPO_ID,
@@ -6611,6 +6682,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         pr_rem, coord_rem = _setup_held_prior_head_analysis_hold()
         out_rem = _make_runner(pr_rem, coord_rem).run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -6678,6 +6751,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         ):
             out_full = _make_runner(pr_full, coord_full).run(
                 V6PilotRunConfig(
+                    provider="local-ollama",
+                    model="qwen3.5:4b",
                     owner=OWNER,
                     repo=REPO,
                     repository_id=REPO_ID,
@@ -6760,6 +6835,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         out1 = runner1.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -6829,6 +6906,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         out2 = runner2.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -6926,6 +7005,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         out_neg = runner_neg.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -7008,6 +7089,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         out_big = runner_big.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -7239,6 +7322,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         first_out = seed_runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -7285,6 +7370,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         second_out = seed_runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -7334,6 +7421,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         seed_budget = budget_runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -7355,6 +7444,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         budget_pauses.extend([{"retry_after_ms": 500}])
         static_out = budget_runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -7393,6 +7484,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         stalled_out = budget_runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -7432,6 +7525,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         over_wait_out = budget_runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -7463,6 +7558,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         exhaust_out = budget_runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -7611,6 +7708,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         outcome = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -7716,6 +7815,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         outcome = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,

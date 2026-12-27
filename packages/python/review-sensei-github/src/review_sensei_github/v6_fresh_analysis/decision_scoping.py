@@ -15,10 +15,8 @@ from review_sensei.budgets import (
     ReviewWorkBudgets,
 )
 from review_sensei.configuration import (
-    DEFAULT_CONFIG_FILENAME,
     ProductConfiguration,
     default_configuration,
-    load_configuration,
 )
 from review_sensei.context import (
     finding_lifecycle_for_comment,
@@ -42,8 +40,6 @@ from review_sensei.generated_mirrors import (
     mirror_path_matches,
 )
 from review_sensei.hosted import (
-    HostedPlan,
-    plan_hosted_execution,
     validate_hosted_decision_credential,
 )
 from review_sensei.human_assessment import finding_instance_fingerprint
@@ -82,6 +78,7 @@ from review_sensei.review_verdict import (
     comment_selection_digest,
 )
 from review_sensei.scale_profile import resolve_scale_policy
+from review_sensei.stages import Stage
 from review_sensei.validation import (
     DEFAULT_REVIEW_LIMITS,
     ReviewLimits,
@@ -100,6 +97,7 @@ from ..v6_finding_history import (
 )
 from ..v6_finding_markers import finding_instance_marker, finding_marker
 from ..v6_finding_targets import FindingTarget, FindingTargets
+from ..v6_hosted_routing import BoundHostedPlan, bind_routes, verify_workflow_plan
 from ..v6_large_pr_merge import (
     bound_merged_summary,
     select_bounded_merge_entries,
@@ -113,7 +111,10 @@ from ..v6_review_presentation import (
     render_inline_finding,
     render_review_overview,
 )
+from ..v6_trusted_routing import load_policy
 from .git_inventory import (
+    _resolve_trusted_v6_stages,
+    filtered_hosted_environ,
     format_batch_inventory_instructions,
     precompute_cross_batch_structural_items,
 )
@@ -1276,20 +1277,9 @@ def _load_trusted_configuration(policy_root: Path | None) -> ProductConfiguratio
 
     if policy_root is None:
         return default_configuration()
-    if policy_root.is_symlink() or not policy_root.is_dir():
-        raise ReviewInputError(
-            f"trusted policy root must be an existing non-symlink directory: {policy_root}",
-            diagnostic="v6_untrusted_policy_root",
-        )
-    config_file = policy_root / DEFAULT_CONFIG_FILENAME
-    if config_file.is_symlink():
-        raise ReviewInputError(
-            f"policy configuration must not be a symbolic link: {config_file}",
-            diagnostic="v6_untrusted_policy_root",
-        )
-    if config_file.exists():
-        return load_configuration(config_file)
-    return default_configuration(root=policy_root)
+    return load_policy(
+        policy_root, revision=os.environ.get("V6_EXPECTED_POLICY_COMMIT")
+    )
 
 
 V6_FINDING_CLASSIFICATION = "validated-inputs-v1"
@@ -1561,20 +1551,24 @@ def v6_provider_settings(
     model: str | None = None,
     provider_base_url: str | None = None,
     allow_custom_endpoint: bool = False,
-) -> tuple[HostedPlan, ProviderSettings]:
+    stages: tuple[Stage, ...] | None = None,
+    expected_plan_sha: str | None = None,
+    journal_plan_sha: str | None = None,
+) -> tuple[BoundHostedPlan, ProviderSettings]:
     """Resolve the trusted hosted backend for reviews and conversations."""
     # Resolve the plan without copying credentials for other providers. The
     # effective runtime endpoint must be authorized before reading any key.
-    filtered_env = {
-        key: os.environ[key]
-        for key in ("REVIEWSENSEI_PROVIDER", "REVIEWSENSEI_MODEL")
-        if key in os.environ
-    }
-    plan = plan_hosted_execution(
+    plan = bind_routes(
         configuration,
         cli_provider=provider,
         cli_model=model,
-        environ=filtered_env,
+        environ=filtered_hosted_environ(),
+        stages=stages
+        if stages is not None
+        else _resolve_trusted_v6_stages(
+            configuration,
+            policy_root=configuration.root if configuration.shared_routes else None,
+        ),
     )
     adapter_name = _BACKEND_ADAPTERS.get(plan.backend)
     if adapter_name is None:
@@ -1588,6 +1582,10 @@ def v6_provider_settings(
         else plan.base_url
     )
     if effective_base_url != plan.base_url:
+        if plan.extended:
+            raise ReviewInputError(
+                "trusted inference plan changed", diagnostic="v6_workflow_plan_changed"
+            )
         validate_hosted_decision_credential(
             configuration.decision,
             backend=plan.backend,
@@ -1618,6 +1616,14 @@ def v6_provider_settings(
     configuration.validate_role_credentials(
         effective_base_url, cred_env if plan.credential_required else None
     )
+    effective_plan = replace(
+        plan, base_url=effective_base_url, allow_custom_endpoint=effective_allow_custom
+    )
+    verify_workflow_plan(
+        effective_plan,
+        expected_plan_sha=expected_plan_sha,
+        journal_plan_sha=journal_plan_sha,
+    )
     api_key = (
         os.environ.get(cred_env, "").strip()
         if plan.credential_required and cred_env
@@ -1633,6 +1639,8 @@ def v6_provider_settings(
     settings = ProviderSettings(
         name=adapter_name,
         model=plan.model,
+        freeze_model=plan.extended,
+        reasoning_effort=plan.route("primary").effort,
         base_url=effective_base_url,
         api_key=api_key,
         timeout_seconds=plan.timeout_seconds,

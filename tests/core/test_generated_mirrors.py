@@ -191,14 +191,20 @@ advanced:
         self.assertEqual(rule.generator_command, ("python3", "scripts/build_guides.py"))
         self.assertEqual(rule.timeout_seconds, 45)
 
-        resolved = resolve_inference(cfg, environ={})
+        resolved = resolve_inference(
+            cfg, cli_provider="local-ollama", cli_model="qwen3.5:4b", environ={}
+        )
         explained = render_configuration(cfg, resolved, explain=True)
         self.assertIn("generated_mirrors.docs_mirror.canonical_sources", explained)
         self.assertIn("generated_mirrors.docs_mirror.timeout_seconds: 45", explained)
 
         minimal = parse_configuration_text("schema: 1\n")
         minimal_explained = render_configuration(
-            minimal, resolve_inference(minimal, environ={}), explain=True
+            minimal,
+            resolve_inference(
+                minimal, cli_provider="local-ollama", cli_model="qwen3.5:4b", environ={}
+            ),
+            explain=True,
         )
         self.assertIn(
             "advanced.generated_mirrors: none [packaged default]", minimal_explained

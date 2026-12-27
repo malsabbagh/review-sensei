@@ -120,7 +120,12 @@ class OpenAIConfigurationTests(IsolatedWorkingDirectoryMixin, unittest.TestCase)
             self.assertEqual(payload["messages"][0]["role"], "user")
             self.assertIsInstance(payload["messages"][0]["content"], str)
             self.assertFalse(payload["stream"])
-            self.assertGreater(payload["max_tokens"], 0)
+            token_cap = (
+                "max_completion_tokens"
+                if endpoint == "https://api.openai.com/v1"
+                else "max_tokens"
+            )
+            self.assertGreater(payload[token_cap], 0)
             self.assertEqual(payload["response_format"], {"type": "json_object"})
             self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
             self.assertTrue(context.check_hostname)
@@ -128,14 +133,23 @@ class OpenAIConfigurationTests(IsolatedWorkingDirectoryMixin, unittest.TestCase)
 
     def test_default_endpoint_is_allowlisted_and_environment_cannot_move_it(self):
         self.environment.update(OPENAI_BASE_URL=OTHER, ALLOW_CUSTOM_ENDPOINT="true")
-        status, _, error = self.review(["--provider", "openai-compatible"])
+        status, _, error = self.review(
+            ["--provider", "openai-compatible", "--model", "gpt-4o-mini"]
+        )
         self.assertEqual(status, 0, error)
         self.assert_wire("https://api.openai.com/v1", "gpt-4o-mini")
         self.assertFalse(self.adapters[0].allow_custom_endpoint)
 
     def test_cli_custom_endpoint_denied_without_explicit_permission(self):
         status, _, error = self.review(
-            ["--provider", "openai-compatible", "--base-url", GATEWAY]
+            [
+                "--provider",
+                "openai-compatible",
+                "--model",
+                "gpt-4o-mini",
+                "--base-url",
+                GATEWAY,
+            ]
         )
         self.assertEqual(status, 2)
         self.assertIn("not allowlisted", error)
@@ -195,7 +209,7 @@ class OpenAIConfigurationTests(IsolatedWorkingDirectoryMixin, unittest.TestCase)
 
     def test_permission_without_configured_endpoint_is_not_ambient_authority(self):
         self.write_config(
-            "schema: 1\ninference:\n  backend: openai-compatible\nadvanced:\n  endpoint:\n    allow_custom_endpoint: true\n"
+            "schema: 1\ninference:\n  backend: openai-compatible\n  model: configured-model\nadvanced:\n  endpoint:\n    allow_custom_endpoint: true\n"
         )
         status, _, error = self.review(["--base-url", OTHER])
         self.assertEqual(status, 2)
@@ -211,7 +225,14 @@ class OpenAIConfigurationTests(IsolatedWorkingDirectoryMixin, unittest.TestCase)
             newline="\n",
         )
         status, _, error = self.review(
-            ["--provider", "openai-compatible", "--base-url", OTHER]
+            [
+                "--provider",
+                "openai-compatible",
+                "--model",
+                "gpt-4o-mini",
+                "--base-url",
+                OTHER,
+            ]
         )
         self.assertEqual(status, 2)
         self.assertIn("not allowlisted", error)
@@ -235,7 +256,7 @@ class OpenAIConfigurationTests(IsolatedWorkingDirectoryMixin, unittest.TestCase)
 
     def test_openrouter_cannot_use_custom_permission(self):
         self.write_config(
-            "schema: 1\ninference:\n  backend: openrouter\n"
+            "schema: 1\ninference:\n  backend: openrouter\n  model: deepseek/deepseek-v4.1-flash\n"
             "advanced:\n  endpoint:\n    base_url: https://other.example/api/v1\n"
             "    allow_custom_endpoint: true\n"
         )
@@ -247,14 +268,18 @@ class OpenAIConfigurationTests(IsolatedWorkingDirectoryMixin, unittest.TestCase)
 
     def test_named_profile_ignores_file_authority_and_denies_cli_permission(self):
         self.write_config()
-        status, _, error = self.review(["--profile", "fast-triage"])
+        status, _, error = self.review(
+            ["--profile", "fast-triage", "--model", "gpt-4o-mini"]
+        )
         self.assertEqual(status, 0, error)
         self.assert_wire("https://api.openai.com/v1", "gpt-4o-mini")
         self.assertFalse(self.adapters[0].allow_custom_endpoint)
         self.requests.clear()
         for options in (["--base-url", GATEWAY], ["--allow-custom-endpoint"]):
             with self.subTest(options=options):
-                status, _, _ = self.review(["--profile", "fast-triage", *options])
+                status, _, _ = self.review(
+                    ["--profile", "fast-triage", "--model", "gpt-4o-mini", *options]
+                )
                 self.assertEqual(status, 2)
                 self.assertEqual(self.requests, [])
 

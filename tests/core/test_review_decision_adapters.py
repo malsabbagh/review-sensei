@@ -858,3 +858,78 @@ class ReviewDecisionAdapterTests(unittest.TestCase):
                         request_for(configuration), execution
                     )
                 self.assertEqual(len(wire.requests), 1)
+
+
+def test_explicit_native_openai_decision_does_not_inherit_chat_effort():
+    from review_sensei.configuration import parse_configuration_text
+    from review_sensei.llm_routing import LLMRouteError
+    from review_sensei.local_decision_route import resolve_local_decision_model
+
+    cfg = parse_configuration_text("""schema: 1
+inference:
+  backend: openai-compatible
+  model: gpt-6.2-sol
+decision:
+  enabled: true
+  provider: openai
+  model: gpt-6-luna
+  allow_remote: true
+  api_key_env: OPENAI_API_KEY
+""")
+    inherited = {
+        "SENSEI_PROVIDER": "openai-compatible",
+        "SENSEI_MODEL": "gpt-6.2-sol",
+        "SENSEI_REASONING": "medium",
+    }
+    wire = Wire(
+        {
+            "model": "gpt-6-luna",
+            "answers": [
+                {
+                    "type": "choice",
+                    "name": "concern",
+                    "choice": "uncertain",
+                    "confidence": 0.6,
+                    "probabilities": [
+                        {"value": "behavioral_defect", "probability": 0.25},
+                        {"value": "uncertain", "probability": 0.75},
+                    ],
+                }
+            ],
+            "usage": {"input_tokens": 23, "output_tokens": 7},
+        }
+    )
+    with unittest.TestCase().assertRaisesRegex(
+        LLMRouteError, "native Decision protocol"
+    ):
+        resolve_local_decision_model(cfg, environ=inherited)
+    assert wire.requests == []
+    with unittest.TestCase().assertRaisesRegex(
+        LLMRouteError, "native Decision protocol"
+    ):
+        resolve_local_decision_model(cfg, environ={"SENSEI_REASONING": "medium"})
+    assert wire.requests == []
+
+    selected = resolve_local_decision_model(
+        cfg,
+        environ=inherited
+        | {
+            "SENSEI_REVIEW_DECISION_PROVIDER": "openai-compatible",
+            "SENSEI_REVIEW_DECISION_MODEL": "gpt-6-luna",
+        },
+    )
+    assert selected is cfg.decision
+    adapter = decision.OpenAIDecisionProvider(selected, key="synthetic", opener=wire)
+    request = request_for(selected)
+    execution = DecisionExecution(
+        ResourceBudgetTracker(ResourceBudget.create()), selected, 16
+    )
+    result = adapter.evaluate(request, execution)
+    assert result.request_sha256 == request.digest()
+    assert result.answers[0].choice == "uncertain"
+    [(sent, _)] = wire.requests
+    assert sent.full_url == "https://api.openai.com/v1/decisions"
+    payload = json.loads(sent.data)
+    assert set(payload) == {"model", "input", "questions"}
+    assert payload["model"] == selected.model
+    assert payload["input"][0]["content"][0]["type"] == "input_json"

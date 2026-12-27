@@ -32,6 +32,7 @@ from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
 from ..models import ProviderRequest, ProviderResponse
 from ..request_packing import EncodedRequest, consume_transport, primary_adapter
 from ..validation import validate_bounded_text
+from .openai_reasoning import openai_chat_reasoning_effort
 from .transport import (
     MAX_TRANSPORT_TIMEOUT_SECONDS,
     DestinationBoundHTTPSHandler,
@@ -78,6 +79,13 @@ def is_allowlisted_openai_compatible_endpoint(base_url: str) -> bool:
         hostname == ALLOWLISTED_OPENAI_HOSTNAME
         and (port is None or port == 443)
         and (path == "/v1" or path.startswith("/v1/"))
+    )
+
+
+def supports_first_party_chat_endpoint(base_url: str) -> bool:
+    """Identify the fixed Chat Completions wire profile, not another API."""
+    return is_allowlisted_openai_compatible_endpoint(base_url) and (
+        urlsplit(base_url).path.rstrip("/") in {"/v1", "/v1/chat/completions"}
     )
 
 
@@ -135,10 +143,11 @@ class OpenAICompatibleProvider:
         self,
         *,
         base_url: str = "https://api.openai.com/v1",
-        model: str = "gpt-4o-mini",
+        model: str,
         api_key: str | None = None,
         timeout_seconds: float = 120,
         max_output_tokens: int = 2048,
+        reasoning_effort: str | None = None,
         allow_model_override: bool = True,
         allow_custom_endpoint: bool = False,
         opener: Callable[..., Any] = urlopen,
@@ -196,12 +205,33 @@ class OpenAICompatibleProvider:
         hostname = validate_openai_compatible_endpoint(
             base_url, allow_custom_endpoint=allow_custom_endpoint
         )
+        if is_allowlisted_openai_compatible_endpoint(
+            base_url
+        ) and not supports_first_party_chat_endpoint(base_url):
+            raise ProviderError(
+                "llm_route_incompatible: first-party profile must use Chat Completions"
+            )
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
         self.timeout_seconds = timeout_seconds
         self.max_output_tokens = max_output_tokens
-        self.allow_model_override = allow_model_override
+        selected_reasoning = openai_chat_reasoning_effort(
+            model=model,
+            first_party=supports_first_party_chat_endpoint(base_url),
+            reasoning=None,
+            provider_options=(
+                {"reasoning_effort": reasoning_effort}
+                if reasoning_effort is not None
+                else {}
+            ),
+        )
+        self._reasoning_binding = (
+            (model, selected_reasoning) if selected_reasoning is not None else None
+        )
+        self.allow_model_override = (
+            allow_model_override and self._reasoning_binding is None
+        )
         self.allow_custom_endpoint = allow_custom_endpoint
         self._expected_hostname = hostname
         self._opener = opener
@@ -312,7 +342,12 @@ class OpenAICompatibleProvider:
             ) from exc
 
     def encode_request(self, request: ProviderRequest) -> EncodedRequest:
-        model = (request.model if self.allow_model_override else None) or self.model
+        binding = self._reasoning_binding
+        model = (
+            binding[0]
+            if binding is not None
+            else (request.model if self.allow_model_override else None) or self.model
+        )
         try:
             validate_bounded_text(
                 model,
@@ -334,8 +369,22 @@ class OpenAICompatibleProvider:
             "model": model,
             "messages": [{"role": "user", "content": request.prompt}],
             "stream": False,
-            "max_tokens": output_tokens,
         }
+        # Use the supported first-party Chat Completions cap without sending
+        # sampling controls that reasoning models can reject. Custom services
+        # retain the older OpenAI-compatible contract they already receive.
+        token_field = (
+            "max_completion_tokens"
+            if supports_first_party_chat_endpoint(self.base_url)
+            else "max_tokens"
+        )
+        payload[token_field] = output_tokens
+        if binding is not None:
+            if token_field != "max_completion_tokens":
+                raise ProviderError(
+                    "admitted reasoning requires first-party OpenAI Chat"
+                )
+            payload["reasoning_effort"] = binding[1]
         if request.json_mode:
             # The adapter returns message.content as text; ReviewService validates JSON.
             payload["response_format"] = {"type": "json_object"}

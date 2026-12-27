@@ -2002,7 +2002,7 @@ class TargetedInventoryTests(unittest.TestCase):
             return io.BytesIO(json.dumps({"response": raw}).encode())
 
         run = ReviewService(
-            OllamaProvider(opener=opener),
+            OllamaProvider(model="qwen3.5:4b", opener=opener),
             work_budgets=ReviewWorkBudgets(
                 mode="unified", batch_prompt_bytes=byte_limit
             ),
@@ -2106,7 +2106,7 @@ class TargetedInventoryTests(unittest.TestCase):
 
             def run():
                 service = ReviewService(
-                    OllamaProvider(opener=opener),
+                    OllamaProvider(model="qwen3.5:4b", opener=opener),
                     budget=ResourceBudget.create(max_provider_calls=max_calls),
                     work_budgets=ReviewWorkBudgets(
                         mode="unified", batch_prompt_bytes=capacity

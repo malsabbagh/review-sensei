@@ -53,6 +53,7 @@ from review_sensei_github.v6_review_presentation import (
 from review_sensei.configuration import parse_configuration_text
 from review_sensei.context import finding_lifecycle_for_comment
 from review_sensei.errors import ReviewInputError
+from review_sensei.hosted import validate_hosted_decision_credential
 from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.models import ProviderResponse, ReviewComment, ReviewResult
 from review_sensei.presentation import render_markdown_finding
@@ -137,7 +138,12 @@ decision:
         self.current = FIXED
         self.result_status = "complete"
         config = self.tmp / ".reviewsensei.yml"
-        config.write_text(config.read_text() + self.inference_policy)
+        # This scenario has a separately admitted Decision and matching Review
+        # adapter. Replace the base harness model rather than adding a second
+        # inference mapping to the trusted synthetic policy.
+        _head, marker, publication = config.read_text().partition("github:")
+        self.assertTrue(marker)
+        config.write_text("schema: 1\n" + self.inference_policy + marker + publication)
         wf = self.pr.handle_wf
 
         def read(call):
@@ -1204,11 +1210,25 @@ class _HostedFindingEquivalenceScenarios(_FindingEquivalenceScenarios):
 
     def test_runtime_override_cannot_share_the_review_secret_with_another_origin(self):
         policy = parse_configuration_text("schema: 1\n" + self.inference_policy)
-        with self.assertRaisesRegex(ReviewInputError, "same provider's HTTPS origin"):
+        alternate = "https://alternate.invalid/v1"
+        # An enabled Decision binds the plan before any runtime override.
+        with self.assertRaisesRegex(
+            ReviewInputError, "trusted inference plan changed"
+        ) as caught:
             v6_provider_settings(
                 policy,
-                provider_base_url="https://alternate.invalid/v1",
+                provider_base_url=alternate,
                 allow_custom_endpoint=True,
+            )
+        self.assertEqual(caught.exception.diagnostic, "v6_workflow_plan_changed")
+
+        # Independently preserve the original origin check for both adapters.
+        with self.assertRaisesRegex(ReviewInputError, "same provider's HTTPS origin"):
+            validate_hosted_decision_credential(
+                policy.decision,
+                backend=policy.inference.backend,
+                base_url=alternate,
+                credential_env=self.key_env,
             )
 
     def _seed_one_match(self):

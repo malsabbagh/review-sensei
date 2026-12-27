@@ -111,7 +111,11 @@ class ConversationDeadlineContractTests(unittest.TestCase):
                     self.assertEqual(
                         payload["options"]["num_predict"]
                         if kind == "ollama"
-                        else payload["max_tokens"],
+                        else payload[
+                            "max_completion_tokens"
+                            if kind == "openai-compatible"
+                            else "max_tokens"
+                        ],
                         256,
                     )
 

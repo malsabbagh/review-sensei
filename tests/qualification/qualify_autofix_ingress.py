@@ -7,8 +7,8 @@ metadata. No package, network dependency or account is provisioned here.
     python -I /trusted/tests/qualification/qualify_autofix_ingress.py \
         --core-wheel-sha256 HEX --github-wheel-sha256 HEX
 
-The reusable plan shell runs unchanged. Stubs emulate the policy checkout's
-revision and acknowledge the exact venv/pip commands without installing source.
+The reusable plan shell runs unchanged. A local Git fixture pins the policy
+revision. Stubs acknowledge the exact venv/pip commands without installing source.
 Only normal routing controls get an inert string for a loopback HTTP fixture.
 """
 
@@ -30,9 +30,8 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from zipfile import ZipFile
 
-WORKFLOW = "289b97f59d8d1feeae0d81b9f9e9f7d84d95e968f7d398bd256a3d84b42be95c"
+WORKFLOW = "152eaff95080b88c039528a795d00fc069ddb8c3d1889011d9e81271ca555212"
 CALLER = "5a998a6413429999db474ef2c390a26ffbe6dc888d8ab93a20a8c081c3cda499"
-POLICY = "f" * 40
 HEAD = "a" * 40
 REPO = "fixture/stock"
 SENTINEL = "local-fixture-no-authority"
@@ -131,14 +130,43 @@ def stub(path: Path, body: str) -> None:
     path.chmod(0o500)
 
 
-def bootstrap(root: Path, caller: bytes) -> None:
+def bootstrap(root: Path, caller: bytes) -> str:
     policy = root / "trusted-policy"
     workflow = policy / ".github/workflows/review-sensei-review.yml"
     workflow.parent.mkdir(parents=True)
     workflow.write_bytes(caller)
     (policy / ".reviewsensei.yml").write_text(
-        "schema: 1\ngithub:\n  writes: false\n  mentions: true\n", encoding="utf-8"
+        "schema: 1\ninference:\n  backend: local-ollama\n  model: fixture-review\n"
+        "github:\n  writes: false\n  mentions: true\n",
+        encoding="utf-8",
     )
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            [
+                "git",
+                "-c",
+                "core.hooksPath=" + os.devnull,
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                *args,
+            ],
+            cwd=policy,
+            timeout=15,
+            text=True,
+            env={
+                "PATH": os.defpath,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+            },
+        ).strip()
+
+    git("init", "-q", "-b", "main")
+    git("add", ".reviewsensei.yml", ".github/workflows/review-sensei-review.yml")
+    git("commit", "-q", "-m", "Offline trusted policy")
+    revision = git("rev-parse", "HEAD")
     bin_dir = root / "bin"
     bin_dir.mkdir()
     stub(
@@ -170,10 +198,11 @@ def bootstrap(root: Path, caller: bytes) -> None:
         echo offline >> "$RUNNER_TEMP/bootstrap"
     """,
     )
+    return revision
 
 
 def run_case(root, shell, caller, body, reason):
-    bootstrap(root, caller)
+    revision = bootstrap(root, caller)
     repo = {"id": 101, "full_name": REPO, "fork": False, "default_branch": "main"}
     actor = {"id": 21, "login": "fixture-member", "type": "User"}
     comment = {
@@ -237,7 +266,7 @@ def run_case(root, shell, caller, body, reason):
             "REVIEW_SENSEI_WORKFLOW_REF": "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6",
             "GITHUB_WORKFLOW_REF": f"{REPO}/.github/workflows/review-sensei-review.yml@refs/heads/main",
             "GITHUB_ACTIONS": "true",
-            "GITHUB_SHA": POLICY,
+            "GITHUB_SHA": revision,
             "GITHUB_REF": "refs/heads/main",
             "REPOSITORY": REPO,
             "GITHUB_REPOSITORY": REPO,
@@ -307,7 +336,7 @@ def run_case(root, shell, caller, body, reason):
     )
     fields = dict(line.split("=", 1) for line in raw.splitlines())
     require(
-        len(fields) == len(raw.splitlines()) and fields.get("policy") == POLICY,
+        len(fields) == len(raw.splitlines()) and fields.get("policy") == revision,
         "policy mismatch",
     )
     if reason is None:
@@ -330,7 +359,7 @@ def run_case(root, shell, caller, body, reason):
     require(
         fields
         == {
-            "policy": POLICY,
+            "policy": revision,
             "enabled": "false",
             "runner_kind": "",
             "credential": "",

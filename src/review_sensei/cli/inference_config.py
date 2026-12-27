@@ -8,18 +8,30 @@ import argparse
 import math
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from ..configuration import (
     BACKEND_DEFAULTS,
     IGNORED_PROVIDER_ENVIRONMENT_SETTINGS,
+    ProductConfiguration,
     ProviderEnvironment,
+    ResolvedInference,
     load_configuration,
     resolve_inference,
 )
-from ..errors import ReviewInputError, ReviewSenseiError
+from ..errors import ProviderError, ReviewInputError, ReviewSenseiError
+from ..llm_routing import (
+    LLMRouteError,
+    RouteLayer,
+    RouteValue,
+    parse_invocation_provider_options,
+    review_route_environment_names,
+    stage_suffix,
+    validate_stage_ids,
+)
 from ..outcomes import (
     REVIEW_EXIT_INCOMPLETE,
     REVIEW_EXIT_REQUIRED_FIXES,
@@ -35,53 +47,28 @@ from ..provider_config import (
     validate_profile_provider_match,
 )
 from ..providers import ProviderSettings
-from ..providers.openai_compatible import is_allowlisted_openai_compatible_endpoint
+from ..providers.openai_compatible import (
+    is_allowlisted_openai_compatible_endpoint,
+    supports_first_party_chat_endpoint,
+)
 from ..providers.openrouter import (
     OpenRouterRoutingPolicy,
     is_allowlisted_openrouter_endpoint,
 )
 from ..providers.profiles import get_provider_profile
+from ..providers.routing import resolve_stage_profile_name
+from ..stages import Stage
 
 DEFAULT_PROVIDER_MODE = "local"
-DEFAULT_LOCAL_MODEL = "qwen3.5:4b"
-DEFAULT_CLOUD_MODEL = "deepseek-v4.1-flash:cloud"
 DEFAULT_LOCAL_BASE_URL = "http://127.0.0.1:11434/api"
 DEFAULT_CLOUD_BASE_URL = "https://ollama.com/api"
-DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
-DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4.1-flash"
 DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_OPENROUTER_UPSTREAM = "morph"
 
 
-def _provider_mode() -> str:
-    return (
-        os.getenv("REVIEWSENSEI_PROVIDER_MODE", DEFAULT_PROVIDER_MODE).strip().lower()
-    )
-
-
 def _env_flag(name: str) -> bool:
     return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _default_ollama_base_url() -> str:
-    configured = os.getenv("OLLAMA_BASE_URL")
-    if configured:
-        return configured
-    return (
-        DEFAULT_CLOUD_BASE_URL
-        if _provider_mode() == "cloud"
-        else DEFAULT_LOCAL_BASE_URL
-    )
-
-
-def _default_ollama_model() -> str:
-    configured = os.getenv("OLLAMA_MODEL")
-    if configured:
-        return configured
-    if _provider_mode() == "cloud":
-        return os.getenv("REVIEWSENSEI_CLOUD_MODEL", DEFAULT_CLOUD_MODEL)
-    return os.getenv("REVIEWSENSEI_LOCAL_MODEL", DEFAULT_LOCAL_MODEL)
 
 
 def _is_registered_option_token(
@@ -200,18 +187,16 @@ def _validate_profile_cli_args(args: argparse.Namespace, argv: list[str]) -> Non
         )
     explicit = getattr(args, "_explicit_cli_options", None)
     if _cli_option_set(argv, "--provider", explicit=explicit):
-        provider_name = (
-            _adapter_for_provider(getattr(args, "provider", None))
-            or str(args.provider).strip().lower()
-        )
+        provider_name = str(args.provider).strip().lower()
         if provider_name == "fixture":
             raise ReviewInputError(
                 "--provider fixture cannot be combined with --profile"
             )
-        if provider_name != selected.provider:
-            raise ReviewInputError(
+        if not selected.accepts_provider(provider_name):
+            raise LLMRouteError(
+                "llm_route_incompatible",
                 f"--provider {provider_name} does not match profile "
-                f"'{selected.name}' (requires {selected.provider})"
+                f"'{selected.name}' (requires {selected.backend})",
             )
     if _cli_option_set(argv, "--api-key-env", explicit=explicit):
         actual = getattr(args, "api_key_env", None)
@@ -253,69 +238,6 @@ def _openrouter_upstream_default() -> str:
     return openrouter_upstream_default()
 
 
-def _assign_if_present(args: argparse.Namespace, name: str, value: object) -> None:
-    if hasattr(args, name):
-        setattr(args, name, value)
-
-
-def _apply_provider_defaults(args: argparse.Namespace, arguments: list[str]) -> None:
-    """Resolve endpoint, model, credential, and timeout defaults by adapter."""
-
-    if not hasattr(args, "provider"):
-        return
-    if getattr(args, "profile", None):
-        return
-    explicit = getattr(args, "_explicit_cli_options", None)
-    provider = str(args.provider).strip().lower()
-    if provider == "gemini":
-        defaults = BACKEND_DEFAULTS["gemini"]
-        for field, value in (
-            ("base_url", defaults.base_url),
-            ("model", defaults.model),
-            ("api_key_env", defaults.credential_env),
-            ("timeout_seconds", defaults.timeout_seconds),
-        ):
-            if not _cli_option_set(
-                arguments, "--" + field.replace("_", "-"), explicit=explicit
-            ):
-                _assign_if_present(args, field, value)
-    elif provider == "openai-compatible":
-        if not _cli_option_set(arguments, "--base-url", explicit=explicit):
-            _assign_if_present(
-                args, "base_url", os.getenv("OPENAI_BASE_URL", DEFAULT_OPENAI_BASE_URL)
-            )
-        if not _cli_option_set(arguments, "--model", explicit=explicit):
-            _assign_if_present(
-                args, "model", os.getenv("OPENAI_MODEL", DEFAULT_OPENAI_MODEL)
-            )
-        if not _cli_option_set(arguments, "--api-key-env", explicit=explicit):
-            _assign_if_present(args, "api_key_env", "OPENAI_API_KEY")
-        if not _cli_option_set(arguments, "--timeout-seconds", explicit=explicit):
-            _assign_if_present(args, "timeout_seconds", _openai_timeout_default())
-    elif provider == "openrouter":
-        if not _cli_option_set(arguments, "--base-url", explicit=explicit):
-            _assign_if_present(
-                args,
-                "base_url",
-                os.getenv("OPENROUTER_BASE_URL", DEFAULT_OPENROUTER_BASE_URL),
-            )
-        if not _cli_option_set(arguments, "--model", explicit=explicit):
-            _assign_if_present(
-                args,
-                "model",
-                os.getenv("OPENROUTER_MODEL", DEFAULT_OPENROUTER_MODEL),
-            )
-        if not _cli_option_set(arguments, "--api-key-env", explicit=explicit):
-            _assign_if_present(args, "api_key_env", "OPENROUTER_API_KEY")
-        if not _cli_option_set(arguments, "--timeout-seconds", explicit=explicit):
-            _assign_if_present(args, "timeout_seconds", _openrouter_timeout_default())
-    elif provider == "fixture":
-        if not _cli_option_set(arguments, "--model", explicit=explicit):
-            _assign_if_present(args, "model", "fixture-v1")
-        if not _cli_option_set(arguments, "--api-key-env", explicit=explicit):
-            _assign_if_present(args, "api_key_env", None)
-
-
 def _add_allow_custom_endpoint_argument(
     parser: argparse.ArgumentParser, *, default: object = False
 ) -> None:
@@ -352,15 +274,18 @@ def _require_allowlisted_openrouter_configuration(args: argparse.Namespace) -> N
 
 
 def _require_allowlisted_openai_endpoint(args: argparse.Namespace) -> None:
-    """Reject non-allowlisted OpenAI endpoints at the CLI boundary."""
+    """Reject unsupported OpenAI Chat routes at the CLI boundary."""
 
     provider = str(getattr(args, "provider", "")).strip().lower()
     if provider != "openai-compatible":
         return
-    if bool(getattr(args, "allow_custom_endpoint", False)):
-        return
     base_url = str(getattr(args, "base_url", "") or "")
-    if not is_allowlisted_openai_compatible_endpoint(base_url):
+    first_party = is_allowlisted_openai_compatible_endpoint(base_url)
+    if first_party and not supports_first_party_chat_endpoint(base_url):
+        raise LLMRouteError(
+            "llm_route_incompatible", "first-party profile must use Chat Completions"
+        )
+    if not first_party and not bool(getattr(args, "allow_custom_endpoint", False)):
         raise ReviewInputError(
             "openai-compatible endpoint is not allowlisted; pass "
             "--allow-custom-endpoint only for an explicitly trusted service"
@@ -443,9 +368,8 @@ def _provider_settings_from_args(
         return ProviderSettings(
             name=provider_name,
             profile=profile_name,
-            model=args.model
-            if argv is None or _cli_option_set(argv, "--model", explicit=explicit)
-            else None,
+            model=args.model,
+            reasoning_effort=getattr(args, "_sensei_reasoning_effort", None),
             base_url=(
                 args.base_url
                 if argv is None
@@ -468,6 +392,7 @@ def _provider_settings_from_args(
     return ProviderSettings(
         name=provider_name,
         model=args.model,
+        reasoning_effort=getattr(args, "_sensei_reasoning_effort", None),
         base_url=args.base_url,
         api_key=api_key,
         fixture_response=fixture_response,
@@ -501,22 +426,24 @@ def _canonical_backend_adapters() -> Mapping[str, str]:
 
 
 _CANONICAL_BACKEND_ADAPTERS: Mapping[str, str] = _canonical_backend_adapters()
-# The canonical resolver owns backend, model, endpoint, and credential
-# selection.  Only the two documented overrides and the credential variables
-# participate, so a retired provider-mode or provider-specific model chain has
-# no runtime effect on a local review.
-_REVIEW_ENVIRON_KEYS = frozenset(
-    {"REVIEWSENSEI_PROVIDER", "REVIEWSENSEI_MODEL"}
-    | {
+
+
+# Retired provider-specific variable chains cannot participate in route
+# selection. Keys continue to use the existing validated credentials path.
+def _review_environ(
+    stage: str = "primary", *, allow_local_overrides: bool = True
+) -> Mapping[str, str]:
+    keys = (
+        review_route_environment_names(stage)
+        if allow_local_overrides
+        else frozenset({"REVIEWSENSEI_PROVIDER", "REVIEWSENSEI_MODEL"})
+    )
+    credential_names = frozenset(
         backend.credential_env
         for backend in BACKEND_DEFAULTS.values()
-        if backend.credential_env
-    }
-)
-
-
-def _review_environ() -> Mapping[str, str]:
-    return ProviderEnvironment(os.environ, _REVIEW_ENVIRON_KEYS)
+        if backend.credential_env is not None
+    )
+    return ProviderEnvironment(os.environ, keys | credential_names)
 
 
 def _warn_ignored_provider_environment() -> None:
@@ -559,20 +486,33 @@ def _adapter_for_provider(value: object) -> str | None:
 def resolve_review_inference(
     args: argparse.Namespace,
     argv: list[str],
+    *,
+    stage: str = "primary",
+    include_shared_routing: bool = True,
+    allow_reasoning: bool = True,
+    configuration: ProductConfiguration | None = None,
 ) -> tuple[ProviderSettings, str | None]:
-    """Resolve one review invocation's canonical inference configuration.
+    """Resolve one explicit route before existing transport and key checks."""
+    from ..evaluation import endpoint_scope
 
-    Returns the provider settings the registry consumes and the resolved API
-    key.  Named profiles keep their documented preset behavior; every other
-    invocation resolves the canonical backend, model, endpoint, credential,
-    and timeout from the command line, the two supported environment
-    overrides, the selected configuration file, and the packaged defaults.
-    """
-
-    explicit = getattr(args, "_explicit_cli_options", None)
     _warn_ignored_provider_environment()
     cli_provider = _explicit_cli_value(args, argv, "provider")
     cli_model = _explicit_cli_value(args, argv, "model")
+    cli_reasoning = _explicit_cli_value(args, argv, "reasoning")
+    cli_raw_options = _explicit_cli_value(args, argv, "provider-options")
+    if not include_shared_routing and (
+        cli_reasoning is not None or cli_raw_options is not None
+    ):
+        raise LLMRouteError(
+            "llm_route_incompatible",
+            "this admitted review path does not support reasoning route overrides",
+        )
+    cli_options = (
+        parse_invocation_provider_options(cli_raw_options)
+        if isinstance(cli_raw_options, str)
+        else None
+    )
+    args._sensei_provider_options = cli_options
     cli_base_url = _explicit_cli_value(args, argv, "base-url")
     cli_api_key_env = _explicit_cli_value(args, argv, "api-key-env")
     for option, value in (
@@ -583,18 +523,66 @@ def resolve_review_inference(
     ):
         if isinstance(value, str) and not value.strip():
             raise ReviewInputError(f"{option} requires a non-empty value")
-    configuration = load_configuration(getattr(args, "config", None))
+    if configuration is None:
+        configuration = load_configuration(
+            getattr(args, "config", None),
+            include_shared_routing=include_shared_routing,
+        )
+
+    def bind_reasoning(effort: str | None, endpoint: str) -> None:
+        if effort is not None and not allow_reasoning:
+            raise LLMRouteError(
+                "llm_route_incompatible",
+                "reasoning is not supported by the current transaction or recovery identity",
+            )
+        if effort is not None and not is_allowlisted_openai_compatible_endpoint(
+            endpoint
+        ):
+            raise LLMRouteError(
+                "llm_route_incompatible",
+                "requested reasoning is not qualified for the selected endpoint",
+            )
+        args._sensei_reasoning_effort = effort
+
+    def validate_evaluation_endpoint(base_url: str) -> None:
+        if stage != "evaluation":
+            return
+        if endpoint_scope(base_url) == "remote" and not args.allow_data_egress:
+            raise ReviewInputError(
+                "--mode live with a remote endpoint requires --allow-data-egress"
+            )
+
     if getattr(args, "profile", None):
         profile = get_provider_profile(str(args.profile))
-        adapter = _adapter_for_provider(getattr(args, "provider", None))
-        if adapter is not None and adapter != profile.provider:
-            raise ReviewInputError(
-                f"--provider {args.provider} does not match profile "
-                f"'{profile.name}' (requires {profile.provider})"
+        if isinstance(cli_provider, str) and not profile.accepts_provider(cli_provider):
+            raise LLMRouteError(
+                "llm_route_incompatible",
+                f"--provider {cli_provider} does not match profile "
+                f"'{profile.name}' (requires {profile.backend})",
             )
         args.provider = profile.provider
-        if not _cli_option_set(argv, "--model", explicit=explicit):
-            args.model = profile.model
+        resolved_profile = resolve_inference(
+            configuration,
+            cli_provider=profile.backend,
+            cli_model=cli_model if isinstance(cli_model, str) else None,
+            cli_reasoning=cli_reasoning if isinstance(cli_reasoning, str) else None,
+            cli_provider_options=cli_options,
+            environ=_review_environ(
+                stage, allow_local_overrides=include_shared_routing
+            ),
+            stage=stage,
+            defer_credentials=True,
+        )
+        args._sensei_backend = resolved_profile.backend
+        args.model = resolved_profile.model
+        args.base_url = profile.base_url
+        if args.model != profile.model:
+            raise LLMRouteError(
+                "llm_route_incompatible",
+                f"selected model is not the qualified model for profile '{profile.name}'",
+            )
+        bind_reasoning(resolved_profile.reasoning_effort, profile.base_url)
+        validate_evaluation_endpoint(profile.base_url)
         configuration.validate_role_credentials(
             cli_base_url if isinstance(cli_base_url, str) else profile.base_url,
             profile.api_key_env if profile.requires_api_key else None,
@@ -613,11 +601,15 @@ def resolve_review_inference(
         configuration,
         cli_provider=cli_provider if isinstance(cli_provider, str) else None,
         cli_model=cli_model if isinstance(cli_model, str) else None,
-        environ=_review_environ(),
+        cli_reasoning=cli_reasoning if isinstance(cli_reasoning, str) else None,
+        cli_provider_options=cli_options,
+        environ=_review_environ(stage, allow_local_overrides=include_shared_routing),
         defer_credentials=True,
+        stage=stage,
     )
+    args._sensei_backend = resolved.backend
     args.provider = _CANONICAL_BACKEND_ADAPTERS[resolved.backend]
-    args.model = cli_model if isinstance(cli_model, str) else resolved.model
+    args.model = resolved.model
     args.base_url = (
         cli_base_url if isinstance(cli_base_url, str) else None
     ) or resolved.base_url
@@ -630,6 +622,8 @@ def resolve_review_inference(
         cli_api_key_env if isinstance(cli_api_key_env, str) else None
     ) or resolved.credential_env
     use_key = resolved.credential_required or cli_api_key_env is not None
+    bind_reasoning(resolved.reasoning_effort, args.base_url)
+    validate_evaluation_endpoint(args.base_url)
     configuration.validate_role_credentials(
         args.base_url, args.api_key_env if use_key else None
     )
@@ -672,6 +666,170 @@ def resolve_review_inference(
         ),
         api_key,
     )
+
+
+def _configured_discovery_stages(
+    configuration: ProductConfiguration,
+    stages: Sequence[Stage],
+    run_profile: str | None,
+) -> dict[str, Stage]:
+    """Match scoped overrides only to explicitly registered native stage IDs."""
+    declared = {
+        f"primary-{stage.id}": stage for stage in stages if stage.id is not None
+    }
+    if len(declared) != sum(stage.id is not None for stage in stages):
+        raise LLMRouteError("llm_route_invalid_stage", "duplicate primary stage ID")
+    validate_stage_ids(declared)
+    registered = {stage_suffix(stage_id) for stage_id in declared}
+    shared = configuration.shared_routes
+    yaml_stages = (
+        {
+            stage
+            for stage in shared.review_stages
+            if stage.startswith(("primary-", "primary_", "primary."))
+        }
+        if shared is not None
+        else set()
+    )
+    if not yaml_stages.issubset(declared):
+        raise LLMRouteError(
+            "llm_route_invalid_stage", "routing contains an unknown primary stage ID"
+        )
+    prefix = "SENSEI_REVIEW_"
+    # Inspect the shape of candidate names only; fetch actual values only for
+    # ordinary provider, model and reasoning settings in this one scope.
+    env_names = {
+        name
+        for name in os.environ
+        if name.startswith("SENSEI_REVIEW_PRIMARY_")
+        and name.endswith(("_MODEL", "_PROVIDER", "_REASONING"))
+        and name
+        not in (
+            "SENSEI_REVIEW_PRIMARY_MODEL",
+            "SENSEI_REVIEW_PRIMARY_PROVIDER",
+            "SENSEI_REVIEW_PRIMARY_REASONING",
+        )
+        and os.environ.get(name, "").strip()
+    }
+    configured_suffixes = {
+        name.removeprefix(prefix).rsplit("_", 1)[0] for name in env_names
+    } | {stage_suffix(stage_id) for stage_id in yaml_stages}
+    if not configured_suffixes.issubset(registered):
+        raise LLMRouteError(
+            "llm_route_invalid_stage", "routing contains an unknown primary stage ID"
+        )
+    primary_profile = get_provider_profile(run_profile) if run_profile else None
+    for stage in stages:
+        if stage.provider_profile is None:
+            continue
+        try:
+            name = resolve_stage_profile_name(
+                run_profile=run_profile, stage_profile=stage.provider_profile
+            )
+        except ProviderError as exc:
+            raise LLMRouteError("llm_route_incompatible", str(exc)) from exc
+        if (
+            primary_profile
+            and name != primary_profile.name
+            and (
+                stage.id is None
+                or stage_suffix(f"primary-{stage.id}") not in configured_suffixes
+            )
+        ):
+            raise LLMRouteError(
+                "llm_route_unconfigured",
+                "profile narrowing requires an explicit stage route",
+            )
+    return {
+        stage_id: stage
+        for stage_id, stage in declared.items()
+        if stage_suffix(stage_id) in configured_suffixes
+    }
+
+
+def _plan_primary_stage_routes(
+    configuration: ProductConfiguration,
+    *,
+    stages: Sequence[Stage],
+    backend: str,
+    model: str | None,
+    explicit_provider: str | None,
+    explicit_model: str | None,
+    explicit_reasoning: str | None = None,
+    explicit_options: Mapping[str, Mapping[str, object]] | None = None,
+    run_profile: str | None = None,
+    endpoint: str | None = None,
+) -> Mapping[str, ResolvedInference]:
+    """Resolve registered stages once, before creating any adapters."""
+    routes: dict[str, ResolvedInference] = {}
+    primary_profile = get_provider_profile(run_profile) if run_profile else None
+    # Like primary, a named stage resolves an explicit adapter alias against
+    # the profile's scope. Do not inject a provider when none was specified.
+    if (
+        primary_profile
+        and explicit_provider
+        and primary_profile.accepts_provider(explicit_provider)
+    ):
+        explicit_provider = primary_profile.backend
+    inherited = RouteLayer(
+        RouteValue(backend, "primary", "admitted primary backend"),
+        RouteValue(model, "primary", "admitted primary model") if model else None,
+    )
+    for stage_id, stage in _configured_discovery_stages(
+        configuration, stages, run_profile
+    ).items():
+        if backend == "fixture":
+            raise LLMRouteError(
+                "llm_route_incompatible",
+                "fixture runs cannot select live stage routing",
+            )
+        selected = resolve_inference(
+            configuration,
+            cli_provider=explicit_provider,
+            cli_model=explicit_model,
+            cli_reasoning=explicit_reasoning,
+            cli_provider_options=explicit_options,
+            environ=_review_environ(stage_id),
+            defer_credentials=True,
+            stage=stage_id,
+            inherited_primary=inherited,
+        )
+        if primary_profile is not None:
+            # Only the existing named-profile policy may narrow a remote run
+            # to an explicitly selected local stage. Never infer its model.
+            profile = (
+                get_provider_profile(stage.provider_profile)
+                if stage.provider_profile
+                else primary_profile
+            )
+            narrowing = profile.name != primary_profile.name
+            if (
+                selected.backend != profile.backend
+                or selected.base_url != profile.base_url
+                or selected.reasoning_effort is not None
+                or selected.model != (profile.model if narrowing else model)
+                or (narrowing and profile.endpoint_scope != "local")
+            ):
+                raise LLMRouteError(
+                    "llm_route_incompatible",
+                    "stage route is not qualified for the selected profile",
+                )
+        elif selected.backend != backend:
+            raise LLMRouteError(
+                "llm_route_incompatible",
+                "review discovery stage cannot switch provider on an admitted route",
+            )
+        if (
+            selected.reasoning_effort is not None
+            and endpoint is not None
+            and not supports_first_party_chat_endpoint(endpoint)
+        ):
+            raise LLMRouteError(
+                "llm_route_incompatible",
+                "stage reasoning requires first-party OpenAI Chat",
+            )
+        routes[stage.name] = selected
+    return MappingProxyType(routes)
 
 
 DEFAULT_LOCAL_SESSION_SLOT = 1

@@ -119,7 +119,7 @@ class ReadOnlyAnalysisTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             policy = Path(tmp)
             (policy / ".reviewsensei.yml").write_text(
-                "schema: 1\ngithub:\n  writes: false\n  automatic_reviews: true\n"
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: false\n  automatic_reviews: true\n"
             )
             summary = []
             verify = Mock()
@@ -147,7 +147,7 @@ class ReadOnlyAnalysisTests(unittest.TestCase):
             workflow.request.assert_not_called()
             self.assertEqual(verify.call_count, 2)
             (policy / ".reviewsensei.yml").write_text(
-                "schema: 1\ngithub:\n  writes: false\n  automatic_reviews: false\n"
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: false\n  automatic_reviews: false\n"
             )
             self.assertEqual(
                 runner.run(config).diagnostic, "v6_policy_automatic_reviews_disabled"
@@ -283,7 +283,8 @@ class InstalledWorkflowTests(unittest.TestCase):
             )
         )
         (self.tmp / ".reviewsensei.yml").write_text(
-            "schema: 1\ngithub:\n  writes: true\n", encoding="utf-8"
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n",
+            encoding="utf-8",
         )
 
     def get(self, method, path, *, token):
@@ -620,7 +621,7 @@ class InstalledWorkflowTests(unittest.TestCase):
 
     def test_read_only_push_identifies_failed_preparation_stage_without_payload(self):
         (self.tmp / ".reviewsensei.yml").write_text(
-            "schema: 1\ngithub:\n  writes: false\n  automatic_reviews: true\n",
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: false\n  automatic_reviews: true\n",
             encoding="utf-8",
         )
         bind_providers = self.sandbox.enter_context(
@@ -901,7 +902,10 @@ class InstalledWorkflowTests(unittest.TestCase):
 
     def test_writes_off_and_mentions_off_for_actual_comment_events(self):
         config = self.tmp / ".reviewsensei.yml"
-        config.write_text("schema: 1\ngithub:\n  writes: false\n", encoding="utf-8")
+        config.write_text(
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: false\n",
+            encoding="utf-8",
+        )
         status = SimpleNamespace(state="IDLE", slot_key="fixture")
         with (
             patch.object(self.coordinator, "status", return_value=status) as check,
@@ -919,7 +923,7 @@ class InstalledWorkflowTests(unittest.TestCase):
                 "updated value", (self.tmp / "summary").read_text(encoding="utf-8")
             )
             config.write_text(
-                "schema: 1\ngithub:\n  writes: true\n  mentions: false\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n  mentions: false\n",
                 encoding="utf-8",
             )
             self.assertEqual(
@@ -1130,7 +1134,7 @@ class InstalledWorkflowTests(unittest.TestCase):
 
         # 2. artifacts=diagnostics emitted cleanly.
         config_path.write_text(
-            "schema: 1\ngithub:\n  writes: true\n  artifacts: diagnostics\n",
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n  artifacts: diagnostics\n",
             encoding="utf-8",
         )
         output_path.unlink(missing_ok=True)
@@ -1140,7 +1144,7 @@ class InstalledWorkflowTests(unittest.TestCase):
 
         # 3. mentions=false disables reply events, but NOT explicit @sensei rescan.
         config_path.write_text(
-            "schema: 1\ngithub:\n  writes: true\n  mentions: false\n",
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n  mentions: false\n",
             encoding="utf-8",
         )
         for kind in ("issue_comment", "pull_request_review_comment"):
@@ -1155,7 +1159,7 @@ class InstalledWorkflowTests(unittest.TestCase):
 
         # 4. operation_entry=disabled sets enabled=false across all event routes.
         config_path.write_text(
-            "schema: 1\ngithub:\n  operation_entry: disabled\n  writes: true\n  mentions: true\n  automatic_reviews: true\n",
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  operation_entry: disabled\n  writes: true\n  mentions: true\n  automatic_reviews: true\n",
             encoding="utf-8",
         )
         for kind in (
@@ -1226,7 +1230,7 @@ class InstalledWorkflowTests(unittest.TestCase):
             service=service,
         )
         config_path.write_text(
-            "schema: 1\ngithub:\n  writes: true\n  mentions: false\n",
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n  mentions: false\n",
             encoding="utf-8",
         )
         with (
@@ -1242,7 +1246,7 @@ class InstalledWorkflowTests(unittest.TestCase):
         self.assertEqual(self.pr.reaction_log, [])
 
         config_path.write_text(
-            "schema: 1\ngithub:\n  operation_entry: disabled\n  writes: true\n",
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  operation_entry: disabled\n  writes: true\n",
             encoding="utf-8",
         )
         with patch.dict(self.source, {"body": "@sensei rescan"}):
@@ -1661,7 +1665,7 @@ class InstalledWorkflowTests(unittest.TestCase):
         )
         for writes in (False, True):
             config_path.write_text(
-                f"schema: 1\ngithub:\n  writes: {'true' if writes else 'false'}\n",
+                f"schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: {'true' if writes else 'false'}\n",
                 encoding="utf-8",
             )
             for kind in ("issue_comment", "pull_request_review_comment"):
@@ -1726,7 +1730,7 @@ class InstalledWorkflowTests(unittest.TestCase):
         config_path = self.tmp / ".reviewsensei.yml"
         for writes in (False, True):
             config_path.write_text(
-                f"schema: 1\ngithub:\n  writes: {'true' if writes else 'false'}\n",
+                f"schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: {'true' if writes else 'false'}\n",
                 encoding="utf-8",
             )
             with self.subTest(case="disallowed-endpoint", writes=writes):
@@ -1760,7 +1764,11 @@ class InstalledWorkflowTests(unittest.TestCase):
                 self.registry.return_value.create.assert_not_called()
                 self.provider.complete.assert_not_called()
 
-        expected_sha = workflow_plan_digest(plan_hosted_execution())
+        expected_sha = workflow_plan_digest(
+            plan_hosted_execution(
+                cli_provider="local-ollama", cli_model="qwen3.5:4b", environ={}
+            )
+        )
         for extra in (
             ("--model", "drifted-model"),
             (

@@ -1,7 +1,7 @@
 # Architecture Decision Records
 
 Project: ReviewSensei
-Last updated: 2026-12-25
+Last updated: 2026-12-27
 
 ADRs capture durable architecture decisions for this repository. Active and foundational ADRs live directly under `docs/adr/NNNN-short-title.md`; superseded and historical single-PR ADRs are archived under `docs/adr/archive/`.
 
@@ -11,6 +11,7 @@ Process: `docs/process/adr-process.md`
 
 | ADR | Status | Decision | Related issue | Notes |
 | --- | --- | --- | --- | --- |
+| [0169](0169-explicit-inference-routes.md) | Proposed | Resolve explicit inference routes before dispatch | [#42](https://github.com/malsabbagh/review-sensei/issues/42) (background) | Stage selection, precedence and adapter capability evidence. |
 | [0168](0168-advisory-architecture-audit.md) | Proposed | Pinned advisory architecture audits | [#879](https://github.com/malsabbagh/review-sensei/issues/879) | Independent repository and boundary coverage. |
 | [0167](0167-bounded-maintainer-state-records.md) | Proposed | Persist v6 maintainer commands as bounded incremental records | [#872](https://github.com/malsabbagh/review-sensei/issues/872) | Fold legacy snapshots and new deltas without dropping full reasons. |
 | [0166](0166-delivery-integrity-assessment.md) | Proposed | Explicit delivery-integrity assessment | [#864](https://github.com/malsabbagh/review-sensei/issues/864) | Closed `IntegrityInput/v1` -> `DeliveryAssessment/v1`, exact Git diff-tree inventory, `stage-receipt/1.0`, offline CLI, and opt-in hosted v6 seam. |

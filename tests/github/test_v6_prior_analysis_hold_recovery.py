@@ -791,6 +791,8 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             return store, runner
 
         config = V6PilotRunConfig(
+            provider="local-ollama",
+            model="qwen3.5:4b",
             owner=OWNER,
             repo=REPO,
             repository_id=REPO_ID,
@@ -964,6 +966,8 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             clock=lambda: now,
         )
         config = V6PilotRunConfig(
+            provider="local-ollama",
+            model="qwen3.5:4b",
             owner=OWNER,
             repo=REPO,
             repository_id=REPO_ID,
@@ -1797,6 +1801,8 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
 
         remaining_op = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:1002"
         config = V6PilotRunConfig(
+            provider="local-ollama",
+            model="qwen3.5:4b",
             owner=OWNER,
             repo=REPO,
             repository_id=REPO_ID,
@@ -2012,6 +2018,8 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
 
         rescan_op = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:1003"
         config = V6PilotRunConfig(
+            provider="local-ollama",
+            model="qwen3.5:4b",
             owner=OWNER,
             repo=REPO,
             repository_id=REPO_ID,
@@ -2315,6 +2323,8 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
 
         cmd_op = f"v6:{REPO_ID}:{PR_NUMBER}:command:2001"
         cmd_config = V6PilotRunConfig(
+            provider="local-ollama",
+            model="qwen3.5:4b",
             owner=OWNER,
             repo=REPO,
             repository_id=REPO_ID,
@@ -2926,6 +2936,8 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         op1 = f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A[:12]}:pr_review_publish"
         step_summaries: list[str] = []
         cfg1 = V6PilotRunConfig(
+            provider="local-ollama",
+            model="qwen3.5:4b",
             owner=OWNER,
             repo=REPO,
             repository_id=REPO_ID,
@@ -3016,6 +3028,8 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         pr.run_attempt = 1
         op2 = f"v6:{REPO_ID}:{PR_NUMBER}:remaining:5001"
         cfg2 = V6PilotRunConfig(
+            provider="local-ollama",
+            model="qwen3.5:4b",
             owner=OWNER,
             repo=REPO,
             repository_id=REPO_ID,
@@ -3368,6 +3382,8 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
             clock=lambda: now,
         )
         rescan_cfg = V6PilotRunConfig(
+            provider="local-ollama",
+            model="qwen3.5:4b",
             owner=OWNER,
             repo=REPO,
             repository_id=REPO_ID,
@@ -3631,6 +3647,8 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
             clock=lambda: now,
         )
         rescan_b_cfg = V6PilotRunConfig(
+            provider="local-ollama",
+            model="qwen3.5:4b",
             owner=OWNER,
             repo=REPO,
             repository_id=REPO_ID,
@@ -4079,6 +4097,8 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
                 clock=lambda: 1_700_000_000.0,
             )
             cmd_cfg = V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
