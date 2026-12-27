@@ -664,6 +664,33 @@ class ConsumerApprovalTest(unittest.TestCase):
                 with self.assertRaises(policy.Ineligible):
                     policy.terminal_outcome(log, job)
 
+    def test_overlap_requires_receipt_before_the_verified_boundary(self):
+        self.provider_failure()
+        job = self.rescan_jobs["jobs"][1]
+        end = job["steps"][6]["completed_at"]
+        same_second = self.rescan_bytes(self.rescan_outcome, at="00:05:00")
+        prefix = b"2026-12-15T00:05:00.0000000Z "
+        upload = job["steps"][8]
+        upload.update(status="completed", conclusion="success", started_at=end)
+        for changes, raw in (
+            ({}, same_second),
+            ({}, prefix + b"##[group]unknown transition\n" + same_second),
+            ({"name": "Unrecognized following step"}, same_second),
+            ({"started_at": None}, same_second),
+            ({"started_at": "2026-12-15T00:04:59Z"}, same_second),
+            ({"status": "in_progress"}, same_second),
+        ):
+            with (
+                self.subTest(changes=changes, size=len(raw)),
+                patch.dict(upload, changes),
+            ):
+                with self.assertRaises(policy.Ineligible):
+                    policy.terminal_outcome(raw, job)
+        with patch.dict(upload, started_at="2026-12-15T00:05:01Z"):
+            self.assertEqual(
+                policy.terminal_outcome(same_second, job), self.rescan_outcome
+            )
+
     def test_successful_rerun_cannot_identify_the_approving_rescan(self):
         self.provider_failure()
         other = dict(self.rescan, id=45, run_attempt=2)
@@ -795,7 +822,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             (scope, {"pr": 7}),
             (scope, {"attempt": True}),
             (scope, {"head": "bad"}),
-            (scope, {"base": HEAD}),
+            (scope, {"base": "invalid"}),
             (scope, {"run_id": 41}),
             (self.other_result, {"consumer_rescan_binding": None}),
             (
@@ -827,6 +854,45 @@ class ConsumerApprovalTest(unittest.TestCase):
             policy.attestation(RID, 7, HEAD, BASE, 41), event="issue_comment"
         )
         del self.rescan_outcome["consumer_rescan_binding"]
+        self.save_rescan()
+        for verify in (False, True):
+            with self.assertRaises(policy.Ineligible):
+                self.probe(verify=verify)
+
+    def test_other_command_can_be_for_a_stacked_pr_on_a_different_base(self):
+        self.provider_failure()
+        other = dict(self.rescan, id=45)
+        self.rescans = {"total_count": 2, "workflow_runs": [self.rescan, other]}
+        scope = dict(policy.attestation(RID, 8, HEAD, TAG, 45), event=other["event"])
+        self.other_result.pop("consumer_rescan_binding")
+        self.other_result.update(
+            consumer_command_scope=scope,
+            slot_key=SLOT.removesuffix(":7") + ":8",
+            approval_review_id=93,
+            github_effect_id=92,
+            check_run_id=72,
+        )
+        for recovery in (False, True):
+            if recovery:
+                self.other_result["consumer_rescan_binding"] = dict(
+                    scope, original_run=27, original_job=36
+                )
+            with self.subTest(recovery=recovery):
+                self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
+                self.assertEqual(self.probe(verify=True), "approved")
+            for base in (False, "", "x" * 40, None):
+                with self.subTest(base=base), patch.dict(scope, base=base):
+                    for verify in (False, True):
+                        with self.assertRaises(policy.Ineligible):
+                            self.probe(verify=verify)
+        with patch.dict(scope, base=BASE):
+            for verify in (False, True):
+                with self.assertRaises(policy.Ineligible):
+                    self.probe(verify=verify)
+        self.rescan_outcome["consumer_rescan_binding"]["base"] = TAG
+        self.rescan_outcome["consumer_command_scope"] = dict(
+            policy.attestation(RID, 7, HEAD, TAG, 41), event=self.rescan["event"]
+        )
         self.save_rescan()
         for verify in (False, True):
             with self.assertRaises(policy.Ineligible):

@@ -740,8 +740,10 @@ own Actions job is not replayed. A missing PR base holds before review.
   default branch. Every other candidate must have a settled binding to
   a different PR. The signed runner records the scope of an ordinary
   completed publication even when that PR needs no recovery. This scope
-  can exclude another PR but cannot authorize a retry. The matching rescan
-  must identify the original failed run and job.
+  can exclude a different PR with its own base, including a stacked PR.
+  The matching rescan still needs the original base, failed run and job.
+  When the following step starts in the review's final second, only a
+  receipt immediately before its verified log boundary qualifies.
   Each terminal diagnostic must fit in 16 KiB. Too many candidates or
   missing, oversized or ambiguous records stop recovery.
   No log content is saved, printed or sent to a provider.

@@ -131,7 +131,10 @@ default branch. Recheck the first attempt's branch independently. A
 settled command from the signed runner can identify another PR even if
 it had no failed job to recover. This scope can only exclude unrelated
 publications. Recovery still requires the original run and job binding
-and the current App approval. If both records are present they must agree.
+and the current App approval. Only a different PR may identify its own
+base through its command scope. If both records are present they must agree.
+When the next step starts in the same second, require a verified transition
+immediately after the receipt.
 Offline qualification follows one failed provider call and
 one full rescan through the same coordinator and App check, then verifies
 the retry without a new lease or model call.

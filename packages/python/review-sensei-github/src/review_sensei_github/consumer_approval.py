@@ -473,13 +473,17 @@ def rescan_boundary(job, step, end):
     """Match the next executed step using the authenticated job inventory."""
     following = job["steps"][job["steps"].index(step) + 1 :]
     after = next((s for s in following if s["conclusion"] != "skipped"), None)
-    if not (
-        after
-        and after.get("status") == "completed"
+    if after is None:
+        return None
+    require(
+        after.get("status") == "completed"
         and after["conclusion"] == "success"
-        and isinstance(after.get("started_at"), str)
-        and timestamp(after["started_at"]).replace(microsecond=0) == end
-    ):
+        and isinstance(after.get("started_at"), str),
+        "Unconfirmed step after the rescan.",
+    )
+    started = timestamp(after["started_at"]).replace(microsecond=0)
+    require(started >= end, "Inconsistent rescan step timing.")
+    if started > end:
         return None
     if after["name"] in (
         "Retain canary package receipt",
@@ -491,7 +495,7 @@ def rescan_boundary(job, step, end):
         "Post Check out the same trusted policy as the planner",
     ):
         return re.compile(rb"Post job cleanup\.")
-    return None
+    raise Ineligible("Unknown same-second boundary after the rescan.")
 
 
 def terminal_outcome(lines, job):
@@ -569,10 +573,13 @@ def terminal_outcome(lines, job):
             pass  # Ordinary log JSON is not an authenticated terminal outcome.
         raw = None
     if success:
+        # When another step ran in the last second, only the receipt sealed
+        # immediately before its confirmed log marker belongs to this step.
+        require(boundary is None, "Missing same-second rescan boundary.")
         require(
             records == 1 and (ready or verified), "No unique completed rescan receipt."
         )
-        return ready or verified
+        return verified or ready
     require(
         exits == 1 and verified is not None,
         "No unique terminal outcome at the failed step exit.",
@@ -776,10 +783,18 @@ def other_pr_publication(result, expected, original, approval):
         isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head),
         "Invalid command head.",
     )
+    # The command workflow runs on the default branch. Its PR can target
+    # another branch. Only a separate signed scope may establish that fact
+    # for exclusion. The recovering PR still needs its exact original base.
+    base = expected["base"]
+    if pr != expected["pr"] and "consumer_command_scope" in result:
+        base = ref.get("base")
+        require(
+            isinstance(base, str) and re.fullmatch(r"[0-9a-f]{40}", base),
+            "Invalid command base.",
+        )
     scope = dict(
-        attestation(
-            expected["repository_id"], pr, head, expected["base"], expected["run_id"]
-        ),
+        attestation(expected["repository_id"], pr, head, base, expected["run_id"]),
         event=expected["event"],
     )
     if "consumer_command_scope" in result:
