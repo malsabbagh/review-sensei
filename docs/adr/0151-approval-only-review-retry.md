@@ -141,9 +141,11 @@ and lease epoch. A tied dismissal cannot be disambiguated this way.
 An earlier approving command also requires its own live comment and
 distinct approval within its review step. Verify the publication order,
 then reread every relied-on review by ID under the shared review deadline.
-Recheck every relied-on review after the selected approval lookup,
-including earlier approvals and tied change requests on previous pages.
-Confirm the selected approval after those reads, by ID for an earlier page.
+After the selected approval lookup, finish the live workflow, PR and App
+check reads before rechecking the relied-on reviews. Include earlier approvals
+and tied change requests on previous pages. Confirm the selected approval
+by ID for an earlier page, then compare the review tail. This brackets the
+closing checks without adding a third round or extending the deadline.
 Compare both filtered command listings against their initial identities,
 attempts and intervals at each closing check after the archive downloads.
 Require the authenticated retry attempt in the closing inventory and

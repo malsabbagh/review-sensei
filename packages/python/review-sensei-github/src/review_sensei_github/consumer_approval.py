@@ -1923,7 +1923,7 @@ def probe(
     # A new verdict can leave the selected approval visible. Recheck the
     # same workflow inventory, PR, check and review tail around the bounded
     # witness reads, using the original deadlines. No REST read is a lock.
-    def confirm_closing_state():
+    def confirm_closing_state(*, final_observation=False):
         if commands is not None:
             _, current = command_listing(
                 ctx, target[2], approval.submitted_at, closing_read
@@ -1932,6 +1932,14 @@ def probe(
         _, final_runs = pr_run_listing(ctx, pr, head, closing_read)
         require(final_runs == inventory, "Original PR history changed.")
         confirm_live_target(target, ctx, approval.check_id, closing_read)
+        if final_observation:
+            # Bracket the final workflow and live-check reads with the same
+            # review IDs. A dismissal on a prior page cannot change the tail.
+            # Reuse the existing second lookups and their original budget.
+            for review_id in sorted(witnesses):
+                confirm_witness(review_id)
+            if reads.tail and all(row.review_id != approved for row in reads.tail[1]):
+                confirm_witness(approved)
         reads.confirm_tail(ctx.repository)
 
     def confirm_witness(review_id):
@@ -1957,19 +1965,9 @@ def probe(
         and timestamp(native["submitted_at"]) == approval.submitted_at,
         "Selected App approval changed during recovery verification.",
     )
-    # Any earlier publication used to order the receipts may be dismissed
-    # during the selected lookup, even on a page outside the final tail.
-    for review_id in sorted(witnesses):
-        confirm_witness(review_id)
-    # The closing tail cannot see a dismissal on an earlier page, including
-    # deferred approvals that have no accompanying command witnesses.
-    if reads.tail and all(row.review_id != approved for row in reads.tail[1]):
-        confirm_witness(approved)
     if retry_actor is not None:
         confirm_retry_identity(closing_read)
-    # A later verdict need not dismiss this approval. Cover changes that
-    # arrived during this lookup within the same bounded observation.
-    confirm_closing_state()
+    confirm_closing_state(final_observation=True)
     return {
         **extra,
         "mode": "approved" if retry else "eligible",
