@@ -260,7 +260,10 @@ class HostedChatRouteTest(unittest.TestCase):
                 reply = {
                     "model": settings.model,
                     "choices": [
-                        {"message": {"content": "ok"}, "finish_reason": "stop"}
+                        {
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop",
+                        }
                     ],
                     "usage": {
                         "prompt_tokens": 3,
@@ -269,6 +272,7 @@ class HostedChatRouteTest(unittest.TestCase):
                     },
                 }
                 body = io.BytesIO(json.dumps(reply).encode())
+                body.status = 200
                 with patch.object(
                     provider._safe_opener, "open", return_value=body
                 ) as send:
@@ -281,11 +285,13 @@ class HostedChatRouteTest(unittest.TestCase):
                     request.get_header("Authorization"), f"Bearer {settings.api_key}"
                 )
                 del reply["usage"]
+                missing_usage = io.BytesIO(json.dumps(reply).encode())
+                missing_usage.status = 200
                 with (
                     patch.object(
                         provider._safe_opener,
                         "open",
-                        return_value=io.BytesIO(json.dumps(reply).encode()),
+                        return_value=missing_usage,
                     ),
                     self.assertRaisesRegex(ProviderError, "token accounting"),
                 ):

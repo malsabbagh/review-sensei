@@ -484,7 +484,9 @@ class OpenAICompatibleProvider:
             evidence.category = "response_read"
             with response_ctx as response:
                 evidence.status = http_status(getattr(response, "status", None))
-                if evidence.status is not None and not 200 <= evidence.status < 300:
+                if (self._require_completion_metadata and evidence.status != 200) or (
+                    evidence.status is not None and not 200 <= evidence.status < 300
+                ):
                     raise ProviderError(
                         "OpenAI-compatible response has an unexpected HTTP status"
                     )

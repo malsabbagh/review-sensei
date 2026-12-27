@@ -249,11 +249,16 @@ class _MatrixHarnessMixin(unittest.TestCase):
                             "total_tokens": 28,
                         },
                         "choices": [
-                            {"finish_reason": "stop", "message": {"content": encoded}}
+                            {
+                                "finish_reason": "stop",
+                                "message": {"role": "assistant", "content": encoded},
+                            }
                         ],
                     }
                 )
-                return io.BytesIO(json.dumps(envelope).encode("utf-8"))
+                response = io.BytesIO(json.dumps(envelope).encode("utf-8"))
+                response.status = 200
+                return response
 
             for cls, seam in (
                 (OllamaProvider, "opener"),

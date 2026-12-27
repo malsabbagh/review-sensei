@@ -355,9 +355,9 @@ explicit trusted HTTPS endpoint. Chat failure warnings contain only a
 category, an optional HTTP status, recognized finish and error codes and
 bounded token counters. They exclude headers, URLs, prompts, model text,
 credential values and raw error bodies. The adapter leaves rejected HTTP
-bodies unread. HTTP 502 and 504 can follow an upstream submission. The
-Chat adapter retains the output reservation and does not retry either
-response automatically. A provider's reported usage cannot release a
+bodies unread. HTTP 502 and 504, and any HTTP 5xx from a custom gateway,
+can follow an upstream submission. The Chat adapter retains the output
+reservation and does not retry these responses automatically. A provider's reported usage cannot release a
 reservation for uncertain output.
 
 ## Google Gemini Developer API

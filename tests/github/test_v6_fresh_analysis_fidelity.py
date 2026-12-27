@@ -385,7 +385,7 @@ def _sample_decision_pass(
 
 def _reviewed_response(request, **_transport):
     assert_transport_admission(request)
-    return io.BytesIO(
+    response = io.BytesIO(
         json.dumps(
             {
                 "model": "gpt-4o-mini",
@@ -397,12 +397,17 @@ def _reviewed_response(request, **_transport):
                 "choices": [
                     {
                         "finish_reason": "stop",
-                        "message": {"content": '{"summary":"Reviewed","comments":[]}'},
+                        "message": {
+                            "role": "assistant",
+                            "content": '{"summary":"Reviewed","comments":[]}',
+                        },
                     }
                 ],
             }
         ).encode()
     )
+    response.status = 200
+    return response
 
 
 class V6FragmentDiscoveryTests(unittest.TestCase):

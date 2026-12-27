@@ -117,6 +117,7 @@ class ChatEvidence:
             usage is None
             or usage.prompt_tokens is None
             or usage.completion_tokens is None
+            or usage.completion_tokens == 0
             or usage.total_tokens != usage.prompt_tokens + usage.completion_tokens
             or (details is not None and not isinstance(details, dict))
             or (
@@ -189,6 +190,10 @@ class ChatEvidence:
         message = choice.get("message")
         # Only the local compatibility mode accepts missing completion metadata.
         strict = self.expected_model is not None
+        if strict and (
+            not isinstance(message, dict) or message.get("role") != "assistant"
+        ):
+            raise ProviderError("Hosted Chat requires an assistant message")
         if isinstance(message, dict):
             tools = message.get("tool_calls")
             function = message.get("function_call")

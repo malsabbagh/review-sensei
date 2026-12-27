@@ -68,7 +68,7 @@ KEYS = {
 
 class InstalledOperationProviderRoutesTest(unittest.TestCase):
     @contextmanager
-    def fixture(self, route, kind, *, edit_response=None):
+    def fixture(self, route, kind, *, edit_response=None, http_status=200):
         h = _Wave2BHarness()
         try:
             h.setUp()
@@ -187,14 +187,16 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                         "choices": [
                             {
                                 "finish_reason": "stop",
-                                "message": {"content": encoded},
+                                "message": {"role": "assistant", "content": encoded},
                             }
                         ],
                     }
                 )
                 if edit_response is not None:
                     edit_response(envelope)
-                return io.BytesIO(json.dumps(envelope).encode())
+                response = io.BytesIO(json.dumps(envelope).encode())
+                response.status = http_status
+                return response
 
             for cls, seam in (
                 (OllamaProvider, "opener"),
@@ -249,6 +251,15 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
         default_cap = ProviderSettings(name=route.backend).wire_output_tokens
         for case, edit in (
             ("complete", None),
+            ("partial HTTP", None),
+            ("missing HTTP status", None),
+            ("missing role", lambda r: r["choices"][0]["message"].pop("role")),
+            ("tool role", lambda r: r["choices"][0]["message"].update(role="tool")),
+            ("user role", lambda r: r["choices"][0]["message"].update(role="user")),
+            (
+                "zero completion",
+                lambda r: r["usage"].update(completion_tokens=0, total_tokens=20),
+            ),
             (
                 "no calls",
                 lambda r: r["choices"][0]["message"].update(
@@ -301,7 +312,14 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                 environment["SENSEI_REVIEW_PRIMARY_MAX_OUTPUT_TOKENS"] = cap
             with (
                 self.subTest(case=case),
-                self.fixture(route, "pull_request", edit_response=edit) as (
+                self.fixture(
+                    route,
+                    "pull_request",
+                    edit_response=edit,
+                    http_status={"partial HTTP": 206, "missing HTTP status": None}.get(
+                        case, 200
+                    ),
+                ) as (
                     h,
                     requests,
                 ),

@@ -52,14 +52,16 @@ access to another origin. Native OpenAI Decision keeps its own protocol
 and requires a separately enabled same-origin policy.
 
 Reject explicit incomplete, filtered, refused or ambiguous Chat generations
-before interpreting findings. Both hosted Chat selectors require an explicit
-normal stop, an exact match to the requested model and bounded integer usage
-whose totals agree and whose completion fits the transmitted limit. This can
+before interpreting findings. Both hosted Chat selectors require HTTP 200,
+an assistant message, an explicit normal stop, an exact match to the requested
+model and bounded integer usage. Totals must agree and the completion must
+use at least one token within the transmitted limit, if specified. This can
 withhold approvals on aliases that return a different model identifier.
 Hosted text reviews reject malformed refusal and tool-call fields even
 when the response would otherwise contain no findings. Local compatibility
 mode still permits omitted metadata. Retain uncertain output reservations,
-including when a gateway reports HTTP 502 or 504 after a possible submission.
+including any HTTP 5xx from a custom gateway and HTTP 502 or 504 from the
+first-party service after a possible submission.
 Emit only fixed categories, known protocol values and bounded counters.
 
 ## Scope
