@@ -236,6 +236,24 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
         )
         for case, edit in (
             ("complete", None),
+            (
+                "no calls",
+                lambda r: r["choices"][0]["message"].update(
+                    refusal=None, tool_calls=[], function_call=None
+                ),
+            ),
+            (
+                "false refusal",
+                lambda r: r["choices"][0]["message"].update(refusal=False),
+            ),
+            (
+                "false tools",
+                lambda r: r["choices"][0]["message"].update(tool_calls=False),
+            ),
+            (
+                "empty function",
+                lambda r: r["choices"][0]["message"].update(function_call={}),
+            ),
             ("length", lambda r: r["choices"][0].update(finish_reason="length")),
             ("missing finish", lambda r: r["choices"][0].pop("finish_reason")),
             ("missing model", lambda r: r.pop("model")),
@@ -273,7 +291,7 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                 self.assertEqual(requests, [route.endpoint])
                 self.assertEqual(h.wire_efforts, ["medium"])
                 states = [r["state"] for r in h.pr.reviews]
-                if case == "complete":
+                if case in {"complete", "no calls"}:
                     self.assertEqual(rc, 0, outcome)
                     self.assertEqual(states, ["COMMENTED", "APPROVED"])
                     self.assertEqual(outcome["check_conclusion"], "success")

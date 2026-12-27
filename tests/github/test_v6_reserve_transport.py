@@ -105,6 +105,14 @@ class ReserveTransportTests(unittest.TestCase):
                 self.assertEqual(usage.transport_retries, 1)
                 self.assertEqual(usage.output_reserved, 0)
 
+    def test_gateway_failure_retains_output_even_with_retry_capacity(self):
+        for status in (502, 504):
+            with self.subTest(status=status):
+                result, usage = self._run([status], reserve=1)
+                self.assertEqual(result.status, "hold")
+                self.assertGreater(usage.output_reserved, 0)
+                self.assertEqual(usage.transport_retries, 0)
+
     def test_call_limit_retry_limit_and_deadline_are_independent(self):
         for statuses, reserve, delay, reason, retries in (
             ([429], 0, 0, "provider_call_limit", 0),

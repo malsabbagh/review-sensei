@@ -501,11 +501,17 @@ class OpenAICompatibleProvider:
             # not open the error body or log HTTP reason text or headers.
             evidence.status = http_status(exc.code)
             status = evidence.status or 0
-            rejected = not opened and status >= 300
-            evidence.category = "http_rejected" if rejected else "response_read"
-            transient = status == 429 or 500 <= status < 600
+            # A gateway may have forwarded the request and lost the upstream
+            # answer. Neither refund output nor send a second request.
+            gateway_uncertain = status in (502, 504)
+            rejected = not opened and status >= 300 and not gateway_uncertain
+            if gateway_uncertain:
+                evidence.category = "gateway_uncertain"
+            else:
+                evidence.category = "http_rejected" if rejected else "response_read"
+            transient = rejected and (status == 429 or 500 <= status < 600)
             failure = ProviderHTTPRejected if rejected else ProviderError
-            retry_after = parse_retry_after_seconds(exc)
+            retry_after = parse_retry_after_seconds(exc) if transient else None
             with suppress(OSError):
                 exc.close()
             raise failure(

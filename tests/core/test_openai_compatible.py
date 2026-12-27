@@ -205,6 +205,21 @@ class ChatCompletionEvidenceTest(unittest.TestCase):
             with self.subTest(category=category):
                 self.assertEqual(self.failure(reply)["category"], category)
 
+    def test_gateway_errors_keep_the_full_output_reservation(self):
+        for code in (502, 504):
+            with self.subTest(code=code):
+                body = Mock()
+                body.read.side_effect = AssertionError("unexpected error body read")
+                error = HTTPError(
+                    "https://example.invalid/private", code, "private-error", {}, body
+                )
+                self.assertEqual(
+                    self.failure(error),
+                    {"category": "gateway_uncertain", "http_status": code},
+                )
+                body.read.assert_not_called()
+                body.close.assert_called_once()
+
     def test_http_rejection_never_reads_a_body_or_implies_a_quota_diagnosis(self):
         body = Mock()
         body.read.side_effect = AssertionError("unexpected error body read")

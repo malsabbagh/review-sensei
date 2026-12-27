@@ -56,9 +56,11 @@ before interpreting findings. Both hosted Chat selectors require an explicit
 normal stop, an exact match to the requested model and bounded integer usage
 whose totals agree and whose completion fits the transmitted limit. This can
 withhold approvals on aliases that return a different model identifier.
-Local compatibility mode still permits omitted metadata. Retain uncertain
-output reservations. Emit only fixed categories, known protocol values and
-bounded counters.
+Hosted text reviews reject malformed refusal and tool-call fields even
+when the response would otherwise contain no findings. Local compatibility
+mode still permits omitted metadata. Retain uncertain output reservations,
+including when a gateway reports HTTP 502 or 504 after a possible submission.
+Emit only fixed categories, known protocol values and bounded counters.
 
 ## Scope
 

@@ -188,27 +188,40 @@ class ChatEvidence:
             )
         message = choice.get("message")
         # Only the local compatibility mode accepts missing completion metadata.
+        strict = self.expected_model is not None
+        if isinstance(message, dict):
+            tools = message.get("tool_calls")
+            function = message.get("function_call")
+            refusal = message.get("refusal")
+            # In hosted text reviews, null or an absent field means no action.
+            # An empty tool list is also valid. False, zero and empty objects
+            # must not be interpreted as affirmative completion evidence.
+            if strict:
+                has_calls = tools not in (None, []) or function is not None
+                refused = refusal is not None
+            else:
+                has_calls = bool(tools or function)
+                refused = bool(refusal)
+        else:
+            has_calls = refused = False
         if (
             self.finish not in {None, "stop"}
-            or (self.expected_model is not None and self.finish != "stop")
+            or (strict and self.finish != "stop")
             or incomplete
             or choice.get("status", "completed") != "completed"
             or choice.get("error") is not None
+            or has_calls
             or (
                 isinstance(message, dict)
-                and (
-                    message.get("tool_calls")
-                    or message.get("function_call")
-                    or message.get("status", "completed") != "completed"
-                )
+                and message.get("status", "completed") != "completed"
             )
         ):
             self.category = "incomplete_generation"
             raise ProviderError("OpenAI-compatible generation was incomplete")
-        if isinstance(message, dict) and message.get("refusal"):
+        if refused:
             self.category = "refusal"
             raise ProviderError("OpenAI-compatible response was refused")
-        if self.expected_model is not None:
+        if strict:
             self._require_metadata(data)
         text = message.get("content") if isinstance(message, dict) else None
         if not isinstance(text, str) or not text.strip():
