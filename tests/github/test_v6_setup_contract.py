@@ -714,6 +714,8 @@ class V6SetupContractTests(unittest.TestCase):
 
     def test_previous_three_key_workflow_is_still_a_valid_rollback_target(self):
         self.caller.write_bytes((ROOT / CALLER).read_bytes())
+        caller = surface.workflow_data(self.caller.read_text())
+        self.assertTrue(surface._validate_v6_surface(self.repo, caller))
         source = self.callee.read_text()
         declaration = "      OPENAI_COMPATIBLE_API_KEY:\n        required: false\n"
         binding = "          OPENAI_COMPATIBLE_API_KEY: ${{ needs.plan.outputs.credential == 'OPENAI_COMPATIBLE_API_KEY' && secrets.OPENAI_COMPATIBLE_API_KEY || '' }}\n"
@@ -723,7 +725,10 @@ class V6SetupContractTests(unittest.TestCase):
             self.callee.write_text(source.replace(part, ""))
             with self.assertRaises(ValueError):
                 surface.validate_v6_source_surface(self.repo)
+            with self.assertRaises(ValueError):
+                surface._validate_v6_surface(self.repo, caller)
         self.callee.write_text(source.replace(declaration, "").replace(binding, ""))
+        self.assertTrue(surface._validate_v6_surface(self.repo, caller))
         self.assertEqual(
             surface.validate_v6_source_surface(self.repo)["status"], "PASS"
         )

@@ -77,17 +77,17 @@ def _validate_caller_jobs(
 
 
 _MANAGED_PROVIDER_SECRETS = {"OLLAMA_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY"}
-_GATEWAY_SECRET = "OPENAI_COMPATIBLE_API_KEY"
+_V6_PROVIDER_INPUTS = _MANAGED_PROVIDER_SECRETS | {"OPENAI_COMPATIBLE_API_KEY"}
 
 
 def _validate_provider_secrets(call: dict, *, v6: bool = False) -> dict:
     secrets = call.get("secrets", {})
     # Existing three-key workflows remain valid rollback candidates. A v6
     # gateway declaration and its conditional binding must appear together.
-    expected = _MANAGED_PROVIDER_SECRETS
-    if v6 and _GATEWAY_SECRET in secrets:
-        expected = expected | {_GATEWAY_SECRET}
-    if set(secrets) != expected or any(
+    names = set(secrets)
+    if (
+        names != _MANAGED_PROVIDER_SECRETS and not (v6 and names == _V6_PROVIDER_INPUTS)
+    ) or any(
         not isinstance(value, dict) or value.get("required") is not False
         for value in secrets.values()
     ):
@@ -207,22 +207,25 @@ def _validate_v6_surface(
     if workflow_source:
         _validate_managed_v6_invocation(caller, inputs)
         _require_v6_source_entry(v6_workflow)
-        review_envs = [
-            step.get("env", {})
-            for step in v6_workflow["jobs"]["v6"]["steps"]
-            if step.get("name") == "Run ReviewSensei v6 review"
-        ]
-        if (
-            len(review_envs) != 1
-            or (_GATEWAY_SECRET in review_envs[0]) != (_GATEWAY_SECRET in secrets)
-            or any(
-                review_envs[0].get(name)
-                != f"${{{{ needs.plan.outputs.credential == '{name}' && secrets.{name} || '' }}}}"
-                for name in secrets
-            )
-        ):
-            raise ValueError("v6 review must bind only the planned provider secret")
-        _require_isolated_provider_bindings(v6_workflow, call, review_envs[0], secrets)
+    # Both release paths can select the v6 workflow. Its declared inputs
+    # and the conditional review-step bindings must agree in either path.
+    review_envs = [
+        step.get("env", {})
+        for step in v6_workflow.get("jobs", {}).get("v6", {}).get("steps", [])
+        if step.get("name") == "Run ReviewSensei v6 review"
+    ]
+    if (
+        len(review_envs) != 1
+        or not isinstance(review_envs[0], dict)
+        or _V6_PROVIDER_INPUTS.intersection(review_envs[0]) != set(secrets)
+        or any(
+            review_envs[0].get(name)
+            != f"${{{{ needs.plan.outputs.credential == '{name}' && secrets.{name} || '' }}}}"
+            for name in secrets
+        )
+    ):
+        raise ValueError("v6 review must bind only the planned provider secret")
+    _require_isolated_provider_bindings(v6_workflow, call, review_envs[0], secrets)
     return _validate_caller_jobs(
         caller,
         workflow_fragment="/.github/workflows/review-sensei-v6.yml@",

@@ -324,6 +324,10 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
             ),
             ("invalid blocklist", filters(custom_blocklists=[False])),
             (
+                "filtered blocklist",
+                filters(custom_blocklists=[{"filtered": True, "id": "x"}]),
+            ),
+            (
                 "allowed blocklist",
                 filters(custom_blocklists=[{"filtered": False, "id": "x"}]),
             ),
