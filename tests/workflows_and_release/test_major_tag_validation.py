@@ -697,6 +697,8 @@ class SurfaceTests(unittest.TestCase):
         marker = "        env:\n"
         review = source.index("      - name: Run ReviewSensei v6 review")
         for where, ref in (
+            ("workflow", "${{ secrets.OPENAI_COMPATIBLE_API_KEY }}"),
+            ("job", "${{ secrets.OPENAI_COMPATIBLE_API_KEY }}"),
             ("plan", "${{ secrets.OPENAI_COMPATIBLE_API_KEY }}"),
             ("other step", "${{ secrets['OPENAI_API_KEY'] }}"),
             ("review alias", "${{ SeCrets.OLLAMA_API_KEY }}"),
@@ -712,8 +714,16 @@ class SurfaceTests(unittest.TestCase):
                     "review alias": review,
                     "other step": source.index("  v6:\n"),
                 }.get(where, 0)
-                pos = source.index(marker, start) + len(marker)
-                changed = source[:pos] + f"          EXTRA: {ref}\n" + source[pos:]
+                if where == "workflow":
+                    pos = source.index("\njobs:\n") + 1
+                    extra = f"env:\n  EXTRA: {ref}\n"
+                elif where == "job":
+                    pos = source.index("  v6:\n") + len("  v6:\n")
+                    extra = f"    env:\n      EXTRA: {ref}\n"
+                else:
+                    pos = source.index(marker, start) + len(marker)
+                    extra = f"          EXTRA: {ref}\n"
+                changed = source[:pos] + extra + source[pos:]
                 (folder / "review-sensei-v6.yml").write_text(changed)
                 with self.assertRaisesRegex(ValueError, "outside the planned binding"):
                     surface.validate_v6_source_surface(root)

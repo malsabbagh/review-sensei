@@ -255,23 +255,28 @@ def _resolve_before(deadline: float, address: tuple[str, int]) -> _Addresses:
     slots = _DNS_SLOTS
 
     def lookup() -> None:
+        # The worker owns the slot for the entire lifetime of getaddrinfo.
+        # An interrupted start cannot transfer or release a slot twice.
         try:
-            _remaining(deadline)
-            result.set_result(socket.getaddrinfo(*address, 0, socket.SOCK_STREAM))
+            if not slots.acquire(blocking=False):
+                raise TimeoutError("Provider resolver capacity exhausted")
+            try:
+                _remaining(deadline)
+                addresses = socket.getaddrinfo(*address, 0, socket.SOCK_STREAM)
+            finally:
+                slots.release()
         except BaseException as exc:
             result.set_exception(exc)
-        finally:
-            slots.release()
+        else:
+            result.set_result(addresses)
 
     worker = Thread(
         target=Context().run, args=(lookup,), name="review-sensei-dns", daemon=True
     )
-    if not slots.acquire(timeout=_remaining(deadline)):
-        raise TimeoutError("Provider resolution deadline expired")
+    _remaining(deadline)
     try:
         worker.start()
     except RuntimeError:
-        slots.release()
         raise ProviderError("Provider resolver unavailable") from None
     return result.result(timeout=_remaining(deadline))
 

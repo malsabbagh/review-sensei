@@ -131,7 +131,7 @@ def _verified_error_head(error: HTTPError) -> bool:
     length = response.getheader("Content-Length")
     transfer = response.getheader("Transfer-Encoding")
     if transfer is not None:
-        return length is None and transfer.lower() == "chunked" and response.chunked
+        return length is None and transfer.strip(" \t").lower() == "chunked"
     return length is None or bool(re.fullmatch(r"[ \t]*[0-9]+[ \t]*", length))
 
 
@@ -143,11 +143,9 @@ def _read_hosted_body(response: HTTPResponse, maximum: int) -> bytearray:
     transfer = response.getheader("Transfer-Encoding")
     label = "OpenAI-compatible response"
     if transfer is not None:
-        if (
-            declared is not None
-            or transfer.lower() != "chunked"
-            or not response.chunked
-        ):
+        # http.client can leave chunked false for legal trailing whitespace.
+        # Our decoder reads the raw stream and validates the framing itself.
+        if declared is not None or transfer.strip(" \t").lower() != "chunked":
             raise ProviderError("Hosted Chat response has ambiguous framing")
         return _read_chunked_body(response, maximum)
     # Connection close alone cannot distinguish success from a dropped reply.

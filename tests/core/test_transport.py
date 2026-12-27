@@ -261,6 +261,53 @@ class ResponseConstructionTests(unittest.TestCase):
             self.assertTrue(slots.acquire(blocking=False))
             slots.release()
 
+    def test_interrupted_resolver_start_never_leaks_or_duplicates_capacity(self):
+        handler, _ = self.handlers()[-1]
+        launch = threading.Thread.start
+        for launched in (False, True):
+            slots = threading.BoundedSemaphore(1)
+            entered, release = threading.Event(), threading.Event()
+            workers, unexpected = [], []
+
+            def resolve(*args):
+                entered.set()
+                release.wait(3)
+                return []
+
+            def interrupt(worker, launched=launched):
+                if launched:
+                    launch(worker)
+                    workers.append(worker)
+                    self.assertTrue(entered.wait(2))
+                raise KeyboardInterrupt
+
+            with (
+                self.subTest(launched=launched),
+                patch("review_sensei.providers.transport._DNS_SLOTS", slots),
+                patch("socket.getaddrinfo", side_effect=resolve),
+                patch("socket.socket") as connect,
+                patch.object(threading.Thread, "start", interrupt),
+                patch.object(threading, "excepthook", unexpected.append),
+            ):
+                try:
+                    with (
+                        self.assertRaises(KeyboardInterrupt),
+                        response_read_deadline(2),
+                    ):
+                        self.open(handler, "https")
+                    if launched:
+                        self.assertFalse(slots.acquire(blocking=False))
+                finally:
+                    release.set()
+                    for worker in workers:
+                        worker.join(3)
+                        self.assertFalse(worker.is_alive())
+                self.assertEqual(unexpected, [])
+                self.assertTrue(slots.acquire(blocking=False))
+                self.assertFalse(slots.acquire(blocking=False))
+                slots.release()
+                connect.assert_not_called()
+
     def test_failed_resolver_launch_releases_capacity_without_a_connection(self):
         slots = threading.BoundedSemaphore(1)
         handler, _ = self.handlers()[-1]

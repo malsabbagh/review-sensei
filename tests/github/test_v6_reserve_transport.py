@@ -31,6 +31,10 @@ class ReserveTransportTests(unittest.TestCase):
         requests, messages = [], []
         wire_reads, unread = [], []
         error_body = b"do not read"
+        if framing == "chunked_ows":
+            error_body = (
+                f"{len(error_body):x}\r\n".encode() + error_body + b"\r\n0\r\n\r\n"
+            )
         elapsed, timeouts = [0.0], []
         slow = framing in {"slow_fixed", "slow_chunked", "slow_headers"}
 
@@ -84,6 +88,8 @@ class ReserveTransportTests(unittest.TestCase):
                     raise HTTPError(request.full_url, status, "no wire", {}, None)
                 prefix = f"HTTP/1.1 {status} Error\r\nRetry-After: {retry_after}\r\n".encode()
                 fixed = f"Content-Length: {len(error_body)}\r\n".encode()
+                if framing == "chunked_ows":
+                    fixed = b"Transfer-Encoding: \tChUnKeD \t\r\n"
                 tail = {
                     "error_eof": b"",
                     "error_partial": b"X-Pending: v",
@@ -138,6 +144,7 @@ class ReserveTransportTests(unittest.TestCase):
             # Exercise the actual sized reader. A short body can itself be a
             # complete, valid empty review even when the server promised more.
             endings = {
+                "chunked_ows": b"0\r\n\r\n",
                 "slow_chunked": b"0\r\n\r\n",
                 "chunked": b"0\r\n\r\n",
                 "trailers": b"0\r\nX-Receipt: complete\r\n\r\n",
@@ -153,6 +160,7 @@ class ReserveTransportTests(unittest.TestCase):
                 "duplicate": b"0\r\n\r\n",
             }
             headers = {
+                "chunked_ows": "Transfer-Encoding: \tChUnKeD \t",
                 "exact": f"Content-Length: {len(body)}",
                 "untimed": f"Content-Length: {len(body)}",
                 "slow_fixed": f"Content-Length: {len(body)}",
@@ -311,6 +319,7 @@ class ReserveTransportTests(unittest.TestCase):
             "slow_chunked",
             "slow_headers",
             "chunked",
+            "chunked_ows",
             "trailers",
             "split",
             "signed",
@@ -340,6 +349,7 @@ class ReserveTransportTests(unittest.TestCase):
                 if framing in {
                     "exact",
                     "chunked",
+                    "chunked_ows",
                     "trailers",
                     "split",
                     "exact_trailers",
@@ -351,10 +361,12 @@ class ReserveTransportTests(unittest.TestCase):
                     self.assertGreater(usage.output_reserved, 0)
 
     def test_transient_rejection_costs_one_call_and_retry_uses_reserve(self):
-        result, usage = self._run([429, 200], reserve=1)
-        self.assertEqual(result.status, "completed", result.diagnostic)
-        self.assertEqual(usage.transport_retries, 1)
-        self.assertEqual(usage.output_reserved, 0)
+        for framing in ("exact", "chunked_ows"):
+            with self.subTest(framing=framing):
+                result, usage = self._run([429, 200], reserve=1, framing=framing)
+                self.assertEqual(result.status, "completed", result.diagnostic)
+                self.assertEqual(usage.transport_retries, 1)
+                self.assertEqual(usage.output_reserved, 0)
 
     def test_first_party_rate_limit_requires_a_complete_http_head(self):
         for framing in (
