@@ -54,6 +54,7 @@ from tests.github.test_v6_wave2b_integration import (
     REPO_ID,
     _Wave2BHarness,
 )
+from tests.support.framed_response import framed_response
 
 HEAD_B = "e" * 40
 
@@ -256,9 +257,7 @@ class _MatrixHarnessMixin(unittest.TestCase):
                         ],
                     }
                 )
-                response = io.BytesIO(json.dumps(envelope).encode("utf-8"))
-                response.status = 200
-                return response
+                return framed_response(json.dumps(envelope).encode("utf-8"))
 
             for cls, seam in (
                 (OllamaProvider, "opener"),

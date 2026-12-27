@@ -26,6 +26,7 @@ from review_sensei.configuration import parse_configuration_text, with_shared_ro
 from review_sensei.errors import ReviewInputError
 from review_sensei.hosted import plan_hosted_execution
 from review_sensei.service import DEFAULT_STAGES
+from tests.support.framed_response import framed_response
 
 _NATIVE = "schema: 1\ninference:\n  backend: local-ollama\n  model: native-model\n"
 _SHARED = """schema: 1
@@ -198,7 +199,6 @@ class HostedChatRouteTest(unittest.TestCase):
         )
 
     def test_literal_identity_and_origin_are_frozen_before_credential_access(self):
-        import io
         from urllib.request import HTTPRedirectHandler
 
         from review_sensei.errors import ProviderError
@@ -271,8 +271,7 @@ class HostedChatRouteTest(unittest.TestCase):
                         "total_tokens": 4,
                     },
                 }
-                body = io.BytesIO(json.dumps(reply).encode())
-                body.status = 200
+                body = framed_response(json.dumps(reply).encode())
                 with patch.object(
                     provider._safe_opener, "open", return_value=body
                 ) as send:
@@ -285,8 +284,7 @@ class HostedChatRouteTest(unittest.TestCase):
                     request.get_header("Authorization"), f"Bearer {settings.api_key}"
                 )
                 del reply["usage"]
-                missing_usage = io.BytesIO(json.dumps(reply).encode())
-                missing_usage.status = 200
+                missing_usage = framed_response(json.dumps(reply).encode())
                 with (
                     patch.object(
                         provider._safe_opener,

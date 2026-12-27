@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import io
 import json
 import os
 import random
@@ -155,6 +154,7 @@ from tests.github.test_v6_post_delivery import (
     _FakeGitHub,
     _receipt,
 )
+from tests.support.framed_response import framed_response
 from tests.support.provider_common_flow_contract import assert_transport_admission
 
 OWNER = "octo-org"
@@ -385,7 +385,7 @@ def _sample_decision_pass(
 
 def _reviewed_response(request, **_transport):
     assert_transport_admission(request)
-    response = io.BytesIO(
+    return framed_response(
         json.dumps(
             {
                 "model": "gpt-4o-mini",
@@ -406,8 +406,6 @@ def _reviewed_response(request, **_transport):
             }
         ).encode()
     )
-    response.status = 200
-    return response
 
 
 class V6FragmentDiscoveryTests(unittest.TestCase):

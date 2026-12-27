@@ -95,6 +95,10 @@ class ReserveTransportTests(unittest.TestCase):
                     ],
                 }
             ).encode()
+            if framing == "unframed":
+                wrapper = io.BytesIO(body)
+                wrapper.status = 200
+                return wrapper
             # Exercise the actual sized reader. A short body can itself be a
             # complete, valid empty review even when the server promised more.
             endings = {
@@ -244,6 +248,7 @@ class ReserveTransportTests(unittest.TestCase):
     def test_incomplete_http_response_retains_output_even_with_valid_review_json(self):
         for framing in (
             "exact",
+            "unframed",
             "header_defect",
             "slow_fixed",
             "slow_chunked",

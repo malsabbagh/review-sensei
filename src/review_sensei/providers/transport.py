@@ -7,9 +7,10 @@ import math
 import re
 import socket
 import ssl
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import partial
 from threading import TIMEOUT_MAX
 from time import monotonic
 from typing import Any
@@ -196,8 +197,74 @@ class _CancellationSafeHTTPConnection(http.client.HTTPConnection):
     response_class = _CancellationSafeHTTPResponse
 
 
+def _connect_before(
+    deadline: float,
+    address: tuple[str, int],
+    _timeout: float | None,
+    source: tuple[str, int] | None,
+) -> socket.socket:
+    """Charge resolution and every fallback address to the same request."""
+    _remaining(deadline)
+    addresses = socket.getaddrinfo(*address, 0, socket.SOCK_STREAM)
+    _remaining(deadline)
+    failure = OSError("Provider hostname resolved to no addresses")
+    for family, kind, proto, _, target in addresses:
+        _remaining(deadline)
+        try:
+            sock = socket.socket(family, kind, proto)
+            try:
+                if source:
+                    sock.bind(source)
+                sock.settimeout(_remaining(deadline))
+                sock.connect(target)
+                # Direct TLS or a proxy CONNECT starts after the TCP handshake.
+                sock.settimeout(_remaining(deadline))
+                return sock
+            except BaseException:
+                sock.close()
+                raise
+        except OSError as exc:
+            failure = exc
+    _remaining(deadline)
+    raise failure
+
+
 class _CancellationSafeHTTPSConnection(http.client.HTTPSConnection):
     response_class = _CancellationSafeHTTPResponse
+    _create_connection: Callable[..., socket.socket]
+
+    def connect(self) -> None:
+        deadline = _RESPONSE_DEADLINE.get()
+        if deadline is None:
+            return super().connect()
+        # Keep http.client's proxy, TLS context, verification and SNI handling.
+        # Only this connection gets a deadline-aware socket factory.
+        original = self._create_connection
+        self._create_connection = partial(_connect_before, deadline)
+        try:
+            super().connect()
+            _remaining(deadline)
+        finally:
+            self._create_connection = original
+
+    def _tunnel(self) -> None:
+        super()._tunnel()  # type: ignore[misc]
+        deadline = _RESPONSE_DEADLINE.get()
+        if deadline is not None and self.sock is not None:
+            self.sock.settimeout(_remaining(deadline))
+
+    def send(self, data: Any) -> None:
+        deadline = _RESPONSE_DEADLINE.get()
+        if deadline is None:
+            return super().send(data)
+        # http.client normally connects inside send. Charge setup before
+        # setting the remaining sendall timeout on each header/body write.
+        if self.sock is None and self.auto_open:
+            self.connect()
+        if self.sock is not None:
+            self.sock.settimeout(_remaining(deadline))
+        super().send(data)
+        _remaining(deadline)
 
 
 class CancellationSafeHTTPHandler(HTTPHandler):

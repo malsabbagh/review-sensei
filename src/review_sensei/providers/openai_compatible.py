@@ -576,9 +576,11 @@ class OpenAICompatibleProvider:
                         raise ProviderError(
                             "OpenAI-compatible response has an unexpected HTTP status"
                         )
-                    if self._require_completion_metadata and isinstance(
-                        response, HTTPResponse
-                    ):
+                    if self._require_completion_metadata:
+                        if not isinstance(response, HTTPResponse):
+                            raise ProviderError(
+                                "Hosted Chat response lacks verifiable HTTP framing"
+                            )
                         body = _read_hosted_body(response, request.max_response_bytes)
                     else:
                         body = read_bounded_body(

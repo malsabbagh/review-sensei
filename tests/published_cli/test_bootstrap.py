@@ -583,6 +583,7 @@ class BootstrapContracts(unittest.TestCase):
         self.assertIn("tests/published_cli/operation_state.py", state)
         self.assertIn(replies, state)
         for shared in (
+            "tests/support/framed_response.py",
             "tests/published_cli/v6_operations.py",
             "tests/published_cli/v6_workflow_smoke.py",
             "tests/published_cli/lifecycle.py",

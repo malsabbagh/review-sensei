@@ -17,6 +17,7 @@ from review_sensei.providers.openai_compatible import (
     is_allowlisted_openai_compatible_endpoint,
 )
 from review_sensei.request_packing import dispatch_primary
+from tests.support.framed_response import framed_response
 
 
 class _Response:
@@ -71,11 +72,9 @@ class ChatCompletionEvidenceTest(unittest.TestCase):
             self.sent.append(request.full_url)
             if isinstance(reply, Exception):
                 raise reply
-            response = _Response(
+            return framed_response(
                 reply if isinstance(reply, bytes) else json.dumps(reply).encode()
             )
-            response.status = 200
-            return response
 
         self.tracker = ResourceBudgetTracker(
             ResourceBudget.create(max_provider_calls=2)

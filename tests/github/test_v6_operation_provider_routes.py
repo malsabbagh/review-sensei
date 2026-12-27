@@ -1,7 +1,6 @@
 """Offline v6 workflow plan → operation → provider wire → PR-effect qualification."""
 
 import hashlib
-import io
 import json
 import os
 import sys
@@ -25,6 +24,7 @@ from tests.github.test_v6_wave2b_integration import (
     REPO_ID,
     _Wave2BHarness,
 )
+from tests.support.framed_response import framed_response
 
 
 @dataclass(frozen=True)
@@ -194,8 +194,12 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                 )
                 if edit_response is not None:
                     edit_response(envelope)
-                response = io.BytesIO(json.dumps(envelope).encode())
-                response.status = http_status
+                response = framed_response(
+                    json.dumps(envelope).encode(),
+                    200 if http_status is None else http_status,
+                )
+                if http_status is None:
+                    response.status = None
                 return response
 
             for cls, seam in (
