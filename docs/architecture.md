@@ -64,6 +64,17 @@ Ambiguous replies and read-only summaries never authorize publication.
 
 ## v6 GitHub review inputs
 
+The [hosted v6 routing candidate](explicit-llm-routing.md#hosted-v6-candidate)
+loads native policy, shared routes and registered stages from one trusted
+revision. The workflow planner and runner use the same resolver. It admits
+the complete set of roles before looking up a provider credential. The
+workflow digest binds the revision and the resolved routes, including each
+model, reasoning setting, capability catalog, endpoint, upstream and symbolic
+key. Recovery includes those bindings in the configuration identity and
+keeps the detached shadow study separate. Remote Decision requires the
+same HTTPS origin and key as Review and retains its native protocol.
+The signed channel and its permission matrix are unchanged.
+
 With [delivery integrity](adr/0166-delivery-integrity-assessment.md) enabled,
 the review envelope binds the contract, inventory, claims and independent
 receipts. The runner compares a fresh observation with that digest before

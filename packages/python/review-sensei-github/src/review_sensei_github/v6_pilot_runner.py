@@ -22,7 +22,6 @@ from urllib.request import Request, urlopen
 
 from review_sensei.configuration import ProductConfiguration, default_configuration
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
-from review_sensei.hosted import plan_hosted_execution
 from review_sensei.sanitization import sanitization_scope
 
 from . import consumer_approval
@@ -52,6 +51,7 @@ from .v6_fresh_analysis import (
     V6FreshAnalysisError,
     V6ReadOnlyAnalysisStage,
     _load_trusted_configuration,
+    _resolve_trusted_v6_stages,
     analyze_v6_context,
     compute_trusted_policy_and_config_digests,
     filtered_hosted_environ,
@@ -59,6 +59,7 @@ from .v6_fresh_analysis import (
     run_v6_fresh_pr_analysis,
     verify_live_pr_head,
 )
+from .v6_hosted_routing import bind_routes, verify_workflow_plan
 from .v6_maintainer_commands import (
     V6MaintainerState,
     execute_v6_maintainer_command,
@@ -129,7 +130,6 @@ from .v6_workflow_event import (
     analyze_mention,
     read_event_payload,
     read_workflow_event,
-    workflow_plan_digest,
 )
 
 _SHA1_40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -4852,9 +4852,16 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
             visibility=RepositoryVisibility(options.visibility),
         )
         options.head_sha = operation.head_sha
-        if expected_plan := os.environ.get("V6_EXPECTED_PLAN_SHA"):
-            current = plan_hosted_execution(
-                _load_trusted_configuration(options.policy_root),
+        if (
+            "V6_EXPECTED_PLAN_SHA" in os.environ
+            or "V6_EXPECTED_POLICY_COMMIT" in os.environ
+        ):
+            trusted = _load_trusted_configuration(options.policy_root)
+            current = bind_routes(
+                trusted,
+                stages=_resolve_trusted_v6_stages(
+                    trusted, policy_root=options.policy_root
+                ),
                 cli_provider=options.provider,
                 cli_model=options.model,
                 environ=filtered_hosted_environ(),
@@ -4873,11 +4880,7 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
                 base_url=effective_base_url,
                 allow_custom_endpoint=effective_allow_custom,
             )
-            if workflow_plan_digest(effective_current) != expected_plan:
-                raise ReviewInputError(
-                    "trusted inference plan changed",
-                    diagnostic="v6_workflow_plan_changed",
-                )
+            verify_workflow_plan(effective_current)
     operation_id = options.operation_id or default_v6_operation_id(
         repository_id=options.repository_id,
         pull_request=options.pull_request,

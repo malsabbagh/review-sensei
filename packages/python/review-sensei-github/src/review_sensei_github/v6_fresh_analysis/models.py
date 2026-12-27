@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from review_sensei.decision_configuration import DecisionConfiguration
 from review_sensei.errors import ReviewInputError
 from review_sensei.evidence import (
     HunkFragment,
@@ -27,7 +28,9 @@ from review_sensei.primary_diff_planner import (
     PlannedDiffBatch,
     PrimaryDiffUnit,
 )
+from review_sensei.providers.base import ReviewProvider
 from review_sensei.request_packing import PACKING_POLICY
+from review_sensei.review_decision_contract import ReviewDecisionProvider
 from review_sensei.service import (
     ReviewService,
 )
@@ -41,6 +44,7 @@ from ..v6_decision_evidence import (
 from ..v6_finding_history import (
     PriorFinding,
 )
+from ..v6_hosted_routing import ROUTE_INPUTS
 
 V6ReadOnlyAnalysisStage = Literal[
     "event_verification",
@@ -71,8 +75,7 @@ _BACKEND_ADAPTERS: Mapping[str, str] = {
     "openai-compatible": "openai-compatible",
 }
 _ALLOWED_ENV_KEYS = (
-    "REVIEWSENSEI_PROVIDER",
-    "REVIEWSENSEI_MODEL",
+    *ROUTE_INPUTS,
     "OLLAMA_API_KEY",
     "OPENROUTER_API_KEY",
     "OPENAI_API_KEY",
@@ -306,6 +309,14 @@ class V6FreshAnalysisContext:
 
     # Optional headroom for a packed, authenticated hosted review only.
     provider_call_reserve: int = 0
+    # Runtime handles are never serialized. The configuration digest holds the
+    # corresponding non-secret role identities across checkpoints.
+    prior_verification: tuple[ReviewProvider, str] | None = field(
+        default=None, compare=False, repr=False
+    )
+    equivalence: tuple[DecisionConfiguration, ReviewDecisionProvider] | None = field(
+        default=None, compare=False, repr=False
+    )
 
     @property
     def primary_input_window_bytes(self) -> int | None:

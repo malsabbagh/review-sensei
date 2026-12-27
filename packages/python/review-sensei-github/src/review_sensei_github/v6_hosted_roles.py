@@ -187,10 +187,15 @@ def _portable_policy_stat(path: Path) -> os.stat_result:
     return info
 
 
-def _read_policy(root: Path) -> bytes:
+def _read_policy(root: Path, *, filename: str = DEFAULT_CONFIG_FILENAME) -> bytes:
+    if filename not in {DEFAULT_CONFIG_FILENAME, ".sensei.yml"}:
+        raise RoleSetupError("v6_role_policy_unavailable")
+    return _read_bounded_file(root.absolute() / filename, MAX_CONFIG_BYTES)
+
+
+def _read_bounded_file(path: Path, limit: int) -> bytes:
     """Open one regular file without trusting a previous path check."""
     try:
-        path = root.absolute() / DEFAULT_CONFIG_FILENAME
         if ".." in path.parts or path.drive.startswith("\\\\"):
             raise OSError
         flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
@@ -212,20 +217,24 @@ def _read_policy(root: Path) -> bytes:
             with os.fdopen(fd, "rb") as stream:
                 if not os.path.samestat(before, os.fstat(fd)):
                     raise OSError
-                data = stream.read(MAX_CONFIG_BYTES + 1)
+                data = stream.read(limit + 1)
                 if not _POLICY_OPENAT and not os.path.samestat(
                     before, _portable_policy_stat(path)
                 ):
                     raise OSError
     except (OSError, ValueError):
         raise RoleSetupError("v6_role_policy_unavailable") from None
-    if len(data) > MAX_CONFIG_BYTES:
+    if len(data) > limit:
         raise RoleSetupError("v6_role_policy_invalid")
     return data
 
 
 def inspect_hosted_roles(policy_root: Path, expected_sha256: str) -> RoleInspection:
     """Read and parse the same bounded policy bytes without ambient overrides."""
+    shared = policy_root / ".sensei.yml"
+    if shared.exists() or shared.is_symlink():
+        # This separate, single-file inspection protocol cannot attest a second input.
+        raise RoleSetupError("v6_role_overrides_forbidden")
     data = _read_policy(policy_root)
     observed = canonical_sha256_bytes(data)
     if observed != expected_sha256:

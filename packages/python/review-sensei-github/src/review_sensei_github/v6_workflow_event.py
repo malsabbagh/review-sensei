@@ -24,7 +24,6 @@ from review_sensei.feedback import (
     FeedbackSelection,
     FeedbackSelector,
 )
-from review_sensei.hosted import HostedPlan, plan_hosted_execution
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.presentation import escape_markdown_text
 from review_sensei.providers.base import ReviewProvider
@@ -55,10 +54,17 @@ from .v6_credential_matrix import (
 from .v6_fresh_analysis import (
     V6FreshAnalysisError,
     _load_trusted_configuration,
+    _resolve_trusted_v6_stages,
     compute_trusted_policy_and_config_digests,
     filtered_hosted_environ,
     materialize_v6_reassessment_diffs,
     v6_provider_settings,
+)
+from .v6_hosted_routing import (
+    ROUTE_INPUTS,
+    bind_routes,
+    verify_workflow_plan,
+    workflow_plan_digest,
 )
 from .v6_reassessment_parts import PartJournal
 from .v6_reassessment_progress import LOCAL_REFUSALS
@@ -966,27 +972,21 @@ def analyze_mention(
         model=model,
         provider_base_url=provider_base_url,
         allow_custom_endpoint=allow_custom_endpoint,
+        expected_plan_sha=expected_plan_sha,
+        journal_plan_sha=journal.provider_plan if journal else None,
     )
-    expected = (
-        expected_plan_sha
-        if expected_plan_sha is not None
-        else os.environ.get("V6_EXPECTED_PLAN_SHA")
-    )
-    if expected or journal is not None:
-        effective_plan = replace(
-            plan,
-            base_url=settings.base_url
-            if settings.base_url is not None
-            else plan.base_url,
-            allow_custom_endpoint=settings.allow_custom_endpoint,
+    if journal is not None:
+        journal.provider_plan = verify_workflow_plan(
+            replace(
+                plan,
+                base_url=settings.base_url
+                if settings.base_url is not None
+                else plan.base_url,
+                allow_custom_endpoint=settings.allow_custom_endpoint,
+            ),
+            expected_plan_sha=expected_plan_sha,
+            journal_plan_sha=journal.provider_plan,
         )
-        effective_digest = workflow_plan_digest(effective_plan)
-        if expected and effective_digest != expected:
-            raise refuse("v6_workflow_plan_changed")
-        if journal is not None:
-            if journal.provider_plan and journal.provider_plan != effective_digest:
-                raise refuse("v6_workflow_plan_changed")
-            journal.provider_plan = effective_digest
     prepared = None
     tracker = ResourceBudgetTracker(
         ResourceBudget.create(
@@ -996,6 +996,7 @@ def analyze_mention(
     )
 
     if operation.targeted_feedback is not None:
+        settings = plan.settings_for("reassessment", settings)
         return _analyze_targeted_mention(
             operation,
             journal=journal,
@@ -1063,6 +1064,7 @@ def analyze_mention(
             # before paying for inference or saving its evidence.
             operation.verify()
             progress = None
+            settings = plan.settings_for("reassessment", settings)
             reviewer = default_registry().create(settings)
             if effective_reassessment_ctx.fair_turn is not None:
                 policy_digest, config_digest = (
@@ -1142,6 +1144,7 @@ def analyze_mention(
     try:
         if prepared is None:
             prepared = operation.conversation()
+        settings = plan.settings_for("reply", settings)
         reply = ConversationService(default_registry().create(settings)).reply(
             prepared.context,
             model=settings.model,
@@ -1235,31 +1238,9 @@ def read_workflow_event(
     )
 
 
-def workflow_plan_digest(plan: HostedPlan) -> str:
-    return canonical_sha256(
-        [
-            plan.backend,
-            plan.model,
-            plan.runner_kind,
-            plan.base_url,
-            plan.allow_custom_endpoint,
-            plan.credential_env,
-            plan.upstream_provider,
-        ]
-    )
-
-
 def _planning_environment() -> Mapping[str, str]:
-    """Expose only provider/model overrides, never provider credentials.
-
-    Ordinary workflow planning honors these two trusted overlays. Independent
-    route inspection rejects either nonempty override before reading policy.
-    The selected runtime alone checks the named credential's presence.
-    """
-    return ProviderEnvironment(
-        filtered_hosted_environ(),
-        allowed=frozenset({"REVIEWSENSEI_PROVIDER", "REVIEWSENSEI_MODEL"}),
-    )
+    """Read declared route inputs only. No provider credential is visible."""
+    return ProviderEnvironment(filtered_hosted_environ(), allowed=ROUTE_INPUTS)
 
 
 def check_hosted_routes(arguments: Sequence[str]) -> int:
@@ -1281,9 +1262,7 @@ def check_hosted_routes(arguments: Sequence[str]) -> int:
         return 2
     try:
         environment = _planning_environment()
-        if environment.get("REVIEWSENSEI_PROVIDER") or environment.get(
-            "REVIEWSENSEI_MODEL"
-        ):
+        if any(environment.get(key, "").strip() for key in ROUTE_INPUTS):
             raise RoleSetupError("v6_role_overrides_forbidden")
         inspected = inspect_hosted_roles(Path(arguments[1]), arguments[3])
     except RoleSetupError as exc:
@@ -1324,7 +1303,11 @@ def plan_workflow(
         token=env["GITHUB_TOKEN"],
     )
     config = _load_trusted_configuration(Path(env["POLICY_ROOT"]))
-    plan = plan_hosted_execution(config, environ=_planning_environment())
+    plan = bind_routes(
+        config,
+        environ=_planning_environment(),
+        stages=_resolve_trusted_v6_stages(config, policy_root=Path(env["POLICY_ROOT"])),
+    )
     if plan.credential_required and plan.credential_env not in {
         "OLLAMA_API_KEY",
         "OPENROUTER_API_KEY",
@@ -1343,7 +1326,10 @@ def plan_workflow(
     )
     with Path(env["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
         print("head_sha=" + operation.head_sha, file=output)
-        print("plan_sha=" + workflow_plan_digest(plan), file=output)
+        digest = workflow_plan_digest(
+            plan, policy_commit=env.get("V6_EXPECTED_POLICY_COMMIT")
+        )
+        print("plan_sha=" + digest, file=output)
         print(
             "credential="
             + ((plan.credential_env or "") if plan.credential_required else ""),

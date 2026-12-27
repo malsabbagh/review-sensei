@@ -123,10 +123,12 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                 policy += "  routing:\n    upstream_provider: morph\n"
             (h.tmp / ".reviewsensei.yml").write_text(policy, encoding="utf-8")
             requests = []
+            h.wire_efforts = []
 
             def respond(request, **kwargs):
                 body = json.loads(request.data)
                 requests.append(request.full_url)
+                h.wire_efforts.append(body.get("reasoning_effort"))
                 self.assertEqual(request.full_url, route.endpoint)
                 self.assertEqual(request.method, "POST")
                 self.assertEqual(body["model"], route.model)

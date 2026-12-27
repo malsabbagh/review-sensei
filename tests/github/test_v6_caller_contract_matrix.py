@@ -45,6 +45,7 @@ from review_sensei_github.v6_fresh_analysis import (
     V6PlannedBatch,
     filtered_hosted_environ,
 )
+from review_sensei_github.v6_hosted_routing import ROUTE_INPUTS
 from review_sensei_github.v6_pilot_runner import (
     V6PilotRunConfig,
     V6PilotRunner,
@@ -831,17 +832,33 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
             if step.get("name") == "Run ReviewSensei v6 review"
         )["env"]
 
-        # Only REVIEWSENSEI_PROVIDER and REVIEWSENSEI_MODEL are read from vars.*.
+        # Both jobs must enumerate the same closed set of non-secret fields.
+        expected_inputs = {
+            f"{prefix}_{field}"
+            for prefix in (
+                "SENSEI",
+                "SENSEI_REVIEW",
+                "SENSEI_REVIEW_PRIMARY",
+                "SENSEI_REVIEW_REPLY",
+                "SENSEI_REVIEW_REASSESSMENT",
+                "SENSEI_REVIEW_PRIOR_VERIFICATION",
+                "SENSEI_REVIEW_EVIDENCE_VERIFICATION",
+                "SENSEI_REVIEW_DECISION",
+                "SENSEI_REVIEW_FINDING_EQUIVALENCE",
+                "SENSEI_REVIEW_DECISION_SHADOW",
+            )
+            for field in ("PROVIDER", "MODEL", "REASONING")
+        } | {"SENSEI_STAGE_ROUTES", "REVIEWSENSEI_PROVIDER", "REVIEWSENSEI_MODEL"}
+        self.assertEqual(ROUTE_INPUTS, expected_inputs)
+        self.assertNotIn("tojson(vars)", callee_text.lower())
+        self.assertIn('export V6_EXPECTED_POLICY_COMMIT="$policy"', callee_text)
         for env_map in (plan_entry_env, v6_run_env):
             vars_refs = {
                 k: v for k, v in env_map.items() if isinstance(v, str) and "vars." in v
             }
             self.assertEqual(
                 vars_refs,
-                {
-                    "REVIEWSENSEI_PROVIDER": "${{ vars.REVIEWSENSEI_PROVIDER }}",
-                    "REVIEWSENSEI_MODEL": "${{ vars.REVIEWSENSEI_MODEL }}",
-                },
+                {key: "${{ vars." + key + " }}" for key in expected_inputs},
             )
         # Plan job never receives secrets; v6 job binds each secret conditionally by name only.
         self.assertFalse(any("secrets." in str(v) for v in plan_entry_env.values()))
@@ -901,7 +918,7 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
                             f"label={expected_label}\n",
                         )
 
-        # filtered_hosted_environ retains only the 5 documented keys.
+        # Only declared inputs and credential names survive this filter.
         filtered = filtered_hosted_environ(
             {
                 "REVIEWSENSEI_PROVIDER": "cloud-ollama",

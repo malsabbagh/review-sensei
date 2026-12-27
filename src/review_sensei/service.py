@@ -607,11 +607,13 @@ class ReviewService:
         work_budgets: ReviewWorkBudgets | None = None,
         capabilities: ProviderCapabilities | None = None,
         decision_provider: ReviewDecisionProvider | None = None,
+        verification_provider: ReviewProvider | None = None,
         decision_configuration: DecisionConfiguration | None = None,
         generated_mirrors: Sequence[GeneratedMirrorRule] = (),
     ) -> None:
         self.decision_configuration = decision_configuration or DecisionConfiguration()
         self.decision_provider = decision_provider
+        self.verification_provider = verification_provider
         if self.decision_configuration.enabled and (
             decision_provider is None
             or decision_provider.name != self.decision_configuration.provider
@@ -620,7 +622,9 @@ class ReviewService:
             raise ReviewInputError(
                 "enabled decision adapter does not match configuration"
             )
-        if not self.decision_configuration.enabled and decision_provider is not None:
+        if not self.decision_configuration.enabled and (
+            decision_provider is not None or verification_provider is not None
+        ):
             raise ReviewInputError(
                 "decision adapter requires explicit opt-in configuration"
             )
@@ -708,15 +712,18 @@ class ReviewService:
         if live_decision.verdict_mode == "shadow":
             live_decision = live_decision.legacy_configuration()
         if live_decision.enabled:
-            # Verification uses the default reviewer, even when every discovery
-            # stage has an explicit override. Include that route as well.
+            # Verification has its own admitted input window even when every
+            # discovery stage has a separate route.
             caps.extend(
                 (
                     route_input_ceiling(
                         self.decision_provider, resource.max_prompt_bytes
                     ),
                     route_input_ceiling(
-                        provider_override or self.provider, resource.max_prompt_bytes
+                        self.verification_provider
+                        or provider_override
+                        or self.provider,
+                        resource.max_prompt_bytes,
                     ),
                 )
             )
@@ -1413,7 +1420,9 @@ class ReviewService:
                 snapshot_request,
                 primary,
                 provider=self.decision_provider,
-                review_provider=kwargs.get("provider_override") or self.provider,
+                review_provider=self.verification_provider
+                or kwargs.get("provider_override")
+                or self.provider,
                 settings=self.decision_configuration,
                 tracker=tracker,
                 incremental=kwargs.get("incremental"),

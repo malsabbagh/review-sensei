@@ -540,7 +540,9 @@ class InstalledProviderRouteAndCredentialMatrixTests(_MatrixHarnessMixin):
             self.assertEqual(requests, [])
             self.assertEqual(outcome["status"], "hold")
             self.assertEqual(outcome["diagnostic"], "v6_undeclared_provider_credential")
-            self.assertEqual(outcome["check_conclusion"], "action_required")
+            # Route admission now precedes acquiring a writer or opening a check.
+            self.assertNotIn("check_conclusion", outcome)
+            self.assert_zero_github_writes(h)
             self.assertEqual(h.pr.reviews, [])
             self.assertEqual(h.pr.review_comments, [])
             self.assert_no_secret_outputs(h, outcome)

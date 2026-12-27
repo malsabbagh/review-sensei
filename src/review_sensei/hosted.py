@@ -133,6 +133,31 @@ def plan_hosted_execution(
     another.
     """
 
+    plan, resolved = resolve_hosted_execution(
+        configuration, cli_provider=cli_provider, cli_model=cli_model, environ=environ
+    )
+    # The older plan renderer cannot represent a qualified reasoning request.
+    if resolved.reasoning_effort is not None:
+        raise ConfigurationError(
+            "llm_route_incompatible: hosted admission does not support reasoning route options",
+            source=plan.source,
+            diagnostic="llm_route_incompatible",
+        )
+    environment = os.environ if environ is None else environ
+    key = plan.credential_env if plan.credential_required else None
+    return replace(
+        plan, credential_present=bool(key and environment.get(key, "").strip())
+    )
+
+
+def resolve_hosted_execution(
+    configuration: ProductConfiguration | None = None,
+    *,
+    cli_provider: str | None = None,
+    cli_model: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[HostedPlan, ResolvedInference]:
+    """Validate the route and return its wire options before probing credentials."""
     configuration = (
         configuration if configuration is not None else default_configuration()
     )
@@ -143,12 +168,6 @@ def plan_hosted_execution(
         environ=environ,
         defer_credentials=True,
     )
-    if resolved.reasoning_effort is not None:
-        raise ConfigurationError(
-            "llm_route_incompatible: hosted admission does not support reasoning route options",
-            source=configuration.source,
-            diagnostic="llm_route_incompatible",
-        )
     if resolved.backend == "gemini" or (
         configuration.decision.enabled and configuration.decision.provider == "gemini"
     ):
@@ -179,12 +198,8 @@ def plan_hosted_execution(
         )
     key = resolved.credential_env if resolved.credential_required else None
     configuration.validate_role_credentials(resolved.base_url, key)
-    environment = os.environ if environ is None else environ
-    return replace(
-        _plan_from(resolved, policy, source=configuration.source),
-        decision=decision,
-        credential_present=bool(key and environment.get(key, "").strip()),
-    )
+    plan = _plan_from(resolved, policy, source=configuration.source)
+    return replace(plan, decision=decision), resolved
 
 
 def validate_hosted_decision_credential(

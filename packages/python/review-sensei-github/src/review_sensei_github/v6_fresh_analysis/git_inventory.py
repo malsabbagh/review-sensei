@@ -32,10 +32,6 @@ from review_sensei.errors import ReviewInputError
 from review_sensei.generated_mirrors import (
     VerifiedMirrorAttestation,
 )
-from review_sensei.hosted import (
-    HostedPlan,
-    plan_hosted_execution,
-)
 from review_sensei.models import (
     LearningEntry,
     ReviewLensContext,
@@ -81,6 +77,7 @@ from ..v6_credential_matrix import (
     RepositoryVisibility,
 )
 from ..v6_finding_history import verified_diff_renames
+from ..v6_hosted_routing import BoundHostedPlan, bind_routes
 from ..v6_large_pr_merge import (
     resolve_pr_file_edited_renames,
 )
@@ -249,26 +246,44 @@ def compute_trusted_policy_and_config_digests(
     environ: Mapping[str, str] | None = None,
     policy_root: Path | None = None,
     stages: tuple[Stage, ...] | None = None,
+    bound_plan: BoundHostedPlan | None = None,
 ) -> tuple[str, str]:
     """Compute real 64-hex ``(policy_digest, configuration_digest)`` from trusted config."""
 
-    # Detached shadow replay has its own config identity. Its settings must not
-    # invalidate real snapshots or alter the real hosted cache keys.
-    if configuration.decision.verdict_mode == "shadow":
-        configuration = replace(
-            configuration, decision=configuration.decision.legacy_configuration()
-        )
-    resolved_plan: HostedPlan | None = None
-    effective_model: str | None
-    effective_base_url: str | None
-    effective_timeout: float | None
-    if provider_name is None or environ is not None:
-        resolved_plan = plan_hosted_execution(
+    resolved_stages = (
+        stages
+        if stages is not None
+        else _resolve_trusted_v6_stages(configuration, policy_root=policy_root)
+    )
+    resolved_plan = bound_plan
+    if resolved_plan is None and (provider_name is None or environ is not None):
+        resolved_plan = bind_routes(
             configuration,
+            stages=resolved_stages,
             cli_provider=provider_name,
             cli_model=model_name,
             environ=filtered_hosted_environ(environ) if environ is not None else {},
         )
+    if resolved_plan is not None:
+        configuration = replace(configuration, decision=resolved_plan.decision)
+    # Detached shadow limits have their own identity, separate from real work.
+    if configuration.decision.verdict_mode == "shadow":
+        configuration = replace(
+            configuration, decision=configuration.decision.legacy_configuration()
+        )
+        if resolved_plan is not None:
+            resolved_plan = replace(
+                resolved_plan,
+                roles=tuple(
+                    role
+                    for role in resolved_plan.roles
+                    if role.role != "decision-shadow"
+                ),
+            )
+    effective_model: str | None
+    effective_base_url: str | None
+    effective_timeout: float | None
+    if resolved_plan is not None:
         effective_provider = _BACKEND_ADAPTERS.get(
             resolved_plan.backend, resolved_plan.backend
         )
@@ -280,6 +295,7 @@ def compute_trusted_policy_and_config_digests(
         effective_upstream = upstream_provider or resolved_plan.upstream_provider
         effective_timeout = resolved_plan.timeout_seconds
     else:
+        assert provider_name is not None
         effective_provider = provider_name
         effective_model = model_name
         effective_base_url = base_url
@@ -335,11 +351,6 @@ def compute_trusted_policy_and_config_digests(
         decision=configuration.decision,
         generated_mirrors=configuration.advanced.generated_mirrors,
     )
-    resolved_stages = (
-        stages
-        if stages is not None
-        else _resolve_trusted_v6_stages(configuration, policy_root=policy_root)
-    )
     stage_identity, category_policy = transaction_stage_identity(resolved_stages)
     provider_identity: dict[str, object] = {
         "name": effective_provider,
@@ -373,6 +384,13 @@ def compute_trusted_policy_and_config_digests(
         # Preserve historical identities for the ordinary zero-reserve policy.
         configuration_digest = canonical_sha256(
             {"configuration": configuration_digest, "provider_call_reserve": reserve}
+        )
+    if resolved_plan is not None and resolved_plan.extended:
+        configuration_digest = canonical_sha256(
+            {
+                "configuration": configuration_digest,
+                "hosted_routes": resolved_plan.routing_digest,
+            }
         )
     return policy_digest, configuration_digest
 

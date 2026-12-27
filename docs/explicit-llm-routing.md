@@ -1,4 +1,4 @@
-# Explicit LLM routing in the local ReviewSensei CLI
+# Explicit LLM routing in ReviewSensei
 
 ReviewSensei requires a configured provider and model for live inference. There
 is no fallback to Ollama or to an adapter's sample model. A fixture run is an
@@ -76,14 +76,59 @@ registered discovery routes and enabled Decision settings without constructing
 a provider. The explanation includes effective model sources. Selecting a
 route alone never loads a stage or enables Decision.
 
-This local routing contract does not change the currently signed GitHub Actions
-workflows, their existing variable bridge, or how they admit provider
-credentials. Hosted reply, reassessment, evidence verification, decision,
-finding equivalence and shadow routes retain their existing controls. Do not
-expect the signed release to pick up `.sensei.yml` or new stage variables from
-this checkout. Ordinary retained GitHub **Verify** reuses existing evidence and
-does not acquire an inference route. ReviewSensei's Autofix invokes the separate
-CodeSensei workflow; a Review route is not a CodeSensei configuration.
+## Hosted v6 candidate
+
+These changes apply to the source workflow and matching wheels in this
+checkout. The signed `@v6` release has its own workflow and package pins.
+Changing the repository variables alone cannot upgrade that release.
+
+The workflow reads `.reviewsensei.yml` and `.sensei.yml` only at the selected
+trusted policy commit. It checks the presence and exact bytes of both files
+and the JSON registrations under `.reviewsensei/{stages,stage-overlays,categories}`.
+The pull request head, event text and working directory cannot supply routes.
+Only native policy can enable a feature, authorize remote Decision or change
+an endpoint. The planner selects a symbolic credential without reading its value.
+
+For a built-in role, set a non-secret repository variable such as
+`SENSEI_REVIEW_REPLY_MODEL` or `SENSEI_REVIEW_PRIMARY_REASONING`. The two jobs
+read the same explicit list of variables. Stage settings take precedence over
+Review and global settings. The primary aliases and file precedence above
+also apply. The following example selects a model for a stage with the
+registered ID `style-check` and sets reasoning for replies. Both use the
+previously authorized first-party Chat endpoint.
+
+```json
+{
+  "review": {
+    "primary-style-check": {"model": "gpt-5.1", "reasoning": "off"},
+    "reply": {"model": "gpt-5.1", "reasoning": "medium"}
+  }
+}
+```
+
+Put that JSON in `SENSEI_STAGE_ROUTES`. The limit is 16 KiB of UTF-8 and 64
+entries per tool. Only `provider`, `model` and `reasoning` are accepted in
+each entry. Use canonical stage IDs. A map entry and a fixed variable for
+the same field must agree. Unknown Review stages, duplicate keys, normalized
+ID collisions, unsupported reasoning and attempts to supply credentials or
+URLs stop planning. Arbitrary environment variable names cannot register a
+stage. A route never creates a stage or enables a disabled role.
+
+| Role | Hosted behavior |
+| --- | --- |
+| `primary`, `primary-<id>` | Discovery may select an explicit model and qualified effort on the admitted Review transport. |
+| `reply`, `reassessment`, `prior-verification` | Each inherits primary unless configured. |
+| `evidence-verification` | Requires Decision. Uses the Review transport for evidence checks. |
+| `decision`, `finding-equivalence` | Require an existing Decision grant. Model selection preserves the configured protocol, origin, credential reference and upstream policy. |
+| `decision-shadow` | A separate route override is refused. An existing shadow study retains its own limits and cannot change real review replay. |
+
+The pinned run verifies the workflow digest before selecting the key. A
+changed revision, model, effort, adapter evidence, upstream or credential
+binding holds the operation. Replay uses the same role identities. Ordinary
+retained **Verify** reuses the existing evidence with no model call. Autofix
+keeps its separate CodeSensei entry point. [Proposed ADR 0157](adr/0157-hosted-decision-role-isolation.md)
+describes offline inspection only. Independently credentialed or mixed-origin
+hosted Decisions remain unavailable.
 
 ## Reasoning and provider-native options
 
@@ -121,10 +166,11 @@ The packaged, versioned capability manifest records exact adapter evidence; it n
 `medium`, `high`). Portable `off` maps to `none` only where supported.
 Local Primary, unprofiled discovery stages and live Evaluation accept
 reasoning on the qualified first-party endpoint. Custom endpoints and models
-without matching evidence reject explicit reasoning. This option is also
-unavailable for transaction and recovery operations, Architecture Semantic
-and hosted stages. First-party Chat sends `max_completion_tokens` without
-a temperature override; custom compatible endpoints retain their existing request shape.
+without matching evidence reject explicit reasoning. Hosted v6 Review roles use the same Chat capability checks. New reasoning
+overrides are unavailable for local transaction and recovery operations,
+Architecture Semantic and native Decision protocols. First-party Chat sends
+`max_completion_tokens` without a temperature override. Custom compatible
+endpoints retain their existing request shape.
 See the [OpenAI API parameter reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create).
 
 When a layer declares a provider/model pair, its effort and native options
