@@ -1801,6 +1801,7 @@ class InvalidProviderOutputDiagnosticTests(unittest.TestCase):
                     "repairable": False,
                     "response_bytes": len(out_of_scope_payload.encode("utf-8")),
                     "retrying": False,
+                    "scope_denial": "required_path_ineligible",
                     "stage": "output_validation",
                 }
             ],

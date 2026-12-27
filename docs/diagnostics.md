@@ -129,6 +129,22 @@ operational`: it exits `1` only for the failure statuses
 `action_required`) and `0` otherwise, including a completed review with
 required fixes.
 
+## Scope request validation
+
+An `invalid_provider_output` log with reason `scope_request_out_of_scope` can
+include a `scope_denial` code.
+
+- `reference_out_of_batch` identifies a reference outside the active batch.
+- `invalid_required_path` identifies a path that failed repository path validation.
+- `required_path_ineligible` identifies a canonical path outside the eligible
+  evidence set.
+
+When a targeted repair stops, its `targeted_repair_stopped` log can include
+`scope_denials` aligned with `validation_reasons`. A null entry means that
+failure has no scope detail. Range denials retain their separate
+`scope_request_head_range_out_of_scope` reason. The optional codes contain no
+paths, selectors, or provider text.
+
 ## A valid session remains paused after a failed analysis
 
 A held reservation can block admission even when `operator_paused` is false.

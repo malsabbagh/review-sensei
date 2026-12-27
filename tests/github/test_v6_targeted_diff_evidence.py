@@ -20,6 +20,7 @@ from review_sensei_github.v6_fresh_analysis import (
     prepare_v6_fresh_analysis_context,
 )
 from review_sensei_github.v6_recovery_ledger import (
+    BatchAttemptRecord,
     BatchOutputRecord,
     BatchPlanRecord,
     UnresolvedResultRecord,
@@ -854,6 +855,81 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
             self.assertNotIn(marker, str(self.prompts))
             self.assertNotIn(marker, str(logs.output))
         return logs.output
+
+    def test_scope_denial_details_preserve_retry_accounting_and_hold(self):
+        self.policy.write_text(
+            POLICY + "  context:\n    symbol_context:\n"
+            "      enabled: false\n      allowed_paths:\n"
+            "        - app.py\n        - units.py\n"
+        )
+        invalid_reference = "other-batch-fixture.py"
+        invalid_path = "../invalid-scope-path-fixture.py"
+        ineligible_path = "notes.txt"
+        invalid_range = request_for("units.py")
+        invalid_range["context_requests"][0]["head_ranges"] = {
+            "units.py": [987654321, 987654322]
+        }
+        replies = [
+            request_for("units.py", reference=invalid_reference),
+            request_for(invalid_path),
+            request_for(ineligible_path),
+            invalid_range,
+        ]
+        for reply in replies:
+            reply["summary"] = "UNTRUSTED_REVIEW_SUMMARY_FIXTURE"
+            reply["context_requests"][0]["reason"] = "UNTRUSTED_SCOPE_REASON_FIXTURE"
+
+        logs = self.check_failed_repairs(
+            replies,
+            ["scope_request_out_of_scope"] * 3
+            + ["scope_request_head_range_out_of_scope"],
+            "structural_retry_limit",
+        )
+        details = [
+            "reference_out_of_batch",
+            "invalid_required_path",
+            "required_path_ineligible",
+            None,
+        ]
+        validations = [
+            json.loads(line.split("invalid_provider_output ", 1)[1])
+            for line in logs
+            if "invalid_provider_output " in line
+        ]
+        self.assertEqual([item.get("scope_denial") for item in validations], details)
+        self.assertEqual([item["call"] for item in validations], [1, 2, 3, 4])
+        self.assertEqual(
+            [item["retrying"] for item in validations], [True] * 3 + [False]
+        )
+        self.assertTrue(all(item["repairable"] for item in validations))
+        stop = next(
+            json.loads(line.split("targeted_repair_stopped ", 1)[1])
+            for line in logs
+            if "targeted_repair_stopped " in line
+        )
+        self.assertEqual(stop["scope_denials"], details)
+
+        attempts = [
+            record
+            for comment in self.pr.comments
+            for record in extract_v6_record_markers(comment["body"])
+            if isinstance(record, BatchAttemptRecord)
+        ]
+        self.assertEqual(
+            [(item.status, item.provider_calls, item.diagnostic) for item in attempts],
+            [("partial", 4, "v6_batch_unverified:invalid_provider_output")],
+        )
+        for marker in (
+            invalid_reference,
+            invalid_path,
+            ineligible_path,
+            "units.py",
+            "987654321",
+            "UNTRUSTED_REVIEW_SUMMARY_FIXTURE",
+            "UNTRUSTED_SCOPE_REASON_FIXTURE",
+        ):
+            self.assertNotIn(marker, str(logs))
+            self.assertNotIn(marker, str(attempts))
 
     def test_non_repairable_scope_shape_cannot_spend_first_correction(self):
         self.check_failed_repairs(
