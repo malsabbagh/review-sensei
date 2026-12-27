@@ -760,7 +760,10 @@ holds before review.
   API request. The downloader accepts one HTTPS redirect to Actions log
   storage, sends no API credentials there and stops on any further redirect
   or failed response. Each installed metadata lookup makes one request
-  and rejects all redirects. A local inspector using only the GitHub CLI
+  and rejects all redirects. The downloader streams metadata and stops
+  at 16 MiB per response. Both the installed retry and the local inspector
+  bound the pipe before JSON decoding and require a successful child exit.
+  A local inspector using only the GitHub CLI
   keyring counts each CLI query and reserves two requests for each log
   download. It cannot observe the CLI's internal HTTP attempts.
   One counter covers all recovery reads. It charges each metadata query
@@ -783,6 +786,8 @@ holds before review.
   All review searches and closing reads by ID share 60 seconds of API time.
   Up to four command receipts can each supply a review and an approval.
   The verifier checks every review ID used to order those receipts.
+  Its comparison includes a digest of each publication marker, so changing
+  the operation or payload under the same review ID stops recovery.
   It rechecks those IDs after looking up the selected approval, including
   earlier approvals and tied change requests on previous pages. After those
   checks it confirms the selected approval again, by ID if that approval is

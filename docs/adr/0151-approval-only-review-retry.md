@@ -160,7 +160,10 @@ an ordinary human retry, carry forward the remaining allowance for
 event checks and both GitHub transports. The installed log downloader
 uses a single API request and one credential-free storage request.
 Reject further redirects and failed responses without retrying. Installed
-metadata reads allow a single request with no redirect.
+metadata reads allow a single request with no redirect. Limit each
+metadata response to 16 MiB in the downloader and the receiving pipe.
+Require successful exit before JSON decoding. Compare the complete
+publication marker by digest during review rechecks without storing bodies.
 Any exhausted allowance stops recovery. Stop if multiple
 native approvals share the latest timestamp. The signed command attests
 only to its own intent. It cannot supply the original job ID as proof.

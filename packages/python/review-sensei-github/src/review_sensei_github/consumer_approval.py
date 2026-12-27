@@ -5,6 +5,7 @@ canonical same-repository PRs. Raw historical logs never leave the process.
 """
 
 import base64
+import hashlib
 import http.client
 import io
 import json
@@ -111,15 +112,14 @@ def api(path, *, repository=REPO, timeout=30):
         if "GH_TOKEN" in env
         else ["gh", "api", endpoint]
     )
-    return json.loads(
-        subprocess.run(
-            command,
-            check=True,
-            capture_output=True,
-            timeout=timeout,
-            env=env,
-        ).stdout
-    )
+
+    def read_metadata(stream):
+        data = stream.read(MAX_METADATA_BYTES + 1)
+        require(len(data) <= MAX_METADATA_BYTES, "Metadata exceeds the size limit.")
+        return data
+
+    # Never parse a successful-looking prefix from a failed downloader.
+    return json.loads(_read_child(command, env, read_metadata, timeout, "Metadata"))
 
 
 class RecoveryRequests:
@@ -396,10 +396,13 @@ class Approval(NamedTuple):
     identities: dict[int, tuple]
 
 
-def marked_publication(review):
-    return review.get("state") == "COMMENTED" and bool(
-        EFFECT_TRAILER.search((review.get("body") or "").rstrip())
-    )
+def publication_identity(review):
+    """Compare the operation and payload marker without retaining review bodies."""
+    if review.get("state") == "COMMENTED":
+        match = EFFECT_TRAILER.search((review.get("body") or "").rstrip())
+        if match:
+            return hashlib.sha256(match.group().lstrip("\n").encode()).digest()
+    return None
 
 
 class ReviewReads:
@@ -440,7 +443,7 @@ class ReviewReads:
                 r.get("commit_id"),
                 r.get("submitted_at"),
                 actor(r["user"]) if r.get("user") else None,
-                marked_publication(r),
+                publication_identity(r),
             )
             for r in rows
         )
@@ -553,7 +556,7 @@ def current_approval(target, failed_at, *, ctx, reads, read, final_snapshot=None
     # Ordinary comments carry no such publication marker.
     coincident = set()
     for review in app_reviews:
-        if not marked_publication(review):
+        if publication_identity(review) is None:
             continue
         published = timestamp(review["submitted_at"])
         require(published <= submitted, "App publication superseded this approval.")
@@ -686,6 +689,7 @@ OUTCOME_MEMORY = 16 * 1024
 MAX_RESCAN_RECEIPTS = 4
 MAX_ATTEMPT_ARCHIVE = 16 * 1024 * 1024
 MAX_REVIEW_STEP = 16 * 1024 * 1024
+MAX_METADATA_BYTES = 16 * 1024 * 1024
 LOG_TIMEOUT = 30
 CHUNK_BYTES = 64 * 1024
 STAMP = re.compile(rb"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{1,9}Z) (.*)")
@@ -745,7 +749,22 @@ def github_response(endpoint):
 def download_metadata(endpoint, sink):
     with github_response(endpoint) as reply:
         require(reply.status == 200, "Metadata request failed.")
-        sink.write(reply.read())
+        lengths = reply.headers.get_all("Content-Length", [])
+        require(
+            not lengths
+            or (
+                len(lengths) == 1
+                and reply.length is not None
+                and reply.length <= MAX_METADATA_BYTES
+            ),
+            "Invalid or excessive metadata length.",
+        )
+        remaining = MAX_METADATA_BYTES
+        while chunk := reply.read(min(CHUNK_BYTES, remaining + 1)):
+            remaining -= len(chunk)
+            require(remaining >= 0, "Metadata exceeds the size limit.")
+            sink.write(chunk)
+        require(not reply.length, "Incomplete metadata response.")
 
 
 def download_log(endpoint, sink):
@@ -803,12 +822,17 @@ def read_log(repository, path, decode):
             endpoint,
         ]
     )
+    return _read_child(command, env, decode, LOG_TIMEOUT, "Job diagnostic")
+
+
+def _read_child(command, env, decode, timeout, label):
+    """Apply one deadline to the pipe and child exit, even for a partial read."""
     with subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env
     ) as process:
         # A timeout on wait() alone cannot wake a blocked read or readline.
         # Closing the writer on expiry works for both Unix and Windows pipes.
-        deadline = time.monotonic() + LOG_TIMEOUT
+        deadline = time.monotonic() + timeout
         expired = threading.Event()
 
         def expire():
@@ -817,20 +841,20 @@ def read_log(repository, path, decode):
             expired.set()
             process.kill()
 
-        watchdog = threading.Timer(LOG_TIMEOUT, expire)
+        watchdog = threading.Timer(timeout, expire)
         try:
             watchdog.start()
             assert process.stdout is not None
             result = decode(process.stdout)
             code = process.wait(timeout=max(0, deadline - time.monotonic()))
-            require(code == 0, "Original job diagnostic could not be read.")
+            require(code == 0, f"{label} could not be read.")
         except (Ineligible, OSError, subprocess.TimeoutExpired) as error:
             if (
                 expired.is_set()
                 or isinstance(error, subprocess.TimeoutExpired)
                 or time.monotonic() >= deadline
             ):
-                raise Ineligible("Job diagnostic timed out.") from None
+                raise Ineligible(f"{label} timed out.") from None
             raise
         finally:
             watchdog.cancel()
@@ -841,7 +865,7 @@ def read_log(repository, path, decode):
                 process.wait()
         require(
             not expired.is_set() and time.monotonic() < deadline,
-            "Job diagnostic timed out.",
+            f"{label} timed out.",
         )
         return result
 

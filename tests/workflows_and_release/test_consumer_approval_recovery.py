@@ -2112,6 +2112,36 @@ class ConsumerApprovalTest(unittest.TestCase):
                     self.probe(verify=verify, inspect=not verify)
                 self.assertEqual(order, [82, 83, 82, 83])
 
+    def test_publication_recheck_binds_the_operation_and_payload_marker(self):
+        self.provider_failure()
+        self.other_publications = [
+            dict(self.approval_effect, id=1200 + i, commit_id=TAG) for i in range(100)
+        ]
+        original = effect_tag("rescan", "a" * 64)
+        for verify, replacement in product(
+            (False, True),
+            (effect_tag("other", "a" * 64), effect_tag("rescan", "b" * 64)),
+        ):
+            changed = []
+
+            def replace_marker(path, **kwargs):
+                row = deepcopy(self.read(path, **kwargs))
+                if path == "pulls/7/reviews/83" and not changed:
+                    self.approval_effect["body"] = replacement
+                    changed.append(True)
+                return row
+
+            with (
+                self.subTest(verify=verify, replacement=replacement),
+                patch.dict(self.approval_effect, body=original),
+                patch.object(policy, "api", replace_marker),
+            ):
+                with self.assertRaisesRegex(
+                    policy.Ineligible, "App publication changed"
+                ):
+                    self.probe(verify=verify, inspect=not verify)
+                self.assertTrue(changed)
+
     def test_retry_binds_the_live_attempt_and_actor_through_closing_reads(self):
         for change in (
             "listed_attempt",
@@ -2373,7 +2403,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             sock.sendall.side_effect = lambda data: sent.append((connection.host, data))
             sock.makefile.return_value = io.BytesIO(response)
 
-        def run(command, **kwargs):
+        def download(command, **kwargs):
             self.assertEqual(
                 command[:5], [sys.executable, "-I", "-B", policy.__file__, "--metadata"]
             )
@@ -2381,7 +2411,11 @@ class ConsumerApprovalTest(unittest.TestCase):
             sink = io.BytesIO()
             with patch.dict(os.environ, kwargs["env"], clear=True):
                 policy.download_metadata(command[-1], sink)
-            return subprocess.CompletedProcess(command, 0, sink.getvalue())
+            child = MagicMock()
+            child.__enter__.return_value = child
+            child.stdout = io.BytesIO(sink.getvalue())
+            child.wait.return_value = 0
+            return child
 
         for response, ok in (
             (
@@ -2389,6 +2423,13 @@ class ConsumerApprovalTest(unittest.TestCase):
                 False,
             ),
             (b"HTTP/1.1 503 Busy\r\n\r\n", False),
+            (b'HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{"id":1} ', False),
+            (b'HTTP/1.1 200 OK\r\n\r\n{"id":1} ', False),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n{}", False),
+            (
+                b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n{"id":1}\r\n1\r\n \r\n0\r\n\r\n',
+                False,
+            ),
             (b'HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n{"id":1}', True),
         ):
             sent.clear()
@@ -2397,15 +2438,15 @@ class ConsumerApprovalTest(unittest.TestCase):
                 self.subTest(status=response[:12]),
                 patch.dict(os.environ, GITHUB_TOKEN="fixture-only"),
                 patch.object(policy, "api", self.live_api),
-                patch.object(subprocess, "run", run),
+                patch.object(policy, "MAX_METADATA_BYTES", 8),
+                patch.object(policy, "CHUNK_BYTES", 4),
+                patch.object(subprocess, "Popen", side_effect=download),
                 patch.object(http.client.HTTPSConnection, "connect", connect),
             ):
                 if ok:
                     self.assertEqual(requests.read("", repository=SLUG), {"id": 1})
                 else:
-                    with self.assertRaisesRegex(
-                        policy.Ineligible, "Metadata request failed"
-                    ):
+                    with self.assertRaises(policy.Ineligible):
                         requests.read("", repository=SLUG)
                 with self.assertRaisesRegex(policy.Ineligible, "request limit"):
                     requests.read("", repository=SLUG)
@@ -2414,6 +2455,30 @@ class ConsumerApprovalTest(unittest.TestCase):
                 self.assertTrue(
                     sent[0][1].startswith(f"GET /repos/{SLUG} HTTP/1.1".encode())
                 )
+
+    def test_metadata_pipe_is_bounded_before_decoding_in_both_modes(self):
+        for env in ({}, {"GITHUB_TOKEN": "fixture-only"}):
+            child = MagicMock()
+            child.__enter__.return_value = child
+            child.stdout.read.side_effect = io.BytesIO(b'{"id":1}' + b" " * 50).read
+            child.poll.return_value = None
+            with (
+                self.subTest(installed=bool(env)),
+                patch.dict(os.environ, env, clear=True),
+                patch.object(policy, "MAX_METADATA_BYTES", 8),
+                patch.object(subprocess, "Popen", return_value=child) as start,
+                patch.object(
+                    policy.json, "loads", side_effect=AssertionError("oversized JSON")
+                ),
+                self.assertRaisesRegex(policy.Ineligible, "size limit"),
+            ):
+                self.live_api("", repository=SLUG)
+            self.assertEqual(
+                start.call_args.args[0][0], sys.executable if env else "gh"
+            )
+            child.stdout.read.assert_called_once_with(9)
+            child.kill.assert_called_once()
+            child.wait.assert_called_once()
 
     def test_archive_transport_cannot_spend_a_third_request_on_retry(self):
         self.provider_failure()
@@ -2865,6 +2930,33 @@ class ConsumerApprovalTest(unittest.TestCase):
                 for verify in (False, True):
                     with self.assertRaises(policy.Ineligible):
                         self.probe(verify=verify)
+
+    def test_attempt_two_rejects_lost_approval_before_coordinator_or_inference(self):
+        self.provider_failure()
+        operation = WorkflowOperation(HEAD, "review", lambda: None, base_sha=BASE)
+        for record, changes in (
+            (self.approval, {"state": "DISMISSED"}),
+            (self.checks["check_runs"][0], {"id": 81}),
+        ):
+            with (
+                self.subTest(changes=changes),
+                patch.dict(record, changes),
+                patch.object(
+                    runner, "run_v6_pilot", side_effect=AssertionError("inference")
+                ) as pilot,
+                patch.object(
+                    runner,
+                    "V6CoordinatorClient",
+                    side_effect=AssertionError("coordinator"),
+                ) as lease,
+                self.assertRaises(ReviewInputError) as caught,
+            ):
+                self.cli("pull_request", operation, attempt=2)
+            self.assertEqual(
+                caught.exception.diagnostic, "v6_retry_approval_unverified"
+            )
+            pilot.assert_not_called()
+            lease.assert_not_called()
 
     def test_theres_no_event_or_permission_change_and_historical_rerun_all_is_distinct(
         self,
