@@ -1,0 +1,93 @@
+"""Select a model for an already configured local Decision role."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import replace
+from typing import TYPE_CHECKING
+
+from .decision_configuration import DecisionConfiguration
+from .errors import ReviewInputError
+from .llm_routing import (
+    LLMRouteError,
+    RouteLayer,
+    RouteValue,
+    resolve_route,
+    review_environment_layers,
+)
+
+if TYPE_CHECKING:
+    from .configuration import ProductConfiguration
+
+
+def resolve_local_decision_model(
+    configuration: ProductConfiguration, *, environ: Mapping[str, str]
+) -> DecisionConfiguration:
+    """Resolve a same-adapter model without adding role authority or egress."""
+    admitted = configuration.decision
+    if not admitted.enabled:
+        return admitted
+    assert admitted.provider is not None and admitted.model is not None
+    backend = {"ollama": "local-ollama", "openai": "openai-compatible"}.get(
+        admitted.provider, admitted.provider
+    )
+    shared = configuration.shared_routes
+    decision_layers = (
+        *review_environment_layers(environ, "decision"),
+        *(shared.layers("decision") if shared is not None else ()),
+    )
+    if admitted.verdict_mode == "shadow":
+        # The existing adapter and admission identity are shared by the real
+        # Decision and isolated shadow. Do not collapse two configured routes
+        # into one provider or modify the real Decision through a shadow scope.
+        shadow_env = review_environment_layers(environ, "decision-shadow")[0]
+        shadow_yaml = (
+            shared.review_stages.get("decision-shadow", RouteLayer())
+            if shared is not None
+            else RouteLayer()
+        )
+        if any(layer != RouteLayer() for layer in (shadow_env, shadow_yaml)):
+            raise LLMRouteError(
+                "llm_route_incompatible",
+                "Decision shadow does not support an independently bound route",
+            )
+    if any(
+        layer.reasoning is not None or backend in layer.provider_options
+        for layer in decision_layers
+    ):
+        raise LLMRouteError(
+            "llm_route_incompatible",
+            "the admitted Decision adapter does not support reasoning options",
+        )
+    selected, model = resolve_route(
+        (
+            *decision_layers,
+            RouteLayer(
+                RouteValue(backend, "configuration file", "decision.provider"),
+                RouteValue(admitted.model, "configuration file", "decision.model"),
+            ),
+        ),
+        stage="decision",
+    )
+    if selected.value.casefold() != backend:
+        raise LLMRouteError(
+            "llm_route_incompatible",
+            "Decision cannot switch the admitted provider or endpoint",
+        )
+    if model.value == admitted.model:
+        return admitted
+    if admitted.provider != "ollama" or admitted.verdict_mode == "shadow":
+        raise LLMRouteError(
+            "llm_route_incompatible",
+            "Decision model overrides require the existing literal-loopback "
+            "Ollama adapter and a separately bound, non-shadow role",
+        )
+    # The frozen configuration validates the selected model against
+    # all existing Decision provider/endpoint requirements.
+    try:
+        return replace(admitted, model=model.value)
+    except ReviewInputError as exc:
+        raise LLMRouteError(
+            "llm_route_incompatible",
+            "the selected model does not satisfy the admitted Decision adapter",
+        ) from exc

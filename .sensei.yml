@@ -1,0 +1,15 @@
+# Routing defaults for building and running ReviewSensei from this checkout.
+# .reviewsensei.yml still owns review, Decision, egress, and GitHub policy.
+schema: 1
+llm:
+  tools:
+    review:
+      default:
+        provider: cloud-ollama
+        model: deepseek-v4.1-flash:cloud
+      stages:
+        # Retain the separately admitted native Decisions model.
+        # A route is not permission to enable the stage or send data.
+        decision:
+          provider: cloud-ollama
+          model: clef

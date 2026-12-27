@@ -4,14 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from ..llm_capability_data import adapter_reasoning_capabilities
 from ..llm_routing import LLMRouteError
-
-# Model capabilities, never a route selector. These exact IDs and the
-# Chat-specific wire spelling are documented in OpenAI's model/API reference.
-_CAPABILITIES = {
-    "gpt-5": frozenset({"minimal", "low", "medium", "high"}),
-    "gpt-5.1": frozenset({"none", "low", "medium", "high"}),
-}
 
 
 def openai_chat_reasoning_effort(
@@ -33,7 +27,9 @@ def openai_chat_reasoning_effort(
             "llm_route_incompatible",
             "unknown provider option for first-party OpenAI Chat Completions",
         )
-    levels = _CAPABILITIES.get(model, frozenset())
+    levels = adapter_reasoning_capabilities("openai-chat-completions").get(
+        model, frozenset()
+    )
     portable = {"off": "none", "low": "low", "medium": "medium", "high": "high"}
     mapped = portable.get(reasoning) if reasoning is not None else None
     if reasoning is not None and (mapped is None or mapped not in levels):

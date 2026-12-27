@@ -55,6 +55,7 @@ model; choose the model explicitly from one of the supported sources.
 | --- | --- | --- |
 | Primary review | `primary` | `config show --explain` reports route provenance without inference. |
 | Named discovery stage | `primary-<id>` | A registered stable stage ID forms the stage suffix; punctuation maps to underscores. Prompt-only stages without an ID inherit primary. Duplicate/colliding IDs fail. |
+| Enabled local Decision | `decision` | Can choose a different model on an already admitted literal-loopback Ollama Decision route, without changing its endpoint, credentials, or enablement. Remote, shadow, and transaction/recovery model changes are refused. |
 | Live evaluation | `evaluation` | Requires existing live and, for remote calls, egress approvals. Fixture evaluation does not resolve a model. |
 | Semantic architecture audit | `architecture-semantic` | Explicit `--provider-profile` and matching model required when enabling live inference. Existing endpoint permits remain. Plan/verify and deterministic checks are not inference stages. |
 
@@ -103,7 +104,7 @@ effective provider's map is applied. A selected unknown field, an unsupported
 model/option pair, or a conflict between portable and native reasoning fails
 before inference; changing a route never forwards another provider's options.
 
-This slice supports exact first-party Chat Completions IDs `gpt-5`
+The packaged, versioned capability manifest records exact adapter evidence; it never picks a model. This slice supports exact first-party Chat Completions IDs `gpt-5`
 (`minimal`, `low`, `medium`, `high`) and `gpt-5.1` (`none`, `low`,
 `medium`, `high`). Portable `off` maps to `none` only where supported.
 Current coverage is local nontransaction Primary and live Evaluation using the

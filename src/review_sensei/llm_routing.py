@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 
 from .errors import ReviewInputError
+from .llm_capability_data import adapter_reasoning_capabilities
 
 SHARED_ROUTING_FILENAME = ".sensei.yml"
 STAGE_ID = re.compile(r"[a-z][a-z0-9._-]{0,63}\Z")
@@ -240,11 +241,13 @@ def resolve_route(
                 "llm_route_incompatible",
                 f"{stage}: provider override requires a compatible explicit model",
             )
-    # Ollama's custom slugs generally cannot be classified offline. These
-    # identifiers denote first-party hosted OpenAI model families rather than
-    # Ollama models (not the localable, deliberately distinct gpt-oss family).
-    if provider.value.casefold() in {"cloud-ollama", "local-ollama"} and re.fullmatch(
-        r"gpt-(?:4o?|4\.1|5(?:\.[0-9]+)?)(?:[-:].*)?", model.value, re.IGNORECASE
+    # An exact known first-party model must not be reinterpreted as an
+    # Ollama route. Unknown custom names are not classified by prefix.
+    if provider.value.casefold() in {
+        "cloud-ollama",
+        "local-ollama",
+    } and model.value.casefold() in adapter_reasoning_capabilities(
+        "openai-chat-completions"
     ):
         raise LLMRouteError(
             "llm_route_incompatible",

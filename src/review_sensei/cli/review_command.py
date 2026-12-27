@@ -44,6 +44,7 @@ from ..failure_observation import (
 from ..learnings import (
     load_repository_learnings,
 )
+from ..local_decision_route import resolve_local_decision_model
 from ..models import (
     LearningEntry,
     ReviewRequest,
@@ -343,6 +344,31 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
             getattr(args, "config", None),
             include_shared_routing=use_local_llm_routes,
         )
+        if use_local_llm_routes:
+            # Respect the union of exact Decision and shadow option names;
+            # neither source can replace a key, endpoint or permission.
+            from ..configuration import ProviderEnvironment
+            from ..llm_routing import review_route_environment_names
+
+            decision_environment = ProviderEnvironment(
+                os.environ,
+                review_route_environment_names("decision")
+                | review_route_environment_names("decision-shadow"),
+            )
+            decision = resolve_local_decision_model(
+                work_configuration, environ=decision_environment
+            )
+            if decision != work_configuration.decision:
+                if (
+                    transaction_requested
+                    or getattr(args, "work_recovery_dir", None) is not None
+                ):
+                    raise ReviewInputError(
+                        "llm_route_incompatible: local Decision overrides do not change "
+                        "an existing transaction or recovery identity",
+                        diagnostic="llm_route_incompatible",
+                    )
+                work_configuration = replace(work_configuration, decision=decision)
         explicit_provider = _explicit_cli_value(args, args_list, "provider")
         explicit_model = _explicit_cli_value(args, args_list, "model")
         provider_settings, api_key = resolve_review_inference(

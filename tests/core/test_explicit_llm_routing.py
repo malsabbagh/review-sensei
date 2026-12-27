@@ -653,3 +653,67 @@ def test_live_evaluation_passes_the_admitted_stage_reasoning_to_adapter(
         "none",
     )
     evaluation.assert_called_once()
+
+
+def test_checkout_defaults_match_admitted_primary_and_decision_routes():
+    root = Path(__file__).resolve().parents[2]
+    config = load_configuration(root / ".reviewsensei.yml", include_shared_routing=True)
+    primary = resolve_inference(config, environ={}, defer_credentials=True)
+    decision = resolve_inference(
+        config, environ={}, defer_credentials=True, stage="decision"
+    )
+    assert (primary.backend, primary.model) == (
+        "cloud-ollama",
+        "deepseek-v4.1-flash:cloud",
+    )
+    assert (decision.backend, decision.model) == ("cloud-ollama", "clef")
+    assert config.decision.enabled and config.decision.model == decision.model
+    assert config.shared_routes.review_stages.keys() == {"decision"}
+    assert not config.advanced.egress.allow_data_egress
+
+
+def test_local_decision_takes_its_own_model_without_changing_bound_endpoint(tmp_path):
+    from review_sensei.local_decision_route import resolve_local_decision_model
+
+    config = configuration(
+        tmp_path,
+        NATIVE
+        + """decision:
+  enabled: true
+  provider: ollama
+  model: explicitly-selected-local-decision
+""",
+        None,
+    )
+    env = {"SENSEI_REVIEW_DECISION_MODEL": "custom-decision-model"}
+    selected = resolve_local_decision_model(config, environ=env)
+    assert selected.model == "custom-decision-model"
+    assert (selected.provider, selected.endpoint, selected.api_key_env) == (
+        config.decision.provider,
+        config.decision.endpoint,
+        None,
+    )
+    assert resolve_inference(config, environ=env).model == "native-model"
+
+
+def test_decision_route_never_enables_a_role_or_changes_its_provider(tmp_path):
+    from review_sensei.local_decision_route import resolve_local_decision_model
+
+    disabled = configuration(tmp_path, NATIVE, None)
+    env = {
+        "SENSEI_REVIEW_DECISION_PROVIDER": "openai-compatible",
+        "SENSEI_REVIEW_DECISION_MODEL": "gpt-5.1",
+    }
+    assert resolve_local_decision_model(disabled, environ=env) is disabled.decision
+    config = configuration(
+        tmp_path,
+        NATIVE
+        + """decision:
+  enabled: true
+  provider: ollama
+  model: explicitly-selected-local-decision
+""",
+        None,
+    )
+    with pytest.raises(LLMRouteError, match="cannot switch"):
+        resolve_local_decision_model(config, environ=env)
