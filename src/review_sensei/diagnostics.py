@@ -46,7 +46,11 @@ from .provider_config import (
     resolve_effective_provider_configuration,
 )
 from .providers.gemini import require_gemini_endpoint
-from .providers.openai_compatible import validate_openai_compatible_endpoint
+from .providers.openai_compatible import (
+    OPENAI_CHAT_BACKENDS,
+    require_openai_chat_endpoint,
+    validate_openai_compatible_endpoint,
+)
 from .providers.profiles import get_provider_profile
 from .release_manifest import validate_compatibility_manifest
 from .service import DEFAULT_CATEGORY_CATALOG, DEFAULT_STAGES
@@ -199,6 +203,8 @@ def _diagnostic_provider_configuration(
         if permission:
             raise ReviewInputError("Gemini requires its fixed HTTPS endpoint")
         require_gemini_endpoint(endpoint)
+    if resolved.backend == "openai":
+        require_openai_chat_endpoint(endpoint, allow_custom_endpoint=permission)
     if resolved.backend == "openai-compatible":
         validate_openai_compatible_endpoint(endpoint, allow_custom_endpoint=permission)
     credential_env = api_key_env if api_key_env is not None else resolved.credential_env
@@ -473,7 +479,10 @@ def _provider_network_probe_checks(
                 "model inventory not probed for a remote endpoint",
             ),
         )
-    if provider in {"openrouter", "openai-compatible", "gemini", "fixture"}:
+    if (
+        provider in {"openrouter", "gemini", "fixture"}
+        or provider in OPENAI_CHAT_BACKENDS
+    ):
         return (
             DiagnosticCheck(
                 "endpoint",

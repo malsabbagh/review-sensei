@@ -48,7 +48,12 @@ from ..provider_config import (
 )
 from ..providers import ProviderSettings
 from ..providers.openai_compatible import (
+    DEFAULT_OPENAI_BASE_URL as DEFAULT_OPENAI_BASE_URL,
+)
+from ..providers.openai_compatible import (
+    OPENAI_CHAT_BACKENDS,
     is_allowlisted_openai_compatible_endpoint,
+    require_openai_chat_endpoint,
     supports_first_party_chat_endpoint,
 )
 from ..providers.openrouter import (
@@ -62,7 +67,6 @@ from ..stages import Stage
 DEFAULT_PROVIDER_MODE = "local"
 DEFAULT_LOCAL_BASE_URL = "http://127.0.0.1:11434/api"
 DEFAULT_CLOUD_BASE_URL = "https://ollama.com/api"
-DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_OPENROUTER_UPSTREAM = "morph"
 
@@ -277,9 +281,15 @@ def _require_allowlisted_openai_endpoint(args: argparse.Namespace) -> None:
     """Reject unsupported OpenAI Chat routes at the CLI boundary."""
 
     provider = str(getattr(args, "provider", "")).strip().lower()
-    if provider != "openai-compatible":
+    if provider not in OPENAI_CHAT_BACKENDS:
         return
     base_url = str(getattr(args, "base_url", "") or "")
+    if provider == "openai":
+        require_openai_chat_endpoint(
+            base_url,
+            allow_custom_endpoint=bool(getattr(args, "allow_custom_endpoint", False)),
+        )
+        return
     first_party = is_allowlisted_openai_compatible_endpoint(base_url)
     if first_party and not supports_first_party_chat_endpoint(base_url):
         raise LLMRouteError(
@@ -387,7 +397,7 @@ def _provider_settings_from_args(
             allow_custom_endpoint=False,
             openrouter_policy=openrouter_policy,
         )
-    if provider_name == "openai-compatible":
+    if provider_name in OPENAI_CHAT_BACKENDS:
         _require_allowlisted_openai_endpoint(args)
     return ProviderSettings(
         name=provider_name,
@@ -414,6 +424,7 @@ def _canonical_backend_adapters() -> Mapping[str, str]:
         "cloud-ollama": "ollama",
         "gemini": "gemini",
         "openrouter": "openrouter",
+        "openai": "openai",
         "openai-compatible": "openai-compatible",
         "fixture": "fixture",
     }

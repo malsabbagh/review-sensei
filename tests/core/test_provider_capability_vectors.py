@@ -28,34 +28,33 @@ VECTORS = json.loads(
 )
 
 
-def _route(model, reasoning=None, native=None, base_url=None):
+def _route(provider, model, reasoning=None, native=None, base_url=None):
     if base_url is None:
         config = default_configuration()
     else:
         config = parse_configuration_text(
             "schema: 1\ninference:\n"
-            "  backend: openai-compatible\n"
+            f"  backend: {provider}\n"
             + (f"  model: {model}\n" if model is not None else "")
             + f"advanced:\n  endpoint:\n    base_url: {base_url}\n"
             + "    allow_custom_endpoint: true\n"
         )
     return resolve_inference(
         config,
-        cli_provider="openai-compatible",
+        cli_provider=provider,
         cli_model=model,
         cli_reasoning=reasoning,
         cli_provider_options=(
-            {"openai-compatible": {"reasoning_effort": native}}
-            if native is not None
-            else None
+            {provider: {"reasoning_effort": native}} if native is not None else None
         ),
         environ={},
         defer_credentials=True,
     )
 
 
+@pytest.mark.parametrize("provider", ["openai", "openai-compatible"])
 @pytest.mark.parametrize("case", VECTORS["wire"], ids=lambda case: case["id"])
-def test_common_wire_vector(case):
+def test_common_wire_vector(case, provider):
     invoked = []
 
     def opener(request, *, timeout, context):
@@ -70,7 +69,7 @@ def test_common_wire_vector(case):
         # profile refuses the actual Responses endpoint rather than sending
         # Chat payloads to it or approximating that adapter's native levels.
         with pytest.raises(ConfigurationError) as error:
-            _route(model, base_url="https://api.openai.com/v1/responses")
+            _route(provider, model, base_url="https://api.openai.com/v1/responses")
         assert error.value.diagnostic == (
             "llm_route_unconfigured" if model is None else "llm_route_incompatible"
         )
@@ -80,6 +79,7 @@ def test_common_wire_vector(case):
     origin = case.get("endpoint_origin")
     resolve = partial(
         _route,
+        provider,
         model,
         case.get("reasoning"),
         case.get("native_logical_effort"),
@@ -97,15 +97,15 @@ def test_common_wire_vector(case):
         return
     route = resolve()
     adapter = OpenAICompatibleProvider(
+        first_party_only=route.backend == "openai",
         base_url=route.base_url,
         model=route.model,
         reasoning_effort=route.reasoning_effort,
         api_key="synthetic-test-only",
         opener=opener,
     )
-    assert (
-        adapter.complete(ProviderRequest("Review the synthetic example.")).text == "ok"
-    )
+    response = adapter.complete(ProviderRequest("Review the synthetic example."))
+    assert (response.provider, response.text) == (provider, "ok")
     [wire] = invoked
     assert wire["model"] == model
     assert "max_completion_tokens" in wire
@@ -115,10 +115,6 @@ def test_common_wire_vector(case):
         assert wire[expectation["wire_path"]] == expectation["wire_value"]
         assert route.capability_profile == case["profile"]
         assert route.capability_catalog_digest == capability_catalog_sha256()
-
-
-def _review_provider(name):
-    return "openai-compatible" if name == "openai" else name
 
 
 def _block(value, level=0):
@@ -164,13 +160,6 @@ def test_common_resolution_vector(case, tmp_path, monkeypatch):
         for layer in case["layers_low_to_high"]:
             location = layer["source"]
             converted = {key: value for key, value in layer.items() if key != "source"}
-            if "provider" in converted:
-                converted["provider"] = _review_provider(converted["provider"])
-            if "provider_options" in converted:
-                converted["provider_options"] = {
-                    _review_provider(key): val
-                    for key, val in converted["provider_options"].items()
-                }
             if location == "shared.global":
                 shared.write_text(_block({"schema": 1, "llm": {"default": converted}}))
             else:
@@ -189,6 +178,11 @@ def test_common_resolution_vector(case, tmp_path, monkeypatch):
             defer_credentials=True,
         )
         expected = case["expect"]
+        assert route.backend == next(
+            layer["provider"]
+            for layer in reversed(case["layers_low_to_high"])
+            if "provider" in layer
+        )
         assert route.reasoning == expected.get("reasoning")
         if expected.get("forbid_native_effort"):
             assert route.reasoning_effort is None
@@ -203,7 +197,15 @@ def test_common_resolution_vector(case, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(
     "provider",
-    [None, "ollama", "cloud-ollama", "openai-compatible", "openrouter", "gemini"],
+    [
+        None,
+        "ollama",
+        "cloud-ollama",
+        "openai",
+        "openai-compatible",
+        "openrouter",
+        "gemini",
+    ],
 )
 def test_legacy_readback_never_invents_live_provider_or_model(provider, monkeypatch):
     monkeypatch.delenv("REVIEWSENSEI_PROVIDER", raising=False)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from collections.abc import Mapping
@@ -16,10 +17,13 @@ from review_sensei.configuration import (
     resolve_inference,
 )
 from review_sensei.errors import ReviewInputError
+from review_sensei.models import ProviderRequest
+from review_sensei.providers import ProviderSettings, default_registry
 
 OPENAI = "schema: 1\nrouting:\n  default_profile: openai-compatible\n  review:\n    model: gpt-4o-mini\n"
 MODELS = {
     "cloud-ollama": "deepseek-v4.1-flash:cloud",
+    "openai": "gpt-4o-mini",
     "openai-compatible": "gpt-4o-mini",
     "openrouter": "deepseek/deepseek-v4.1-flash",
     "gemini": "gemini-3.8-flash",
@@ -102,6 +106,85 @@ class ReviewRoutingTests(unittest.TestCase):
         )
         self.assertIsNone(self.review(LOCAL)[1])
         self.assertEqual(self.env.reads, [])
+
+    def test_primary_openai_keeps_identity_and_uses_first_party_chat(self):
+        self.env.keys_by_name.update(
+            SENSEI_REVIEW_PRIMARY_PROVIDER="openai",
+            SENSEI_REVIEW_PRIMARY_MODEL="gpt-6.2-sol",
+            SENSEI_REVIEW_PRIMARY_REASONING="medium",
+            OPENAI_BASE_URL="https://ignored.example.test/v1",
+        )
+        settings, _ = self.review("schema: 1\n")
+        self.assertEqual(self.env.reads, ["OPENAI_API_KEY"])
+        self.assertEqual(settings.name, "openai")
+        adapter = default_registry().create(settings)
+        request = adapter.encode_request(ProviderRequest("synthetic review"))
+        self.assertEqual(adapter.name, "openai")
+        self.assertEqual(request.provider, "openai")
+        self.assertEqual(request.endpoint, "https://api.openai.com/v1/chat/completions")
+        body = json.loads(request.body)
+        self.assertEqual(body["model"], "gpt-6.2-sol")
+        self.assertEqual(body["reasoning_effort"], "medium")
+        self.assertIn("max_completion_tokens", body)
+        self.assertNotIn("max_tokens", body)
+        self.assertNotIn("temperature", body)
+
+    def test_compatible_default_and_custom_chat_keep_their_wire_contracts(self):
+        for config, url, cap in (
+            (OPENAI, "https://api.openai.com/v1", "max_completion_tokens"),
+            (
+                OPENAI + CUSTOM + "    credential_env: GATEWAY_KEY\n",
+                "https://gateway.example.test/v1",
+                "max_tokens",
+            ),
+        ):
+            with self.subTest(url=url):
+                settings, _ = self.review(config)
+                adapter = default_registry().create(settings)
+                request = adapter.encode_request(ProviderRequest("synthetic review"))
+                self.assertEqual(request.provider, "openai-compatible")
+                self.assertEqual(request.endpoint, url + "/chat/completions")
+                payload = json.loads(request.body)
+                self.assertEqual(
+                    set(payload) & {"max_tokens", "max_completion_tokens"}, {cap}
+                )
+                self.assertNotIn("reasoning_effort", payload)
+
+    def test_direct_registry_cannot_use_a_custom_service_as_openai(self):
+        with self.assertRaisesRegex(ReviewInputError, "llm_route_incompatible"):
+            default_registry().create(
+                ProviderSettings(
+                    name="openai",
+                    model="explicit-model",
+                    base_url="https://gateway.example.test/v1",
+                    allow_custom_endpoint=True,
+                    api_key="synthetic",
+                )
+            )
+
+    def test_openai_rejects_custom_transport_before_key_lookup(self):
+        first_party = OPENAI.replace("openai-compatible", "openai")
+        for config, options in (
+            (first_party + CUSTOM, []),
+            (
+                first_party,
+                [
+                    "--base-url",
+                    "https://gateway.example.test/v1",
+                    "--allow-custom-endpoint",
+                    "--api-key-env",
+                    "GATEWAY_KEY",
+                ],
+            ),
+            (first_party, ["--base-url", "https://api.openai.com/v1/responses"]),
+        ):
+            with (
+                self.subTest(options=options),
+                self.assertRaises(ReviewInputError) as error,
+            ):
+                self.review(config, *options)
+            self.assertEqual(error.exception.diagnostic, "llm_route_incompatible")
+            self.assertEqual(self.env.reads, [])
 
     def test_only_the_final_gateway_key_is_read(self):
         for config, options in (

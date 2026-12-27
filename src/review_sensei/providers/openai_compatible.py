@@ -29,6 +29,7 @@ from urllib.request import (
 import certifi
 
 from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
+from ..llm_routing import LLMRouteError
 from ..models import ProviderRequest, ProviderResponse
 from ..request_packing import EncodedRequest, consume_transport, primary_adapter
 from ..validation import validate_bounded_text
@@ -49,6 +50,8 @@ from .transport import (
 MAX_API_KEY_BYTES = 4_096
 MAX_CA_BUNDLE_BYTES = 1_048_576
 ALLOWLISTED_OPENAI_HOSTNAME = "api.openai.com"
+DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+OPENAI_CHAT_BACKENDS = frozenset({"openai", "openai-compatible"})
 
 
 def _openai_endpoint_has_userinfo(parsed: Any) -> bool:
@@ -86,6 +89,24 @@ def supports_first_party_chat_endpoint(base_url: str) -> bool:
     """Identify the fixed Chat Completions wire profile, not another API."""
     return is_allowlisted_openai_compatible_endpoint(base_url) and (
         urlsplit(base_url).path.rstrip("/") in {"/v1", "/v1/chat/completions"}
+    )
+
+
+def require_openai_chat_endpoint(
+    base_url: str, *, allow_custom_endpoint: bool = False
+) -> None:
+    """The first-party selector cannot opt into a custom Chat service."""
+    try:
+        if allow_custom_endpoint is False and supports_first_party_chat_endpoint(
+            base_url
+        ):
+            return
+    except ValueError:
+        pass
+    raise LLMRouteError(
+        "llm_route_incompatible",
+        "openai requires the first-party OpenAI Chat Completions endpoint. "
+        "Use openai-compatible for an explicitly authorized custom service",
     )
 
 
@@ -142,7 +163,7 @@ class OpenAICompatibleProvider:
     def __init__(
         self,
         *,
-        base_url: str = "https://api.openai.com/v1",
+        base_url: str = DEFAULT_OPENAI_BASE_URL,
         model: str,
         api_key: str | None = None,
         timeout_seconds: float = 120,
@@ -150,8 +171,14 @@ class OpenAICompatibleProvider:
         reasoning_effort: str | None = None,
         allow_model_override: bool = True,
         allow_custom_endpoint: bool = False,
+        first_party_only: bool = False,
         opener: Callable[..., Any] = urlopen,
     ) -> None:
+        if first_party_only:
+            require_openai_chat_endpoint(
+                base_url, allow_custom_endpoint=allow_custom_endpoint
+            )
+            self.name = "openai"
         if not isinstance(base_url, str) or not base_url.strip():
             raise ValueError("OpenAI-compatible base_url must be non-empty")
         if not isinstance(model, str) or not model.strip():

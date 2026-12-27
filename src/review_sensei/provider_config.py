@@ -14,6 +14,11 @@ from .providers.gemini import (
     require_gemini_endpoint,
     valid_gemini_model,
 )
+from .providers.openai_compatible import (
+    DEFAULT_OPENAI_BASE_URL,
+    OPENAI_CHAT_BACKENDS,
+    require_openai_chat_endpoint,
+)
 from .providers.openrouter import (
     DEFAULT_OPENROUTER_BASE_URL,
     OpenRouterRoutingPolicy,
@@ -24,7 +29,6 @@ from .validation import DEFAULT_REVIEW_LIMITS, validate_bounded_text
 
 DEFAULT_LOCAL_BASE_URL = "http://127.0.0.1:11434/api"
 DEFAULT_CLOUD_BASE_URL = "https://ollama.com/api"
-DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_OPENROUTER_UPSTREAM = "morph"
 LOCAL_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
@@ -400,10 +404,16 @@ def resolve_effective_provider_configuration(
             credential_env = api_key_env or "GEMINI_API_KEY"
             openrouter_policy = None
             timeout_seconds = 120.0
-        elif provider_name == "openai-compatible":
-            resolved_base_url = (
-                base_url or os.getenv("OPENAI_BASE_URL") or DEFAULT_OPENAI_BASE_URL
-            ).strip()
+        elif provider_name in OPENAI_CHAT_BACKENDS:
+            if provider_name == "openai":
+                resolved_base_url = (
+                    DEFAULT_OPENAI_BASE_URL if base_url is None else base_url
+                )
+                require_openai_chat_endpoint(resolved_base_url)
+            else:
+                resolved_base_url = (
+                    base_url or os.getenv("OPENAI_BASE_URL") or DEFAULT_OPENAI_BASE_URL
+                ).strip()
             credential_env = api_key_env or "OPENAI_API_KEY"
             openrouter_policy = None
             timeout_seconds = None
@@ -444,7 +454,10 @@ def resolve_effective_provider_configuration(
         qualification_status = "unknown"
     if selected_profile is not None:
         credential_required = selected_profile.requires_api_key
-    elif provider_name in {"openrouter", "openai-compatible", "gemini"}:
+    elif (
+        provider_name in {"openrouter", "gemini"}
+        or provider_name in OPENAI_CHAT_BACKENDS
+    ):
         credential_required = True
     else:
         credential_required = False

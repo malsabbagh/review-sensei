@@ -52,6 +52,44 @@ those settings. Neither YAML file nor model-selection variables should contain
 keys. A named provider profile still has a fixed permitted destination and
 model; choose the model explicitly from one of the supported sources.
 
+## OpenAI and compatible services in the local CLI
+
+Use `openai` for first-party Chat Completions. The CLI uses
+`https://api.openai.com/v1/chat/completions` and looks for `OPENAI_API_KEY`
+by default. It rejects custom endpoints and the custom endpoint opt-in.
+Preview a primary route without sending a request by running
+
+```sh
+SENSEI_REVIEW_PRIMARY_PROVIDER=openai \
+SENSEI_REVIEW_PRIMARY_MODEL="${REVIEW_MODEL:?set an explicit model}" \
+review-sensei config show --explain
+```
+
+Use `openai-compatible` for an approved gateway that implements the Chat
+Completions format. Set its HTTPS base URL, opt in to that endpoint, and
+name the gateway's credential variable in native configuration. For example,
+an existing gateway profile in `.reviewsensei.yml` can use
+
+```yaml
+schema: 1
+routing:
+  review:
+    profile: openai-compatible
+    model: gateway-model
+advanced:
+  endpoint:
+    base_url: https://gateway.example.test/v1
+    allow_custom_endpoint: true
+    credential_env: GATEWAY_API_KEY
+```
+
+Existing `openai-compatible` routes without a custom host keep their
+first-party endpoint and request format. The selectors have distinct names
+in route records and `provider_options`. If you switch to `openai`, update
+or unset `REVIEWSENSEI_PROVIDER` when setting the canonical variable, and
+use `provider_options.openai` for any native effort. A local Review route
+does not grant hosted access or enable Decision.
+
 ## Local coverage and limits
 
 | Operation | Route stage | Notes |

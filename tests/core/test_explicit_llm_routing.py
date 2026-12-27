@@ -520,19 +520,20 @@ def test_incompatible_reasoning_stops_before_credentials_or_provider(
     factory.assert_not_called()
 
 
+@pytest.mark.parametrize("provider", ["openai", "openai-compatible"])
 def test_provider_native_reasoning_is_exact_and_portable_intent_cannot_conflict(
-    tmp_path,
+    tmp_path, provider
 ):
     config = configuration(
         tmp_path,
         NATIVE,
-        """schema: 1
+        f"""schema: 1
 llm:
   default:
-    provider: openai-compatible
+    provider: {provider}
     model: gpt-6.3-astra
     provider_options:
-      openai-compatible:
+      {provider}:
         reasoning_effort: xhigh
 """,
     )
@@ -549,11 +550,28 @@ llm:
         changed_model.reasoning_effort is None
         and changed_model.discarded_option_sources
     )
-    switched = resolve_inference(
-        config, environ={}, cli_provider="local-ollama", cli_model="local-model"
-    )
-    assert switched.reasoning_effort is None
-    assert "provider_options" not in switched.provenance
+    other_chat = "openai-compatible" if provider == "openai" else "openai"
+    for backend, model in (("local-ollama", "local-model"), (other_chat, route.model)):
+        switched = resolve_inference(
+            config, environ={}, cli_provider=backend, cli_model=model
+        )
+        assert switched.reasoning_effort is None
+        assert "provider_options" not in switched.provenance
+
+
+def test_primary_environment_requires_matching_openai_selectors(tmp_path):
+    config = configuration(tmp_path, "schema: 1\n", None)
+    env = {
+        "SENSEI_REVIEW_PRIMARY_PROVIDER": "openai",
+        "SENSEI_REVIEW_PRIMARY_MODEL": "explicit-model",
+        "REVIEWSENSEI_PROVIDER": "openai-compatible",
+    }
+    with pytest.raises(ConfigurationError, match="conflicting.*REVIEWSENSEI_PROVIDER"):
+        resolve_inference(config, environ=env)
+    env["REVIEWSENSEI_PROVIDER"] = "openai"
+    route = resolve_inference(config, environ=env)
+    assert route.backend == "openai"
+    assert route.base_url == "https://api.openai.com/v1"
 
 
 def test_config_preview_accepts_scoped_invocation_options(
@@ -839,6 +857,7 @@ def test_full_length_native_stage_ids_can_select_an_explicit_model(
     assert "from-env" in out and key in out
 
 
+@pytest.mark.parametrize("provider", ["openai", "openai-compatible"])
 @pytest.mark.parametrize(
     "stage_model,stage_reasoning,effort",
     [
@@ -848,7 +867,7 @@ def test_full_length_native_stage_ids_can_select_an_explicit_model(
     ],
 )
 def test_cli_freezes_custom_discovery_reasoning_on_the_wire(
-    stage_model, stage_reasoning, effort, monkeypatch, tmp_path, capsys
+    provider, stage_model, stage_reasoning, effort, monkeypatch, tmp_path, capsys
 ):
     from functools import partial
     from io import BytesIO
@@ -861,7 +880,7 @@ def test_cli_freezes_custom_discovery_reasoning_on_the_wire(
     diff = tmp_path / "change.patch"
     diff.write_text("--- a/file.py\n+++ b/file.py\n@@ -1 +1 @@\n-old\n+new\n")
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic")
-    monkeypatch.setenv("SENSEI_PROVIDER", "openai-compatible")
+    monkeypatch.setenv("SENSEI_PROVIDER", provider)
     monkeypatch.setenv("SENSEI_MODEL", "gpt-6.3-astra")
     monkeypatch.setenv("SENSEI_REASONING", "high")
     monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_STYLE_MODEL", stage_model)

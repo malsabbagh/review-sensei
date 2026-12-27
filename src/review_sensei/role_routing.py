@@ -21,6 +21,7 @@ _DECISION_PROFILES: dict[str, tuple[str, str | None]] = {
     "cloud-ollama": ("cloud-ollama", "OLLAMA_API_KEY"),
     "openrouter": ("openrouter", "OPENROUTER_API_KEY"),
     "openai-compatible": ("openai", "OPENAI_API_KEY"),
+    "openai": ("openai", "OPENAI_API_KEY"),
     "gemini": ("gemini", "GEMINI_API_KEY"),
 }
 _ALIASES = {"ollama-cloud": "cloud-ollama", "ollama-local": "local-ollama"}

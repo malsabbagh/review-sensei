@@ -36,6 +36,13 @@ Omission and explicit suppression have different wire behavior. Discard
 options tied to a displaced provider or model. Reject conflicting portable
 and native options. Keep provider-specific serialization in the adapter.
 
+For local Review, preserve the selected provider name all the way through
+request encoding. The `openai` selector admits only the first-party Chat
+Completions endpoint. The `openai-compatible` selector retains its original
+first-party default and its explicit custom endpoint option. Both use the
+same capability evidence at the first-party endpoint. Neither selector can
+inherit native options bound to the other.
+
 ## Scope
 
 The [local CLI contract](../explicit-llm-routing.md) covers discovery,
