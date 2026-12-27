@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from enum import StrEnum
 from typing import TypeVar
 
 from .errors import ReviewFormatError, ReviewInputError
@@ -18,13 +19,25 @@ class ScopeValueInvalid(ReviewInputError):
     """Only scope metadata needs repair. All evidence selectors are pinned."""
 
 
+class ScopeDenialDetail(StrEnum):
+    """Diagnostic detail for the existing out-of-scope reason."""
+
+    REFERENCE_OUT_OF_BATCH = "reference_out_of_batch"
+    INVALID_REQUIRED_PATH = "invalid_required_path"
+    REQUIRED_PATH_INELIGIBLE = "required_path_ineligible"
+
+
 class ScopeRequestDenied(ReviewInputError):
     """A request supplied an unapproved path or reference. Never echo its contents."""
 
     def __init__(
-        self, message: str = "scope request exceeds host-approved evidence"
+        self,
+        message: str = "scope request exceeds host-approved evidence",
+        *,
+        detail: ScopeDenialDetail | None = None,
     ) -> None:
         super().__init__(message)
+        self.detail = detail
 
 
 MAX_REQUESTED_HEAD_LINES = 32
@@ -162,17 +175,18 @@ def parse_context_requests(
         if item["reference"] in seen_references:
             raise ReviewInputError("scope request identities conflict")
         seen_references.add(item["reference"])
-    if invalid_path or any(
-        request.reference not in references
-        or not set(request.required_paths)
-        <= (
+    if invalid_path:
+        raise ScopeRequestDenied(detail=ScopeDenialDetail.INVALID_REQUIRED_PATH)
+    for request in requests:
+        if request.reference not in references:
+            raise ScopeRequestDenied(detail=ScopeDenialDetail.REFERENCE_OUT_OF_BATCH)
+        eligible_paths = (
             allowed_paths | {request.reference}
             if allow_self_reference
             else allowed_paths
         )
-        for request in requests
-    ):
-        raise ScopeRequestDenied()
+        if not set(request.required_paths) <= eligible_paths:
+            raise ScopeRequestDenied(detail=ScopeDenialDetail.REQUIRED_PATH_INELIGIBLE)
     return tuple(sorted(requests, key=lambda item: item.reference))
 
 
@@ -457,7 +471,7 @@ class TargetedScopeValidator:
                 self.denied.setdefault(
                     batch_id, (len(value), self._obligations(value, references))
                 )
-            raise ScopeRequestDenied(str(exc)) from None
+            raise ScopeRequestDenied(str(exc), detail=exc.detail) from None
         except _InvalidScopeMetadata:
             if live_response and self._retain_selectors(value, batch_id, references):
                 raise ScopeValueInvalid("scope request is invalid") from None
