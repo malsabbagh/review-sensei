@@ -184,6 +184,37 @@ class ChatCompletionEvidenceTest(unittest.TestCase):
         ):
             self.assertEqual(self.failure(reply)["category"], "response_read")
 
+    def test_local_getcode_cannot_hide_an_incomplete_response(self):
+        body = json.dumps({"choices": [{"message": {"content": self.clean}}]}).encode()
+        for code in (None, 200, 206, 202, "200"):
+            with self.subTest(code=code):
+                reply = _Response(body)
+                reply.getcode = Mock(return_value=code)
+                if code in (None, 200):
+                    self.assertEqual(self.dispatch(reply).text, self.clean)
+                else:
+                    self.assertEqual(self.failure(reply)["category"], "response_read")
+                    self.assertFalse(reply.done)
+                reply.getcode.assert_called_once_with()
+        reply = _Response(body)
+        reply.status = 200
+        reply.getcode = Mock(return_value=206)
+        self.assertEqual(self.failure(reply)["category"], "response_read")
+        self.assertFalse(reply.done)
+
+    def test_declared_length_over_the_limit_stops_before_reading(self):
+        body = json.dumps({"choices": [{"message": {"content": self.clean}}]}).encode()
+        maximum = ProviderRequest(prompt="synthetic").max_response_bytes
+        for length in (str(maximum + 1), "0" * 5000 + str(maximum + 1), "9" * 5000):
+            with self.subTest(digits=len(length)):
+                reply = _Response(body)
+                reply.headers = {"Content-Length": length}
+                self.assertEqual(self.failure(reply)["category"], "response_read")
+                self.assertFalse(reply.done)
+        reply = _Response(body)
+        reply.headers = {"Content-Length": "0" * 5000 + str(len(body))}
+        self.assertEqual(self.dispatch(reply).text, self.clean)
+
     def test_local_complete_text_cannot_turn_partial_http_into_a_review(self):
         reply = {"choices": [{"index": 0, "message": {"content": self.clean}}]}
         for status in (None, 200):
@@ -429,7 +460,7 @@ class ChatCompletionEvidenceTest(unittest.TestCase):
                     )
                     self.assertEqual(
                         self.failure(error, first_party_only=selector == "openai"),
-                        {"category": "gateway_uncertain", "http_status": code},
+                        {"category": "http_outcome_uncertain", "http_status": code},
                     )
                     body.read.assert_not_called()
                     body.close.assert_called_once()

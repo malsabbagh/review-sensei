@@ -202,10 +202,16 @@ def _read_chat_body(response: Any, maximum: int, *, hosted: bool) -> bytearray:
     length = (declared or "").strip(" \t")
     if not length.isascii() or not length.isdecimal():
         raise ProviderError("Chat response needs one declared length")
+    # Compare canonical decimal strings before touching the body. A header
+    # may contain more digits than the interpreter permits for int().
+    length = length.lstrip("0") or "0"
+    ceiling = str(maximum)
+    if (len(length), length) > (len(ceiling), ceiling):
+        raise ProviderError("Chat response exceeds the byte limit")
     body = read_bounded_body(response, maximum, label=label)
-    if (isinstance(response, HTTPResponse) and response.length) or (
-        length.lstrip("0") or "0"
-    ) != str(len(body)):
+    if (isinstance(response, HTTPResponse) and response.length) or length != str(
+        len(body)
+    ):
         raise ProviderError("Chat response length does not match its body")
     return body
 
@@ -653,6 +659,17 @@ class OpenAICompatibleProvider:
                     # A local opener may omit HTTP metadata. An explicit
                     # partial or pending response cannot prove completion.
                     status = getattr(response, "status", None)
+                    getcode = getattr(response, "getcode", None)
+                    if callable(getcode):
+                        code = getcode()
+                        if status is None:
+                            status = code
+                        elif code is not None and http_status(code) != http_status(
+                            status
+                        ):
+                            raise ProviderError(
+                                "Chat response has conflicting HTTP statuses"
+                            )
                     evidence.status = http_status(status)
                     if evidence.status != 200 and (
                         self._require_completion_metadata or status is not None
@@ -691,7 +708,9 @@ class OpenAICompatibleProvider:
                 uncertain = 500 <= status < 600
             rejected = not opened and verified_head and status >= 300 and not uncertain
             if uncertain:
-                evidence.category = "gateway_uncertain"
+                evidence.category = (
+                    "gateway_uncertain" if gateway else "http_outcome_uncertain"
+                )
             else:
                 evidence.category = "http_rejected" if rejected else "response_read"
             transient = rejected and status == 429

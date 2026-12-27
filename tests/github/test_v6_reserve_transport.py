@@ -33,6 +33,7 @@ class ReserveTransportTests(unittest.TestCase):
         gateway=False,
         framing="exact",
         version="1.1",
+        restart=False,
     ):
         harness = pilot.PrimaryCallBudgetTests()
         config, _, decision = harness._prepare([0], cap=1)
@@ -348,6 +349,55 @@ class ReserveTransportTests(unittest.TestCase):
             self.assertFalse(warnings)
         if result.status != "completed":
             self.assertFalse(harness.fixture.pr.reviews)
+        if restart:
+            # Only the simulated remote PR and coordinator survive. Rebuild
+            # the runner, provider, service and budget from the initial inputs.
+            cold = pilot.PrimaryCallBudgetTests()
+            again, _, cold_decision = cold._prepare([0], cap=1)
+            cold.fixture.pr, cold.fixture.store = (
+                harness.fixture.pr,
+                harness.fixture.store,
+            )
+            fresh = again.fresh_analysis_context_loader()
+            adapter = OpenAICompatibleProvider(
+                model=provider.model,
+                api_key="fixture",
+                require_completion_metadata=True,
+                base_url=provider.base_url,
+                allow_custom_endpoint=gateway,
+            )
+            fresh.service.provider = adapter
+            fresh = replace(
+                fresh,
+                provider_name=adapter.name,
+                model_name=adapter.model,
+                provider_call_reserve=reserve,
+                review_deadline_seconds=20,
+            )
+            again = replace(
+                again,
+                run_attempt=2,
+                capabilities=config.capabilities,
+                fresh_analysis_context_loader=lambda: fresh,
+            )
+            original_check = dict(check)
+            with patch.object(
+                adapter, "_send", side_effect=AssertionError("duplicate submission")
+            ) as resend:
+                resumed = cold.fixture.run_pilot(again)
+            resend.assert_not_called()
+            self.assertFalse(cold_decision.requests)
+            self.assertEqual(resumed.status, "hold")
+            self.assertEqual(resumed.model_calls_started, 0)
+            self.assertEqual(resumed.operation_model_calls_total, 1)
+            ((retained, _),) = cold.fixture.checkpoints(BatchAttemptRecord)
+            self.assertEqual(retained, output)
+            self.assertGreater(usage.output_reserved, 0)
+            self.assertEqual(
+                retained.accounting.usage.output_reserved, usage.output_reserved
+            )
+            self.assertFalse(cold.fixture.pr.reviews)
+            self.assertEqual(cold.fixture.pr.check_runs, [original_check])
         return result, usage
 
     def test_hosted_chat_rejects_custom_opener_before_calling_it(self):
@@ -561,7 +611,9 @@ class ReserveTransportTests(unittest.TestCase):
         for gateway in (False, True):
             for status in (500, 501, 502, 503, 504, 599):
                 with self.subTest(status=status, gateway=gateway):
-                    result, usage = self._run([status], reserve=1, gateway=gateway)
+                    result, usage = self._run(
+                        [status], reserve=1, gateway=gateway, restart=status == 503
+                    )
                     self.assertEqual(result.status, "hold")
                     self.assertEqual(usage.metered_calls, 1)
                     self.assertGreater(usage.output_reserved, 0)
