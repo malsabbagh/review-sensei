@@ -26,7 +26,6 @@ from .transport import (
 
 GEMINI_HOST = "generativelanguage.googleapis.com"
 GEMINI_BASE_URL = f"https://{GEMINI_HOST}/v1beta"
-DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 
 
 def valid_gemini_model(model: object) -> TypeGuard[str]:

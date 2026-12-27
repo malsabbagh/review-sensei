@@ -535,6 +535,10 @@ class DocumentSelectionTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
         ):
             status = main(
                 [
+                    "--provider",
+                    "local-ollama",
+                    "--model",
+                    "qwen3.5:4b",
                     "--diff",
                     str(diff),
                     "--context-root",

@@ -36,7 +36,7 @@ from review_sensei.providers.ollama import OllamaProvider
 from tests.core.test_review_decision_adapters import Wire, request_for, response_for
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures/hosted-roles"
-MIXED = "88c3bc4ca438590ddf1c1679de3e09d73b0bf9cd32662757bae1d42adcda103c"
+MIXED = "aafdbe4e073ea1932f3ec16f421391556543f3fb2d3628ede6f5bcd7049dd3a3"
 SENTINELS = {
     REVIEW.credential: "synthetic-ollama-only",
     ISOLATED.credential: "synthetic-openrouter-only",

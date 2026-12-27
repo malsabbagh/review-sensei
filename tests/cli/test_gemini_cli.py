@@ -578,6 +578,8 @@ class GeminiCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
             args=[
                 "--profile",
                 "local-private",
+                "--model",
+                "qwen3.5:4b",
                 "--diff",
                 "change.diff",
                 "--format",
