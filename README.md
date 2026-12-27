@@ -90,8 +90,8 @@ running `qwen3.5:4b`):
 
 ```bash
 review-sensei prepare-diff --repository . --base-ref main --head-ref HEAD --output pr.patch
-review-sensei plan --diff pr.patch --json
-review-sensei --diff pr.patch --format json --output review.json
+review-sensei plan --diff pr.patch --provider local-ollama --model qwen3.5:4b --json
+review-sensei --diff pr.patch --provider local-ollama --model qwen3.5:4b --format json --output review.json
 ```
 
 Verify local workstation readiness offline with `review-sensei doctor --json`

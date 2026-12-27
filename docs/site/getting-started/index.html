@@ -301,11 +301,11 @@ review-sensei --version</pre>
         </div>
         <div class="command-wrap">
           <pre class="command" id="cmd-cli-plan">review-sensei prepare-diff --repository . --base-ref main --head-ref HEAD --output pr.patch
-review-sensei plan --diff pr.patch --json</pre>
+review-sensei plan --diff pr.patch --provider local-ollama --model qwen3.5:4b --json</pre>
           <button class="copy" type="button" hidden data-copy="cmd-cli-plan" aria-label="Copy plan commands">Copy</button>
         </div>
         <div class="command-wrap">
-          <pre class="command" id="cmd-cli-review">review-sensei --diff pr.patch --format json --output review.json</pre>
+          <pre class="command" id="cmd-cli-review">review-sensei --diff pr.patch --provider local-ollama --model qwen3.5:4b --format json --output review.json</pre>
           <button class="copy" type="button" hidden data-copy="cmd-cli-review" aria-label="Copy review command">Copy</button>
         </div>
         <p style="color:#a4a8a5"><code>review-sensei doctor --json</code> checks local workstation readiness and exits <code>0</code> when package, packaged assets, and configured provider checks pass. For session-backed PR automation admission checks, pass <code>--session</code> or <code>--ci</code>.</p>

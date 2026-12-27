@@ -15,7 +15,7 @@ from review_sensei.configuration import (
     parse_configuration_text,
     resolve_inference,
 )
-from review_sensei.llm_capability_data import CHAT_PROFILE
+from review_sensei.llm_capability_data import CHAT_PROFILE, capability_catalog_sha256
 from review_sensei.models import ProviderRequest
 from review_sensei.provider_config import resolve_effective_provider_configuration
 from review_sensei.providers.openai_compatible import OpenAICompatibleProvider
@@ -113,6 +113,8 @@ def test_common_wire_vector(case):
         assert key not in wire
     if expectation.get("wire_path"):
         assert wire[expectation["wire_path"]] == expectation["wire_value"]
+        assert route.capability_profile == case["profile"]
+        assert route.capability_catalog_digest == capability_catalog_sha256()
 
 
 def _review_provider(name):

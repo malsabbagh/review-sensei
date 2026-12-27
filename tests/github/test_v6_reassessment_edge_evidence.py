@@ -1175,6 +1175,10 @@ class ImmutableEvidenceViewConsistencyTests(_EdgeEvidenceHarness):
         ]
         transport = self._build_transport()
         with TemporaryDirectory() as policy_dir:
+            (Path(policy_dir) / ".reviewsensei.yml").write_text(
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\n",
+                encoding="utf-8",
+            )
             fresh = prepare_v6_fresh_analysis_context(
                 owner=OWNER,
                 repo=REPO,

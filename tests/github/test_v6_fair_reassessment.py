@@ -327,9 +327,10 @@ class V6FairReassessmentTests(_Wave2BHarness):
     def test_previous_model_configuration_never_starts_a_new_fair_turn(self) -> None:
         self._mixed()
         config = self.tmp / ".reviewsensei.yml"
-        self.assertNotIn("inference:", config.read_text(encoding="utf-8"))
+        original = config.read_text(encoding="utf-8")
+        self.assertIn("model: qwen3.5:4b", original)
         config.write_text(
-            config.read_text(encoding="utf-8") + "inference:\n  model: fixture-model\n",
+            original.replace("model: qwen3.5:4b", "model: fixture-model", 1),
             encoding="utf-8",
         )
         rc, out = self._invoke_cli("issue_comment")

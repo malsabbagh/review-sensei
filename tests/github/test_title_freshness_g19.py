@@ -51,7 +51,7 @@ class TitleFreshnessG19Tests(unittest.TestCase):
             diff_path = Path(cli_dir) / "change.patch"
             config_path = Path(cli_dir) / ".reviewsensei.yml"
             config_path.write_text(
-                "schema: 1\ninference:\n  backend: local-ollama\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\n",
                 encoding="utf-8",
                 newline="\n",
             )

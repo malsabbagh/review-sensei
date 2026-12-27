@@ -34,16 +34,19 @@ def _invalid() -> ReviewInputError:
 
 
 @lru_cache(maxsize=2)
-def _read_document(name: str, schema: str) -> Mapping[str, Any]:
+def _read_evidence(name: str, schema: str) -> tuple[Mapping[str, Any], str]:
     try:
-        value = json.loads(
-            files("review_sensei").joinpath("schemas", name).read_text(encoding="utf-8")
-        )
+        raw = files("review_sensei").joinpath("schemas", name).read_bytes()
+        value = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError) as exc:
         raise _invalid() from exc
     if not isinstance(value, dict) or value.get("schema") != schema:
         raise _invalid()
-    return MappingProxyType(value)
+    return MappingProxyType(value), hashlib.sha256(raw).hexdigest()
+
+
+def _read_document(name: str, schema: str) -> Mapping[str, Any]:
+    return _read_evidence(name, schema)[0]
 
 
 def packaged_profile_rows() -> Mapping[str, dict[str, Any]]:
@@ -119,8 +122,6 @@ def hosted_openrouter_qualification() -> Mapping[str, str]:
     return MappingProxyType(rows)
 
 
-@lru_cache(maxsize=1)
 def capability_catalog_sha256() -> str:
-    return hashlib.sha256(
-        files("review_sensei").joinpath("schemas", CAPABILITY_RESOURCE).read_bytes()
-    ).hexdigest()
+    # The receipt binds the exact bytes from which the cached policy was parsed.
+    return _read_evidence(CAPABILITY_RESOURCE, CAPABILITY_SCHEMA)[1]

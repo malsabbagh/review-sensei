@@ -15,21 +15,64 @@ from tests.qualification import qualify_autofix_pilot as pilot
 
 
 class BehaviorTests(unittest.TestCase):
-    def test_public_parser_from_this_checkout(self):
+    def test_current_parser_requires_an_explicit_decision_model(self):
         lock, check = pilot.frozen_inputs()
-        for case in (oracle.DEFECT, oracle.CONTROL):
-            with self.subTest(case=case):
-                expected = lock["subjects"]["corrected"][case]
-                row = pilot.observe(pilot.ROOT, check, case, expected)
-                self.assertEqual(row["verdict"], "pass")
+        # The frozen control is independent of the removed executable default.
+        case = oracle.CONTROL
+        self.assertEqual(
+            pilot.observe(pilot.ROOT, check, case, lock["subjects"]["corrected"][case])[
+                "verdict"
+            ],
+            "pass",
+        )
+        route = (
+            "schema: 1\nrouting:\n  default_profile: cloud-ollama\n"
+            "decision:\n  enabled: true\n  allow_remote: true\n"
+        )
+        with self.assertRaisesRegex(ReviewInputError, "set routing.decision.model"):
+            parse_configuration_text(route)
+        current = parse_configuration_text(route + "  model: clef\n")
+        self.assertEqual(current.decision.model, "clef")
+        self.assertEqual(current.line_of("decision.model"), 7)
+        self.assertEqual(current.line_of("decision.api_key_env"), 3)
 
     def test_only_complete_absence_is_the_original_defect(self):
         def damaged(text):
+            # Exercise the frozen historical oracle with a deliberate test
+            # double. The current parser is tested separately above and does
+            # not provide the historical model default.
+            original = text
+            derived_model = "model:" not in original
+            if derived_model:
+                indent = next(
+                    line.rsplit("enabled", 1)[0]
+                    for line in original.splitlines()
+                    if "enabled: true" in line
+                )
+                model = "clef" if "cloud-ollama" in original else "qwen3.5:4b"
+                text += f"{indent}model: {model}\n"
             cfg = parse_configuration_text(text)
 
+            def is_declared(field):
+                return not (
+                    derived_model and field == "decision.model"
+                ) and cfg.is_declared(field)
+
+            def origin(field):
+                return (
+                    cfg.line_of("decision.api_key_env")
+                    or next(
+                        line_number
+                        for line_number, value in enumerate(original.splitlines(), 1)
+                        if value.strip().startswith(("profile:", "default_profile:"))
+                    )
+                    if derived_model and field == "decision.model"
+                    else cfg.line_of(field)
+                )
+
             def line(field):
-                if cfg.is_declared(field):
-                    return 1 if problem == "explicit" else cfg.line_of(field)
+                if is_declared(field):
+                    return 1 if problem == "explicit" else origin(field)
                 if problem == "local" and not cfg.decision.api_key_env:
                     return 3
                 if (
@@ -38,19 +81,19 @@ class BehaviorTests(unittest.TestCase):
                     and field == "decision.model"
                 ):
                     return None
-                if problem == "hardcoded" and cfg.line_of(field) is not None:
+                if problem == "hardcoded" and origin(field) is not None:
                     return (
                         4
                         if "decision:\n    profile" in text
                         or "decision:\n        profile" in text
                         else 3
                     )
-                return cfg.line_of(field)
+                return origin(field)
 
             return SimpleNamespace(
                 decision=cfg.decision,
                 line_of=line,
-                is_declared=lambda path: problem == "declared" or cfg.is_declared(path),
+                is_declared=lambda path: problem == "declared" or is_declared(path),
             )
 
         problem = "missing"
