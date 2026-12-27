@@ -9,7 +9,13 @@ from dataclasses import dataclass, field, replace
 from typing import Mapping
 
 from .bounded_evidence import canonical_bytes, decode_evidence, encode_evidence
-from .budgets import MIN_PROMPT_BYTES, provider_output_tokens
+from .budgets import (
+    MAX_HUMAN_FINDINGS as MAX_HUMAN_FINDINGS,
+)
+from .budgets import (
+    MIN_PROMPT_BYTES,
+    provider_output_tokens,
+)
 from .context import finding_lifecycle_for_comment
 from .errors import ProviderError, ReviewFormatError, ReviewInputError
 from .feedback import FeedbackSelection
@@ -25,6 +31,7 @@ from .providers.base import ReviewProvider
 from .request_packing import RequestHeld, dispatch_primary
 from .sanitization import sanitization_scope
 from .scope import CONTEXT_REQUEST_INSTRUCTION, ContextRequest, parse_context_requests
+from .stage_limits import provider_stage_limits
 from .validation import (
     DEFAULT_REVIEW_LIMITS,
     utf8_size,
@@ -32,7 +39,6 @@ from .validation import (
     validate_repository_path,
 )
 
-MAX_HUMAN_FINDINGS = 20  # Per provider request, never the whole inventory.
 MAX_HUMAN_INVENTORY_FINDINGS = DEFAULT_REVIEW_LIMITS.max_comments
 MAX_HUMAN_DECODED_BYTES = DEFAULT_REVIEW_LIMITS.max_result_bytes
 MAX_HUMAN_REVIEW_BYTES = 24 * 1024
@@ -832,6 +838,7 @@ class HumanAssessmentService:
                         self.provider,
                         bounded,
                         tracker,
+                        structural_retry=attempt > 0,
                         max_total_input_bytes=tracker.budget.max_prompt_bytes,
                         max_total_output_bytes=tracker.budget.max_output_bytes,
                     )
@@ -901,11 +908,14 @@ class HumanAssessmentService:
                 if (
                     attempt
                     or tracker.structural_retries >= tracker.budget.max_retry_attempts
+                    or tracker.admit_stage(
+                        provider_stage_limits(self.provider), retry=True
+                    )
+                    is not None
                 ):
                     raise self._syntax_failure(
                         exc, attempt > 0, "structural_retry_limit"
                     ) from None
-                tracker.structural_retries += 1
                 # Regenerate from the exact original reference data. The malformed
                 # response is never echoed to the provider, diagnostics or storage.
                 corrected_prompt = original.prompt + "\n\n" + _JSON_CORRECTION

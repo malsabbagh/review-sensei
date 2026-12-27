@@ -8,6 +8,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
+from .budgets import operation_output_tokens
 from .decision_diagnostics import DecisionReason, DecisionUnavailable
 from .decision_provider import canonical, digest
 from .errors import (
@@ -26,6 +27,11 @@ from .request_packing import (
     verify_primary,
 )
 from .review_decision_contract import strict_json
+from .stage_limits import (
+    COMPATIBILITY_OUTPUT_TOKENS,
+    GENERATION_POLICY,
+    provider_stage_limits,
+)
 
 if TYPE_CHECKING:
     from .decision_execution import DecisionExecution
@@ -34,10 +40,10 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 _MAX_EVIDENCE_HASHES = 8
-_OUTPUT_TOKENS = 1024
-_MAX_OUTPUT_TOKENS = 2048
-_OUTPUT_TOKENS_PER_CANDIDATE = 384
-_MAX_BATCH_CANDIDATES = 5
+# Only for operators who have not chosen a generation policy. These historical
+# amounts never limit an explicit allowance or stand in for context capacity.
+_LEGACY_VERIFICATION_FLOOR = GENERATION_POLICY.compatibility_verification_floor
+_LEGACY_PER_CANDIDATE = GENERATION_POLICY.compatibility_verification_per_candidate
 _RECORDS = Sequence[dict] | Mapping[str, dict]
 _VALIDATION_REASONS = frozenset(
     {
@@ -254,16 +260,7 @@ def plan_verification_batches(
     """Pack every intact candidate against the smaller route and remaining window."""
     if not packets:
         return
-    provider_token_cap = getattr(provider, "max_output_tokens", None)
-    effective_token_cap = (
-        min(_MAX_OUTPUT_TOKENS, provider_token_cap)
-        if type(provider_token_cap) is int and provider_token_cap >= 1
-        else _MAX_OUTPUT_TOKENS
-    )
-    max_batch_candidates = min(
-        _MAX_BATCH_CANDIDATES,
-        max(1, effective_token_cap // _OUTPUT_TOKENS_PER_CANDIDATE),
-    )
+    stage_limits = provider_stage_limits(provider).for_stage("evidence-verification")
     template = ProviderRequest(
         prompt="?",
         model=(model or provider.model)
@@ -273,18 +270,36 @@ def plan_verification_batches(
         max_response_bytes=min(
             limits.max_provider_response_bytes, max(1, work.remaining_response_bytes())
         ),
-        max_output_tokens=min(effective_token_cap, _OUTPUT_TOKENS),
+        max_output_tokens=None,
         limits=limits,
     )
 
     def admit(
         group: tuple[dict, ...],
     ) -> tuple[VerificationRequest | None, DecisionReason | None]:
-        if len(group) > max_batch_candidates:
+        if work.tracker.admit_stage(stage_limits):
             return None, DecisionReason.BUDGET
-        batch_tokens = min(
-            effective_token_cap,
-            max(_OUTPUT_TOKENS, len(group) * _OUTPUT_TOKENS_PER_CANDIDATE),
+        # Size the normalized response for this group's actual IDs and possible
+        # citations. Never cut the evidence or infer a tokenizer from byte size.
+        envelope = {
+            item["candidate_id"]: {
+                "outcome": "insufficient_evidence",
+                "evidence_sha256": [
+                    entry["sha256"] for entry in item["evidence"][:_MAX_EVIDENCE_HASHES]
+                ],
+            }
+            for item in group
+        }
+        if len(canonical(envelope).encode("utf-8")) > min(
+            template.max_response_bytes, work.remaining_response_bytes()
+        ):
+            return None, DecisionReason.BUDGET
+        batch_tokens = operation_output_tokens(
+            provider,
+            compatibility=min(
+                COMPATIBILITY_OUTPUT_TOKENS,
+                max(_LEGACY_VERIFICATION_FLOOR, len(group) * _LEGACY_PER_CANDIDATE),
+            ),
         )
         return _measure(
             group,

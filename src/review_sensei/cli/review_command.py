@@ -445,7 +445,11 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
         work_budgets = work_configuration.advanced.review_work
         work_recovery = _work_recovery_from_cli(args, work_configuration)
         resource_budget = _facade()._configured_resource_budget(
-            _facade().ResourceBudget.for_limits(limits), work_configuration
+            replace(
+                _facade().ResourceBudget.for_limits(limits),
+                max_prompt_bytes=work_budgets.prompt_resource_limit(limits),
+            ),
+            work_configuration,
         )
         orchestrate = (
             bool(getattr(args, "orchestrate_large_changes", False))
@@ -512,6 +516,7 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
             )
         stage_models = {}
         stage_efforts = {}
+        stage_limits = {}
         if use_local_llm_routes:
             routes = _plan_primary_stage_routes(
                 work_configuration,
@@ -526,6 +531,8 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                 else None,
                 explicit_reasoning=args.reasoning,
                 explicit_options=getattr(args, "_sensei_provider_options", None),
+                explicit_limits=getattr(args, "_sensei_limits", None),
+                primary_limits=provider_settings.stage_limits,
                 run_profile=provider_settings.profile,
                 endpoint=args.base_url,
             )
@@ -534,9 +541,10 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                     args._sensei_backend,
                     provider_settings.model,
                     provider_settings.reasoning_effort,
-                ):
+                ) or route.limits != provider_settings.stage_limits:
                     stage_models[name] = route.model
                     stage_efforts[name] = route.reasoning_effort
+                    stage_limits[name] = route.limits
             if stage_models and (transaction_requested or work_recovery is not None):
                 raise ReviewInputError(
                     "llm_route_incompatible: stage overrides cannot change a transaction or recovery identity",
@@ -847,7 +855,11 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
             settings=provider_settings,
             stages=stages if stages is not None else _facade().DEFAULT_STAGES,
             **(
-                {"stage_models": stage_models, "stage_efforts": stage_efforts}
+                {
+                    "stage_models": stage_models,
+                    "stage_efforts": stage_efforts,
+                    "stage_limits": stage_limits,
+                }
                 if stage_models
                 else {}
             ),

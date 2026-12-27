@@ -345,7 +345,7 @@ def plan_work(
     if (
         isinstance(max_batches, bool)
         or not isinstance(max_batches, int)
-        or not 1 <= max_batches <= TOTAL_WORK_MAX_CHUNKS_CEILING
+        or not 0 <= max_batches <= TOTAL_WORK_MAX_CHUNKS_CEILING
     ):
         raise ReviewInputError("work plan batch budget is invalid")
     if budgets.resource_budget is not None:
@@ -400,6 +400,7 @@ def plan_work(
             mode == "reassessment"
             and len(batch.requirements) > budgets.max_findings_per_batch
         ):
+            failure_reason = "assessment-output-budget"
             return False
         if (
             utf8_size(batch.diff_context, label="batch evidence")
@@ -417,6 +418,8 @@ def plan_work(
             elif exc.error_category == "planning_deadline_exhausted":
                 failure_reason = "planning-deadline-exceeded"
                 planning_expired = True
+            elif exc.diagnostic == "assessment_output_budget":
+                failure_reason = "assessment-output-budget"
             elif exc.error_category == "host_context_output_oversized":
                 failure_reason = "host-context-output-oversized"
             elif exc.error_category == "host_context_diagnostics_oversized":

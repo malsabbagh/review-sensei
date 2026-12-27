@@ -12,7 +12,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from review_sensei.budgets import MAX_TOTAL_OUTPUT_BYTES, MIN_PROMPT_BYTES
+from review_sensei.budgets import (
+    MAX_TOTAL_OUTPUT_BYTES,
+    MIN_PROMPT_BYTES,
+    provider_output_tokens,
+)
 from review_sensei.context import finding_lifecycle_for_comment
 from review_sensei.diff import analyze_diff
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
@@ -848,12 +852,7 @@ def _plan_prior_batch(
                     )
                     return None
 
-    raw_max_tokens = getattr(provider, "max_output_tokens", None)
-    max_output_tokens = (
-        raw_max_tokens
-        if type(raw_max_tokens) is int and 1 <= raw_max_tokens <= 16_384
-        else None
-    )
+    max_output_tokens = provider_output_tokens(provider)
     bounded_timeout = (
         min(float(timeout_seconds), 3600.0) if timeout_seconds is not None else None
     )

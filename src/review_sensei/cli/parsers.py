@@ -36,6 +36,20 @@ def _add_reasoning_arguments(parser: argparse.ArgumentParser) -> None:
         help="Portable reasoning preference for a supported provider/model",
     )
     parser.add_argument(
+        "--max-output-tokens",
+        help="Per-call token allowance or provider_default to omit the wire field",
+    )
+    parser.add_argument(
+        "--context-output-reserve-tokens",
+        help="Output headroom used only for qualified context planning",
+    )
+    parser.add_argument(
+        "--max-calls", help="Per-stage call ceiling within the whole-review budget"
+    )
+    parser.add_argument(
+        "--max-retries", help="Per-stage retry ceiling within the whole-review budget"
+    )
+    parser.add_argument(
         "--provider-options",
         help="Provider-scoped JSON of adapter-declared options; not credential settings",
     )
@@ -860,6 +874,7 @@ def _config_parser() -> argparse.ArgumentParser:
             "--model", default=None, help="Preview an invocation model override"
         )
         _add_reasoning_arguments(subparser)
+        subparser.add_argument("--timeout-seconds", type=_positive_float)
         subparser.add_argument("--profile", help="Preview a named review profile")
         subparser.add_argument("--stages-dir", type=Path)
         subparser.add_argument("--stage-overlays-dir", type=Path)

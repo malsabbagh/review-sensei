@@ -31,7 +31,9 @@ from .llm_routing import (
     RouteValue,
     SharedRoutes,
     options_apply_to_route,
+    parse_limits,
     parse_shared_routes,
+    resolve_limits,
     resolve_route,
     review_environment_layers,
 )
@@ -70,6 +72,12 @@ from .role_routing import (
     expand_role_routing,
     validate_core_role_credentials,
 )
+from .stage_limits import (
+    LIMIT_FIELDS,
+    MAX_EXACT_INTEGER,
+    TIMEOUT_SECONDS_CEILING,
+    StageLimits,
+)
 from .validation import (
     DEFAULT_TOTAL_WORK_MAX_PROVIDER_CALLS,
     MAX_PROVIDER_CALL_RESERVE,
@@ -95,7 +103,6 @@ MAX_ECHO_BYTES = 64
 SYMBOL_CONTEXT_MAX_FILES_CEILING = 16
 SYMBOL_CONTEXT_MAX_BYTES_CEILING = 128 * 1024
 SYMBOL_CONTEXT_MAX_DEPTH_CEILING = 1
-TIMEOUT_SECONDS_CEILING = 3_600.0
 
 REVIEW_POLICIES = ("auto-approve", "blocking", "advisory")
 LEARNING_MODES = ("disabled", "proposals", "pull-requests")
@@ -179,7 +186,7 @@ SUPPLEMENTAL_GUIDANCE_PATHS_CEILING = 64
 EGRESS_FIELDS = ("allow_data_egress",)
 LARGE_CHANGE_FIELDS = ("orchestrate",)
 RESOURCE_FIELDS = (
-    "timeout_seconds",
+    *LIMIT_FIELDS,
     "max_provider_calls",
     "review_deadline_seconds",
     "provider_call_reserve",
@@ -189,6 +196,9 @@ REVIEW_WORK_FIELDS = (
     "batch_diff_bytes",
     "batch_prompt_bytes",
     "max_total_output_bytes",
+    "assessment_planning_tokens",
+    "assessment_framing_tokens",
+    "assessment_tokens_per_finding",
 )
 
 RETIRED_FIELDS: Mapping[str, str] = {
@@ -495,6 +505,7 @@ class ResourceSection:
     review_deadline_seconds: int | None = None
     # Only hosted plans with separate primary-call accounting may use this.
     provider_call_reserve: int = 0
+    stage_limits: StageLimits = field(default_factory=StageLimits)
 
 
 @dataclass(frozen=True)
@@ -1781,6 +1792,9 @@ def _build_review_work(
             ("batch_diff_bytes", 1_048_576),
             ("batch_prompt_bytes", 4_194_304),
             ("max_total_output_bytes", MAX_TOTAL_OUTPUT_BYTES),
+            ("assessment_planning_tokens", MAX_EXACT_INTEGER),
+            ("assessment_framing_tokens", MAX_EXACT_INTEGER),
+            ("assessment_tokens_per_finding", MAX_EXACT_INTEGER),
         )
     }
     return ReviewWorkBudgets(
@@ -1849,8 +1863,20 @@ def _build_resources(
             ceiling=RESOURCE_BUDGET_TIMEOUT_MS_CEILING // 1000,
             fail=fail,
         )
+    try:
+        stage_limits = parse_limits(
+            {
+                key: value
+                for key, value in mapping.items()
+                if key != "timeout_seconds" or value is not None
+            },
+            source="advanced.resources",
+        )
+    except LLMRouteError as exc:
+        raise fail("advanced.resources", str(exc)) from exc
     return ResourceSection(
         timeout_seconds=timeout_seconds,
+        stage_limits=stage_limits,
         max_provider_calls=max_provider_calls,
         review_deadline_seconds=review_deadline_seconds,
         provider_call_reserve=reserve,
@@ -2225,6 +2251,7 @@ class ResolvedInference:
     discarded_option_sources: tuple[Provenance, ...] = ()
     capability_profile: str | None = None
     capability_catalog_digest: str | None = None
+    limits: StageLimits = field(default_factory=StageLimits)
 
     def source_of(self, field_name: str) -> Provenance:
         return self.provenance[field_name]
@@ -2267,6 +2294,7 @@ def resolve_inference(
     cli_provider: str | None = None,
     cli_model: str | None = None,
     cli_reasoning: str | None = None,
+    cli_limits: Mapping[str, object] | None = None,
     cli_provider_options: Mapping[str, Mapping[str, object]] | None = None,
     environ: Mapping[str, str] | None = None,
     defer_credentials: bool = False,
@@ -2316,6 +2344,7 @@ def resolve_inference(
                 ("command line", "--provider-options")
                 if cli_provider_options
                 else None,
+                parse_limits(cli_limits or {}, source="invocation", text=True),
             ),
             *review_environment_layers(environment, stage),
             *shared_layers,
@@ -2323,6 +2352,7 @@ def resolve_inference(
             RouteLayer(
                 native(native_backend, configuration.review_backend_path),
                 native(native_model, configuration.review_model_path),
+                limits=configuration.advanced.resources.stage_limits,
             ),
             # An opt-in discovery stage may specify only a model or effort.
             # Its parent is the final fallback, never an executable default.
@@ -2495,7 +2525,17 @@ def resolve_inference(
         model=model,
         defaults=defaults,
     )
-    timeout_seconds = _resolve_timeout(configuration, defaults=defaults)
+    try:
+        operational_limits = resolve_limits(
+            layers,
+            backend=backend,
+            default_timeout=_resolve_timeout(configuration, defaults=defaults),
+        )
+    except LLMRouteError as exc:
+        raise ConfigurationError(
+            str(exc), field=f"llm.{stage}", diagnostic=exc.diagnostic
+        ) from exc
+    timeout_seconds = operational_limits.timeout_seconds
     inference_location = (
         "local" if backend == "fixture" or _is_loopback_url(base_url) else "remote"
     )
@@ -2518,6 +2558,7 @@ def resolve_inference(
         upstream_provider=upstream_provider,
         timeout_seconds=timeout_seconds,
         provenance=provenance,
+        limits=operational_limits.for_stage(stage),
         reasoning=reasoning_value.value if reasoning_value is not None else None,
         reasoning_effort=effective_reasoning,
         discarded_option_sources=tuple(discarded),
@@ -3321,9 +3362,59 @@ def _select_customization_directory(path: Path) -> Path | None:
     return path
 
 
-def render_route_options(resolved: ResolvedInference, *, explain: bool) -> list[str]:
+def render_route_options(
+    resolved: ResolvedInference,
+    *,
+    explain: bool,
+    configuration: ProductConfiguration | None = None,
+) -> list[str]:
     """Show admitted reasoning and the sources of effective or discarded options."""
     lines: list[str] = []
+    for name in LIMIT_FIELDS:
+        selected = getattr(resolved.limits, name)
+        if selected is None:
+            if not explain:
+                continue
+            selected = {
+                "max_output_tokens": "provider_default",
+                "max_calls": "remaining run budget",
+                "max_retries": "run retry policy",
+                "context_output_reserve_tokens": "wire allowance or qualified provider maximum",
+                "timeout_seconds": "transport default",
+            }[name]
+        source = resolved.limits.source(name) or "packaged policy"
+        suffix = f" [{source}]" if explain else ""
+        lines.append(f"  {name}: {selected}{suffix}")
+    if explain:
+        wire = resolved.limits.wire_output_tokens
+        lines.append(f"  wire_output_tokens: {wire if wire is not None else 'omitted'}")
+        if configuration is not None:
+            budget = configuration.advanced.apply_review_budget(ResourceBudget())
+            calls = resolved.limits.max_calls
+            retries = resolved.limits.max_retries
+            effective_calls = (
+                min(calls, budget.max_provider_calls)
+                if calls is not None
+                else budget.max_provider_calls
+            )
+            lines.append(
+                f"  effective_max_calls: {effective_calls} [within {budget.max_provider_calls} review calls]"
+            )
+            lines.append(
+                f"  effective_max_retries: {budget.max_retry_attempts if retries is None else retries} [transport]"
+            )
+            lines.append(
+                f"  output_corrections: {budget.primary_output_retry_limit if retries is None else min(retries, budget.primary_output_retry_limit)} [within the same stage and review allowances]"
+            )
+            lines.append(
+                f"  review_deadline_seconds: {budget.timeout_ms / 1000:g} [whole review]"
+            )
+            lines.append(
+                f"  response_bytes: {budget.max_output_bytes} [local per-response ceiling]"
+            )
+            lines.append(
+                f"  total_output_bytes: {configuration.advanced.review_work.max_total_output_bytes} [review liability including uncertain calls]"
+            )
     if resolved.reasoning is not None:
         lines.append(
             f"  reasoning: {resolved.reasoning}"
@@ -3393,7 +3484,9 @@ def render_configuration(
         lines.append(
             f"  {label}: {value}{_render_provenance(resolved, label, explain)}"
         )
-    lines.extend(render_route_options(resolved, explain=explain))
+    lines.extend(
+        render_route_options(resolved, explain=explain, configuration=configuration)
+    )
     if resolved.upstream_provider is not None:
         provenance = Provenance("packaged default", "documented routing policy")
         if configuration.advanced.routing.upstream_provider is not None:
@@ -3409,10 +3502,9 @@ def render_configuration(
         provenance = Provenance(
             "packaged default", f"packaged default for backend '{resolved.backend}'"
         )
-        if configuration.advanced.resources.timeout_seconds is not None:
+        if resolved.limits.explicit("timeout_seconds"):
             provenance = Provenance(
-                "configuration file",
-                f"{configuration.source} advanced.resources.timeout_seconds",
+                "operational setting", resolved.limits.source("timeout_seconds")
             )
         lines.append(
             f"  timeout: {resolved.timeout_seconds:g}s"

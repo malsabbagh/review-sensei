@@ -11,6 +11,7 @@ Process: `docs/process/adr-process.md`
 
 | ADR | Status | Decision | Related issue | Notes |
 | --- | --- | --- | --- | --- |
+| [0171](0171-explicit-stage-budgets.md) | Proposed | Separate generation allowances from review work budgets | [#42](https://github.com/malsabbagh/review-sensei/issues/42) (background) | Per-stage generation, response space, evidence coverage and accounting. |
 | [0170](0170-v6-source-compatibility-and-drain.md) | Proposed | Prove compatibility before automatic bare v6 promotion | [#146](https://github.com/malsabbagh/review-sensei/issues/146) | Distinguishes compatible surface, ABI breaks, and unknown behavior. |
 | [0169](0169-explicit-inference-routes.md) | Proposed | Resolve explicit inference routes before dispatch | [#42](https://github.com/malsabbagh/review-sensei/issues/42) (background) | Stage selection, precedence and adapter capability evidence. |
 | [0168](0168-advisory-architecture-audit.md) | Proposed | Pinned advisory architecture audits | [#879](https://github.com/malsabbagh/review-sensei/issues/879) | Independent repository and boundary coverage. |

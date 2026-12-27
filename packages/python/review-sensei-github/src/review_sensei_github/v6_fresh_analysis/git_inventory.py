@@ -340,6 +340,9 @@ def compute_trusted_policy_and_config_digests(
     budget_kwargs: dict[str, Any] = {
         "limits": DEFAULT_REVIEW_LIMITS,
         "max_provider_calls": max_calls,
+        "max_prompt_bytes": configuration.advanced.review_work.prompt_resource_limit(
+            DEFAULT_REVIEW_LIMITS
+        ),
     }
     if deadline_seconds is not None:
         budget_kwargs["timeout_ms"] = deadline_seconds * 1000
@@ -359,7 +362,11 @@ def compute_trusted_policy_and_config_digests(
         "timeout_seconds": (
             float(effective_timeout) if effective_timeout is not None else 120.0
         ),
-        "max_output_tokens": None,
+        "max_output_tokens": (
+            resolved_plan.route("primary").limits.wire_output_tokens
+            if resolved_plan is not None
+            else configuration.advanced.resources.stage_limits.wire_output_tokens
+        ),
         "allow_custom_endpoint": effective_allow_custom,
         "openrouter_policy": (
             OpenRouterRoutingPolicy(effective_upstream).identity_fields()

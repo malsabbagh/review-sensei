@@ -108,6 +108,7 @@ class HunkCheckpointTests(_Wave2BHarness):
 
         class Provider:
             name = model = "fixture"
+            max_output_tokens = 32768
 
             def complete(self, request):
                 seen = frozenset(map(int, re.findall(r"\+unit_(\d+) ", request.prompt)))
@@ -182,6 +183,43 @@ class HunkCheckpointTests(_Wave2BHarness):
         self.source_comment.update(id=source, body="@reviewsensei review remaining")
         return self._invoke_cli("issue_comment")
 
+    def test_in_memory_stage_charge_survives_a_whole_batch_boundary(self):
+        from review_sensei_github.v6_fresh_analysis import (
+            V6FreshAnalysisError,
+            analyze_v6_context,
+        )
+
+        from review_sensei.stage_limits import StageLimits
+
+        self.bad = False
+        context = self.context()
+        context.service.provider.stage_limits = StageLimits(max_calls=1)
+        with self.assertRaises(V6FreshAnalysisError) as blocked:
+            analyze_v6_context(context)
+        self.assertEqual(blocked.exception.provider_calls, 1)
+        self.assertIn("provider_call_limit", blocked.exception.diagnostic)
+        self.assertEqual(self.seen, [set(range(1, 29))])
+
+    def test_inner_request_uses_configured_call_and_chunk_allowance(self):
+        from review_sensei_github.v6_fresh_analysis import execute_v6_batch
+
+        self.bad = False
+        self.call_limit = 64
+        context = self.context()
+        with patch.object(
+            context.service, "run", wraps=context.service.run
+        ) as observed:
+            _, calls = execute_v6_batch(
+                context, context.planned_batches[0], remaining_provider_calls=12
+            )
+        self.assertEqual(calls, 1)
+        request = observed.call_args.args[0]
+        self.assertEqual(request.work_budget.max_provider_calls, 64)
+        self.assertEqual(request.work_budget.max_chunks, 64)
+        self.assertEqual(
+            observed.call_args.kwargs["tracker"].budget.max_provider_calls, 12
+        )
+
     def test_middle_batch_saves_cause_runs_sibling_then_retries_only_pending(self):
         _, first = self._invoke_cli("pull_request")
         self.assertEqual(first["status"], "hold", first)
@@ -197,7 +235,7 @@ class HunkCheckpointTests(_Wave2BHarness):
         # Fourteen calls were still available after the first two responses.
         self.assertEqual(16 - len(self.seen[:2]), 14)
         self.assertGreater(len(self.seen), 3)
-        self.assertLessEqual(self.prompts[3].max_output_tokens, 2048)
+        self.assertEqual(self.prompts[3].max_output_tokens, 32768)
         self.assertIn("512 UTF-8 bytes", self.prompts[3].prompt)
         self.assertTrue(all(s and s <= expected[1] for s in self.seen[3:]))
         self.assertLess(len(self.seen), 16)
