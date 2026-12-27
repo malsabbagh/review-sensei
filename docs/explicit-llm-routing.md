@@ -171,17 +171,18 @@ callers under operator control. Managed migration and approval recovery that
 require canonical caller bytes cannot attest a customized caller.
 
 `host-plan` and the workflow reject other gateway credential names before
-checking key availability. A hosted Chat HTTP 5xx or any custom gateway
-HTTP error can follow a submission. ReviewSensei keeps the reservation
-and does not retry that request automatically. This includes a gateway
-429. A first-party 429 can use the normal retry allowance only with a
-complete, well-formed HTTP status line and header block. The adapter
-does not read the error body.
+checking key availability. For hosted Chat, only a first-party HTTP 429
+with a complete, well-formed status line and header block releases the
+output reservation and permits the normal retry allowance. All other HTTP
+errors and redirects keep the reservation without automatic resubmission.
+This includes a gateway 429. The adapter does not read the error body.
 
 Both hosted Chat selectors require HTTP 200, a complete body, an explicit
 `assistant` message, `finish_reason: stop`, a model matching the requested identifier
 exactly, and integer `prompt_tokens`, `completion_tokens` and `total_tokens`
-that add up. Generated text requires a positive completion count within the
+that add up. An explicit `object` must be `chat.completion`. A streaming
+response or a choice with `delta` cannot supply a review, even if a full
+message is also present. Generated text requires a positive completion count within the
 request's output limit. At least one completion token must remain for text
 after deducting reported reasoning, rejected prediction and audio tokens.
 Accepted prediction tokens count toward the text. The HTTP response must have

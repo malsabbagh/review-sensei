@@ -201,6 +201,15 @@ class ChatEvidence:
                 "OpenAI-compatible response did not contain review text"
             )
         choice = choices[0]
+        # A complete-looking message can accompany a streaming fragment.
+        # Omitted metadata remains compatible, but contradictory markers do not.
+        if (
+            data.get("object", "chat.completion") != "chat.completion"
+            or data.get("stream", False) is not False
+            or "delta" in choice
+        ):
+            self.category = "incomplete_generation"
+            raise ProviderError("Chat review requires a non-streaming completion")
         if "finish_reason" in choice:
             finish = choice["finish_reason"]
             self.finish = (

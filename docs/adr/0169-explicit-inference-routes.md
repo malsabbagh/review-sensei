@@ -61,9 +61,10 @@ must stay within the transmitted limit, if specified. This can withhold
 approvals on aliases that return a different model identifier.
 Hosted text reviews reject malformed refusal and tool-call fields even
 when the response would otherwise contain no findings. Local compatibility
-mode still permits omitted metadata. Retain uncertain output reservations
-on any HTTP 5xx from either hosted Chat endpoint. A custom gateway HTTP
-error, including 429, cannot establish that no upstream call occurred.
+mode still permits omitted metadata. Reject streaming fragments even when
+they also contain a full assistant message. For hosted Chat, only a verified
+first-party HTTP 429 qualifies as a pre-execution HTTP rejection. Retain
+output reservations after redirects, other errors and all gateway errors.
 Emit only fixed categories, known protocol values and bounded counters.
 
 ## Scope

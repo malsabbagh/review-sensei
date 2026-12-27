@@ -263,6 +263,12 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
         default_cap = ProviderSettings(name=route.backend).wire_output_tokens
         for case, edit in (
             ("complete", None),
+            ("completion object", lambda r: r.update(object="chat.completion")),
+            ("chunk", lambda r: r.update(object="chat.completion.chunk")),
+            ("wrong object", lambda r: r.update(object="response")),
+            ("streaming", lambda r: r.update(stream=True)),
+            ("delta", lambda r: r["choices"][0].update(delta={})),
+            ("null delta", lambda r: r["choices"][0].update(delta=None)),
             ("non-JSON NaN", lambda r: r.update(extra={"ignored": float("nan")})),
             ("non-JSON infinity", lambda r: r.update(extra=[float("inf")])),
             ("non-JSON negative infinity", lambda r: r.update(extra=-float("inf"))),
@@ -381,6 +387,7 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                 states = [r["state"] for r in h.pr.reviews]
                 if case in {
                     "complete",
+                    "completion object",
                     "no calls",
                     "higher cap",
                     "provider default",

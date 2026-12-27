@@ -413,6 +413,15 @@ class ReserveTransportTests(unittest.TestCase):
                 self.assertEqual(usage.transport_retries, 0)
                 self.assertEqual(usage.metered_calls, 1)
 
+    def test_only_verified_first_party_rate_limits_can_release_hosted_output(self):
+        for status in (301, 303, 307, 308, 400, 408, 409, 499):
+            with self.subTest(status=status):
+                result, usage = self._run([status], reserve=1)
+                self.assertEqual(result.status, "hold")
+                self.assertEqual(usage.metered_calls, 1)
+                self.assertGreater(usage.output_reserved, 0)
+                self.assertEqual(usage.transport_retries, 0)
+
     def test_custom_gateway_cannot_prove_pre_execution_rejection_by_status(self):
         for status in (400, 408, 429):
             with self.subTest(status=status):
