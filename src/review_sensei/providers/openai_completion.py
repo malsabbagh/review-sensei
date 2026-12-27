@@ -110,12 +110,15 @@ def _clear_filters(results: object) -> bool:
 
 def _filter_blocks_review(data: dict[str, Any], choice: dict[str, Any]) -> bool:
     prompts = data.get("prompt_filter_results", [])
-    if not isinstance(prompts, list):
+    # The adapter sends one Chat prompt. Multiple entries cannot be
+    # assigned unambiguously, even when a gateway omits prompt_index.
+    if not isinstance(prompts, list) or len(prompts) > 1:
         return True
     # Choice and response filters are optional. Each supplied prompt
     # entry, however, must include the result it is reporting.
     if any(
         not isinstance(item, dict)
+        or _counter(item.get("prompt_index", 0)) != 0
         or not _clear_filters(item.get("content_filter_results"))
         for item in prompts
     ):
@@ -240,7 +243,17 @@ class ChatEvidence:
             if prompt is not None and completion is not None:
                 if total != prompt + completion:
                     return False
-            elif total < (prompt or 1) + (completion or 1):
+            elif prompt is not None:
+                if total <= prompt:
+                    return False
+                # Bound the missing component for validation only. The
+                # returned usage still contains only reported counters.
+                completion = total - prompt
+            elif completion is not None:
+                if total <= completion:
+                    return False
+                prompt = total - completion
+            elif total < 2:
                 return False
         if completion is not None and self.output_limit is not None:
             if completion > self.output_limit:

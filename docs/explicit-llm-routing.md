@@ -187,8 +187,9 @@ response or a choice with `delta` cannot supply a review, even if a full
 message is also present. A filtering flag on the prompt or completion
 stops approval even when the finish reason is `stop`. A recognized filter
 category must be an object with a boolean `filtered` field. The
-`prompt_filter_results` list is optional. Each supplied entry must
-include a `content_filter_results` object. Reported input
+`prompt_filter_results` list is optional. This adapter sends one prompt,
+so it accepts at most one result with a `content_filter_results` object.
+If present, `prompt_index` must be the integer zero. Reported input
 token counts must fit the prompt total. Cache counts can overlap text,
 image and audio counts. Generated text requires a positive completion count within the
 request's output limit. At least one completion token must remain for text
@@ -211,6 +212,8 @@ If an alias returns a different identifier, choose a supported model that
 the service echoes exactly. A missing or inconsistent
 receipt withholds approval even when the text contains a valid empty review.
 Local gateways may omit these fields. Missing counters stay unknown.
+The difference between total and prompt counts still has to fit the
+transmitted output limit when the completion count is absent.
 If reported counts contradict one another or the nonempty prompt and
 reply, the local adapter returns the text without usage metadata.
 

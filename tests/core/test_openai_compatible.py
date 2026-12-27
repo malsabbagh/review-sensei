@@ -65,7 +65,7 @@ class _EnterTypeErrorResponse:
 class ChatCompletionEvidenceTest(unittest.TestCase):
     clean = '{"summary":"No actionable findings.","comments":[]}'
 
-    def dispatch(self, reply):
+    def dispatch(self, reply, *, cap=None):
         self.sent = []
 
         def opener(request, timeout, context):
@@ -79,7 +79,7 @@ class ChatCompletionEvidenceTest(unittest.TestCase):
         self.tracker = ResourceBudgetTracker(
             ResourceBudget.create(max_provider_calls=2)
         )
-        self.request = ProviderRequest(prompt="private-prompt")
+        self.request = ProviderRequest(prompt="private-prompt", max_output_tokens=cap)
         adapter = OpenAICompatibleProvider(
             model="gpt-5.1", api_key="private-key", opener=opener, first_party_only=True
         )
@@ -203,6 +203,22 @@ class ChatCompletionEvidenceTest(unittest.TestCase):
         self.assertEqual(partial.prompt_tokens, 100)
         self.assertEqual(partial.total_tokens, 150)
         self.assertIsNone(partial.completion_tokens)
+
+    def test_local_partial_usage_must_fit_the_transmitted_cap(self):
+        for total in (119, 120, 121, 150):
+            with self.subTest(total=total):
+                reply = {
+                    "choices": [{"message": {"content": self.clean}}],
+                    "usage": {"prompt_tokens": 100, "total_tokens": total},
+                }
+                result = self.dispatch(reply, cap=20)
+                self.assertEqual(result.text, self.clean)
+                self.assertEqual(len(self.sent), 1)
+                if total <= 120:
+                    self.assertEqual(result.token_usage.total_tokens, total)
+                    self.assertIsNone(result.token_usage.completion_tokens)
+                else:
+                    self.assertIsNone(result.token_usage)
 
     def test_untrusted_metadata_and_ambiguous_replies_never_escape(self):
         choice = {"message": {"content": self.clean}}

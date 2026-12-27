@@ -266,6 +266,17 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
         def filters(**categories):
             return lambda r: r["choices"][0].update(content_filter_results=categories)
 
+        def indexed(*indexes):
+            return lambda r: r.update(
+                prompt_filter_results=[
+                    {
+                        "prompt_index": index,
+                        "content_filter_results": {"hate": {"filtered": False}},
+                    }
+                    for index in indexes
+                ]
+            )
+
         default_cap = ProviderSettings(name=route.backend).wire_output_tokens
         for case, edit in (
             ("complete", None),
@@ -291,6 +302,21 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                 filters(custom_blocklists=[{"filtered": False, "id": "x"}]),
             ),
             ("invalid prompt entry", lambda r: r.update(prompt_filter_results=[False])),
+            ("different prompt", indexed(1)),
+            ("negative prompt index", indexed(-1)),
+            ("duplicate prompt", indexed(0, 0)),
+            ("boolean prompt index", indexed(False)),
+            ("float prompt index", indexed(0.0)),
+            ("null prompt index", indexed(None)),
+            ("text prompt index", indexed("0")),
+            (
+                "clear unindexed prompt",
+                lambda r: r.update(
+                    prompt_filter_results=[
+                        {"content_filter_results": {"hate": {"filtered": False}}}
+                    ]
+                ),
+            ),
             (
                 "missing prompt result",
                 lambda r: r.update(prompt_filter_results=[{"prompt_index": 0}]),
@@ -487,6 +513,7 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                     "unknown extension",
                     "allowed blocklist",
                     "clear prompt result",
+                    "clear unindexed prompt",
                     "cached prompt",
                     "no calls",
                     "higher cap",

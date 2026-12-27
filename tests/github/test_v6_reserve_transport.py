@@ -261,6 +261,7 @@ class ReserveTransportTests(unittest.TestCase):
         )
         with (
             patch.object(provider._safe_opener, "open", side_effect=open_fixture),
+            patch.object(provider, "_send", wraps=provider._send) as sent,
             patch("review_sensei.providers.transport.monotonic", lambda: elapsed[0]),
         ):
             result = harness.fixture.run_pilot(config)
@@ -292,6 +293,13 @@ class ReserveTransportTests(unittest.TestCase):
         )
         ((output, _),) = harness.fixture.checkpoints(record)
         usage = output.accounting.usage
+        if statuses == [200] and result.status == "hold":
+            # Compare the durable charge with the actual admitted request.
+            sent.assert_called_once()
+            admitted = sent.call_args.args[1].max_response_bytes
+            self.assertGreater(admitted, 0)
+            self.assertEqual(usage.metered_calls, 1)
+            self.assertEqual(usage.output_reserved, admitted)
         self.assertEqual(usage.metered_calls, len(requests))
         self.assertEqual(usage.input_bytes, sum(map(len, requests)))
         warnings = [m for m in messages if "Provider call reserve" in m]
