@@ -5,11 +5,12 @@
 [ADR 0169](adr/0169-explicit-inference-routes.md) describes how each enabled
 stage selects a provider and model. The [local CLI](explicit-llm-routing.md#openai-and-compatible-services-in-the-local-cli)
 keeps `openai` and `openai-compatible` distinct while sharing the Chat
-Completions adapter. Only the compatible selector accepts a custom endpoint.
+Completions adapter. The first-party selector fixes the destination. A
+compatible route can bind a custom HTTPS endpoint in trusted policy.
 The [hosted planner](explicit-llm-routing.md#choosing-a-chat-endpoint)
 binds the selector, endpoint and credential reference before the runner
 reads a key. The first-party and gateway credentials are separate. Native
-Decision retains its own protocol. The Chat adapter rejects incomplete
+Decision uses its own protocol. The Chat adapter rejects incomplete
 generations before review text can enter verdict processing.
 
 ## Standalone architecture evidence

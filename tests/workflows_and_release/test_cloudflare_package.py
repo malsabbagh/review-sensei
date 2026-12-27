@@ -56,7 +56,19 @@ class CloudflarePackageTests(unittest.TestCase):
             },
             set(job["with"]),
         )
-        self.assertEqual(set(job["secrets"]), set(contract["secrets"]))
+        # New installations keep the existing mappings. Only a separately
+        # configured caller can opt into the gateway credential.
+        managed = {"OLLAMA_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY"}
+        self.assertEqual(
+            job["secrets"], {name: "${{ secrets." + name + " }}" for name in managed}
+        )
+        self.assertEqual(
+            contract["secrets"],
+            {
+                name: {"required": "false"}
+                for name in managed | {"OPENAI_COMPATIBLE_API_KEY"}
+            },
+        )
         self.assertEqual(caller["permissions"], callee["permissions"])
         self.assertEqual(caller["permissions"], callee["jobs"]["v6"]["permissions"])
         self.assertEqual(

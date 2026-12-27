@@ -1588,14 +1588,11 @@ def v6_provider_settings(
     if (
         adapter_name in OPENAI_CHAT_BACKENDS
         and effective_allow_custom != plan.allow_custom_endpoint
+        and (plan.extended or adapter_name == "openai")
     ):
-        if plan.extended or adapter_name == "openai":
-            raise ReviewInputError(
-                "trusted inference plan changed", diagnostic="v6_workflow_plan_changed"
-            )
-        # Older compatible callers supplied a redundant flag at the packaged
-        # endpoint. It conveys no authority and never reaches the transport.
-        effective_allow_custom = plan.allow_custom_endpoint
+        raise ReviewInputError(
+            "trusted inference plan changed", diagnostic="v6_workflow_plan_changed"
+        )
     if effective_base_url != plan.base_url:
         if plan.extended:
             raise ReviewInputError(
@@ -1603,7 +1600,7 @@ def v6_provider_settings(
             )
         if adapter_name in OPENAI_CHAT_BACKENDS:
             raise ReviewInputError(
-                "Hosted Chat requires the endpoint from trusted policy",
+                "Hosted Chat requires the origin and path from trusted policy",
                 diagnostic="v6_invalid_provider_endpoint",
             )
         validate_hosted_decision_credential(
@@ -1651,7 +1648,11 @@ def v6_provider_settings(
         base_url=effective_base_url,
         api_key=api_key,
         timeout_seconds=plan.timeout_seconds,
-        allow_custom_endpoint=effective_allow_custom,
+        # Preserve the old CLI flag in replay identities. Only the native
+        # policy's permission may reach the admitted Chat transport.
+        allow_custom_endpoint=plan.allow_custom_endpoint
+        if adapter_name in OPENAI_CHAT_BACKENDS
+        else effective_allow_custom,
         openrouter_policy=(
             OpenRouterRoutingPolicy(plan.upstream_provider)
             if plan.backend == "openrouter" and plan.upstream_provider is not None

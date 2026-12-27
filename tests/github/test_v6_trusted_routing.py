@@ -282,7 +282,18 @@ class HostedChatRouteTest(unittest.TestCase):
         self.assertEqual(len(identities), 3)
 
     def test_legacy_flag_never_grants_gateway_authority(self):
-        plan, settings = self.resolve(_OPENAI, allow_custom_endpoint=True)
+        legacy = bind_routes(parse_configuration_text(_OPENAI), stages=(), environ={})
+        original = workflow_plan_digest(replace(legacy, allow_custom_endpoint=True))
+        with self.assertRaises(ReviewInputError):
+            self.resolve(
+                _OPENAI,
+                allow_custom_endpoint=True,
+                journal_plan_sha=workflow_plan_digest(legacy),
+            )
+        self.assertEqual(self.environment.lookups, [])
+        plan, settings = self.resolve(
+            _OPENAI, allow_custom_endpoint=True, journal_plan_sha=original
+        )
         self.assertFalse(plan.allow_custom_endpoint)
         self.assertFalse(settings.allow_custom_endpoint)
         self.assertEqual(settings.base_url, "https://api.openai.com/v1")

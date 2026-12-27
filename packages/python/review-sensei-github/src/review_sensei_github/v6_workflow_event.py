@@ -983,7 +983,10 @@ def analyze_mention(
                 base_url=settings.base_url
                 if settings.base_url is not None
                 else plan.base_url,
-                allow_custom_endpoint=settings.allow_custom_endpoint,
+                # Match the exact legacy invocation identity verified before
+                # selecting the credential, including its inert CLI flag.
+                allow_custom_endpoint=bool(allow_custom_endpoint)
+                or settings.allow_custom_endpoint,
             ),
             expected_plan_sha=expected_plan_sha,
             journal_plan_sha=journal.provider_plan,
