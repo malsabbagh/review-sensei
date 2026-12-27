@@ -756,7 +756,7 @@ own Actions job is not replayed. A missing PR base holds before review.
   Discovery filters by command event and accepts at most 100 runs across
   issue comments and manual dispatches combined. Each workflow search
   has a 60-second deadline including nested attempt and job reads.
-  Three live review searches and a reread of the last page share a
+  Three live review searches and two rereads of the last page share a
   limit of 20 pages of 100 reviews.
   All searches and the final read of the selected approval by ID share
   a total of 60 seconds of API time.
@@ -783,7 +783,10 @@ own Actions job is not replayed. A missing PR base holds before review.
   The matching rescan still needs the exact PR head, original base,
   failed run and job. An in-progress command can be excluded only when
   its authenticated first attempt started strictly after approval.
-  A rescan may begin after the failed review step while cleanup runs.
+  The selected rescan must start strictly after the failed review step.
+  Cleanup may still be running. A command that started earlier can still
+  publish during the approval window. Its signed evidence must rule it
+  out before another command can qualify.
   A failed, cancelled or timed-out command may already have published.
   Its job and review intervals must exclude it from the approval window.
   Approval must still postdate the entire failed job. After reading the
@@ -791,9 +794,12 @@ own Actions job is not replayed. A missing PR base holds before review.
   workflow history followed by the full review history. Each must
   confirm the original run is unique and the same approval remains
   current. An older approval can remain visible after a newer verdict.
-  After pagination, two listings under one deadline must match the run IDs,
-  PR bindings and attempt states whose jobs were checked. They bracket the
-  final review-page read. A direct read of the
+  After pagination, the verifier reads the workflow listing and final
+  review page twice in that order. Both pairs must agree with the run IDs,
+  PR bindings, attempt states and reviews already checked. These bounded
+  reads give a consistent observation window. They cannot lock GitHub
+  against later changes, so the retry repeats the inspection independently.
+  A direct read of the
   selected approval is the last request on both paths so a dismissal
   during the final page read also blocks recovery. The final page must still
   have the same IDs, states, commits and times after the workflow listing.
@@ -805,7 +811,10 @@ own Actions job is not replayed. A missing PR base holds before review.
   signed approving command can account for its own comment only when its
   successful step binds both live review IDs, the original slot and check,
   and a newer generation and lease epoch. An unaccounted comment blocks
-  recovery. A provider failure still requires the full rescan binding.
+  recovery. An inline disposition can approve an existing review. Its
+  thread reply does not create a marked PR review and cannot account
+  for a simultaneous publication. A provider failure still requires
+  the full rescan binding.
   The same App check must pass before
   and after each review search and live PR read.
   Before that last request, the inspector checks that the selected live

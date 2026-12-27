@@ -494,15 +494,15 @@ def current_approval(target, job, *, ctx, reads, final_snapshot=None):
     if final_snapshot is not None:
         expected_review_id, inventory = final_snapshot
         require(review_id == expected_review_id, "Another native approval is current.")
-        # Verify that the exact listing whose jobs we just authenticated
-        # survived pagination. Bracket the review tail with two listings
-        # under one deadline. Neither listing starts nested job reads.
+        # Collect the same pair twice, in the same order, after pagination.
+        # Both workflow listings must match the authenticated inventory and
+        # each is followed by a tail check. The two observation intervals
+        # overlap without restarting discovery or extending either budget.
         read = discovery_reader(ctx)
-        for before_tail in (True, False):
+        for _ in range(2):
             _, latest_runs = pr_run_listing(ctx, pr, head, read)
             require(latest_runs == inventory, "Original PR history changed.")
-            if before_tail:
-                reads.confirm_tail(ctx.repository)
+            reads.confirm_tail(ctx.repository)
     live = api(f"pulls/{pr}", repository=ctx.repository)
     require(
         live["state"] == "open"
@@ -986,7 +986,7 @@ def rescan_interval(record, window):
     return start, end
 
 
-def candidate_review_step(run_id, base, data, *, window, approved_at, failed_at):
+def candidate_review_step(run_id, base, data, *, window, approved_at):
     """Determine whether an authenticated attempt could have run the review."""
     jobs = first_attempt_jobs(run_id, base, data)
     # first_rescan_attempt has already authenticated a completed attempt.
@@ -1027,7 +1027,9 @@ def candidate_review_step(run_id, base, data, *, window, approved_at, failed_at)
     if step["conclusion"] == "skipped":
         return None
     started, completed = rescan_interval(step, interval)
-    if not failed_at < started <= approved_at <= completed:
+    # Setup may precede the failure even when publication follows it.
+    # An overlapping writer needs evidence before it can be ruled out.
+    if not started <= approved_at <= completed:
         return None
     require(step["conclusion"] == "success", "Unconfirmed rescan step outcome.")
     return step
@@ -1319,7 +1321,6 @@ def completed_approval_command(ctx, target, job, original, approval):
             jobs,
             window=(created, updated),
             approved_at=approved_at,
-            failed_at=failed_at,
         )
         if step is None:
             continue
@@ -1371,6 +1372,11 @@ def completed_approval_command(ctx, target, job, original, approval):
                 and result["github_effect_id"] != original["github_effect_id"]
                 and result["receipt_record_id"] != original["receipt_record_id"],
                 "No distinct receipt for the coincident publication.",
+            )
+        else:
+            require(
+                failed_at < timestamp(step["started_at"]),
+                "The selected rescan started too early.",
             )
         require(
             timestamp(step["started_at"])

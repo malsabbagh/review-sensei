@@ -807,24 +807,50 @@ class ConsumerApprovalTest(unittest.TestCase):
                 ):
                     self.probe(verify=verify)
 
-    def test_review_already_running_at_failure_cannot_compete_or_qualify(self):
+    def test_review_running_at_failure_must_be_disambiguated_but_cannot_qualify(self):
         self.provider_failure()
         before = "2026-12-14T23:59:00Z"
         other = dict(self.rescan, id=45, created_at=before)
         self.rescans = {"total_count": 2, "workflow_runs": [other, self.rescan]}
         self.other_jobs["jobs"][1]["started_at"] = before
         step = self.other_jobs["jobs"][1]["steps"][6]
+        unrelated = dict(
+            self.other_result,
+            consumer_command_scope=dict(
+                policy.attestation(RID, 8, HEAD, BASE, 45), event=other["event"]
+            ),
+            slot_key=SLOT.removesuffix(":7") + ":8",
+            approval_review_id=93,
+            github_effect_id=92,
+            check_run_id=72,
+        )
+        del unrelated["consumer_rescan_binding"]
         for start in (before, TIME):
-            with self.subTest(start=start), patch.dict(step, started_at=start):
-                self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
-                self.assertEqual(self.probe(verify=True), "approved")
-                with patch.dict(self.rescans, total_count=1, workflow_runs=[other]):
-                    for verify in (False, True):
-                        with self.assertRaisesRegex(
-                            policy.Ineligible, "No unique successful rescan"
-                        ):
-                            self.probe(verify=verify)
-        self.assertTrue(all(c.args[1]["run_id"] != 45 for c in self.log.call_args_list))
+            for verify in (False, True):
+                with (
+                    self.subTest(start=start, verify=verify),
+                    patch.dict(step, started_at=start),
+                ):
+                    for receipt in ({}, self.other_result.copy()):
+                        with patch.dict(self.other_result, receipt, clear=True):
+                            with self.assertRaises(policy.Ineligible):
+                                self.probe(verify=verify, inspect=not verify)
+                    # Even a matching receipt cannot qualify an early start.
+                    with (
+                        patch.dict(self.rescans, total_count=1, workflow_runs=[other]),
+                        self.assertRaisesRegex(policy.Ineligible, "started too early"),
+                    ):
+                        self.probe(verify=verify, inspect=not verify)
+                    # A signed, different PR can be excluded after reading its log.
+                    self.log.reset_mock()
+                    with patch.dict(self.other_result, unrelated, clear=True):
+                        self.assertEqual(
+                            self.probe(verify=verify),
+                            "approved" if verify else "eligible",
+                        )
+                    self.assertIn(
+                        45, [call.args[1]["run_id"] for call in self.log.call_args_list]
+                    )
 
     def test_inspector_cannot_offer_a_retry_started_during_the_final_census(self):
         self.provider_failure()
@@ -845,7 +871,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             self.assertRaises(policy.Ineligible),
         ):
             self.probe(inspect=True)
-        self.assertEqual(len(pages), 4)
+        self.assertEqual(len(pages), 5)
         self.assertEqual(self.original["run_attempt"], 1)
 
     def test_another_run_can_appear_during_the_final_review_page(self):
@@ -991,7 +1017,7 @@ class ConsumerApprovalTest(unittest.TestCase):
 
     def test_new_approval_during_the_final_listing_cannot_reuse_an_old_receipt(self):
         self.provider_failure()
-        for verify in (False, True):
+        for verify, boundary in ((False, 4), (True, 4), (False, 5), (True, 5)):
             for count in (0, 98):
                 listings = []
                 self.other_publications = [
@@ -1003,7 +1029,7 @@ class ConsumerApprovalTest(unittest.TestCase):
                     response = self.read(path, **kwargs)
                     if "runs?event=pull_request" in path:
                         listings.append(path)
-                        if len(listings) == 4:
+                        if len(listings) == boundary:
                             self.other_publications.append(
                                 dict(
                                     self.approval,
@@ -1014,12 +1040,12 @@ class ConsumerApprovalTest(unittest.TestCase):
                     return response
 
                 with (
-                    self.subTest(verify=verify, count=count),
+                    self.subTest(verify=verify, count=count, boundary=boundary),
                     patch.object(policy, "api", approve_during_listing),
                     self.assertRaises(policy.Ineligible),
                 ):
                     self.probe(verify=verify, inspect=not verify)
-                self.assertEqual(len(listings), 4)
+                self.assertEqual(len(listings), boundary)
                 self.assertEqual(self.approval["state"], "APPROVED")
                 self.assertEqual(self.checks["check_runs"][0]["id"], 71)
 
@@ -1048,6 +1074,17 @@ class ConsumerApprovalTest(unittest.TestCase):
             self.assertEqual(
                 self.probe(verify=verify), "approved" if verify else "eligible"
             )
+            # Accounting for a signed publication is not selection of
+            # a provider-failure rescan. Setup alone cannot order writes.
+            job = self.rescan_jobs["jobs"][1]
+            with (
+                patch.dict(self.rescan, created_at=TIME),
+                patch.dict(job, started_at=TIME),
+                patch.dict(job["steps"][6], started_at=TIME),
+            ):
+                self.assertEqual(
+                    self.probe(verify=verify), "approved" if verify else "eligible"
+                )
             for obj, change in (
                 (scope, {"pr": 8}),
                 (scope, {"head": TAG}),
@@ -1141,25 +1178,25 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.other_publications = [
             dict(self.approval_effect, id=1000 + i, commit_id=TAG) for i in range(99)
         ]
-        for verify in (False, True):
+        for verify, boundary in ((False, 4), (True, 4), (False, 5), (True, 5)):
             tail_reads = []
 
             def dismiss_during_tail(path, **kwargs):
                 response = self.read(path, **kwargs)
                 if path == self.review + "&page=2":
                     tail_reads.append(path)
-                    if len(tail_reads) == 4:
+                    if len(tail_reads) == boundary:
                         self.approval["state"] = "DISMISSED"
                 return response
 
             with (
-                self.subTest(verify=verify),
+                self.subTest(verify=verify, boundary=boundary),
                 patch.dict(self.approval, {}),
                 patch.object(policy, "api", dismiss_during_tail),
                 self.assertRaises(policy.Ineligible),
             ):
                 self.probe(verify=verify, inspect=not verify)
-            self.assertEqual(len(tail_reads), 4)
+            self.assertEqual(len(tail_reads), 5)
             self.assertEqual(
                 self.reads[-1][0], f"pulls/7/reviews/{self.approval['id']}"
             )
@@ -1272,7 +1309,8 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.other_publications = [
             dict(self.approval_effect, id=1000 + i, commit_id=TAG) for i in range(100)
         ]
-        with patch.object(policy, "REVIEW_PAGE_LIMIT", 7):
+        # Three two-page searches and two tail reads share this budget.
+        with patch.object(policy, "REVIEW_PAGE_LIMIT", 8):
             self.assertEqual(self.probe(verify=True), "approved")
         # A later page can conflict with page one's apparent approval.
         with (
@@ -1293,7 +1331,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         # Page one contains the approval but is full. A census that cannot
         # fetch the final page cannot establish the current verdict.
         for verify in (False, True):
-            for limit in (3, 4, 5, 6):
+            for limit in (3, 4, 5, 6, 7):
                 with (
                     self.subTest(verify=verify, limit=limit),
                     patch.object(policy, "REVIEW_PAGE_LIMIT", limit),
