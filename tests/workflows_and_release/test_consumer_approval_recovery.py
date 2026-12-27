@@ -1,5 +1,6 @@
 """Exercise downstream recovery offline, including a synthetic two-run publication."""
 
+import hashlib
 import http.client
 import io
 import json
@@ -536,6 +537,9 @@ class ConsumerApprovalTest(unittest.TestCase):
             check_conclusion="success",
             github_effect_id=82,
             receipt_record_id="receipt:2",
+            consumer_marker_sha256=hashlib.sha256(
+                effect_tag("rescan", "a" * 64).encode()
+            ).hexdigest(),
             slot_key=SLOT,
             published_review_verdict=0,
             generation=2,
@@ -1367,7 +1371,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         )
         self.approval_effect.update(
             submitted_at=self.approval["submitted_at"],
-            body=effect_tag("approval", "a" * 64),
+            body=effect_tag("rescan", "a" * 64),
         )
         receipt = self.rescan_outcome
         del receipt["consumer_rescan_intent"]
@@ -1744,8 +1748,9 @@ class ConsumerApprovalTest(unittest.TestCase):
             b"\n2026-12-15T00:05:00.1234567Z ##[group]Run actions/upload-artifact@"
             + b"a" * 40
         )
-        with self.assertRaises(policy.Ineligible):
-            policy.terminal_outcome(self.rescan_log + header + header, job)
+        for count in (1, 2):
+            with self.subTest(headers=count), self.assertRaises(policy.Ineligible):
+                policy.terminal_outcome(self.rescan_log + header * count, job)
 
     @staticmethod
     def attempt_archive(raw, following=b"", *, index=8, duplicate=False):
@@ -2184,11 +2189,41 @@ class ConsumerApprovalTest(unittest.TestCase):
                     self.probe(verify=verify, inspect=not verify)
                 self.assertEqual(order, [82, 83, 82, 83])
 
+    def test_deferred_approval_dismissed_after_lookup_off_the_last_page(self):
+        # Deferred verdicts need no separate command witnesses here.
+        self.other_publications = [
+            dict(self.approval, id=1200 + i, commit_id=TAG) for i in range(100)
+        ]
+        for verify in (False, True):
+            lookups = []
+
+            def dismiss_after_lookup(path, **kwargs):
+                row = deepcopy(self.read(path, **kwargs))
+                if path == f"pulls/7/reviews/{self.approval['id']}":
+                    lookups.append(row["state"])
+                    self.approval["state"] = "DISMISSED"
+                return row
+
+            with (
+                self.subTest(verify=verify),
+                patch.dict(self.approval, {}),
+                patch.object(policy, "api", dismiss_after_lookup),
+                self.assertRaisesRegex(policy.Ineligible, "App publication changed"),
+            ):
+                self.probe(verify=verify, inspect=not verify)
+            self.assertEqual(lookups, ["APPROVED", "DISMISSED"])
+
     def test_rescan_needs_its_publication_marker_from_the_first_read(self):
         self.provider_failure()
         for verify, body in product(
             (False, True),
-            (None, "ordinary comment", effect_tag("rescan", "a" * 64) + " edited"),
+            (
+                None,
+                "ordinary comment",
+                effect_tag("rescan", "a" * 64) + " edited",
+                effect_tag("other", "a" * 64),
+                effect_tag("rescan", "b" * 64),
+            ),
         ):
             with (
                 self.subTest(verify=verify, body=body),
@@ -2293,7 +2328,12 @@ class ConsumerApprovalTest(unittest.TestCase):
             receipt_record_id="receipt:prior",
         )
         self.approval_effect["submitted_at"] = self.approval["submitted_at"]
-        change = dict(self.approval, id=92, state="CHANGES_REQUESTED")
+        change = dict(
+            self.approval,
+            id=92,
+            state="CHANGES_REQUESTED",
+            body=effect_tag("rescan", "a" * 64),
+        )
         self.other_publications = [change] + [
             dict(self.approval_effect, id=1000 + i, commit_id=TAG) for i in range(98)
         ]
@@ -2345,9 +2385,15 @@ class ConsumerApprovalTest(unittest.TestCase):
             check_conclusion="neutral",
             github_effect_id=92,
             receipt_record_id="receipt:prior",
+            consumer_marker_sha256=hashlib.sha256(
+                effect_tag("earlier", "b" * 64).encode()
+            ).hexdigest(),
         )
         publication = dict(
-            self.approval_effect, id=92, submitted_at="2026-12-15T00:03:15Z"
+            self.approval_effect,
+            id=92,
+            submitted_at="2026-12-15T00:03:15Z",
+            body=effect_tag("earlier", "b" * 64),
         )
         self.other_publications = [publication]
         # A change request in the same second is safe only when its own
@@ -2376,6 +2422,8 @@ class ConsumerApprovalTest(unittest.TestCase):
                     (prior, {"generation": 3}),
                     (prior, {"lease_epoch": 3}),
                     (prior, {"github_effect_id": 93}),
+                    (prior, {"consumer_marker_sha256": None}),
+                    (publication, {"body": effect_tag("earlier", "c" * 64)}),
                     (self.approval_effect, {"submitted_at": "2026-12-15T00:03:59Z"}),
                     (publication, {"state": "DISMISSED"}),
                     (publication, {"submitted_at": "2026-12-15T00:04:01Z"}),
@@ -2408,12 +2456,11 @@ class ConsumerApprovalTest(unittest.TestCase):
             patch.dict(
                 publication,
                 submitted_at=self.approval["submitted_at"],
-                body=effect_tag("earlier", "a" * 64),
             ),
             patch.dict(
                 self.approval_effect,
                 submitted_at=self.approval["submitted_at"],
-                body=effect_tag("rescan", "b" * 64),
+                body=effect_tag("rescan", "a" * 64),
             ),
         ):
             self.assertEqual(self.probe(verify=True), "approved")
@@ -2428,6 +2475,8 @@ class ConsumerApprovalTest(unittest.TestCase):
             (prior, {"github_effect_id": 82}),
             (prior, {"github_effect_id": 83}),
             (prior, {"receipt_record_id": "receipt:2"}),
+            (prior, {"consumer_marker_sha256": None}),
+            (publication, {"body": effect_tag("substituted", "b" * 64)}),
             # A failed check and a COMMENTED review cannot establish the
             # signed runner's confirmed blocking verdict.
             (prior, {"published_review_verdict": 1, "check_conclusion": "failure"}),
@@ -2589,13 +2638,13 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.provider_failure()
         operation = WorkflowOperation(HEAD, "review", lambda: None, base_sha=BASE)
         config = self.t / ".reviewsensei.yml"
-        sent = []
+        sent, connections = [], []
         location = b"https://logs.blob.core.windows.net/run/archive?fixture=only"
         redirect = b"HTTP/1.1 302 Found\r\nLocation: " + location + b"\r\n\r\n"
 
         def connect(connection):
-            # Exercise HTTP serialization and response parsing offline. Any
-            # third connection fails even if the verifier hides the error.
+            # Count even a connection whose response fixture is exhausted.
+            connections.append(connection.host)
             sock = connection.sock = MagicMock()
             sock.sendall.side_effect = lambda data: sent.append((connection.host, data))
             sock.makefile.return_value = io.BytesIO(responses.pop(0))
@@ -2638,6 +2687,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         ):
             responses = [redirect, response]
             sent.clear()
+            connections.clear()
             self.reads.clear()
             config.write_text(f"schema: 1\napi_request_limit: {reserved + extra}\n")
             with (
@@ -2655,6 +2705,10 @@ class ConsumerApprovalTest(unittest.TestCase):
             ):
                 self.cli("pull_request", operation)
             self.assertEqual(len(self.reads), before[0])
+            self.assertEqual(
+                connections,
+                [] if extra == 1 else ["api.github.com", "logs.blob.core.windows.net"],
+            )
             if extra == 1:
                 self.assertEqual(sent, [])
                 continue
@@ -2690,6 +2744,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             ):
                 responses = [first, second]
                 sent.clear()
+                connections.clear()
                 if first == redirect and second == body:
                     self.assertEqual(
                         self.read_outcome(SLUG, self.job), self.original_outcome
@@ -2698,6 +2753,7 @@ class ConsumerApprovalTest(unittest.TestCase):
                     with self.assertRaises(policy.Ineligible):
                         self.read_outcome(SLUG, self.job)
                 self.assertEqual(len(sent), count)
+                self.assertEqual(len(connections), count)
 
     def test_original_job_discovery_does_not_charge_archive_time(self):
         self.provider_failure()
@@ -3856,7 +3912,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             recovery_outcome=runner.RecoveryCompleted(
                 "rescan",
                 HEAD,
-                CompletionReceiptRecord("receipt:2", "rescan", 2, 82, "0" * 64, TIME),
+                CompletionReceiptRecord("receipt:2", "rescan", 2, 82, "a" * 64, TIME),
                 82,
                 False,
                 False,
@@ -3916,7 +3972,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             patch.dict(
                 self.approval_effect,
                 submitted_at=self.approval["submitted_at"],
-                body=effect_tag("rescan", "0" * 64),
+                body=effect_tag("rescan", "a" * 64),
             ),
         ):
             for verify in (False, True):
@@ -3975,6 +4031,10 @@ class ConsumerApprovalTest(unittest.TestCase):
                 rc, early = self.cli("issue_comment", rescan, attempt=1, run_id=41)
             self.assertEqual(rc, 0)
             self.assertNotIn("consumer_rescan_binding", early)
+            self.assertEqual(
+                early["consumer_marker_sha256"],
+                hashlib.sha256(self.approval_effect["body"].encode()).hexdigest(),
+            )
             self.assertEqual(
                 early.get("consumer_rescan_intent"),
                 dict(
@@ -4038,6 +4098,8 @@ class ConsumerApprovalTest(unittest.TestCase):
                         with self.assertRaises(policy.Ineligible):
                             self.probe(verify=verify, inspect=not verify)
             for edit in (
+                {"consumer_marker_sha256": None},
+                {"consumer_marker_sha256": "0" * 64},
                 {"consumer_rescan_intent": None},
                 {
                     "consumer_rescan_intent": dict(

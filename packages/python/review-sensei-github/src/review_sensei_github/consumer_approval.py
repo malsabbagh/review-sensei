@@ -382,6 +382,15 @@ def review_job(run_id, head, data, *, success=False):
     return job
 
 
+class ReviewIdentity(NamedTuple):
+    review_id: int
+    state: str | None
+    commit_id: str | None
+    submitted_at: str | None
+    author: tuple | None
+    marker_sha256: str | None
+
+
 class Approval(NamedTuple):
     review_id: int
     submitted_at: datetime
@@ -390,15 +399,15 @@ class Approval(NamedTuple):
     change_requests: dict[int, datetime]
     coincident_effects: frozenset[int]
     approvals: dict[int, datetime]
-    identities: dict[int, tuple]
+    identities: dict[int, ReviewIdentity]
 
 
 def publication_identity(review):
     """Compare the operation and payload marker without retaining review bodies."""
-    if review.get("state") == "COMMENTED":
+    if review.get("state") in ("COMMENTED", "CHANGES_REQUESTED"):
         match = EFFECT_TRAILER.search((review.get("body") or "").rstrip())
         if match:
-            return hashlib.sha256(match.group().lstrip("\n").encode()).digest()
+            return hashlib.sha256(match.group().lstrip("\n").encode()).hexdigest()
     return None
 
 
@@ -434,7 +443,7 @@ class ReviewReads:
     @staticmethod
     def page_identity(rows):
         return tuple(
-            (
+            ReviewIdentity(
                 number(r["id"]),
                 r.get("state"),
                 r.get("commit_id"),
@@ -553,7 +562,7 @@ def current_approval(target, failed_at, *, ctx, reads, read, final_snapshot=None
     # Ordinary comments carry no such publication marker.
     coincident = set()
     for review in app_reviews:
-        if publication_identity(review) is None:
+        if review["state"] != "COMMENTED" or publication_identity(review) is None:
             continue
         published = timestamp(review["submitted_at"])
         require(published <= submitted, "App publication superseded this approval.")
@@ -591,7 +600,7 @@ def current_approval(target, failed_at, *, ctx, reads, read, final_snapshot=None
         {
             number(r["id"]): timestamp(r["submitted_at"])
             for r in app_reviews
-            if publication_identity(r) is not None
+            if r["state"] == "COMMENTED" and publication_identity(r) is not None
         },
         {
             number(r["id"]): timestamp(r["submitted_at"])
@@ -604,7 +613,7 @@ def current_approval(target, failed_at, *, ctx, reads, read, final_snapshot=None
             for r in app_reviews
             if r["state"] == "APPROVED"
         },
-        {row[0]: row for row in reads.page_identity(app_reviews)},
+        {row.review_id: row for row in reads.page_identity(app_reviews)},
     )
 
 
@@ -1116,6 +1125,16 @@ def settled_rescan(result):
     return settled_publication(result) and "approval_review_id" in result
 
 
+def receipt_matches_marker(result, approval):
+    """Bind the first live observation to the signed receipt, even before rereads."""
+    effect = approval.identities.get(result["github_effect_id"])
+    return (
+        effect is not None
+        and effect.marker_sha256 is not None
+        and effect.marker_sha256 == result.get("consumer_marker_sha256")
+    )
+
+
 def verify_rescan_result(result, original, approval):
     """A later, settled publication must supersede the same App check."""
     effect = result.get("github_effect_id")
@@ -1125,6 +1144,7 @@ def verify_rescan_result(result, original, approval):
         and result["check_run_id"] == approval.check_id
         and result["approval_review_id"] == approval.review_id
         and effect in approval.publications
+        and receipt_matches_marker(result, approval)
         and approval.publications[effect] <= approval.submitted_at
         and all(
             type(original.get(key)) is int and result[key] > original[key] > 0
@@ -1387,6 +1407,7 @@ def prior_publication_time(result, step, original, approval):
     published = records.get(result["github_effect_id"])
     require(
         published is not None
+        and receipt_matches_marker(result, approval)
         and timestamp(step["started_at"])
         <= published
         <= timestamp(step["completed_at"]),
@@ -1940,9 +1961,9 @@ def probe(
     # during the selected lookup, even on a page outside the final tail.
     for review_id in sorted(witnesses):
         confirm_witness(review_id)
-    # The closing tail covers the latest page. A selected approval on an
-    # earlier page may have been dismissed during the second witness pass.
-    if witnesses and reads.tail and all(row[0] != approved for row in reads.tail[1]):
+    # The closing tail cannot see a dismissal on an earlier page, including
+    # deferred approvals that have no accompanying command witnesses.
+    if reads.tail and all(row.review_id != approved for row in reads.tail[1]):
         confirm_witness(approved)
     if retry_actor is not None:
         confirm_retry_identity(closing_read)

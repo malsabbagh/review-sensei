@@ -167,7 +167,9 @@ metadata reads allow a single request with no redirect. Limit each
 metadata response to 16 MiB in the downloader and the receiving pipe.
 Require successful exit before JSON decoding. Compare the complete
 publication marker by digest during review rechecks without storing bodies.
-An unmarked comment cannot establish a rescan publication, even on the first read.
+Compare the live marker with the digest that the signed command derives
+from its delivery receipt. A missing digest or an incorrect marker cannot
+establish a rescan publication, even on the first read.
 Any exhausted allowance stops recovery. Stop if multiple
 native approvals share the latest timestamp. The signed command attests
 only to its own intent. It cannot supply the original job ID as proof.

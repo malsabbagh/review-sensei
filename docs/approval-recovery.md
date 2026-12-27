@@ -868,9 +868,14 @@ holds before review.
   verifier checks the workflow, PR, App check and last review page
   both before and after reading the reviews by ID. Review
   IDs, states, commits, times, authors and publication markers must match.
+  The signed command records a digest of the expected marker from its
+  confirmed delivery receipt. Each command used to order a publication
+  on this revision must match that digest on the first read and throughout
+  verification. A missing digest or a substituted marker stops recovery.
   A new verdict can leave the old approval in place. A dismissal of that
   approval or an earlier change request can leave the last page unchanged,
-  so the verifier checks the reviews used for ordering by ID as well. These
+  so the verifier also checks those reviews by ID. An approval outside the
+  last page gets a second direct read even without a command witness. These
   separate API reads cannot lock GitHub against later changes. The retry
   independently verifies the evidence. Live approval and CI still apply.
   A later App review with a v6 publication marker blocks recovery even

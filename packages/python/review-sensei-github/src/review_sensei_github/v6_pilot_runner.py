@@ -103,6 +103,8 @@ from .v6_recovery_ledger import (
     OwnerMarkerRecord,
     WriterOwnershipProof,
     canonical_sha256,
+    canonical_sha256_bytes,
+    effect_tag,
     extract_v6_record_markers,
     record_to_dict,
     redact_secrets,
@@ -5356,7 +5358,21 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
                 ),
                 event=options.event,
             )
-            if consumer_approval.settled_publication(payload):
+            if (
+                consumer_approval.settled_publication(payload)
+                and isinstance(outcome.recovery_outcome, RecoveryCompleted)
+                and outcome.recovery_outcome.receipt.github_effect_id
+                == payload["github_effect_id"]
+            ):
+                publication_receipt = outcome.recovery_outcome.receipt
+                # Derive the expected trailer from the confirmed receipt,
+                # never from a later live review or command-supplied text.
+                payload["consumer_marker_sha256"] = canonical_sha256_bytes(
+                    effect_tag(
+                        publication_receipt.operation_id,
+                        publication_receipt.payload_sha256,
+                    ).encode()
+                )
                 payload["consumer_command_scope"] = command_scope
                 if (
                     operation.operation == "review"
