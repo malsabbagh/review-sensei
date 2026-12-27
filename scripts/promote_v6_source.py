@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import tomllib
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
@@ -404,10 +405,22 @@ def promote(
         require_lease(old, previous)
         protected_main(selected.source)
         leased_push(root, tag_object, old, child_env)
-        if gate.signed_major(TAG) != (tag_object, selected.source):
-            raise Refused(
-                "bare v6 did not read back as the exact signed promoted object"
-            )
+        observed = gate.signed_major(TAG)
+
+    # Recheck only the exact pre-push pair, after the signer has cleaned up.
+    # Never repeat the write or wait through a competing update.
+    for _ in range(2):
+        if observed != (old, previous):
+            break
+        time.sleep(15)
+        protected_main(selected.source)
+        observed = gate.signed_major(TAG)
+    if observed == (old, previous):
+        raise Refused(
+            "bare v6 still reports the previous signed object after three reads"
+        )
+    if observed != (tag_object, selected.source):
+        raise Refused("bare v6 did not read back as the exact signed promoted object")
     return {
         **asdict(selected),
         "status": "promoted",
