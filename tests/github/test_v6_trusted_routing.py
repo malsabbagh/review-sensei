@@ -254,7 +254,7 @@ class HostedChatRouteTest(unittest.TestCase):
                 self.assertEqual(
                     encoded.endpoint, f"https://{host}/v1/chat/completions"
                 )
-                self.assertIn(wire_cap, json.loads(encoded.body))
+                self.assertEqual(json.loads(encoded.body)[wire_cap], 32768)
                 # Keep the real registry, credential selection and HTTP headers.
                 # Replace only the final send with a socket-free response.
                 reply = {
@@ -378,6 +378,27 @@ class HostedChatRouteTest(unittest.TestCase):
             self.resolve(first)
         self.assertEqual(conflict.exception.diagnostic, "llm_route_conflict")
         self.assertEqual(self.environment.lookups, [])
+
+    def test_host_preview_and_workflow_reject_unsupported_gateway_keys_before_lookup(
+        self,
+    ):
+        for key in ("GATEWAY_KEY", "OPENAI_API_KEY", "OLLAMA_API_KEY"):
+            self.environment.lookups.clear()
+            config = parse_configuration_text(
+                _GATEWAY.replace("OPENAI_COMPATIBLE_API_KEY", key)
+            )
+            with self.subTest(key=key):
+                with self.assertRaises(ReviewInputError) as preview:
+                    plan_hosted_execution(config, environ=self.environment)
+                with self.assertRaises(ReviewInputError) as workflow:
+                    bind_routes(config, stages=(), environ=_planning_environment())
+                self.assertEqual(
+                    preview.exception.diagnostic, "v6_undeclared_provider_credential"
+                )
+                self.assertEqual(
+                    workflow.exception.diagnostic, preview.exception.diagnostic
+                )
+                self.assertEqual(self.environment.lookups, [])
 
     def test_missing_gateway_key_never_falls_back_to_first_party(self):
         del self.environment["OPENAI_COMPATIBLE_API_KEY"]

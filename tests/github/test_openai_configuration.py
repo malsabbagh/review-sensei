@@ -107,7 +107,7 @@ class OpenAIConfigurationTests(IsolatedWorkingDirectoryMixin, unittest.TestCase)
     def write_config(self, text=None):
         Path(".reviewsensei.yml").write_text(text or configuration(), encoding="utf-8")
 
-    def assert_wire(self, endpoint, model="configured-model"):
+    def assert_wire(self, endpoint, model="configured-model", *, output_tokens=32768):
         self.assertTrue(self.requests)
         for request, timeout, context in self.requests:
             payload = json.loads(request.data)
@@ -125,7 +125,7 @@ class OpenAIConfigurationTests(IsolatedWorkingDirectoryMixin, unittest.TestCase)
                 if endpoint == "https://api.openai.com/v1"
                 else "max_tokens"
             )
-            self.assertGreater(payload[token_cap], 0)
+            self.assertEqual(payload[token_cap], output_tokens)
             self.assertEqual(payload["response_format"], {"type": "json_object"})
             self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
             self.assertTrue(context.check_hostname)
@@ -272,7 +272,7 @@ class OpenAIConfigurationTests(IsolatedWorkingDirectoryMixin, unittest.TestCase)
             ["--profile", "fast-triage", "--model", "gpt-4o-mini"]
         )
         self.assertEqual(status, 0, error)
-        self.assert_wire("https://api.openai.com/v1", "gpt-4o-mini")
+        self.assert_wire("https://api.openai.com/v1", "gpt-4o-mini", output_tokens=2048)
         self.assertFalse(self.adapters[0].allow_custom_endpoint)
         self.requests.clear()
         for options in (["--base-url", GATEWAY], ["--allow-custom-endpoint"]):
@@ -343,6 +343,16 @@ class OpenAIConfigurationTests(IsolatedWorkingDirectoryMixin, unittest.TestCase)
         self.assertEqual(status, 2)
         self.assertIn("did not contain review text", error)
         self.assertTrue(self.requests)
+
+    def test_host_plan_rejects_a_local_only_gateway_reference(self):
+        self.write_config(configuration(credential="GATEWAY_KEY"))
+        self.environment = {"GATEWAY_KEY": KEY}
+        status, output, error = self.invoke(["host-plan", "--json"])
+        self.assertEqual(status, 2, error)
+        self.assertFalse(output)
+        self.assertNotIn("GATEWAY_KEY", error)
+        self.assertEqual(self.requests, [])
+        self.assertEqual(self.adapters, [])
 
     def test_read_only_commands_report_permission_and_validate_same_endpoint(self):
         self.write_config(configuration(credential="OPENAI_COMPATIBLE_API_KEY"))

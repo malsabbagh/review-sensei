@@ -34,7 +34,7 @@ from ..llm_routing import LLMRouteError
 from ..models import ProviderRequest, ProviderResponse
 from ..request_packing import EncodedRequest, consume_transport, primary_adapter
 from ..stage_limits import (
-    COMPATIBILITY_OUTPUT_TOKENS,
+    GENERATION_POLICY,
     StageLimits,
     output_limit,
     valid_tokens,
@@ -182,7 +182,7 @@ class OpenAICompatibleProvider:
         model: str,
         api_key: str | None = None,
         timeout_seconds: float = 120,
-        max_output_tokens: int | None = COMPATIBILITY_OUTPUT_TOKENS,
+        max_output_tokens: int | None = GENERATION_POLICY.output_default(name),
         stage_limits: StageLimits = StageLimits(),
         reasoning_effort: str | None = None,
         allow_model_override: bool = True,
@@ -502,7 +502,10 @@ class OpenAICompatibleProvider:
             status = evidence.status or 0
             # A gateway may have forwarded the request and lost the upstream
             # answer. Neither refund output nor send a second request.
-            gateway_uncertain = status in (502, 504)
+            gateway_uncertain = status in (502, 504) or (
+                500 <= status < 600
+                and not supports_first_party_chat_endpoint(self.base_url)
+            )
             rejected = not opened and status >= 300 and not gateway_uncertain
             if gateway_uncertain:
                 evidence.category = "gateway_uncertain"

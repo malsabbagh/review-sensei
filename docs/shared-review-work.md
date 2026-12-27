@@ -71,9 +71,10 @@ stage when possible. Work outside the admission window stays unprocessed.
 
 [Stage allowances](explicit-llm-routing.md#operational-allowances) can tighten
 the review budget. Pack verification candidates using complete prompts,
-candidate IDs, citation hashes and available response bytes. Explicit generation
-allowances also apply to compact output and evidence follow-ups. Compact
-summary length is a separate presentation constraint.
+candidate IDs, citation hashes and available response bytes. Verification
+and evidence follow-ups use the selected route's output allowance. They no
+longer generate a token ceiling from the number of candidates or the size
+of a follow-up. Compact summary length is a separate presentation constraint.
 
 For unified reassessment, `advanced.review_work.assessment_framing_tokens`
 defaults to 256 and `assessment_tokens_per_finding` to 512. Subtract framing

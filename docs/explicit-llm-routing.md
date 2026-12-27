@@ -170,6 +170,11 @@ for first-party Decision on a gateway stops before inference. Keep custom
 callers under operator control. Managed migration and approval recovery that
 require canonical caller bytes cannot attest a customized caller.
 
+`host-plan` and the workflow reject other gateway credential names before
+checking key availability. If a custom gateway returns any HTTP 5xx status,
+the request may already have reached the model. ReviewSensei retains the
+output reservation and does not retry that request automatically.
+
 Both hosted Chat selectors require `finish_reason: stop`, a response model
 that matches the requested identifier exactly, and integer `prompt_tokens`,
 `completion_tokens` and `total_tokens` that add up. Completion usage must fit
@@ -349,10 +354,15 @@ review-sensei config show --explain --max-output-tokens 8192 --max-retries 0
 The other flags are `--context-output-reserve-tokens`, `--timeout-seconds`
 and `--max-calls`. Check `wire_output_tokens`, the source labels, effective
 calls, transport retries, output corrections, deadline and byte allowances.
-An unchanged OpenAI-compatible, Gemini or OpenRouter route retains the
-packaged 2,048-token compatibility allowance. The ordinary Ollama route
-omits the field by default. Explicitly choosing provider defaults can raise
-cost. A strict bounded-completion profile can require a numeric limit.
+Ordinary OpenAI-compatible, Gemini and OpenRouter routes request 32,768
+output tokens by default. The [packaged generation policy](../src/review_sensei/schemas/review-provider-profiles-v1.json)
+lists the affected backends and the value shown by `config show --explain`.
+Ordinary Ollama routes leave the field unset. A larger allowance can increase
+cost and does not establish model capacity. Set `max_output_tokens: 2048`
+explicitly to keep the previous ceiling or use `provider_default` to omit
+the field on a supporting adapter. Explicit integers can exceed 32,768.
+Named profiles keep their declared limits. A route that requires a numeric
+ceiling rejects an omitted limit before transport.
 
 A valid completed review can have zero findings. An incomplete response,
 a length stop or absent text cannot clear pending work. A failed call can

@@ -14,8 +14,6 @@ from .outcomes import DEFAULT_RESOURCE_BUDGET_MAX_PROMPT_BYTES, ResourceBudget
 from .stage_limits import (
     GENERATION_POLICY,
     MAX_EXACT_INTEGER,
-    output_limit,
-    provider_stage_limits,
 )
 from .validation import DEFAULT_REVIEW_LIMITS, ReviewLimits, utf8_size
 
@@ -77,15 +75,6 @@ def provider_output_tokens(provider: object) -> int | None:
     if value is not None:
         _positive(value, MAX_EXACT_INTEGER, "provider output token ceiling")
     return value
-
-
-def operation_output_tokens(provider: object, *, compatibility: int) -> int | None:
-    """Preserve legacy spending only when no allowance was explicitly selected."""
-    limits = provider_stage_limits(provider)
-    cap = provider_output_tokens(provider)
-    if limits.explicit("max_output_tokens") or (cap is not None and not limits.sources):
-        return cap
-    return output_limit(cap, compatibility)
 
 
 @dataclass(frozen=True)

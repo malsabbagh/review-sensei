@@ -21,7 +21,7 @@ from tests.support.provider_common_flow_contract import assert_transport_admissi
 
 
 class ReserveTransportTests(unittest.TestCase):
-    def _run(self, statuses, *, reserve, retry_after=0):
+    def _run(self, statuses, *, reserve, retry_after=0, gateway=False):
         harness = pilot.PrimaryCallBudgetTests()
         config, _, decision = harness._prepare([0], cap=1)
         context = config.fresh_analysis_context_loader()
@@ -58,7 +58,13 @@ class ReserveTransportTests(unittest.TestCase):
             )
 
         provider = OpenAICompatibleProvider(
-            model="gpt-4o-mini", api_key="fixture", opener=open_fixture
+            model="gpt-4o-mini",
+            api_key="fixture",
+            opener=open_fixture,
+            base_url="https://gateway.example.invalid/v1"
+            if gateway
+            else "https://api.openai.com/v1",
+            allow_custom_endpoint=gateway,
         )
         context.service.provider = provider
         context = replace(
@@ -112,6 +118,18 @@ class ReserveTransportTests(unittest.TestCase):
                 self.assertEqual(result.status, "hold")
                 self.assertGreater(usage.output_reserved, 0)
                 self.assertEqual(usage.transport_retries, 0)
+
+    def test_custom_gateway_5xx_never_retries_an_uncertain_generation(self):
+        for status in (500, 501, 502, 503, 504, 599):
+            with self.subTest(status=status):
+                result, usage = self._run([status], reserve=1, gateway=True)
+                self.assertEqual(result.status, "hold")
+                self.assertGreater(usage.output_reserved, 0)
+                self.assertEqual(usage.transport_retries, 0)
+        result, usage = self._run([429, 200], reserve=1, gateway=True)
+        self.assertEqual(result.status, "completed", result.diagnostic)
+        self.assertEqual(usage.transport_retries, 1)
+        self.assertEqual(usage.output_reserved, 0)
 
     def test_call_limit_retry_limit_and_deadline_are_independent(self):
         for statuses, reserve, delay, reason, retries in (

@@ -28,6 +28,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .configuration import (
+    BACKEND_DEFAULTS,
     ConfigurationError,
     ProductConfiguration,
     Provenance,
@@ -38,10 +39,12 @@ from .configuration import (
 )
 from .decision_configuration import REMOTE_DECISION_ROUTES, DecisionConfiguration
 from .providers.openai_compatible import (
-    OPENAI_CHAT_BACKENDS,
+    ALLOWLISTED_OPENAI_HOSTNAME,
     supports_first_party_chat_endpoint,
+    validate_openai_compatible_endpoint,
 )
 
+HOSTED_GATEWAY_KEY = "OPENAI_COMPATIBLE_API_KEY"
 RUNNER_KINDS = ("hosted", "local")
 _OUTPUT_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
 
@@ -201,23 +204,29 @@ def resolve_hosted_execution(
             credential_env=resolved.credential_env,
         )
     key = resolved.credential_env if resolved.credential_required else None
-    if resolved.backend in OPENAI_CHAT_BACKENDS:
-        # A host-plan preview must never probe a first-party key for a gateway.
-        first_party = supports_first_party_chat_endpoint(resolved.base_url)
-        if (first_party and key != "OPENAI_API_KEY") or (
-            not first_party
-            and key
-            in {
-                "OPENAI_API_KEY",
-                "OLLAMA_API_KEY",
-                "OPENROUTER_API_KEY",
-                "GEMINI_API_KEY",
-            }
+    # Preview and workflow execution must agree before either probes a key.
+    expected_key = BACKEND_DEFAULTS[resolved.backend].credential_env
+    if (
+        resolved.backend == "openai-compatible"
+        and not supports_first_party_chat_endpoint(resolved.base_url)
+    ):
+        host = validate_openai_compatible_endpoint(
+            resolved.base_url, allow_custom_endpoint=resolved.allow_custom_endpoint
+        )
+        if (
+            not resolved.allow_custom_endpoint
+            or host.rstrip(".") == ALLOWLISTED_OPENAI_HOSTNAME
         ):
             raise ConfigurationError(
-                "Hosted Chat credentials must belong to the selected endpoint",
-                diagnostic="v6_undeclared_provider_credential",
+                "Hosted gateways require a distinct, explicitly trusted HTTPS endpoint",
+                diagnostic="v6_invalid_provider_endpoint",
             )
+        expected_key = HOSTED_GATEWAY_KEY
+    if resolved.credential_required and key != expected_key:
+        raise ConfigurationError(
+            "Hosted credentials must match the selected endpoint's declared key",
+            diagnostic="v6_undeclared_provider_credential",
+        )
     configuration.validate_role_credentials(resolved.base_url, key)
     plan = _plan_from(resolved, policy, source=configuration.source)
     return replace(plan, decision=decision), resolved

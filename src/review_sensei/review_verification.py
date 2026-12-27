@@ -8,7 +8,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
-from .budgets import operation_output_tokens
+from .budgets import provider_output_tokens
 from .decision_diagnostics import DecisionReason, DecisionUnavailable
 from .decision_provider import canonical, digest
 from .errors import (
@@ -27,11 +27,7 @@ from .request_packing import (
     verify_primary,
 )
 from .review_decision_contract import strict_json
-from .stage_limits import (
-    COMPATIBILITY_OUTPUT_TOKENS,
-    GENERATION_POLICY,
-    provider_stage_limits,
-)
+from .stage_limits import provider_stage_limits
 
 if TYPE_CHECKING:
     from .decision_execution import DecisionExecution
@@ -40,10 +36,6 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 _MAX_EVIDENCE_HASHES = 8
-# Only for operators who have not chosen a generation policy. These historical
-# amounts never limit an explicit allowance or stand in for context capacity.
-_LEGACY_VERIFICATION_FLOOR = GENERATION_POLICY.compatibility_verification_floor
-_LEGACY_PER_CANDIDATE = GENERATION_POLICY.compatibility_verification_per_candidate
 _RECORDS = Sequence[dict] | Mapping[str, dict]
 _VALIDATION_REASONS = frozenset(
     {
@@ -270,7 +262,7 @@ def plan_verification_batches(
         max_response_bytes=min(
             limits.max_provider_response_bytes, max(1, work.remaining_response_bytes())
         ),
-        max_output_tokens=None,
+        max_output_tokens=provider_output_tokens(provider),
         limits=limits,
     )
 
@@ -294,17 +286,10 @@ def plan_verification_batches(
             template.max_response_bytes, work.remaining_response_bytes()
         ):
             return None, DecisionReason.BUDGET
-        batch_tokens = operation_output_tokens(
-            provider,
-            compatibility=min(
-                COMPATIBILITY_OUTPUT_TOKENS,
-                max(_LEGACY_VERIFICATION_FLOOR, len(group) * _LEGACY_PER_CANDIDATE),
-            ),
-        )
         return _measure(
             group,
             context,
-            replace(template, max_output_tokens=batch_tokens),
+            template,
             provider,
             work,
             require_wire,
