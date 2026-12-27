@@ -157,7 +157,9 @@ class GeminiAdapterTests(unittest.TestCase):
 
     def test_pure_gemini_encoding_matches_real_post_bytes_for_both_routes(self):
         prompt = 'review café 🐇\n+text = "a\\b"'
-        provider = GeminiProvider(api_key="synthetic-key", max_output_tokens=100)
+        provider = GeminiProvider(
+            model="gemini-3.8-flash", api_key="synthetic-key", max_output_tokens=100
+        )
         primary_request = ProviderRequest(
             prompt, timeout_seconds=2, max_output_tokens=19
         )
@@ -305,6 +307,7 @@ class GeminiAdapterTests(unittest.TestCase):
                 ):
                     default_registry().create(
                         ProviderSettings(
+                            model="gemini-3.8-flash",
                             name="gemini",
                             base_url=base,
                             api_key="synthetic",
@@ -317,12 +320,14 @@ class GeminiAdapterTests(unittest.TestCase):
             {"api_key": "bad\nheader"},
         ):
             with self.subTest(kwargs=kwargs), self.assertRaises(ReviewInputError):
-                GeminiProvider(**{"api_key": "synthetic", **kwargs})
+                GeminiProvider(
+                    **{"api_key": "synthetic", "model": "gemini-3.8-flash", **kwargs}
+                )
 
     def test_hosted_plan_refuses_gemini_for_either_role(self):
         for config in (
-            "schema: 1\ninference:\n  backend: gemini\n",
-            "schema: 1\ndecision:\n  provider: gemini\n  enabled: true\n  allow_remote: true\n  model: gemini-decision-1\n  api_key_env: DECISION_GEMINI_KEY\n",
+            "schema: 1\ninference:\n  backend: gemini\n  model: gemini-3.8-flash\n",
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ndecision:\n  provider: gemini\n  enabled: true\n  allow_remote: true\n  model: gemini-decision-1\n  api_key_env: DECISION_GEMINI_KEY\n",
         ):
             with (
                 self.subTest(config=config),
@@ -332,14 +337,17 @@ class GeminiAdapterTests(unittest.TestCase):
 
     def test_canonical_file_cannot_move_the_review_destination(self):
         cfg = parse_configuration_text(
-            "schema: 1\ninference:\n  backend: gemini\nadvanced:\n  endpoint:\n    allow_custom_endpoint: true\n    base_url: https://example.invalid/v1beta\n"
+            "schema: 1\ninference:\n  backend: gemini\n  model: gemini-3.8-flash\nadvanced:\n  endpoint:\n    allow_custom_endpoint: true\n    base_url: https://example.invalid/v1beta\n"
         )
         with self.assertRaisesRegex(ReviewInputError, "fixed HTTPS endpoint"):
             resolve_inference(cfg, environ={})
 
     def test_review_reads_visible_text_only_and_honors_per_call_limits(self):
         provider = GeminiProvider(
-            api_key="synthetic", timeout_seconds=9, max_output_tokens=100
+            model="gemini-3.8-flash",
+            api_key="synthetic",
+            timeout_seconds=9,
+            max_output_tokens=100,
         )
         value = {
             "candidates": [

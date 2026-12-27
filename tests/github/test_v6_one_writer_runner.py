@@ -5494,7 +5494,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             pdir = Path(tmpdir)
             (pdir / ".reviewsensei.yml").write_text(
-                "schema: 1\ngithub:\n  writes: false\n  automatic_reviews: true\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: false\n  automatic_reviews: true\n",
                 encoding="utf-8",
             )
             out_writes_off = runner.run(
@@ -5513,7 +5513,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             self.assertEqual(coord_calls, [])
 
             (pdir / ".reviewsensei.yml").write_text(
-                "schema: 1\ngithub:\n  writes: true\n  automatic_reviews: false\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n  automatic_reviews: false\n",
                 encoding="utf-8",
             )
             out_auto_off = runner.run(
@@ -5536,7 +5536,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
 
             # operation_entry: disabled skips even when writes=false & analyze_fresh_pr=True
             (pdir / ".reviewsensei.yml").write_text(
-                "schema: 1\ngithub:\n  operation_entry: disabled\n  writes: false\n  automatic_reviews: true\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  operation_entry: disabled\n  writes: false\n  automatic_reviews: true\n",
                 encoding="utf-8",
             )
             out_entry_off = runner.run(
@@ -5560,7 +5560,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
 
             # mentions: false skips reply operations, not explicit issue_comment rescans.
             (pdir / ".reviewsensei.yml").write_text(
-                "schema: 1\ngithub:\n  writes: true\n  mentions: false\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n  mentions: false\n",
                 encoding="utf-8",
             )
             out_reply_off = runner.run(
@@ -6021,7 +6021,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             policy_dir = Path(tmpdir)
             (policy_dir / ".reviewsensei.yml").write_text(
-                "schema: 1\ngithub:\n  writes: true\n  reviews: auto-approve\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n  reviews: auto-approve\n",
                 encoding="utf-8",
             )
             outcome = runner.run(
@@ -6087,7 +6087,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             policy_dir = Path(tmpdir)
             (policy_dir / ".reviewsensei.yml").write_text(
-                "schema: 1\ngithub:\n  writes: true\n", encoding="utf-8"
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n",
+                encoding="utf-8",
             )
             with (
                 mock.patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_test_token"}),

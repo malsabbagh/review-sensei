@@ -22,49 +22,44 @@ decision:
 
 
 class RoleRoutingTests(unittest.TestCase):
-    def test_profile_defaults_stay_independent_for_every_backend(self):
-        for profile, review_model, decision_model in (
-            ("local-ollama", "qwen3.5:4b", "qwen3.5:4b"),
-            ("cloud-ollama", "deepseek-v4.1-flash:cloud", "clef"),
-            ("openrouter", "deepseek/deepseek-v4.1-flash", None),
-            ("openai-compatible", "gpt-4o-mini", None),
-            ("gemini", "gemini-3.8-flash", None),
+    def test_named_profile_requires_an_explicit_model_for_every_backend(self):
+        for profile, review_model in (
+            ("local-ollama", "qwen3.5:4b"),
+            ("cloud-ollama", "deepseek-v4.1-flash:cloud"),
+            ("openrouter", "deepseek/deepseek-v4.1-flash"),
+            ("openai-compatible", "gpt-4o-mini"),
+            ("gemini", "gemini-3.8-flash"),
         ):
             with self.subTest(profile=profile):
                 text = f"schema: 1\nrouting:\n  default_profile: {profile}\n"
                 cfg = parse_configuration_text(text)
-                resolved = resolve_inference(cfg, environ={})
-                self.assertEqual(
-                    (resolved.backend, resolved.model), (profile, review_model)
+                with self.assertRaises(ReviewInputError) as error:
+                    resolve_inference(cfg, environ={})
+                self.assertEqual(error.exception.diagnostic, "llm_route_unconfigured")
+                parsed = parse_configuration_text(
+                    text + f"  review:\n    model: {review_model}\n"
                 )
-                self.assertFalse(cfg.decision.enabled)
-                text += "decision:\n  enabled: true\n  allow_remote: true\n"
-                if decision_model is None:
-                    with self.assertRaisesRegex(
-                        ReviewInputError, "routing.decision.model"
-                    ):
-                        parse_configuration_text(text)
-                else:
-                    self.assertEqual(
-                        parse_configuration_text(text).decision.model, decision_model
+                self.assertEqual(
+                    resolve_inference(parsed, environ={}).model, review_model
+                )
+                self.assertFalse(parsed.decision.enabled)
+                with self.assertRaisesRegex(ReviewInputError, "routing.decision.model"):
+                    parse_configuration_text(
+                        text + "decision:\n  enabled: true\n  allow_remote: true\n"
                     )
 
-    def test_derived_decision_values_point_to_the_selector_without_becoming_explicit(
-        self,
-    ):
+    def test_derived_decision_credential_keeps_the_selector_provenance(self):
         for route, line in (
             ("  default_profile: cloud-ollama", 3),
             ("  decision:\n    profile: cloud-ollama", 4),
         ):
             with self.subTest(route=route):
                 cfg = parse_configuration_text(
-                    f"schema: 1\nrouting:\n{route}\ndecision:\n  enabled: true\n  allow_remote: true\n"
+                    f"schema: 1\nrouting:\n{route}\ndecision:\n  enabled: true\n  allow_remote: true\n  model: selected\n"
                 )
-                for path in ("decision.model", "decision.api_key_env"):
-                    self.assertFalse(cfg.is_declared(path))
-                    self.assertEqual(cfg.line_of(path), line)
-        local = parse_configuration_text(SHARED.replace("cloud-ollama", "local-ollama"))
-        self.assertIsNone(local.line_of("decision.api_key_env"))
+                self.assertFalse(cfg.is_declared("decision.api_key_env"))
+                self.assertEqual(cfg.line_of("decision.api_key_env"), line)
+                self.assertTrue(cfg.is_declared("decision.model"))
         explicit = parse_configuration_text(
             SHARED + "  model: chosen\n  api_key_env: KEY\n"
         )
@@ -117,7 +112,8 @@ class RoleRoutingTests(unittest.TestCase):
             )
 
     def test_review_model_override_cannot_supply_the_local_decision_model(self):
-        cfg = parse_configuration_text("""schema: 1
+        with self.assertRaisesRegex(ReviewInputError, "routing.decision.model"):
+            parse_configuration_text("""schema: 1
 routing:
   default_profile: local-ollama
   review:
@@ -125,8 +121,6 @@ routing:
 decision:
   enabled: true
 """)
-        self.assertEqual(resolve_inference(cfg, environ={}).model, "selected-review")
-        self.assertEqual(cfg.decision.model, "qwen3.5:4b")
 
     def test_null_legacy_selectors_are_omitted_and_explicit_values_win(self):
         for absent in ("", "null"):
@@ -136,6 +130,8 @@ routing:
   default_profile: cloud-ollama
   review:
     model: selected:cloud
+  decision:
+    model: clef
 inference:
   backend: {absent}
   model: {absent}
@@ -156,7 +152,7 @@ decision:
                 self.assertEqual(cfg.line_of("inference.backend"), 3)
         cfg = parse_configuration_text(
             SHARED
-            + "  provider: ollama\n  model: custom\ninference:\n  backend: local-ollama\n"
+            + "  provider: ollama\n  model: custom\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\n"
         )
         self.assertEqual(resolve_inference(cfg, environ={}).backend, "local-ollama")
         self.assertEqual(
@@ -242,12 +238,14 @@ routing:
 {route}
 inference:
   backend: openai-compatible
+  model: gpt-4o-mini
 advanced:
   endpoint:
     base_url: https://gateway.example.test/v1
     allow_custom_endpoint: true
 decision:
   enabled: true
+  model: qwen3.5:4b
 """)
                 r = resolve_inference(cfg, environ={})
                 self.assertEqual(r.base_url, "https://gateway.example.test/v1")
@@ -261,6 +259,7 @@ routing:
     profile: cloud-ollama
 inference:
   backend: openai-compatible
+  model: gpt-4o-mini
 advanced:
   endpoint:
     base_url: https://gateway.example.test/v1
@@ -270,15 +269,19 @@ decision:
   enabled: true
   allow_remote: true
   api_key_env: FIXTURE_KEY
+  model: clef
 """)
         with self.assertRaisesRegex(ReviewInputError, "different role origins"):
             resolve_inference(cfg, environ={})
 
     def test_one_provider_has_distinct_role_models_and_equal_legacy_identity(self):
-        config = parse_configuration_text(SHARED)
+        config = parse_configuration_text(
+            SHARED + "  model: clef\ninference:\n  model: deepseek-v4.1-flash:cloud\n"
+        )
         legacy = parse_configuration_text("""schema: 1
 inference:
   backend: cloud-ollama
+  model: deepseek-v4.1-flash:cloud
 decision:
   enabled: true
   provider: cloud-ollama
@@ -311,7 +314,7 @@ decision:
     def test_enabled_decision_on_loopback_needs_no_cloud_credential(self):
         config = parse_configuration_text(
             SHARED.replace("cloud-ollama", "local-ollama").replace(
-                "  allow_remote: true\n", ""
+                "  allow_remote: true\n", "  model: qwen3.5:4b\n"
             )
         )
         self.assertEqual(
@@ -343,6 +346,7 @@ decision:
                 "decision:\n",
                 "  decision:\n    profile: openrouter\n    model: typesafe/jev-1.13\ndecision:\n  upstream_provider: typesafe\n",
             )
+            + "inference:\n  model: deepseek-v4.1-flash:cloud\n"
         )
         r = resolve_inference(c, environ={})
         self.assertEqual(
@@ -354,7 +358,9 @@ decision:
         )
         with self.assertRaisesRegex(ReviewInputError, "same provider's HTTPS origin"):
             plan_hosted_execution(c, environ={})
-        other = parse_configuration_text(SHARED)
+        other = parse_configuration_text(
+            SHARED + "  model: clef\ninference:\n  model: deepseek-v4.1-flash:cloud\n"
+        )
         self.assertNotEqual(c.decision.digest(), other.decision.digest())
 
     def test_independent_roles_read_only_their_credential_name(self):
@@ -370,7 +376,7 @@ decision:
                 self.reads = []
 
             def __getitem__(self, name):
-                if name not in {"REVIEWSENSEI_PROVIDER", "REVIEWSENSEI_MODEL"}:
+                if name.endswith("_KEY"):
                     self.reads.append(name)
                     if name != self.allowed:
                         raise AssertionError("another role's credential was accessed")
@@ -387,17 +393,20 @@ decision:
                 "decision:\n",
                 "  decision:\n    profile: openrouter\n    model: typesafe/jev-1.13\ndecision:\n  upstream_provider: typesafe\n",
             )
+            + "inference:\n  model: deepseek-v4.1-flash:cloud\n"
         )
         routes = [(independent, "OLLAMA_API_KEY", "OPENROUTER_API_KEY")]
-        for profile, review_key in (
-            ("openrouter", "OPENROUTER_API_KEY"),
-            ("openai-compatible", "OPENAI_API_KEY"),
-            ("gemini", "GEMINI_API_KEY"),
+        for profile, model, review_key in (
+            ("openrouter", "deepseek/deepseek-v4.1-flash", "OPENROUTER_API_KEY"),
+            ("openai-compatible", "gpt-4o-mini", "OPENAI_API_KEY"),
+            ("gemini", "gemini-3.8-flash", "GEMINI_API_KEY"),
         ):
             cfg = parse_configuration_text(
                 SHARED.replace(
-                    "decision:\n", f"  review:\n    profile: {profile}\ndecision:\n"
+                    "decision:\n",
+                    f"  review:\n    profile: {profile}\n    model: {model}\ndecision:\n",
                 )
+                + "  model: clef\n"
             )
             routes.append((cfg, review_key, "OLLAMA_API_KEY"))
         for cfg, review_key, decision_key in routes:
@@ -421,6 +430,7 @@ decision:
                 "decision:\n",
                 "  review:\n    profile: openai-compatible\n    model: review-model\ndecision:\n",
             )
+            + "  model: clef\n"
         )
         r = resolve_inference(config, environ={})
         self.assertEqual(
@@ -435,6 +445,7 @@ decision:
                 "decision:\n",
                 "  decision:\n    profile: openrouter\n    model: typesafe/jev-1.13\ndecision:\n  upstream_provider: typesafe\n  api_key_env: OLLAMA_API_KEY\n",
             )
+            + "inference:\n  model: deepseek-v4.1-flash:cloud\n"
         )
         with self.assertRaisesRegex(
             ReviewInputError, "Decision credential.*origin https://ollama.com"
@@ -447,7 +458,7 @@ decision:
                 "decision:\n",
                 "  review:\n    profile: openai-compatible\n    model: chosen-review\ndecision:\n",
             )
-            + "advanced:\n  endpoint:\n    base_url: https://example.test/v1\n    allow_custom_endpoint: true\n"
+            + "  model: clef\nadvanced:\n  endpoint:\n    base_url: https://example.test/v1\n    allow_custom_endpoint: true\n"
         )
         with self.assertRaisesRegex(
             ReviewInputError, "Review credential.*origin https://api.openai.com"

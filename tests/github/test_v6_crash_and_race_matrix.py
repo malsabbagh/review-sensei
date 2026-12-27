@@ -1893,7 +1893,7 @@ class V6OriginalRunThrottleRecoveryTests(_Wave2BHarness):
         self.waits: list[float] = []
         self.calls: list[tuple[str, float]] = []
         (self.tmp / ".reviewsensei.yml").write_text(
-            "schema: 1\ngithub:\n  writes: true\n  reviews: auto-approve\n  artifacts: none\n",
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n  reviews: auto-approve\n  artifacts: none\n",
             encoding="utf-8",
             newline="\n",
         )

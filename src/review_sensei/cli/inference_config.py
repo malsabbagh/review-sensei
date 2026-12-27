@@ -44,7 +44,10 @@ from ..provider_config import (
     validate_profile_provider_match,
 )
 from ..providers import ProviderSettings
-from ..providers.openai_compatible import is_allowlisted_openai_compatible_endpoint
+from ..providers.openai_compatible import (
+    is_allowlisted_openai_compatible_endpoint,
+    supports_first_party_chat_endpoint,
+)
 from ..providers.openrouter import (
     OpenRouterRoutingPolicy,
     is_allowlisted_openrouter_endpoint,
@@ -269,15 +272,18 @@ def _require_allowlisted_openrouter_configuration(args: argparse.Namespace) -> N
 
 
 def _require_allowlisted_openai_endpoint(args: argparse.Namespace) -> None:
-    """Reject non-allowlisted OpenAI endpoints at the CLI boundary."""
+    """Reject unsupported OpenAI Chat routes at the CLI boundary."""
 
     provider = str(getattr(args, "provider", "")).strip().lower()
     if provider != "openai-compatible":
         return
-    if bool(getattr(args, "allow_custom_endpoint", False)):
-        return
     base_url = str(getattr(args, "base_url", "") or "")
-    if not is_allowlisted_openai_compatible_endpoint(base_url):
+    first_party = is_allowlisted_openai_compatible_endpoint(base_url)
+    if first_party and not supports_first_party_chat_endpoint(base_url):
+        raise LLMRouteError(
+            "llm_route_incompatible", "first-party profile must use Chat Completions"
+        )
+    if not first_party and not bool(getattr(args, "allow_custom_endpoint", False)):
         raise ReviewInputError(
             "openai-compatible endpoint is not allowlisted; pass "
             "--allow-custom-endpoint only for an explicitly trusted service"

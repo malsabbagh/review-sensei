@@ -330,7 +330,7 @@ class _Wave2BHarness(unittest.TestCase):
             )
         )
         (self.tmp / ".reviewsensei.yml").write_text(
-            "schema: 1\ngithub:\n  writes: true\n  reviews: auto-approve\n",
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n  reviews: auto-approve\n",
             encoding="utf-8",
         )
 
@@ -1627,8 +1627,9 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self._seed_review_envelope_and_thread(comments=())
         config_path = self.tmp / ".reviewsensei.yml"
         config_path.write_text(
-            config_path.read_text(encoding="utf-8")
-            + "inference:\n  model: fixture-model\n",
+            config_path.read_text(encoding="utf-8").replace(
+                "model: qwen3.5:4b", "model: fixture-model", 1
+            ),
             encoding="utf-8",
         )
         self._verify_changed_inputs()
@@ -2820,6 +2821,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                 effect_endpoint_id="command",
                 run_id=5002,
                 workflow_operation=op_unauth_assoc,
+                policy_root=self.tmp,
                 expected_app_id=APP_ID,
             ),
             coordinator=fresh_coord,

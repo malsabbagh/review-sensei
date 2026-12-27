@@ -49,13 +49,13 @@ def configuration(text, source=".reviewsensei.yml"):
 
 class HostedPlanResolutionTests(unittest.TestCase):
     def test_complete_inventory_requires_explicit_reader_first_activation(self):
-        legacy = plan_hosted_execution(configuration("schema: 1\n"), environ={})
+        legacy = plan_hosted_execution(configuration(LOCAL), environ={})
         self.assertEqual(
             dict(hosted_plan_outputs(legacy))["publication_inventory"], "legacy"
         )
         complete = plan_hosted_execution(
             configuration(
-                "schema: 1\ngithub:\n  publication_inventory: complete\n"
+                LOCAL + "github:\n  publication_inventory: complete\n"
                 "  operation_entry: disabled\n"
             ),
             environ={},
@@ -73,14 +73,10 @@ class HostedPlanResolutionTests(unittest.TestCase):
                     "schema: 1\ngithub:\n  publication_inventory: " + value + "\n"
                 )
 
-    def test_packaged_defaults_select_the_local_runner(self):
-        plan = plan_hosted_execution(configuration("schema: 1\n"), environ={})
-        self.assertEqual(plan.backend, "local-ollama")
-        self.assertEqual(plan.model, "qwen3.5:4b")
-        self.assertEqual(plan.runner_kind, "local")
-        self.assertEqual(plan.credential_env, "OLLAMA_API_KEY")
-        self.assertFalse(plan.credential_required)
-        self.assertEqual(plan.source_of("backend").source, "packaged default")
+    def test_no_packaged_model_or_provider_is_selected(self):
+        with self.assertRaises(ConfigurationError) as error:
+            plan_hosted_execution(configuration("schema: 1\n"), environ={})
+        self.assertEqual(error.exception.diagnostic, "llm_route_unconfigured")
 
     def test_declared_configuration_selects_the_hosted_runner_and_policy(self):
         plan = plan_hosted_execution(configuration(ACTIVATED), environ={})
@@ -150,10 +146,8 @@ class HostedPlanResolutionTests(unittest.TestCase):
                 configuration(LOCAL),
                 environ={"REVIEWSENSEI_PROVIDER": "openrouter"},
             )
-        message = str(caught.exception)
-        self.assertIn("inference.model", message)
-        self.assertIn("not valid for backend 'openrouter'", message)
-        self.assertIn(".reviewsensei.yml", message)
+        self.assertEqual(caught.exception.diagnostic, "llm_route_incompatible")
+        self.assertIn("compatible explicit model", str(caught.exception))
 
     def test_openrouter_slug_is_never_reinterpreted_as_an_ollama_model(self):
         document = (
@@ -165,9 +159,8 @@ class HostedPlanResolutionTests(unittest.TestCase):
                 configuration(document),
                 environ={"REVIEWSENSEI_PROVIDER": "cloud-ollama"},
             )
-        message = str(caught.exception)
-        self.assertIn("inference.model", message)
-        self.assertIn("cloud-ollama", message)
+        self.assertEqual(caught.exception.diagnostic, "llm_route_incompatible")
+        self.assertIn("compatible explicit model", str(caught.exception))
 
     def test_retired_provider_chains_are_rejected_with_a_remedy(self):
         remedies = {
@@ -359,7 +352,7 @@ class HostedPlanCliTests(unittest.TestCase):
                 environ={"REVIEWSENSEI_PROVIDER": "openrouter"},
             )
         self.assertEqual(status, 2)
-        self.assertIn("inference.model", stderr)
+        self.assertIn("llm_route_incompatible", stderr)
 
     def test_host_plan_reports_a_missing_configuration_file(self):
         status, _, stderr = self._run(
@@ -369,16 +362,16 @@ class HostedPlanCliTests(unittest.TestCase):
         self.assertEqual(status, 2)
         self.assertIn("configuration file not found", stderr)
 
-    def test_host_plan_defaults_to_packaged_defaults_without_a_file(self):
+    def test_host_plan_without_file_requires_explicit_route(self):
         with tempfile.TemporaryDirectory() as tmp:
             previous = Path.cwd()
             os.chdir(tmp)
             try:
-                plan = load_and_plan_hosted(None, environ={})
+                with self.assertRaises(ConfigurationError) as error:
+                    load_and_plan_hosted(None, environ={})
             finally:
                 os.chdir(previous)
-        self.assertEqual(plan.source, None)
-        self.assertEqual(plan.backend, "local-ollama")
+        self.assertEqual(error.exception.diagnostic, "llm_route_unconfigured")
 
 
 if __name__ == "__main__":

@@ -249,7 +249,7 @@ class OpenRouterProviderTests(unittest.TestCase):
             {"OPENROUTER_UPSTREAM_PROVIDER": "anthropic"},
             clear=True,
         ):
-            with self.assertRaisesRegex(ProviderError, "requires a model"):
+            with self.assertRaisesRegex(ProviderError, "configure an explicit model"):
                 default_registry().create(
                     ProviderSettings(
                         name="openrouter",
