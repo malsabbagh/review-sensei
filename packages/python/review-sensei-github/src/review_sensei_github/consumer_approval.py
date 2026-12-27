@@ -12,6 +12,7 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
+from urllib.parse import urlencode
 
 REPO = "malsabbagh/review-sensei"
 REPO_ID = 1336322077
@@ -467,6 +468,31 @@ def read_job_outcome(repository, job):
                 process.kill()
 
 
+def rescan_boundary(job, step, end):
+    """Match the next executed step using the authenticated job inventory."""
+    following = job["steps"][job["steps"].index(step) + 1 :]
+    after = next((s for s in following if s["conclusion"] != "skipped"), None)
+    if not (
+        after
+        and after.get("status") == "completed"
+        and after["conclusion"] == "success"
+        and isinstance(after.get("started_at"), str)
+        and timestamp(after["started_at"]).replace(microsecond=0) == end
+    ):
+        return None
+    if after["name"] in (
+        "Retain canary package receipt",
+        "Upload diagnostics artifact",
+    ):
+        return re.compile(rb"##\[group\]Run actions/upload-artifact@[0-9a-f]{40}")
+    if after["name"] in (
+        "Post Set up Python",
+        "Post Check out the same trusted policy as the planner",
+    ):
+        return re.compile(rb"Post job cleanup\.")
+    return None
+
+
 def terminal_outcome(lines, job):
     # Only a verified successful review step can omit GitHub's exit-1 marker.
     success = job.get("conclusion") == "success"
@@ -475,17 +501,16 @@ def terminal_outcome(lines, job):
     step = reviews[0]
     start = timestamp(step["started_at"]).replace(microsecond=0)
     end = timestamp(step["completed_at"]).replace(microsecond=0)
+    boundary = rescan_boundary(job, step, end) if success else None
     raw = None
     ready = verified = None
     records = exits = 0
     for line in lines.splitlines() if isinstance(lines, bytes) else lines:
         match = STAMP.fullmatch(line)
-        if (
-            not match
-            or not start
-            <= timestamp(match[1].decode("ascii")).replace(microsecond=0)
-            <= end
-        ):
+        if not match:
+            continue
+        at = timestamp(match[1].decode("ascii")).replace(microsecond=0)
+        if not start <= at <= end:
             continue
         payload = match[2]
         if payload == EXIT:
@@ -501,9 +526,15 @@ def terminal_outcome(lines, job):
             continue
         if exits:
             continue
-        if success and ready is not None and payload == b"Post job cleanup.":
-            # The first post-job line can share the review's last timestamp.
+        if boundary is not None and at == end and boundary.fullmatch(payload):
+            # Job timestamps have second precision. Seal the adjacent receipt
+            # before later output, but still reject any second v6 record.
+            require(
+                ready is not None and records == 1, "Missing adjacent rescan receipt."
+            )
             verified = ready
+            ready = None
+            boundary = None
             continue
         # A record only counts if its closing brace is immediately before the
         # real exit. Ignore earlier nonterminal JSON and stray brace diagnostics.
@@ -678,14 +709,16 @@ def completed_rescan(ctx, target, job, original, approval):
     _, head, base = target
     failed_at = timestamp(job["completed_at"])
     approved_at = approval.submitted_at
-    # One bounded page on the exact base. Creation may predate the failure
-    # while the command waits in the queue. Never assume a page is complete.
+    # An approving run can queue before the failure, but cannot be created
+    # after the approval. Exclude those later runs before bounding the page.
+    cutoff = urlencode({"created": "<=" + approved_at.isoformat(timespec="seconds")})
     data = api(
-        f"actions/workflows/{ctx.workflow_id}/runs?head_sha={base}&status=success&per_page=100",
+        f"actions/workflows/{ctx.workflow_id}/runs?head_sha={base}&status=success&per_page=100&{cutoff}",
         repository=ctx.repository,
     )
     require(
-        data["total_count"] == len(data["workflow_runs"]) <= 100,
+        type(data["total_count"]) is int
+        and data["total_count"] == len(data["workflow_runs"]) <= 100,
         "Incomplete rescan history.",
     )
     matches = []

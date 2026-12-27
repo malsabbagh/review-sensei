@@ -12,6 +12,7 @@ from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 import yaml
 from review_sensei_github import consumer_approval as policy
@@ -599,14 +600,50 @@ class ConsumerApprovalTest(unittest.TestCase):
         listings = [p for p, _ in self.reads if f"runs?head_sha={BASE}" in p]
         self.assertEqual(len(listings), 2)
         for path in listings:
-            self.assertNotIn("created=2026-12-15T00:00:00Z", path)
-            self.assertIn("per_page=100", path)
+            query = parse_qs(urlsplit(path).query)
+            self.assertEqual(query["per_page"], ["100"])
+            self.assertEqual(query.get("created"), ["<=2026-12-15T00:04:00+00:00"])
         step = self.rescan_jobs["jobs"][1]["steps"][6]
         for start in (self.rescan["created_at"], TIME):
             with self.subTest(start=start), patch.dict(step, started_at=start):
                 for verify in (False, True):
                     with self.assertRaises(policy.Ineligible):
                         self.probe(verify=verify)
+
+    def test_successful_receipt_precedes_a_same_second_upload_step(self):
+        self.provider_failure()
+        job = self.rescan_jobs["jobs"][1]
+        review = job["steps"][6]
+        second = review["completed_at"]
+        header = b"##[group]Run actions/upload-artifact@" + b"a" * 40
+        prefix = b"\n2026-12-15T00:05:00.1234567Z "
+        receipt = self.rescan_log
+        self.rescan_log = receipt + prefix + header + prefix + b"  with:"
+        for upload in job["steps"][7:9]:
+            with (
+                self.subTest(step=upload["name"]),
+                patch.dict(
+                    upload, status="completed", conclusion="success", started_at=second
+                ),
+            ):
+                self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
+                self.assertEqual(self.probe(verify=True), "approved")
+        # A group in the review's own output is not a verified step break.
+        upload = job["steps"][8]
+        upload.update(status="completed", conclusion="success", started_at=second)
+        for changes, log in (
+            ({"conclusion": "skipped"}, self.rescan_log),
+            ({"started_at": "2026-12-15T00:05:01Z"}, self.rescan_log),
+            ({"status": "in_progress"}, self.rescan_log),
+            ({}, receipt + prefix + b"##[group]unrelated"),
+            ({}, receipt + prefix + b"Post job cleanup."),
+            ({}, receipt + prefix + b"more output" + prefix + header),
+            ({}, receipt + prefix + header + b"\n" + receipt),
+            ({}, prefix + header + b"\n" + receipt),
+        ):
+            with self.subTest(changes=changes), patch.dict(upload, changes):
+                with self.assertRaises(policy.Ineligible):
+                    policy.terminal_outcome(log, job)
 
     def test_successful_rerun_cannot_identify_the_approving_rescan(self):
         self.provider_failure()
@@ -1191,6 +1228,14 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.assertNotIn("Re-run failed jobs", (self.t / "summary").read_text())
         self.rescan_outcome = result
         self.save_rescan()
+        self.rescan_jobs["jobs"][1]["steps"].append(
+            {
+                "name": "Post Set up Python",
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-12-15T00:05:00Z",
+            }
+        )
         self.rescan_log += b"\n2026-12-15T00:05:00.0000000Z Post job cleanup."
         with (
             patch.object(runner, "run_v6_pilot", side_effect=AssertionError("model")),

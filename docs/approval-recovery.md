@@ -705,7 +705,8 @@ own Actions job is not replayed. A missing PR base holds before review.
   only on a later attempt cannot supply the first-attempt rescan receipt.
   The command may queue before the failure, but its review step must
   start afterward and cover the approval. The inspector checks up to 100
-  successful workflow runs at the exact base commit. It ignores proven
+  successful workflow runs created by the approval time at the exact base
+  commit. Later runs cannot crowd out a valid rescan. It ignores proven
   skips and reviews whose job or step ran outside the approval time. An
   older step name is harmless only when the job timing rules it out.
   Missing timing, an incomplete listing or an ambiguous match stops
