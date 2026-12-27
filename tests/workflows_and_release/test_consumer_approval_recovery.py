@@ -765,13 +765,13 @@ class ConsumerApprovalTest(unittest.TestCase):
             self.assertRaises(policy.Ineligible),
         ):
             self.probe(inspect=True)
-        self.assertEqual(len(pages), 2)
+        self.assertEqual(len(pages), 3)
         self.assertEqual(self.original["run_attempt"], 1)
 
     def test_another_run_can_appear_during_the_final_review_page(self):
         self.provider_failure()
         original = self.runs
-        for verify in (False, True):
+        for verify, boundary in ((False, 2), (True, 2), (False, 3), (True, 3)):
             self.runs = original
             pages = []
 
@@ -779,7 +779,7 @@ class ConsumerApprovalTest(unittest.TestCase):
                 response = self.read(path, **kwargs)
                 if path.startswith(self.review):
                     pages.append(path)
-                    if len(pages) == 2:
+                    if len(pages) == boundary:
                         competitor = dict(
                             self.original, id=98, status="in_progress", conclusion=None
                         )
@@ -790,12 +790,14 @@ class ConsumerApprovalTest(unittest.TestCase):
                 return response
 
             with (
-                self.subTest(verify=verify),
+                self.subTest(verify=verify, boundary=boundary),
                 patch.object(policy, "api", insert_competitor),
-                self.assertRaisesRegex(policy.Ineligible, "No unique original"),
+                self.assertRaisesRegex(
+                    policy.Ineligible, "No unique original|PR history changed"
+                ),
             ):
                 self.probe(verify=verify, inspect=not verify)
-            self.assertEqual(len(pages), 2)
+            self.assertEqual(len(pages), boundary)
 
     def test_check_must_still_pass_after_the_final_review_page(self):
         self.provider_failure()
@@ -863,13 +865,50 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.assertEqual(timeouts, [7, 5, 3, 1])
         self.assertEqual([c.args[1]["run_id"] for c in self.log.call_args_list], [21])
 
+    def test_final_workflow_search_cannot_hide_a_superseding_verdict(self):
+        self.provider_failure()
+        # Keep the original approval, check and run unchanged. A newer
+        # verdict can land on a different page during the skipped-job read.
+        others = [
+            dict(self.approval_effect, id=1000 + i, commit_id=TAG) for i in range(98)
+        ]
+        for verify in (False, True):
+            for state in ("APPROVED", "CHANGES_REQUESTED"):
+                skipped_reads = []
+                self.other_publications = others.copy()
+
+                def supersede(path, **kwargs):
+                    result = self.read(path, **kwargs)
+                    if path == "actions/runs/20/attempts/1/jobs?per_page=100":
+                        skipped_reads.append(path)
+                        if len(skipped_reads) == 3:
+                            self.other_publications.append(
+                                dict(
+                                    self.approval,
+                                    id=3000,
+                                    state=state,
+                                    submitted_at="2026-12-15T00:04:30Z",
+                                )
+                            )
+                    return result
+
+                with (
+                    self.subTest(verify=verify, state=state),
+                    patch.object(policy, "api", supersede),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=verify, inspect=not verify)
+                self.assertEqual(len(skipped_reads), 3)
+                self.assertEqual(self.approval["state"], "APPROVED")
+                self.assertEqual(self.checks["check_runs"][0]["conclusion"], "success")
+
     def test_final_history_read_cannot_hide_lost_approval(self):
         self.provider_failure()
         for verify in (False, True):
             for obj, change, during, expected_reads in (
                 (self.approval, {"state": "DISMISSED"}, 2, 2),
                 (self.checks["check_runs"][0], {"conclusion": "failure"}, 2, 2),
-                (self.live, {"state": "closed"}, 2, 3),
+                (self.live, {"state": "closed"}, 2, 2),
                 (self.approval, {"state": "DISMISSED"}, 3, 3),
                 (self.checks["check_runs"][0], {"conclusion": "failure"}, 3, 3),
                 (self.live, {"state": "closed"}, 3, 3),
@@ -966,12 +1005,12 @@ class ConsumerApprovalTest(unittest.TestCase):
         with self.assertRaises(policy.Ineligible):
             self.probe(verify=True)
 
-    def test_both_review_censuses_share_page_and_elapsed_time_limits(self):
+    def test_all_review_censuses_share_page_and_elapsed_time_limits(self):
         self.provider_failure()
         self.other_publications = [
             dict(self.approval_effect, id=1000 + i, commit_id=TAG) for i in range(100)
         ]
-        with patch.object(policy, "REVIEW_PAGE_LIMIT", 4):
+        with patch.object(policy, "REVIEW_PAGE_LIMIT", 6):
             self.assertEqual(self.probe(verify=True), "approved")
         # A later page can conflict with page one's apparent approval.
         with (
@@ -989,14 +1028,16 @@ class ConsumerApprovalTest(unittest.TestCase):
             self.assertRaises(policy.Ineligible),
         ):
             self.probe(verify=True)
-        # Page one contains the approval but is full. A second census that
-        # cannot fetch the final page cannot establish the current verdict.
+        # Page one contains the approval but is full. A census that cannot
+        # fetch the final page cannot establish the current verdict.
         for verify in (False, True):
-            with (
-                patch.object(policy, "REVIEW_PAGE_LIMIT", 3),
-                self.assertRaises(policy.Ineligible),
-            ):
-                self.probe(verify=verify, inspect=not verify)
+            for limit in (3, 4, 5):
+                with (
+                    self.subTest(verify=verify, limit=limit),
+                    patch.object(policy, "REVIEW_PAGE_LIMIT", limit),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=verify, inspect=not verify)
 
         now, timeouts = [0.0], []
 

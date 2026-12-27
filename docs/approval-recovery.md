@@ -745,8 +745,8 @@ own Actions job is not replayed. A missing PR base holds before review.
   Discovery filters by command event and accepts at most 100 runs across
   issue comments and manual dispatches combined. Each workflow search
   has a 60-second deadline including nested attempt and job reads.
-  The two live review searches share a limit of 20 pages of 100 reviews.
-  Both searches and the final read of the selected approval by ID share
+  Three live review searches share a limit of 20 pages of 100 reviews.
+  All searches and the final read of the selected approval by ID share
   a total of 60 seconds of API time.
   A full final page requires another read to confirm the end of history.
   Exhausted limits, overlapping pages or a missing verdict stop recovery.
@@ -770,12 +770,14 @@ own Actions job is not replayed. A missing PR base holds before review.
   A failed, cancelled or timed-out command may already have published.
   Its job and review intervals must exclude it from the approval window.
   Approval must still postdate the entire failed job. After reading the
-  archives, the inspector and retry confirm the original run remains unique.
-  They repeat that bounded search after the last page of native reviews
-  to detect competing run IDs. They then confirm the selected approval
-  by ID to catch a dismissal during that search. The same App check must
-  pass before and after the final review pages, workflow search and live
-  PR read.
+  archives, the inspector and retry each make two bounded checks of the
+  workflow history followed by the full review history. Each must
+  confirm the original run is unique and the same approval remains
+  current. An older approval can remain visible after a newer verdict.
+  After pagination, a final listing must match the run IDs, PR bindings
+  and attempt states whose jobs were checked. A direct read of the
+  selected approval catches dismissals. The same App check must pass before
+  and after each review search and live PR read.
   The inspector finishes by checking that the selected live run still
   reports a failed first attempt. Inspection is a read-only snapshot.
   The retry verifies the evidence again when it runs.

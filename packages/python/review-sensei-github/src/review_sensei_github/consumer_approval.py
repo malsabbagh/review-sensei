@@ -178,42 +178,61 @@ def discovery_reader(ctx):
     return read
 
 
-def unique_pr_run(ctx, pr, head):
-    """Prove a skipped draft caller ran no steps, including on the retry."""
-    read = discovery_reader(ctx)
+def pr_run_listing(ctx, pr, head, read):
+    """Capture immutable identities and attempt states before nested job reads."""
     data = read(
         f"actions/workflows/{ctx.workflow_id}/runs?event=pull_request&head_sha={head}&per_page=100",
     )
     runs = data["workflow_runs"]
-    require(data["total_count"] == len(runs), "Incomplete PR workflow history.")
-    active = []
-    targets = set()
-    seen = set()
+    require(
+        type(data["total_count"]) is int and data["total_count"] == len(runs) <= 100,
+        "Incomplete PR workflow history.",
+    )
+    inventory = {}
     for run in runs:
         target = run_binding(run, ctx=ctx)
         run_id = number(run["id"])
         require(
-            target[:2] == (pr, head) and run_id not in seen, "Ambiguous PR history."
+            target[:2] == (pr, head)
+            and run_id not in inventory
+            and type(run["run_attempt"]) is int
+            and run["run_attempt"] > 0,
+            "Ambiguous PR history.",
         )
-        seen.add(run_id)
-        targets.add(target)
+        inventory[run_id] = (
+            target,
+            run["run_attempt"],
+            run["status"],
+            run["conclusion"],
+        )
+    return runs, inventory
+
+
+def unique_pr_run(ctx, pr, head):
+    """Prove a skipped draft caller ran no steps, including on the retry."""
+    read = discovery_reader(ctx)
+    runs, inventory = pr_run_listing(ctx, pr, head, read)
+    active = []
+    for run in runs:
+        run_id = number(run["id"])
         # GitHub may report success when the caller job was gated off. Neither
         # workflow conclusion alone proves that this run did no review work.
         if run["conclusion"] not in ("skipped", "success"):
             active.append(run)
             continue
         require(
-            run["status"] == "completed"
-            and type(run["run_attempt"]) is int
-            and run["run_attempt"] == 1,
+            run["status"] == "completed" and run["run_attempt"] == 1,
             "Unconfirmed skipped caller.",
         )
         jobs = read(f"actions/runs/{run_id}/attempts/1/jobs?per_page=100")
         if not skipped_caller(first_attempt_jobs(run_id, head, jobs)):
             require(run["conclusion"] != "skipped", "Unconfirmed skipped caller.")
             active.append(run)
-    require(len(targets) == len(active) == 1, "No unique original PR review run.")
-    return active[0]
+    require(
+        len({row[0] for row in inventory.values()}) == len(active) == 1,
+        "No unique original PR review run.",
+    )
+    return active[0], inventory
 
 
 def require_failed_first_attempt(run):
@@ -228,7 +247,7 @@ def require_failed_first_attempt(run):
 
 def confirm_original_pr_run(ctx, target, run_id, *, inspecting):
     pr, head, _ = target
-    found = unique_pr_run(ctx, pr, head)
+    found, inventory = unique_pr_run(ctx, pr, head)
     require(
         found["id"] == run_id and run_binding(found, ctx=ctx) == target,
         "Original PR history changed.",
@@ -237,6 +256,7 @@ def confirm_original_pr_run(ctx, target, run_id, *, inspecting):
     # and authenticates its own attempt and actor independently.
     if inspecting:
         require_failed_first_attempt(found)
+    return inventory
 
 
 def first_attempt_jobs(run_id, head, data):
@@ -321,7 +341,7 @@ class Rescan(NamedTuple):
 
 
 class ReviewReads:
-    """One request and elapsed-time allowance across both live review reads."""
+    """Share the request and time limits across all live approval reads."""
 
     def __init__(self):
         self.pages = REVIEW_PAGE_LIMIT
@@ -384,7 +404,7 @@ def current_check(target, ctx):
     return check.get("id")
 
 
-def current_approval(target, job, *, ctx, reads, final_run_id=None, inspecting=False):
+def current_approval(target, job, *, ctx, reads, final_snapshot=None):
     pr, head, _ = target
     check_id = current_check(target, ctx)
     app_reviews = [
@@ -419,14 +439,16 @@ def current_approval(target, job, *, ctx, reads, final_run_id=None, inspecting=F
         ),
         "Conflicting App verdicts at the latest submission time.",
     )
-    # A separate workflow ID can appear while reviews are paginated,
-    # without changing the selected attempt or the App's existing check.
-    # Bracket this last inventory with the live App check reads as well.
     review_id = number(latest["id"])
-    if final_run_id is not None:
-        confirm_original_pr_run(ctx, target, final_run_id, inspecting=inspecting)
-        # Rechecking a skipped caller can take multiple requests. A dismissal
-        # during those reads invalidates the exact approval we just selected.
+    if final_snapshot is not None:
+        expected_review_id, inventory = final_snapshot
+        require(review_id == expected_review_id, "Another native approval is current.")
+        # Verify that the exact listing whose jobs we just authenticated
+        # survived pagination. Never start another set of nested job reads.
+        _, latest_runs = pr_run_listing(ctx, pr, head, discovery_reader(ctx))
+        require(latest_runs == inventory, "Original PR history changed.")
+        # The approval may have been on the first page. Check for dismissal
+        # while later pages were read, after confirming the latest verdict.
         selected = reads.read(ctx.repository, f"pulls/{pr}/reviews/{review_id}")
         require(
             number(selected["id"]) == review_id
@@ -435,7 +457,7 @@ def current_approval(target, job, *, ctx, reads, final_run_id=None, inspecting=F
             and selected["commit_id"] == head
             and selected["state"] == "APPROVED"
             and timestamp(selected["submitted_at"]) == submitted,
-            "Selected App approval changed during the final workflow search.",
+            "Selected App approval changed during the final review search.",
         )
     live = api(f"pulls/{pr}", repository=ctx.repository)
     require(
@@ -1253,7 +1275,7 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
         target = run_binding(current, ctx=ctx)
         require(target == (pr, head, expected_base), "Retry event changed.")
     else:
-        found = unique_pr_run(ctx, pr, head)
+        found, _ = unique_pr_run(ctx, pr, head)
         target = run_binding(found, ctx=ctx)
         require_failed_first_attempt(found)
         run_id = number(found["id"])
@@ -1386,23 +1408,26 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
                 ),
             }
         extra["rescan_run"] = completed_rescan(ctx, target, job, result, approval)
-    # A competing run or a retry of the same run can appear during log
-    # downloads before the App check or native review has changed.
-    confirm_original_pr_run(ctx, target, run_id, inspecting=retry is None)
-    # Even a skipped caller requires another job read. Recheck the live
-    # check, approval and PR after those reads, on both recovery paths.
-    require(
-        current_approval(
-            target,
-            job,
-            ctx=ctx,
-            reads=reads,
-            final_run_id=run_id,
-            inspecting=retry is None,
+    # Require two matching observations after archive reads. A competing
+    # workflow can appear during review pagination, and checking skipped
+    # jobs can overlap a newer verdict without dismissing an old approval.
+    # Each observation must match the original evidence. Never retry a
+    # mismatch or replenish the shared review budget.
+    for final in (False, True):
+        inventory = confirm_original_pr_run(
+            ctx, target, run_id, inspecting=retry is None
         )
-        == approval,
-        "App evidence changed during recovery verification.",
-    )
+        require(
+            current_approval(
+                target,
+                job,
+                ctx=ctx,
+                reads=reads,
+                final_snapshot=(approved, inventory) if final else None,
+            )
+            == approval,
+            "App evidence changed during recovery verification.",
+        )
     if retry is None:
         # Listing history and reading reviews can take several pages. Check
         # the live run itself last, not its immutable first-attempt record.
