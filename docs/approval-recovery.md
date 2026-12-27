@@ -759,7 +759,7 @@ holds before review.
   Discovery filters by command event and accepts at most 100 runs across
   issue comments and manual dispatches combined. Each workflow search
   has a 60-second deadline including nested attempt and job reads.
-  Three live review searches and three rereads of the last page share a
+  Three live review searches and up to four rereads of the last page share a
   limit of 20 pages of 100 reviews.
   All review searches and closing reads by ID share 60 seconds of API time.
   Up to four command receipts can each supply a review and an approval.
@@ -824,10 +824,11 @@ holds before review.
   bounded checks of workflow history followed by full review history. Each must
   confirm the original run is unique and the same approval remains
   current. An older approval can remain visible after a newer verdict.
-  After pagination, the verifier compares three workflow listings with
-  the authenticated inventory, including run IDs, PR bindings and
-  attempt states. It checks the last review page between listings and
-  once more after the closing workflow, PR and App check reads. Review
+  After pagination, the verifier compares workflow listings with the
+  authenticated inventory, including run IDs, PR bindings and attempt
+  states. When command receipts establish publication order, the
+  verifier checks the workflow, PR, App check and last review page
+  both before and after reading the reviews by ID. Review
   IDs, states, commits, times, authors and publication markers must match.
   A new verdict can leave the old approval in place. A dismissal of that
   approval or an earlier change request can leave the last page unchanged,
@@ -841,7 +842,9 @@ holds before review.
   receipt or a verified earlier generation. A change request in that
   second needs its own exact review ID in a distinct, settled receipt
   on the same check with an earlier generation and lease epoch. A tied
-  dismissal always stops recovery. For a deferred verdict, the
+  dismissal always stops recovery. Two native approvals tied for the
+  latest timestamp also stop recovery. Review IDs cannot order them.
+  For a deferred verdict, the
   signed approving command can account for its own comment only when its
   successful step binds both live review IDs, the original slot and check,
   and a newer generation and lease epoch. An unaccounted comment blocks

@@ -509,20 +509,26 @@ class ConsumerApprovalTest(unittest.TestCase):
             published_review_verdict=0,
             generation=2,
             lease_epoch=2,
-            consumer_rescan_binding=dict(
+            consumer_command_scope=dict(
                 policy.attestation(RID, 7, HEAD, BASE, 41),
-                original_run=21,
-                original_job=32,
                 event="issue_comment",
             ),
         )
+        self.add_intent(self.rescan_outcome)
         self.approval_effect = dict(
             self.approval, id=82, state="COMMENTED", submitted_at="2026-12-15T00:03:30Z"
         )
         self.later = self.approval_effect
         self.other_result = deepcopy(self.rescan_outcome)
-        self.other_result["consumer_rescan_binding"]["run_id"] = 45
+        self.other_result["consumer_command_scope"]["run_id"] = 45
+        self.add_intent(self.other_result)
         self.save_rescan()
+
+    @staticmethod
+    def add_intent(receipt):
+        receipt["consumer_rescan_intent"] = policy.rescan_intent(
+            receipt["consumer_command_scope"], receipt
+        )
 
     def _configure_rescan_runs(self):
         self.add_skipped_draft()
@@ -899,7 +905,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             github_effect_id=92,
             check_run_id=72,
         )
-        del unrelated["consumer_rescan_binding"]
+        del unrelated["consumer_rescan_intent"]
         for start in (before, TIME):
             for verify in (False, True):
                 with (
@@ -1174,6 +1180,41 @@ class ConsumerApprovalTest(unittest.TestCase):
                         self.checks["check_runs"][0]["conclusion"], "success"
                     )
 
+    def test_last_witness_read_cannot_hide_a_new_publication_or_failed_check(self):
+        self.provider_failure()
+        for verify, event in product((False, True), ("check", "publication", "pr")):
+            reads = []
+
+            def change(path, **kwargs):
+                response = self.read(path, **kwargs)
+                if path == "pulls/7/reviews/82":
+                    reads.append(path)
+                    if event == "check":
+                        self.checks["check_runs"][0]["conclusion"] = "failure"
+                    elif event == "publication":
+                        self.other_publications.append(
+                            dict(
+                                self.approval_effect,
+                                id=88,
+                                submitted_at="2026-12-15T00:05:00Z",
+                                body=effect_tag("later", "c" * 64),
+                            )
+                        )
+                    else:
+                        self.live["state"] = "closed"
+                return response
+
+            with (
+                self.subTest(verify=verify, event=event),
+                patch.dict(self.checks["check_runs"][0], {}),
+                patch.dict(self.live, {}),
+                patch.object(self, "other_publications", []),
+                patch.object(policy, "api", change),
+            ):
+                with self.assertRaises(policy.Ineligible):
+                    self.probe(verify=verify, inspect=not verify)
+                self.assertEqual(reads, ["pulls/7/reviews/82"])
+
     def test_closing_live_checks_detect_changes_during_the_preceding_page(self):
         self.provider_failure()
         competitor = dict(self.original, id=99, status="in_progress", conclusion=None)
@@ -1254,7 +1295,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             body=effect_tag("approval", "a" * 64),
         )
         receipt = self.rescan_outcome
-        del receipt["consumer_rescan_binding"]
+        del receipt["consumer_rescan_intent"]
         scope = dict(policy.attestation(RID, 7, HEAD, BASE, 41), event="issue_comment")
         receipt["consumer_command_scope"] = scope
         for verify in (False, True):
@@ -1334,7 +1375,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             github_effect_id=receipt.github_effect_id,
             receipt_record_id=receipt.record_id,
         )
-        del result["approval_review_id"], result["consumer_rescan_binding"]
+        del result["approval_review_id"], result["consumer_rescan_intent"]
         self.assertTrue(policy.settled_publication(result))
         self.assertEqual(result["check_run_id"], self.checks["check_runs"][0]["id"])
         for verify in (False, True):
@@ -1366,7 +1407,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.other_publications = [
             dict(self.approval_effect, id=1000 + i, commit_id=TAG) for i in range(99)
         ]
-        for verify, boundary in product((False, True), (4, 5, 6)):
+        for verify, boundary in product((False, True), (4, 5, 6, 7)):
             tail_reads = []
 
             def dismiss_during_tail(path, **kwargs):
@@ -1384,7 +1425,7 @@ class ConsumerApprovalTest(unittest.TestCase):
                 self.assertRaises(policy.Ineligible),
             ):
                 self.probe(verify=verify, inspect=not verify)
-            self.assertEqual(len(tail_reads), 6)
+            self.assertEqual(len(tail_reads), 7)
             self.assertEqual(
                 self.reads[-1][0], f"pulls/7/reviews/{self.approval['id']}"
             )
@@ -1497,8 +1538,9 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.other_publications = [
             dict(self.approval_effect, id=1000 + i, commit_id=TAG) for i in range(100)
         ]
-        # Three two-page searches and three tail reads share this budget.
-        with patch.object(policy, "REVIEW_PAGE_LIMIT", 9):
+        # Three two-page searches and four tail reads, including the
+        # closing read after witness verification, share one page budget.
+        with patch.object(policy, "REVIEW_PAGE_LIMIT", 10):
             self.assertEqual(self.probe(verify=True), "approved")
         # A later page can conflict with page one's apparent approval.
         with (
@@ -1519,7 +1561,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         # Page one contains the approval but is full. A census that cannot
         # fetch the final page cannot establish the current verdict.
         for verify in (False, True):
-            for limit in (3, 4, 5, 6, 7, 8):
+            for limit in (3, 4, 5, 6, 7, 8, 9):
                 with (
                     self.subTest(verify=verify, limit=limit),
                     patch.object(policy, "REVIEW_PAGE_LIMIT", limit),
@@ -1811,14 +1853,15 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.provider_failure()
         other = dict(self.rescan, id=45)
         self.rescans = {"total_count": 2, "workflow_runs": [other, self.rescan]}
-        ref = self.other_result["consumer_rescan_binding"]
-        ref.update(pr=8, head=TAG, original_run=27, original_job=36)
+        ref = self.other_result["consumer_command_scope"]
+        ref.update(pr=8, head=TAG)
         self.other_result.update(
             slot_key=SLOT.removesuffix(":7") + ":8",
             approval_review_id=93,
             github_effect_id=92,
             check_run_id=72,
         )
+        self.add_intent(self.other_result)
         for order in ([other, self.rescan], [self.rescan, other]):
             with (
                 self.subTest(first=order[0]["id"]),
@@ -1855,7 +1898,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         older = dict(self.rescan, id=45)
         self.rescans = {"total_count": 2, "workflow_runs": [older, self.rescan]}
         scope = dict(policy.attestation(RID, 7, TAG, BASE, 45), event=older["event"])
-        self.other_result.pop("consumer_rescan_binding")
+        self.other_result.pop("consumer_rescan_intent")
         self.other_result.update(
             consumer_command_scope=scope,
             approval_review_id=93,
@@ -1864,9 +1907,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         )
         for recovery in (False, True):
             if recovery:
-                self.other_result["consumer_rescan_binding"] = dict(
-                    scope, original_run=27, original_job=36
-                )
+                self.add_intent(self.other_result)
             with self.subTest(recovery=recovery):
                 self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
                 self.assertEqual(self.probe(verify=True), "approved")
@@ -1915,11 +1956,11 @@ class ConsumerApprovalTest(unittest.TestCase):
         effect = dict(self.approval_effect, id=80, submitted_at="2026-12-15T00:02:40Z")
         approved = dict(self.approval, id=81, submitted_at="2026-12-15T00:03:00Z")
         self.other_publications = [effect, approved]
-        binding = prior.pop("consumer_rescan_binding")
+        prior.pop("consumer_rescan_intent")
         for verify, bound in product((False, True), repeat=2):
             with self.subTest(verify=verify, bound=bound), patch.dict(prior, {}):
                 if bound:
-                    prior["consumer_rescan_binding"] = binding
+                    self.add_intent(prior)
                 self.assertEqual(
                     self.probe(verify=verify), "approved" if verify else "eligible"
                 )
@@ -1953,7 +1994,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             "workflow_runs": [self.rescan, dict(self.rescan, id=45)],
         }
         prior = self.other_result
-        del prior["consumer_rescan_binding"], prior["approval_review_id"]
+        del prior["consumer_rescan_intent"], prior["approval_review_id"]
         prior.update(
             consumer_command_scope=dict(
                 policy.attestation(RID, 7, HEAD, BASE, 45), event="issue_comment"
@@ -1995,7 +2036,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.save_rescan()
         scope = dict(policy.attestation(RID, 7, HEAD, BASE, 45), event=other["event"])
         prior = self.other_result
-        del prior["consumer_rescan_binding"], prior["approval_review_id"]
+        del prior["consumer_rescan_intent"], prior["approval_review_id"]
         prior.update(
             consumer_command_scope=scope,
             check_conclusion="neutral",
@@ -2110,7 +2151,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         other = dict(self.rescan, id=45, event="workflow_dispatch")
         self.rescans = {"total_count": 2, "workflow_runs": [other, self.rescan]}
         scope = dict(policy.attestation(RID, 8, TAG, BASE, 45), event=other["event"])
-        del self.other_result["consumer_rescan_binding"]
+        del self.other_result["consumer_rescan_intent"]
         self.other_result.update(
             slot_key=SLOT.removesuffix(":7") + ":8",
             approval_review_id=93,
@@ -2147,8 +2188,8 @@ class ConsumerApprovalTest(unittest.TestCase):
             (
                 self.other_result,
                 {
-                    "consumer_rescan_binding": self.rescan_outcome[
-                        "consumer_rescan_binding"
+                    "consumer_rescan_intent": self.rescan_outcome[
+                        "consumer_rescan_intent"
                     ]
                 },
             ),
@@ -2172,7 +2213,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.rescan_outcome["consumer_command_scope"] = dict(
             policy.attestation(RID, 7, HEAD, BASE, 41), event="issue_comment"
         )
-        del self.rescan_outcome["consumer_rescan_binding"]
+        del self.rescan_outcome["consumer_rescan_intent"]
         self.save_rescan()
         for verify in (False, True):
             with self.assertRaises(policy.Ineligible):
@@ -2183,7 +2224,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         other = dict(self.rescan, id=45)
         self.rescans = {"total_count": 2, "workflow_runs": [self.rescan, other]}
         scope = dict(policy.attestation(RID, 8, HEAD, TAG, 45), event=other["event"])
-        self.other_result.pop("consumer_rescan_binding")
+        self.other_result.pop("consumer_rescan_intent")
         self.other_result.update(
             consumer_command_scope=scope,
             slot_key=SLOT.removesuffix(":7") + ":8",
@@ -2193,9 +2234,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         )
         for recovery in (False, True):
             if recovery:
-                self.other_result["consumer_rescan_binding"] = dict(
-                    scope, original_run=27, original_job=36
-                )
+                self.add_intent(self.other_result)
             with self.subTest(recovery=recovery):
                 self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
                 self.assertEqual(self.probe(verify=True), "approved")
@@ -2208,7 +2247,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             for verify in (False, True):
                 with self.assertRaises(policy.Ineligible):
                     self.probe(verify=verify)
-        self.rescan_outcome["consumer_rescan_binding"]["base"] = TAG
+        self.rescan_outcome["consumer_rescan_intent"]["base"] = TAG
         self.rescan_outcome["consumer_command_scope"] = dict(
             policy.attestation(RID, 7, HEAD, TAG, 41), event=self.rescan["event"]
         )
@@ -2382,11 +2421,11 @@ class ConsumerApprovalTest(unittest.TestCase):
             (self.rescan_outcome, {"published_review_verdict": False}),
             (self.rescan_outcome, {"consumer_rescan_binding": None}),
             (self.rescan_outcome, {"diagnostic": "provider_failed"}),
-            (self.rescan_outcome["consumer_rescan_binding"], {"base": TAG}),
-            (self.rescan_outcome["consumer_rescan_binding"], {"pr": 8}),
-            (self.rescan_outcome["consumer_rescan_binding"], {"original_job": 22}),
-            (self.rescan_outcome["consumer_rescan_binding"], {"run_id": 44}),
-            (self.rescan_outcome["consumer_rescan_binding"], {"attempt": True}),
+            (self.rescan_outcome["consumer_rescan_intent"], {"base": TAG}),
+            (self.rescan_outcome["consumer_rescan_intent"], {"pr": 8}),
+            (self.rescan_outcome["consumer_rescan_intent"], {"original_job": 22}),
+            (self.rescan_outcome["consumer_rescan_intent"], {"run_id": 44}),
+            (self.rescan_outcome["consumer_rescan_intent"], {"attempt": True}),
         ):
             with self.subTest(changes=changes), patch.dict(record, changes):
                 self.log_bytes = terminal(self.original_outcome)
@@ -2674,8 +2713,30 @@ class ConsumerApprovalTest(unittest.TestCase):
             with self.subTest(verify=verify), self.assertRaises(policy.Ineligible):
                 self.probe(verify=verify)
 
+    def test_tied_native_approval_without_a_publication_receipt_stops_recovery(self):
+        self.provider_failure()
+        for verify, other_id in product((False, True), (81, 84)):
+            self.other_publications = [dict(self.approval, id=other_id)]
+            with self.subTest(verify=verify, other=other_id):
+                with self.assertRaises(policy.Ineligible):
+                    self.probe(verify=verify, inspect=not verify)
+
+    def test_command_cannot_supply_job_identity_in_place_of_independent_verification(
+        self,
+    ):
+        self.provider_failure()
+        old = deepcopy(self.rescan_outcome)
+        del old["consumer_rescan_intent"]
+        old["consumer_rescan_binding"] = dict(
+            old["consumer_command_scope"], original_run=21, original_job=32
+        )
+        with patch.object(self, "rescan_log", self.rescan_bytes(old)):
+            for verify in (False, True):
+                with self.assertRaises(policy.Ineligible):
+                    self.probe(verify=verify, inspect=not verify)
+
     def test_conflicting_simultaneous_verdicts_do_not_use_review_id_as_time(self):
-        for state in ("CHANGES_REQUESTED", "DISMISSED"):
+        for state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
             self.later = dict(self.approval, id=82, state=state)
             for verify in (False, True):
                 with (
@@ -2706,6 +2767,8 @@ class ConsumerApprovalTest(unittest.TestCase):
         )
         paths = []
 
+        job_exit = 0
+
         def download(command, **kwargs):
             paths.append(command[-1])
             child = MagicMock()
@@ -2713,7 +2776,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             child.stdout = io.BytesIO(
                 archive if command[-1] == archive_path else job_log
             )
-            child.wait.return_value = 0
+            child.wait.return_value = job_exit if command[-1] == job_path else 0
             return child
 
         limit = len(self.attempt_archive(terminal(ordinary)))
@@ -2736,6 +2799,11 @@ class ConsumerApprovalTest(unittest.TestCase):
         ):
             self.assertEqual(self.probe(verify=True), "review")
             self.assertEqual(paths, [archive_path, job_path])
+            job_exit = 1
+            with self.assertRaisesRegex(policy.Ineligible, "could not be read"):
+                self.probe(verify=True)
+            self.assertEqual(paths[-2:], [archive_path, job_path])
+            job_exit = 0
             for rejected in (
                 dict(self.history, consumer_retry_binding=binding),
                 dict(ordinary, diagnostic="provider_failed"),
@@ -3126,6 +3194,18 @@ class ConsumerApprovalTest(unittest.TestCase):
             self.assertEqual(
                 (rc, receipt["original_job"], receipt["rescan_run"]), (0, 32, 41)
             )
+            self.assertEqual(self.reads.count(("actions/jobs/32", SLUG)), 2)
+            for job in (None, {}, dict(self.job, run_id=99), dict(self.job, id=33)):
+
+                def missing_job(path, **kwargs):
+                    return (
+                        job if path == "actions/jobs/32" else self.read(path, **kwargs)
+                    )
+
+                with self.subTest(job=job), patch.object(policy, "api", missing_job):
+                    for verify in (False, True):
+                        with self.assertRaises(policy.Ineligible):
+                            self.probe(verify=verify, inspect=not verify)
             self.assertEqual(
                 (receipt["model_calls_started"], receipt["publication_writes"]), (0, 0)
             )

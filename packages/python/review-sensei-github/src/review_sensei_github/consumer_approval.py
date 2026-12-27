@@ -489,12 +489,22 @@ def current_approval(target, failed_at, *, ctx, reads, read, final_snapshot=None
     ]
     latest = max(
         (r for r in verdicts if r["state"] == "APPROVED"),
-        key=lambda r: (timestamp(r["submitted_at"]), number(r["id"])),
+        key=lambda r: timestamp(r["submitted_at"]),
         default=None,
     )
     if latest is None:
         raise Ineligible("No current App approval after the failure.")
     submitted = timestamp(latest["submitted_at"])
+    # Inline approvals need not have an accompanying review effect. Review
+    # IDs cannot break a tie between two native approvals in the same second.
+    require(
+        sum(
+            r["state"] == "APPROVED" and timestamp(r["submitted_at"]) == submitted
+            for r in verdicts
+        )
+        == 1,
+        "Ambiguous simultaneous native approvals.",
+    )
     # A later, non-approving v6 publication can reuse a green check. An
     # App-authored effect marker can only stop recovery, never grant it.
     # Ordinary comments carry no such publication marker.
@@ -934,18 +944,13 @@ def exact_binding(binding, expected):
     )
 
 
-def rescan_binding(ctx, target, job, run_id, event):
+def rescan_scope(ctx, target, job, run_id, event):
     pr, head, base = target
     require(
         event in RESCAN_EVENTS and run_id != job["run_id"],
         "Not a separate full rescan.",
     )
-    return dict(
-        attestation(ctx.repository_id, pr, head, base, run_id),
-        event=event,
-        original_run=job["run_id"],
-        original_job=number(job["id"]),
-    )
+    return dict(attestation(ctx.repository_id, pr, head, base, run_id), event=event)
 
 
 def settled_publication(result):
@@ -1169,35 +1174,15 @@ def rescan_intent(scope, result):
     )
 
 
-def rescan_reference(result):
-    """Reject contradictory job claims, including on unrelated commands."""
-    if "consumer_rescan_intent" in result:
-        require(
-            "consumer_rescan_binding" not in result
-            and "consumer_nonpublication_scope" not in result
-            and type(result.get("consumer_command_scope")) is dict
-            and settled_rescan(result)
-            and exact_binding(
-                result["consumer_rescan_intent"],
-                rescan_intent(result["consumer_command_scope"], result),
-            ),
-            "Conflicting full-rescan intent.",
-        )
-        return "consumer_rescan_intent"
-    if "consumer_rescan_binding" in result:
-        require(settled_rescan(result), "Unsettled full-rescan binding.")
-        return "consumer_rescan_binding"
-    return None
-
-
 def excluded_command(result, expected, original, approval):
     """A command scope can rule out a publisher, never identify the rescan."""
-    recovery = rescan_reference(result)
+    require(
+        "consumer_rescan_binding" not in result,
+        "The command cannot attest to an original job.",
+    )
     unpublished = "consumer_nonpublication_scope" in result
-    ref = (
-        result.get("consumer_nonpublication_scope")
-        if unpublished
-        else result.get(recovery or "consumer_command_scope")
+    ref = result.get(
+        "consumer_nonpublication_scope" if unpublished else "consumer_command_scope"
     )
     require(type(ref) is dict, "Missing signed command identity.")
     pr = number(ref.get("pr"))
@@ -1211,7 +1196,7 @@ def excluded_command(result, expected, original, approval):
     # scope can establish a different target base.
     same_revision = (pr, head) == (expected["pr"], expected["head"])
     base = expected["base"]
-    if pr != expected["pr"] and (unpublished or "consumer_command_scope" in result):
+    if pr != expected["pr"]:
         base = ref.get("base")
         require(
             isinstance(base, str) and re.fullmatch(r"[0-9a-f]{40}", base),
@@ -1232,22 +1217,17 @@ def excluded_command(result, expected, original, approval):
             "Unconfirmed nonpublishing command.",
         )
         return True
-    if "consumer_command_scope" in result:
+    require(exact_binding(ref, scope), "Conflicting command scope.")
+    if "consumer_rescan_intent" in result:
         require(
-            exact_binding(result["consumer_command_scope"], scope),
-            "Conflicting command scope.",
+            settled_rescan(result)
+            and exact_binding(
+                result["consumer_rescan_intent"], rescan_intent(scope, result)
+            ),
+            "Conflicting full-rescan intent.",
         )
     if same_revision:
         return False
-    if recovery == "consumer_rescan_binding":
-        run, job = number(ref.get("original_run")), number(ref.get("original_job"))
-        require(
-            exact_binding(ref, dict(scope, original_run=run, original_job=job))
-            and run not in (expected["original_run"], expected["run_id"])
-            and job != expected["original_job"]
-            and settled_rescan(result),
-            "Conflicting recovery binding.",
-        )
     return (
         result.get("slot_key") == slot
         and settled_publication(result)
@@ -1431,35 +1411,21 @@ def completed_approval_command(ctx, target, job, original, approval):
     prior = []
     for run, rescan, step in candidates:
         run_id = number(run["id"])
-        expected = rescan_binding(ctx, target, job, run_id, run["event"])
+        expected = rescan_scope(ctx, target, job, run_id, run["event"])
         result = read_job_outcome(ctx.repository, rescan)
         if excluded_command(result, expected, original, approval):
             continue
-        reference = rescan_reference(result)
-        if reference != "consumer_rescan_binding":
-            # Recheck the full scope. A conflicting command for a different
-            # target also falls through excluded_command and must fail closed.
-            scope = {
-                k: v
-                for k, v in expected.items()
-                if k not in ("original_run", "original_job")
-            }
-            require(
-                exact_binding(result.get("consumer_command_scope"), scope),
-                "Unconfirmed same-revision scope.",
-            )
-        else:
-            require(
-                exact_binding(result[reference], expected),
-                "Rescan receipt does not match the failed job.",
-            )
+        require(
+            exact_binding(result.get("consumer_command_scope"), expected),
+            "Unconfirmed same-revision scope.",
+        )
         if result.get("approval_review_id") != approval.review_id:
             prior.append(
                 (result, prior_publication_time(result, step, original, approval))
             )
             continue
         require(
-            accounting_only or reference is not None,
+            accounting_only or "consumer_rescan_intent" in result,
             "An ordinary command cannot supersede a provider failure.",
         )
         verify_rescan_result(result, original, approval)
@@ -1496,7 +1462,7 @@ def completed_approval_command(ctx, target, job, original, approval):
     )
     # Intent attests to the command alone. Bind the exact original job now,
     # after both workflows finish, against its independent GitHub record.
-    if "consumer_rescan_intent" in matched:
+    if not accounting_only or "consumer_rescan_intent" in matched:
         job_id = number(job["id"])
         actual = read(f"actions/jobs/{job_id}")
         require(
@@ -1750,24 +1716,26 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None):
             "Selected workflow changed during inspection.",
         )
         require_failed_first_attempt(selected)
-    # Bracket the closing workflow, PR and check observations with the
-    # same review page. These REST resources have no shared transaction.
-    # Stop on any change and never replenish the shared budgets.
+
+    # A new verdict can leave the selected approval visible. Recheck the
+    # same workflow inventory, PR, check and review tail around the bounded
+    # witness reads, using the original deadlines. No REST read is a lock.
+    def confirm_closing_state():
+        _, final_runs = pr_run_listing(ctx, pr, head, closing_read)
+        require(final_runs == inventory, "Original PR history changed.")
+        confirm_live_target(target, ctx, approval.check_id, closing_read)
+        reads.confirm_tail(ctx.repository)
+
     reads.confirm_tail(ctx.repository)
-    _, final_runs = pr_run_listing(ctx, pr, head, closing_read)
-    require(final_runs == inventory, "Original PR history changed.")
-    confirm_live_target(target, ctx, approval.check_id, closing_read)
-    # A newer publication need not dismiss the old approval. Conversely,
-    # its dismissal on an earlier page need not change the last page.
-    reads.confirm_tail(ctx.repository)
-    # At most two effects per authenticated command. Share the review
-    # deadline and verify their author, state, commit, timestamp and marker.
-    for review_id in sorted(witnesses):
-        review = reads.read(ctx.repository, f"pulls/{pr}/reviews/{review_id}")
-        require(
-            reads.page_identity([review]) == (approval.identities[review_id],),
-            "App publication changed during recovery verification.",
-        )
+    confirm_closing_state()
+    if witnesses:
+        for review_id in sorted(witnesses):
+            review = reads.read(ctx.repository, f"pulls/{pr}/reviews/{review_id}")
+            require(
+                reads.page_identity([review]) == (approval.identities[review_id],),
+                "App publication changed during recovery verification.",
+            )
+        confirm_closing_state()
     native = reads.read(ctx.repository, f"pulls/{pr}/reviews/{approved}")
     require(
         number(native["id"]) == approved
