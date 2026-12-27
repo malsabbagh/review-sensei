@@ -14,7 +14,7 @@ from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import yaml
@@ -177,7 +177,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.job = self.jobs["jobs"][1]
         self.job["started_at"] = TIME
         self.job["steps"][6].update(
-            started_at=TIME, completed_at=TIME, status="completed"
+            started_at=TIME, completed_at=TIME, status="completed", number=8
         )
         self.approval = g.approval
         self.live, self.checks, self.tag = (
@@ -255,10 +255,8 @@ class ConsumerApprovalTest(unittest.TestCase):
         else:
             self.assertEqual(job["run_id"], 45)
             raw = self.rescan_bytes(self.other_result, at="00:04:00")
-        if job["conclusion"] == "success":
-            archive = self.attempt_archive(raw, getattr(self, "post_step_log", b""))
-            return policy.rescan_step_outcome(archive, job)
-        return policy.terminal_outcome(raw, job)
+        archive = self.attempt_archive(raw, getattr(self, "post_step_log", b""))
+        return policy.review_step_outcome(archive, job)
 
     def probe(self, verify=False, inspect=False, *, attempt=2):
         # The live run is still on attempt one at inspection time. The
@@ -309,6 +307,8 @@ class ConsumerApprovalTest(unittest.TestCase):
                 *self.other_publications,
             ]
             return rows[100 * (page - 1) : 100 * page]
+        if path == f"pulls/7/reviews/{self.approval['id']}":
+            return self.approval
         if path == "actions/runs/41/attempts/1/jobs?per_page=100":
             return self.rescan_jobs
         if path == "actions/runs/45/attempts/1/jobs?per_page=100":
@@ -768,6 +768,35 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.assertEqual(len(pages), 2)
         self.assertEqual(self.original["run_attempt"], 1)
 
+    def test_another_run_can_appear_during_the_final_review_page(self):
+        self.provider_failure()
+        original = self.runs
+        for verify in (False, True):
+            self.runs = original
+            pages = []
+
+            def insert_competitor(path, **kwargs):
+                response = self.read(path, **kwargs)
+                if path.startswith(self.review):
+                    pages.append(path)
+                    if len(pages) == 2:
+                        competitor = dict(
+                            self.original, id=98, status="in_progress", conclusion=None
+                        )
+                        self.runs = {
+                            "total_count": original["total_count"] + 1,
+                            "workflow_runs": [*original["workflow_runs"], competitor],
+                        }
+                return response
+
+            with (
+                self.subTest(verify=verify),
+                patch.object(policy, "api", insert_competitor),
+                self.assertRaisesRegex(policy.Ineligible, "No unique original"),
+            ):
+                self.probe(verify=verify, inspect=not verify)
+            self.assertEqual(len(pages), 2)
+
     def test_check_must_still_pass_after_the_final_review_page(self):
         self.provider_failure()
         check = self.checks["check_runs"][0]
@@ -837,10 +866,13 @@ class ConsumerApprovalTest(unittest.TestCase):
     def test_final_history_read_cannot_hide_lost_approval(self):
         self.provider_failure()
         for verify in (False, True):
-            for obj, change in (
-                (self.approval, {"state": "DISMISSED"}),
-                (self.checks["check_runs"][0], {"conclusion": "failure"}),
-                (self.live, {"state": "closed"}),
+            for obj, change, during, expected_reads in (
+                (self.approval, {"state": "DISMISSED"}, 2, 2),
+                (self.checks["check_runs"][0], {"conclusion": "failure"}, 2, 2),
+                (self.live, {"state": "closed"}, 2, 3),
+                (self.approval, {"state": "DISMISSED"}, 3, 3),
+                (self.checks["check_runs"][0], {"conclusion": "failure"}, 3, 3),
+                (self.live, {"state": "closed"}, 3, 3),
             ):
                 calls = []
 
@@ -848,18 +880,18 @@ class ConsumerApprovalTest(unittest.TestCase):
                     result = self.read(path, repository=repository, timeout=timeout)
                     if path == "actions/runs/20/attempts/1/jobs?per_page=100":
                         calls.append(path)
-                        if len(calls) == 2:
+                        if len(calls) == during:
                             obj.update(change)
                     return result
 
                 with (
-                    self.subTest(verify=verify, change=change),
+                    self.subTest(verify=verify, change=change, during=during),
                     patch.dict(obj, {}),
                     patch.object(policy, "api", live_read),
                     self.assertRaises(policy.Ineligible),
                 ):
                     self.probe(verify=verify, inspect=not verify)
-                self.assertEqual(len(calls), 2)
+                self.assertEqual(len(calls), expected_reads)
 
     def test_only_authenticated_late_start_excludes_an_unfinished_command(self):
         self.provider_failure()
@@ -1053,6 +1085,38 @@ class ConsumerApprovalTest(unittest.TestCase):
             archive.writestr("0_review _ v6.txt", raw + b"\n" + following)
         return buf.getvalue()
 
+    def test_original_hold_must_come_from_the_numbered_failed_step(self):
+        self.provider_failure()
+        hold = self.log_bytes
+        unrelated = b"2026-12-15T00:00:00.1234567Z unrelated output"
+        path = f"repos/{SLUG}/actions/runs/21/attempts/1/logs"
+
+        def download(command, **kwargs):
+            data = archive if command[-1] == path else combined
+            child = MagicMock()
+            child.__enter__.return_value = child
+            child.stdout = io.BytesIO(data)
+            child.wait.return_value = 0
+            return child
+
+        for valid in (False, True):
+            failed, adjacent = (hold, unrelated) if valid else (unrelated, hold)
+            archive = self.attempt_archive(failed, adjacent)
+            combined = failed + b"\n" + adjacent
+            with (
+                self.subTest(valid=valid),
+                patch.object(subprocess, "Popen", side_effect=download) as popen,
+            ):
+                if valid:
+                    self.assertEqual(
+                        self.read_outcome(SLUG, self.job)["diagnostic"],
+                        "v6_batch_partial:provider_failed",
+                    )
+                else:
+                    with self.assertRaises(policy.Ineligible):
+                        self.read_outcome(SLUG, self.job)
+                self.assertEqual(popen.call_args.args[0][-1], path)
+
     def test_only_the_numbered_step_can_supply_the_terminal_receipt(self):
         self.provider_failure()
         job = self.rescan_jobs["jobs"][1]
@@ -1097,21 +1161,21 @@ class ConsumerApprovalTest(unittest.TestCase):
             self.attempt_archive(receipt + b"\n" + receipt),
         ):
             with self.subTest(size=len(archive)), self.assertRaises(policy.Ineligible):
-                policy.rescan_step_outcome(archive, job)
+                policy.review_step_outcome(archive, job)
         for limit in ("MAX_ATTEMPT_ARCHIVE", "MAX_REVIEW_STEP"):
             with patch.object(policy, limit, 32), self.assertRaises(policy.Ineligible):
-                policy.rescan_step_outcome(valid, job)
+                policy.review_step_outcome(valid, job)
         for changes in ({"number": False}, {"number": 1}, {"status": "in_progress"}):
             with (
                 patch.dict(job["steps"][6], changes),
                 self.assertRaises(policy.Ineligible),
             ):
-                policy.rescan_step_outcome(valid, job)
+                policy.review_step_outcome(valid, job)
         with (
             patch.dict(job["steps"][8], number=8),
             self.assertRaises(policy.Ineligible),
         ):
-            policy.rescan_step_outcome(valid, job)
+            policy.review_step_outcome(valid, job)
 
     def test_late_upload_failure_cannot_hide_an_overlapping_publication(self):
         self.provider_failure()
@@ -1678,7 +1742,10 @@ class ConsumerApprovalTest(unittest.TestCase):
 
     def test_terminal_recorder_boundaries_nested_json_and_ambiguous_roots(self):
         nested = dict(self.history, details=[{"a": [1, {"b": 2}]}])
-        self.assertEqual(policy.terminal_outcome(terminal(nested), self.job), nested)
+        self.assertEqual(
+            policy.terminal_outcome(terminal(nested), self.job, step_scoped=True),
+            nested,
+        )
         for label, raw, job in (
             ("oversize", terminal(dict(self.history, details="x" * 17000)), self.job),
             (
@@ -1694,7 +1761,7 @@ class ConsumerApprovalTest(unittest.TestCase):
                 self.subTest(case=label),
                 self.assertRaises((policy.Ineligible, ValueError)),
             ):
-                policy.terminal_outcome(raw, job)
+                policy.terminal_outcome(raw, job, step_scoped=True)
 
     def test_only_explicit_signed_channels_and_consistent_caller_are_eligible(self):
         import base64
@@ -1749,10 +1816,13 @@ class ConsumerApprovalTest(unittest.TestCase):
         valid = terminal(self.history)
         for prefix in (unrelated, (SUMMARY + "{\n").encode()):
             self.assertEqual(
-                policy.terminal_outcome(prefix + valid, self.job), self.history
+                policy.terminal_outcome(prefix + valid, self.job, step_scoped=True),
+                self.history,
             )
         with self.assertRaises(policy.Ineligible):
-            policy.terminal_outcome(valid.removesuffix(exit_line) + valid, self.job)
+            policy.terminal_outcome(
+                valid.removesuffix(exit_line) + valid, self.job, step_scoped=True
+            )
 
     def test_recovery_cannot_mark_a_third_attempt_green_for_bots_or_humans(self):
         for user in (USER, BOT):
@@ -1792,12 +1862,16 @@ class ConsumerApprovalTest(unittest.TestCase):
             policy.job_lines(io.BytesIO(terminal(self.history) + b"\n")),
             policy.job_lines(io.BytesIO(large)),
         )
-        self.assertEqual(policy.terminal_outcome(lines, self.job), self.history)
+        self.assertEqual(
+            policy.terminal_outcome(lines, self.job, step_scoped=True), self.history
+        )
         raw = (
             terminal(dict(self.history, details="x" * (2 * policy.CHUNK_BYTES))) + b"\n"
         )
         with self.assertRaises((policy.Ineligible, ValueError)):
-            policy.terminal_outcome(policy.job_lines(io.BytesIO(raw)), self.job)
+            policy.terminal_outcome(
+                policy.job_lines(io.BytesIO(raw)), self.job, step_scoped=True
+            )
 
     def test_unqualified_historical_source_cannot_restart_inference(self):
         self.legacy()
@@ -2284,6 +2358,9 @@ class ConsumerApprovalTest(unittest.TestCase):
                 return h.pull
             # Simulate the GitHub read-side associations and timestamps
             # omitted by the in-memory writer. IDs and states come from it.
+            for review in h.pr.reviews:
+                if path == f"pulls/{PR_NUMBER}/reviews/{review['id']}":
+                    return dict(review, submitted_at=self.approval["submitted_at"])
             if path == f"pulls/{PR_NUMBER}/reviews?per_page=100&page=1":
                 return [
                     dict(r, submitted_at=self.approval["submitted_at"])

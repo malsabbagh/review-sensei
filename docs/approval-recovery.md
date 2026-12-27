@@ -734,17 +734,20 @@ own Actions job is not replayed. A missing PR base holds before review.
 - Check an open PR from a trusted checkout, using a logged-in, read-capable
   GitHub CLI, with `python3 -I scripts/ci/retry_approved_review.py inspect-consumer OWNER/REPO REPOSITORY_ID PR_NUMBER FULL_HEAD_SHA`.
   This reads canonical workflow bytes as data, executes no PR files and makes
-  no writes. It streams the failed job's log. For provider recovery it reads
-  at most four overlapping first-attempt archives in memory, one at a time.
-  Only GitHub's numbered review step can supply a rescan receipt. The
+  no writes. It reads the original first-attempt archive and, for provider
+  recovery, up to four overlapping command archives in memory, one at a time.
+  Only GitHub's numbered review step can supply the original failure or a
+  rescan receipt. The failure and its exit marker must be in the same step.
+  A record in an adjacent step never qualifies, even in the same second. The
   compressed archive and the expanded step each have a 16 MiB limit.
   Each log download has a 30-second deadline that includes reading the
   pipe and waiting for the GitHub CLI to exit. A timeout stops recovery.
   Discovery filters by command event and accepts at most 100 runs across
   issue comments and manual dispatches combined. Each workflow search
   has a 60-second deadline including nested attempt and job reads.
-  The two live review reads share a limit of 20 pages of 100 reviews
-  and 60 seconds of API time.
+  The two live review searches share a limit of 20 pages of 100 reviews.
+  Both searches and the final read of the selected approval by ID share
+  a total of 60 seconds of API time.
   A full final page requires another read to confirm the end of history.
   Exhausted limits, overlapping pages or a missing verdict stop recovery.
   Downstream recovery only accepts PRs targeting the repository's default
@@ -768,8 +771,11 @@ own Actions job is not replayed. A missing PR base holds before review.
   Its job and review intervals must exclude it from the approval window.
   Approval must still postdate the entire failed job. After reading the
   archives, the inspector and retry confirm the original run remains unique.
-  The same App check must pass before and after the final read of the
-  native reviews and live PR.
+  They repeat that bounded search after the last page of native reviews
+  to detect competing run IDs. They then confirm the selected approval
+  by ID to catch a dismissal during that search. The same App check must
+  pass before and after the final review pages, workflow search and live
+  PR read.
   The inspector finishes by checking that the selected live run still
   reports a failed first attempt. Inspection is a read-only snapshot.
   The retry verifies the evidence again when it runs.

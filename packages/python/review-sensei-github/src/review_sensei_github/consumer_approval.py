@@ -327,6 +327,17 @@ class ReviewReads:
         self.pages = REVIEW_PAGE_LIMIT
         self.seconds = REVIEW_READ_SECONDS
 
+    def read(self, repository, path):
+        require(self.seconds > 0, "App review history timed out.")
+        start = time.monotonic()
+        try:
+            result = api(path, repository=repository, timeout=min(30, self.seconds))
+        except subprocess.TimeoutExpired:
+            raise Ineligible("App review history timed out.") from None
+        self.seconds -= time.monotonic() - start
+        require(self.seconds > 0, "App review history timed out.")
+        return result
+
     def reviews(self, repository, pr):
         seen = set()
         page = 1
@@ -335,17 +346,7 @@ class ReviewReads:
                 self.pages > 0 and self.seconds > 0, "Incomplete App review history."
             )
             self.pages -= 1
-            start = time.monotonic()
-            try:
-                rows = api(
-                    f"pulls/{pr}/reviews?per_page=100&page={page}",
-                    repository=repository,
-                    timeout=min(30, self.seconds),
-                )
-            except subprocess.TimeoutExpired:
-                raise Ineligible("App review history timed out.") from None
-            self.seconds -= time.monotonic() - start
-            require(self.seconds > 0, "App review history timed out.")
+            rows = self.read(repository, f"pulls/{pr}/reviews?per_page=100&page={page}")
             require(type(rows) is list and len(rows) <= 100, "Invalid App review page.")
             for review in rows:
                 review_id = number(review["id"])
@@ -383,7 +384,7 @@ def current_check(target, ctx):
     return check.get("id")
 
 
-def current_approval(target, job, *, ctx, reads):
+def current_approval(target, job, *, ctx, reads, final_run_id=None, inspecting=False):
     pr, head, _ = target
     check_id = current_check(target, ctx)
     app_reviews = [
@@ -418,6 +419,24 @@ def current_approval(target, job, *, ctx, reads):
         ),
         "Conflicting App verdicts at the latest submission time.",
     )
+    # A separate workflow ID can appear while reviews are paginated,
+    # without changing the selected attempt or the App's existing check.
+    # Bracket this last inventory with the live App check reads as well.
+    review_id = number(latest["id"])
+    if final_run_id is not None:
+        confirm_original_pr_run(ctx, target, final_run_id, inspecting=inspecting)
+        # Rechecking a skipped caller can take multiple requests. A dismissal
+        # during those reads invalidates the exact approval we just selected.
+        selected = reads.read(ctx.repository, f"pulls/{pr}/reviews/{review_id}")
+        require(
+            number(selected["id"]) == review_id
+            and selected["user"]
+            and actor(selected["user"]) == APP
+            and selected["commit_id"] == head
+            and selected["state"] == "APPROVED"
+            and timestamp(selected["submitted_at"]) == submitted,
+            "Selected App approval changed during the final workflow search.",
+        )
     live = api(f"pulls/{pr}", repository=ctx.repository)
     require(
         live["state"] == "open"
@@ -430,7 +449,7 @@ def current_approval(target, job, *, ctx, reads):
         "App check changed while reading native reviews.",
     )
     return Approval(
-        number(latest["id"]),
+        review_id,
         submitted,
         check_id,
         {
@@ -544,17 +563,13 @@ def job_lines(stream):
 
 def read_job_outcome(repository, job):
     """Bound the whole pipe read and child exit in Actions and local inspection."""
-    success = job.get("conclusion") == "success"
     # Job logs concatenate steps with second-precision timestamps. GitHub's
     # attempt archive keeps their streams separate, even in the same second.
-    if success:
-        require(
-            type(job.get("run_attempt")) is int and job["run_attempt"] == 1,
-            "Missing first-attempt job.",
-        )
-        path = f"actions/runs/{number(job['run_id'])}/attempts/1/logs"
-    else:
-        path = f"actions/jobs/{number(job['id'])}/logs"
+    require(
+        type(job.get("run_attempt")) is int and job["run_attempt"] == 1,
+        "Missing first-attempt job.",
+    )
+    path = f"actions/runs/{number(job['run_id'])}/attempts/1/logs"
     command = [
         "gh",
         "api",
@@ -579,12 +594,9 @@ def read_job_outcome(repository, job):
         try:
             watchdog.start()
             assert process.stdout is not None
-            if success:
-                result = rescan_step_outcome(
-                    process.stdout.read(MAX_ATTEMPT_ARCHIVE + 1), job
-                )
-            else:
-                result = terminal_outcome(job_lines(process.stdout), job)
+            result = review_step_outcome(
+                process.stdout.read(MAX_ATTEMPT_ARCHIVE + 1), job
+            )
             code = process.wait(timeout=max(0, deadline - time.monotonic()))
             require(code == 0, "Original job diagnostic could not be read.")
         except (Ineligible, OSError, subprocess.TimeoutExpired) as error:
@@ -609,17 +621,17 @@ def read_job_outcome(repository, job):
         return result
 
 
-def rescan_step_outcome(data, job):
+def review_step_outcome(data, job):
     """Read only GitHub's numbered review-step member. Never extract files."""
     require(0 < len(data) <= MAX_ATTEMPT_ARCHIVE, "Invalid attempt log archive size.")
     reviews = [step for step in job["steps"] if step["name"] == REVIEW]
     require(
         job["name"] == "review / v6"
-        and job["conclusion"] == "success"
+        and job["conclusion"] in ("failure", "success")
         and len(reviews) == 1
         and reviews[0].get("status") == "completed"
-        and reviews[0].get("conclusion") == "success",
-        "Missing successful review step.",
+        and reviews[0].get("conclusion") == job["conclusion"],
+        "Missing or inconsistent completed review step.",
     )
     index = reviews[0].get("number")
     require(
@@ -654,20 +666,18 @@ def terminal_outcome(lines, job, *, step_scoped=False):
     step = reviews[0]
     start = timestamp(step["started_at"]).replace(microsecond=0)
     end = timestamp(step["completed_at"]).replace(microsecond=0)
-    require(success == step_scoped, "Successful rescan requires an isolated step log.")
+    require(step_scoped, "A review receipt requires an isolated step log.")
     raw = None
     ready = verified = None
     records = exits = 0
     for line in lines.splitlines() if isinstance(lines, bytes) else lines:
         match = STAMP.fullmatch(line)
         if not match:
-            if step_scoped:
-                raw = ready = None
+            raw = ready = None
             continue
         at = timestamp(match[1].decode("ascii")).replace(microsecond=0)
         if not start <= at <= end:
-            if step_scoped:
-                raw = ready = None
+            raw = ready = None
             continue
         payload = match[2]
         if payload == EXIT:
@@ -1382,7 +1392,15 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
     # Even a skipped caller requires another job read. Recheck the live
     # check, approval and PR after those reads, on both recovery paths.
     require(
-        current_approval(target, job, ctx=ctx, reads=reads) == approval,
+        current_approval(
+            target,
+            job,
+            ctx=ctx,
+            reads=reads,
+            final_run_id=run_id,
+            inspecting=retry is None,
+        )
+        == approval,
         "App evidence changed during recovery verification.",
     )
     if retry is None:
