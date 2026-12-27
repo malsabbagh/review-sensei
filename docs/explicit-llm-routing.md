@@ -66,7 +66,9 @@ review-sensei config show --explain
 ```
 
 Use `openai-compatible` for an approved gateway that implements the Chat
-Completions format. Set its HTTPS base URL, opt in to that endpoint, and
+Completions format. A gateway can report an HTTP error after forwarding a
+request. The CLI keeps the output reservation and does not retry automatically,
+including for HTTP 429. Set its HTTPS base URL, opt in to that endpoint, and
 name the gateway's credential variable in native configuration. For example,
 an existing gateway profile in `.reviewsensei.yml` can use
 
@@ -183,7 +185,9 @@ exactly, and integer `prompt_tokens`, `completion_tokens` and `total_tokens`
 that add up. An explicit `object` must be `chat.completion`. A streaming
 response or a choice with `delta` cannot supply a review, even if a full
 message is also present. A filtering flag on the prompt or completion
-stops approval even when the finish reason is `stop`. Reported input
+stops approval even when the finish reason is `stop`. A recognized filter
+category must be an object with a boolean `filtered` field. Optional
+categories can be absent. Reported input
 token counts must fit the prompt total. Cache counts can overlap text,
 image and audio counts. Generated text requires a positive completion count within the
 request's output limit. At least one completion token must remain for text

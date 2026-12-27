@@ -276,6 +276,27 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
             ("delta", lambda r: r["choices"][0].update(delta={})),
             ("null delta", lambda r: r["choices"][0].update(delta=None)),
             ("unfiltered", filters(hate={"filtered": False, "severity": "safe"})),
+            ("unknown extension", filters(vendor_tag=True, another_field="value")),
+            ("scalar category", filters(hate=True)),
+            ("null category", filters(sexual=None)),
+            ("list category", filters(self_harm=[])),
+            ("missing flag", filters(violence={"severity": "safe"})),
+            (
+                "invalid detection",
+                filters(jailbreak={"detected": "no", "filtered": False}),
+            ),
+            ("invalid blocklist", filters(custom_blocklists=[False])),
+            (
+                "allowed blocklist",
+                filters(custom_blocklists=[{"filtered": False, "id": "x"}]),
+            ),
+            ("invalid prompt entry", lambda r: r.update(prompt_filter_results=[False])),
+            (
+                "invalid prompt filter",
+                lambda r: r.update(
+                    prompt_filter_results=[{"content_filter_results": {"hate": "safe"}}]
+                ),
+            ),
             (
                 "filtered",
                 filters(hate={"filtered": False}, violence={"filtered": True}),
@@ -425,6 +446,8 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                     "complete",
                     "completion object",
                     "unfiltered",
+                    "unknown extension",
+                    "allowed blocklist",
                     "cached prompt",
                     "no calls",
                     "higher cap",

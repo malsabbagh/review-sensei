@@ -240,6 +240,36 @@ class ChatCompletionEvidenceTest(unittest.TestCase):
             with self.subTest(category=category):
                 self.assertEqual(self.failure(reply)["category"], category)
 
+    def test_local_gateway_error_cannot_release_output_or_authorize_retry(self):
+        def gateway(request, timeout, context):
+            sent.append(request.full_url)
+            raise HTTPError(request.full_url, status, "private-reason", {}, None)
+
+        adapter = OpenAICompatibleProvider(
+            model="gateway-model",
+            api_key="synthetic-gateway",
+            base_url="https://gateway.example.invalid/v1",
+            allow_custom_endpoint=True,
+            opener=gateway,
+        )
+        request = ProviderRequest(prompt="synthetic")
+        for status in (303, 400, 408, 429, 500):
+            sent = []
+            tracker = ResourceBudgetTracker(ResourceBudget.create(max_provider_calls=2))
+            with (
+                self.subTest(status=status),
+                self.assertLogs("review_sensei.providers", level="WARNING"),
+            ):
+                with self.assertRaises(ProviderError) as held:
+                    dispatch_primary(adapter, request, tracker, require_wire=True)
+                self.assertEqual(len(sent), 1)
+                self.assertNotIsInstance(held.exception, ProviderHTTPRejected)
+                self.assertFalse(held.exception.transient)
+                self.assertEqual(
+                    tracker.response_bytes_reserved, request.max_response_bytes
+                )
+                self.assertEqual(tracker.transport_retries, 0)
+
     def test_first_party_server_errors_keep_the_full_output_reservation(self):
         for code in (500, 502, 503, 504, 599):
             with self.subTest(code=code):

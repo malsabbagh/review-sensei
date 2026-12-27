@@ -638,14 +638,15 @@ class OpenAICompatibleProvider:
             evidence.status = http_status(exc.code)
             status = evidence.status or 0
             gateway = not supports_first_party_chat_endpoint(self.base_url)
-            if self._require_completion_metadata:
-                # Only a verified first-party rate limit can release hosted
-                # output. A redirect can follow a processed POST, and a
-                # gateway can report a 429 after forwarding the request.
-                uncertain = gateway or status != 429
+            if gateway:
+                # Local and hosted gateways can report an HTTP error after
+                # forwarding the request, including a rate limit.
+                uncertain = True
+            elif self._require_completion_metadata:
+                uncertain = status != 429
             else:
                 uncertain = 500 <= status < 600 and (
-                    self.name == "openai" or status in (502, 504) or gateway
+                    self.name == "openai" or status in (502, 504)
                 )
             rejected = not opened and verified_head and status >= 300 and not uncertain
             if uncertain:

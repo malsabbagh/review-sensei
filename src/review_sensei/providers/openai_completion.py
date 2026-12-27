@@ -54,28 +54,69 @@ def _valid_prompt_details(details: object, prompt: int) -> bool:
     return True
 
 
-def _filter_blocks_review(data: dict[str, Any], choice: dict[str, Any]) -> bool:
-    # Only examine filter metadata. Never scan the assistant's review text.
-    # Gateways can nest filtered flags in per-category or blocklist details.
-    pending: list[Any] = []
-    for value, container in (
-        (choice.get("content_filter_results"), dict),
-        (data.get("content_filter_results"), dict),
-        (data.get("prompt_filter_results"), list),
-    ):
-        if value is not None:
-            if not isinstance(value, container):
-                return True
-            pending.append(value)
+_FILTER_CATEGORIES = frozenset(
+    {
+        "hate",
+        "sexual",
+        "violence",
+        "self_harm",
+        "profanity",
+        "jailbreak",
+        "indirect_attack",
+        "protected_material_text",
+        "protected_material_code",
+    }
+)
+
+
+def _clear_category(value: object) -> bool:
+    return (
+        isinstance(value, dict)
+        and value.get("filtered") is False
+        and type(value.get("detected", False)) is bool
+        and isinstance(value.get("severity", ""), str)
+    )
+
+
+def _clear_filters(results: object) -> bool:
+    if not isinstance(results, dict) or results.get("error") is not None:
+        return False
+    for key in _FILTER_CATEGORIES.intersection(results):
+        if not _clear_category(results[key]):
+            return False
+    # Both a list and an aggregate with item details occur on gateways.
+    blocks = results.get("custom_blocklists", [])
+    if isinstance(blocks, dict):
+        if "filtered" in blocks and not _clear_category(blocks):
+            return False
+        if "filtered" not in blocks and "details" not in blocks:
+            return False
+        blocks = blocks.get("details", [])
+    if not isinstance(blocks, list) or not all(_clear_category(b) for b in blocks):
+        return False
+    # Unknown extensions may have their own shape, but never ignore an
+    # explicit filtering signal. Only walk filter metadata, never review text.
+    pending: list[Any] = [results]
     while pending:
         node = pending.pop()
         if isinstance(node, dict):
             if node.get("filtered", False) is not False:
-                return True
+                return False
             pending.extend(node.values())
         elif isinstance(node, list):
             pending.extend(node)
-    return False
+    return True
+
+
+def _filter_blocks_review(data: dict[str, Any], choice: dict[str, Any]) -> bool:
+    prompts = data.get("prompt_filter_results", [])
+    if not isinstance(prompts, list):
+        return True
+    return any(
+        not isinstance(item, dict)
+        or not _clear_filters(item.get("content_filter_results", {}))
+        for item in (choice, data, *prompts)
+    )
 
 
 def _has_text_budget(details: dict[str, Any], completion: int) -> bool:
