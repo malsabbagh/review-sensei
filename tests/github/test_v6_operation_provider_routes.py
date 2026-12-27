@@ -12,6 +12,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from review_sensei_github import v6_pilot_runner
+from review_sensei_github.v6_recovery_ledger import (
+    BatchAttemptRecord,
+    BatchOutputRecord,
+    extract_v6_record_markers,
+)
 from review_sensei_github.v6_workflow_event import plan_workflow
 
 from review_sensei.providers.ollama import OllamaProvider
@@ -602,6 +607,16 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                 self.assertEqual(check["id"], outcome["check_run_id"])
                 self.assertEqual(check["status"], "completed")
                 self.assertEqual(check["conclusion"], outcome["check_conclusion"])
+                batches = [
+                    record
+                    for comment in h.pr.comments
+                    for record in extract_v6_record_markers(
+                        comment["body"], strict=True
+                    )
+                    if isinstance(record, (BatchAttemptRecord, BatchOutputRecord))
+                ]
+                self.assertEqual(len(batches), 1, case)
+                self.assertEqual(batches[0].provider_calls, 1)
                 if case in {
                     "complete",
                     "requested choice",
@@ -623,11 +638,13 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                     self.assertEqual(rc, 0, outcome)
                     self.assertEqual(states, ["COMMENTED", "APPROVED"])
                     self.assertEqual(outcome["check_conclusion"], "success")
+                    self.assertIsInstance(batches[0], BatchOutputRecord)
                 else:
                     self.assertNotEqual(rc, 0, outcome)
                     self.assertEqual(states, [], case)
                     self.assertEqual(check["conclusion"], "action_required")
                     self.assertEqual(outcome["model_calls_started"], 1)
+                    self.assertIsInstance(batches[0], BatchAttemptRecord)
 
     def test_reviews_and_mentions_use_only_the_selected_route(self):
         for route in ROUTES:

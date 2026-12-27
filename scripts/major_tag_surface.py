@@ -57,6 +57,7 @@ def _validate_caller_jobs(
     inputs: dict,
     required_inputs: set[str],
     secrets: dict,
+    managed_bindings: dict[str, str] | None = None,
 ) -> list[str]:
     calls = []
     for job in caller.get("jobs", {}).values():
@@ -70,6 +71,10 @@ def _validate_caller_jobs(
             )
         if not required_inputs <= set(supplied) or job.get("secrets") == "inherit":
             raise ValueError("caller/reusable invocation or secret contract differs")
+        if managed_bindings is not None and job.get("secrets") != managed_bindings:
+            raise ValueError(
+                "v6 caller must forward each named provider secret to itself"
+            )
         if not set(job.get("secrets", {})) <= set(secrets):
             raise ValueError("caller exposes an undeclared secret")
         calls.append(job["uses"])
@@ -137,14 +142,6 @@ def _validate_managed_v6_invocation(caller, inputs):
         if job.get("with") != bindings:
             raise ValueError(
                 "v6 caller must forward the managed repository, head, PR and event bindings"
-            )
-        # A gateway requires an explicit operator opt-in. A managed caller
-        # must never start forwarding the additional secret on upgrade.
-        if job.get("secrets") != {
-            name: "${{ secrets." + name + " }}" for name in _MANAGED_PROVIDER_SECRETS
-        }:
-            raise ValueError(
-                "v6 caller must forward each named provider secret to itself"
             )
 
 
@@ -232,6 +229,11 @@ def _validate_v6_surface(
         inputs=inputs,
         required_inputs=required,
         secrets=secrets,
+        # A gateway requires operator opt-in. Neither release path may
+        # start forwarding the optional fourth key from a managed caller.
+        managed_bindings={
+            name: "${{ secrets." + name + " }}" for name in _MANAGED_PROVIDER_SECRETS
+        },
     )
 
 
