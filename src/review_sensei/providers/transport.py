@@ -197,6 +197,17 @@ class _CancellationSafeHTTPConnection(http.client.HTTPConnection):
     response_class = _CancellationSafeHTTPResponse
 
 
+def has_request_deadline(response: object) -> bool:
+    """Only the live request's timed reader can prove bounded HTTP delivery."""
+    if not isinstance(response, _CancellationSafeHTTPResponse):
+        return False
+    reader = getattr(response.fp, "raw", None)
+    return (
+        isinstance(reader, _DeadlineReader)
+        and reader.deadline == _RESPONSE_DEADLINE.get()
+    )
+
+
 def _connect_before(
     deadline: float,
     address: tuple[str, int],

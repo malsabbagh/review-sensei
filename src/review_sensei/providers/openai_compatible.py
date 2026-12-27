@@ -48,6 +48,7 @@ from .transport import (
     MAX_TRANSPORT_TIMEOUT_SECONDS,
     DestinationBoundHTTPSHandler,
     bounded_transport_timeout,
+    has_request_deadline,
     parse_retry_after_seconds,
     read_bounded_body,
     response_read_deadline,
@@ -272,6 +273,8 @@ class OpenAICompatibleProvider:
     ) -> None:
         if type(require_completion_metadata) is not bool:
             raise ValueError("Chat completion metadata policy must be boolean")
+        if require_completion_metadata and opener is not urlopen:
+            raise ValueError("Hosted Chat requires the built-in HTTPS transport")
         self._require_completion_metadata = require_completion_metadata
         if first_party_only:
             require_openai_chat_endpoint(
@@ -560,6 +563,10 @@ class OpenAICompatibleProvider:
             ):
                 if self._opener is urlopen:
                     response_ctx = self._safe_opener.open(http_request, timeout=timeout)
+                elif self._require_completion_metadata:
+                    raise ProviderError(
+                        "Hosted Chat requires the built-in HTTPS transport"
+                    )
                 else:
                     response_ctx = self._call_custom_opener(
                         http_request, timeout=timeout
@@ -577,9 +584,9 @@ class OpenAICompatibleProvider:
                             "OpenAI-compatible response has an unexpected HTTP status"
                         )
                     if self._require_completion_metadata:
-                        if not isinstance(response, HTTPResponse):
+                        if not has_request_deadline(response):
                             raise ProviderError(
-                                "Hosted Chat response lacks verifiable HTTP framing"
+                                "Hosted Chat response lacks a deadline-bound HTTP reader"
                             )
                         body = _read_hosted_body(response, request.max_response_bytes)
                     else:

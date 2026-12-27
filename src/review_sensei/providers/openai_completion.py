@@ -39,6 +39,10 @@ def http_status(value: object) -> int | None:
     return int(value) if isinstance(value, int) and 100 <= value <= 599 else None
 
 
+def _reject_constant(_value: str) -> None:
+    raise ValueError("invalid JSON number")
+
+
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     # Conflicting status or finish markers must not collapse to the last value.
     fields = dict(pairs)
@@ -140,7 +144,9 @@ class ChatEvidence:
         self.category = "invalid_json"
         try:
             data = json.loads(
-                body.decode("utf-8", errors="strict"), object_pairs_hook=_unique
+                body.decode("utf-8", errors="strict"),
+                object_pairs_hook=_unique,
+                parse_constant=_reject_constant,
             )
         except UnicodeDecodeError:
             raise ProviderError(

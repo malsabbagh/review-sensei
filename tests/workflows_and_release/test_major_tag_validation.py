@@ -691,6 +691,33 @@ class SurfaceTests(unittest.TestCase):
             {"malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6"},
         )
 
+    def test_provider_bindings_are_exclusive_to_the_review_environment(self):
+        workflows = ROOT / ".github/workflows"
+        source = (workflows / "review-sensei-v6.yml").read_text()
+        marker = "        env:\n"
+        review = source.index("      - name: Run ReviewSensei v6 review")
+        for where, ref in (
+            ("plan", "${{ secrets.OPENAI_COMPATIBLE_API_KEY }}"),
+            ("other step", "${{ secrets['OPENAI_API_KEY'] }}"),
+            ("review alias", "${{ SeCrets.OLLAMA_API_KEY }}"),
+            ("context", "${{ toJSON(secrets) }}"),
+        ):
+            with self.subTest(where=where), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                folder = root / ".github/workflows"
+                folder.mkdir(parents=True)
+                caller = "review-sensei-review.yml"
+                (folder / caller).write_bytes((workflows / caller).read_bytes())
+                start = {
+                    "review alias": review,
+                    "other step": source.index("  v6:\n"),
+                }.get(where, 0)
+                pos = source.index(marker, start) + len(marker)
+                changed = source[:pos] + f"          EXTRA: {ref}\n" + source[pos:]
+                (folder / "review-sensei-v6.yml").write_text(changed)
+                with self.assertRaisesRegex(ValueError, "outside the planned binding"):
+                    surface.validate_v6_source_surface(root)
+
     def test_caller_context_substitution_is_not_a_callee_identity_fix(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

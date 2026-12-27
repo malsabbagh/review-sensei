@@ -148,6 +148,29 @@ def _validate_managed_v6_invocation(caller, inputs):
             )
 
 
+def _require_isolated_provider_bindings(workflow, call, review_env, names):
+    """The reviewed bindings are the only consumers of the secrets context."""
+
+    def check(node, *, condition=False):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if node is review_env and key in names:
+                    continue  # Already verified byte-for-byte against the plan.
+                if key.casefold() == "secrets" and node is not call:
+                    raise ValueError("secrets forwarded outside the planned binding")
+                check(key)
+                check(value, condition=key.casefold() == "if")
+        elif isinstance(node, list):
+            for item in node:
+                check(item)
+        elif isinstance(node, str) and (condition or "${{" in node):
+            # Includes bracket access, mixed case and the whole context.
+            if re.search(r"\bsecrets\b", node, re.IGNORECASE):
+                raise ValueError("secret reference outside the planned binding")
+
+    check(workflow)
+
+
 def _validate_v6_surface(
     root: Path, caller: dict, *, workflow_source=False
 ) -> list[str]:
@@ -199,6 +222,7 @@ def _validate_v6_surface(
             )
         ):
             raise ValueError("v6 review must bind only the planned provider secret")
+        _require_isolated_provider_bindings(v6_workflow, call, review_envs[0], secrets)
     return _validate_caller_jobs(
         caller,
         workflow_fragment="/.github/workflows/review-sensei-v6.yml@",

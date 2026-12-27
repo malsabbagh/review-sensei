@@ -24,7 +24,7 @@ from tests.github.test_v6_wave2b_integration import (
     REPO_ID,
     _Wave2BHarness,
 )
-from tests.support.framed_response import framed_response
+from tests.support.framed_response import fixture_chat_adapter, framed_response
 
 
 @dataclass(frozen=True)
@@ -202,10 +202,15 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                     response.status = None
                 return response
 
+            h.sandbox.enter_context(
+                patch(
+                    "review_sensei.providers.registry.OpenAICompatibleProvider",
+                    partial(fixture_chat_adapter, OpenAICompatibleProvider, respond),
+                )
+            )
             for cls, seam in (
                 (OllamaProvider, "opener"),
                 (OpenRouterProvider, "_test_opener"),
-                (OpenAICompatibleProvider, "opener"),
             ):
                 h.sandbox.enter_context(
                     patch(
@@ -255,6 +260,9 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
         default_cap = ProviderSettings(name=route.backend).wire_output_tokens
         for case, edit in (
             ("complete", None),
+            ("non-JSON NaN", lambda r: r.update(extra={"ignored": float("nan")})),
+            ("non-JSON infinity", lambda r: r.update(extra=[float("inf")])),
+            ("non-JSON negative infinity", lambda r: r.update(extra=-float("inf"))),
             ("partial HTTP", None),
             ("missing HTTP status", None),
             ("missing role", lambda r: r["choices"][0]["message"].pop("role")),

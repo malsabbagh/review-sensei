@@ -186,8 +186,9 @@ empty line after the trailers. The reader validates hexadecimal sizes and
 each chunk delimiter before accepting the response. It allows up to 64 KiB
 of chunk headers and delimiters in total and 16 KiB of trailers including
 the final empty line. Connection close alone cannot prove delivery.
-Hosted Chat requires the original HTTP response and rejects unframed
-wrappers and header parsing defects. Each connection attempt, proxy tunnel,
+Hosted Chat uses the built-in HTTPS transport. It rejects custom openers,
+responses without the current request's deadline, header parsing defects
+and invalid JSON numbers such as `NaN`. Each connection attempt, proxy tunnel,
 TLS handshake, upload and read uses the remaining request budget. System
 name resolution can return late. Its elapsed time counts against the
 budget, and an expired lookup cannot start a connection. A slow or

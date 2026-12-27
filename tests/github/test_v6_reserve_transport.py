@@ -40,6 +40,15 @@ class ReserveTransportTests(unittest.TestCase):
                 header_end = self.getvalue().index(b"\r\n\r\n") + 4
                 if self.tell() < header_end and framing != "slow_headers":
                     return super().readinto(memoryview(buf)[: header_end - self.tell()])
+                if framing in {"neg", "too_large"}:
+                    if self.tell() == header_end:
+                        size_line = (
+                            self.getvalue().index(b"\r\n", header_end) + 2 - header_end
+                        )
+                        return super().readinto(memoryview(buf)[:size_line])
+                    wire_reads.append(len(buf))
+                if not slow:
+                    return super().readinto(memoryview(buf)[:128])
                 elapsed[0] += 0.4
                 return super().readinto(memoryview(buf)[:1])
 
@@ -118,6 +127,7 @@ class ReserveTransportTests(unittest.TestCase):
             }
             headers = {
                 "exact": f"Content-Length: {len(body)}",
+                "untimed": f"Content-Length: {len(body)}",
                 "slow_fixed": f"Content-Length: {len(body)}",
                 "slow_headers": f"Content-Length: {len(body)}",
                 "header_defect": f"Content-Length: {len(body)}\r\nbroken header",
@@ -168,9 +178,9 @@ class ReserveTransportTests(unittest.TestCase):
                 f"HTTP/1.1 200 OK\r\n{headers}\r\n\r\n".encode() + body
             )
             response_type = (
-                _CancellationSafeHTTPSConnection.response_class
-                if slow
-                else HTTPResponse
+                HTTPResponse
+                if framing == "untimed"
+                else _CancellationSafeHTTPSConnection.response_class
             )
             response = response_type(sock, method="POST")
             try:
@@ -185,7 +195,6 @@ class ReserveTransportTests(unittest.TestCase):
         provider = OpenAICompatibleProvider(
             model="gpt-4o-mini",
             api_key="fixture",
-            opener=open_fixture,
             timeout_seconds=1 if slow else 120,
             require_completion_metadata=True,
             base_url="https://gateway.example.invalid/v1"
@@ -206,7 +215,10 @@ class ReserveTransportTests(unittest.TestCase):
             fresh_analysis_context_loader=lambda: context,
             step_summary_sink=messages.append,
         )
-        with patch("review_sensei.providers.transport.monotonic", lambda: elapsed[0]):
+        with (
+            patch.object(provider._safe_opener, "open", side_effect=open_fixture),
+            patch("review_sensei.providers.transport.monotonic", lambda: elapsed[0]),
+        ):
             result = harness.fixture.run_pilot(config)
         if slow:
             self.assertGreaterEqual(elapsed[0], 1)
@@ -245,10 +257,22 @@ class ReserveTransportTests(unittest.TestCase):
             self.assertFalse(harness.fixture.pr.reviews)
         return result, usage
 
+    def test_hosted_chat_rejects_custom_opener_before_calling_it(self):
+        injected = Mock()
+        with self.assertRaisesRegex(ValueError, "built-in HTTPS"):
+            OpenAICompatibleProvider(
+                model="gpt-4o-mini",
+                api_key="fixture",
+                require_completion_metadata=True,
+                opener=injected,
+            )
+        self.assertFalse(injected.mock_calls)
+
     def test_incomplete_http_response_retains_output_even_with_valid_review_json(self):
         for framing in (
             "exact",
             "unframed",
+            "untimed",
             "header_defect",
             "slow_fixed",
             "slow_chunked",

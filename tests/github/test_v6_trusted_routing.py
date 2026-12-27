@@ -271,9 +271,12 @@ class HostedChatRouteTest(unittest.TestCase):
                         "total_tokens": 4,
                     },
                 }
-                body = framed_response(json.dumps(reply).encode())
+
+                def received(*args, **kwargs):
+                    return framed_response(json.dumps(reply).encode())
+
                 with patch.object(
-                    provider._safe_opener, "open", return_value=body
+                    provider._safe_opener, "open", side_effect=received
                 ) as send:
                     result = provider.complete(ProviderRequest(prompt="synthetic"))
                 self.assertEqual(result.provider, selector)
@@ -284,12 +287,11 @@ class HostedChatRouteTest(unittest.TestCase):
                     request.get_header("Authorization"), f"Bearer {settings.api_key}"
                 )
                 del reply["usage"]
-                missing_usage = framed_response(json.dumps(reply).encode())
                 with (
                     patch.object(
                         provider._safe_opener,
                         "open",
-                        return_value=missing_usage,
+                        side_effect=received,
                     ),
                     self.assertRaisesRegex(ProviderError, "token accounting"),
                 ):
