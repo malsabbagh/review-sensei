@@ -734,16 +734,16 @@ own Actions job is not replayed. A missing PR base holds before review.
 - Check an open PR from a trusted checkout, using a logged-in, read-capable
   GitHub CLI, with `python3 -I scripts/ci/retry_approved_review.py inspect-consumer OWNER/REPO REPOSITORY_ID PR_NUMBER FULL_HEAD_SHA`.
   This reads canonical workflow bytes as data, executes no PR files and makes
-  no writes. It streams the failed job's log and, for provider recovery,
-  up to four signed first-attempt jobs with overlapping review steps.
+  no writes. It streams the failed job's log. For provider recovery it reads
+  at most four overlapping first-attempt archives in memory, one at a time.
+  Only GitHub's numbered review step can supply a rescan receipt. The
+  compressed archive and the expanded step each have a 16 MiB limit.
   The history query and the first-attempt check both require the trusted
-  default branch. Every other candidate must have a settled binding to
-  a different PR. The signed runner records the scope of an ordinary
-  completed publication even when that PR needs no recovery. This scope
-  can exclude a different PR with its own base, including a stacked PR.
+  default branch. A separate signed record can exclude a completed
+  publication on another PR, including a stacked PR with its own base.
+  A pre-publication policy skip or a read-only analysis can also rule
+  out a command. A pause or uncertain write cannot.
   The matching rescan still needs the original base, failed run and job.
-  When the following step starts in the review's final second, only a
-  receipt immediately before its verified log boundary qualifies.
   Each terminal diagnostic must fit in 16 KiB. Too many candidates or
   missing, oversized or ambiguous records stop recovery.
   No log content is saved, printed or sent to a provider.

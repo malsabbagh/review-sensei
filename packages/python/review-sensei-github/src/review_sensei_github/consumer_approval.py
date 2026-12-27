@@ -5,10 +5,13 @@ canonical same-repository PRs. Raw historical logs never leave the process.
 """
 
 import base64
+import io
 import json
 import os
 import re
 import subprocess
+import zipfile
+import zlib
 from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
@@ -422,10 +425,12 @@ def confirm_workflow(run, head, base, *, ctx):
     return tag["object"].get("sha")
 
 
-# Memory admission for the one terminal JSON document; this is *not* a size
-# ceiling on a job, its log, or its PR. Never retain unrelated private logs.
+# The terminal record, compressed first-attempt archive and individual
+# review step each have their own bound. Never extract files to disk.
 OUTCOME_MEMORY = 16 * 1024
 MAX_RESCAN_RECEIPTS = 4
+MAX_ATTEMPT_ARCHIVE = 16 * 1024 * 1024
+MAX_REVIEW_STEP = 16 * 1024 * 1024
 CHUNK_BYTES = 64 * 1024
 STAMP = re.compile(rb"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{1,9}Z) (.*)")
 EXIT = b"##[error]Process completed with exit code 1."
@@ -447,18 +452,34 @@ def job_lines(stream):
 
 def read_job_outcome(repository, job):
     """Read only this exact job. The host's job timeout bounds a stalled transport."""
+    success = job.get("conclusion") == "success"
+    # Job logs concatenate steps with second-precision timestamps. GitHub's
+    # attempt archive keeps their streams separate, even in the same second.
+    if success:
+        require(
+            type(job.get("run_attempt")) is int and job["run_attempt"] == 1,
+            "Missing first-attempt job.",
+        )
+        path = f"actions/runs/{number(job['run_id'])}/attempts/1/logs"
+    else:
+        path = f"actions/jobs/{number(job['id'])}/logs"
     command = [
         "gh",
         "api",
         "--allow-escape-sequences",  # Raw log bytes: private pipe, never rendered.
-        f"repos/{repository}/actions/jobs/{number(job['id'])}/logs",
+        f"repos/{repository}/{path}",
     ]
     with subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=gh_env()
     ) as process:
         try:
             assert process.stdout is not None
-            result = terminal_outcome(job_lines(process.stdout), job)
+            if success:
+                result = rescan_step_outcome(
+                    process.stdout.read(MAX_ATTEMPT_ARCHIVE + 1), job
+                )
+            else:
+                result = terminal_outcome(job_lines(process.stdout), job)
             require(
                 process.wait(timeout=30) == 0,
                 "Original job diagnostic could not be read.",
@@ -469,36 +490,44 @@ def read_job_outcome(repository, job):
                 process.kill()
 
 
-def rescan_boundary(job, step, end):
-    """Match the next executed step using the authenticated job inventory."""
-    following = job["steps"][job["steps"].index(step) + 1 :]
-    after = next((s for s in following if s["conclusion"] != "skipped"), None)
-    if after is None:
-        return None
+def rescan_step_outcome(data, job):
+    """Read only GitHub's numbered review-step member. Never extract files."""
+    require(0 < len(data) <= MAX_ATTEMPT_ARCHIVE, "Invalid attempt log archive size.")
+    reviews = [step for step in job["steps"] if step["name"] == REVIEW]
     require(
-        after.get("status") == "completed"
-        and after["conclusion"] == "success"
-        and isinstance(after.get("started_at"), str),
-        "Unconfirmed step after the rescan.",
+        job["name"] == "review / v6"
+        and job["conclusion"] == "success"
+        and len(reviews) == 1
+        and reviews[0].get("status") == "completed"
+        and reviews[0].get("conclusion") == "success",
+        "Missing successful review step.",
     )
-    started = timestamp(after["started_at"]).replace(microsecond=0)
-    require(started >= end, "Inconsistent rescan step timing.")
-    if started > end:
-        return None
-    if after["name"] in (
-        "Retain canary package receipt",
-        "Upload diagnostics artifact",
-    ):
-        return re.compile(rb"##\[group\]Run actions/upload-artifact@[0-9a-f]{40}")
-    if after["name"] in (
-        "Post Set up Python",
-        "Post Check out the same trusted policy as the planner",
-    ):
-        return re.compile(rb"Post job cleanup\.")
-    raise Ineligible("Unknown same-second boundary after the rescan.")
+    index = reviews[0].get("number")
+    require(
+        type(index) is int
+        and index > 0
+        and sum(step.get("number") == index for step in job["steps"]) == 1,
+        "Missing or ambiguous review step number.",
+    )
+    name = f"review _ v6/{index}_{REVIEW}.txt"
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            entries = [m for m in archive.infolist() if m.filename == name]
+            require(
+                len(entries) == 1
+                and entries[0].orig_filename == name
+                and entries[0].compress_type
+                in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                and 0 < entries[0].file_size <= MAX_REVIEW_STEP,
+                "Missing, oversized or ambiguous review step log.",
+            )
+            with archive.open(entries[0]) as stream:
+                return terminal_outcome(job_lines(stream), job, step_scoped=True)
+    except (zipfile.BadZipFile, EOFError, RuntimeError, zlib.error) as exc:
+        raise Ineligible("Unreadable review step log.") from exc
 
 
-def terminal_outcome(lines, job):
+def terminal_outcome(lines, job, *, step_scoped=False):
     # Only a verified successful review step can omit GitHub's exit-1 marker.
     success = job.get("conclusion") == "success"
     reviews = [s for s in job["steps"] if s["name"] == REVIEW]
@@ -506,16 +535,20 @@ def terminal_outcome(lines, job):
     step = reviews[0]
     start = timestamp(step["started_at"]).replace(microsecond=0)
     end = timestamp(step["completed_at"]).replace(microsecond=0)
-    boundary = rescan_boundary(job, step, end) if success else None
+    require(success == step_scoped, "Successful rescan requires an isolated step log.")
     raw = None
     ready = verified = None
     records = exits = 0
     for line in lines.splitlines() if isinstance(lines, bytes) else lines:
         match = STAMP.fullmatch(line)
         if not match:
+            if step_scoped:
+                raw = ready = None
             continue
         at = timestamp(match[1].decode("ascii")).replace(microsecond=0)
         if not start <= at <= end:
+            if step_scoped:
+                raw = ready = None
             continue
         payload = match[2]
         if payload == EXIT:
@@ -531,18 +564,8 @@ def terminal_outcome(lines, job):
             continue
         if exits:
             continue
-        if boundary is not None and at == end and boundary.fullmatch(payload):
-            # Job timestamps have second precision. Seal the adjacent receipt
-            # before later output, but still reject any second v6 record.
-            require(
-                ready is not None and records == 1, "Missing adjacent rescan receipt."
-            )
-            verified = ready
-            ready = None
-            boundary = None
-            continue
-        # A record only counts if its closing brace is immediately before the
-        # real exit. Ignore earlier nonterminal JSON and stray brace diagnostics.
+        # Require the closing brace at the end of the isolated review step
+        # or immediately before the failed job's original exit marker.
         ready = None
         if payload == b"{":
             raw = bytearray(b"{")
@@ -573,13 +596,8 @@ def terminal_outcome(lines, job):
             pass  # Ordinary log JSON is not an authenticated terminal outcome.
         raw = None
     if success:
-        # When another step ran in the last second, only the receipt sealed
-        # immediately before its confirmed log marker belongs to this step.
-        require(boundary is None, "Missing same-second rescan boundary.")
-        require(
-            records == 1 and (ready or verified), "No unique completed rescan receipt."
-        )
-        return verified or ready
+        require(records == 1 and ready, "No unique completed rescan receipt.")
+        return ready
     require(
         exits == 1 and verified is not None,
         "No unique terminal outcome at the failed step exit.",
@@ -770,11 +788,52 @@ def first_rescan_attempt(ctx, listed, base):
     return run
 
 
-def other_pr_publication(result, expected, original, approval):
-    """A command scope can exclude a different PR, never identify the rescan."""
+def confirmed_nonpublication(result):
+    """The signed runner stopped before writing or only performed analysis."""
+    calls = result.get("model_calls_started")
+    if type(calls) is not int or calls < 0:
+        return False
+    diagnostic = result.get("diagnostic")
+    skipped = (
+        result.get("status") == "skipped"
+        and calls == 0
+        and diagnostic
+        in (
+            "v6_policy_operation_entry_disabled",
+            "v6_policy_mentions_disabled",
+            "v6_policy_writes_disabled",
+        )
+    )
+    analyzed = result.get("status") == "analyzed" and diagnostic is None
+    # Compare the complete outcome. A paused writer, receipt, unknown call
+    # count, or even an extra publication field must never qualify.
+    return (skipped or analyzed) and exact_binding(
+        result,
+        {
+            "protocol": "v6",
+            "status": result["status"],
+            "diagnostic": diagnostic,
+            "slot_key": result.get("slot_key"),
+            "coordinator_state": None,
+            "generation": None,
+            "lease_epoch": None,
+            "lease_released": False,
+            "model_calls_started": calls,
+            "operation_model_calls_total": calls,
+        },
+    )
+
+
+def excluded_command(result, expected, original, approval):
+    """A command scope can rule out a publisher, never identify the rescan."""
     recovery = "consumer_rescan_binding" in result
-    ref = result.get(
-        "consumer_rescan_binding" if recovery else "consumer_command_scope"
+    unpublished = "consumer_nonpublication_scope" in result
+    ref = (
+        result.get("consumer_nonpublication_scope")
+        if unpublished
+        else result.get(
+            "consumer_rescan_binding" if recovery else "consumer_command_scope"
+        )
     )
     require(type(ref) is dict, "Missing signed command identity.")
     pr = number(ref.get("pr"))
@@ -787,7 +846,7 @@ def other_pr_publication(result, expected, original, approval):
     # another branch. Only a separate signed scope may establish that fact
     # for exclusion. The recovering PR still needs its exact original base.
     base = expected["base"]
-    if pr != expected["pr"] and "consumer_command_scope" in result:
+    if pr != expected["pr"] and (unpublished or "consumer_command_scope" in result):
         base = ref.get("base")
         require(
             isinstance(base, str) and re.fullmatch(r"[0-9a-f]{40}", base),
@@ -797,6 +856,18 @@ def other_pr_publication(result, expected, original, approval):
         attestation(expected["repository_id"], pr, head, base, expected["run_id"]),
         event=expected["event"],
     )
+    slot = original["slot_key"].rsplit(":", 1)[0] + f":{pr}"
+    if unpublished:
+        payload = dict(result)
+        payload.pop("consumer_nonpublication_scope")
+        require(
+            exact_binding(ref, scope)
+            and (pr != expected["pr"] or head == expected["head"])
+            and result.get("slot_key") in (None, slot)
+            and confirmed_nonpublication(payload),
+            "Unconfirmed nonpublishing command.",
+        )
+        return True
     if "consumer_command_scope" in result:
         require(
             exact_binding(result["consumer_command_scope"], scope),
@@ -814,7 +885,7 @@ def other_pr_publication(result, expected, original, approval):
             "Conflicting recovery binding.",
         )
     return (
-        result.get("slot_key") == original["slot_key"].rsplit(":", 1)[0] + f":{pr}"
+        result.get("slot_key") == slot
         and settled_publication(result)
         and result["check_run_id"] != approval.check_id
         and all(
@@ -895,7 +966,7 @@ def completed_rescan(ctx, target, job, original, approval):
         confirm_workflow(run, head, base, ctx=ctx)
         expected = rescan_binding(ctx, target, job, run_id, run["event"])
         result = read_job_outcome(ctx.repository, rescan)
-        if other_pr_publication(result, expected, original, approval):
+        if excluded_command(result, expected, original, approval):
             continue
         require(
             exact_binding(result.get("consumer_rescan_binding"), expected),

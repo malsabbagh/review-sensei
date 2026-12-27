@@ -114,8 +114,10 @@ and lease epoch for the same slot, a matching publication receipt, and
 the current designated App approval and successful original check. Bind
 the repository, PR, head, base, run and job IDs. Read the original failure
 and up to four signed command jobs whose review steps could have produced
-that approval. Stream each log separately and retain only its bounded
-terminal record during verification. Reject missing evidence before any
+that approval. Read GitHub's first-attempt archives one at a time in
+memory, opening only the review step identified by the job inventory.
+Limit the archive and expanded step to 16 MiB each and the terminal
+record to 16 KiB. Reject missing evidence before any
 new lease, provider call or publication. Older provider failures stay
 ineligible even after a channel update. This adds no automatic restart
 or new permission.
@@ -133,8 +135,9 @@ it had no failed job to recover. This scope can only exclude unrelated
 publications. Recovery still requires the original run and job binding
 and the current App approval. Only a different PR may identify its own
 base through its command scope. If both records are present they must agree.
-When the next step starts in the same second, require a verified transition
-immediately after the receipt.
+The signed runner separately identifies policy skips and read-only
+analysis without publication. These can only exclude a candidate. A
+whole-job log cannot prove which step emitted a successful receipt.
 Offline qualification follows one failed provider call and
 one full rescan through the same coordinator and App check, then verifies
 the retry without a new lease or model call.

@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tomllib
 import unittest
+import zipfile
 from contextlib import redirect_stdout
 from copy import deepcopy
 from dataclasses import replace
@@ -206,6 +207,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         }
         self.reads = []
         self.enterContext(patch.object(policy, "api", side_effect=self.read))
+        self.read_outcome = policy.read_job_outcome
         self.log = self.enterContext(
             patch.object(
                 policy,
@@ -248,6 +250,9 @@ class ConsumerApprovalTest(unittest.TestCase):
         else:
             self.assertEqual(job["run_id"], 45)
             raw = self.rescan_bytes(self.other_result, at="00:04:00")
+        if job["conclusion"] == "success":
+            archive = self.attempt_archive(raw, getattr(self, "post_step_log", b""))
+            return policy.rescan_step_outcome(archive, job)
         return policy.terminal_outcome(raw, job)
 
     def probe(self, verify=False, inspect=False, *, attempt=2):
@@ -460,6 +465,8 @@ class ConsumerApprovalTest(unittest.TestCase):
                 completed_at=self.rescan["updated_at"],
             )
         self.rescan_jobs["jobs"][1]["steps"][6].update(
+            number=8,
+            status="completed",
             started_at=self.rescan["created_at"],
             completed_at=self.rescan["updated_at"],
             conclusion="success",
@@ -629,67 +636,94 @@ class ConsumerApprovalTest(unittest.TestCase):
                     with self.assertRaises(policy.Ineligible):
                         self.probe(verify=verify)
 
-    def test_successful_receipt_precedes_a_same_second_upload_step(self):
+    def test_whole_job_log_cannot_authenticate_an_upload_boundary(self):
         self.provider_failure()
         job = self.rescan_jobs["jobs"][1]
-        review = job["steps"][6]
-        second = review["completed_at"]
-        header = b"##[group]Run actions/upload-artifact@" + b"a" * 40
-        prefix = b"\n2026-12-15T00:05:00.1234567Z "
-        receipt = self.rescan_log
-        self.rescan_log = receipt + prefix + header + prefix + b"  with:"
-        for upload in job["steps"][7:9]:
-            with (
-                self.subTest(step=upload["name"]),
-                patch.dict(
-                    upload, status="completed", conclusion="success", started_at=second
-                ),
-            ):
-                self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
-                self.assertEqual(self.probe(verify=True), "approved")
-        # A group in the review's own output is not a verified step break.
-        upload = job["steps"][8]
-        upload.update(status="completed", conclusion="success", started_at=second)
-        for changes, log in (
-            ({"conclusion": "skipped"}, self.rescan_log),
-            ({"started_at": "2026-12-15T00:05:01Z"}, self.rescan_log),
-            ({"status": "in_progress"}, self.rescan_log),
-            ({}, receipt + prefix + b"##[group]unrelated"),
-            ({}, receipt + prefix + b"Post job cleanup."),
-            ({}, receipt + prefix + b"more output" + prefix + header),
-            ({}, receipt + prefix + header + b"\n" + receipt),
-            ({}, prefix + header + b"\n" + receipt),
-        ):
-            with self.subTest(changes=changes), patch.dict(upload, changes):
-                with self.assertRaises(policy.Ineligible):
-                    policy.terminal_outcome(log, job)
+        job["steps"][8].update(
+            status="completed",
+            conclusion="success",
+            started_at=job["steps"][6]["completed_at"],
+        )
+        header = (
+            b"\n2026-12-15T00:05:00.1234567Z ##[group]Run actions/upload-artifact@"
+            + b"a" * 40
+        )
+        with self.assertRaises(policy.Ineligible):
+            policy.terminal_outcome(self.rescan_log + header + header, job)
 
-    def test_overlap_requires_receipt_before_the_verified_boundary(self):
+    @staticmethod
+    def attempt_archive(raw, following=b"", *, index=8, duplicate=False):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+            name = f"review _ v6/{index}_Run ReviewSensei v6 review.txt"
+            archive.writestr(name, raw)
+            if duplicate:
+                archive.writestr(name, raw)
+            archive.writestr(
+                "review _ v6/10_Upload diagnostics artifact.txt", following
+            )
+            archive.writestr("0_review _ v6.txt", raw + b"\n" + following)
+        return buf.getvalue()
+
+    def test_only_the_numbered_step_can_supply_the_terminal_receipt(self):
         self.provider_failure()
         job = self.rescan_jobs["jobs"][1]
-        end = job["steps"][6]["completed_at"]
-        same_second = self.rescan_bytes(self.rescan_outcome, at="00:05:00")
-        prefix = b"2026-12-15T00:05:00.0000000Z "
-        upload = job["steps"][8]
-        upload.update(status="completed", conclusion="success", started_at=end)
-        for changes, raw in (
-            ({}, same_second),
-            ({}, prefix + b"##[group]unknown transition\n" + same_second),
-            ({"name": "Unrecognized following step"}, same_second),
-            ({"started_at": None}, same_second),
-            ({"started_at": "2026-12-15T00:04:59Z"}, same_second),
-            ({"status": "in_progress"}, same_second),
-        ):
-            with (
-                self.subTest(changes=changes, size=len(raw)),
-                patch.dict(upload, changes),
-            ):
-                with self.assertRaises(policy.Ineligible):
-                    policy.terminal_outcome(raw, job)
-        with patch.dict(upload, started_at="2026-12-15T00:05:01Z"):
+        job["steps"][8].update(
+            status="completed",
+            conclusion="success",
+            started_at=job["steps"][6]["completed_at"],
+        )
+        receipt = self.rescan_bytes(self.rescan_outcome, at="00:05:00")
+        header = (
+            b"2026-12-15T00:05:00.1234567Z ##[group]Run actions/upload-artifact@"
+            + b"a" * 40
+        )
+        self.rescan_log = receipt
+        self.post_step_log = header + b"\n" + receipt
+        self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
+        self.assertEqual(self.probe(verify=True), "approved")
+        valid = self.attempt_archive(receipt, self.post_step_log)
+        with patch.object(subprocess, "Popen") as popen:
+            process = popen.return_value.__enter__.return_value
+            process.stdout = io.BytesIO(valid)
+            process.wait.return_value = 0
+            self.assertEqual(self.read_outcome(SLUG, job), self.rescan_outcome)
             self.assertEqual(
-                policy.terminal_outcome(same_second, job), self.rescan_outcome
+                popen.call_args.args[0][-1],
+                f"repos/{SLUG}/actions/runs/41/attempts/1/logs",
             )
+        with self.assertWarns(UserWarning):
+            duplicate = self.attempt_archive(receipt, duplicate=True)
+        for archive in (
+            b"",
+            b"not a zip",
+            valid[:-16],
+            duplicate,
+            self.attempt_archive(receipt, index=9),
+            self.attempt_archive(b"other output", receipt),
+            self.attempt_archive(receipt + b"\n" + header, header),
+            self.attempt_archive(receipt + b"\nnot timestamped"),
+            self.attempt_archive(
+                receipt + b"\n2026-12-15T00:05:01.0000000Z later output"
+            ),
+            self.attempt_archive(receipt + b"\n" + receipt),
+        ):
+            with self.subTest(size=len(archive)), self.assertRaises(policy.Ineligible):
+                policy.rescan_step_outcome(archive, job)
+        for limit in ("MAX_ATTEMPT_ARCHIVE", "MAX_REVIEW_STEP"):
+            with patch.object(policy, limit, 32), self.assertRaises(policy.Ineligible):
+                policy.rescan_step_outcome(valid, job)
+        for changes in ({"number": False}, {"number": 1}, {"status": "in_progress"}):
+            with (
+                patch.dict(job["steps"][6], changes),
+                self.assertRaises(policy.Ineligible),
+            ):
+                policy.rescan_step_outcome(valid, job)
+        with (
+            patch.dict(job["steps"][8], number=8),
+            self.assertRaises(policy.Ineligible),
+        ):
+            policy.rescan_step_outcome(valid, job)
 
     def test_successful_rerun_cannot_identify_the_approving_rescan(self):
         self.provider_failure()
@@ -896,6 +930,80 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.save_rescan()
         for verify in (False, True):
             with self.assertRaises(policy.Ineligible):
+                self.probe(verify=verify)
+
+    def test_verified_nonpublication_can_only_exclude_an_overlapping_command(self):
+        self.provider_failure()
+        self.rescans = {
+            "total_count": 2,
+            "workflow_runs": [self.rescan, dict(self.rescan, id=45)],
+        }
+        unused = runner.V6PilotRunOutcome(
+            status="skipped", diagnostic="v6_policy_writes_disabled"
+        )
+        command = WorkflowOperation(
+            HEAD,
+            "review",
+            lambda: None,
+            base_sha=BASE,
+            source_id=99,
+            command_body="@reviewsensei review",
+        )
+        with patch.object(runner, "run_v6_pilot", return_value=unused):
+            rc, self.other_result = self.cli(
+                "issue_comment", command, attempt=1, run_id=45
+            )
+        self.assertEqual(rc, 0)
+        self.assertNotIn("consumer_rescan_binding", self.other_result)
+        for trial in (
+            replace(
+                unused,
+                status="analyzed",
+                slot_key=SLOT,
+                diagnostic=None,
+                model_calls_started=1,
+                operation_model_calls_total=1,
+            ),
+            replace(unused, status="paused", diagnostic="uncertain"),
+        ):
+            with (
+                self.subTest(status=trial.status),
+                patch.object(runner, "run_v6_pilot", return_value=trial),
+            ):
+                _, record = self.cli("issue_comment", command, attempt=1, run_id=45)
+                if trial.status == "paused":
+                    self.assertNotIn("consumer_nonpublication_scope", record)
+                else:
+                    with patch.object(self, "other_result", record):
+                        self.assertEqual(self.probe(verify=True), "approved")
+        self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
+        self.assertEqual(self.probe(verify=True), "approved")
+        scope = self.other_result["consumer_nonpublication_scope"]
+        for obj, changes in (
+            (scope, {"run_id": 41}),
+            (scope, {"base": TAG}),
+            (scope, {"attempt": True}),
+            (scope, {"event": "workflow_dispatch"}),
+            (self.other_result, {"consumer_command_scope": scope}),
+            (self.other_result, {"consumer_rescan_binding": scope}),
+            (self.other_result, {"approval_review_id": 83}),
+            (self.other_result, {"github_effect_id": 82}),
+            (self.other_result, {"check_run_id": 71}),
+            (self.other_result, {"slot_key": "different"}),
+            (self.other_result, {"coordinator_state": "RECONCILING"}),
+            (self.other_result, {"status": "paused"}),
+            (self.other_result, {"diagnostic": "v6_paused_by_maintainer"}),
+            (self.other_result, {"model_calls_started": 1}),
+        ):
+            with self.subTest(changes=changes), patch.dict(obj, changes):
+                for verify in (False, True):
+                    with self.assertRaises(policy.Ineligible):
+                        self.probe(verify=verify)
+        self.rescans = {"total_count": 1, "workflow_runs": [dict(self.rescan, id=45)]}
+        for verify in (False, True):
+            with self.assertRaisesRegex(
+                policy.Ineligible, "No unique successful rescan"
+            ):
                 self.probe(verify=verify)
 
     def test_overlap_limit_holds_before_reading_candidate_logs(self):
@@ -1532,7 +1640,7 @@ class ConsumerApprovalTest(unittest.TestCase):
                 "started_at": "2026-12-15T00:05:00Z",
             }
         )
-        self.rescan_log += b"\n2026-12-15T00:05:00.0000000Z Post job cleanup."
+        self.post_step_log = b"2026-12-15T00:05:00.0000000Z Post job cleanup."
         with (
             patch.object(runner, "run_v6_pilot", side_effect=AssertionError("model")),
             patch.object(
