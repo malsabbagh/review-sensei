@@ -44,7 +44,7 @@ from ..v6_decision_evidence import (
 from ..v6_finding_history import (
     PriorFinding,
 )
-from ..v6_hosted_routing import ROUTE_INPUTS
+from ..v6_hosted_routing import ROUTE_INPUTS, WORKFLOW_CREDENTIALS
 
 V6ReadOnlyAnalysisStage = Literal[
     "event_verification",
@@ -72,14 +72,10 @@ _BACKEND_ADAPTERS: Mapping[str, str] = {
     "local-ollama": "ollama",
     "cloud-ollama": "ollama",
     "openrouter": "openrouter",
+    "openai": "openai",
     "openai-compatible": "openai-compatible",
 }
-_ALLOWED_ENV_KEYS = (
-    *ROUTE_INPUTS,
-    "OLLAMA_API_KEY",
-    "OPENROUTER_API_KEY",
-    "OPENAI_API_KEY",
-)
+_ALLOWED_ENV_KEYS = (*ROUTE_INPUTS, *WORKFLOW_CREDENTIALS)
 _COMPARE_MAX_FILES_THRESHOLD = 300
 DEFAULT_BATCH_MAX_BYTES = DEFAULT_PRIMARY_BATCH_MAX_BYTES
 DEFAULT_BATCH_MAX_FILES = DEFAULT_PRIMARY_BATCH_MAX_FILES

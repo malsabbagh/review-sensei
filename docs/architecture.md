@@ -6,6 +6,11 @@
 stage selects a provider and model. The [local CLI](explicit-llm-routing.md#openai-and-compatible-services-in-the-local-cli)
 keeps `openai` and `openai-compatible` distinct while sharing the Chat
 Completions adapter. Only the compatible selector accepts a custom endpoint.
+The [hosted planner](explicit-llm-routing.md#choosing-a-chat-endpoint)
+binds the selector, endpoint and credential reference before the runner
+reads a key. The first-party and gateway credentials are separate. Native
+Decision retains its own protocol. The Chat adapter rejects incomplete
+generations before review text can enter verdict processing.
 
 ## Standalone architecture evidence
 

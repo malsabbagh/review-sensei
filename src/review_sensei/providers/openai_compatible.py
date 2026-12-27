@@ -15,6 +15,7 @@ import ssl
 import stat
 import unicodedata
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -33,6 +34,7 @@ from ..llm_routing import LLMRouteError
 from ..models import ProviderRequest, ProviderResponse
 from ..request_packing import EncodedRequest, consume_transport, primary_adapter
 from ..validation import validate_bounded_text
+from .openai_completion import ChatEvidence, http_status
 from .openai_reasoning import openai_chat_reasoning_effort
 from .transport import (
     MAX_TRANSPORT_TIMEOUT_SECONDS,
@@ -87,8 +89,13 @@ def is_allowlisted_openai_compatible_endpoint(base_url: str) -> bool:
 
 def supports_first_party_chat_endpoint(base_url: str) -> bool:
     """Identify the fixed Chat Completions wire profile, not another API."""
-    return is_allowlisted_openai_compatible_endpoint(base_url) and (
-        urlsplit(base_url).path.rstrip("/") in {"/v1", "/v1/chat/completions"}
+    if not is_allowlisted_openai_compatible_endpoint(base_url):
+        return False
+    parsed = urlsplit(base_url)
+    return (
+        parsed.netloc.lower() in {"api.openai.com", "api.openai.com:443"}
+        and parsed.path.rstrip("/") in {"/v1", "/v1/chat/completions"}
+        and not any(c in "?#" or c.isspace() or ord(c) < 32 for c in base_url)
     )
 
 
@@ -117,12 +124,14 @@ def validate_openai_compatible_endpoint(
 
     if not isinstance(allow_custom_endpoint, bool):
         raise ValueError("allow_custom_endpoint must be a boolean")
+    if any(c == "\\" or c.isspace() or ord(c) < 32 for c in base_url):
+        raise ValueError("OpenAI-compatible endpoint contains an invalid character")
     parsed = urlsplit(base_url)
     if parsed.scheme.casefold() != "https" or parsed.hostname is None:
         raise ValueError("OpenAI-compatible endpoint must use HTTPS")
     if _openai_endpoint_has_userinfo(parsed):
         raise ValueError("OpenAI-compatible endpoint must not contain credentials")
-    if parsed.query or parsed.fragment:
+    if "?" in base_url or "#" in base_url:
         raise ValueError(
             "OpenAI-compatible endpoint must not contain a query or fragment"
         )
@@ -363,10 +372,10 @@ class OpenAICompatibleProvider:
                 timeout=timeout,
                 context=self._ssl_context,
             )
-        except TypeError as exc:
+        except TypeError:
             raise ProviderError(
                 "OpenAI-compatible opener must accept timeout and context kwargs"
-            ) from exc
+            ) from None
 
     def encode_request(self, request: ProviderRequest) -> EncodedRequest:
         binding = self._reasoning_binding
@@ -442,6 +451,21 @@ class OpenAICompatibleProvider:
             method="POST",
         )
 
+        evidence = ChatEvidence()
+        try:
+            return self._send(http_request, request, model, timeout, evidence)
+        except ProviderError:
+            evidence.warn()
+            raise
+
+    def _send(
+        self,
+        http_request: Request,
+        request: ProviderRequest,
+        model: str,
+        timeout: float,
+        evidence: ChatEvidence,
+    ) -> ProviderResponse:
         opened = False
         try:
             if self._opener is urlopen:
@@ -449,7 +473,13 @@ class OpenAICompatibleProvider:
             else:
                 response_ctx = self._call_custom_opener(http_request, timeout=timeout)
             opened = True
+            evidence.category = "response_read"
             with response_ctx as response:
+                evidence.status = http_status(getattr(response, "status", None))
+                if evidence.status is not None and not 200 <= evidence.status < 300:
+                    raise ProviderError(
+                        "OpenAI-compatible response has an unexpected HTTP status"
+                    )
                 body = read_bounded_body(
                     response,
                     request.max_response_bytes,
@@ -458,68 +488,51 @@ class OpenAICompatibleProvider:
         except ProviderError:
             raise
         except HTTPError as exc:
-            transient = exc.code == 429 or 500 <= exc.code < 600
-            failure = ProviderError if opened else ProviderHTTPRejected
+            # Keep a pre-body rejection distinct from uncertain output. Do
+            # not open the error body or log HTTP reason text or headers.
+            evidence.status = http_status(exc.code)
+            status = evidence.status or 0
+            rejected = not opened and status >= 300
+            evidence.category = "http_rejected" if rejected else "response_read"
+            transient = status == 429 or 500 <= status < 600
+            failure = ProviderHTTPRejected if rejected else ProviderError
+            retry_after = parse_retry_after_seconds(exc)
+            with suppress(OSError):
+                exc.close()
             raise failure(
-                f"OpenAI-compatible request failed with HTTP {exc.code}",
+                f"OpenAI-compatible request failed with HTTP {status or 'unknown'}",
                 transient=transient,
-                retry_after_seconds=parse_retry_after_seconds(exc),
-            ) from exc
+                retry_after_seconds=retry_after,
+            ) from None
         except (TimeoutError, URLError) as exc:
-            if isinstance(exc, HTTPError):
-                transient = exc.code == 429 or 500 <= exc.code < 600
-                raise ProviderError(
-                    f"OpenAI-compatible request failed with HTTP {exc.code}",
-                    transient=transient,
-                ) from exc
             if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
+                evidence.category = "timeout"
                 raise ProviderError(
                     "OpenAI-compatible request timed out", transient=True
-                ) from exc
+                ) from None
             transient = isinstance(exc, URLError) and urllib_error_is_transient(exc)
             raise ProviderError(
                 "OpenAI-compatible request failed", transient=transient
-            ) from exc
-        except TypeError as exc:
+            ) from None
+        except TypeError:
             # Context-manager protocol and builtin opener TypeErrors only.
             # Custom opener TypeErrors are normalized in ``_call_custom_opener``;
             # reader TypeErrors are normalized in ``read_bounded_body``.
             raise ProviderError(
                 "OpenAI-compatible response could not be opened"
-            ) from exc
+            ) from None
         except OSError as exc:
             if "timed out" in str(exc).lower():
+                evidence.category = "timeout"
                 raise ProviderError(
                     "OpenAI-compatible request timed out", transient=True
-                ) from exc
+                ) from None
             if isinstance(exc, ConnectionError):
                 raise ProviderError(
                     "OpenAI-compatible request failed", transient=True
-                ) from exc
-            raise ProviderError("OpenAI-compatible request failed") from exc
-        try:
-            body_text = body.decode("utf-8", errors="strict")
-            data = json.loads(body_text)
-        except UnicodeDecodeError as exc:
-            raise ProviderError(
-                "OpenAI-compatible response was not valid UTF-8"
-            ) from exc
-        except (TypeError, json.JSONDecodeError) as exc:
-            raise ProviderError(
-                "OpenAI-compatible response was not valid JSON"
-            ) from exc
-
-        text: object = None
-        if isinstance(data, dict):
-            choices = data.get("choices")
-            if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-                message = choices[0].get("message")
-                if isinstance(message, dict):
-                    text = message.get("content")
-        if not isinstance(text, str) or not text.strip():
-            raise ProviderError(
-                "OpenAI-compatible response did not contain review text"
-            )
+                ) from None
+            raise ProviderError("OpenAI-compatible request failed") from None
+        data, text = evidence.decode(body)
         try:
             validate_bounded_text(
                 text,
@@ -560,4 +573,5 @@ class OpenAICompatibleProvider:
             model=model,
             limits=request.limits,
             revision=revision,
+            token_usage=evidence.tokens,
         )

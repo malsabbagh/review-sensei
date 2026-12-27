@@ -1,0 +1,185 @@
+"""Bounded Chat Completions evidence. No response text is retained in diagnostics."""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass
+from typing import Any
+
+from ..errors import ProviderError
+from ..models import MAX_PROVIDER_TOKEN_COUNT, ProviderTokenUsage
+
+_LOGGER = logging.getLogger(__name__)
+_FINISH_REASONS = frozenset(
+    {"stop", "length", "content_filter", "function_call", "tool_calls"}
+)
+_ERROR_CODES = frozenset(
+    {
+        "invalid_api_key",
+        "insufficient_quota",
+        "rate_limit_exceeded",
+        "model_not_found",
+        "context_length_exceeded",
+        "unsupported_parameter",
+        "unsupported_value",
+        "invalid_request_error",
+        "server_error",
+    }
+)
+
+
+def _counter(value: object) -> int | None:
+    return (
+        value if type(value) is int and 0 <= value <= MAX_PROVIDER_TOKEN_COUNT else None
+    )
+
+
+def http_status(value: object) -> int | None:
+    return int(value) if isinstance(value, int) and 100 <= value <= 599 else None
+
+
+def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # Conflicting status or finish markers must not collapse to the last value.
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate field")
+    return fields
+
+
+@dataclass(slots=True)
+class ChatEvidence:
+    """One attempt. Keep only fixed categories, protocol enums and bounded counts."""
+
+    status: int | None = None
+    category: str = "transport"
+    finish: str | None = None
+    error_code: str | None = None
+    tokens: ProviderTokenUsage | None = None
+    reasoning_tokens: int | None = None
+
+    def warn(self) -> None:
+        fields: dict[str, object] = {
+            "category": self.category,
+            "http_status": self.status,
+            "finish_reason": self.finish,
+            "error_code": self.error_code,
+            "reasoning_tokens": self.reasoning_tokens,
+        }
+        if self.tokens is not None:
+            fields.update(
+                prompt_tokens=self.tokens.prompt_tokens,
+                completion_tokens=self.tokens.completion_tokens,
+                total_tokens=self.tokens.total_tokens,
+            )
+        _LOGGER.warning(
+            "review-sensei: provider_diagnostic %s",
+            json.dumps(
+                {k: v for k, v in fields.items() if v is not None},
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+        )
+
+    def _usage(self, raw: object) -> None:
+        if not isinstance(raw, dict):
+            return
+        counts = ProviderTokenUsage(
+            prompt_tokens=_counter(raw.get("prompt_tokens")),
+            completion_tokens=_counter(raw.get("completion_tokens")),
+            total_tokens=_counter(raw.get("total_tokens")),
+        )
+        if any(
+            n is not None
+            for n in (
+                counts.prompt_tokens,
+                counts.completion_tokens,
+                counts.total_tokens,
+            )
+        ):
+            self.tokens = counts
+        details = raw.get("completion_tokens_details")
+        if isinstance(details, dict):
+            self.reasoning_tokens = _counter(details.get("reasoning_tokens"))
+
+    def decode(self, body: bytearray) -> tuple[dict[str, Any], str]:
+        self.category = "invalid_json"
+        try:
+            data = json.loads(
+                body.decode("utf-8", errors="strict"), object_pairs_hook=_unique
+            )
+        except UnicodeDecodeError:
+            raise ProviderError(
+                "OpenAI-compatible response was not valid UTF-8"
+            ) from None
+        except (ValueError, RecursionError):
+            raise ProviderError(
+                "OpenAI-compatible response was not valid JSON"
+            ) from None
+        self.category = "invalid_envelope"
+        if not isinstance(data, dict):
+            raise ProviderError(
+                "OpenAI-compatible response did not contain review text"
+            )
+        self._usage(data.get("usage"))
+        error = data.get("error")
+        if error is not None:
+            self.category = "provider_error"
+            code = error.get("code") if isinstance(error, dict) else None
+            if isinstance(code, str) and code in _ERROR_CODES:
+                self.error_code = code
+            raise ProviderError("OpenAI-compatible response reported an error")
+        incomplete = (
+            data.get("status", "completed") != "completed"
+            or data.get("incomplete_details") is not None
+        )
+        choices = data.get("choices")
+        if (
+            not isinstance(choices, list)
+            or len(choices) != 1
+            or not isinstance(choices[0], dict)
+        ):
+            if incomplete:
+                self.category = "incomplete_generation"
+                raise ProviderError("OpenAI-compatible generation was incomplete")
+            raise ProviderError(
+                "OpenAI-compatible response did not contain review text"
+            )
+        choice = choices[0]
+        if "finish_reason" in choice:
+            finish = choice["finish_reason"]
+            self.finish = (
+                finish
+                if isinstance(finish, str) and finish in _FINISH_REASONS
+                else "unknown"
+            )
+        message = choice.get("message")
+        # Non-streaming legacy gateways may omit finish_reason. An explicit
+        # non-stop result overrides even syntactically valid empty findings.
+        if (
+            self.finish not in {None, "stop"}
+            or incomplete
+            or choice.get("status", "completed") != "completed"
+            or choice.get("error") is not None
+            or (
+                isinstance(message, dict)
+                and (
+                    message.get("tool_calls")
+                    or message.get("function_call")
+                    or message.get("status", "completed") != "completed"
+                )
+            )
+        ):
+            self.category = "incomplete_generation"
+            raise ProviderError("OpenAI-compatible generation was incomplete")
+        if isinstance(message, dict) and message.get("refusal"):
+            self.category = "refusal"
+            raise ProviderError("OpenAI-compatible response was refused")
+        text = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(text, str) or not text.strip():
+            self.category = "empty_content"
+            raise ProviderError(
+                "OpenAI-compatible response did not contain review text"
+            )
+        self.category = "invalid_response"
+        return data, text

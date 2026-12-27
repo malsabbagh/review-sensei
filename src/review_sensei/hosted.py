@@ -37,6 +37,10 @@ from .configuration import (
     resolve_inference,
 )
 from .decision_configuration import REMOTE_DECISION_ROUTES, DecisionConfiguration
+from .providers.openai_compatible import (
+    OPENAI_CHAT_BACKENDS,
+    supports_first_party_chat_endpoint,
+)
 
 RUNNER_KINDS = ("hosted", "local")
 _OUTPUT_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -180,7 +184,7 @@ def resolve_hosted_execution(
             "backend 'fixture' is a local test backend and cannot be selected "
             f"for hosted execution; set inference.backend in "
             f"{configuration.source or '.reviewsensei.yml'} to one of "
-            "local-ollama, cloud-ollama, openrouter, or openai-compatible",
+            "local-ollama, cloud-ollama, openrouter, openai, or openai-compatible",
             source=configuration.source,
         )
     policy = _hosted_policy(configuration)
@@ -197,6 +201,23 @@ def resolve_hosted_execution(
             credential_env=resolved.credential_env,
         )
     key = resolved.credential_env if resolved.credential_required else None
+    if resolved.backend in OPENAI_CHAT_BACKENDS:
+        # A host-plan preview must never probe a first-party key for a gateway.
+        first_party = supports_first_party_chat_endpoint(resolved.base_url)
+        if (first_party and key != "OPENAI_API_KEY") or (
+            not first_party
+            and key
+            in {
+                "OPENAI_API_KEY",
+                "OLLAMA_API_KEY",
+                "OPENROUTER_API_KEY",
+                "GEMINI_API_KEY",
+            }
+        ):
+            raise ConfigurationError(
+                "Hosted Chat credentials must belong to the selected endpoint",
+                diagnostic="v6_undeclared_provider_credential",
+            )
     configuration.validate_role_credentials(resolved.base_url, key)
     plan = _plan_from(resolved, policy, source=configuration.source)
     return replace(plan, decision=decision), resolved
@@ -216,7 +237,10 @@ def validate_hosted_decision_credential(
     try:
         origin = urlsplit(base_url)
         valid = (
-            backend == route.review_backend
+            (
+                backend == route.review_backend
+                or (decision.provider == "openai" and backend == "openai")
+            )
             and decision.api_key_env == credential_env
             and origin.scheme == "https"
             and origin.hostname == route.hostname

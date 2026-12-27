@@ -76,18 +76,26 @@ def _validate_caller_jobs(
     return calls
 
 
-def _validate_provider_secrets(call: dict) -> dict:
+_MANAGED_PROVIDER_SECRETS = {"OLLAMA_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY"}
+_GATEWAY_SECRET = "OPENAI_COMPATIBLE_API_KEY"
+
+
+def _validate_provider_secrets(call: dict, *, v6: bool = False) -> dict:
     secrets = call.get("secrets", {})
-    if set(secrets) != {
-        "OLLAMA_API_KEY",
-        "OPENROUTER_API_KEY",
-        "OPENAI_API_KEY",
-    } or any(value.get("required") is not False for value in secrets.values()):
+    # Existing three-key workflows remain valid rollback candidates. A v6
+    # gateway declaration and its conditional binding must appear together.
+    expected = _MANAGED_PROVIDER_SECRETS
+    if v6 and _GATEWAY_SECRET in secrets:
+        expected = expected | {_GATEWAY_SECRET}
+    if set(secrets) != expected or any(
+        not isinstance(value, dict) or value.get("required") is not False
+        for value in secrets.values()
+    ):
         raise ValueError("provider secrets must remain explicitly optional")
     return secrets
 
 
-def _validate_managed_v6_invocation(caller, inputs, secrets):
+def _validate_managed_v6_invocation(caller, inputs):
     # The managed caller passes GitHub identity and event data. The remaining
     # invocation values take their defaults in the called source.
     bindings = {
@@ -130,8 +138,10 @@ def _validate_managed_v6_invocation(caller, inputs, secrets):
             raise ValueError(
                 "v6 caller must forward the managed repository, head, PR and event bindings"
             )
+        # A gateway requires an explicit operator opt-in. A managed caller
+        # must never start forwarding the additional secret on upgrade.
         if job.get("secrets") != {
-            name: "${{ secrets." + name + " }}" for name in secrets
+            name: "${{ secrets." + name + " }}" for name in _MANAGED_PROVIDER_SECRETS
         }:
             raise ValueError(
                 "v6 caller must forward each named provider secret to itself"
@@ -164,7 +174,7 @@ def _validate_v6_surface(
         for name in minimum_required
     ):
         raise ValueError("v6 invocation identity contract is incompatible")
-    secrets = _validate_provider_secrets(call)
+    secrets = _validate_provider_secrets(call, v6=True)
     for job in v6_workflow.get("jobs", {}).values():
         permissions = job.get("permissions", v6_workflow.get("permissions", {}))
         if not isinstance(permissions, dict) or any(
@@ -172,8 +182,23 @@ def _validate_v6_surface(
         ):
             raise ValueError("reusable v6 runner expands repository write permissions")
     if workflow_source:
-        _validate_managed_v6_invocation(caller, inputs, secrets)
+        _validate_managed_v6_invocation(caller, inputs)
         _require_v6_source_entry(v6_workflow)
+        review_envs = [
+            step.get("env", {})
+            for step in v6_workflow["jobs"]["v6"]["steps"]
+            if step.get("name") == "Run ReviewSensei v6 review"
+        ]
+        if (
+            len(review_envs) != 1
+            or (_GATEWAY_SECRET in review_envs[0]) != (_GATEWAY_SECRET in secrets)
+            or any(
+                review_envs[0].get(name)
+                != f"${{{{ needs.plan.outputs.credential == '{name}' && secrets.{name} || '' }}}}"
+                for name in secrets
+            )
+        ):
+            raise ValueError("v6 review must bind only the planned provider secret")
     return _validate_caller_jobs(
         caller,
         workflow_fragment="/.github/workflows/review-sensei-v6.yml@",

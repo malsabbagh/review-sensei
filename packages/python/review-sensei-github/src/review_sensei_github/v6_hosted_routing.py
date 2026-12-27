@@ -32,6 +32,11 @@ from review_sensei.llm_routing import (
     stage_suffix,
     validate_stage_ids,
 )
+from review_sensei.providers.openai_compatible import (
+    ALLOWLISTED_OPENAI_HOSTNAME,
+    supports_first_party_chat_endpoint,
+    validate_openai_compatible_endpoint,
+)
 from review_sensei.providers.registry import ProviderSettings
 from review_sensei.stages import Stage
 
@@ -49,7 +54,10 @@ _FIXED = (*_REVIEW_ROLES, *_DECISION_ROLES)
 ROUTE_INPUTS = frozenset({"SENSEI_STAGE_ROUTES"}).union(
     *(review_route_environment_names(stage) for stage in _FIXED)
 )
-_CREDENTIALS = frozenset({"OPENAI_API_KEY", "OLLAMA_API_KEY", "OPENROUTER_API_KEY"})
+_GATEWAY_KEY = "OPENAI_COMPATIBLE_API_KEY"
+WORKFLOW_CREDENTIALS = frozenset(
+    {"OPENAI_API_KEY", _GATEWAY_KEY, "OLLAMA_API_KEY", "OPENROUTER_API_KEY"}
+)
 _LEGACY = frozenset({"REVIEWSENSEI_PROVIDER", "REVIEWSENSEI_MODEL"})
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+-]{0,255}")
 
@@ -368,9 +376,24 @@ def _resolve_bindings(
     plan, primary = resolve_hosted_execution(
         configuration, cli_provider=cli_provider, cli_model=cli_model, environ=values
     )
+    expected_key = BACKEND_DEFAULTS[plan.backend].credential_env
+    if plan.backend == "openai-compatible" and not supports_first_party_chat_endpoint(
+        plan.base_url
+    ):
+        # Only the trusted native policy can bind a distinct HTTPS service.
+        # Never treat another path or port on the OpenAI host as a gateway.
+        host = validate_openai_compatible_endpoint(
+            plan.base_url, allow_custom_endpoint=plan.allow_custom_endpoint
+        )
+        if (
+            not plan.allow_custom_endpoint
+            or host.rstrip(".") == ALLOWLISTED_OPENAI_HOSTNAME
+        ):
+            raise _reject("v6_invalid_provider_endpoint")
+        expected_key = _GATEWAY_KEY
     if plan.credential_required and (
-        plan.credential_env not in _CREDENTIALS
-        or plan.credential_env != BACKEND_DEFAULTS[plan.backend].credential_env
+        plan.credential_env not in WORKFLOW_CREDENTIALS
+        or plan.credential_env != expected_key
     ):
         raise _reject("v6_undeclared_provider_credential")
     if "decision-shadow" in requested or (

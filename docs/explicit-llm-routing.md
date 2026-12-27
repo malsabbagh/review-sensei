@@ -130,6 +130,48 @@ The pull request head, event text and working directory cannot supply routes.
 Only native policy can enable a feature, authorize remote Decision or change
 an endpoint. The planner selects a symbolic credential without reading its value.
 
+### Choosing a Chat endpoint
+
+| Primary selector | Destination | Hosted credential |
+| --- | --- | --- |
+| `openai` | `https://api.openai.com/v1/chat/completions` | `OPENAI_API_KEY` |
+| `openai-compatible` without a custom endpoint | Same first-party endpoint as before | `OPENAI_API_KEY` |
+| `openai-compatible` with a trusted HTTPS gateway | The gateway declared in native policy | `OPENAI_COMPATIBLE_API_KEY` |
+
+For the first-party route, set `SENSEI_REVIEW_PRIMARY_PROVIDER=openai`
+and explicitly select the model with `SENSEI_REVIEW_PRIMARY_MODEL`. Remove
+or update a conflicting `REVIEWSENSEI_PROVIDER`. The two selector names
+remain distinct in plans, provider options and replay even at the same URL.
+An enabled first-party Decision continues to use its own model and
+`/v1/decisions` protocol under the existing same-origin grant.
+
+For a gateway, the trusted `.reviewsensei.yml` must select
+`openai-compatible` and include an endpoint block such as
+
+```yaml
+advanced:
+  endpoint:
+    base_url: https://gateway.example.test/v1
+    allow_custom_endpoint: true
+    credential_env: OPENAI_COMPATIBLE_API_KEY
+```
+
+The managed caller does not forward a gateway key. After reviewing the
+destination, an operator can add the following mapping under the calling
+job's `secrets` in a separately managed caller using the matching workflow.
+
+```yaml
+OPENAI_COMPATIBLE_API_KEY: ${{ secrets.OPENAI_COMPATIBLE_API_KEY }}
+```
+
+Use a credential issued for that gateway. The workflow selects only the
+planned reference. A missing gateway key, runtime endpoint change or request
+for first-party Decision on a gateway stops before inference. Keep custom
+callers under operator control. Managed migration and approval recovery that
+require canonical caller bytes cannot attest a customized caller.
+
+### Stage settings
+
 For a built-in role, set a non-secret repository variable such as
 `SENSEI_REVIEW_REPLY_MODEL` or `SENSEI_REVIEW_PRIMARY_REASONING`. The two jobs
 read the same explicit list of variables. Stage settings take precedence over
@@ -170,6 +212,19 @@ retained **Verify** reuses the existing evidence with no model call. Autofix
 keeps its separate CodeSensei entry point. [Proposed ADR 0157](adr/0157-hosted-decision-role-isolation.md)
 describes offline inspection only. Independently credentialed or mixed-origin
 hosted Decisions remain unavailable.
+
+### Diagnosing a held Chat review
+
+Look for `provider_diagnostic` in the job log. The warning reports a fixed
+failure category and, when available, HTTP status, a recognized finish reason,
+a recognized provider error code and bounded provider-reported token counts.
+HTTP rejections leave the error body unread. A 429 alone cannot identify a
+quota problem. Missing counts stay unknown.
+
+A completion marked `length`, filtered, refused or incomplete cannot produce
+an approval even if its text contains valid JSON with zero findings. A
+completed answer with zero findings still passes through the ordinary
+coverage and publication checks. No new retry or output allowance is granted.
 
 ## Reasoning and provider-native options
 

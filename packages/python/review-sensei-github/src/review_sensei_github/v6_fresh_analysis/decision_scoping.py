@@ -57,9 +57,7 @@ from review_sensei.primary_diff_planner import (
     render_batch_diff_text,
     split_and_group_diff_units,
 )
-from review_sensei.providers.openai_compatible import (
-    validate_openai_compatible_endpoint,
-)
+from review_sensei.providers.openai_compatible import OPENAI_CHAT_BACKENDS
 from review_sensei.providers.openrouter import OpenRouterRoutingPolicy
 from review_sensei.providers.registry import ProviderSettings
 from review_sensei.review_decision_evidence import safe_source_path
@@ -97,7 +95,12 @@ from ..v6_finding_history import (
 )
 from ..v6_finding_markers import finding_instance_marker, finding_marker
 from ..v6_finding_targets import FindingTarget, FindingTargets
-from ..v6_hosted_routing import BoundHostedPlan, bind_routes, verify_workflow_plan
+from ..v6_hosted_routing import (
+    WORKFLOW_CREDENTIALS,
+    BoundHostedPlan,
+    bind_routes,
+    verify_workflow_plan,
+)
 from ..v6_large_pr_merge import (
     bound_merged_summary,
     select_bounded_merge_entries,
@@ -1581,10 +1584,27 @@ def v6_provider_settings(
         if isinstance(provider_base_url, str) and provider_base_url.strip()
         else plan.base_url
     )
+    effective_allow_custom = bool(allow_custom_endpoint) or plan.allow_custom_endpoint
+    if (
+        adapter_name in OPENAI_CHAT_BACKENDS
+        and effective_allow_custom != plan.allow_custom_endpoint
+    ):
+        if plan.extended or adapter_name == "openai":
+            raise ReviewInputError(
+                "trusted inference plan changed", diagnostic="v6_workflow_plan_changed"
+            )
+        # Older compatible callers supplied a redundant flag at the packaged
+        # endpoint. It conveys no authority and never reaches the transport.
+        effective_allow_custom = plan.allow_custom_endpoint
     if effective_base_url != plan.base_url:
         if plan.extended:
             raise ReviewInputError(
                 "trusted inference plan changed", diagnostic="v6_workflow_plan_changed"
+            )
+        if adapter_name in OPENAI_CHAT_BACKENDS:
+            raise ReviewInputError(
+                "Hosted Chat requires the endpoint from trusted policy",
+                diagnostic="v6_invalid_provider_endpoint",
             )
         validate_hosted_decision_credential(
             configuration.decision,
@@ -1592,23 +1612,8 @@ def v6_provider_settings(
             base_url=effective_base_url,
             credential_env=plan.credential_env,
         )
-    effective_allow_custom = bool(allow_custom_endpoint) or plan.allow_custom_endpoint
-    if adapter_name == "openai-compatible":
-        try:
-            validate_openai_compatible_endpoint(
-                effective_base_url, allow_custom_endpoint=effective_allow_custom
-            )
-        except ValueError as exc:
-            raise ReviewInputError(
-                str(exc), diagnostic="v6_invalid_provider_endpoint"
-            ) from exc
-
     cred_env = plan.credential_env
-    if plan.credential_required and cred_env not in {
-        "OLLAMA_API_KEY",
-        "OPENROUTER_API_KEY",
-        "OPENAI_API_KEY",
-    }:
+    if plan.credential_required and cred_env not in WORKFLOW_CREDENTIALS:
         raise ReviewInputError(
             "hosted credential is not declared by the workflow",
             diagnostic="v6_undeclared_provider_credential",
@@ -1639,7 +1644,9 @@ def v6_provider_settings(
     settings = ProviderSettings(
         name=adapter_name,
         model=plan.model,
-        freeze_model=plan.extended,
+        freeze_model=plan.extended
+        or adapter_name == "openai"
+        or plan.allow_custom_endpoint,
         reasoning_effort=plan.route("primary").effort,
         base_url=effective_base_url,
         api_key=api_key,

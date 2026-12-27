@@ -43,6 +43,18 @@ first-party default and its explicit custom endpoint option. Both use the
 same capability evidence at the first-party endpoint. Neither selector can
 inherit native options bound to the other.
 
+In hosted v6, require the trusted policy to bind every custom Chat service
+to an explicit HTTPS URL and the dedicated `OPENAI_COMPATIBLE_API_KEY`
+reference. The managed caller retains its existing three mappings. A custom
+caller must opt into the gateway separately. Keep the first-party key on the
+first-party endpoint for both selectors. An endpoint override cannot grant
+access to another origin. Native OpenAI Decision keeps its own protocol
+and requires a separately enabled same-origin policy.
+
+Reject explicit incomplete, filtered, refused or ambiguous Chat generations
+before interpreting findings. Retain uncertain output reservations. Emit
+only fixed categories, known protocol values and bounded counters.
+
 ## Scope
 
 The [local CLI contract](../explicit-llm-routing.md) covers discovery,
@@ -85,6 +97,9 @@ tests, mock adapter contracts and installed-wheel probes. Exercise missing
 routes, unsupported options and disabled roles with zero model calls. Reopen
 a completed result with a changed environment and verify that replay retains
 its original identity.
+Compare a complete and a truncated response containing the same empty
+findings. Check that only the complete case can pass review. Verify that a
+changed gateway, missing credential or stale digest cannot send a request.
 
 ## Rollout and rollback
 
@@ -97,6 +112,10 @@ together. Keep existing receipts and budget holds intact.
 The signed `@v6` channel retains its own workflow and package pins. The
 source change alone cannot enable these routes for existing consumers.
 A hosted rollout or rollback must use a matching workflow and wheels.
+Before rolling back an operator-managed gateway, stop new work on that
+route, settle active reviews and remove the gateway mapping. Restore the
+previous approved caller and policy together. Never repurpose a first-party
+key as the gateway credential.
 
 ## Follow-up work
 

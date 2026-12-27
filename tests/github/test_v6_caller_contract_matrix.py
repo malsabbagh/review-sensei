@@ -862,7 +862,7 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
             )
         # Plan job never receives secrets; v6 job binds each secret conditionally by name only.
         self.assertFalse(any("secrets." in str(v) for v in plan_entry_env.values()))
-        for secret_name in EXPECTED_SECRETS:
+        for secret_name in (*EXPECTED_SECRETS, "OPENAI_COMPATIBLE_API_KEY"):
             self.assertEqual(
                 v6_run_env[secret_name],
                 f"${{{{ needs.plan.outputs.credential == '{secret_name}' && secrets.{secret_name} || '' }}}}",
@@ -926,6 +926,7 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
                 "OLLAMA_API_KEY": "secret-ollama",
                 "OPENROUTER_API_KEY": "secret-openrouter",
                 "OPENAI_API_KEY": "secret-openai",
+                "OPENAI_COMPATIBLE_API_KEY": "synthetic-gateway",
                 "REVIEWSENSEI_PROVIDER_MODE": "cloud",
                 "REVIEWSENSEI_LOCAL_MODEL": "stale-local",
                 "REVIEWSENSEI_CLOUD_MODEL": "stale-cloud",
@@ -940,6 +941,7 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
                 "OLLAMA_API_KEY",
                 "OPENROUTER_API_KEY",
                 "OPENAI_API_KEY",
+                "OPENAI_COMPATIBLE_API_KEY",
             },
         )
 
@@ -1000,7 +1002,14 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
             ),
             (
                 "openai-compatible",
-                "schema: 1\ninference:\n  backend: openai-compatible\n  model: gpt-4.1\nadvanced:\n  endpoint:\n    base_url: https://gateway.example.invalid/v1\n    allow_custom_endpoint: true\n    credential_env: OPENAI_API_KEY\n",
+                "schema: 1\ninference:\n  backend: openai-compatible\n  model: gpt-4.1\nadvanced:\n  endpoint:\n    base_url: https://gateway.example.invalid/v1\n    allow_custom_endpoint: true\n    credential_env: OPENAI_COMPATIBLE_API_KEY\n",
+                {},
+                "hosted",
+                "OPENAI_COMPATIBLE_API_KEY",
+            ),
+            (
+                "openai",
+                "schema: 1\ninference:\n  backend: openai\n  model: gpt-4.1\n",
                 {},
                 "hosted",
                 "OPENAI_API_KEY",

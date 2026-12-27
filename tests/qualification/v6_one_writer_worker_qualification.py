@@ -2575,6 +2575,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             "  endpoint:\n"
             f"    base_url: https://127.0.0.1:{provider_port}/v1\n"
             "    allow_custom_endpoint: true\n"
+            "    credential_env: OPENAI_COMPATIBLE_API_KEY\n"
             + (
                 f"  resources:\n    max_provider_calls: {max_provider_calls}\n"
                 if max_provider_calls is not None
@@ -3479,7 +3480,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                             "GITHUB_REPOSITORY": REPO_FULL,
                             "GITHUB_REPOSITORY_ID": str(REPO_ID),
                             "GITHUB_REF": f"refs/pull/{pr}/merge",
-                            "OPENAI_API_KEY": PROVIDER_API_KEY,
+                            "OPENAI_COMPATIBLE_API_KEY": PROVIDER_API_KEY,
                             "REVIEWSENSEI_PROVIDER": "openai-compatible",
                             "REVIEWSENSEI_MODEL": "gpt-4o-mini",
                         },
@@ -3610,7 +3611,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                         "GITHUB_REPOSITORY": REPO_FULL,
                         "GITHUB_REPOSITORY_ID": str(REPO_ID),
                         "GITHUB_REF": f"refs/pull/{pr}/merge",
-                        "OPENAI_API_KEY": PROVIDER_API_KEY,
+                        "OPENAI_COMPATIBLE_API_KEY": PROVIDER_API_KEY,
                         "REVIEWSENSEI_PROVIDER": "openai-compatible",
                         "REVIEWSENSEI_MODEL": "gpt-4o-mini",
                     },
@@ -4198,7 +4199,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         cwd_r1.mkdir()
 
         provider_env = {
-            "OPENAI_API_KEY": PROVIDER_API_KEY,
+            "OPENAI_COMPATIBLE_API_KEY": PROVIDER_API_KEY,
             "REVIEWSENSEI_PROVIDER": "openai-compatible",
             "REVIEWSENSEI_MODEL": "gpt-4o-mini",
         }
@@ -4446,7 +4447,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                     run_id=run_id,
                     run_attempt=attempt,
                     extra_env={
-                        "OPENAI_API_KEY": PROVIDER_API_KEY,
+                        "OPENAI_COMPATIBLE_API_KEY": PROVIDER_API_KEY,
                         "GITHUB_REF": ref,
                         "GITHUB_EVENT_NAME": event,
                         "GITHUB_REPOSITORY": REPO_FULL,
@@ -4618,7 +4619,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 "GITHUB_REPOSITORY": REPO_FULL,
                 "GITHUB_REPOSITORY_ID": str(REPO_ID),
                 "GITHUB_REF": f"refs/pull/{number}/merge",
-                "OPENAI_API_KEY": PROVIDER_API_KEY,
+                "OPENAI_COMPATIBLE_API_KEY": PROVIDER_API_KEY,
             },
         )
         return [*args, "--workflow-event-path", str(event)], env
@@ -5416,7 +5417,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         cwd_r1 = self.tmp_path / "cwd-53-r1"
         cwd_r1.mkdir()
         provider_env = {
-            "OPENAI_API_KEY": PROVIDER_API_KEY,
+            "OPENAI_COMPATIBLE_API_KEY": PROVIDER_API_KEY,
             "REVIEWSENSEI_PROVIDER": "openai-compatible",
             "REVIEWSENSEI_MODEL": "gpt-4o-mini",
         }
@@ -6007,7 +6008,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         )
 
         provider_env = {
-            "OPENAI_API_KEY": PROVIDER_API_KEY,
+            "OPENAI_COMPATIBLE_API_KEY": PROVIDER_API_KEY,
             "REVIEWSENSEI_PROVIDER": "openai-compatible",
             "REVIEWSENSEI_MODEL": "gpt-4o-mini",
         }
@@ -6273,7 +6274,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             cwd_p.mkdir()
             event_args = []
             # Event planning (v6_workflow_event) does not consume provider keys;
-            # OPENAI_API_KEY is supplied only to the runner environment below.
+            # OPENAI_COMPATIBLE_API_KEY is supplied only to the runner environment below.
             event_env: dict[str, str] = {}
             if expected_diag is None:
                 event = cwd_p / "event.json"
@@ -6343,7 +6344,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                     plan[key] = value
                 self.assertEqual(plan["enabled"], "true")
                 self.assertEqual(plan["head_sha"], HEAD_SHA)
-                self.assertEqual(plan["credential"], "OPENAI_API_KEY")
+                self.assertEqual(plan["credential"], "OPENAI_COMPATIBLE_API_KEY")
                 self.assertRegex(plan["plan_sha"], r"^[0-9a-f]{64}$")
                 event_env["V6_EXPECTED_PLAN_SHA"] = plan["plan_sha"]
             res = subprocess.run(
@@ -6362,7 +6363,10 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                 env=self._runner_env(
                     run_id=9601,
                     pr_number=56,
-                    extra_env={**event_env, "OPENAI_API_KEY": PROVIDER_API_KEY},
+                    extra_env={
+                        **event_env,
+                        "OPENAI_COMPATIBLE_API_KEY": PROVIDER_API_KEY,
+                    },
                 ),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -6415,7 +6419,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         cwd_p = self.tmp_path / "cwd-57"
         cwd_p.mkdir()
         provider_env = {
-            "OPENAI_API_KEY": PROVIDER_API_KEY,
+            "OPENAI_COMPATIBLE_API_KEY": PROVIDER_API_KEY,
             "REVIEWSENSEI_PROVIDER": "openai-compatible",
             "REVIEWSENSEI_MODEL": "gpt-4o-mini",
         }
@@ -6476,7 +6480,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
         cwd_p = self.tmp_path / "cwd-58"
         cwd_p.mkdir()
         provider_env = {
-            "OPENAI_API_KEY": PROVIDER_API_KEY,
+            "OPENAI_COMPATIBLE_API_KEY": PROVIDER_API_KEY,
             "REVIEWSENSEI_PROVIDER": "openai-compatible",
             "REVIEWSENSEI_MODEL": "gpt-4o-mini",
         }
@@ -6552,7 +6556,8 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
                     + ["--expected-app-id", str(APP_ID)],
                     cwd=self.tmp_path,
                     env=self._runner_env(
-                        run_id=run_id, extra_env={"OPENAI_API_KEY": PROVIDER_API_KEY}
+                        run_id=run_id,
+                        extra_env={"OPENAI_COMPATIBLE_API_KEY": PROVIDER_API_KEY},
                     ),
                     capture_output=True,
                     text=True,
@@ -6740,7 +6745,7 @@ class V6OneWriterWorkerQualificationTests(unittest.TestCase):
             "trusted-policy-gen2-continuity", provider_port
         )
         provider_env = {
-            "OPENAI_API_KEY": PROVIDER_API_KEY,
+            "OPENAI_COMPATIBLE_API_KEY": PROVIDER_API_KEY,
             "REVIEWSENSEI_PROVIDER": "openai-compatible",
             "REVIEWSENSEI_MODEL": "gpt-4o-mini",
         }

@@ -286,6 +286,9 @@ only named route variables and a bounded stage map. The planner emits a plan
 digest and a symbolic credential name. Only the admitted credential is
 available to the provider factory. Decision cannot request a second key or
 another origin. Recovery compares route identities without storing key values.
+The [optional gateway mapping](explicit-llm-routing.md#choosing-a-chat-endpoint)
+belongs to an operator-managed caller. Neither the generated caller nor the
+planning job receives an additional credential by default.
 
 ## Optional review decisions
 
@@ -335,7 +338,8 @@ before sending private or regulated code.
 
 ## OpenAI-compatible adapter
 
-The `openai-compatible` adapter and `fast-triage` profile send the same
+The `openai` selector, the default `openai-compatible` route and the
+`fast-triage` profile send the same
 provider-facing review payload to `https://api.openai.com/v1` using a bearer
 token from the caller-supplied `OPENAI_API_KEY` value. The adapter rejects
 redirects, requires HTTPS, and does not fall back to Ollama. Custom hosts
@@ -345,6 +349,14 @@ YAML permission bound to the declared endpoint. Hosted review and reply consume
 only the frozen trusted policy commit, so PR head configuration cannot redirect
 the provider credential. Review the current OpenAI retention, training,
 residency, and deletion terms before selecting this profile.
+
+Hosted gateways require a dedicated `OPENAI_COMPATIBLE_API_KEY` and an
+explicit trusted HTTPS endpoint. Chat failure warnings contain only a
+category, an optional HTTP status, recognized finish and error codes and
+bounded token counters. They exclude headers, URLs, prompts, model text,
+credential values and raw error bodies. The adapter leaves rejected HTTP
+bodies unread. A provider's reported usage cannot release a reservation
+for uncertain output.
 
 ## Google Gemini Developer API
 

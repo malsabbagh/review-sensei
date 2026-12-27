@@ -319,7 +319,8 @@ Common adapter choices and example model IDs (not fallback models):
 | `local-ollama` | Self-hosted runner labelled `ollama`, loopback API | none required | `qwen3.5:4b` |
 | `cloud-ollama` | `ubuntu-latest` + Ollama Cloud | `OLLAMA_API_KEY` | `deepseek-v4.1-flash:cloud` |
 | `openrouter` | `ubuntu-latest` + OpenRouter | `OPENROUTER_API_KEY` | `deepseek/deepseek-v4.1-flash` |
-| `openai-compatible` | `ubuntu-latest` + a gateway you select | `OPENAI_API_KEY`, or `advanced.endpoint.credential_env` | `gpt-4o-mini` |
+| `openai` | First-party OpenAI Chat Completions | `OPENAI_API_KEY` | `gpt-4o-mini` |
+| `openai-compatible` | First-party by default or an approved gateway | `OPENAI_API_KEY` for first-party, `OPENAI_COMPATIBLE_API_KEY` for a hosted gateway | `gpt-4o-mini` |
 
 An explicit `local-ollama` route does not require `OLLAMA_API_KEY`.
 Cloud egress is explicit opt-in: select `cloud-ollama` and provide
@@ -329,9 +330,9 @@ and the name of the environment variable that holds its credential. YAML-only
 permission reaches the adapter for that endpoint. A different CLI `--base-url`
 requires `--allow-custom-endpoint`; named profiles retain their fixed endpoints.
 Hosted review and reply resolve permission from the frozen trusted default-branch
-policy commit. Hosted credential references remain restricted to the workflow
-secrets `OLLAMA_API_KEY`, `OPENROUTER_API_KEY`, and `OPENAI_API_KEY`; use
-`OPENAI_API_KEY` for a hosted OpenAI-compatible gateway. The model
+policy commit. For the v6 source candidate, a custom gateway requires its
+own key and an [operator-managed caller mapping](explicit-llm-routing.md#choosing-a-chat-endpoint).
+Keep `OPENAI_API_KEY` on the first-party origin. The model
 slug must match the selected backend shape (Ollama slugs for local/cloud,
 `vendor/model` slugs for OpenRouter); a cross-backend value fails closed before
 any provider call.
@@ -905,7 +906,7 @@ mappings: they do not read secret values during setup, and the App never
 creates, retrieves, logs, persists, or interpolates a secret value into
 generated output. Add the customer-owned secret for the backend you select
 (`OLLAMA_API_KEY` for `cloud-ollama`, `OPENROUTER_API_KEY` for `openrouter`,
-`OPENAI_API_KEY` for `openai-compatible`) and leave the others unset. A backend
+`OPENAI_API_KEY` for first-party Chat) and leave the others unset. A backend
 whose credential is required fails closed before any provider call when its
 secret is not available to the workflow.
 

@@ -1652,7 +1652,7 @@ class InstalledWorkflowTests(unittest.TestCase):
         )
         self.writes.clear()
 
-    def test_mention_provider_model_and_endpoint_overrides_in_both_modes(self):
+    def test_mention_uses_a_trusted_gateway_and_explicit_model_in_both_modes(self):
         config_path = self.tmp / ".reviewsensei.yml"
         overrides = (
             "--provider",
@@ -1665,7 +1665,10 @@ class InstalledWorkflowTests(unittest.TestCase):
         )
         for writes in (False, True):
             config_path.write_text(
-                f"schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: {'true' if writes else 'false'}\n",
+                "schema: 1\ninference:\n  backend: openai-compatible\n  model: trusted-model\n"
+                "advanced:\n  endpoint:\n    base_url: https://custom.example/v1\n"
+                "    allow_custom_endpoint: true\n    credential_env: OPENAI_COMPATIBLE_API_KEY\n"
+                f"github:\n  writes: {'true' if writes else 'false'}\n",
                 encoding="utf-8",
             )
             for kind in ("issue_comment", "pull_request_review_comment"):
@@ -1713,7 +1716,10 @@ class InstalledWorkflowTests(unittest.TestCase):
                             kind,
                             payload,
                             extra_args=overrides,
-                            env_overrides={"OPENAI_API_KEY": "sk-test-custom"},
+                            env_overrides={
+                                "OPENAI_COMPATIBLE_API_KEY": "synthetic-custom",
+                                "OPENAI_API_KEY": "synthetic-unselected",
+                            },
                         )
                     self.assertEqual(
                         result["status"],
@@ -1724,6 +1730,7 @@ class InstalledWorkflowTests(unittest.TestCase):
                     self.assertEqual(settings.name, "openai-compatible")
                     self.assertEqual(settings.model, "custom-model")
                     self.assertEqual(settings.base_url, "https://custom.example/v1")
+                    self.assertEqual(settings.api_key, "synthetic-custom")
                     self.assertTrue(settings.allow_custom_endpoint)
 
     def test_mention_rejects_disallowed_endpoint_and_plan_drift_before_inference(self):

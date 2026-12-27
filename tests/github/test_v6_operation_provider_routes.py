@@ -68,7 +68,7 @@ KEYS = {
 
 class InstalledOperationProviderRoutesTest(unittest.TestCase):
     @contextmanager
-    def fixture(self, route, kind):
+    def fixture(self, route, kind, *, finish_reason="stop"):
         h = _Wave2BHarness()
         try:
             h.setUp()
@@ -172,7 +172,10 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                     else {
                         "model": route.model,
                         "choices": [
-                            {"finish_reason": "stop", "message": {"content": encoded}}
+                            {
+                                "finish_reason": finish_reason,
+                                "message": {"content": encoded},
+                            }
                         ],
                     }
                 )
@@ -216,6 +219,41 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
         with patch.dict(os.environ, env):
             plan_workflow()
         return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+    def test_first_party_empty_findings_require_a_complete_generation(self):
+        route = Route(
+            "openai",
+            "gpt-5.1",
+            "https://api.openai.com/v1/chat/completions",
+            "OPENAI_API_KEY",
+        )
+        for finish in ("stop", "length"):
+            with (
+                self.subTest(finish=finish),
+                self.fixture(route, "pull_request", finish_reason=finish) as (
+                    h,
+                    requests,
+                ),
+                patch.dict(os.environ, {"SENSEI_REVIEW_PRIMARY_REASONING": "medium"}),
+            ):
+                plan = self.plan(h, "pull_request")
+                self.assertEqual(plan["credential"], route.credential)
+                with patch.dict(os.environ, {"V6_EXPECTED_PLAN_SHA": plan["plan_sha"]}):
+                    rc, outcome = h._invoke_cli("pull_request")
+                self.assertEqual(requests, [route.endpoint])
+                self.assertEqual(h.wire_efforts, ["medium"])
+                states = [r["state"] for r in h.pr.reviews]
+                if finish == "stop":
+                    self.assertEqual(rc, 0, outcome)
+                    self.assertEqual(states, ["COMMENTED", "APPROVED"])
+                    self.assertEqual(outcome["check_conclusion"], "success")
+                else:
+                    self.assertNotEqual(rc, 0, outcome)
+                    self.assertNotIn("APPROVED", states)
+                    self.assertNotIn(
+                        "success", [c["conclusion"] for c in h.pr.check_runs]
+                    )
+                    self.assertEqual(outcome["model_calls_started"], 1)
 
     def test_reviews_and_mentions_use_only_the_selected_route(self):
         for route in ROUTES:

@@ -1234,6 +1234,16 @@ class _SimulatedPRSurface:
 class V6OneWriterRunnerTests(unittest.TestCase):
     """Comprehensive Phase 4 tests for v6 runner, workflow, and PR-only recovery."""
 
+    def _gateway_policy(self) -> Path:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / ".reviewsensei.yml").write_text(
+            "schema: 1\ninference:\n  backend: openai-compatible\n  model: gpt-4o-mini\n"
+            "advanced:\n  endpoint:\n    base_url: https://127.0.0.1:8443/v1\n"
+            "    allow_custom_endpoint: true\n    credential_env: OPENAI_COMPATIBLE_API_KEY\n",
+            encoding="utf-8",
+        )
+        return root
+
     def test_status_requires_explicit_active_run_confirmation_when_requested(
         self,
     ) -> None:
@@ -4663,7 +4673,9 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 )
 
         with (
-            mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test-key"}),
+            mock.patch.dict(
+                os.environ, {"OPENAI_COMPATIBLE_API_KEY": "synthetic-gateway"}
+            ),
             mock.patch(
                 "review_sensei_github.v6_fresh_analysis.ReviewService",
                 _FakeService,
@@ -4678,6 +4690,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
                 provider="openai-compatible",
                 model="gpt-4o-mini",
+                policy_root=self._gateway_policy(),
                 provider_base_url="https://127.0.0.1:8443/v1",
                 allow_custom_endpoint=True,
                 batch_max_bytes=700,
@@ -5917,7 +5930,9 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             raise AssertionError(f"unexpected call: {call}")
 
         with (
-            mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test-key"}),
+            mock.patch.dict(
+                os.environ, {"OPENAI_COMPATIBLE_API_KEY": "synthetic-gateway"}
+            ),
             mock.patch(
                 "review_sensei_github.v6_fresh_analysis.ReviewService", _FakeService
             ),
@@ -5931,6 +5946,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
                 provider="openai-compatible",
                 model="gpt-4o-mini",
+                policy_root=self._gateway_policy(),
                 provider_base_url="https://127.0.0.1:8443/v1",
                 allow_custom_endpoint=True,
             )
@@ -5980,7 +5996,9 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             raise AssertionError(f"unexpected call: {call}")
 
         with (
-            mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test-key"}),
+            mock.patch.dict(
+                os.environ, {"OPENAI_COMPATIBLE_API_KEY": "synthetic-gateway"}
+            ),
             mock.patch(
                 "review_sensei_github.v6_fresh_analysis.ReviewService", _FakeService
             ),
@@ -5994,6 +6012,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
                 provider="openai-compatible",
                 model="gpt-4o-mini",
+                policy_root=self._gateway_policy(),
                 provider_base_url="https://127.0.0.1:8443/v1",
                 allow_custom_endpoint=True,
             )
@@ -6015,7 +6034,9 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             raise AssertionError(f"unexpected call: {call}")
 
         with (
-            mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test-key"}),
+            mock.patch.dict(
+                os.environ, {"OPENAI_COMPATIBLE_API_KEY": "synthetic-gateway"}
+            ),
             self.assertRaises(ReviewInputError) as mb_exc,
         ):
             run_v6_fresh_pr_analysis(
@@ -6027,6 +6048,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
                 provider="openai-compatible",
                 model="gpt-4o-mini",
+                policy_root=self._gateway_policy(),
                 provider_base_url="https://127.0.0.1:8443/v1",
                 allow_custom_endpoint=True,
             )

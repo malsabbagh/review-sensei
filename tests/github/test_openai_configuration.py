@@ -345,7 +345,8 @@ class OpenAIConfigurationTests(IsolatedWorkingDirectoryMixin, unittest.TestCase)
         self.assertTrue(self.requests)
 
     def test_read_only_commands_report_permission_and_validate_same_endpoint(self):
-        self.write_config()
+        self.write_config(configuration(credential="OPENAI_COMPATIBLE_API_KEY"))
+        self.environment = {"OPENAI_COMPATIBLE_API_KEY": KEY}
         for command in ("doctor", "plan", "host-plan"):
             with self.subTest(command=command):
                 status, output, error = self.invoke([command, "--json"])

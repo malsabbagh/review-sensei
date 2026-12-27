@@ -4,17 +4,19 @@ import ssl
 import tempfile
 import unittest
 from http.client import RemoteDisconnected
-from unittest.mock import patch
-from urllib.error import URLError
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError, URLError
 
 import certifi
 
-from review_sensei.errors import ProviderError
+from review_sensei.errors import ProviderError, ProviderHTTPRejected
 from review_sensei.models import ProviderRequest
+from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.providers.openai_compatible import (
     OpenAICompatibleProvider,
     is_allowlisted_openai_compatible_endpoint,
 )
+from review_sensei.request_packing import dispatch_primary
 
 
 class _Response:
@@ -57,6 +59,177 @@ class _EnterTypeErrorResponse:
 
     def read(self, size: int):
         return b"{}"
+
+
+class ChatCompletionEvidenceTest(unittest.TestCase):
+    clean = '{"summary":"No actionable findings.","comments":[]}'
+
+    def dispatch(self, reply):
+        self.sent = []
+
+        def opener(request, timeout, context):
+            self.sent.append(request.full_url)
+            if isinstance(reply, Exception):
+                raise reply
+            response = _Response(
+                reply if isinstance(reply, bytes) else json.dumps(reply).encode()
+            )
+            response.status = 200
+            return response
+
+        self.tracker = ResourceBudgetTracker(
+            ResourceBudget.create(max_provider_calls=2)
+        )
+        self.request = ProviderRequest(prompt="private-prompt")
+        adapter = OpenAICompatibleProvider(
+            model="gpt-5.1", api_key="private-key", opener=opener, first_party_only=True
+        )
+        return dispatch_primary(adapter, self.request, self.tracker, require_wire=True)
+
+    def failure(self, reply, *, rejected=False):
+        with self.assertLogs("review_sensei.providers", level="WARNING") as logs:
+            with self.assertRaises(ProviderError) as held:
+                self.dispatch(reply)
+        self.assertEqual(isinstance(held.exception, ProviderHTTPRejected), rejected)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(
+            self.tracker.response_bytes_reserved,
+            0 if rejected else self.request.max_response_bytes,
+        )
+        self.assertEqual(self.tracker.transport_retries, 0)
+        self.assertNotIn("private-", str(held.exception) + str(logs.output))
+        self.assertNotIn("No actionable findings", str(logs.output))
+        [record] = logs.records
+        return json.loads(record.getMessage().split("provider_diagnostic ", 1)[1])
+
+    def test_complete_empty_findings_and_explicit_truncation_have_opposite_results(
+        self,
+    ):
+        usage = {
+            "prompt_tokens": 18,
+            "completion_tokens": 7,
+            "total_tokens": 25,
+            "completion_tokens_details": {
+                "reasoning_tokens": 4,
+                "private-detail": "private-value",
+            },
+        }
+        choice = {"finish_reason": "stop", "message": {"content": self.clean}}
+        reply = {"choices": [choice], "usage": usage}
+        result = self.dispatch(reply)
+        self.assertEqual(result.text, self.clean)
+        self.assertEqual(result.token_usage.total_tokens, 25)
+        self.assertEqual(self.tracker.response_bytes_reserved, 0)
+        self.assertEqual(len(self.sent), 1)
+        choice["finish_reason"] = "length"
+        self.assertEqual(
+            self.failure(reply),
+            {
+                "category": "incomplete_generation",
+                "finish_reason": "length",
+                "http_status": 200,
+                "prompt_tokens": 18,
+                "completion_tokens": 7,
+                "total_tokens": 25,
+                "reasoning_tokens": 4,
+            },
+        )
+        choice["finish_reason"] = "stop"
+        self.assertEqual(
+            self.failure(dict(reply, status="incomplete"))["category"],
+            "incomplete_generation",
+        )
+
+    def test_untrusted_metadata_and_ambiguous_replies_never_escape(self):
+        choice = {"message": {"content": self.clean}}
+        usage = {
+            "total_tokens": -1,
+            "prompt_tokens": True,
+            "completion_tokens": "private-count",
+            "completion_tokens_details": {"reasoning_tokens": 2**80},
+        }
+        for finish in (
+            None,
+            "private-unrecognized",
+            {"private-field": 1},
+            "content_filter",
+            "tool_calls",
+        ):
+            with self.subTest(finish=finish):
+                diagnostic = self.failure(
+                    {"choices": [dict(choice, finish_reason=finish)], "usage": usage}
+                )
+                self.assertEqual(
+                    set(diagnostic), {"category", "finish_reason", "http_status"}
+                )
+                self.assertEqual(diagnostic["category"], "incomplete_generation")
+        for reply, category in (
+            ({"choices": [choice, choice]}, "invalid_envelope"),
+            ({"status": "incomplete"}, "incomplete_generation"),
+            (
+                {"choices": [dict(choice, error={"message": "private-reason"})]},
+                "incomplete_generation",
+            ),
+            (
+                {
+                    "choices": [choice],
+                    "incomplete_details": {"reason": "private-detail"},
+                },
+                "incomplete_generation",
+            ),
+            (
+                b'{"choices":[{"finish_reason":"length","finish_reason":"stop","message":{"content":"private-result"}}]}',
+                "invalid_json",
+            ),
+            (
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": self.clean,
+                                "refusal": "private-refusal",
+                            }
+                        }
+                    ]
+                },
+                "refusal",
+            ),
+            ({"choices": [{"message": {"content": ""}}]}, "empty_content"),
+            (
+                {"choices": [choice], "error": {"code": "private-code"}},
+                "provider_error",
+            ),
+            (b"private-body", "invalid_json"),
+            (bytes([255]), "invalid_json"),
+        ):
+            with self.subTest(category=category):
+                self.assertEqual(self.failure(reply)["category"], category)
+
+    def test_http_rejection_never_reads_a_body_or_implies_a_quota_diagnosis(self):
+        body = Mock()
+        body.read.side_effect = AssertionError("unexpected error body read")
+        error = HTTPError(
+            "https://example.invalid/private-url", 429, "private-error", {}, body
+        )
+        self.assertEqual(
+            self.failure(error, rejected=True),
+            {"category": "http_rejected", "http_status": 429},
+        )
+        body.read.assert_not_called()
+        body.close.assert_called_once()
+        self.assertEqual(
+            self.failure(
+                {"error": {"code": "model_not_found", "message": "private-details"}}
+            ),
+            {
+                "category": "provider_error",
+                "error_code": "model_not_found",
+                "http_status": 200,
+            },
+        )
+        self.assertEqual(
+            self.failure(TimeoutError("private-message")), {"category": "timeout"}
+        )
 
 
 class OpenAICompatibleProviderTests(unittest.TestCase):
@@ -376,7 +549,6 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
         self.assertEqual(provider._ssl_context.verify_mode, ssl.CERT_REQUIRED)
 
     def test_http_rate_limit_and_server_errors_are_transient(self):
-        from urllib.error import HTTPError
 
         for code in (429, 500, 503):
             with self.subTest(code=code):
@@ -393,7 +565,6 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
 
     def test_http_429_honors_bounded_retry_after_seconds(self):
         from email.message import Message
-        from urllib.error import HTTPError
 
         headers = Message()
         headers["Retry-After"] = "8"
