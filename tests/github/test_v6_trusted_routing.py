@@ -283,6 +283,15 @@ class HostedChatRouteTest(unittest.TestCase):
                 send.assert_called_once()
                 request = send.call_args.args[0]
                 self.assertEqual(request.full_url, encoded.endpoint)
+                sent = json.loads(request.data)
+                self.assertEqual(
+                    {
+                        key: sent[key]
+                        for key in ("max_tokens", "max_completion_tokens")
+                        if key in sent
+                    },
+                    {wire_cap: 32768},
+                )
                 self.assertEqual(
                     request.get_header("Authorization"), f"Bearer {settings.api_key}"
                 )

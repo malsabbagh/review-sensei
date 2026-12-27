@@ -114,6 +114,29 @@ class ChatCompletionEvidenceTest(unittest.TestCase):
                 result = self.failure({"choices": [{"message": message}]})
                 self.assertEqual(result["category"], "invalid_envelope")
 
+    def test_local_text_requires_unambiguous_tool_and_refusal_fields(self):
+        for metadata in (
+            {},
+            {"tool_calls": [], "function_call": None, "refusal": None},
+            {"tool_calls": None},
+        ):
+            with self.subTest(metadata=metadata):
+                message = dict(metadata, content=self.clean)
+                self.assertEqual(
+                    self.dispatch({"choices": [{"message": message}]}).text, self.clean
+                )
+        for field in ("tool_calls", "function_call", "refusal"):
+            for value in ({}, False, 0, "", []):
+                if field == "tool_calls" and value == []:
+                    continue
+                with self.subTest(field=field, value=value):
+                    message = {"content": self.clean, field: value}
+                    result = self.failure({"choices": [{"message": message}]})
+                    self.assertEqual(
+                        result["category"],
+                        "refusal" if field == "refusal" else "incomplete_generation",
+                    )
+
     def test_complete_empty_findings_and_explicit_truncation_have_opposite_results(
         self,
     ):

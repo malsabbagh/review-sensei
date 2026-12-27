@@ -222,15 +222,11 @@ class ChatEvidence:
             tools = message.get("tool_calls")
             function = message.get("function_call")
             refusal = message.get("refusal")
-            # In hosted text reviews, null or an absent field means no action.
+            # In text reviews, null or an absent field means no action.
             # An empty tool list is also valid. False, zero and empty objects
             # must not be interpreted as affirmative completion evidence.
-            if strict:
-                has_calls = tools not in (None, []) or function is not None
-                refused = refusal is not None
-            else:
-                has_calls = bool(tools or function)
-                refused = bool(refusal)
+            has_calls = tools not in (None, []) or function is not None
+            refused = refusal is not None
         else:
             has_calls = refused = False
         if (

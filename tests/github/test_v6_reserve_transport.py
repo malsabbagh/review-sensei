@@ -24,7 +24,16 @@ from tests.support.provider_common_flow_contract import assert_transport_admissi
 
 
 class ReserveTransportTests(unittest.TestCase):
-    def _run(self, statuses, *, reserve, retry_after=0, gateway=False, framing="exact"):
+    def _run(
+        self,
+        statuses,
+        *,
+        reserve,
+        retry_after=0,
+        gateway=False,
+        framing="exact",
+        version="1.1",
+    ):
         harness = pilot.PrimaryCallBudgetTests()
         config, _, decision = harness._prepare([0], cap=1)
         context = config.fresh_analysis_context_loader()
@@ -86,7 +95,7 @@ class ReserveTransportTests(unittest.TestCase):
             if status != 200:
                 if framing == "no_error_wire":
                     raise HTTPError(request.full_url, status, "no wire", {}, None)
-                prefix = f"HTTP/1.1 {status} Error\r\nRetry-After: {retry_after}\r\n".encode()
+                prefix = f"HTTP/{version} {status} Error\r\nRetry-After: {retry_after}\r\n".encode()
                 fixed = f"Content-Length: {len(error_body)}\r\n".encode()
                 if framing == "chunked_ows":
                     fixed = b"Transfer-Encoding: \tChUnKeD \t\r\n"
@@ -210,7 +219,7 @@ class ReserveTransportTests(unittest.TestCase):
             sock = Mock()
             sock.settimeout.side_effect = timeouts.append
             sock.makefile.return_value = TrackedWire(
-                f"HTTP/1.1 200 OK\r\n{headers}\r\n\r\n".encode() + body
+                f"HTTP/{version} 200 OK\r\n{headers}\r\n\r\n".encode() + body
             )
             response_type = (
                 HTTPResponse
@@ -367,6 +376,22 @@ class ReserveTransportTests(unittest.TestCase):
                 self.assertEqual(result.status, "completed", result.diagnostic)
                 self.assertEqual(usage.transport_retries, 1)
                 self.assertEqual(usage.output_reserved, 0)
+
+    def test_http_10_never_qualifies_chunked_success_or_retry(self):
+        for status in (200, 429):
+            with self.subTest(status=status):
+                result, usage = self._run(
+                    [status], reserve=1, framing="chunked_ows", version="1.0"
+                )
+                self.assertEqual(result.status, "hold")
+                self.assertEqual(usage.metered_calls, 1)
+                self.assertEqual(usage.transport_retries, 0)
+                self.assertGreater(usage.output_reserved, 0)
+        # A complete response with a fixed length remains well framed.
+        result, usage = self._run([429, 200], reserve=1, version="1.0")
+        self.assertEqual(result.status, "completed", result.diagnostic)
+        self.assertEqual(usage.transport_retries, 1)
+        self.assertEqual(usage.output_reserved, 0)
 
     def test_first_party_rate_limit_requires_a_complete_http_head(self):
         for framing in (
