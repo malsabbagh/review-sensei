@@ -17,7 +17,6 @@ from ..models import ProviderRequest, ProviderResponse, ProviderTokenUsage
 from ..request_packing import EncodedRequest, consume_transport, primary_adapter
 from ..review_decision_contract import strict_json
 from ..stage_limits import (
-    COMPATIBILITY_OUTPUT_TOKENS,
     StageLimits,
     output_limit,
     valid_tokens,
@@ -170,7 +169,7 @@ class GeminiProvider:
         api_key: str | None,
         base_url: str = GEMINI_BASE_URL,
         timeout_seconds: float = 120,
-        max_output_tokens: int | None = COMPATIBILITY_OUTPUT_TOKENS,
+        max_output_tokens: int | None = None,
         stage_limits: StageLimits = StageLimits(),
         allow_model_override: bool = True,
     ) -> None:

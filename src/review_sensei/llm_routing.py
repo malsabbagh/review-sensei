@@ -16,7 +16,6 @@ from .stage_limits import (
     LIMIT_FIELDS,
     TIMEOUT_SECONDS_CEILING,
     StageLimits,
-    compatibility_output,
     valid_stage_value,
 )
 
@@ -145,17 +144,10 @@ def resolve_limits(
     layers: tuple[RouteLayer, ...], *, backend: str, default_timeout: float | None
 ) -> StageLimits:
     """Independent fields inherit separately, including across provider changes."""
-    output = compatibility_output(backend)
     defaults = StageLimits(
-        max_output_tokens=output,
         timeout_seconds=default_timeout,
         sources=(
-            (
-                "max_output_tokens",
-                "packaged compatibility allowance"
-                if output
-                else "packaged provider default",
-            ),
+            ("max_output_tokens", "packaged provider default"),
             ("timeout_seconds", "packaged transport timeout"),
         ),
     )
@@ -174,9 +166,11 @@ def resolve_limits(
         if limits.source(name):
             sources.append((name, limits.source(name)))
     resolved = StageLimits(**selected, sources=tuple(sources))
+    # A fixture has no generation wire. Keep explicit unsupported options invalid.
     if (
-        resolved.max_output_tokens == "provider_default"
+        resolved.wire_output_tokens is None
         and backend not in GENERATION_POLICY.optional_output_field
+        and (backend != "fixture" or resolved.max_output_tokens is not None)
     ):
         raise LLMRouteError(
             "llm_route_incompatible",

@@ -52,24 +52,19 @@ def _read_document(name: str, schema: str) -> Mapping[str, Any]:
 @dataclass(frozen=True)
 class GenerationPolicy:
     optional_output_field: frozenset[str]
-    compatibility_bounded: frozenset[str]
-    compatibility_output_tokens: int
-    compatibility_verification_floor: int
-    compatibility_verification_per_candidate: int
-    compatibility_evidence_followup: int
     assessment_planning_tokens: int
     assessment_framing_tokens: int
     assessment_tokens_per_finding: int
 
 
 def packaged_generation_policy() -> GenerationPolicy:
-    """Adapter capabilities and legacy spend policy, independent of model IDs."""
+    """Adapter wire capabilities and planning policy, independent of model IDs."""
     row = _read_document(PROFILE_RESOURCE, PROFILE_SCHEMA).get("generation_policy")
     if not isinstance(row, dict) or set(row) != set(GenerationPolicy.__annotations__):
         raise _invalid()
     fields = dict(row)
     for name, value in row.items():
-        if name in {"optional_output_field", "compatibility_bounded"}:
+        if name == "optional_output_field":
             if not isinstance(value, list) or not all(
                 type(item) is str and item for item in value
             ):

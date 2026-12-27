@@ -1064,6 +1064,7 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             opener=opener,
             allow_model_override=False,
             require_completion_metadata=True,
+            max_output_tokens=1024,
         )
         service = ReviewService(
             verifier,

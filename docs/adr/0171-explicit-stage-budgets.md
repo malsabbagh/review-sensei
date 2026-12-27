@@ -21,9 +21,11 @@ Resolve the operational fields independently for each admitted generation
 stage. Use the [routing precedence](../explicit-llm-routing.md#operational-allowances)
 for each field. Report the source, requested value and effective bound.
 An explicit integer selects a wire ceiling. On a supporting adapter,
-`provider_default` omits the field. The packaged compatibility policy preserves
-existing spend when an operator has made neither choice. Immutable profiles
-keep their own limits. Require the existing provider and model selection.
+leaving the allowance unset omits the field. An explicit `provider_default`
+also clears an inherited integer. Verification and evidence follow-ups use
+the same rule. Require an explicit positive integer when the adapter needs
+a numeric limit. Immutable profiles keep their own limits. Require the
+existing provider and model selection.
 
 Keep context reservation, response bytes, stage calls and retries, aggregate
 calls, deadline and delivery limits separate. Only a qualified provider contract
@@ -49,14 +51,16 @@ rules, publishing, the signed channel and secrets remain outside this change.
 
 Operators can choose an allowance above the old application ceiling. The
 selected model and endpoint can still reject it. Omitting a wire field may
-increase cost and requires an explicit choice on previously bounded routes.
+increase cost. Operators who want the previous ceiling can explicitly set
+`max_output_tokens: 2048` before upgrading.
 No retry can raise the requested allowance automatically. Reuse fails closed
 when the bound request or its policy changes. Existing metered work must
 retain its original counters and deadline.
 
 ## Alternatives considered
 
-A larger global default would change costs for unrelated reviews. A table of
+A fixed fallback hides a wire constraint from operators who select only a
+model and effort. Even a larger number can cut off reasoning. A table of
 model sizes would require the application to guess the capacity of gateways
 and private deployments. Equal stage shares would still strand capacity.
 Discarding evidence would make coverage unverifiable.

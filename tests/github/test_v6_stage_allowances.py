@@ -14,6 +14,57 @@ from review_sensei.stage_limits import StageLimits
 from review_sensei.validation import ReviewLimits
 
 
+def test_default_hosted_primary_omits_wire_cap_and_preserves_explicit_caps(monkeypatch):
+    import os
+
+    from review_sensei_github.v6_fresh_analysis import v6_provider_settings
+    from review_sensei_github.v6_hosted_routing import bind_routes
+    from review_sensei_github.v6_workflow_event import _planning_environment
+
+    from review_sensei.configuration import parse_configuration_text
+    from review_sensei.providers.registry import default_registry
+
+    config = parse_configuration_text("""schema: 1
+inference:
+  backend: openai-compatible
+  model: gpt-6.2-sol
+""")
+    monkeypatch.setattr(
+        os,
+        "environ",
+        {
+            "OPENAI_API_KEY": "synthetic",
+            "SENSEI_REVIEW_PRIMARY_REASONING": "medium",
+        },
+    )
+    request = ProviderRequest("synthetic", max_response_bytes=4096)
+    for configured, expected in (
+        (None, None),
+        ("provider_default", None),
+        ("2048", 2048),
+        ("32768", 32768),
+    ):
+        if configured is not None:
+            monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_MAX_OUTPUT_TOKENS", configured)
+        planned = bind_routes(config, stages=(), environ=_planning_environment())
+        plan, settings = v6_provider_settings(config, stages=())
+        assert planned.routing_digest == plan.routing_digest
+        assert not config.decision.enabled
+        wire = default_registry().create(settings).encode_request(request)
+        payload = json.loads(wire.body)
+        assert payload["reasoning_effort"] == "medium"
+        assert payload["model"] == "gpt-6.2-sol"
+        assert "max_tokens" not in payload
+        assert ("max_completion_tokens" in payload) == (expected is not None)
+        assert payload.get("max_completion_tokens") == expected
+        assert (
+            wire.output_tokens
+            == plan.route("primary").limits.wire_output_tokens
+            == expected
+        )
+        assert request.max_response_bytes == 4096
+
+
 def test_aggregate_only_checkpoint_cannot_grant_calls_or_retries_on_resume():
     from review_sensei.outcomes import ResourceBudgetTracker
 
