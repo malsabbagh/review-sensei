@@ -73,6 +73,7 @@ from .request_packing import (
 )
 from .review_decision_contract import ReviewDecisionProvider
 from .sanitization import sanitization_scope
+from .stage_limits import provider_stage_limits
 from .stages import (
     ReviewCategory,
     Stage,
@@ -566,7 +567,7 @@ def review_work_policy_digest(
         "hunk_subdivision_policy": HUNK_SUBDIVISION_POLICY,
         "shared_document_prompt_format": SHARED_DOCUMENT_PROMPT_FORMAT,
         "prompt_context_policy": PROMPT_CONTEXT_POLICY,
-        "budgets": asdict(work_budgets),
+        "budgets": work_budgets.policy_document(),
         "resource_budget": asdict(budget),
         "capabilities": asdict(capabilities) if capabilities else None,
     }
@@ -586,13 +587,39 @@ class ReviewService:
     """
 
     @property
+    def _uses_stage_limits(self) -> bool:
+        return any(
+            provider_stage_limits(self._provider_for_stage(stage)).overridden
+            for stage in self.stages
+        )
+
+    @property
     def work_policy_digest(self) -> str | None:
-        return review_work_policy_digest(
+        policy = review_work_policy_digest(
             self.work_budgets,
             self.budget,
             self.capabilities,
             decision=self.decision_configuration,
             generated_mirrors=self.generated_mirrors,
+        )
+        if not self._uses_stage_limits:
+            return policy
+        providers = {
+            stage.name: self._provider_for_stage(stage) for stage in self.stages
+        }
+        from .evidence import evidence_digest
+        from .execution import provider_work_identity
+
+        return evidence_digest(
+            {
+                "domain": "reviewsensei:review-stage-limits:v1",
+                "work": policy,
+                "stages": {
+                    stage: provider_work_identity(adapter)
+                    for stage, adapter in providers.items()
+                },
+                "resource_budget": asdict(self.budget),
+            }
         )
 
     def __init__(
@@ -705,6 +732,9 @@ class ReviewService:
                 mode="discovery",
                 capabilities=self.capabilities,
                 output_tokens=provider_output_tokens(provider),
+                context_output_reserve_tokens=provider_stage_limits(
+                    provider
+                ).context_output_reserve_tokens,
             )
             ceiling = effective.effective_prompt_ceiling_bytes()
             caps.append(route_input_ceiling(provider, ceiling))
@@ -754,7 +784,7 @@ class ReviewService:
             if not isinstance(stage_model, str) or not stage_model.strip():
                 return None
             bindings[stage.name] = (selected.name, stage_model)
-        if self.work_budgets.mode == "unified" or self.decision_configuration.enabled:
+        if self.work_policy_digest is not None:
             if request.work_policy_digest not in {None, self.work_policy_digest}:
                 raise ReviewInputError("review request work policy identity is invalid")
             request = replace(request, work_policy_digest=self.work_policy_digest)
@@ -805,13 +835,24 @@ class ReviewService:
                         "stage": stage.name,
                         "provider": selected.name,
                         "model": selected.model,
+                        **(
+                            {"operational_limits": limits.identity()}
+                            if (limits := provider_stage_limits(selected)).overridden
+                            else {}
+                        ),
+                        **(
+                            {"reasoning_effort": effort}
+                            if (effort := getattr(selected, "reasoning_effort", None))
+                            is not None
+                            else {}
+                        ),
                     }
                     for stage in self.stages
                     for selected in (self._provider_for_stage(stage, default=provider),)
                 ],
                 "profile": profile,
                 "enforce_locations": self.enforce_locations,
-                "work_budgets": asdict(self.work_budgets),
+                "work_budgets": self.work_budgets.policy_document(),
                 "resource_budget": asdict(budget),
                 "capabilities": asdict(self.capabilities)
                 if self.capabilities
@@ -888,7 +929,9 @@ class ReviewService:
         )
         return _remember_result_work_policy(
             updated,
-            self.work_policy_digest if self.work_budgets.mode == "unified" else None,
+            self.work_policy_digest
+            if self.work_budgets.mode == "unified" or self._uses_stage_limits
+            else None,
         )
 
     @staticmethod
@@ -1500,7 +1543,7 @@ class ReviewService:
         mismatched key before change orchestration or any provider/cache work.
         """
 
-        if self.work_budgets.mode == "unified" or self.decision_configuration.enabled:
+        if self.work_policy_digest is not None:
             if (
                 request.work_policy_digest is not None
                 and request.work_policy_digest != self.work_policy_digest
@@ -1851,7 +1894,10 @@ class ReviewService:
             response_model = last_model
             stage_provider = self._provider_for_stage(stage, default=active_provider)
             stage_completed = False
+            operational = provider_stage_limits(stage_provider)
             correction_limit = tracker.budget.primary_output_retry_limit
+            if operational.max_retries is not None:
+                correction_limit = min(correction_limit, operational.max_retries)
             for attempt in range(correction_limit + 1):
                 calls_before_attempt = tracker.provider_calls
                 retryable_format_error: ReviewFormatError | None = None
@@ -1940,6 +1986,8 @@ class ReviewService:
                             # Transport retries repeat the same correction.
                             structural_retry=attempt > 0
                             and tracker.provider_calls == calls_before_attempt,
+                            transport_retry=tracker.provider_calls
+                            > calls_before_attempt,
                         )
                     except RequestHeld as exc:
                         return self._finish_run(
@@ -2004,9 +2052,9 @@ class ReviewService:
                                 pull_request_number=request.pull_request_number,
                             )
                         if exc.transient:
-                            retry_diagnostic = tracker.admit_transport_retry(
-                                exc.retry_after_seconds
-                            )
+                            retry_diagnostic = tracker.admit_stage(
+                                operational, retry=True
+                            ) or tracker.admit_transport_retry(exc.retry_after_seconds)
                             if retry_diagnostic is None:
                                 tracker.sleep_transport_retry(exc.retry_after_seconds)
                                 continue
@@ -2507,7 +2555,9 @@ class ReviewService:
             )
         return _remember_result_work_policy(
             result,
-            self.work_policy_digest if self.work_budgets.mode == "unified" else None,
+            self.work_policy_digest
+            if self.work_budgets.mode == "unified" or self._uses_stage_limits
+            else None,
         )
 
     def admit_legacy_batch(

@@ -200,6 +200,24 @@ class PartialBatchProgressTests(unittest.TestCase):
             if isinstance(record, record_type)
         ]
 
+    def constrain_planner_window(self, batches):
+        # Exercise real partials with a smaller per-pass admission window. A
+        # fully funded adaptive run can now finish in one pass. Never expand
+        # the live allowance or replace the real dispatch/accounting checks.
+        from review_sensei.discovery_work import stage_batch_allowance
+
+        def narrow(tracker, *, remaining_stages):
+            return min(
+                batches,
+                stage_batch_allowance(tracker, remaining_stages=remaining_stages),
+            )
+
+        self.enterContext(
+            mock.patch(
+                "review_sensei.discovery_work.stage_batch_allowance", side_effect=narrow
+            )
+        )
+
     def discovery_request(self, max_chunks):
         context = self.context(HEAD_A)
         request = ReviewRequest(
@@ -211,7 +229,7 @@ class PartialBatchProgressTests(unittest.TestCase):
         return context.service, request, budget
 
     def test_chunks_and_calls_limit_continuation_independently(self):
-        for chunks, status, calls in ((3, "complete", 5), (2, "partial", 3)):
+        for chunks, status, calls in ((3, "complete", 4), (2, "partial", 3)):
             with self.subTest(chunks=chunks):
                 self.prompts.clear()
                 service, request, budget = self.discovery_request(chunks)
@@ -227,6 +245,7 @@ class PartialBatchProgressTests(unittest.TestCase):
                     self.assertNotIn("+++ b/file1", prompt)
 
     def test_contradictory_second_partial_holds_with_all_dispatched_calls(self):
+        self.constrain_planner_window(2)
         for fault in (
             "no new coverage",
             "wrong call count",
@@ -294,6 +313,7 @@ class PartialBatchProgressTests(unittest.TestCase):
                 self.assertEqual(spy.call_count, 2)
 
     def test_accounted_terminal_second_partial_keeps_cause_and_dispatched_calls(self):
+        self.constrain_planner_window(2)
         service, request, budget = self.discovery_request(8)
         complete = service.provider.complete
 
@@ -320,6 +340,7 @@ class PartialBatchProgressTests(unittest.TestCase):
         self.assertEqual(len(self.prompts), 5)
 
     def test_remaining_prompt_budget_can_stop_before_another_dispatch(self):
+        self.constrain_planner_window(2)
         service, request, budget = self.discovery_request(8)
         first = service.run(request, budget=budget)
         self.assertIsNotNone(first.result.bounded_work_receipt)
@@ -340,6 +361,7 @@ class PartialBatchProgressTests(unittest.TestCase):
         self.assertEqual((run.outcome.provider_calls, len(self.prompts)), (0, 0))
 
     def test_continuation_shares_one_joint_context_expansion(self):
+        self.constrain_planner_window(4)
         request = ReviewRequest(
             diff="".join(
                 f"diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -1 +1 @@\n-old\n+"
@@ -480,7 +502,31 @@ class PartialBatchProgressTests(unittest.TestCase):
         self.assertEqual(len(self.pr.reviews), 1)
         self.assertEqual(self.pr.reviews[0]["commit_id"], HEAD_A)
 
+    def test_unused_first_stage_calls_fund_the_longer_stage_without_duplicate_evidence(
+        self,
+    ):
+        self.provider_calls_budget = 6
+        out = self.run_pilot(self.config)
+        self.assertEqual(
+            (out.status, out.model_calls_started), ("completed", 6), out.diagnostic
+        )
+        self.assertEqual(len(self.prompts), 6)
+        self.assertEqual(len(self.pr.reviews), 1)
+        self.assertFalse(self.checkpoints(BatchAttemptRecord))
+        self.assertEqual(
+            [
+                (record.batch_id, record.provider_calls)
+                for record, _ in self.checkpoints(BatchOutputRecord)
+            ],
+            [("batch-0", 2), ("batch-1", 4)],
+        )
+        for path in ("file0", "file1", "file2"):
+            self.assertEqual(
+                sum(f"+++ b/{path}" in prompt for prompt in self.prompts), 2
+            )
+
     def test_funded_remaining_scope_finishes_once_inside_the_original_budget(self):
+        self.constrain_planner_window(2)
         out = self.run_pilot(self.config)
         self.assertEqual(out.status, "completed", out.diagnostic)
         self.assertEqual(out.model_calls_started, 7)
@@ -549,7 +595,7 @@ class PartialBatchProgressTests(unittest.TestCase):
             )
         )
         self.assertEqual(fresh.status, "completed", fresh.diagnostic)
-        self.assertEqual(len(self.prompts) - calls_before, 7)
+        self.assertEqual(len(self.prompts) - calls_before, 6)
         self.assertEqual(len(self.pr.reviews), 1)
 
     def test_legacy_partial_marker_alone_cannot_settle_an_old_writer_hold(
@@ -631,15 +677,15 @@ class PartialBatchProgressTests(unittest.TestCase):
             )
         )
         self.assertEqual(
-            (out.status, out.model_calls_started), ("completed", 7), out.diagnostic
+            (out.status, out.model_calls_started), ("completed", 6), out.diagnostic
         )
 
     def test_one_call_short_withholds_publication_at_original_limit(self):
-        self.provider_calls_budget = 6
+        self.provider_calls_budget = 5
         out = self.run_pilot(self.config)
         self.assertEqual(out.status, "hold")
-        self.assertEqual(len(self.prompts), 6)
-        self.assertEqual(out.operation_model_calls_total, 6)
+        self.assertEqual(len(self.prompts), 5)
+        self.assertEqual(out.operation_model_calls_total, 5)
         self.assertEqual(self.pr.reviews, [])
         self.assertEqual(
             [r.batch_id for r, _ in self.checkpoints(BatchOutputRecord)], ["batch-0"]
@@ -746,7 +792,7 @@ class PartialBatchProgressTests(unittest.TestCase):
                 self.config, head_sha=self.pr.head_sha, operation_id="push", run_id=105
             )
         )
-        self.assertEqual((out.status, out.model_calls_started), ("completed", 7))
+        self.assertEqual((out.status, out.model_calls_started), ("completed", 6))
         self.assertEqual([r["commit_id"] for r in self.pr.reviews], [self.pr.head_sha])
 
     def test_interrupted_sibling_stays_held_on_same_head_and_after_push(self):
@@ -806,7 +852,7 @@ class PartialBatchProgressTests(unittest.TestCase):
             replace(self.config, operation_id="verification", run_id=102)
         )
         self.assertEqual(out.status, "completed", out.diagnostic)
-        self.assertEqual((out.model_calls_started, len(self.prompts)), (5, 7))
+        self.assertEqual((out.model_calls_started, len(self.prompts)), (4, 6))
         self.assertFalse(any("+++ b/first" in p for p in self.prompts[2:]))
         self.assertEqual(len(self.pr.reviews), 1)
 

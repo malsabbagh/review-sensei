@@ -55,6 +55,36 @@ runners reject it. Total prompt volume is bounded by `max_provider_calls`,
 `review_deadline_seconds`, and per-batch `batch_prompt_bytes`; output accounting is separate from
 per-batch admission, GitHub transport and durable ledger capacity.
 
+## Planning and response space
+
+Unified reviews default to a 256 KiB batch prompt and diff target. An explicit
+prompt target can use up to the 4 MiB public ceiling and a diff target up to
+1 MiB. A smaller caller or qualified provider ceiling still wins. The new
+tracker honors an explicit prompt target above its usual 1 MiB window.
+Hosted checkpoints default to 256 KiB. A smaller diff target splits work
+inside each checkpoint so completed sibling batches keep their identity on
+resume. A larger target expands both the checkpoint and the inner window
+within the caller's ceiling.
+The call and chunk plan follows the admitted review limit. Each discovery
+stage can use remaining calls while reserving one opportunity per later
+stage when possible. Work outside the admission window stays unprocessed.
+
+[Stage allowances](explicit-llm-routing.md#operational-allowances) can tighten
+the review budget. Pack verification candidates using complete prompts,
+candidate IDs, citation hashes and available response bytes. Explicit generation
+allowances also apply to compact output and evidence follow-ups. Compact
+summary length is a separate presentation constraint.
+
+For unified reassessment, `advanced.review_work.assessment_framing_tokens`
+defaults to 256 and `assessment_tokens_per_finding` to 512. Subtract framing
+from the numeric allowance and reserve space for each whole decision. With
+no numeric allowance, `assessment_planning_tokens` defaults to 2,304. This
+planning value never adds a token field to the request. All three values
+are configurable positive integers. A qualified provider limit, complete
+response envelope, prompt and diff fit, 16 KiB response limit and 20-record
+protocol still apply. A single finding that cannot fit remains pending with
+`assessment-output-budget` when response space is the constraint.
+
 Discovery prefers complete file records and may split oversized files into
 exhaustive authoritative hunks. An oversized hunk can be subdivided between
 whole unified-diff lines using the exact rendered request admission check.

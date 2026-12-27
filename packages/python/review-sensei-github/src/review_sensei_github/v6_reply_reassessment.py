@@ -41,6 +41,7 @@ from review_sensei.request_packing import (
     pack_primary,
 )
 from review_sensei.sanitization import sanitization_scope, sanitization_surface
+from review_sensei.stage_limits import provider_stage_limits
 from review_sensei.validation import (
     DEFAULT_REVIEW_LIMITS,
     utf8_size,
@@ -1977,6 +1978,7 @@ def _complete_reassessment_json(
                     provider,
                     bounded,
                     tracker,
+                    structural_retry=attempt > 0,
                     max_total_input_bytes=tracker.budget.max_prompt_bytes,
                     max_total_output_bytes=tracker.budget.max_output_bytes,
                     plan=plan,
@@ -2022,6 +2024,8 @@ def _complete_reassessment_json(
                 attempt == 0
                 and field != "piece_sha256"
                 and tracker.structural_retries < tracker.budget.max_retry_attempts
+                and tracker.admit_stage(provider_stage_limits(provider), retry=True)
+                is None
             ):
                 corrected_prompt = original_request.prompt + "\n\n" + correction
                 if (
@@ -2037,7 +2041,6 @@ def _complete_reassessment_json(
                             - tracker.charged_input_bytes
                         ),
                     )
-                    tracker.structural_retries += 1
                     continue
             raise ReviewFormatError(
                 "v6 reassessment response was not valid JSON"
@@ -2060,6 +2063,8 @@ def _complete_reassessment_json(
                 attempt == 0
                 and field != "piece_sha256"
                 and tracker.structural_retries < tracker.budget.max_retry_attempts
+                and tracker.admit_stage(provider_stage_limits(provider), retry=True)
+                is None
             ):
                 corrected_prompt = original_request.prompt + "\n\n" + correction
                 if (
@@ -2075,7 +2080,6 @@ def _complete_reassessment_json(
                             - tracker.charged_input_bytes
                         ),
                     )
-                    tracker.structural_retries += 1
                     continue
             raise ReviewFormatError("v6 reassessment response fields are invalid")
 

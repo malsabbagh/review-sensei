@@ -7,9 +7,18 @@ import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
+from typing import Any, cast
 
 from .errors import ReviewInputError
 from .llm_capability_data import known_first_party_chat_models
+from .stage_limits import (
+    GENERATION_POLICY,
+    LIMIT_FIELDS,
+    TIMEOUT_SECONDS_CEILING,
+    StageLimits,
+    compatibility_output,
+    valid_stage_value,
+)
 
 SHARED_ROUTING_FILENAME = ".sensei.yml"
 OPTION_ID = re.compile(r"[a-z][a-z0-9._-]{0,63}\Z")
@@ -59,6 +68,7 @@ class RouteLayer:
         default_factory=lambda: MappingProxyType({})
     )
     options_source: tuple[str, str] | None = None
+    limits: StageLimits = field(default_factory=StageLimits)
 
 
 @dataclass(frozen=True)
@@ -80,9 +90,115 @@ def _fields(value: object, allowed: set[str] | frozenset[str], path: str) -> dic
     return value
 
 
+def parse_limits(
+    values: Mapping[str, object],
+    *,
+    source: str,
+    text: bool = False,
+) -> StageLimits:
+    """Validate ordinary values before dispatch, without interpreting provider options."""
+    parsed: dict[str, int | float | str] = {}
+    sources: list[tuple[str, str]] = []
+    for name in LIMIT_FIELDS:
+        if name not in values:
+            continue
+        raw = values[name]
+        detail = (
+            "--" + name.replace("_", "-")
+            if source == "invocation"
+            else f"{source}_{name.upper()}"
+            if text
+            else f"{source}.{name}"
+        )
+
+        def invalid(detail: str = detail, name: str = name) -> LLMRouteError:
+            return LLMRouteError(
+                "llm_route_invalid_config", f"invalid {name} allowance at {detail}"
+            )
+
+        if text and isinstance(raw, str):
+            raw = raw.strip()
+            if name == "timeout_seconds":
+                try:
+                    raw = float(raw)
+                except (ValueError, OverflowError):
+                    raise invalid() from None
+            elif re.fullmatch(r"[0-9]{1,16}", raw):
+                raw = int(raw)
+        if not valid_stage_value(name, raw):
+            raise invalid()
+        assert isinstance(raw, (str, int, float))
+        # An explicit timeout historically accepts any representable platform
+        # duration. Configured policy keeps its own narrower ceiling.
+        if (
+            name == "timeout_seconds"
+            and source != "invocation"
+            and float(raw) > TIMEOUT_SECONDS_CEILING
+        ):
+            raise invalid()
+        parsed[name] = float(raw) if name == "timeout_seconds" else raw
+        sources.append((name, detail))
+    return StageLimits(**cast(dict[str, Any], parsed), sources=tuple(sources))
+
+
+def resolve_limits(
+    layers: tuple[RouteLayer, ...], *, backend: str, default_timeout: float | None
+) -> StageLimits:
+    """Independent fields inherit separately, including across provider changes."""
+    output = compatibility_output(backend)
+    defaults = StageLimits(
+        max_output_tokens=output,
+        timeout_seconds=default_timeout,
+        sources=(
+            (
+                "max_output_tokens",
+                "packaged compatibility allowance"
+                if output
+                else "packaged provider default",
+            ),
+            ("timeout_seconds", "packaged transport timeout"),
+        ),
+    )
+    selected: dict[str, Any] = {}
+    sources: list[tuple[str, str]] = []
+    for name in LIMIT_FIELDS:
+        limits = next(
+            (
+                layer.limits
+                for layer in layers
+                if getattr(layer.limits, name) is not None
+            ),
+            defaults,
+        )
+        selected[name] = getattr(limits, name)
+        if limits.source(name):
+            sources.append((name, limits.source(name)))
+    resolved = StageLimits(**selected, sources=tuple(sources))
+    if (
+        resolved.max_output_tokens == "provider_default"
+        and backend not in GENERATION_POLICY.optional_output_field
+    ):
+        raise LLMRouteError(
+            "llm_route_incompatible",
+            "selected adapter does not allow an omitted output field",
+        )
+    if (
+        resolved.context_output_reserve_tokens is not None
+        and resolved.wire_output_tokens is not None
+        and resolved.context_output_reserve_tokens < resolved.wire_output_tokens
+    ):
+        raise LLMRouteError(
+            "llm_route_incompatible",
+            "context output reserve is below the selected wire allowance",
+        )
+    return resolved
+
+
 def _shared_layer(value: object, path: str) -> RouteLayer:
     fields = _fields(
-        value, {"provider", "model", "reasoning", "provider_options"}, path
+        value,
+        {"provider", "model", "reasoning", "provider_options", *LIMIT_FIELDS},
+        path,
     )
 
     def field_value(name: str) -> RouteValue | None:
@@ -103,6 +219,7 @@ def _shared_layer(value: object, path: str) -> RouteLayer:
         field_value("reasoning"),
         parse_provider_options(fields.get("provider_options", {})),
         ("shared configuration file", f".sensei.yml {path}.provider_options"),
+        parse_limits(fields, source=f".sensei.yml {path}"),
     )
 
 
@@ -150,7 +267,12 @@ def review_route_environment_names(stage: str = "primary") -> frozenset[str]:
         for name in (
             ("PROVIDER", "MODEL")
             if prefix == "REVIEWSENSEI"
-            else ("PROVIDER", "MODEL", "REASONING")
+            else (
+                "PROVIDER",
+                "MODEL",
+                "REASONING",
+                *(field.upper() for field in LIMIT_FIELDS),
+            )
         )
     )
 
@@ -168,6 +290,17 @@ def review_environment_layers(
             value("PROVIDER"),
             value("MODEL"),
             value("REASONING") if prefix != "REVIEWSENSEI" else None,
+            limits=parse_limits(
+                {
+                    name: setting.value
+                    for name in LIMIT_FIELDS
+                    if (setting := value(name.upper()))
+                },
+                source=prefix,
+                text=True,
+            )
+            if prefix != "REVIEWSENSEI"
+            else StageLimits(),
         )
 
     layers = tuple(route(prefix) for prefix in _env_keys(stage))
@@ -188,6 +321,7 @@ def review_environment_layers(
             scoped.provider or legacy.provider,
             scoped.model or legacy.model,
             scoped.reasoning,
+            limits=scoped.limits,
         ),
         *broader,
     )

@@ -11,6 +11,7 @@ from .decision_diagnostics import DecisionReason, DecisionUnavailable
 from .errors import ReviewInputError
 from .outcomes import ResourceBudgetTracker
 from .request_packing import check_decision_body
+from .stage_limits import StageLimits
 
 
 @dataclass
@@ -81,16 +82,35 @@ class DecisionExecution:
         """Charge an actual Decision API request at the adapter boundary."""
         return self._execute(payload, send, decision_api=True)
 
-    def execute_primary(self, payload: str, send: Callable[[float, int], str]) -> str:
+    def execute_primary(
+        self,
+        payload: str,
+        send: Callable[[float, int], str],
+        *,
+        stage_limits: StageLimits = StageLimits(),
+    ) -> str:
         """Charge LLM verification to the LLM cap, even during Decision work."""
-        return self._execute(payload, send, decision_api=False)
+        return self._execute(
+            payload, send, decision_api=False, stage_limits=stage_limits
+        )
 
     def _execute(
-        self, payload: str, send: Callable[[float, int], str], *, decision_api: bool
+        self,
+        payload: str,
+        send: Callable[[float, int], str],
+        *,
+        decision_api: bool,
+        stage_limits: StageLimits = StageLimits(),
     ) -> str:
         check_decision_body(payload)
         with self.tracker.dispatch_lock:
+            if not decision_api and self.tracker.admit_stage(stage_limits):
+                raise DecisionUnavailable(
+                    DecisionReason.BUDGET, "verification stage budget exhausted"
+                )
             response_limit = self._reserve(payload, decision_api=decision_api)
+            if not decision_api:
+                self.tracker.charge_stage(stage_limits)
         raw = send(self.remaining_seconds(), response_limit)
         with self.tracker.dispatch_lock:
             return self._settle(raw, response_limit)

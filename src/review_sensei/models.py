@@ -14,6 +14,7 @@ from .errors import ReviewInputError, ReviewResultSizeError
 from .evidence import EvidenceSnapshot, HunkFragment, TargetedDiffEvidence
 from .generated_mirrors import VerifiedMirrorAttestation
 from .review_verdict import ReviewVerdict, comment_admission, comment_selection_digest
+from .stage_limits import valid_tokens
 from .validation import (
     DEFAULT_REVIEW_LIMITS,
     DEFAULT_TOTAL_WORK_BUDGET,
@@ -2411,12 +2412,16 @@ class ProviderRequest:
     limits: ReviewLimits = DEFAULT_REVIEW_LIMITS
     max_output_tokens: int | None = None
     timeout_seconds: float | None = None
+    minimum_response_bytes: int = 1
 
     def __post_init__(self) -> None:
-        if self.max_output_tokens is not None and (
-            isinstance(self.max_output_tokens, bool)
-            or not isinstance(self.max_output_tokens, int)
-            or not 1 <= self.max_output_tokens <= 16_384
+        if (
+            type(self.minimum_response_bytes) is not int
+            or self.minimum_response_bytes < 1
+        ):
+            raise ReviewInputError("invalid minimum response envelope")
+        if self.max_output_tokens is not None and not valid_tokens(
+            self.max_output_tokens
         ):
             raise ReviewInputError("provider output token budget is invalid")
         if self.timeout_seconds is not None and (
@@ -2455,7 +2460,7 @@ class ProviderRequest:
                 "provider max_prompt_bytes exceeds the configured limit"
             )
         if (
-            self.max_response_bytes < 1
+            self.max_response_bytes < self.minimum_response_bytes
             or self.max_response_bytes > self.limits.max_provider_response_bytes
         ):
             raise ReviewInputError(
@@ -2529,12 +2534,16 @@ class ProviderResponse:
     observed_upstream: str | None = None
     revision_source: str | None = None
     token_usage: ProviderTokenUsage | None = None
+    # None denotes a legacy protocol with no completion metadata.
+    finish_reason: str | None = None
 
     @property
     def max_response_bytes(self) -> int:
         return self.limits.max_provider_response_bytes
 
     def __post_init__(self) -> None:
+        if self.finish_reason is not None and self.finish_reason != "stop":
+            raise ReviewInputError("provider response did not complete")
         if not isinstance(self.limits, ReviewLimits):
             raise ReviewInputError(
                 "provider response limits must be a ReviewLimits value"

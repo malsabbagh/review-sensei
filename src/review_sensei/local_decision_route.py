@@ -44,6 +44,15 @@ def resolve_local_decision_route(
         *review_environment_layers(environ, "decision"),
         *(shared.layers("decision") if shared is not None else ()),
     )
+    # A stage-specific Chat budget cannot silently configure the independent
+    # native Decision protocol. Broad defaults govern ordinary review only.
+    if decision_layers[0].limits.sources or (
+        shared and shared.layers("decision")[0].limits.sources
+    ):
+        raise LLMRouteError(
+            "llm_route_incompatible",
+            "native Decision uses its own operational controls",
+        )
     if admitted.verdict_mode == "shadow":
         # The existing adapter and admission identity are shared by the real
         # Decision and isolated shadow. Do not collapse two configured routes

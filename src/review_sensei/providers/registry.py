@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ..errors import ProviderError
+from ..stage_limits import StageLimits, compatibility_output
 from .base import ReviewProvider, validate_provider_contract
 from .fixture import FixtureProvider
 from .gemini import GEMINI_BASE_URL, GeminiProvider
@@ -16,6 +17,32 @@ from .openrouter import (
     OpenRouterRoutingPolicy,
 )
 from .profiles import ProviderProfile, get_provider_profile
+
+
+def profile_limits(limits: StageLimits, profile: ProviderProfile) -> StageLimits:
+    """Keep profile bounds identical in previews, planning and execution."""
+    sources = dict(limits.sources)
+    for name in ("timeout_seconds", "max_output_tokens"):
+        if limits.explicit(name):
+            if getattr(limits, name) != getattr(profile, name):
+                raise ProviderError(
+                    f"llm_route_incompatible: provider profile {name} cannot be overridden"
+                )
+        else:
+            sources[name] = f"packaged profile {profile.name}"
+    if (
+        limits.context_output_reserve_tokens is not None
+        and limits.context_output_reserve_tokens < profile.max_output_tokens
+    ):
+        raise ProviderError(
+            "llm_route_incompatible: context output reserve is below the profile allowance"
+        )
+    return replace(
+        limits,
+        timeout_seconds=profile.timeout_seconds,
+        max_output_tokens=profile.max_output_tokens,
+        sources=tuple(sources.items()),
+    )
 
 
 @dataclass(frozen=True)
@@ -32,6 +59,31 @@ class ProviderSettings:
     reasoning_effort: str | None = None
     allow_custom_endpoint: bool = False
     openrouter_policy: OpenRouterRoutingPolicy | None = None
+    stage_limits: StageLimits = StageLimits()
+
+    def with_limits(self, limits: StageLimits) -> ProviderSettings:
+        """Apply route limits without displacing an immutable profile's policy."""
+        if self.profile:
+            limits = profile_limits(limits, get_provider_profile(self.profile))
+            return replace(self, stage_limits=limits)
+        return replace(
+            self,
+            max_output_tokens=limits.wire_output_tokens
+            if limits.max_output_tokens is not None
+            else self.max_output_tokens,
+            timeout_seconds=limits.timeout_seconds
+            if limits.timeout_seconds is not None
+            else self.timeout_seconds,
+            stage_limits=limits,
+        )
+
+    @property
+    def wire_output_tokens(self) -> int | None:
+        if self.max_output_tokens is not None or self.profile is not None:
+            return self.max_output_tokens
+        if self.stage_limits.max_output_tokens is not None:
+            return self.stage_limits.wire_output_tokens
+        return compatibility_output(self.name.strip().lower())
 
     @classmethod
     def for_profile(
@@ -221,7 +273,8 @@ def default_registry() -> ProviderRegistry:
                 if settings.timeout_seconds is not None
                 else 900
             ),
-            max_output_tokens=settings.max_output_tokens,
+            max_output_tokens=settings.wire_output_tokens,
+            stage_limits=settings.stage_limits,
             allow_model_override=settings.profile is None and not settings.freeze_model,
         )
 
@@ -240,9 +293,8 @@ def default_registry() -> ProviderRegistry:
             timeout_seconds=120
             if settings.timeout_seconds is None
             else settings.timeout_seconds,
-            max_output_tokens=2048
-            if settings.max_output_tokens is None
-            else settings.max_output_tokens,
+            max_output_tokens=settings.wire_output_tokens,
+            stage_limits=settings.stage_limits,
         )
 
     registry.register("gemini", gemini_factory)
@@ -260,11 +312,8 @@ def default_registry() -> ProviderRegistry:
                 if settings.timeout_seconds is not None
                 else 120
             ),
-            max_output_tokens=(
-                settings.max_output_tokens
-                if settings.max_output_tokens is not None
-                else 2048
-            ),
+            max_output_tokens=settings.wire_output_tokens,
+            stage_limits=settings.stage_limits,
             allow_model_override=settings.profile is None and not settings.freeze_model,
             allow_custom_endpoint=settings.allow_custom_endpoint,
         )
@@ -291,11 +340,8 @@ def default_registry() -> ProviderRegistry:
                 if settings.timeout_seconds is not None
                 else 120
             ),
-            max_output_tokens=(
-                settings.max_output_tokens
-                if settings.max_output_tokens is not None
-                else 2048
-            ),
+            max_output_tokens=settings.wire_output_tokens,
+            stage_limits=settings.stage_limits,
             allow_model_override=settings.profile is None and not settings.freeze_model,
         )
 
