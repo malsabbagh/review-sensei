@@ -696,6 +696,14 @@ own Actions job is not replayed. A missing PR base holds before review.
   again. Any competing execution or incomplete listing stops approval
   recovery. An ordinary human retry of a different failure checks its own
   selected run first and retains its normal behavior.
+- When the first attempt's archive exceeds 16 MiB, only an authenticated
+  human retry can use the selected job's streamed log. Its sole failed
+  review step must have a time window disjoint from every other executed
+  step. The terminal diagnostic must identify a different failure bound to
+  this exact run, with a released lease and no approval or provider hold.
+  This can only start an ordinary review, which may use inference. It
+  cannot authorize approval-only success. The inspector and bot still
+  require the numbered archive member.
 - For an eligible unverified verdict, use **Re-run failed jobs** on the
   original workflow. The signed CLI must have printed the released, unverified
   verdict and its repository, PR, head, base and run ID in its final diagnostic.
@@ -783,8 +791,9 @@ own Actions job is not replayed. A missing PR base holds before review.
   workflow history followed by the full review history. Each must
   confirm the original run is unique and the same approval remains
   current. An older approval can remain visible after a newer verdict.
-  After pagination, a final listing must match the run IDs, PR bindings
-  and attempt states whose jobs were checked. A direct read of the
+  After pagination, two listings under one deadline must match the run IDs,
+  PR bindings and attempt states whose jobs were checked. They bracket the
+  final review-page read. A direct read of the
   selected approval is the last request on both paths so a dismissal
   during the final page read also blocks recovery. The final page must still
   have the same IDs, states, commits and times after the workflow listing.

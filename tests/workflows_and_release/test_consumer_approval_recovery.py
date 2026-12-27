@@ -823,7 +823,14 @@ class ConsumerApprovalTest(unittest.TestCase):
     def test_another_run_can_appear_during_the_final_review_page(self):
         self.provider_failure()
         original = self.runs
-        for verify, boundary in ((False, 2), (True, 2), (False, 3), (True, 3)):
+        for verify, boundary in (
+            (False, 2),
+            (True, 2),
+            (False, 3),
+            (True, 3),
+            (False, 4),
+            (True, 4),
+        ):
             self.runs = original
             pages = []
 
@@ -2188,6 +2195,76 @@ class ConsumerApprovalTest(unittest.TestCase):
                     self.probe(verify=verify)
         self.later["submitted_at"] = "2026-12-15T00:03:59Z"
         self.assertEqual(self.probe(verify=True), "approved")
+
+    def test_large_archive_only_allows_a_bound_ordinary_human_retry(self):
+        archive_path = f"repos/{SLUG}/actions/runs/21/attempts/1/logs"
+        job_path = f"repos/{SLUG}/actions/jobs/32/logs"
+        earlier = "2026-12-14T23:59:59Z"
+        for step in self.job["steps"][:6]:
+            step.update(started_at=earlier, completed_at=earlier, status="completed")
+        binding = policy.attestation(RID, 7, HEAD, BASE, 21)
+        ordinary = dict(
+            self.history,
+            diagnostic="credential_unavailable",
+            consumer_retry_binding=binding,
+        )
+        paths = []
+
+        def download(command, **kwargs):
+            paths.append(command[-1])
+            child = MagicMock()
+            child.__enter__.return_value = child
+            child.stdout = io.BytesIO(
+                archive if command[-1] == archive_path else job_log
+            )
+            child.wait.return_value = 0
+            return child
+
+        archive = self.attempt_archive(terminal(ordinary), b"unrelated upload" * 2048)
+        limit = len(self.attempt_archive(terminal(ordinary)))
+        self.assertGreater(len(archive), limit)
+        job_log = terminal(ordinary)
+        with (
+            patch.object(policy, "MAX_ATTEMPT_ARCHIVE", limit),
+            patch.object(policy, "read_job_outcome", self.read_outcome),
+            patch.object(subprocess, "Popen", side_effect=download),
+        ):
+            self.assertEqual(self.probe(verify=True), "review")
+            self.assertEqual(paths, [archive_path, job_path])
+            for rejected in (
+                dict(self.history, consumer_retry_binding=binding),
+                dict(ordinary, diagnostic="provider_failed"),
+                dict(ordinary, blocker="v6_batch_unverified:provider_failed"),
+                dict(ordinary, coordinator_state="RECONCILING", lease_released=False),
+                dict(ordinary, approval_review_id=83),
+                dict(ordinary, diagnostic=""),
+                dict(ordinary, consumer_retry_binding=dict(binding, pr=99)),
+                dict(ordinary, consumer_provider_retry_version=1),
+            ):
+                job_log = terminal(rejected)
+                with self.assertRaises(policy.Ineligible):
+                    self.probe(verify=True)
+            job_log = terminal(ordinary)
+            with (
+                patch.dict(self.job["steps"][5], status="in_progress"),
+                self.assertRaises(policy.Ineligible),
+            ):
+                self.probe(verify=True)
+            with (
+                patch.dict(self.job["steps"][5], completed_at=TIME),
+                self.assertRaises(policy.Ineligible),
+            ):
+                self.probe(verify=True)
+            paths.clear()
+            with self.assertRaises(policy.Ineligible):
+                self.probe(inspect=True)
+            with (
+                patch.dict(self.current, triggering_actor=BOT),
+                patch.dict(os.environ, TRIGGERING_ACTOR=BOT["login"]),
+                self.assertRaises(policy.Ineligible),
+            ):
+                self.probe(verify=True)
+            self.assertEqual(paths, [archive_path, archive_path])
 
     def test_ordinary_authorized_retry_of_unrelated_failure_is_not_an_approval(self):
         self.log_bytes = terminal(

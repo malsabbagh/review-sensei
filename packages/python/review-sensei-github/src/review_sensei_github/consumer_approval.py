@@ -495,10 +495,14 @@ def current_approval(target, job, *, ctx, reads, final_snapshot=None):
         expected_review_id, inventory = final_snapshot
         require(review_id == expected_review_id, "Another native approval is current.")
         # Verify that the exact listing whose jobs we just authenticated
-        # survived pagination. Never start another set of nested job reads.
-        _, latest_runs = pr_run_listing(ctx, pr, head, discovery_reader(ctx))
-        require(latest_runs == inventory, "Original PR history changed.")
-        reads.confirm_tail(ctx.repository)
+        # survived pagination. Bracket the review tail with two listings
+        # under one deadline. Neither listing starts nested job reads.
+        read = discovery_reader(ctx)
+        for before_tail in (True, False):
+            _, latest_runs = pr_run_listing(ctx, pr, head, read)
+            require(latest_runs == inventory, "Original PR history changed.")
+            if before_tail:
+                reads.confirm_tail(ctx.repository)
     live = api(f"pulls/{pr}", repository=ctx.repository)
     require(
         live["state"] == "open"
@@ -624,8 +628,11 @@ def job_lines(stream):
             yield chunk.rstrip(b"\r\n")
 
 
+class AttemptArchiveTooLarge(Ineligible):
+    """The complete run exceeds the in-memory bound for approval evidence."""
+
+
 def read_job_outcome(repository, job):
-    """Bound the whole pipe read and child exit in Actions and local inspection."""
     # Job logs concatenate steps with second-precision timestamps. GitHub's
     # attempt archive keeps their streams separate, even in the same second.
     require(
@@ -633,6 +640,15 @@ def read_job_outcome(repository, job):
         "Missing first-attempt job.",
     )
     path = f"actions/runs/{number(job['run_id'])}/attempts/1/logs"
+    return read_log(
+        repository,
+        path,
+        lambda stream: review_step_outcome(stream.read(MAX_ATTEMPT_ARCHIVE + 1), job),
+    )
+
+
+def read_log(repository, path, decode):
+    """Bound the whole pipe read and child exit in Actions and local inspection."""
     command = [
         "gh",
         "api",
@@ -657,9 +673,7 @@ def read_job_outcome(repository, job):
         try:
             watchdog.start()
             assert process.stdout is not None
-            result = review_step_outcome(
-                process.stdout.read(MAX_ATTEMPT_ARCHIVE + 1), job
-            )
+            result = decode(process.stdout)
             code = process.wait(timeout=max(0, deadline - time.monotonic()))
             require(code == 0, "Original job diagnostic could not be read.")
         except (Ineligible, OSError, subprocess.TimeoutExpired) as error:
@@ -686,7 +700,9 @@ def read_job_outcome(repository, job):
 
 def review_step_outcome(data, job):
     """Read only GitHub's numbered review-step member. Never extract files."""
-    require(0 < len(data) <= MAX_ATTEMPT_ARCHIVE, "Invalid attempt log archive size.")
+    if len(data) > MAX_ATTEMPT_ARCHIVE:
+        raise AttemptArchiveTooLarge("Attempt log archive exceeds the size limit.")
+    require(data, "Empty attempt log archive.")
     reviews = [step for step in job["steps"] if step["name"] == REVIEW]
     require(
         job["name"] == "review / v6"
@@ -795,6 +811,55 @@ def terminal_outcome(lines, job, *, step_scoped=False):
         "No unique terminal outcome at the failed step exit.",
     )
     return verified
+
+
+def require_ordinary_failure(repository, job, expected):
+    """Authenticate a human's ordinary retry only. Never return a receipt."""
+    # The job log combines steps. Only a disjoint time window of the sole
+    # failed step is usable, even for a deliberate ordinary retry.
+    step = next(s for s in job["steps"] if s["name"] == REVIEW)
+    require(
+        step["conclusion"] == "failure" and step.get("status") == "completed",
+        "Missing failed review step.",
+    )
+    start = timestamp(step["started_at"]).replace(microsecond=0)
+    end = timestamp(step["completed_at"]).replace(microsecond=0)
+    for other in job["steps"]:
+        if other is step or other["conclusion"] == "skipped":
+            continue
+        require(
+            other.get("status") == "completed"
+            and other.get("started_at")
+            and other.get("completed_at"),
+            "Missing log window for another step.",
+        )
+        first = timestamp(other["started_at"]).replace(microsecond=0)
+        last = timestamp(other["completed_at"]).replace(microsecond=0)
+        require(
+            first <= last and (last < start or first > end),
+            "Overlapping job log windows.",
+        )
+    result = read_log(
+        repository,
+        f"actions/jobs/{number(job['id'])}/logs",
+        lambda stream: terminal_outcome(job_lines(stream), job, step_scoped=True),
+    )
+    diagnostic = result.get("diagnostic")
+    require(
+        exact_binding(result.get("consumer_retry_binding"), expected)
+        and result.get("status") == "hold"
+        and result.get("coordinator_state") == "IDLE"
+        and result.get("lease_released") is True
+        and result.get("published_review_verdict") is None
+        and result.get("approval_review_id") is None
+        and isinstance(diagnostic, str)
+        and diagnostic.strip()
+        and diagnostic != "v6_published_verdict_unverified"
+        and diagnostic not in PROVIDER_FAILURES
+        and result.get("blocker") not in PROVIDER_FAILURES
+        and "consumer_provider_retry_version" not in result,
+        "Job log cannot establish an ordinary human retry.",
+    )
 
 
 def deferred(data):
@@ -1366,9 +1431,15 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
         }  # The first English-named review step was not the failed step.
     job = review_job(run_id, head, data)
     source = confirm_workflow(original, head, target[2], ctx=ctx)
-    result = read_job_outcome(ctx.repository, job)
-    binding = result.get("consumer_retry_binding")
     expected = attestation(rid, pr, head, target[2], run_id)
+    try:
+        result = read_job_outcome(ctx.repository, job)
+    except AttemptArchiveTooLarge:
+        if not human:
+            raise
+        require_ordinary_failure(ctx.repository, job, expected)
+        return {"mode": "review"}
+    binding = result.get("consumer_retry_binding")
     bound = exact_binding(binding, expected)
     legacy = (
         LEGACY_DEFERRED_SOURCES.get(source)
