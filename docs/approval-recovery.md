@@ -740,15 +740,18 @@ own Actions job is not replayed. A missing PR base holds before review.
   compressed archive and the expanded step each have a 16 MiB limit.
   Each log download has a 30-second deadline that includes reading the
   pipe and waiting for the GitHub CLI to exit. A timeout stops recovery.
-  The history query and the first-attempt check both require the trusted
-  default branch. A separate signed record can exclude a completed
-  publication on another PR or a different commit of the same PR. The
-  check and review IDs must be distinct from the current approval. This
-  also covers a stacked PR with its own base.
+  Downstream recovery only accepts PRs targeting the repository's default
+  branch. The rescan workflow must run on the same base commit. A separate
+  signed record can exclude a completed publication for another PR or
+  a different commit of the same PR. The check and review IDs must be
+  distinct from the current approval. Only a different PR, such as a
+  stacked PR targeting its parent branch, can supply its own base for
+  exclusion.
   A pre-publication policy skip or a read-only analysis can also rule
   out a command. A pause or uncertain write cannot.
   The matching rescan still needs the exact PR head, original base,
-  failed run and job.
+  failed run and job. After reading the archives, the inspector and retry
+  recheck the App evidence and confirm the original run remains unique.
   Each terminal diagnostic must fit in 16 KiB. Too many candidates or
   missing, oversized or ambiguous records stop recovery.
   No log content is saved, printed or sent to a provider.

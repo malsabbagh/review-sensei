@@ -486,6 +486,49 @@ class ConsumerApprovalTest(unittest.TestCase):
             for line in json.dumps(result, sort_keys=True, indent=2).splitlines()
         )
 
+    def test_original_review_stays_unique_through_rescan_archive_reads(self):
+        self.provider_failure()
+        initial = self.runs
+        for verify in (False, True):
+            for change in ("competing", "replacement", "retargeted"):
+                self.runs = initial
+
+                def during_read(repo, job, change=change):
+                    result = self.recorded_outcome(repo, job)
+                    if job["run_id"] == 41:
+                        # The designated App verdict and publication are unchanged.
+                        newer = deepcopy(self.original)
+                        if change == "retargeted":
+                            newer["pull_requests"][0]["base"]["sha"] = TAG
+                        else:
+                            newer.update(id=98, status="in_progress", conclusion=None)
+                        runs = (
+                            [self.original, newer] if change == "competing" else [newer]
+                        )
+                        self.runs = {"total_count": len(runs), "workflow_runs": runs}
+                    return result
+
+                with (
+                    self.subTest(verify=verify, change=change),
+                    patch.object(policy, "read_job_outcome", during_read),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=verify, inspect=not verify)
+                self.assertIsNot(self.runs, initial)
+
+    def test_stacked_target_is_ineligible_before_searching_commands(self):
+        self.provider_failure()
+        # Downstream approval-only recovery requires the default branch even
+        # when a stack's parent currently points at the same commit.
+        for run in [self.current, *self.runs["workflow_runs"]]:
+            run["pull_requests"][0]["base"]["ref"] = "stack-parent"
+        self.live["base"]["ref"] = "stack-parent"
+        for verify in (False, True):
+            with self.assertRaisesRegex(policy.Ineligible, "Untrusted PR"):
+                self.probe(verify=verify, inspect=not verify)
+        self.log.assert_not_called()
+        self.assertFalse(any(f"runs?head_sha={BASE}" in p for p, _ in self.reads))
+
     def test_overlapping_cleanup_does_not_compete_with_the_approving_review(self):
         self.provider_failure()
         self.rescans = {
@@ -878,6 +921,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             for obj, changes in (
                 (scope, {"head": HEAD}),
                 (scope, {"head": "bad"}),
+                (scope, {"base": TAG}),
                 (self.other_result, {"slot_key": "wrong"}),
                 (self.other_result, {"lease_released": False}),
                 (self.other_result, {"approval_review_id": 83}),

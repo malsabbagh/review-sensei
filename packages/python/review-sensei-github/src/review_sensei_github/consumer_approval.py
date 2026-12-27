@@ -200,6 +200,15 @@ def unique_pr_run(ctx, pr, head):
     return active[0]
 
 
+def confirm_original_pr_run(ctx, target, run_id):
+    pr, head, _ = target
+    found = unique_pr_run(ctx, pr, head)
+    require(
+        found["id"] == run_id and run_binding(found, ctx=ctx) == target,
+        "Original PR history changed.",
+    )
+
+
 def first_attempt_jobs(run_id, head, data):
     """Check the complete job inventory before using even a skipped step."""
     jobs = data["jobs"]
@@ -861,11 +870,11 @@ def excluded_command(result, expected, original, approval):
         "Invalid command head.",
     )
     # An older head can still be inspecting its publication when a new
-    # review starts on this PR. Only a separate signed scope can establish
-    # a different target base. The approving receipt needs the original base.
+    # review starts on this PR. Only a different PR with a separate signed
+    # scope can establish a different target base.
     same_revision = (pr, head) == (expected["pr"], expected["head"])
     base = expected["base"]
-    if not same_revision and (unpublished or "consumer_command_scope" in result):
+    if pr != expected["pr"] and (unpublished or "consumer_command_scope" in result):
         base = ref.get("base")
         require(
             isinstance(base, str) and re.fullmatch(r"[0-9a-f]{40}", base),
@@ -1140,11 +1149,7 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
         )
         # Only an approval-only retry depends on the complete PR history.
         # An ordinary human retry has already authenticated its selected run.
-        found = unique_pr_run(ctx, pr, head)
-        require(
-            found["id"] == run_id and run_binding(found, ctx=ctx) == target,
-            "Original PR history changed.",
-        )
+        confirm_original_pr_run(ctx, target, run_id)
     approval = current_approval(target, job, ctx=ctx)
     approved = approval.review_id
     require(
@@ -1177,6 +1182,9 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
             current_approval(target, job, ctx=ctx) == approval,
             "App evidence changed during rescan verification.",
         )
+        # A competing run can appear during the archive reads before it has
+        # updated the App check or posted a native review.
+        confirm_original_pr_run(ctx, target, run_id)
     return {
         **extra,
         "mode": "approved" if retry else "eligible",
