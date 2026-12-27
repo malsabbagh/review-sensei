@@ -691,6 +691,25 @@ class SurfaceTests(unittest.TestCase):
             {"malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6"},
         )
 
+    def test_gateway_input_name_matches_the_reusable_workflow(self):
+        source = (ROOT / ".github/workflows/review-sensei-v6.yml").read_text()
+        call = surface.workflow_data(source)["on"]["workflow_call"]
+        declared = surface._validate_provider_secrets(call, v6=True)
+        self.assertEqual(
+            set(declared),
+            {
+                "OLLAMA_API_KEY",
+                "OPENROUTER_API_KEY",
+                "OPENAI_API_KEY",
+                "OPENAI_COMPATIBLE_API_KEY",
+            },
+        )
+        self.assertIs(declared["OPENAI_COMPATIBLE_API_KEY"]["required"], False)
+        wrong = dict(declared)
+        wrong["MISNAMED_FIXTURE"] = wrong.pop("OPENAI_COMPATIBLE_API_KEY")
+        with self.assertRaisesRegex(ValueError, "explicitly optional"):
+            surface._validate_provider_secrets(dict(call, secrets=wrong), v6=True)
+
     def test_provider_bindings_are_exclusive_to_the_review_environment(self):
         workflows = ROOT / ".github/workflows"
         source = (workflows / "review-sensei-v6.yml").read_text()

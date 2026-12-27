@@ -119,6 +119,7 @@ def _read_chunked_body(response: HTTPResponse, maximum: int) -> bytearray:
         if not _TRAILER.fullmatch(line) or line.partition(b":")[0].lower() in {
             b"content-encoding",
             b"content-length",
+            b"content-range",
             b"content-type",
             b"transfer-encoding",
         }:
@@ -184,6 +185,8 @@ def _read_chat_body(response: Any, maximum: int, *, hosted: bool) -> bytearray:
         raise ProviderError("Chat response has malformed headers")
     # A single event can itself contain a plausible, fully formed completion.
     # Check the representation before reading either fixed or chunked data.
+    if _framing_header(response, "Content-Range") is not None:
+        raise ProviderError("Chat response declares a byte range")
     media_type = _framing_header(response, "Content-Type")
     if media_type is not None and not _CHAT_MEDIA_TYPE.fullmatch(media_type):
         raise ProviderError("Chat response does not declare a JSON completion")

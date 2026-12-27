@@ -123,6 +123,8 @@ class ChatCompletionEvidenceTest(unittest.TestCase):
             (exact + b"Content-Encoding: identity\r\n", body, True),
             (exact + b"Content-Encoding: gzip\r\n", body, False),
             (exact + b"Content-Encoding:\r\n", body, False),
+            (exact + b"Content-Range: bytes 0-9/100\r\n", body, False),
+            (chunked + b"cOntent-Range:\r\n", chunks, False),
             (chunked + b"Content-Encoding: br\r\n", chunks, False),
             (exact + b"Content-Type: text/event-stream\r\n", body, False),
             (chunked, chunks, True),

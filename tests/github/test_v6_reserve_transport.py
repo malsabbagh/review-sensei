@@ -169,6 +169,8 @@ class ReserveTransportTests(unittest.TestCase):
                 "transfer_trailer": b"0\r\nTRANSFER-encoding: chunked\r\n\r\n",
                 "stream_trailer": b"0\r\nContent-Type: text/event-stream\r\n\r\n",
                 "encoding_trailer": b"0\r\nContent-Encoding: gzip\r\n\r\n",
+                "range_trailer": b"0\r\ncOnTeNt-RaNgE: bytes 0-9/20\r\n\r\n",
+                "range_chunk": b"0\r\n\r\n",
                 "encoded_chunk": b"0\r\n\r\n",
                 "chunked_stream": b"0\r\n\r\n",
                 "signed_zero": b"-0\r\n\r\n",
@@ -179,6 +181,8 @@ class ReserveTransportTests(unittest.TestCase):
                 "json": f"Content-Length: {len(body)}\r\nContent-Type: application/json",
                 "identity": f"Content-Length: {len(body)}\r\nContent-Encoding: \tIdEnTiTy ",
                 "gzip": f"Content-Length: {len(body)}\r\nContent-Encoding: gzip",
+                "range": f"Content-Length: {len(body)}\r\nContent-Range: bytes 0-{len(body) - 1}/{len(body) + 50}",
+                "range_chunk": f"Transfer-Encoding: chunked\r\nContent-Range: bytes 0-{len(body) - 1}/*",
                 "encoded_chunk": "Transfer-Encoding: chunked\r\nContent-Encoding: br",
                 "duplicate_encoding": f"Content-Length: {len(body)}\r\nContent-Encoding: identity\r\ncontent-encoding: identity",
                 "combined_encoding": f"Content-Length: {len(body)}\r\nContent-Encoding: gzip, identity",
@@ -297,6 +301,8 @@ class ReserveTransportTests(unittest.TestCase):
         if framing in {"oversize_trailers", "oversize_framing"}:
             self.assertGreater(unread[0], 0, "stop when the metadata budget runs out")
         if framing in {
+            "range",
+            "range_chunk",
             "gzip",
             "encoded_chunk",
             "duplicate_encoding",
@@ -426,6 +432,9 @@ class ReserveTransportTests(unittest.TestCase):
 
     def test_incomplete_http_response_retains_output_even_with_valid_review_json(self):
         for framing in (
+            "range",
+            "range_chunk",
+            "range_trailer",
             "json",
             "identity",
             "gzip",

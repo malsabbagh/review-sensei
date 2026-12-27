@@ -453,6 +453,26 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                 lambda r: r["choices"][0]["message"].update(refusal=False),
             ),
             (
+                "filtered completion",
+                lambda r: r["choices"][0].update(finish_reason="content_filter"),
+            ),
+            (
+                "explicit refusal",
+                lambda r: r["choices"][0]["message"].update(refusal="Declined"),
+            ),
+            (
+                "function tool call",
+                lambda r: r["choices"][0]["message"].update(
+                    tool_calls=[
+                        {
+                            "id": "call_fixture",
+                            "type": "function",
+                            "function": {"name": "lookup", "arguments": "{}"},
+                        }
+                    ]
+                ),
+            ),
+            (
                 "false tools",
                 lambda r: r["choices"][0]["message"].update(tool_calls=False),
             ),
