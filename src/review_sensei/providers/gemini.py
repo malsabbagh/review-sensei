@@ -16,6 +16,12 @@ from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
 from ..models import ProviderRequest, ProviderResponse, ProviderTokenUsage
 from ..request_packing import EncodedRequest, consume_transport, primary_adapter
 from ..review_decision_contract import strict_json
+from ..stage_limits import (
+    COMPATIBILITY_OUTPUT_TOKENS,
+    StageLimits,
+    output_limit,
+    valid_tokens,
+)
 from .transport import (
     DestinationBoundHTTPSHandler,
     bounded_transport_timeout,
@@ -164,16 +170,18 @@ class GeminiProvider:
         api_key: str | None,
         base_url: str = GEMINI_BASE_URL,
         timeout_seconds: float = 120,
-        max_output_tokens: int = 2048,
+        max_output_tokens: int | None = COMPATIBILITY_OUTPUT_TOKENS,
+        stage_limits: StageLimits = StageLimits(),
         allow_model_override: bool = True,
     ) -> None:
         require_gemini_endpoint(base_url)
         if not valid_gemini_model(model):
             raise ReviewInputError("Gemini requires a bare model ID")
-        if type(max_output_tokens) is not int or not 1 <= max_output_tokens <= 16_384:
+        if max_output_tokens is not None and not valid_tokens(max_output_tokens):
             raise ReviewInputError("Gemini output token bound is invalid")
         self.model = model
         self.allow_model_override = allow_model_override
+        self.stage_limits = stage_limits
         self.max_output_tokens = max_output_tokens
         self.timeout_seconds = bounded_transport_timeout(
             timeout_seconds, None, label="Gemini"
@@ -190,10 +198,10 @@ class GeminiProvider:
         return self._encode_request(request, self._effective_model(request))
 
     def _encode_request(self, request: ProviderRequest, model: str) -> EncodedRequest:
-        output_limit = min(
-            self.max_output_tokens, request.max_output_tokens or self.max_output_tokens
-        )
-        config: dict[str, object] = {"maxOutputTokens": output_limit}
+        allowance = output_limit(self.max_output_tokens, request.max_output_tokens)
+        config: dict[str, object] = {}
+        if allowance is not None:
+            config["maxOutputTokens"] = allowance
         if request.json_mode:
             config["responseMimeType"] = "application/json"
         payload = {
@@ -205,7 +213,7 @@ class GeminiProvider:
             model,
             f"{GEMINI_BASE_URL}/models/{model}:generateContent",
             canonical(payload).encode("utf-8"),
-            output_limit,
+            allowance,
         )
 
     @primary_adapter
@@ -216,7 +224,6 @@ class GeminiProvider:
         )
         encoded = self._encode_request(request, model)
         output_limit = encoded.output_tokens
-        assert output_limit is not None
         body, timeout = consume_transport(encoded, timeout)
         raw = self._api.post(
             encoded.endpoint.removeprefix(GEMINI_BASE_URL + "/"),
@@ -252,6 +259,7 @@ class GeminiProvider:
             if (
                 tokens is not None
                 and tokens.completion_tokens is not None
+                and output_limit is not None
                 and tokens.completion_tokens > output_limit
             ):
                 raise ProviderError("Gemini review exceeded its output token bound")
@@ -262,6 +270,7 @@ class GeminiProvider:
                 revision=observed,
                 observed_model=observed,
                 token_usage=tokens,
+                finish_reason="stop",
                 limits=request.limits,
             )
         except (ReviewInputError, UnicodeError):

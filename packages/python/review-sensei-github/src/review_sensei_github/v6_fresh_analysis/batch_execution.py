@@ -74,8 +74,10 @@ from review_sensei.service import (
     ReviewRun,
     ReviewService,
 )
+from review_sensei.stage_limits import provider_stage_limits
 from review_sensei.validation import (
     DEFAULT_REVIEW_LIMITS,
+    DEFAULT_TOTAL_WORK_BUDGET,
     DEFAULT_TOTAL_WORK_MAX_PROVIDER_CALLS,
     ReviewLimits,
 )
@@ -149,7 +151,6 @@ from .models import (
     _MIN_BATCH_INVENTORY_BYTES,
     _PROBE_DIFF_TEXT,
     _REAL_REVIEW_SERVICE,
-    DEFAULT_BATCH_MAX_BYTES,
     DEFAULT_BATCH_MAX_FILES,
     DEFAULT_BATCH_MAX_HUNKS,
     V6DiffUnit,
@@ -183,7 +184,7 @@ def prepare_v6_fresh_analysis_context(
     allow_custom_endpoint: bool = False,
     is_ghec: bool = False,
     clock: Callable[[], float] = time.time,
-    batch_max_bytes: int = DEFAULT_BATCH_MAX_BYTES,
+    batch_max_bytes: int | None = None,
     batch_max_files: int = DEFAULT_BATCH_MAX_FILES,
     batch_max_hunks: int = DEFAULT_BATCH_MAX_HUNKS,
     batch_prompt_bytes: int | None = None,
@@ -378,15 +379,19 @@ def prepare_v6_fresh_analysis_context(
 
     def review_role(role: str) -> ReviewProvider | None:
         selected = plan.route(role)
-        if (selected.model, selected.effort) == (
+        if (selected.model, selected.effort, selected.limits) == (
             settings.model,
             settings.reasoning_effort,
+            settings.stage_limits,
         ):
             return None
         return registry.create(plan.settings_for(role, settings))
 
     prior_provider = review_role("prior-verification")
-    evidence_provider = review_role("evidence-verification")
+    # Inheriting a scoped allowance cannot enable a Decision-only verifier.
+    evidence_provider = (
+        review_role("evidence-verification") if real_decision.enabled else None
+    )
     max_provider_calls = (
         configuration.advanced.resources.max_provider_calls
         or DEFAULT_TOTAL_WORK_MAX_PROVIDER_CALLS
@@ -395,6 +400,9 @@ def prepare_v6_fresh_analysis_context(
     budget_kwargs: dict[str, Any] = {
         "limits": DEFAULT_REVIEW_LIMITS,
         "max_provider_calls": max_provider_calls,
+        "max_prompt_bytes": configuration.advanced.review_work.prompt_resource_limit(
+            DEFAULT_REVIEW_LIMITS
+        ),
     }
     if review_deadline_seconds is not None:
         budget_kwargs["timeout_ms"] = review_deadline_seconds * 1000
@@ -786,7 +794,9 @@ def prepare_v6_fresh_analysis_context(
         primary_plan = plan_primary_diff(
             text_diffs,
             snapshot=snapshot,
-            batch_max_bytes=batch_max_bytes,
+            batch_max_bytes=configuration.advanced.review_work.diff_resource_limit(
+                batch_max_bytes
+            ),
             batch_max_files=batch_max_files,
             batch_max_hunks=batch_max_hunks,
             prompt_ceiling_bytes=prompt_ceiling_bytes,
@@ -1110,6 +1120,7 @@ def _run_budgeted_discovery(
     *,
     wall_clock_ms: Callable[[], int] | None = None,
     outer_deadline_ms: int | None = None,
+    stage_usage: dict[str, tuple[int, int]] | None = None,
 ) -> ReviewRun:
     # Unified discovery already intersects these allowances on entry. Bind the
     # same effective budget and absolute deadline to every remaining-work pass.
@@ -1125,6 +1136,8 @@ def _run_budgeted_discovery(
         ),
         remaining_discovery_chunks=remaining_chunks,
     )
+    if stage_usage is not None:
+        tracker.stage_usage = stage_usage
     prior = None
     while True:
         before_calls = tracker.provider_calls
@@ -1279,6 +1292,7 @@ def execute_v6_batch(
     remaining_provider_calls: int,
     window: BatchWindow | None = None,
     outer_deadline_ms: int | None = None,
+    stage_usage: dict[str, tuple[int, int]] | None = None,
 ) -> tuple[ReviewResult, int]:
     """Execute one planned batch against the configured ``ReviewService`` within budget."""
 
@@ -1332,7 +1346,20 @@ def execute_v6_batch(
         prior_head_sha=context.prior_head_sha,
     )
     source_digest = hashlib.sha256(batch.diff_text.encode("utf-8")).hexdigest()
+    # Anchor the plan to the operation, never to a transient remaining window.
+    # The tracker separately intersects the remaining calls and absolute deadline.
+    work_budget = DEFAULT_TOTAL_WORK_BUDGET
+    if (
+        context.budgeted_discovery
+        and context.max_provider_calls > work_budget.max_provider_calls
+    ):
+        work_budget = replace(
+            work_budget,
+            max_provider_calls=context.max_provider_calls,
+            max_chunks=context.max_provider_calls,
+        )
     req = ReviewRequest(
+        work_budget=work_budget,
         diff=batch.diff_text,
         targeted_diff_evidence=context.targeted_diff_evidence,
         repository=f"{context.owner}/{context.repo}",
@@ -1458,6 +1485,7 @@ def execute_v6_batch(
                 budget,
                 wall_clock_ms=batch_wall_clock,
                 outer_deadline_ms=batch_outer_deadline,
+                stage_usage=stage_usage,
             )
         else:
             tracker = (
@@ -1465,6 +1493,9 @@ def execute_v6_batch(
                 if window is not None and window.accounting is not None
                 else None
             )
+            if tracker is None and stage_usage is not None:
+                tracker = ResourceBudgetTracker(budget)
+                tracker.stage_usage = stage_usage
             try:
                 run = context.service.run(
                     req,
@@ -2101,7 +2132,7 @@ def run_v6_fresh_pr_analysis(
     allow_custom_endpoint: bool = False,
     is_ghec: bool = False,
     clock: Callable[[], float] = time.time,
-    batch_max_bytes: int = DEFAULT_BATCH_MAX_BYTES,
+    batch_max_bytes: int | None = None,
     batch_max_files: int = DEFAULT_BATCH_MAX_FILES,
     batch_max_hunks: int = DEFAULT_BATCH_MAX_HUNKS,
     batch_prompt_bytes: int | None = None,
@@ -2164,22 +2195,31 @@ def analyze_v6_context(
     batch_results: list[ReviewResult] = []
     reviewed_hunk_ids: list[str] = []
     calls_used = 0
+    # This in-memory path has no BatchWindow to carry operation-wide counters.
+    shared_usage: dict[str, tuple[int, int]] = {}
+    metered = isinstance(context.service, _REAL_REVIEW_SERVICE) and any(
+        provider_stage_limits(adapter).metered
+        for adapter in (
+            context.service.provider,
+            *context.service.stage_providers.values(),
+        )
+    )
     for batch in context.planned_batches:
         remaining = context.max_provider_calls - calls_used
         if deadline_ms is not None and _facade().time.time() * 1000 >= deadline_ms:
             raise V6FreshAnalysisError("deadline_exceeded", provider_calls=calls_used)
         try:
-            if deadline_ms is None:
-                result, batch_calls = _facade().execute_v6_batch(
-                    context, batch, remaining_provider_calls=remaining
-                )
-            else:
-                result, batch_calls = _facade().execute_v6_batch(
-                    context,
-                    batch,
-                    remaining_provider_calls=remaining,
-                    outer_deadline_ms=deadline_ms,
-                )
+            result, batch_calls = _facade().execute_v6_batch(
+                context,
+                batch,
+                remaining_provider_calls=remaining,
+                **(
+                    {"outer_deadline_ms": deadline_ms}
+                    if deadline_ms is not None
+                    else {}
+                ),
+                **({"stage_usage": shared_usage} if metered else {}),
+            )
         except V6FreshAnalysisError as exc:
             if exc.provider_calls is not None:
                 exc.provider_calls += calls_used

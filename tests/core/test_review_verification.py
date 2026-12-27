@@ -343,7 +343,7 @@ class SharedVerificationTests(unittest.TestCase):
             )
         )
 
-    def test_splits_large_verification_queue_into_bounded_candidate_batches_with_scaled_output_tokens(
+    def test_verification_batches_follow_explicit_wire_and_real_response_space(
         self,
     ):
         many = tuple(
@@ -385,16 +385,14 @@ class SharedVerificationTests(unittest.TestCase):
             opener=open_large,
         )
         items_8k = list(self._plan(many, _work(cap=262_144), provider_8k))
-        self.assertEqual([len(i.candidates) for i in items_8k], [5, 5, 4])
-        self.assertEqual(
-            [i.request.max_output_tokens for i in items_8k], [1920, 1920, 1536]
-        )
+        self.assertEqual([len(i.candidates) for i in items_8k], [14])
+        self.assertEqual([i.request.max_output_tokens for i in items_8k], [8192])
         records = {p["candidate_id"]: {} for p in many}
         work = _work(cap=262_144)
         for item in items_8k:
             assert isinstance(item, VerificationRequest)
             self.assertIsNone(execute_verification(item, provider_8k, work, records))
-        self.assertEqual(sent_tokens, [1920, 1920, 1536])
+        self.assertEqual(sent_tokens, [8192])
 
         provider_1k = OllamaProvider(
             model="verify-model",
@@ -404,10 +402,20 @@ class SharedVerificationTests(unittest.TestCase):
             opener=open_large,
         )
         items_1k = list(self._plan(many[:5], _work(cap=262_144), provider_1k))
-        self.assertEqual([len(i.candidates) for i in items_1k], [2, 2, 1])
-        self.assertEqual(
-            [i.request.max_output_tokens for i in items_1k], [1024, 1024, 1024]
-        )
+        self.assertEqual([len(i.candidates) for i in items_1k], [5])
+        self.assertEqual([i.request.max_output_tokens for i in items_1k], [1024])
+
+        cramped = _work(cap=262_144)
+        cramped.output_reserved = cramped.settings.max_output_bytes - 400
+        split = list(self._plan(many, cramped, provider_8k))
+        self.assertGreater(len(split), 1)
+        self.assertEqual(tuple(p for item in split for p in item.candidates), many)
+        self.assertTrue(all(item.request.max_response_bytes == 400 for item in split))
+        cramped.output_reserved = cramped.settings.max_output_bytes - 20
+        held = list(self._plan(many, cramped, provider_8k))
+        self.assertTrue(all(isinstance(item, VerificationHold) for item in held))
+        self.assertEqual(tuple(item.candidate for item in held), many)
+        self.assertEqual(sent_tokens, [8192])
 
     def test_provider_error_logs_closed_diagnostic_without_raw_message(self):
         from review_sensei.errors import ProviderHTTPRejected

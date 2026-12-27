@@ -124,11 +124,19 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
             (h.tmp / ".reviewsensei.yml").write_text(policy, encoding="utf-8")
             requests = []
             h.wire_efforts = []
+            h.wire_caps = []
 
             def respond(request, **kwargs):
                 body = json.loads(request.data)
                 requests.append(request.full_url)
                 h.wire_efforts.append(body.get("reasoning_effort"))
+                h.wire_caps.append(
+                    {
+                        key: body[key]
+                        for key in ("max_completion_tokens", "max_tokens")
+                        if key in body
+                    }
+                )
                 self.assertEqual(request.full_url, route.endpoint)
                 self.assertEqual(request.method, "POST")
                 self.assertEqual(body["model"], route.model)
@@ -234,6 +242,10 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
             "https://api.openai.com/v1/chat/completions",
             "OPENAI_API_KEY",
         )
+
+        def large_completion(reply):
+            reply["usage"].update(completion_tokens=20000, total_tokens=20020)
+
         for case, edit in (
             ("complete", None),
             (
@@ -269,20 +281,29 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                     completion_tokens_details={"reasoning_tokens": 9}
                 ),
             ),
+            ("over cap", large_completion),
+            ("higher cap", large_completion),
+            ("provider default", large_completion),
             (
-                "over cap",
-                lambda r: r["usage"].update(
-                    completion_tokens=20000, total_tokens=20020
-                ),
+                "provider default truncated",
+                lambda r: r["choices"][0].update(finish_reason="length"),
             ),
         ):
+            environment = {"SENSEI_REVIEW_PRIMARY_REASONING": "medium"}
+            cap = {
+                "higher cap": "32768",
+                "provider default": "provider_default",
+                "provider default truncated": "provider_default",
+            }.get(case)
+            if cap is not None:
+                environment["SENSEI_REVIEW_PRIMARY_MAX_OUTPUT_TOKENS"] = cap
             with (
                 self.subTest(case=case),
                 self.fixture(route, "pull_request", edit_response=edit) as (
                     h,
                     requests,
                 ),
-                patch.dict(os.environ, {"SENSEI_REVIEW_PRIMARY_REASONING": "medium"}),
+                patch.dict(os.environ, environment),
             ):
                 plan = self.plan(h, "pull_request")
                 self.assertEqual(plan["credential"], route.credential)
@@ -290,8 +311,14 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                     rc, outcome = h._invoke_cli("pull_request")
                 self.assertEqual(requests, [route.endpoint])
                 self.assertEqual(h.wire_efforts, ["medium"])
+                expected = (
+                    {}
+                    if cap == "provider_default"
+                    else {"max_completion_tokens": int(cap or 2048)}
+                )
+                self.assertEqual(h.wire_caps, [expected])
                 states = [r["state"] for r in h.pr.reviews]
-                if case in {"complete", "no calls"}:
+                if case in {"complete", "no calls", "higher cap", "provider default"}:
                     self.assertEqual(rc, 0, outcome)
                     self.assertEqual(states, ["COMMENTED", "APPROVED"])
                     self.assertEqual(outcome["check_conclusion"], "success")

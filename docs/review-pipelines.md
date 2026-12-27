@@ -454,7 +454,7 @@ content or environment interpolation.
 
 | YAML group | Supported fields | Packaged default / purpose |
 | --- | --- | --- |
-| `inference` | `backend`, `model` | `local-ollama`; backend default model when omitted |
+| `inference` | `backend`, `model` | Live inference requires an explicit [provider and model](explicit-llm-routing.md) |
 | `github` | `automatic_reviews`, `writes`, `reviews`, `mentions`, `learning`, `artifacts` | `true`, `false`, `auto-approve`, `true`, `disabled`, `none` |
 | `advanced.endpoint` | `base_url`, `allow_custom_endpoint`, `credential_env` | Default endpoint; custom endpoint permission false |
 | `advanced.routing` | `upstream_provider` | Backend/routing-specific trusted setting |
@@ -462,12 +462,12 @@ content or environment interpolation.
 | `advanced.context.targeted_diff_evidence` | Boolean | Hosted V6 unified discovery only. Defaults to `true` and allows one bounded follow-up with exact head-line ranges or verified changed-file diffs from sibling batches. |
 | `advanced.egress` | `allow_data_egress` | Parsed default false; **normal inference does not consume this YAML field**. Explicit endpoint/profile gates still apply |
 | `advanced.large_changes` | `orchestrate` | Parsed default false; **normal CLI requires `--orchestrate-large-changes` or unified mode**, not this YAML value |
-| `advanced.resources` | `timeout_seconds`, `max_provider_calls`, `review_deadline_seconds`, `provider_call_reserve` | Backend timeout. The call limit defaults to 8 in both the direct CLI and hosted v6, with a base ceiling of 64. The [hosted reserve](shared-review-work.md#optional-hosted-call-reserve) defaults to zero and accepts up to 32 extra calls. New packed v6 plans limit LLM calls, including fallback verification. Decision API calls still share bytes and deadline. The direct normal/reply CLI applies the combined YAML call cap only in unified routes and raises the chunk cap to match. Whole-review deadline defaults to 600 seconds, ceiling 1,800, planning included |
-| `advanced.review_work` | `mode`, `batch_diff_bytes`, `batch_prompt_bytes`, `max_total_output_bytes` | `legacy`, 262144, 262144, 1048576 |
+| `advanced.resources` | `max_output_tokens`, `context_output_reserve_tokens`, `timeout_seconds`, `max_calls`, `max_retries`, `max_provider_calls`, `review_deadline_seconds`, `provider_call_reserve` | [Ordinary stage allowances](explicit-llm-routing.md#operational-allowances). The aggregate call limit defaults to 8 in both the direct CLI and hosted v6, with a base ceiling of 64. The [hosted reserve](shared-review-work.md#optional-hosted-call-reserve) defaults to zero and accepts up to 32 extra calls. New packed v6 plans limit LLM calls, including fallback verification. Decision API calls still share bytes and deadline. The direct normal/reply CLI applies the combined YAML call cap only in unified routes and raises the chunk cap to match. Whole-review deadline defaults to 600 seconds, ceiling 1,800, planning included |
+| `advanced.review_work` | `mode`, `batch_diff_bytes`, `batch_prompt_bytes`, `max_total_output_bytes`, `assessment_planning_tokens`, `assessment_framing_tokens`, `assessment_tokens_per_finding` | `legacy`, 262144, 262144, 1048576, 2304, 256, 512. See [planning and response space](shared-review-work.md#planning-and-response-space) |
 
-Packaged backend defaults (not this repository's explicit YAML selection):
+The following adapter examples require explicit model selection.
 
-| Backend | Default model | Endpoint | Credential environment / adapter timeout |
+| Backend | Example model | Endpoint | Credential environment / adapter timeout |
 | --- | --- | --- | --- |
 | `local-ollama` | `qwen3.5:4b` | `http://127.0.0.1:11434/api` | `OLLAMA_API_KEY` optional, not implicitly forwarded; 900 s |
 | `cloud-ollama` | `deepseek-v4.1-flash:cloud` | `https://ollama.com/api` | `OLLAMA_API_KEY` required; 900 s |
@@ -476,12 +476,12 @@ Packaged backend defaults (not this repository's explicit YAML selection):
 | `openai-compatible` | Explicit model required | `https://api.openai.com/v1` by default | `OPENAI_API_KEY` for first-party or a [dedicated hosted gateway key](explicit-llm-routing.md#choosing-a-chat-endpoint), 900 s |
 
 Adapter output-token caps and byte admission are separate. Ollama's raw adapter
-has no default token override; OpenAI-compatible/OpenRouter default to 2,048
-output tokens. Named profiles can supply different caps (`local-private`: 4,096,
+omits the token field by default. OpenAI-compatible, Gemini and OpenRouter
+retain a 2,048-token compatibility allowance unless explicitly overridden. Named profiles can supply different caps (`local-private`: 4,096,
 `fast-triage`: 2,048, `deep-verification`: 8,192, `openrouter-sonnet`: 4,096,
-`openrouter-gpt`: 2,048). Per-request token limits are at most 16,384; none of
-these numbers certifies model context capacity or grants confirmed verification
-because a profile name contains “verification.”
+`openrouter-gpt`: 2,048). Use a positive exact integer for a wire ceiling or
+`provider_default` where supported. Model capacity and confirmed verification
+require independent qualification.
 ([backend defaults][config], [provider defaults/binding][provider-config],
 [profile definitions][profiles], [adapters][ollama], [OpenAI-compatible adapter][openai-adapter], [OpenRouter adapter][openrouter-adapter], [request contract][models])
 

@@ -26,6 +26,7 @@ from review_sensei.llm_routing import (
     RouteLayer,
     RouteValue,
     options_apply_to_route,
+    parse_limits,
     resolve_route,
     review_environment_layers,
     review_route_environment_names,
@@ -38,6 +39,7 @@ from review_sensei.providers.openai_compatible import (
     validate_openai_compatible_endpoint,
 )
 from review_sensei.providers.registry import ProviderSettings
+from review_sensei.stage_limits import LIMIT_FIELDS, StageLimits
 from review_sensei.stages import Stage
 
 from .v6_recovery_ledger import canonical_sha256
@@ -107,10 +109,21 @@ def _stage_map(raw: object) -> dict[str, dict[str, str]]:
             if (
                 not isinstance(fields, dict)
                 or not fields
-                or set(fields) - {"provider", "model", "reasoning"}
+                or set(fields) - {"provider", "model", "reasoning", *LIMIT_FIELDS}
             ):
                 raise _reject()
-            route = {key: _label(item) for key, item in fields.items()}
+            # JSON numbers are ordinary data, never convert booleans, null or
+            # arbitrary structures into strings at the stage-map boundary.
+            if tool == "review":
+                parse_limits(fields, source="SENSEI_STAGE_ROUTES", text=True)
+            route = {
+                key: _label(
+                    str(item)
+                    if key in LIMIT_FIELDS and type(item) in (float, int)
+                    else item
+                )
+                for key, item in fields.items()
+            }
             if tool == "review":
                 selected[role] = route
     return selected
@@ -120,7 +133,7 @@ def _inputs(
     source: Mapping[str, str],
     configuration: ProductConfiguration,
     stages: Sequence[Stage],
-) -> tuple[dict[str, str], set[str], dict[str, str]]:
+) -> tuple[dict[str, str], set[str], dict[str, str], dict[str, str]]:
     # Read fixed names only. Never enumerate runner settings or unpack arbitrary
     # caller variables into the process environment.
     named = _stage_map(source.get("SENSEI_STAGE_ROUTES", ""))
@@ -146,16 +159,25 @@ def _inputs(
     requested = declared | set(named)
     if requested - set(registered) - set(_FIXED):
         raise _reject("llm_route_invalid_stage")
+    map_sources: dict[str, str] = {}
     for role, fields in named.items():
         for field, item in fields.items():
             key = f"SENSEI_REVIEW_{stage_suffix(role)}_{field.upper()}"
             if key in values and values[key] != item:
                 raise _reject("llm_route_conflict")
+            if field in LIMIT_FIELDS and key not in values:
+                map_sources[key] = f"SENSEI_STAGE_ROUTES.review.{role}.{field}"
             values[key] = item
     for role in _FIXED:
-        if review_environment_layers(values, role)[0] != RouteLayer():
+        layer = review_environment_layers(values, role)[0]
+        if role in _DECISION_ROLES and (
+            layer.limits != StageLimits()
+            or (shared is not None and shared.layers(role)[0].limits != StageLimits())
+        ):
+            raise _reject("llm_route_incompatible")
+        if layer != RouteLayer():
             requested.add(role)
-    return values, requested, registered
+    return values, requested, registered, map_sources
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,6 +192,7 @@ class RoleBinding:
     effort: str | None = None
     capability: str | None = None
     catalog_sha256: str | None = None
+    limits: StageLimits = StageLimits()
 
     @classmethod
     def review(cls, role: str, selected: ResolvedInference) -> RoleBinding:
@@ -184,12 +207,14 @@ class RoleBinding:
             selected.reasoning_effort,
             selected.capability_profile,
             selected.capability_catalog_digest,
+            selected.limits,
         )
 
 
 class StageOptions(TypedDict, total=False):
     stage_models: dict[str, str]
     stage_efforts: dict[str, str | None]
+    stage_limits: dict[str, StageLimits]
 
 
 @dataclass(frozen=True)
@@ -225,12 +250,12 @@ class BoundHostedPlan(HostedPlan):
             model=selected.model,
             reasoning_effort=selected.effort,
             freeze_model=True,
-        )
+        ).with_limits(selected.limits)
 
     def stage_options(self) -> StageOptions:
         if not self.named_stages:
             return {}
-        return {
+        options: StageOptions = {
             "stage_models": {
                 name: self.route(role).model for role, name in self.named_stages
             },
@@ -238,6 +263,14 @@ class BoundHostedPlan(HostedPlan):
                 name: self.route(role).effort for role, name in self.named_stages
             },
         }
+        limits = {
+            name: self.route(role).limits
+            for role, name in self.named_stages
+            if self.route(role).limits != self.route("primary").limits
+        }
+        if limits:
+            options["stage_limits"] = limits
+        return options
 
 
 def workflow_plan_digest(plan: HostedPlan, *, policy_commit: str | None = None) -> str:
@@ -348,11 +381,25 @@ def bind_routes(
     cli_model: str | None = None,
 ) -> BoundHostedPlan:
     """Check the entire registered route set before any credential is selected."""
-    values, requested, registered = _inputs(environ, configuration, stages)
+    values, requested, registered, map_sources = _inputs(environ, configuration, stages)
     try:
-        return _resolve_bindings(
+        plan = _resolve_bindings(
             configuration, values, requested, registered, cli_provider, cli_model
         )
+        if not map_sources:
+            return plan
+        # A stage-map value is normalized to the fixed resolver key above.
+        # Preserve its original source in the bound plan and replay identity.
+        roles = []
+        for binding in plan.roles:
+            sources = tuple(
+                (field, map_sources.get(source, source))
+                for field, source in binding.limits.sources
+            )
+            roles.append(
+                replace(binding, limits=replace(binding.limits, sources=sources))
+            )
+        return replace(plan, roles=tuple(roles))
     except ReviewInputError as exc:
         if not values and configuration.shared_routes is None:
             raise
@@ -405,6 +452,7 @@ def _resolve_bindings(
     inherited = RouteLayer(
         RouteValue(primary.backend, "primary", "admitted primary backend"),
         RouteValue(primary.model, "primary", "admitted primary model"),
+        limits=primary.limits,
     )
     named = tuple(
         sorted((role, name) for role, name in registered.items() if role in requested)
@@ -412,7 +460,9 @@ def _resolve_bindings(
     bindings = [base]
     for role in (*_REVIEW_ROLES[1:], *(name for name, _ in named)):
         if role not in requested:
-            bindings.append(replace(base, role=role))
+            bindings.append(
+                replace(base, role=role, limits=base.limits.for_stage(role))
+            )
             continue
         other = resolve_inference(
             configuration,
@@ -451,6 +501,13 @@ def _resolve_bindings(
         roles=tuple(bindings),
         named_stages=named,
         extended=bool(
-            configuration.shared_routes or decision.enabled or set(values) - _LEGACY
+            configuration.shared_routes
+            or decision.enabled
+            or set(values) - _LEGACY
+            or any(
+                primary.limits.explicit(name)
+                for name in LIMIT_FIELDS
+                if name != "timeout_seconds"
+            )
         ),
     )

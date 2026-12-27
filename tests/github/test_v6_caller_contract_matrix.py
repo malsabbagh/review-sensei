@@ -847,7 +847,16 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
                 "SENSEI_REVIEW_FINDING_EQUIVALENCE",
                 "SENSEI_REVIEW_DECISION_SHADOW",
             )
-            for field in ("PROVIDER", "MODEL", "REASONING")
+            for field in (
+                "PROVIDER",
+                "MODEL",
+                "REASONING",
+                "MAX_OUTPUT_TOKENS",
+                "TIMEOUT_SECONDS",
+                "MAX_CALLS",
+                "MAX_RETRIES",
+                "CONTEXT_OUTPUT_RESERVE_TOKENS",
+            )
         } | {"SENSEI_STAGE_ROUTES", "REVIEWSENSEI_PROVIDER", "REVIEWSENSEI_MODEL"}
         self.assertEqual(ROUTE_INPUTS, expected_inputs)
         self.assertNotIn("tojson(vars)", callee_text.lower())

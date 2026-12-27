@@ -1,5 +1,16 @@
 {
   "schema": "reviewsensei.provider-profiles/1",
+  "generation_policy": {
+    "optional_output_field": ["openai", "openai-compatible", "gemini", "openrouter", "local-ollama", "cloud-ollama"],
+    "compatibility_bounded": ["openai", "openai-compatible", "gemini", "openrouter"],
+    "compatibility_output_tokens": 2048,
+    "compatibility_verification_floor": 1024,
+    "compatibility_verification_per_candidate": 384,
+    "compatibility_evidence_followup": 512,
+    "assessment_planning_tokens": 2304,
+    "assessment_framing_tokens": 256,
+    "assessment_tokens_per_finding": 512
+  },
   "openrouter_hosted_model_upstreams": {
     "deepseek/deepseek-v4.1-flash": "morph",
     "anthropic/claude-3.5-sonnet": "anthropic",

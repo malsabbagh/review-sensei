@@ -582,7 +582,10 @@ class PromotionTests(unittest.TestCase):
             self.events.append("tag")
             return next(self.tags)
 
-        self.enterContext(patch.object(source.gate, "signed_major", side_effect=tag))
+        self.read = self.enterContext(
+            patch.object(source.gate, "signed_major", side_effect=tag)
+        )
+        self.sleep = self.enterContext(patch("time.sleep"))
         self.enterContext(patch.object(source, "verify_forward"))
         self.smoke = self.enterContext(
             patch.object(source.qualify_v6_candidate, "installed_entry_smoke")
@@ -613,6 +616,7 @@ class PromotionTests(unittest.TestCase):
             self.assertEqual(tags, [("v6", f"ReviewSensei v6 source {CANDIDATE}")])
             self.events.append("sign")
             yield {"GH_TOKEN": "fixture-token"}, self.generated
+            self.events.append("cleanup")
 
         self.sign = self.enterContext(
             patch.object(source.signer, "local_signed_tags", side_effect=signing)
@@ -634,8 +638,20 @@ class PromotionTests(unittest.TestCase):
         self.assertEqual(result["status"], "promoted")
         self.assertEqual(
             self.events,
-            ["CI", "tag", "main", "sign", "CI", "tag", "main", "push", "tag"],
+            [
+                "CI",
+                "tag",
+                "main",
+                "sign",
+                "CI",
+                "tag",
+                "main",
+                "push",
+                "tag",
+                "cleanup",
+            ],
         )
+        self.sleep.assert_not_called()
         self.assertEqual(self.app.call_count, 2)
         self.assertEqual(self.registered.call_count, 2)
         self.push.assert_called_once_with(
@@ -792,6 +808,63 @@ class PromotionTests(unittest.TestCase):
         self.tags = iter([(OLD_TAG, BEFORE), (OLD_TAG, BEFORE), (OTHER, CANDIDATE)])
         with self.assertRaisesRegex(source.Refused, "exact signed promoted object"):
             self.invoke()
+        self.sleep.assert_not_called()
+        self.push.assert_called_once()
+
+    def test_old_signed_readback_converges_without_repeating_the_write(self):
+        self.tags = iter([(OLD_TAG, BEFORE)] * 3 + [(NEW_TAG, CANDIDATE)])
+        self.sleep.side_effect = lambda _: self.events.append("wait")
+        result = self.invoke()
+        self.assertEqual(result["status"], "promoted")
+        self.assertEqual(result["tag_object"], NEW_TAG)
+        self.assertEqual(result["source"], CANDIDATE)
+        self.sleep.assert_called_once_with(15)
+        self.main.assert_called_with(CANDIDATE)
+        self.assertEqual(
+            self.events[-6:], ["push", "tag", "cleanup", "wait", "main", "tag"]
+        )
+        self.sign.assert_called_once()
+        self.push.assert_called_once_with(
+            self.directory, NEW_TAG, OLD_TAG, {"GH_TOKEN": "fixture-token"}
+        )
+
+    def test_old_signed_readback_is_bounded_even_if_a_later_read_would_match(self):
+        self.tags = iter([(OLD_TAG, BEFORE)] * 5 + [(NEW_TAG, CANDIDATE)])
+        with self.assertRaisesRegex(source.Refused, "previous signed object"):
+            self.invoke()
+        self.assertEqual(self.sleep.call_count, 2)
+        self.assertEqual(next(self.tags), (NEW_TAG, CANDIDATE))
+        self.sign.assert_called_once()
+        self.push.assert_called_once()
+
+    def test_delayed_readback_stops_at_a_different_object_source_or_error(self):
+        for observation, error in (
+            ((OTHER, CANDIDATE), "exact signed promoted object"),
+            ((NEW_TAG, OTHER), "exact signed promoted object"),
+            ((OLD_TAG, OTHER), "exact signed promoted object"),
+            (ValueError("signature not verified"), "signature not verified"),
+        ):
+            with self.subTest(observation=observation):
+                self.git.side_effect = [CANDIDATE, source.REPOSITORY_URL]
+                self.read.side_effect = [(OLD_TAG, BEFORE)] * 3 + [
+                    observation,
+                    (NEW_TAG, CANDIDATE),
+                ]
+                for mock in (self.read, self.sleep, self.sign, self.push):
+                    mock.reset_mock()
+                with self.assertRaisesRegex(ValueError, error):
+                    self.invoke()
+                self.assertEqual(self.read.call_count, 4)
+                self.sleep.assert_called_once_with(15)
+                self.sign.assert_called_once()
+                self.push.assert_called_once()
+
+    def test_main_advance_during_readback_holds_without_another_write(self):
+        self.tags = iter([(OLD_TAG, BEFORE)] * 3 + [(NEW_TAG, CANDIDATE)])
+        self.main.side_effect = [None, None, source.Refused("protected main advanced")]
+        with self.assertRaisesRegex(source.Refused, "protected main advanced"):
+            self.invoke()
+        self.assertEqual(next(self.tags), (NEW_TAG, CANDIDATE))
         self.push.assert_called_once()
 
     def test_wrong_signer_result_does_not_write_any_other_tag(self):
@@ -832,7 +905,7 @@ class TransportAndWorkflowTests(unittest.TestCase):
                 source.leased_push(Path("fixture"), new, old, {})
             run.assert_not_called()
 
-    def test_uncertain_push_returns_to_caller_for_one_signed_readback(self):
+    def test_uncertain_push_returns_to_caller_without_a_second_write(self):
         for error in (subprocess.TimeoutExpired("git", 60), OSError()):
             with (
                 self.subTest(error=error),

@@ -33,6 +33,12 @@ from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
 from ..llm_routing import LLMRouteError
 from ..models import ProviderRequest, ProviderResponse
 from ..request_packing import EncodedRequest, consume_transport, primary_adapter
+from ..stage_limits import (
+    COMPATIBILITY_OUTPUT_TOKENS,
+    StageLimits,
+    output_limit,
+    valid_tokens,
+)
 from ..validation import validate_bounded_text
 from .openai_completion import ChatEvidence, http_status
 from .openai_reasoning import openai_chat_reasoning_effort
@@ -176,7 +182,8 @@ class OpenAICompatibleProvider:
         model: str,
         api_key: str | None = None,
         timeout_seconds: float = 120,
-        max_output_tokens: int = 2048,
+        max_output_tokens: int | None = COMPATIBILITY_OUTPUT_TOKENS,
+        stage_limits: StageLimits = StageLimits(),
         reasoning_effort: str | None = None,
         allow_model_override: bool = True,
         allow_custom_endpoint: bool = False,
@@ -232,15 +239,9 @@ class OpenAICompatibleProvider:
             raise ValueError(
                 "OpenAI-compatible timeout_seconds must be a finite positive number within the platform transport range"
             )
-        if isinstance(max_output_tokens, bool) or not isinstance(
-            max_output_tokens, int
-        ):
+        if max_output_tokens is not None and not valid_tokens(max_output_tokens):
             raise ValueError(
                 "OpenAI-compatible max_output_tokens must be a positive integer"
-            )
-        if max_output_tokens < 1 or max_output_tokens > 16_384:
-            raise ValueError(
-                "OpenAI-compatible max_output_tokens exceeds the configured limit"
             )
         hostname = validate_openai_compatible_endpoint(
             base_url, allow_custom_endpoint=allow_custom_endpoint
@@ -255,6 +256,7 @@ class OpenAICompatibleProvider:
         self.model = model
         self.api_key = api_key
         self.timeout_seconds = timeout_seconds
+        self.stage_limits = stage_limits
         self.max_output_tokens = max_output_tokens
         selected_reasoning = openai_chat_reasoning_effort(
             model=model,
@@ -402,11 +404,7 @@ class OpenAICompatibleProvider:
                 "OpenAI-compatible model exceeds the configured size limit"
             ) from exc
 
-        output_tokens = (
-            min(self.max_output_tokens, request.max_output_tokens)
-            if request.max_output_tokens is not None
-            else self.max_output_tokens
-        )
+        output_tokens = output_limit(self.max_output_tokens, request.max_output_tokens)
         payload: dict[str, object] = {
             "model": model,
             "messages": [{"role": "user", "content": request.prompt}],
@@ -420,7 +418,8 @@ class OpenAICompatibleProvider:
             if supports_first_party_chat_endpoint(self.base_url)
             else "max_tokens"
         )
-        payload[token_field] = output_tokens
+        if output_tokens is not None:
+            payload[token_field] = output_tokens
         if binding is not None:
             if token_field != "max_completion_tokens":
                 raise ProviderError(
@@ -584,6 +583,7 @@ class OpenAICompatibleProvider:
                 revision = candidate.strip()
         return ProviderResponse(
             text=text,
+            finish_reason=evidence.finish,
             provider=self.name,
             model=model,
             limits=request.limits,

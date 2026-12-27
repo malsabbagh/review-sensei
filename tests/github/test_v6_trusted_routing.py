@@ -425,6 +425,66 @@ class HostedRoleAdmissionTest(unittest.TestCase):
     def resolve(self, **kwargs):
         return v6_provider_settings(self.base, stages=(self.stage,), **kwargs)
 
+    def test_operational_overrides_bind_named_stage_and_wire_independently(self):
+        self.environment.update(
+            SENSEI_MAX_OUTPUT_TOKENS="8192",
+            SENSEI_REVIEW_MAX_RETRIES="0",
+            SENSEI_REVIEW_PRIMARY_MAX_OUTPUT_TOKENS="32768",
+            SENSEI_REVIEW_PRIMARY_TIMEOUT_SECONDS="70",
+            SENSEI_REVIEW_REPLY_MAX_OUTPUT_TOKENS="provider_default",
+            SENSEI_STAGE_ROUTES=json.dumps(
+                {
+                    "review": {
+                        "primary-fixture-stage": {
+                            "max_output_tokens": 40000,
+                            "max_calls": 3,
+                        },
+                        "reassessment": {"max_calls": 1, "timeout_seconds": 30},
+                    }
+                }
+            ),
+        )
+        plan = self.bind()
+        self.assertEqual(plan.route("primary").limits.wire_output_tokens, 32768)
+        self.assertIsNone(plan.route("reply").limits.wire_output_tokens)
+        self.assertEqual(plan.route("reassessment").limits.max_calls, 1)
+        self.assertEqual(plan.route("reassessment").limits.timeout_seconds, 30)
+        self.assertEqual(plan.route("primary-fixture-stage").limits.max_retries, 0)
+        self.assertEqual(
+            plan.route("primary-fixture-stage").limits.source("max_calls"),
+            "SENSEI_STAGE_ROUTES.review.primary-fixture-stage.max_calls",
+        )
+        self.assertEqual(
+            plan.stage_options()["stage_limits"]["Fixture stage"].max_calls, 3
+        )
+        digest = workflow_plan_digest(plan)
+        _, primary = self.resolve(expected_plan_sha=digest)
+        self.assertEqual(primary.max_output_tokens, 32768)
+        self.assertEqual(primary.timeout_seconds, 70)
+        self.assertIsNone(plan.settings_for("reply", primary).wire_output_tokens)
+        self.assertEqual(
+            plan.settings_for("reassessment", primary).max_output_tokens, 8192
+        )
+        self.environment["SENSEI_REVIEW_PRIMARY_MAX_OUTPUT_TOKENS"] = "8192"
+        self.assertNotEqual(workflow_plan_digest(self.bind()), digest)
+        with self.assertRaisesRegex(ReviewInputError, "plan changed"):
+            self.resolve(expected_plan_sha=digest)
+
+    def test_unsupported_role_and_malformed_operational_overrides_are_rejected(self):
+        for role, fields in (
+            ("decision", {"max_output_tokens": 8192}),
+            ("reply", {"max_calls": False}),
+            ("reassessment", {"max_retries": -1}),
+            ("primary", {"timeout_seconds": 0}),
+        ):
+            with self.subTest(role=role, fields=fields):
+                self.environment["SENSEI_STAGE_ROUTES"] = json.dumps(
+                    {"review": {role: fields}}
+                )
+                with self.assertRaises(ReviewInputError):
+                    self.bind()
+        self.assertEqual(self.environment.lookups, [])
+
     def test_independent_routes_bind_one_origin_and_only_the_selected_reference(self):
         plan = self.bind()
         self.assertEqual(self.environment.lookups, [])

@@ -1111,6 +1111,55 @@ class UnifiedAdaptersTests(unittest.TestCase):
                 )
                 self.assertFalse(run.execution.completed)
 
+    def test_reassessment_sizes_complete_decisions_without_a_four_finding_ceiling(self):
+        pending, bundle = self.fixture((100,) * 9)
+        configured = parse_configuration_text("""schema: 1
+advanced:
+  review_work:
+    mode: unified
+    assessment_planning_tokens: 5000
+    assessment_framing_tokens: 256
+    assessment_tokens_per_finding: 512
+""")
+        for wire in (None, 8192):
+            with self.subTest(wire=wire):
+                provider = AssessingProvider()
+                provider.max_output_tokens = wire
+                run = reassess(
+                    provider=provider,
+                    pending=pending,
+                    bundle=bundle,
+                    source_body=HUMAN,
+                    authority_digest="f" * 64,
+                    work_budgets=configured.advanced.review_work,
+                )
+                self.assertEqual(len(provider.calls), 1)
+                self.assertEqual(provider.calls[0].max_output_tokens, wire)
+                self.assertEqual(len(run.reply.decisions), 9)
+                self.assertFalse(run.execution.pending_ids)
+
+    def test_one_complete_assessment_must_fit_before_any_dispatch(self):
+        pending, bundle = self.fixture((100,))
+        for tokens, response_bytes in ((767, 16384), (8192, 100)):
+            with self.subTest(tokens=tokens, response_bytes=response_bytes):
+                provider = AssessingProvider()
+                provider.max_output_tokens = tokens
+                run = reassess(
+                    provider=provider,
+                    pending=pending,
+                    bundle=bundle,
+                    source_body=HUMAN,
+                    authority_digest="f" * 64,
+                    work_budgets=ReviewWorkBudgets(
+                        mode="unified", max_total_output_bytes=response_bytes
+                    ),
+                )
+                self.assertFalse(provider.calls)
+                self.assertEqual(
+                    run.execution.pending,
+                    ((pending.pending[0].fingerprint, "assessment-output-budget"),),
+                )
+
     def test_configured_output_cap_reduces_finding_batch_size(self):
         pending, bundle = self.fixture((100,) * 5)
         provider = AssessingProvider()

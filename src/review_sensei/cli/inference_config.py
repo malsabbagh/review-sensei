@@ -9,6 +9,7 @@ import math
 import os
 import sys
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -60,8 +61,10 @@ from ..providers.openrouter import (
     OpenRouterRoutingPolicy,
     is_allowlisted_openrouter_endpoint,
 )
-from ..providers.profiles import get_provider_profile
+from ..providers.profiles import ProviderProfile, get_provider_profile
+from ..providers.registry import profile_limits
 from ..providers.routing import resolve_stage_profile_name
+from ..stage_limits import LIMIT_FIELDS, StageLimits
 from ..stages import Stage
 
 DEFAULT_PROVIDER_MODE = "local"
@@ -486,12 +489,36 @@ def _explicit_cli_value(
     return getattr(args, name.replace("-", "_"))
 
 
+def invocation_limits(
+    args: argparse.Namespace, argv: list[str] | None = None
+) -> dict[str, object]:
+    return {
+        name: value
+        for name in LIMIT_FIELDS
+        if (
+            value := (
+                getattr(args, name, None)
+                if argv is None
+                else _explicit_cli_value(args, argv, name.replace("_", "-"))
+            )
+        )
+        is not None
+    }
+
+
 def _adapter_for_provider(value: object) -> str | None:
     """Return the registered adapter name for a canonical backend name."""
 
     if not isinstance(value, str):
         return None
     return _CANONICAL_BACKEND_ADAPTERS.get(value.strip().lower())
+
+
+def apply_profile_limits(
+    route: ResolvedInference, profile: ProviderProfile
+) -> ResolvedInference:
+    selected = profile_limits(route.limits, profile)
+    return replace(route, timeout_seconds=selected.timeout_seconds, limits=selected)
 
 
 def resolve_review_inference(
@@ -511,6 +538,12 @@ def resolve_review_inference(
     cli_model = _explicit_cli_value(args, argv, "model")
     cli_reasoning = _explicit_cli_value(args, argv, "reasoning")
     cli_raw_options = _explicit_cli_value(args, argv, "provider-options")
+    args._sensei_limits = invocation_limits(args, argv)
+    if not include_shared_routing and set(args._sensei_limits) - {"timeout_seconds"}:
+        raise LLMRouteError(
+            "llm_route_incompatible",
+            "this admitted review path does not accept stage budget overrides",
+        )
     if not include_shared_routing and (
         cli_reasoning is not None or cli_raw_options is not None
     ):
@@ -578,12 +611,14 @@ def resolve_review_inference(
             cli_model=cli_model if isinstance(cli_model, str) else None,
             cli_reasoning=cli_reasoning if isinstance(cli_reasoning, str) else None,
             cli_provider_options=cli_options,
+            cli_limits=args._sensei_limits,
             environ=_review_environ(
                 stage, allow_local_overrides=include_shared_routing
             ),
             stage=stage,
             defer_credentials=True,
         )
+        resolved_profile = apply_profile_limits(resolved_profile, profile)
         args._sensei_backend = resolved_profile.backend
         args.model = resolved_profile.model
         args.base_url = profile.base_url
@@ -605,7 +640,7 @@ def resolve_review_inference(
                 api_key=api_key,
                 fixture_response=getattr(args, "fixture_response", None),
                 argv=argv,
-            ),
+            ).with_limits(resolved_profile.limits),
             api_key,
         )
     resolved = resolve_inference(
@@ -614,6 +649,7 @@ def resolve_review_inference(
         cli_model=cli_model if isinstance(cli_model, str) else None,
         cli_reasoning=cli_reasoning if isinstance(cli_reasoning, str) else None,
         cli_provider_options=cli_options,
+        cli_limits=args._sensei_limits,
         environ=_review_environ(stage, allow_local_overrides=include_shared_routing),
         defer_credentials=True,
         stage=stage,
@@ -638,12 +674,7 @@ def resolve_review_inference(
     configuration.validate_role_credentials(
         args.base_url, args.api_key_env if use_key else None
     )
-    cli_timeout = _explicit_cli_value(args, argv, "timeout-seconds")
-    args.timeout_seconds = (
-        cli_timeout
-        if isinstance(cli_timeout, int | float)
-        else resolved.timeout_seconds
-    )
+    args.timeout_seconds = resolved.timeout_seconds
     if resolved.backend == "fixture":
         if not getattr(args, "fixture_response", None):
             raise ReviewInputError("--provider fixture requires --fixture-response")
@@ -674,7 +705,7 @@ def resolve_review_inference(
                 and resolved.upstream_provider is not None
                 else None
             ),
-        ),
+        ).with_limits(resolved.limits),
         api_key,
     )
 
@@ -707,23 +738,21 @@ def _configured_discovery_stages(
             "llm_route_invalid_stage", "routing contains an unknown primary stage ID"
         )
     prefix = "SENSEI_REVIEW_"
-    # Inspect the shape of candidate names only; fetch actual values only for
-    # ordinary provider, model and reasoning settings in this one scope.
-    env_names = {
-        name
+    # Match the entire field suffix, including multiword operational fields.
+    suffixes = (
+        "_MODEL",
+        "_PROVIDER",
+        "_REASONING",
+        *("_" + key.upper() for key in LIMIT_FIELDS),
+    )
+    configured_suffixes = {
+        name.removeprefix(prefix).removesuffix(suffix)
         for name in os.environ
         if name.startswith("SENSEI_REVIEW_PRIMARY_")
-        and name.endswith(("_MODEL", "_PROVIDER", "_REASONING"))
-        and name
-        not in (
-            "SENSEI_REVIEW_PRIMARY_MODEL",
-            "SENSEI_REVIEW_PRIMARY_PROVIDER",
-            "SENSEI_REVIEW_PRIMARY_REASONING",
-        )
+        for suffix in suffixes
+        if name.endswith(suffix)
+        and name != prefix + "PRIMARY" + suffix
         and os.environ.get(name, "").strip()
-    }
-    configured_suffixes = {
-        name.removeprefix(prefix).rsplit("_", 1)[0] for name in env_names
     } | {stage_suffix(stage_id) for stage_id in yaml_stages}
     if not configured_suffixes.issubset(registered):
         raise LLMRouteError(
@@ -768,6 +797,8 @@ def _plan_primary_stage_routes(
     explicit_model: str | None,
     explicit_reasoning: str | None = None,
     explicit_options: Mapping[str, Mapping[str, object]] | None = None,
+    explicit_limits: Mapping[str, object] | None = None,
+    primary_limits: StageLimits = StageLimits(),
     run_profile: str | None = None,
     endpoint: str | None = None,
 ) -> Mapping[str, ResolvedInference]:
@@ -785,6 +816,7 @@ def _plan_primary_stage_routes(
     inherited = RouteLayer(
         RouteValue(backend, "primary", "admitted primary backend"),
         RouteValue(model, "primary", "admitted primary model") if model else None,
+        limits=primary_limits,
     )
     for stage_id, stage in _configured_discovery_stages(
         configuration, stages, run_profile
@@ -800,6 +832,7 @@ def _plan_primary_stage_routes(
             cli_model=explicit_model,
             cli_reasoning=explicit_reasoning,
             cli_provider_options=explicit_options,
+            cli_limits=explicit_limits,
             environ=_review_environ(stage_id),
             defer_credentials=True,
             stage=stage_id,
@@ -813,6 +846,7 @@ def _plan_primary_stage_routes(
                 if stage.provider_profile
                 else primary_profile
             )
+            selected = apply_profile_limits(selected, profile)
             narrowing = profile.name != primary_profile.name
             if (
                 selected.backend != profile.backend

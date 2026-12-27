@@ -275,6 +275,15 @@ approval bounds, see [Review pipelines and customization](review-pipelines.md).
 That guide is a fixed snapshot of `a598d4a` (0.6.18), not a live mirror of this
 architecture page. Refresh ownership and validation steps live in the guide itself.
 
+## Stage budgets and work admission
+
+[Proposed ADR 0171](adr/0171-explicit-stage-budgets.md) separates a
+generation request from qualified context headroom and local response
+accounting. Ordinary stage limits inherit field by field. The review tracker
+carries the original deadline, actual call charges and unknown response
+reservations across packed work. See [operational allowances](explicit-llm-routing.md#operational-allowances)
+and [work planning](shared-review-work.md#planning-and-response-space).
+
 ## Provider wire encoding
 
 Built-in LLM and Decision adapters expose a pure encoded request with the

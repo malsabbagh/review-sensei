@@ -20,6 +20,7 @@ import certifi
 from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
 from ..models import ProviderRequest, ProviderResponse
 from ..request_packing import EncodedRequest, consume_transport, primary_adapter
+from ..stage_limits import StageLimits, valid_tokens
 from ..validation import validate_bounded_text
 from .transport import (
     MAX_TRANSPORT_TIMEOUT_SECONDS,
@@ -86,6 +87,7 @@ class OllamaProvider:
         api_key: str | None = None,
         timeout_seconds: float = 900,
         max_output_tokens: int | None = None,
+        stage_limits: StageLimits = StageLimits(),
         allow_model_override: bool = True,
         require_completion_metadata: bool = False,
         opener: Callable[..., Any] = urlopen,
@@ -108,9 +110,7 @@ class OllamaProvider:
             raise ValueError("Ollama completion metadata policy must be a boolean")
         if require_completion_metadata and allow_model_override:
             raise ValueError("strict Ollama completion requires a fixed model")
-        if max_output_tokens is not None and (
-            type(max_output_tokens) is not int or not 1 <= max_output_tokens <= 16384
-        ):
+        if max_output_tokens is not None and (not valid_tokens(max_output_tokens)):
             raise ValueError("Ollama output token limit is invalid")
         if api_key is not None:
             if not isinstance(api_key, str):
@@ -141,6 +141,7 @@ class OllamaProvider:
         self.model = model
         self.api_key = api_key
         self.timeout_seconds = timeout_seconds
+        self.stage_limits = stage_limits
         self.max_output_tokens = max_output_tokens
         self.allow_model_override = allow_model_override
         self._require_completion_metadata = require_completion_metadata
@@ -235,8 +236,7 @@ class OllamaProvider:
         # Configuration is public and mutable: validate the current cap before
         # taking its minimum, never send a malformed/unbounded num_predict.
         if self.max_output_tokens is not None and (
-            type(self.max_output_tokens) is not int
-            or not 1 <= self.max_output_tokens <= 16384
+            not valid_tokens(self.max_output_tokens)
         ):
             raise ProviderError("Ollama output token limit is invalid")
         output_tokens = request.max_output_tokens
@@ -246,9 +246,7 @@ class OllamaProvider:
                 if output_tokens is not None
                 else self.max_output_tokens
             )
-        if output_tokens is not None and (
-            type(output_tokens) is not int or not 1 <= output_tokens <= 16384
-        ):
+        if output_tokens is not None and (not valid_tokens(output_tokens)):
             raise ProviderError("Ollama effective output token limit is invalid")
         if output_tokens is not None:
             payload["options"] = {"num_predict": output_tokens}
@@ -387,4 +385,5 @@ class OllamaProvider:
             model=model,
             limits=request.limits,
             revision=revision,
+            finish_reason="stop" if data.get("done_reason") == "stop" else None,
         )

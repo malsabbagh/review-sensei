@@ -18,6 +18,7 @@ from .errors import (
     ReviewFormatError,
     ReviewInputError,
 )
+from .stage_limits import provider_stage_limits
 from .validation import utf8_size
 
 if TYPE_CHECKING:
@@ -439,14 +440,31 @@ def primary_adapter(
     return primary_wire_adapter(guarded)
 
 
-def _primary_payload_digest(request: ProviderRequest, plan: PlannedRequest) -> str:
+def _primary_payload_digest(
+    request: ProviderRequest,
+    plan: PlannedRequest,
+    *,
+    provider: ReviewProvider | None = None,
+) -> str:
     """Bind exact wire bytes or the full callback request, including its limits."""
     import json
 
-    if plan.wire is not None:
-        return plan.wire.digest
+    # Exact wire bytes already contain the effective model, effort and token
+    # field. Bind the non-wire constraints and completion contract separately.
+    limits = provider_stage_limits(provider)
+    identity = (
+        {"wire_sha256": plan.wire.digest}
+        if plan.wire is not None
+        else {"callback": asdict(request)}
+    )
     raw = json.dumps(
-        asdict(request),
+        {
+            **identity,
+            "stage": limits.identity(),
+            "response_bytes": request.max_response_bytes,
+            "minimum_response_bytes": request.minimum_response_bytes,
+            "completion_policy": "completed-text-v2",
+        },
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
@@ -481,6 +499,7 @@ def _serialize_primary_response(
             "observed_model": response.observed_model,
             "observed_upstream": response.observed_upstream,
             "revision_source": response.revision_source,
+            "finish_reason": response.finish_reason,
             "token_usage": usage_dict,
         },
         text_bytes,
@@ -528,6 +547,7 @@ def _validate_cached_primary_response(
         observed_model=payload.get("observed_model"),
         observed_upstream=payload.get("observed_upstream"),
         revision_source=payload.get("revision_source"),
+        finish_reason=payload.get("finish_reason"),
         token_usage=token_usage,
     )
 
@@ -639,6 +659,7 @@ def dispatch_primary(
     plan: PlannedRequest | None = None,
     legacy_callback: bool = False,
     structural_retry: bool = False,
+    transport_retry: bool = False,
 ) -> ProviderResponse:
     """Meter a completed inline response or conservatively retain unknown usage."""
     window = tracker.input_window(request.max_prompt_bytes)
@@ -675,7 +696,7 @@ def dispatch_primary(
         if plan.wire is not None
         else (getattr(provider, "endpoint", "") or "")
     )
-    payload_sha = _primary_payload_digest(sanitized, plan)
+    payload_sha = _primary_payload_digest(sanitized, plan, provider=provider)
     channel_limits = ChannelLimits(
         channel="primary_llm",
         max_input_bytes=max(1, route_ceiling),
@@ -687,7 +708,11 @@ def dispatch_primary(
 
     def _admit_and_send() -> ProviderResponse:
         with tracker.dispatch_lock:
-            reason = tracker.admit_call(sanitized.prompt)
+            stage_limits = provider_stage_limits(provider)
+            retry = structural_retry or transport_retry
+            reason = tracker.admit_call(sanitized.prompt) or tracker.admit_stage(
+                stage_limits, retry=retry
+            )
             if reason is not None:
                 raise RequestHeld(reason)
             if (
@@ -708,6 +733,7 @@ def dispatch_primary(
             tracker.record_packed_request(
                 plan.source_bytes, plan.input_bytes if plan.wire is not None else None
             )
+            tracker.charge_stage(stage_limits, retry=retry)
             if structural_retry:
                 tracker.structural_retries += 1
             tracker.response_bytes_reserved += sanitized.max_response_bytes
@@ -980,7 +1006,7 @@ def verify_primary(
         if plan.wire is not None
         else (getattr(provider, "endpoint", "") or "")
     )
-    payload_sha = _primary_payload_digest(sanitized, plan)
+    payload_sha = _primary_payload_digest(sanitized, plan, provider=provider)
     # Use the same remaining reservation as DecisionExecution._reserve, not
     # the configured ceiling before earlier calls consumed part of it.
     max_output = min(work.remaining_response_bytes(), sanitized.max_response_bytes)
@@ -1030,6 +1056,9 @@ def verify_primary(
                     plan,
                     work.remaining_seconds,
                 ).text
+            ),
+            stage_limits=provider_stage_limits(provider).for_stage(
+                "evidence-verification"
             ),
         ),
         # An exhausted reservation must go through the ordinary admission
