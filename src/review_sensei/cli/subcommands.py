@@ -38,14 +38,12 @@ from ..outcomes import (
     ResourceBudget,
     RunOutcome,
 )
-from ..providers.profiles import get_provider_profile
 from ..service import ReviewRun
 from ..validation import read_bounded_utf8
 from ..work_recovery import WorkRecoveryStore
 from .inference_config import (
     _facade,
-    _provider_settings_from_args,
-    _resolve_api_key,
+    resolve_review_inference,
 )
 from .parsers import (
     _assess_delivery_parser,
@@ -106,34 +104,18 @@ def _run_evaluate(args: argparse.Namespace, *, argv: list[str]) -> int:
         if not args.provider_version:
             raise ReviewInputError("--mode live requires --provider-version")
         _facade()._validate_live_profile_gates(args, argv)
-        if args.profile:
-            profile = get_provider_profile(args.profile)
-            scope = "loopback" if profile.endpoint_scope == "local" else "remote"
-            live_model = profile.model
-        else:
-            scope = endpoint_scope(args.base_url)
-            live_model = args.model
-        if scope == "remote" and not args.allow_data_egress:
-            raise ReviewInputError(
-                "--mode live with a remote endpoint requires --allow-data-egress"
-            )
+        settings, _key = resolve_review_inference(args, argv, stage="evaluation")
+        assert args.base_url is not None and settings.model is not None
+        scope = endpoint_scope(args.base_url)
+        if settings.name == "fixture":
+            raise ReviewInputError("--mode live requires a live provider")
         corpus = load_corpus(args.corpus)
-        provider = (
-            _facade()
-            .default_registry()
-            .create(
-                _provider_settings_from_args(
-                    args,
-                    api_key=_resolve_api_key(args, argv=argv),
-                    argv=argv,
-                )
-            )
-        )
+        provider = _facade().default_registry().create(settings)
         report = evaluate_live(
             corpus,
             provider,
             provider_version=args.provider_version,
-            model=provider.model or live_model,
+            model=provider.model or settings.model,
             endpoint_scope=scope,
         )
     rendered = json.dumps(report, indent=2) + "\n"
@@ -633,7 +615,7 @@ def _run_config_command(arguments: list[str]) -> int:
             retired_environment_remedies,
         )
 
-        configuration = load_configuration(args.config)
+        configuration = load_configuration(args.config, include_shared_routing=True)
         resolved = resolve_inference(
             configuration,
             cli_provider=args.provider,
@@ -655,7 +637,7 @@ def _run_config_command(arguments: list[str]) -> int:
         if args.command == "validate":
             print(
                 "configuration valid: "
-                f"{configuration.source or 'none (packaged defaults)'} "
+                f"{configuration.source or 'none (environment or explicit input)'} "
                 f"(schema {configuration.schema}); backend {resolved.backend}; "
                 f"model {resolved.model}"
             )

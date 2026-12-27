@@ -161,7 +161,7 @@ class GeminiProvider:
     def __init__(
         self,
         *,
-        model: str = DEFAULT_GEMINI_MODEL,
+        model: str,
         api_key: str | None,
         base_url: str = GEMINI_BASE_URL,
         timeout_seconds: float = 120,

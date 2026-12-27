@@ -118,7 +118,9 @@ from ..errors import (
     ReviewSenseiError as ReviewSenseiError,
 )
 from ..failure_observation import exception_kind as _exception_kind  # noqa: F401,
-from ..failure_observation import notify_cli_failure as _notify_cli_failure  # noqa: F401,
+from ..failure_observation import (
+    notify_cli_failure as _notify_cli_failure,  # noqa: F401,
+)
 from ..learnings import (
     DEFAULT_LEARNING_DIRECTORY as DEFAULT_LEARNING_DIRECTORY,
 )
@@ -273,9 +275,6 @@ from .inference_config import (
     _CANONICAL_BACKEND_ADAPTERS as _CANONICAL_BACKEND_ADAPTERS,
 )
 from .inference_config import (
-    _REVIEW_ENVIRON_KEYS as _REVIEW_ENVIRON_KEYS,
-)
-from .inference_config import (
     DEFAULT_CLOUD_BASE_URL as DEFAULT_CLOUD_BASE_URL,
 )
 from .inference_config import (
@@ -315,22 +314,10 @@ from .inference_config import (
     _add_allow_custom_endpoint_argument as _add_allow_custom_endpoint_argument,
 )
 from .inference_config import (
-    _apply_provider_defaults as _apply_provider_defaults,
-)
-from .inference_config import (
-    _assign_if_present as _assign_if_present,
-)
-from .inference_config import (
     _canonical_backend_adapters as _canonical_backend_adapters,
 )
 from .inference_config import (
     _cli_option_set as _cli_option_set,
-)
-from .inference_config import (
-    _default_ollama_base_url as _default_ollama_base_url,
-)
-from .inference_config import (
-    _default_ollama_model as _default_ollama_model,
 )
 from .inference_config import (
     _env_flag as _env_flag,
@@ -358,9 +345,6 @@ from .inference_config import (
 )
 from .inference_config import (
     _positive_float as _positive_float,
-)
-from .inference_config import (
-    _provider_mode as _provider_mode,
 )
 from .inference_config import (
     _provider_settings_from_args as _provider_settings_from_args,

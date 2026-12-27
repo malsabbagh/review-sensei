@@ -82,7 +82,7 @@ class OllamaProvider:
         self,
         *,
         base_url: str = "http://127.0.0.1:11434/api",
-        model: str = "qwen3.5:4b",
+        model: str,
         api_key: str | None = None,
         timeout_seconds: float = 900,
         max_output_tokens: int | None = None,

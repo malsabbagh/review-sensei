@@ -26,7 +26,6 @@ from ..providers.profiles import get_provider_profile
 from ..validation import read_bounded_utf8
 from .inference_config import (
     DEFAULT_LOCAL_SESSION_SLOT,
-    _apply_provider_defaults,
     _explicit_cli_options,
     _facade,
 )
@@ -341,7 +340,7 @@ def _transaction_provider_identity(
 
     provider_name = settings.name.strip().lower()
     profile = get_provider_profile(settings.profile) if settings.profile else None
-    model = settings.model or (profile.model if profile is not None else None)
+    model = settings.model
     base_url = settings.base_url or (profile.base_url if profile is not None else None)
     timeout_seconds = settings.timeout_seconds
     max_output_tokens = settings.max_output_tokens
@@ -377,7 +376,7 @@ def _transaction_provider_identity(
 
 
 class _ProviderArgumentParser(argparse.ArgumentParser):
-    """Argument parser that applies adapter-specific defaults after parsing."""
+    """Remember explicitly supplied flags without inventing an inference route."""
 
     def parse_args(
         self,
@@ -387,7 +386,6 @@ class _ProviderArgumentParser(argparse.ArgumentParser):
         raw_arguments = list(args) if args is not None else sys.argv[1:]
         parsed = super().parse_args(args, namespace)
         parsed._explicit_cli_options = _explicit_cli_options(self, raw_arguments)
-        _apply_provider_defaults(parsed, raw_arguments)
         return parsed
 
 

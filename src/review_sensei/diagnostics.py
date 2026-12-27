@@ -37,6 +37,7 @@ from .convergence import (
 )
 from .diff import analyze_diff
 from .errors import ReviewInputError, ReviewSenseiError
+from .llm_routing import review_route_environment_names
 from .provider_config import (
     LOCAL_LOOPBACK_HOSTS,
     is_allowlisted_openrouter_endpoint,
@@ -95,7 +96,7 @@ def _diagnostic_provider_configuration(
     ):
         if value is not None and (not isinstance(value, str) or not value.strip()):
             raise ReviewInputError(f"--{name} requires a non-empty value")
-    configuration_file = load_configuration(config)
+    configuration_file = load_configuration(config, include_shared_routing=True)
     routed = configuration_file.is_declared("routing")
 
     def credential_present(endpoint: str, key: str | None, required: bool) -> bool:
@@ -147,7 +148,7 @@ def _diagnostic_provider_configuration(
     environment = ProviderEnvironment(
         os.environ,
         frozenset(
-            {"REVIEWSENSEI_PROVIDER", "REVIEWSENSEI_MODEL"}
+            review_route_environment_names()
             | (
                 RETIRED_ENVIRONMENT_SETTINGS.keys()
                 - IGNORED_PROVIDER_ENVIRONMENT_SETTINGS.keys()

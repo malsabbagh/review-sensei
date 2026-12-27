@@ -1,0 +1,74 @@
+# Explicit LLM routing in the local ReviewSensei CLI
+
+ReviewSensei requires a configured provider and model for live inference. There
+is no fallback to Ollama or to an adapter's sample model. A fixture run is an
+explicit test mode, not a fallback route.
+
+## Source and precedence
+
+For each supported live stage, from highest to lowest priority:
+
+| Source | Example for Review primary |
+| --- | --- |
+| Explicit options | `--provider openai-compatible --model gpt-4o-mini` |
+| Stage environment | `SENSEI_REVIEW_PRIMARY_PROVIDER`, `SENSEI_REVIEW_PRIMARY_MODEL` |
+| Review tool environment | `SENSEI_REVIEW_PROVIDER`, `SENSEI_REVIEW_MODEL` |
+| Global environment | `SENSEI_PROVIDER`, `SENSEI_MODEL` |
+| Shared stage route | `llm.tools.review.stages.primary` |
+| Shared Review route | `llm.tools.review.default` |
+| Shared global route | `llm.default` |
+| Native routing | `.reviewsensei.yml` `routing.review` or `inference` |
+
+Set variables in the current process environment, such as through a macOS/Linux
+shell or PowerShell. Unset and whitespace-only values do not override lower
+layers. `REVIEWSENSEI_PROVIDER` and `REVIEWSENSEI_MODEL` are aliases for the
+primary stage environment keys only; conflicting alias and canonical values
+are errors. A model-only override needs a compatible provider. Changing
+providers cannot borrow a model, custom endpoint, or credential alias bound
+to another provider. Existing adapter and endpoint validation still applies.
+
+Put shared defaults in the repository root, alongside `.reviewsensei.yml`:
+
+```yaml
+schema: 1
+llm:
+  default:
+    provider: openai-compatible
+    model: gpt-4o-mini
+  tools:
+    review:
+      stages:
+        primary-style-check:
+          model: gpt-4.1-mini
+```
+
+Shared defaults take precedence over native Review routing even if both files
+are present. `.reviewsensei.yml` remains the policy file for permissions,
+egress and feature settings; shared routing cannot change
+those settings. Neither YAML file nor model-selection variables should contain
+keys. A named provider profile still has a fixed permitted destination and
+model; choose the model explicitly from one of the supported sources.
+
+## Local coverage and limits
+
+| Operation | Route stage | Notes |
+| --- | --- | --- |
+| Primary review | `primary` | `config show --explain` reports route provenance without inference. |
+| Named discovery stage | `primary-<id>` | A registered stable stage ID forms the stage suffix; punctuation maps to underscores. Prompt-only stages without an ID inherit primary. Duplicate/colliding IDs fail. |
+| Live evaluation | `evaluation` | Requires existing live and, for remote calls, egress approvals. Fixture evaluation does not resolve a model. |
+| Semantic architecture audit | `architecture-semantic` | Explicit `--provider-profile` and matching model required when enabling live inference. Existing endpoint permits remain. Plan/verify and deterministic checks are not inference stages. |
+
+For example, a discovery stage with `id: style-check` can use
+`SENSEI_REVIEW_PRIMARY_STYLE_CHECK_MODEL`. The local discovery route can
+override the model on the same admitted transport; different providers and
+custom discovery overrides in an identity-bound transaction are not supported
+by this slice. Named-profile allowances still apply.
+
+This local routing contract does not change the currently signed GitHub Actions
+workflows, their existing variable bridge, or how they admit provider
+credentials. Hosted reply, reassessment, evidence verification, decision,
+finding equivalence and shadow routes retain their existing controls. Do not
+expect the signed release to pick up `.sensei.yml` or new stage variables from
+this checkout. Ordinary retained GitHub **Verify** reuses existing evidence and
+does not acquire an inference route. ReviewSensei's Autofix invokes the separate
+CodeSensei workflow; a Review route is not a CodeSensei configuration.

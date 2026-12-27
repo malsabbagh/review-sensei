@@ -135,7 +135,7 @@ class OpenAICompatibleProvider:
         self,
         *,
         base_url: str = "https://api.openai.com/v1",
-        model: str = "gpt-4o-mini",
+        model: str,
         api_key: str | None = None,
         timeout_seconds: float = 120,
         max_output_tokens: int = 2048,

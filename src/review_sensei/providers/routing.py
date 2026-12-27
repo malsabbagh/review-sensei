@@ -120,14 +120,12 @@ def _stage_provider_settings(
             raise ProviderError(
                 "stage profile cannot reuse another profile's credential"
             )
-        settings = ProviderSettings.for_profile(resolved)
+        settings = ProviderSettings.for_profile(resolved, model=model)
     else:
         api_key = _api_key_for_stage_profile(
             resolved=resolved, run_settings=run_settings
         )
-        settings = ProviderSettings.for_profile(resolved, api_key=api_key)
-    if model != profile.model:
-        settings = replace(settings, model=model)
+        settings = ProviderSettings.for_profile(resolved, model=model, api_key=api_key)
     return settings
 
 
@@ -136,6 +134,7 @@ def bind_stage_providers(
     registry: ProviderRegistry,
     settings: ProviderSettings,
     stages: Sequence[Stage],
+    stage_models: Mapping[str, str] | None = None,
 ) -> tuple[ReviewProvider, Mapping[str, ReviewProvider]]:
     """Create the run provider and any stage-specific providers.
 
@@ -153,6 +152,13 @@ def bind_stage_providers(
         raise ProviderError(
             "fixture provider cannot be combined with stage provider_profile"
         )
+    selected_models = stage_models or {}
+    if selected_models and (
+        _run_uses_fixture_provider(settings)
+        or settings.profile is not None
+        or set(selected_models) - {stage.name for stage in stages}
+    ):
+        raise ProviderError("invalid explicit discovery stage routes")
     default_provider = registry.create(settings)
     run_profile_name = (
         canonical_profile_name(settings.profile)
@@ -161,6 +167,15 @@ def bind_stage_providers(
     )
     mapping: dict[str, ReviewProvider] = {}
     for stage in stages:
+        if stage.name in selected_models:
+            if stage.provider_profile is not None:
+                raise ProviderError(
+                    "explicit stage model cannot override a named profile"
+                )
+            mapping[stage.name] = registry.create_for_stage(
+                replace(settings, model=selected_models[stage.name], freeze_model=True)
+            )
+            continue
         resolved = resolve_stage_profile_name(
             run_profile=settings.profile,
             stage_profile=stage.provider_profile,

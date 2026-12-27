@@ -70,7 +70,9 @@ from ..validation import read_bounded_utf8
 from ..workflow import prepare_diff
 from .inference_config import (
     _env_flag,
+    _explicit_cli_value,
     _facade,
+    _plan_primary_stage_models,
     _review_exit_status,
     resolve_review_inference,
 )
@@ -336,7 +338,19 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                     "(--session-ledger or --github-session-ledger), "
                     "repository/PR identity, and 40-character base/head SHAs"
                 )
-        provider_settings, api_key = resolve_review_inference(args, args_list)
+        use_local_llm_routes = hosted_hooks is None and not hosted_session_ledger
+        work_configuration = load_configuration(
+            getattr(args, "config", None),
+            include_shared_routing=use_local_llm_routes,
+        )
+        explicit_provider = _explicit_cli_value(args, args_list, "provider")
+        explicit_model = _explicit_cli_value(args, args_list, "model")
+        provider_settings, api_key = resolve_review_inference(
+            args,
+            args_list,
+            include_shared_routing=use_local_llm_routes,
+            configuration=work_configuration,
+        )
         if args.stages_dir and args.stage_overlays_dir:
             raise ReviewInputError(
                 "--stages-dir and --stage-overlays-dir cannot both be specified"
@@ -346,7 +360,6 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                 "--categories-dir requires --stages-dir or --stage-overlays-dir"
             )
         limits = _facade().DEFAULT_REVIEW_LIMITS
-        work_configuration = load_configuration(getattr(args, "config", None))
         workspace_info, workspace_id = _resolve_cli_workspace_root(
             args, work_configuration
         )
@@ -466,6 +479,27 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                 stage_overlays_dir=args.stage_overlays_dir,
                 categories_dir=args.categories_dir,
             )
+        stage_models = {}
+        if use_local_llm_routes:
+            planned_models = _plan_primary_stage_models(
+                work_configuration,
+                stages=stages if stages is not None else _facade().DEFAULT_STAGES,
+                backend=args._sensei_backend,
+                model=provider_settings.model,
+                explicit_provider=explicit_provider
+                if isinstance(explicit_provider, str)
+                else None,
+                explicit_model=explicit_model
+                if isinstance(explicit_model, str)
+                else None,
+            )
+            if planned_models and (transaction_requested or provider_settings.profile):
+                raise ReviewInputError(
+                    "llm_route_incompatible: stage model override needs an unprofiled "
+                    "review without a transaction until stage identity is supported",
+                    diagnostic="llm_route_incompatible",
+                )
+            stage_models = dict(planned_models)
         from ..convergence import (
             OPERATOR_REVIEW_MODES,
             resolve_review_convergence_policy,
@@ -770,6 +804,7 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
             registry=_facade().default_registry(),
             settings=provider_settings,
             stages=stages if stages is not None else _facade().DEFAULT_STAGES,
+            **({"stage_models": stage_models} if stage_models else {}),
         )
 
         service = _facade().ReviewService(

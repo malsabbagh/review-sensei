@@ -1,0 +1,444 @@
+import json
+import os
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+from review_sensei import cli
+from review_sensei.configuration import (
+    ConfigurationError,
+    load_configuration,
+    parse_configuration_text,
+    resolve_inference,
+    with_shared_routing,
+)
+from review_sensei.llm_routing import (
+    LLMRouteError,
+    RouteLayer,
+    RouteValue,
+    validate_stage_ids,
+)
+
+CORPUS = Path(__file__).parents[2] / "evaluation/v1/corpus.json"
+
+NATIVE = """schema: 1
+inference:
+  backend: local-ollama
+  model: native-model
+"""
+SHARED = """schema: 1
+llm:
+  default:
+    provider: local-ollama
+    model: shared-global
+  tools:
+    review:
+      default:
+        model: shared-review
+      stages:
+        primary:
+          model: shared-primary
+        primary-custom-stage:
+          model: shared-stage
+"""
+
+
+def configuration(tmp_path: Path, native: str | None, shared: str | None):
+    native_path = tmp_path / ".reviewsensei.yml"
+    if native is not None:
+        native_path.write_text(native, encoding="utf-8")
+    if shared is not None:
+        (tmp_path / ".sensei.yml").write_text(shared, encoding="utf-8")
+    return load_configuration(native_path, include_shared_routing=True)
+
+
+def test_live_route_requires_explicit_provider_and_model(tmp_path):
+    config = configuration(tmp_path, "schema: 1\n", None)
+    with pytest.raises(ConfigurationError, match="llm_route_unconfigured.*provider"):
+        resolve_inference(config, environ={})
+    with pytest.raises(ConfigurationError, match="llm_route_unconfigured.*model"):
+        resolve_inference(config, environ={"SENSEI_PROVIDER": "local-ollama"})
+
+
+def test_shared_and_environment_precedence_by_review_stage(tmp_path):
+    config = configuration(tmp_path, NATIVE, SHARED)
+    assert resolve_inference(config, environ={}).model == "shared-primary"
+    assert resolve_inference(config, environ={}, stage="reply").model == "shared-review"
+    assert (
+        resolve_inference(config, environ={}, stage="primary-custom-stage").model
+        == "shared-stage"
+    )
+    env = {
+        "SENSEI_MODEL": "global-env",
+        "SENSEI_REVIEW_MODEL": "tool-env",
+        "SENSEI_REVIEW_REPLY_MODEL": "reply-env",
+        "SENSEI_REVIEW_PRIMARY_MODEL": "primary-env",
+    }
+    assert resolve_inference(config, environ=env, stage="reply").model == "reply-env"
+    assert resolve_inference(config, environ=env, stage="decision").model == "tool-env"
+    assert resolve_inference(config, environ=env).model == "primary-env"
+    assert (
+        resolve_inference(config, environ=env, cli_model="cli-model").model
+        == "cli-model"
+    )
+    assert (
+        resolve_inference(config, environ={"SENSEI_MODEL": " "}).model
+        == "shared-primary"
+    )
+
+
+def test_primary_alias_is_not_reply_override_and_conflicts_fail(tmp_path):
+    config = configuration(tmp_path, NATIVE, None)
+    env = {"REVIEWSENSEI_MODEL": "legacy"}
+    assert resolve_inference(config, environ=env).model == "legacy"
+    assert resolve_inference(config, environ=env, stage="reply").model == "native-model"
+    with pytest.raises(ConfigurationError, match="conflicting.*REVIEWSENSEI_MODEL"):
+        resolve_inference(
+            config, environ={**env, "SENSEI_REVIEW_PRIMARY_MODEL": "other"}
+        )
+
+
+def test_changed_provider_cannot_borrow_model_bound_to_native_backend(tmp_path):
+    config = configuration(tmp_path, NATIVE, None)
+    with pytest.raises(ConfigurationError, match="llm_route_incompatible"):
+        resolve_inference(config, environ={"SENSEI_PROVIDER": "openai-compatible"})
+    resolved = resolve_inference(
+        config,
+        environ={"SENSEI_PROVIDER": "openai-compatible", "SENSEI_MODEL": "gpt-4o-mini"},
+        defer_credentials=True,
+    )
+    assert (resolved.backend, resolved.model) == ("openai-compatible", "gpt-4o-mini")
+    assert resolved.source_of("backend").detail == "SENSEI_PROVIDER"
+
+
+def test_shared_dynamic_stage_alias_collision_is_rejected(tmp_path):
+    with pytest.raises(ConfigurationError, match="collid"):
+        configuration(
+            tmp_path,
+            NATIVE,
+            SHARED + "        primary_custom_stage:\n          model: duplicate\n",
+        )
+
+
+def test_explicit_fixture_stays_model_free(tmp_path):
+    config = configuration(tmp_path, "schema: 1\n", None)
+    resolved = resolve_inference(config, cli_provider="fixture", environ={})
+    assert resolved.backend == "fixture"
+    assert not resolved.credential_required
+
+
+SHARED_VECTORS = json.loads(
+    (
+        Path(__file__).parents[1] / "fixtures/sensei-llm-route-conformance-v1.json"
+    ).read_text(encoding="utf-8")
+)["vectors"]
+
+
+def _test_yaml(values, indent=0):
+    lines = []
+    for key, value in values.items():
+        prefix = " " * indent + key + ":"
+        if isinstance(value, dict):
+            lines.append(prefix)
+            lines.append(_test_yaml(value, indent + 2))
+        else:
+            lines.append(f"{prefix} {json.dumps(value)}")
+    return "\n".join(lines)
+
+
+def _layer(document, source):
+    return RouteLayer(
+        **{key: RouteValue(value, source, key) for key, value in document.items()}
+    )
+
+
+def _source(value):
+    if value.source == "command line":
+        return "invocation"
+    if value.source == "configuration file":
+        return "native.tool"
+    if value.source == "native.stage":
+        return value.source
+    if value.source == "shared configuration file":
+        return (
+            "shared.stage"
+            if ".stages." in value.detail
+            else "shared.tool"
+            if ".tools." in value.detail
+            else "shared.global"
+        )
+    return (
+        "env.stage"
+        if value.detail.startswith("SENSEI_REVIEW_REPLY_")
+        else "env.tool"
+        if value.detail.startswith("SENSEI_REVIEW_")
+        else "env.global"
+    )
+
+
+def _clear_route_env(monkeypatch):
+    for key in tuple(os.environ):
+        if key.startswith(
+            ("SENSEI_", "REVIEWSENSEI_", "OLLAMA_", "OPENAI_", "GEMINI_", "OPENROUTER_")
+        ):
+            monkeypatch.delenv(key)
+
+
+@pytest.mark.parametrize("vector", SHARED_VECTORS, ids=lambda vector: vector["id"])
+def test_common_route_conformance(vector, monkeypatch, tmp_path, capsys):
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    expected = vector["expect"]
+    fail_if_inference = Mock(side_effect=AssertionError("network dispatch"))
+    monkeypatch.setattr(cli, "default_registry", fail_if_inference)
+    if vector.get("live") is False:
+        assert cli.main(["evaluate", "--corpus", str(CORPUS)]) == 0
+        assert json.loads(capsys.readouterr().out)["passed"] is True
+        fail_if_inference.assert_not_called()
+        return
+    if vector["id"] == "dynamic_id_collision":
+        with pytest.raises(LLMRouteError, match="collide"):
+            validate_stage_ids(vector["registeredStageIds"])
+        fail_if_inference.assert_not_called()
+        return
+    if vector["id"] == "replay_retains_original_identity":
+        admitted = resolve_inference(
+            environ={},
+            cli_provider=vector["admitted"]["provider"],
+            cli_model=vector["admitted"]["model"],
+            defer_credentials=True,
+        )
+        for key, value in vector["env_after_admission"].items():
+            monkeypatch.setenv(key, value)
+        assert (admitted.backend, admitted.model) == (
+            expected["provider"],
+            expected["model"],
+        )
+        fail_if_inference.assert_not_called()
+        return
+    env = {
+        key.replace("_TOOL_STAGE_", "_REVIEW_REPLY_").replace(
+            "_TOOL_", "_REVIEW_"
+        ): value
+        for key, value in vector.get("env", {}).items()
+    }
+    native = vector.get("native", {})
+    native_document = {"schema": 1}
+    if "tool" in native:
+        native_document["inference"] = {
+            "backend": native["tool"]["provider"],
+            "model": native["tool"]["model"],
+        }
+    config = parse_configuration_text(_test_yaml(native_document), root=tmp_path)
+    shared = vector.get("shared", {})
+    if shared:
+        doc = {"schema": 1, "llm": {}}
+        if "global" in shared:
+            doc["llm"]["default"] = shared["global"]
+        if "tool" in shared or "stage" in shared:
+            tool = {}
+            if "tool" in shared:
+                tool["default"] = shared["tool"]
+            if "stage" in shared:
+                tool["stages"] = {"reply": shared["stage"]}
+            doc["llm"]["tools"] = {"review": tool}
+        config = with_shared_routing(config, _test_yaml(doc))
+    invoke = vector.get("invocation", {})
+    options = {
+        "cli_provider": invoke.get("provider"),
+        "cli_model": invoke.get("model"),
+        "native_stage_route": _layer(native.get("stage", {}), "native.stage"),
+    }
+
+    def resolve():
+        return resolve_inference(
+            config, environ=env, defer_credentials=True, stage="reply", **options
+        )
+
+    if "error" in expected:
+        diagnostic = {
+            "missing_provider": "llm_route_unconfigured",
+            "missing_model": "llm_route_unconfigured",
+            "llm_route_unconfigured": "llm_route_unconfigured",
+            "missing_or_incompatible_model": "llm_route_incompatible",
+            "incompatible_model": "llm_route_incompatible",
+        }[expected["error"]]
+        with pytest.raises(ConfigurationError) as captured:
+            resolve()
+        assert captured.value.diagnostic == diagnostic
+        fail_if_inference.assert_not_called()
+        return
+    route = resolve()
+    assert (route.backend, route.model) == (expected["provider"], expected["model"])
+    assert _source(route.source_of("backend")) == expected.get(
+        "provider_source", expected.get("source")
+    )
+    assert _source(route.source_of("model")) == expected.get(
+        "model_source", expected.get("source")
+    )
+    fail_if_inference.assert_not_called()
+
+
+def test_local_config_cli_uses_os_env_and_shared_file(monkeypatch, tmp_path, capsys):
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".sensei.yml").write_text(SHARED, encoding="utf-8")
+    (tmp_path / ".reviewsensei.yml").write_text(NATIVE, encoding="utf-8")
+    assert cli.main(["config", "validate"]) == 0
+    assert "shared-primary" in capsys.readouterr().out
+    monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_MODEL", "shell-primary")
+    assert cli.main(["config", "validate"]) == 0
+    assert "shell-primary" in capsys.readouterr().out
+
+
+def test_unconfigured_live_eval_exits_without_creating_provider(
+    monkeypatch, tmp_path, capsys
+):
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    factory = Mock(side_effect=AssertionError("provider dispatch"))
+    monkeypatch.setattr(cli, "default_registry", factory)
+    assert (
+        cli.main(
+            [
+                "evaluate",
+                "--corpus",
+                str(CORPUS),
+                "--mode",
+                "live",
+                "--allow-live-model",
+                "--provider-version",
+                "mock",
+            ]
+        )
+        != 0
+    )
+    assert "llm_route_unconfigured" in capsys.readouterr().err
+    factory.assert_not_called()
+
+
+def test_discovery_stage_uses_registered_custom_model_only(monkeypatch, tmp_path):
+    from review_sensei.cli.inference_config import _plan_primary_stage_models
+    from review_sensei.stages import Stage
+
+    _clear_route_env(monkeypatch)
+    monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_CUSTOM_STAGE_MODEL", "custom-model")
+    config = configuration(tmp_path, NATIVE, SHARED)
+    stages = (
+        Stage("custom", "{diff}", ("summary",), id="custom-stage"),
+        Stage("prompt-only persona", "{diff}", ("summary",)),
+    )
+    routes = _plan_primary_stage_models(
+        config,
+        stages=stages,
+        backend="local-ollama",
+        model="shared-primary",
+        explicit_provider=None,
+        explicit_model=None,
+    )
+    assert dict(routes) == {"custom": "custom-model"}
+    monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_CUSTOM_STAGE_MODEL", "later-model")
+    assert dict(routes) == {"custom": "custom-model"}
+
+
+def test_unknown_dynamic_stage_is_refused_before_dispatch(monkeypatch, tmp_path):
+    from review_sensei.cli.inference_config import _plan_primary_stage_models
+
+    _clear_route_env(monkeypatch)
+    monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_UNKNOWN_MODEL", "nope")
+    config = configuration(tmp_path, NATIVE, None)
+    with pytest.raises(LLMRouteError, match="unknown.*stage"):
+        _plan_primary_stage_models(
+            config,
+            stages=(),
+            backend="local-ollama",
+            model="native-model",
+            explicit_provider=None,
+            explicit_model=None,
+        )
+
+
+def test_unqualified_cross_provider_custom_stage_does_not_bind(monkeypatch, tmp_path):
+    from review_sensei.cli.inference_config import _plan_primary_stage_models
+    from review_sensei.stages import Stage
+
+    _clear_route_env(monkeypatch)
+    monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_CUSTOM_PROVIDER", "openai-compatible")
+    monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_CUSTOM_MODEL", "gpt-4o-mini")
+    config = configuration(tmp_path, NATIVE, None)
+    with pytest.raises(LLMRouteError, match="cannot switch provider"):
+        _plan_primary_stage_models(
+            config,
+            stages=(Stage("custom", "{diff}", ("summary",), id="custom"),),
+            backend="local-ollama",
+            model="native-model",
+            explicit_provider=None,
+            explicit_model=None,
+        )
+
+
+def test_ambient_fixture_cannot_replace_live_route(tmp_path):
+    config = configuration(tmp_path, NATIVE, None)
+    with pytest.raises(ConfigurationError, match="fixture routes require explicit"):
+        resolve_inference(config, environ={"SENSEI_PROVIDER": "fixture"})
+
+
+def test_subdirectory_load_uses_repository_root_not_nested_override(
+    monkeypatch, tmp_path
+):
+    _clear_route_env(monkeypatch)
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".sensei.yml").write_text(SHARED, encoding="utf-8")
+    inner = tmp_path / "package"
+    inner.mkdir()
+    (inner / ".sensei.yml").write_text("schema: bogus\n", encoding="utf-8")
+    monkeypatch.chdir(inner)
+    route = resolve_inference(
+        load_configuration(include_shared_routing=True), environ={}
+    )
+    assert route.model == "shared-primary"
+
+
+def test_stage_binding_retains_admitted_model_and_transport():
+    from review_sensei.providers.registry import ProviderSettings, default_registry
+    from review_sensei.providers.routing import bind_stage_providers
+    from review_sensei.stages import Stage
+
+    primary, stages = bind_stage_providers(
+        registry=default_registry(),
+        settings=ProviderSettings(name="ollama", model="primary-model"),
+        stages=(Stage("check", "{diff}", ("summary",), id="check"),),
+        stage_models={"check": "admitted-discovery-model"},
+    )
+    stage = stages["check"]
+    assert (primary.model, stage.model) == ("primary-model", "admitted-discovery-model")
+    assert primary.base_url == stage.base_url
+    assert not stage.allow_model_override
+
+
+def test_default_registry_demands_explicit_live_model():
+    from review_sensei.errors import ProviderError
+    from review_sensei.providers.registry import ProviderSettings, default_registry
+
+    with pytest.raises(ProviderError, match="llm_route_unconfigured"):
+        default_registry().create(ProviderSettings(name="ollama"))
+
+
+def test_decision_never_fills_an_implicit_profile_model():
+    from review_sensei.errors import ReviewInputError
+
+    text = """schema: 1
+routing:
+  default_profile: local-ollama
+  review:
+    model: review-only-model
+decision:
+  enabled: true
+"""
+    with pytest.raises(
+        ReviewInputError, match="routing.decision.model or decision.model"
+    ):
+        parse_configuration_text(text)
+    parsed = parse_configuration_text(text + "  model: explicitly-selected-decision\n")
+    assert parsed.decision.model == "explicitly-selected-decision"

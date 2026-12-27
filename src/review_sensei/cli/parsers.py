@@ -21,8 +21,6 @@ from ..outcomes import (
 from ..presentation import RENDER_FORMATS
 from .inference_config import (
     _add_allow_custom_endpoint_argument,
-    _default_ollama_base_url,
-    _default_ollama_model,
     _positive_float,
 )
 from .replay_and_session import (
@@ -82,8 +80,7 @@ def _parser(*, include_hosted: bool = False) -> argparse.ArgumentParser:
             "Canonical inference backend: "
             f"{', '.join(documented_backend_names())}, or "
             f"{', '.join(internal_backend_names())} for a repository test "
-            "seam. Defaults to inference.backend, the REVIEWSENSEI_PROVIDER "
-            "override, or 'local-ollama'"
+            "seam. When omitted, an explicit environment or repository route is required."
         ),
     )
     parser.add_argument("--base-url", default=None)
@@ -484,17 +481,12 @@ def _evaluate_parser() -> argparse.ArgumentParser:
             "openrouter-sonnet, openrouter-gpt)"
         ),
     )
-    parser.add_argument(
-        "--provider", default=os.getenv("REVIEWSENSEI_PROVIDER", "ollama")
-    )
-    parser.add_argument("--base-url", default=_default_ollama_base_url())
-    parser.add_argument("--model", default=_default_ollama_model())
-    parser.add_argument("--api-key-env", default="OLLAMA_API_KEY")
-    parser.add_argument(
-        "--timeout-seconds",
-        type=_positive_float,
-        default=os.getenv("OLLAMA_TIMEOUT_SECONDS", "900"),
-    )
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--provider")
+    parser.add_argument("--base-url")
+    parser.add_argument("--model")
+    parser.add_argument("--api-key-env")
+    parser.add_argument("--timeout-seconds", type=_positive_float)
     _add_allow_custom_endpoint_argument(parser)
     parser.add_argument(
         "--allow-unqualified-profile",

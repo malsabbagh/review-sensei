@@ -8,7 +8,9 @@ import os
 import sys
 from pathlib import Path
 
+from ..configuration import ProviderEnvironment, load_configuration, resolve_inference
 from ..errors import ReviewSenseiError
+from ..llm_routing import review_route_environment_names
 from ..presentation import escape_markdown_label
 from ..providers.registry import (
     ProviderSettings,
@@ -53,9 +55,31 @@ def configure(args: argparse.Namespace, q: Record) -> Route:
                 == profile.base_url,
                 "profile is not the operator-approved endpoint",
             )
+        backend = profile.provider
+        if backend == "ollama":
+            backend = (
+                "local-ollama" if profile.endpoint_scope == "local" else "cloud-ollama"
+            )
+        stage = "architecture-semantic"
+        selected = resolve_inference(
+            load_configuration(args.config, include_shared_routing=True),
+            cli_provider=backend,
+            cli_model=args.model,
+            environ=ProviderEnvironment(
+                os.environ, review_route_environment_names(stage)
+            ),
+            stage=stage,
+            defer_credentials=True,
+        )
+        require(
+            selected.model == profile.model,
+            "selected model is not the qualified model for the profile",
+        )
         route.profile = profile.name
         key = os.environ.get(profile.api_key_env) if profile.api_key_env else None
-        settings = ProviderSettings.for_profile(profile.name, api_key=key)
+        settings = ProviderSettings.for_profile(
+            profile.name, model=selected.model, api_key=key
+        )
         require(
             settings.profile == profile.name
             and settings.name == profile.provider
@@ -223,8 +247,16 @@ def main(argv: list[str]) -> int:
     providers = p.add_mutually_exclusive_group()
     providers.add_argument("--provider-profile")
     providers.add_argument("--fixture-response", type=Path)
+    p.add_argument("--config", type=Path)
+    p.add_argument(
+        "--model", help="Explicit model within the admitted semantic profile"
+    )
     args = p.parse_args(argv)
     try:
+        require(
+            args.model is None or args.provider_profile is not None,
+            "--model requires --provider-profile",
+        )
         q = read(args.request)
         validate_request(q, args.approved_baseline)
         require(
