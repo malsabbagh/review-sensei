@@ -135,6 +135,9 @@ An `invalid_provider_output` log with reason `scope_request_out_of_scope` can
 include a `scope_denial` code.
 
 - `reference_out_of_batch` identifies a reference outside the active batch.
+  For discovery, `reference` names an exact path in the current diff.
+  A changed path listed only in a sibling batch belongs in `required_paths`.
+  For reassessment, `reference` remains the assigned finding fingerprint.
 - `invalid_required_path` identifies a path that failed repository path validation.
 - `required_path_ineligible` identifies a canonical path outside the eligible
   evidence set.
