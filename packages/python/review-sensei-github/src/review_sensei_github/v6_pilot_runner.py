@@ -5322,6 +5322,8 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
                 )
                 if evidence["mode"] == "pending":
                     payload["consumer_rescan_binding"] = evidence["binding"]
+                elif evidence["mode"] == "intent":
+                    payload["consumer_rescan_intent"] = evidence["binding"]
                 notice = consumer_approval.describe(evidence)
             except consumer_approval.READ_ERRORS as error:
                 reason = (

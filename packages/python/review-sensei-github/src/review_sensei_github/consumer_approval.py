@@ -493,7 +493,7 @@ def current_approval(target, failed_at, *, ctx, reads, read, final_snapshot=None
         if r["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")
     ]
     latest = max(
-        verdicts,
+        (r for r in verdicts if r["state"] == "APPROVED"),
         key=lambda r: (timestamp(r["submitted_at"]), number(r["id"])),
         default=None,
     )
@@ -513,18 +513,17 @@ def current_approval(target, failed_at, *, ctx, reads, read, final_snapshot=None
             coincident.add(number(review["id"]))
     # GitHub may report several events in the same second. A review ID
     # cannot establish the order of conflicting verdicts or job completion.
-    require(
-        latest["state"] == "APPROVED" and submitted > failed_at,
-        "No current App approval after the failure.",
-    )
-    require(
-        all(
-            r["state"] == "APPROVED"
-            for r in verdicts
-            if timestamp(r["submitted_at"]) == submitted
-        ),
-        "Conflicting App verdicts at the latest submission time.",
-    )
+    require(submitted > failed_at, "No current App approval after the failure.")
+    for verdict in verdicts:
+        at = timestamp(verdict["submitted_at"])
+        require(
+            at < submitted or (at == submitted and verdict["state"] != "DISMISSED"),
+            "No current App approval after the failure.",
+        )
+        if at == submitted and verdict["state"] == "CHANGES_REQUESTED":
+            # A tied request can only be cleared by its distinct signed
+            # receipt, ordered before the approval by generation and lease.
+            coincident.add(number(verdict["id"]))
     review_id = number(latest["id"])
     if final_snapshot is not None:
         expected_review_id, inventory = final_snapshot
@@ -1159,16 +1158,30 @@ def confirmed_nonpublication(result):
     )
 
 
+def rescan_reference(result):
+    """A full rescan can identify the job before or after cleanup, never both."""
+    if "consumer_rescan_intent" in result:
+        require(
+            "consumer_rescan_binding" not in result
+            and "consumer_nonpublication_scope" not in result
+            and "consumer_command_scope" in result
+            and settled_rescan(result),
+            "Conflicting full-rescan intent.",
+        )
+        return "consumer_rescan_intent"
+    if "consumer_rescan_binding" in result:
+        return "consumer_rescan_binding"
+    return None
+
+
 def excluded_command(result, expected, original, approval):
     """A command scope can rule out a publisher, never identify the rescan."""
-    recovery = "consumer_rescan_binding" in result
+    recovery = rescan_reference(result)
     unpublished = "consumer_nonpublication_scope" in result
     ref = (
         result.get("consumer_nonpublication_scope")
         if unpublished
-        else result.get(
-            "consumer_rescan_binding" if recovery else "consumer_command_scope"
-        )
+        else result.get(recovery or "consumer_command_scope")
     )
     require(type(ref) is dict, "Missing signed command identity.")
     pr = number(ref.get("pr"))
@@ -1384,7 +1397,8 @@ def completed_approval_command(ctx, target, job, original, approval):
         result = read_job_outcome(ctx.repository, rescan)
         if excluded_command(result, expected, original, approval):
             continue
-        if "consumer_rescan_binding" not in result:
+        reference = rescan_reference(result)
+        if reference is None:
             # Recheck the full scope. A conflicting command for a different
             # target also falls through excluded_command and must fail closed.
             scope = {
@@ -1403,7 +1417,7 @@ def completed_approval_command(ctx, target, job, original, approval):
                 continue
         else:
             require(
-                exact_binding(result.get("consumer_rescan_binding"), expected),
+                exact_binding(result[reference], expected),
                 "Rescan receipt does not match the failed job.",
             )
         verify_rescan_result(result, original, approval)
@@ -1441,6 +1455,48 @@ def completed_approval_command(ctx, target, job, original, approval):
     return run_id
 
 
+def original_review_job(data, run_id, head):
+    """Identify the review job without making any claim about its result."""
+    jobs = data["jobs"]
+    require(
+        type(jobs) is list
+        and type(data["total_count"]) is int
+        and data["total_count"] == len(jobs) == 2
+        and {j["name"] for j in jobs} == {"review / plan", "review / v6"}
+        and len({number(j["id"]) for j in jobs}) == 2
+        and all(
+            j["run_id"] == run_id
+            and j["head_sha"] == head
+            and type(j["run_attempt"]) is int
+            and j["run_attempt"] == 1
+            for j in jobs
+        ),
+        "Unconfirmed original job identity.",
+    )
+    return next(j for j in jobs if j["name"] == "review / v6")
+
+
+def rescan_during_upload(ctx, target, run, rescan, approval_id):
+    """Save identity only. The original failure archive is not available yet."""
+    run_id = number(run["id"])
+    require(
+        run["run_attempt"] == 1
+        and run["conclusion"] is None
+        and rescan.base_sha == target[2]
+        and settled_rescan(rescan.outcome)
+        and rescan.outcome["approval_review_id"] == approval_id,
+        "Unconfirmed full rescan during cleanup.",
+    )
+    data = discovery_reader(ctx)(f"actions/runs/{run_id}/attempts/1/jobs?per_page=100")
+    job = original_review_job(data, run_id, target[1])
+    # Never advertise a retry from this observation. Both later probes must
+    # authenticate the completed job, archive, enrollment, timing and receipt.
+    return {
+        "mode": "intent",
+        "binding": rescan_binding(ctx, target, job, rescan.run_id, rescan.event),
+    }
+
+
 def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
     """Return approved/eligible or an ordinary human retry; all network calls are reads."""
     ctx = consumer_context(slug, rid)
@@ -1474,6 +1530,8 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
     else:
         found, _ = unique_pr_run(ctx, pr, head)
         target = run_binding(found, ctx=ctx)
+        if rescan is not None and found["status"] == "in_progress":
+            return rescan_during_upload(ctx, target, found, rescan, approval_id)
         require_failed_first_attempt(found)
         run_id = number(found["id"])
     original = api(f"actions/runs/{run_id}/attempts/1", repository=slug)
@@ -1490,17 +1548,7 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
         }  # A deliberate human retry, not a late-approval success.
     require(original["conclusion"] == "failure", "Original run did not fail.")
     data = api(f"actions/runs/{run_id}/attempts/1/jobs?per_page=100", repository=slug)
-    jobs = data["jobs"]
-    require(
-        data["total_count"] == len(jobs) == 2
-        and {j["name"] for j in jobs} == {"review / plan", "review / v6"}
-        and all(
-            j["run_id"] == run_id and j["run_attempt"] == 1 and j["head_sha"] == head
-            for j in jobs
-        ),
-        "Original review jobs not confirmed.",
-    )
-    actual = next(j for j in jobs if j["name"] == "review / v6")
+    actual = original_review_job(data, run_id, head)
     failed = [
         s["name"]
         for s in actual["steps"]
@@ -1702,6 +1750,11 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
 
 
 def describe(evidence):
+    if evidence["mode"] == "intent":
+        return (
+            "Original Actions job still running. After both jobs finish, "
+            "use inspect-consumer to verify whether recovery is eligible."
+        )
     if evidence["mode"] == "pending":
         return (
             "Original Actions job unchanged. After this rescan succeeds, "

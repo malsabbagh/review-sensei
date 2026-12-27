@@ -107,6 +107,11 @@ Treat an enrolled direct, partial or unverified provider failure as
 unresolved until a later full rescan publishes a complete verdict. Preserve the original
 failure and usage records. The rescan writes a binding in its existing
 terminal outcome and cannot certify its own eventual Actions success.
+While the original run is still active, a settled full rescan may
+instead record intent with the exact original run and job IDs. The
+inspector and retry bind that intent only after both workflows finish.
+Conflicting records, an ordinary command scope alone or missing job
+identity cannot establish eligibility.
 
 The read-only inspector and attempt two independently require a unique
 successful signed rescan on the trusted base, a newer settled generation
@@ -129,6 +134,9 @@ A queued command can predate a failure. Order a provider rescan and its
 approval after the original failed review step, even if the original job
 was still uploading diagnostics. Bind only after confirming the completed
 job and its isolated failure. Require a positive live check ID throughout.
+If a change request shares the approval timestamp, require its exact
+publication receipt on that check with a strictly earlier generation
+and lease epoch. A tied dismissal cannot be disambiguated this way.
 Exclude a verified empty attempt or a skipped zero-step caller. For an
 overlapping attempt with a reusable job, verify the signed workflow and
 its complete job layout before excluding skipped or nonoverlapping steps.

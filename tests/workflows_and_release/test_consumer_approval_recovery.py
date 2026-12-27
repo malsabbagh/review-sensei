@@ -1909,6 +1909,43 @@ class ConsumerApprovalTest(unittest.TestCase):
             self.approval_effect, id=92, submitted_at="2026-12-15T00:03:15Z"
         )
         self.other_publications = [publication]
+        # A change request in the same second is safe only when its own
+        # receipt proves that it came from an earlier generation and lease.
+        with (
+            patch.dict(prior, check_conclusion="failure", published_review_verdict=1),
+            patch.dict(
+                publication,
+                state="CHANGES_REQUESTED",
+                submitted_at=self.approval["submitted_at"],
+            ),
+            patch.dict(
+                self.approval_effect,
+                submitted_at=self.approval["submitted_at"],
+                body=effect_tag("rescan", "a" * 64),
+            ),
+        ):
+            for verify in (False, True):
+                # Its review ID is larger than the approval ID. That cannot
+                # establish event order in either direction.
+                with self.subTest(verify=verify, earlier=True):
+                    self.assertEqual(
+                        self.probe(verify=verify), "approved" if verify else "eligible"
+                    )
+                for obj, edit in (
+                    (prior, {"generation": 3}),
+                    (prior, {"lease_epoch": 3}),
+                    (prior, {"github_effect_id": 93}),
+                    (self.approval_effect, {"submitted_at": "2026-12-15T00:03:59Z"}),
+                    (publication, {"state": "DISMISSED"}),
+                    (publication, {"submitted_at": "2026-12-15T00:04:01Z"}),
+                    (self.rescans, {"total_count": 1, "workflow_runs": [self.rescan]}),
+                ):
+                    with (
+                        self.subTest(verify=verify, edit=edit),
+                        patch.dict(obj, edit),
+                        self.assertRaises(policy.Ineligible),
+                    ):
+                        self.probe(verify=verify)
         # The same head legitimately reuses check 71, even when the two
         # publications land in one second or arrive in reverse list order.
         for check, verdict, state in (
@@ -2883,6 +2920,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(ordinary["consumer_command_scope"], expected_scope)
             self.assertNotIn("consumer_rescan_binding", ordinary)
+            self.assertNotIn("consumer_rescan_intent", ordinary)
         # Only a deferred verdict can account for the command's concurrent
         # publication this way. A provider failure still needs a full rescan.
         deferred = terminal(
@@ -2938,6 +2976,79 @@ class ConsumerApprovalTest(unittest.TestCase):
                     expected_scope if scoped else None,
                 )
                 self.assertNotIn("consumer_rescan_binding", record)
+        # The full rescan can finish before the original uploads complete.
+        # It records only the two run identities, never retry eligibility.
+        with (
+            patch.dict(self.original, status="in_progress", conclusion=None),
+            patch.dict(
+                self.job, status="in_progress", conclusion=None, completed_at=None
+            ),
+            patch.object(runner, "run_v6_pilot", return_value=success),
+        ):
+            rc, early = self.cli("issue_comment", rescan, attempt=1, run_id=41)
+            self.assertEqual(rc, 0)
+            self.assertNotIn("consumer_rescan_binding", early)
+            self.assertEqual(
+                early.get("consumer_rescan_intent"),
+                dict(expected_scope, original_run=21, original_job=32),
+            )
+            with self.assertRaises(policy.Ineligible):
+                self.probe(inspect=True)
+            for command in (ordinary_review, replace(rescan, review_remaining=True)):
+                _, other = self.cli("issue_comment", command, attempt=1, run_id=41)
+                self.assertNotIn("consumer_rescan_intent", other)
+                self.assertNotIn("consumer_rescan_binding", other)
+            with patch.dict(self.jobs, total_count=3):
+                _, incomplete = self.cli("issue_comment", rescan, attempt=1, run_id=41)
+                self.assertNotIn("consumer_rescan_intent", incomplete)
+                self.assertNotIn("consumer_rescan_binding", incomplete)
+        with (
+            patch.dict(self.job, completed_at="2026-12-15T00:06:00Z"),
+            patch.object(self, "rescan_log", self.rescan_bytes(early)),
+            patch.object(runner, "run_v6_pilot", side_effect=AssertionError("model")),
+            patch.object(
+                runner, "V6CoordinatorClient", side_effect=AssertionError("coordinator")
+            ),
+        ):
+            self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
+            rc, receipt = self.cli("pull_request", review)
+            self.assertEqual(
+                (rc, receipt["original_job"], receipt["rescan_run"]), (0, 32, 41)
+            )
+            self.assertEqual(
+                (receipt["model_calls_started"], receipt["publication_writes"]), (0, 0)
+            )
+            for record, change in (
+                (self.rescan, {"conclusion": "failure"}),
+                (self.job["steps"][-1], {"conclusion": "failure"}),
+                (self.job["steps"][6], {"completed_at": self.rescan["created_at"]}),
+                (self.job, {"id": 36}),
+            ):
+                with self.subTest(change=change), patch.dict(record, change):
+                    for verify in (False, True):
+                        with self.assertRaises(policy.Ineligible):
+                            self.probe(verify=verify, inspect=not verify)
+            for edit in (
+                {"consumer_rescan_intent": None},
+                {
+                    "consumer_rescan_intent": dict(
+                        early["consumer_rescan_intent"], original_job=33
+                    )
+                },
+                {"consumer_rescan_binding": early["consumer_rescan_intent"]},
+                {"consumer_command_scope": None},
+                {"generation": 1},
+                {"lease_released": False},
+            ):
+                with (
+                    self.subTest(edit=edit),
+                    patch.object(
+                        self, "rescan_log", self.rescan_bytes(dict(early, **edit))
+                    ),
+                ):
+                    for verify in (False, True):
+                        with self.assertRaises(policy.Ineligible):
+                            self.probe(verify=verify, inspect=not verify)
         # The App approved at 00:04. The original job finished uploading
         # artifacts before this rescan wrote its binding at 00:04:30.
         self.job["completed_at"] = "2026-12-15T00:04:15Z"
@@ -3204,17 +3315,22 @@ class ConsumerApprovalTest(unittest.TestCase):
 
     def test_rescan_receipt_cannot_be_reused_after_a_live_approval_change(self):
         self.provider_failure()
+        self.assertEqual(self.probe(verify=True), "approved")
         read = self.log.side_effect
+        withdrawals = []
 
         def withdraw(repo, job):
             result = read(repo, job)
             if job["run_id"] == 41:
+                withdrawals.append(self.approval["id"])
                 self.approval["state"] = "DISMISSED"
             return result
 
         self.log.side_effect = withdraw
-        with self.assertRaises(policy.Ineligible):
+        with self.assertRaisesRegex(policy.Ineligible, "No current App approval"):
             self.probe(verify=True)
+        self.assertEqual(withdrawals, [self.approval["id"]])
+        self.assertEqual(self.approval["state"], "DISMISSED")
 
     def test_actual_hosted_cli_receipt_never_constructs_a_coordinator_or_starts_analysis(
         self,

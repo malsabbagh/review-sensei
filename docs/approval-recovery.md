@@ -723,7 +723,7 @@ own Actions job is not replayed. A missing PR base holds before review.
   older step name is harmless only when the job timing rules it out.
   Missing timing, an incomplete listing or an ambiguous match stops
   recovery. An approval or green App check alone cannot qualify
-  the retry. Wait for the rescan to finish and run the inspector.
+  the retry. Wait for both workflows to finish and run the inspector.
   Only an eligible `rerun-failed-job` result permits
   **Re-run failed jobs** on the original PR run. Attempt two verifies both
   published reviews, the original App check and the settled rescan receipt
@@ -806,13 +806,17 @@ own Actions job is not replayed. A missing PR base holds before review.
   review step. An extra or unknown job stops recovery even when the
   named review job was skipped or finished before approval.
   For an enrolled provider failure, approval may arrive while the
-  original job uploads diagnostics. Before binding the rescan, the
-  verifier must observe a completed first attempt with only the review
-  step failed. A deferred verdict still requires approval after the
-  whole job. Each live App check must have the same positive integer ID.
+  original job uploads diagnostics. If the rescan finishes first, it
+  can record `consumer_rescan_intent` with the original run and job IDs
+  in its signed terminal output. This record identifies the full rescan.
+  It cannot certify the original failure or authorize a retry. Both the
+  inspector and retry must still verify the completed first attempt,
+  its isolated review failure and the successful rescan receipt. An
+  ordinary command scope alone cannot supply that proof. A deferred
+  verdict still requires approval after the whole job. Each live App
+  check must have the same positive integer ID.
   After reading the archives, the inspector and retry each make two
-  bounded checks of the
-  workflow history followed by the full review history. Each must
+  bounded checks of workflow history followed by full review history. Each must
   confirm the original run is unique and the same approval remains
   current. An older approval can remain visible after a newer verdict.
   After pagination, the verifier compares three workflow listings with
@@ -823,13 +827,16 @@ own Actions job is not replayed. A missing PR base holds before review.
   A new verdict can leave the old approval in place. A dismissal of that
   approval on an earlier page can leave the last page unchanged, so the
   verifier also checks the selected review by ID at the end. These
-  separate API reads cannot lock GitHub against later changes. The retry independently
-  verifies the evidence and the live approval and CI gates still apply.
-  A later App review with
-  a v6 publication marker blocks recovery even if the check stayed green.
+  separate API reads cannot lock GitHub against later changes. The retry
+  independently verifies the evidence. Live approval and CI still apply.
+  A later App review with a v6 publication marker blocks recovery even
+  if the check stayed green.
   Ordinary discussion does not count as a published verdict. A marked
   review in the same second as the approval requires a matching publication
-  receipt or a verified earlier generation. For a deferred verdict, the
+  receipt or a verified earlier generation. A change request in that
+  second needs its own exact review ID in a distinct, settled receipt
+  on the same check with an earlier generation and lease epoch. A tied
+  dismissal always stops recovery. For a deferred verdict, the
   signed approving command can account for its own comment only when its
   successful step binds both live review IDs, the original slot and check,
   and a newer generation and lease epoch. An unaccounted comment blocks
