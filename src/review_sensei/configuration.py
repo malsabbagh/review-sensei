@@ -21,6 +21,7 @@ from .api_work import DEFAULT_API_REQUEST_LIMIT, MAX_API_REQUEST_LIMIT
 from .budgets import MAX_TOTAL_OUTPUT_BYTES, ReviewWorkBudgets
 from .decision_configuration import DecisionConfiguration
 from .errors import ReviewInputError
+from .llm_capability_data import CHAT_PROFILE, capability_catalog_sha256
 from .llm_routing import (
     SHARED_ROUTING_FILENAME,
     LLMRouteError,
@@ -38,24 +39,20 @@ from .outcomes import (
 )
 from .provider_config import (
     DEFAULT_CLOUD_BASE_URL,
-    DEFAULT_CLOUD_MODEL,
     DEFAULT_LOCAL_BASE_URL,
-    DEFAULT_LOCAL_MODEL,
     DEFAULT_OPENAI_BASE_URL,
-    DEFAULT_OPENAI_MODEL,
-    DEFAULT_OPENROUTER_MODEL,
     DEFAULT_OPENROUTER_UPSTREAM,
     hosted_openrouter_upstream,
     published_hosted_openrouter_models,
 )
 from .providers.gemini import (
-    DEFAULT_GEMINI_MODEL,
     GEMINI_BASE_URL,
     require_gemini_endpoint,
     valid_gemini_model,
 )
 from .providers.openai_compatible import (
     is_allowlisted_openai_compatible_endpoint,
+    supports_first_party_chat_endpoint,
     validate_openai_compatible_endpoint,
 )
 from .providers.openai_reasoning import openai_chat_reasoning_effort
@@ -333,7 +330,6 @@ class BackendDefaults:
     """Documented packaged defaults for one canonical inference backend."""
 
     backend: str
-    model: str
     base_url: str
     credential_env: str | None
     credential_required: bool
@@ -346,7 +342,6 @@ class BackendDefaults:
 BACKEND_DEFAULTS: Mapping[str, BackendDefaults] = {
     "local-ollama": BackendDefaults(
         backend="local-ollama",
-        model=DEFAULT_LOCAL_MODEL,
         base_url=DEFAULT_LOCAL_BASE_URL,
         credential_env="OLLAMA_API_KEY",
         credential_required=False,
@@ -355,7 +350,6 @@ BACKEND_DEFAULTS: Mapping[str, BackendDefaults] = {
     ),
     "cloud-ollama": BackendDefaults(
         backend="cloud-ollama",
-        model=DEFAULT_CLOUD_MODEL,
         base_url=DEFAULT_CLOUD_BASE_URL,
         credential_env="OLLAMA_API_KEY",
         credential_required=True,
@@ -364,7 +358,6 @@ BACKEND_DEFAULTS: Mapping[str, BackendDefaults] = {
     ),
     "openrouter": BackendDefaults(
         backend="openrouter",
-        model=DEFAULT_OPENROUTER_MODEL,
         base_url=DEFAULT_OPENROUTER_BASE_URL,
         credential_env="OPENROUTER_API_KEY",
         credential_required=True,
@@ -374,7 +367,6 @@ BACKEND_DEFAULTS: Mapping[str, BackendDefaults] = {
     ),
     "openai-compatible": BackendDefaults(
         backend="openai-compatible",
-        model=DEFAULT_OPENAI_MODEL,
         base_url=DEFAULT_OPENAI_BASE_URL,
         credential_env="OPENAI_API_KEY",
         credential_required=True,
@@ -383,7 +375,6 @@ BACKEND_DEFAULTS: Mapping[str, BackendDefaults] = {
     ),
     "gemini": BackendDefaults(
         backend="gemini",
-        model=DEFAULT_GEMINI_MODEL,
         base_url=GEMINI_BASE_URL,
         credential_env="GEMINI_API_KEY",
         credential_required=True,
@@ -392,7 +383,6 @@ BACKEND_DEFAULTS: Mapping[str, BackendDefaults] = {
     ),
     "fixture": BackendDefaults(
         backend="fixture",
-        model="fixture-v1",
         base_url="",
         credential_env=None,
         credential_required=False,
@@ -2225,6 +2215,9 @@ class ResolvedInference:
     provenance: Mapping[str, Provenance]
     reasoning: str | None = None
     reasoning_effort: str | None = None
+    discarded_option_sources: tuple[Provenance, ...] = ()
+    capability_profile: str | None = None
+    capability_catalog_digest: str | None = None
 
     def source_of(self, field_name: str) -> Provenance:
         return self.provenance[field_name]
@@ -2368,7 +2361,6 @@ def resolve_inference(
     _validate_model(
         model,
         backend=backend,
-        defaults=defaults,
         provenance=provenance["model"],
         configuration=configuration,
     )
@@ -2398,28 +2390,58 @@ def resolve_inference(
                 configuration, "advanced.endpoint.base_url", str(exc)
             ) from exc
 
-    reasoning_value = next(
-        (layer.reasoning for layer in layers if layer.reasoning is not None), None
-    )
+    if (
+        backend == "openai-compatible"
+        and is_allowlisted_openai_compatible_endpoint(base_url)
+        and not supports_first_party_chat_endpoint(base_url)
+    ):
+        raise ConfigurationError(
+            "llm_route_incompatible: first-party profile must use Chat Completions",
+            field=f"llm.{stage}",
+            diagnostic="llm_route_incompatible",
+        )
+
     if cli_provider_options and backend not in cli_provider_options:
         raise ConfigurationError(
             "llm_route_incompatible: invocation provider_options do not match the selected backend",
             field=f"llm.{stage}",
             diagnostic="llm_route_incompatible",
         )
-    option_pick = next(
-        (
-            (layer.provider_options[backend], layer.options_source)
-            for layer in layers
-            if backend in layer.provider_options
-        ),
-        None,
-    )
-    # The canonical provider is an exact scope, not a forwarding destination:
-    # alternate provider maps stay out of the selected transport and receipt.
-    option_values, option_source = (
-        option_pick if option_pick is not None else ({}, None)
-    )
+
+    def matches_originating_route(index: int) -> bool:
+        origin = layers[index]
+        if origin.provider is None and origin.model is None:
+            # A standalone portable preference does not declare an old pair.
+            return True
+        lower = layers[index:]
+        origin_provider = next(
+            (row.provider for row in lower if row.provider is not None), None
+        )
+        origin_model = next((row.model for row in lower if row.model is not None), None)
+        return (
+            origin_provider is None or origin_provider.value.casefold() == backend
+        ) and (origin_model is None or origin_model.value == model)
+
+    discarded: list[Provenance] = []
+    reasoning_value: RouteValue | None = None
+    option_values: Mapping[str, object] = {}
+    option_source: tuple[str, str] | None = None
+    have_native_options = False
+    for index, layer in enumerate(layers):
+        if reasoning_value is None and layer.reasoning is not None:
+            if matches_originating_route(index):
+                reasoning_value = layer.reasoning
+            else:
+                discarded.append(
+                    Provenance(layer.reasoning.source, layer.reasoning.detail)
+                )
+        if not have_native_options and backend in layer.provider_options:
+            if matches_originating_route(index):
+                option_values = layer.provider_options[backend]
+                option_source = layer.options_source
+                have_native_options = True
+            elif layer.options_source is not None:
+                discarded.append(Provenance(*layer.options_source))
     if reasoning_value is not None:
         provenance["reasoning"] = Provenance(
             reasoning_value.source, reasoning_value.detail
@@ -2431,7 +2453,7 @@ def resolve_inference(
             model=model,
             first_party=(
                 backend == "openai-compatible"
-                and is_allowlisted_openai_compatible_endpoint(base_url)
+                and supports_first_party_chat_endpoint(base_url)
             ),
             reasoning=reasoning_value.value if reasoning_value else None,
             provider_options=option_values,
@@ -2501,6 +2523,11 @@ def resolve_inference(
         provenance=provenance,
         reasoning=reasoning_value.value if reasoning_value is not None else None,
         reasoning_effort=effective_reasoning,
+        discarded_option_sources=tuple(discarded),
+        capability_profile=CHAT_PROFILE if effective_reasoning is not None else None,
+        capability_catalog_digest=(
+            capability_catalog_sha256() if effective_reasoning is not None else None
+        ),
     )
 
 
@@ -2607,7 +2634,6 @@ def _validate_model(
     model: str,
     *,
     backend: str,
-    defaults: BackendDefaults,
     provenance: Provenance,
     configuration: ProductConfiguration,
 ) -> None:
@@ -2616,7 +2642,6 @@ def _validate_model(
             configuration,
             provenance,
             backend,
-            defaults,
             "model exceeds the supported size",
         )
     if model.startswith("-"):
@@ -2624,7 +2649,6 @@ def _validate_model(
             configuration,
             provenance,
             backend,
-            defaults,
             "model must not start with '-'",
         )
     if backend == "gemini" and not valid_gemini_model(model):
@@ -2632,7 +2656,6 @@ def _validate_model(
             configuration,
             provenance,
             backend,
-            defaults,
             "Gemini requires a bare model ID",
         )
     if backend == "openrouter":
@@ -2641,7 +2664,6 @@ def _validate_model(
                 configuration,
                 provenance,
                 backend,
-                defaults,
                 "an Ollama cloud model cannot be reinterpreted as an openrouter model",
             )
         if not _OPENROUTER_MODEL_PATTERN.fullmatch(model):
@@ -2649,7 +2671,6 @@ def _validate_model(
                 configuration,
                 provenance,
                 backend,
-                defaults,
                 "an Ollama model slug cannot be reinterpreted as an openrouter model",
             )
         return
@@ -2659,7 +2680,6 @@ def _validate_model(
                 configuration,
                 provenance,
                 backend,
-                defaults,
                 "an openrouter slug cannot be reinterpreted as an Ollama model",
             )
         if ":cloud" in model and backend == "local-ollama":
@@ -2667,7 +2687,6 @@ def _validate_model(
                 configuration,
                 provenance,
                 backend,
-                defaults,
                 "a ':cloud' model requires backend 'cloud-ollama'",
             )
         if not _OLLAMA_MODEL_PATTERN.fullmatch(model):
@@ -2675,7 +2694,6 @@ def _validate_model(
                 configuration,
                 provenance,
                 backend,
-                defaults,
                 "model is not a valid Ollama model slug",
             )
         return
@@ -2684,7 +2702,6 @@ def _validate_model(
             configuration,
             provenance,
             backend,
-            defaults,
             "a ':cloud' model requires backend 'cloud-ollama'",
         )
 
@@ -2693,7 +2710,6 @@ def _model_error(
     configuration: ProductConfiguration,
     provenance: Provenance,
     backend: str,
-    defaults: BackendDefaults,
     problem: str,
 ) -> ConfigurationError:
     from_file = provenance.source == "configuration file"
@@ -2711,7 +2727,7 @@ def _model_error(
     )
     message = (
         f"{origin} is not valid for backend '{backend}': {problem}; "
-        f"{_MODEL_REQUIREMENTS.get(backend, '')}, for example '{defaults.model}'. "
+        f"{_MODEL_REQUIREMENTS.get(backend, '')}. "
         f"{remedy}"
     )
     if from_file:
@@ -3351,6 +3367,16 @@ def render_configuration(
             f"  OpenAI reasoning_effort: {resolved.reasoning_effort}"
             f"{_render_provenance(resolved, key, explain)}"
         )
+    if resolved.capability_profile is not None:
+        lines.append(f"  capability profile: {resolved.capability_profile}")
+        lines.append(
+            f"  capability catalog sha256: {resolved.capability_catalog_digest}"
+        )
+    if explain and resolved.discarded_option_sources:
+        for discarded in resolved.discarded_option_sources:
+            lines.append(
+                f"  discarded options bound to a different route [{discarded.detail}]"
+            )
     if resolved.upstream_provider is not None:
         provenance = Provenance("packaged default", "documented routing policy")
         if configuration.advanced.routing.upstream_provider is not None:

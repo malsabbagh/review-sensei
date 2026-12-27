@@ -1,65 +1,126 @@
-"""Packaged adapter capability evidence; never selects a provider or model."""
+"""Read shipped adapter evidence. These records never select a route."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Mapping
+from dataclasses import dataclass
 from functools import lru_cache
 from importlib.resources import files
 from types import MappingProxyType
+from typing import Any
 
 from .errors import ReviewInputError
 
-_SCHEMA = "sensei.llm-adapter-capabilities/1"
-_RESOURCE = "llm-adapter-capabilities-v1.json"
+CHAT_PROFILE = "openai.chat.text.v1"
+CAPABILITY_RESOURCE = "llm-adapter-capabilities-v1.json"
+CAPABILITY_SCHEMA = "sensei.provider-capability-catalog/1"
+PROFILE_RESOURCE = "review-provider-profiles-v1.json"
+PROFILE_SCHEMA = "reviewsensei.provider-profiles/1"
 
 
-@lru_cache(maxsize=1)
-def _read_adapters() -> Mapping[str, object]:
+@dataclass(frozen=True)
+class ReasoningCapability:
+    native_efforts: frozenset[str]
+    portable_to_native: Mapping[str, str]
+
+
+def _invalid() -> ReviewInputError:
+    return ReviewInputError(
+        "packaged LLM capability evidence is missing or invalid",
+        diagnostic="llm_route_incompatible",
+    )
+
+
+@lru_cache(maxsize=2)
+def _read_document(name: str, schema: str) -> Mapping[str, Any]:
     try:
         value = json.loads(
-            files("review_sensei")
-            .joinpath("schemas", _RESOURCE)
-            .read_text(encoding="utf-8")
+            files("review_sensei").joinpath("schemas", name).read_text(encoding="utf-8")
         )
     except (OSError, ValueError) as exc:
-        raise ReviewInputError(
-            "packaged LLM capability manifest is unavailable",
-            diagnostic="llm_route_incompatible",
-        ) from exc
-    if (
-        not isinstance(value, dict)
-        or value.get("schema") != _SCHEMA
-        or not isinstance(adapters := value.get("adapters"), dict)
+        raise _invalid() from exc
+    if not isinstance(value, dict) or value.get("schema") != schema:
+        raise _invalid()
+    return MappingProxyType(value)
+
+
+def packaged_profile_rows() -> Mapping[str, dict[str, Any]]:
+    rows = _read_document(PROFILE_RESOURCE, PROFILE_SCHEMA).get("profiles")
+    if not isinstance(rows, dict) or not all(
+        isinstance(name, str) and isinstance(row, dict) for name, row in rows.items()
     ):
-        raise ReviewInputError(
-            "packaged LLM capability manifest is invalid",
-            diagnostic="llm_route_incompatible",
-        )
-    return MappingProxyType(adapters)
+        raise _invalid()
+    return MappingProxyType(rows)
 
 
 @lru_cache(maxsize=4)
-def adapter_reasoning_capabilities(adapter: str) -> Mapping[str, frozenset[str]]:
-    record = _read_adapters().get(adapter)
-    if not isinstance(record, dict) or not isinstance(
-        models := record.get("models"), dict
+def adapter_reasoning_capabilities(profile: str) -> Mapping[str, ReasoningCapability]:
+    document = _read_document(CAPABILITY_RESOURCE, CAPABILITY_SCHEMA)
+    profiles = document.get("profiles")
+    rows = document.get("models")
+    if (
+        not isinstance(profiles, dict)
+        or profile not in profiles
+        or not isinstance(rows, list)
     ):
-        raise ReviewInputError(
-            "packaged LLM adapter capability rows are invalid",
-            diagnostic="llm_route_incompatible",
+        raise _invalid()
+    selected: dict[str, ReasoningCapability] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise _invalid()
+        if row.get("profile") != profile:
+            continue
+        name, native, portable = (
+            row.get("model"),
+            row.get("native_efforts"),
+            row.get("portable_to_native"),
         )
-    result: dict[str, frozenset[str]] = {}
-    for name, row in models.items():
         if (
             not isinstance(name, str)
-            or not isinstance(row, dict)
-            or not isinstance(levels := row.get("reasoning_effort"), list)
-            or any(not isinstance(level, str) for level in levels)
-        ):
-            raise ReviewInputError(
-                "packaged LLM model capability row is invalid",
-                diagnostic="llm_route_incompatible",
+            or name in selected
+            or not isinstance(native, list)
+            or not all(isinstance(level, str) for level in native)
+            or not isinstance(portable, dict)
+            or not set(portable) <= {"off", "low", "medium", "high"}
+            or not all(
+                isinstance(level, str) and level in native
+                for level in portable.values()
             )
-        result[name] = frozenset(levels)
-    return MappingProxyType(result)
+        ):
+            raise _invalid()
+        selected[name] = ReasoningCapability(
+            frozenset(native), MappingProxyType(portable)
+        )
+    return MappingProxyType(selected)
+
+
+@lru_cache(maxsize=1)
+def known_first_party_chat_models() -> frozenset[str]:
+    models = set(adapter_reasoning_capabilities(CHAT_PROFILE))
+    for row in packaged_profile_rows().values():
+        if row.get("provider") == "openai-compatible" and isinstance(
+            model := row.get("model"), str
+        ):
+            models.add(model)
+    return frozenset(models)
+
+
+def hosted_openrouter_qualification() -> Mapping[str, str]:
+    rows = _read_document(PROFILE_RESOURCE, PROFILE_SCHEMA).get(
+        "openrouter_hosted_model_upstreams"
+    )
+    if not isinstance(rows, dict) or not all(
+        isinstance(model, str) and isinstance(upstream, str)
+        for model, upstream in rows.items()
+    ):
+        raise _invalid()
+    return MappingProxyType(rows)
+
+
+@lru_cache(maxsize=1)
+def capability_catalog_sha256() -> str:
+    return hashlib.sha256(
+        files("review_sensei").joinpath("schemas", CAPABILITY_RESOURCE).read_bytes()
+    ).hexdigest()

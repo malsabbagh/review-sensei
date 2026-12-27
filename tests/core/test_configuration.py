@@ -338,7 +338,7 @@ class ConfigurationResolutionTests(unittest.TestCase):
         for name in documented_backend_names():
             defaults = BACKEND_DEFAULTS[name]
             self.assertEqual(defaults.backend, name)
-            self.assertTrue(defaults.model)
+            self.assertTrue(defaults.base_url)
             self.assertFalse(defaults.internal)
 
     def test_no_override_uses_the_configuration_file(self):

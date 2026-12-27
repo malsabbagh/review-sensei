@@ -138,12 +138,9 @@ def bind_stage_providers(
 ) -> tuple[ReviewProvider, Mapping[str, ReviewProvider]]:
     """Create the run provider and any stage-specific providers.
 
-    The default provider serves every stage unless the stage explicitly sets
-    ``provider_profile`` or the run profile declares a per-stage model that
-    differs from the run default.  Profile narrowing always builds a fresh
-    credential-free adapter from ``ProviderSettings.for_profile``; per-stage
-    providers on the same profile re-derive canonical profile settings and only
-    reuse the run ``api_key`` when the profile requires one.
+    An unchanged profile inherits the already selected run model. A different
+    profile must receive an explicitly configured stage model. Qualification
+    metadata can restrict that model but never selects it implicitly.
     """
 
     if _run_uses_fixture_provider(settings) and any(
@@ -155,7 +152,6 @@ def bind_stage_providers(
     selected_models = stage_models or {}
     if selected_models and (
         _run_uses_fixture_provider(settings)
-        or settings.profile is not None
         or set(selected_models) - {stage.name for stage in stages}
     ):
         raise ProviderError("invalid explicit discovery stage routes")
@@ -167,26 +163,29 @@ def bind_stage_providers(
     )
     mapping: dict[str, ReviewProvider] = {}
     for stage in stages:
-        if stage.name in selected_models:
-            if stage.provider_profile is not None:
-                raise ProviderError(
-                    "explicit stage model cannot override a named profile"
-                )
-            mapping[stage.name] = registry.create_for_stage(
-                replace(settings, model=selected_models[stage.name], freeze_model=True)
-            )
-            continue
         resolved = resolve_stage_profile_name(
-            run_profile=settings.profile,
-            stage_profile=stage.provider_profile,
+            run_profile=settings.profile, stage_profile=stage.provider_profile
         )
+        model = selected_models.get(stage.name)
         if resolved is None:
+            if model is not None:
+                mapping[stage.name] = registry.create_for_stage(
+                    replace(settings, model=model, freeze_model=True)
+                )
+            continue
+        if model is None:
+            if resolved == run_profile_name:
+                continue
+            raise ProviderError(
+                "llm_route_unconfigured: profile narrowing requires an explicit stage model"
+            )
+        if resolved == run_profile_name and model == settings.model:
             continue
         profile = get_provider_profile(resolved)
-        model = profile.model_for_stage(stage.name)
-        default_model = default_provider.model or profile.model
-        if resolved == run_profile_name and model == default_model:
-            continue
+        if model not in (profile.model, profile.model_for_stage(stage.name)):
+            raise ProviderError(
+                "llm_route_incompatible: model is not qualified for the named stage profile"
+            )
         stage_settings = _stage_provider_settings(
             resolved=resolved,
             model=model,

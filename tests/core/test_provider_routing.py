@@ -147,6 +147,7 @@ class ProviderRoutingTests(unittest.TestCase):
                     "fast-triage", model="gpt-4o-mini", api_key="secret"
                 ),
                 stages=stages,
+                stage_models={"Comments": "gpt-4o"},
             )
         stage_provider = mapping["Comments"]
         self.assertEqual(stage_provider.model, "gpt-4o")
@@ -160,6 +161,7 @@ class ProviderRoutingTests(unittest.TestCase):
                 "fast-triage", model="gpt-4o-mini", api_key="secret"
             ),
             stages=stages,
+            stage_models={"Summary": "qwen3.5:4b"},
         )
         self.assertEqual(provider.name, "openai-compatible")
         self.assertEqual(getattr(provider, "api_key", None), "secret")
@@ -190,6 +192,7 @@ class ProviderRoutingTests(unittest.TestCase):
                 bind_stage_providers(
                     registry=default_registry(),
                     settings=ProviderSettings(
+                        model="qwen3.5:4b",
                         name="ollama",
                         fixture_response=path,
                     ),
@@ -257,6 +260,7 @@ class ProviderRoutingTests(unittest.TestCase):
                     "fast-triage", model="gpt-4o-mini", api_key="secret"
                 ),
                 stages=stages,
+                stage_models={"Comments": "gpt-4o"},
             )
         self.assertEqual(run_provider.model, "gpt-4o-mini")
         self.assertEqual(run_provider.base_url, "https://api.openai.com/v1")

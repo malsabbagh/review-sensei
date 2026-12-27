@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 
 from .errors import ReviewInputError
-from .llm_capability_data import adapter_reasoning_capabilities
+from .llm_capability_data import known_first_party_chat_models
 
 SHARED_ROUTING_FILENAME = ".sensei.yml"
 STAGE_ID = re.compile(r"[a-z][a-z0-9._-]{0,63}\Z")
@@ -243,11 +243,13 @@ def resolve_route(
             )
     # An exact known first-party model must not be reinterpreted as an
     # Ollama route. Unknown custom names are not classified by prefix.
-    if provider.value.casefold() in {
-        "cloud-ollama",
-        "local-ollama",
-    } and model.value.casefold() in adapter_reasoning_capabilities(
-        "openai-chat-completions"
+    if (
+        provider.value.casefold()
+        in {
+            "cloud-ollama",
+            "local-ollama",
+        }
+        and model.value.casefold() in known_first_party_chat_models()
     ):
         raise LLMRouteError(
             "llm_route_incompatible",

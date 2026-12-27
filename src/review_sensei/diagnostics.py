@@ -46,6 +46,7 @@ from .provider_config import (
 )
 from .providers.gemini import require_gemini_endpoint
 from .providers.openai_compatible import validate_openai_compatible_endpoint
+from .providers.profiles import get_provider_profile
 from .release_manifest import validate_compatibility_manifest
 from .service import DEFAULT_CATEGORY_CATALOG, DEFAULT_STAGES
 from .session import (
@@ -105,6 +106,18 @@ def _diagnostic_provider_configuration(
         configuration_file.validate_role_credentials(endpoint, key)
         return bool(key and os.environ.get(key, "").strip())
 
+    # Only provider and model overrides participate in selecting the route.
+    # Read the selected key after validating the final CLI endpoint and name.
+    environment = ProviderEnvironment(
+        os.environ,
+        frozenset(
+            review_route_environment_names()
+            | (
+                RETIRED_ENVIRONMENT_SETTINGS.keys()
+                - IGNORED_PROVIDER_ENVIRONMENT_SETTINGS.keys()
+            )
+        ),
+    )
     # Explicit legacy mode is a display-only compatibility seam. The normal
     # CLI path shares review's canonical file/environment/default resolution.
     if profile is not None or provider_mode is not None:
@@ -113,13 +126,46 @@ def _diagnostic_provider_configuration(
                 "--allow-custom-endpoint cannot be combined with --profile or --provider-mode"
             )
         mode = provider_mode_default(provider_mode or "local")
+        selected_profile = (
+            get_provider_profile(profile) if profile is not None else None
+        )
+        canonical_provider = (
+            selected_profile.provider if selected_profile is not None else provider
+        )
+        if canonical_provider == "ollama":
+            canonical_provider = (
+                "cloud-ollama"
+                if (
+                    (
+                        selected_profile is not None
+                        and selected_profile.endpoint_scope == "remote"
+                    )
+                    or (selected_profile is None and mode == "cloud")
+                )
+                else "local-ollama"
+            )
+        if selected_profile is not None and provider is not None:
+            explicit_adapter = (
+                "ollama" if provider in {"local-ollama", "cloud-ollama"} else provider
+            )
+            if explicit_adapter != selected_profile.provider:
+                raise ReviewInputError("provider does not match the qualified profile")
+        resolved_profile = resolve_inference(
+            configuration_file,
+            cli_provider=canonical_provider,
+            cli_model=model,
+            environ=environment,
+            defer_credentials=True,
+        )
         configuration = resolve_effective_provider_configuration(
             profile=profile,
             provider=(
-                "ollama" if provider in {"local-ollama", "cloud-ollama"} else provider
+                selected_profile.provider
+                if selected_profile is not None
+                else resolved_profile.backend
             ),
             base_url=base_url,
-            model=model,
+            model=resolved_profile.model,
             api_key_env=api_key_env,
             provider_mode=mode,
             defer_credentials=routed,
@@ -143,18 +189,6 @@ def _diagnostic_provider_configuration(
         if configuration_file.autofix.enabled:
             configuration["autofix"] = configuration_file.autofix.requested()
         return mode, configuration
-    # Only provider and model overrides participate in selecting the route.
-    # Read the selected key after validating the final CLI endpoint and name.
-    environment = ProviderEnvironment(
-        os.environ,
-        frozenset(
-            review_route_environment_names()
-            | (
-                RETIRED_ENVIRONMENT_SETTINGS.keys()
-                - IGNORED_PROVIDER_ENVIRONMENT_SETTINGS.keys()
-            )
-        ),
-    )
     resolved = resolve_inference(
         configuration_file,
         cli_provider=provider,

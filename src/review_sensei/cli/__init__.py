@@ -278,13 +278,7 @@ from .inference_config import (
     DEFAULT_CLOUD_BASE_URL as DEFAULT_CLOUD_BASE_URL,
 )
 from .inference_config import (
-    DEFAULT_CLOUD_MODEL as DEFAULT_CLOUD_MODEL,
-)
-from .inference_config import (
     DEFAULT_LOCAL_BASE_URL as DEFAULT_LOCAL_BASE_URL,
-)
-from .inference_config import (
-    DEFAULT_LOCAL_MODEL as DEFAULT_LOCAL_MODEL,
 )
 from .inference_config import (
     DEFAULT_LOCAL_SESSION_SLOT as DEFAULT_LOCAL_SESSION_SLOT,
@@ -293,13 +287,7 @@ from .inference_config import (
     DEFAULT_OPENAI_BASE_URL as DEFAULT_OPENAI_BASE_URL,
 )
 from .inference_config import (
-    DEFAULT_OPENAI_MODEL as DEFAULT_OPENAI_MODEL,
-)
-from .inference_config import (
     DEFAULT_OPENROUTER_BASE_URL as DEFAULT_OPENROUTER_BASE_URL,
-)
-from .inference_config import (
-    DEFAULT_OPENROUTER_MODEL as DEFAULT_OPENROUTER_MODEL,
 )
 from .inference_config import (
     DEFAULT_OPENROUTER_UPSTREAM as DEFAULT_OPENROUTER_UPSTREAM,

@@ -415,7 +415,7 @@ if __name__ == "__main__":
 
 
 def test_explicit_first_party_reasoning_is_encoded_exactly_without_fallback():
-    for model, effort in (("gpt-5", "minimal"), ("gpt-5.1", "none")):
+    for model, effort in (("gpt-6.3-astra", "xhigh"), ("gpt-5.1", "none")):
         seen = []
 
         def opener(request, timeout, context):

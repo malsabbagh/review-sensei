@@ -524,22 +524,25 @@ def test_provider_native_reasoning_is_exact_and_portable_intent_cannot_conflict(
 llm:
   default:
     provider: openai-compatible
-    model: gpt-5
+    model: gpt-6.3-astra
     provider_options:
       openai-compatible:
-        reasoning_effort: minimal
+        reasoning_effort: xhigh
 """,
     )
     route = resolve_inference(config, environ={})
     assert route.reasoning is None
-    assert route.reasoning_effort == "minimal"
+    assert route.reasoning_effort == "xhigh"
     assert route.source_of("provider_options").detail.endswith(
         "llm.default.provider_options"
     )
     with pytest.raises(ConfigurationError, match="portable reasoning.*conflict"):
         resolve_inference(config, environ={"SENSEI_REASONING": "high"})
-    with pytest.raises(ConfigurationError, match="native reasoning effort"):
-        resolve_inference(config, cli_model="gpt-5.1", environ={})
+    changed_model = resolve_inference(config, cli_model="gpt-6.2-sol", environ={})
+    assert (
+        changed_model.reasoning_effort is None
+        and changed_model.discarded_option_sources
+    )
     switched = resolve_inference(
         config, environ={}, cli_provider="local-ollama", cli_model="local-model"
     )

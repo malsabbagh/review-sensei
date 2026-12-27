@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from ..llm_capability_data import adapter_reasoning_capabilities
+from ..llm_capability_data import CHAT_PROFILE, adapter_reasoning_capabilities
 from ..llm_routing import LLMRouteError
 
 
@@ -27,11 +27,13 @@ def openai_chat_reasoning_effort(
             "llm_route_incompatible",
             "unknown provider option for first-party OpenAI Chat Completions",
         )
-    levels = adapter_reasoning_capabilities("openai-chat-completions").get(
-        model, frozenset()
+    capability = adapter_reasoning_capabilities(CHAT_PROFILE).get(model)
+    levels = capability.native_efforts if capability is not None else frozenset()
+    mapped = (
+        capability.portable_to_native.get(reasoning)
+        if reasoning is not None and capability is not None
+        else None
     )
-    portable = {"off": "none", "low": "low", "medium": "medium", "high": "high"}
-    mapped = portable.get(reasoning) if reasoning is not None else None
     if reasoning is not None and (mapped is None or mapped not in levels):
         raise LLMRouteError(
             "llm_route_incompatible",

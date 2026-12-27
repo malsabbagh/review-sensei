@@ -91,21 +91,22 @@ llm:
     review:
       default:
         provider: openai-compatible
-        model: gpt-5
+        model: gpt-6.3-astra
         provider_options:
           openai-compatible:
-            reasoning_effort: minimal
+            reasoning_effort: xhigh
 ```
 
 The equivalent invocation option is
-`--provider-options '{"openai-compatible":{"reasoning_effort":"minimal"}}'`.
+`--provider-options '{"openai-compatible":{"reasoning_effort":"xhigh"}}'`.
 These are validated adapter options, not arbitrary request fields. Only the
 effective provider's map is applied. A selected unknown field, an unsupported
 model/option pair, or a conflict between portable and native reasoning fails
 before inference; changing a route never forwards another provider's options.
 
-The packaged, versioned capability manifest records exact adapter evidence; it never picks a model. This slice supports exact first-party Chat Completions IDs `gpt-5`
-(`minimal`, `low`, `medium`, `high`) and `gpt-5.1` (`none`, `low`,
+The packaged, versioned capability manifest records exact adapter evidence; it never picks a model. This slice follows the common Chat capability subset:
+`gpt-6.2-sol` (`medium`), `gpt-6.3-astra` (`low`, `medium`, `high`,
+`xhigh`, not `max` for Chat), and legacy `gpt-5.1` (`none`, `low`,
 `medium`, `high`). Portable `off` maps to `none` only where supported.
 Current coverage is local nontransaction Primary and live Evaluation using the
 first-party endpoint; custom endpoints, nonqualified models, transaction and
@@ -114,3 +115,10 @@ Semantic and hosted stages cannot take an explicit reasoning option in this
 slice. First-party Chat sends `max_completion_tokens` without a temperature
 override; custom compatible endpoints retain their existing request shape.
 See the [OpenAI API parameter reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create).
+
+When a layer declares a provider/model pair, its effort and native options
+belong to that pair. If a higher layer changes the pair, those preferences
+are discarded and `config show --explain` reports the source. A standalone
+portable preference can inherit but still must validate against the selected
+model and exact wire profile. The explain output identifies the capability
+profile and catalog digest for an admitted reasoning preference.

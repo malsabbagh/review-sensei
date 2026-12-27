@@ -82,6 +82,13 @@ def is_allowlisted_openai_compatible_endpoint(base_url: str) -> bool:
     )
 
 
+def supports_first_party_chat_endpoint(base_url: str) -> bool:
+    """Identify the fixed Chat Completions wire profile, not another API."""
+    return is_allowlisted_openai_compatible_endpoint(base_url) and (
+        urlsplit(base_url).path.rstrip("/") in {"/v1", "/v1/chat/completions"}
+    )
+
+
 def validate_openai_compatible_endpoint(
     base_url: str, *, allow_custom_endpoint: bool = False
 ) -> str:
@@ -198,6 +205,12 @@ class OpenAICompatibleProvider:
         hostname = validate_openai_compatible_endpoint(
             base_url, allow_custom_endpoint=allow_custom_endpoint
         )
+        if is_allowlisted_openai_compatible_endpoint(
+            base_url
+        ) and not supports_first_party_chat_endpoint(base_url):
+            raise ProviderError(
+                "llm_route_incompatible: first-party profile must use Chat Completions"
+            )
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
@@ -205,7 +218,7 @@ class OpenAICompatibleProvider:
         self.max_output_tokens = max_output_tokens
         selected_reasoning = openai_chat_reasoning_effort(
             model=model,
-            first_party=is_allowlisted_openai_compatible_endpoint(base_url),
+            first_party=supports_first_party_chat_endpoint(base_url),
             reasoning=None,
             provider_options=(
                 {"reasoning_effort": reasoning_effort}
@@ -362,7 +375,7 @@ class OpenAICompatibleProvider:
         # retain the older OpenAI-compatible contract they already receive.
         token_field = (
             "max_completion_tokens"
-            if is_allowlisted_openai_compatible_endpoint(self.base_url)
+            if supports_first_party_chat_endpoint(self.base_url)
             else "max_tokens"
         )
         payload[token_field] = output_tokens
