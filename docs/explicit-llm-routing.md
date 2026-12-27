@@ -227,7 +227,7 @@ llm:
 | --- | --- |
 | `max_output_tokens` | A positive exact integer requests a generation ceiling. `provider_default` omits the field on a supporting adapter. The provider may apply its own limit. |
 | `context_output_reserve_tokens` | Planning headroom in a qualified context. Must cover any numeric wire allowance. It never selects a wire limit or declares a model's capacity. |
-| `timeout_seconds` | Positive transport timeout up to 3,600 seconds. The remaining review deadline can shorten it. |
+| `timeout_seconds` | Configured values accept up to 3,600 seconds. An explicit CLI timeout accepts positive platform-supported durations. The remaining review deadline can shorten either. |
 | `max_calls` | Stage dispatch ceiling from 1 to 64, within the original review allowance. Every actual attempt counts. |
 | `max_retries` | Stage retry allowance from 0 to 2 shared by retries and corrections. Zero disallows a second attempt. The review's existing retry rules still apply. |
 

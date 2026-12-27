@@ -362,9 +362,12 @@ def compute_trusted_policy_and_config_digests(
         "timeout_seconds": (
             float(effective_timeout) if effective_timeout is not None else 120.0
         ),
+        # Legacy plans represented an unchanged adapter default as null.
+        # Explicit choices (including omission) also bind the full route below.
         "max_output_tokens": (
             resolved_plan.route("primary").limits.wire_output_tokens
             if resolved_plan is not None
+            and resolved_plan.route("primary").limits.explicit("max_output_tokens")
             else configuration.advanced.resources.stage_limits.wire_output_tokens
         ),
         "allow_custom_endpoint": effective_allow_custom,

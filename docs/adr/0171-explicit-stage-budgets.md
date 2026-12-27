@@ -4,7 +4,7 @@
 - Date: 2026-12-27
 - Reviewers: ReviewSensei maintainers.
 - Related issue: [#42](https://github.com/malsabbagh/review-sensei/issues/42) (provider adapters and stage profiles, background).
-- PR: pending
+- PR: [#911](https://github.com/malsabbagh/review-sensei/pull/911)
 
 ## Context
 

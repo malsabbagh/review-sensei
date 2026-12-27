@@ -14,6 +14,7 @@ from .llm_capability_data import known_first_party_chat_models
 from .stage_limits import (
     GENERATION_POLICY,
     LIMIT_FIELDS,
+    TIMEOUT_SECONDS_CEILING,
     StageLimits,
     compatibility_output,
     valid_stage_value,
@@ -110,9 +111,9 @@ def parse_limits(
             else f"{source}.{name}"
         )
 
-        def invalid(detail: str = detail) -> LLMRouteError:
+        def invalid(detail: str = detail, name: str = name) -> LLMRouteError:
             return LLMRouteError(
-                "llm_route_invalid_config", f"invalid operational allowance at {detail}"
+                "llm_route_invalid_config", f"invalid {name} allowance at {detail}"
             )
 
         if text and isinstance(raw, str):
@@ -127,6 +128,14 @@ def parse_limits(
         if not valid_stage_value(name, raw):
             raise invalid()
         assert isinstance(raw, (str, int, float))
+        # An explicit timeout historically accepts any representable platform
+        # duration. Configured policy keeps its own narrower ceiling.
+        if (
+            name == "timeout_seconds"
+            and source != "invocation"
+            and float(raw) > TIMEOUT_SECONDS_CEILING
+        ):
+            raise invalid()
         parsed[name] = float(raw) if name == "timeout_seconds" else raw
         sources.append((name, detail))
     return StageLimits(**cast(dict[str, Any], parsed), sources=tuple(sources))

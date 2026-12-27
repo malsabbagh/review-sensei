@@ -1,6 +1,6 @@
 {
   "workflow_path": ".github/workflows/review-sensei-v6.yml",
-  "workflow_sha256": "152eaff95080b88c039528a795d00fc069ddb8c3d1889011d9e81271ca555212",
+  "workflow_sha256": "5af97816d175e682fe4b96bac8ed66ebc1519fbc7e9e01dc16b4fdb10c0e174e",
   "source_only_workflow_sha256": "dd10a555105b6e5b2b57c050818fb83f47f9546f1e93b1f719ab64f2d1f808b9",
   "stable_installation": "exact-published-python-pair/v1",
   "caller_sha256": "5a998a6413429999db474ef2c390a26ffbe6dc888d8ab93a20a8c081c3cda499",

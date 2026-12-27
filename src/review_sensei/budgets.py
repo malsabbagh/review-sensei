@@ -326,6 +326,18 @@ class ReviewWorkBudgets:
         ):
             _positive(getattr(self, label), maximum, f"review work {label}")
 
+    def policy_document(self) -> dict[str, object]:
+        """Keep existing scopes stable for unchanged reassessment defaults."""
+        policy = asdict(self)
+        for field in (
+            "assessment_planning_tokens",
+            "assessment_framing_tokens",
+            "assessment_tokens_per_finding",
+        ):
+            if policy[field] == getattr(GENERATION_POLICY, field):
+                del policy[field]
+        return policy
+
     def prompt_resource_limit(self, limits: ReviewLimits) -> int:
         """Build a new run's ceiling. Embedded caller budgets stay downward-only."""
         target = self.batch_prompt_bytes if self.mode == "unified" else 0

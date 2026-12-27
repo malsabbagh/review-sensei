@@ -265,7 +265,7 @@ architecture page. Refresh ownership and validation steps live in the guide itse
 [Proposed ADR 0171](adr/0171-explicit-stage-budgets.md) separates a
 generation request from qualified context headroom and local response
 accounting. Ordinary stage limits inherit field by field. The review tracker
-retains the original deadline, actual call charges and unknown response
+carries the original deadline, actual call charges and unknown response
 reservations across packed work. See [operational allowances](explicit-llm-routing.md#operational-allowances)
 and [work planning](shared-review-work.md#planning-and-response-space).
 

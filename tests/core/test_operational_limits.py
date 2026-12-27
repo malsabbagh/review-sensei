@@ -11,6 +11,7 @@ from review_sensei.budgets import ProviderCapabilities, ReviewWorkBudgets
 from review_sensei.configuration import (
     ConfigurationError,
     load_configuration,
+    parse_configuration_text,
     resolve_inference,
 )
 from review_sensei.errors import ReviewInputError
@@ -130,6 +131,26 @@ def test_omitted_and_invalid_overrides_do_not_turn_into_free_calls(
             resolve_inference(environ={**env, "SENSEI_" + key: value})
 
 
+def test_platform_timeout_at_invocation_and_native_policy_limits_are_distinct(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.chdir(tmp_path)
+    for key in tuple(os.environ):
+        if key.startswith(("SENSEI_", "REVIEWSENSEI_")):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("SENSEI_PROVIDER", "local-ollama")
+    monkeypatch.setenv("SENSEI_MODEL", "synthetic")
+    argv = ["config", "show", "--explain", "--timeout-seconds"]
+    assert cli.main([*argv, "3601"]) == 0
+    assert "timeout_seconds: 3601.0 [--timeout-seconds]" in capsys.readouterr().out
+    assert cli.main([*argv, "1e100"]) == 2
+    assert "timeout_seconds" in capsys.readouterr().err
+    with pytest.raises(ConfigurationError, match="timeout_seconds"):
+        parse_configuration_text(
+            "schema: 1\nadvanced:\n  resources:\n    timeout_seconds: 3601\n"
+        )
+
+
 def test_context_headroom_and_response_reservation_are_independent():
     caps = ProviderCapabilities(
         context_tokens=100000,
@@ -154,8 +175,6 @@ def test_context_headroom_and_response_reservation_are_independent():
 
 
 def test_explicit_unified_prompt_target_can_use_the_public_window_without_changing_default():
-    from review_sensei.configuration import parse_configuration_text
-
     configured = parse_configuration_text("""schema: 1
 inference:
   backend: local-ollama

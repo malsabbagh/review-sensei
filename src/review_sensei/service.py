@@ -567,7 +567,7 @@ def review_work_policy_digest(
         "hunk_subdivision_policy": HUNK_SUBDIVISION_POLICY,
         "shared_document_prompt_format": SHARED_DOCUMENT_PROMPT_FORMAT,
         "prompt_context_policy": PROMPT_CONTEXT_POLICY,
-        "budgets": asdict(work_budgets),
+        "budgets": work_budgets.policy_document(),
         "resource_budget": asdict(budget),
         "capabilities": asdict(capabilities) if capabilities else None,
     }
@@ -835,17 +835,24 @@ class ReviewService:
                         "stage": stage.name,
                         "provider": selected.name,
                         "model": selected.model,
-                        "operational_limits": provider_stage_limits(
-                            selected
-                        ).identity(),
-                        "reasoning_effort": getattr(selected, "reasoning_effort", None),
+                        **(
+                            {"operational_limits": limits.identity()}
+                            if (limits := provider_stage_limits(selected)).overridden
+                            else {}
+                        ),
+                        **(
+                            {"reasoning_effort": effort}
+                            if (effort := getattr(selected, "reasoning_effort", None))
+                            is not None
+                            else {}
+                        ),
                     }
                     for stage in self.stages
                     for selected in (self._provider_for_stage(stage, default=provider),)
                 ],
                 "profile": profile,
                 "enforce_locations": self.enforce_locations,
-                "work_budgets": asdict(self.work_budgets),
+                "work_budgets": self.work_budgets.policy_document(),
                 "resource_budget": asdict(budget),
                 "capabilities": asdict(self.capabilities)
                 if self.capabilities

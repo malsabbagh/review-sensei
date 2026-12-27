@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from threading import TIMEOUT_MAX
 from typing import Literal
 
 from .errors import ReviewInputError
@@ -31,7 +32,7 @@ def valid_stage_value(name: str, value: object) -> bool:
         return (
             isinstance(value, (int, float))
             and not isinstance(value, bool)
-            and 0 < value <= TIMEOUT_SECONDS_CEILING
+            and 0 < value <= TIMEOUT_MAX
         )
     if name == "max_retries":
         return type(value) is int and 0 <= value <= MAX_STAGE_RETRIES
