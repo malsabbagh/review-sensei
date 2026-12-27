@@ -395,6 +395,31 @@ class ConsumerApprovalTest(unittest.TestCase):
                     with self.assertRaises(policy.Ineligible):
                         self.probe(verify=verify)
 
+    def test_only_unambiguous_other_pr_runs_can_share_the_head(self):
+        other = dict(deepcopy(self.original), id=20)
+        other["pull_requests"][0]["number"] = 9
+        self.runs = {"total_count": 2, "workflow_runs": [other, self.original]}
+        for verify in (False, True):
+            self.assertEqual(
+                self.probe(verify=verify), "approved" if verify else "eligible"
+            )
+            for changes in (
+                {"id": self.original["id"]},
+                {"head_sha": TAG},
+                {"pull_requests": []},
+                {
+                    "pull_requests": other["pull_requests"]
+                    + self.original["pull_requests"]
+                },
+                {"pull_requests": self.original["pull_requests"]},
+            ):
+                with (
+                    self.subTest(verify=verify, change=next(iter(changes))),
+                    patch.dict(other, changes),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=verify)
+
     def test_skip_is_checked_again_and_real_competitors_hold(self):
         self.add_skipped_draft()
         for record, changes in (
@@ -407,7 +432,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             (self.runs["workflow_runs"][0], {"run_attempt": 2}),
             (self.runs["workflow_runs"][0], {"status": "in_progress"}),
             (self.runs["workflow_runs"][0], {"conclusion": "failure"}),
-            (self.runs["workflow_runs"][0]["pull_requests"][0], {"number": 9}),
+            (self.runs["workflow_runs"][0]["pull_requests"][0], {"number": 0}),
             (self.runs["workflow_runs"][0]["pull_requests"][0]["base"], {"sha": TAG}),
         ):
             for verify in (False, True):
@@ -962,6 +987,20 @@ class ConsumerApprovalTest(unittest.TestCase):
                 self.assertEqual(len(listings), 4)
                 self.assertEqual(self.approval["state"], "APPROVED")
                 self.assertEqual(self.checks["check_runs"][0]["id"], 71)
+
+    def test_deferred_verdict_cannot_order_coincident_marked_publications(self):
+        comment = dict(self.approval, id=92, state="COMMENTED", body="Discussion")
+        self.other_publications = [comment]
+        for verify in (False, True):
+            self.assertEqual(
+                self.probe(verify=verify), "approved" if verify else "eligible"
+            )
+            with (
+                self.subTest(verify=verify),
+                patch.dict(comment, body=effect_tag("later", "a" * 64)),
+                self.assertRaises(policy.Ineligible),
+            ):
+                self.probe(verify=verify, inspect=not verify)
 
     def test_later_app_publication_is_distinct_from_an_ordinary_comment(self):
         self.provider_failure()

@@ -191,24 +191,32 @@ def pr_run_listing(ctx, pr, head, read):
         type(data["total_count"]) is int and data["total_count"] == len(runs) <= 100,
         "Incomplete PR workflow history.",
     )
+    seen = set()
+    matching = []
     inventory = {}
     for run in runs:
         target = run_binding(run, ctx=ctx)
         run_id = number(run["id"])
         require(
-            target[:2] == (pr, head)
-            and run_id not in inventory
+            target[1] == head
+            and run_id not in seen
             and type(run["run_attempt"]) is int
             and run["run_attempt"] > 0,
             "Ambiguous PR history.",
         )
+        seen.add(run_id)
+        # A head filter can return other PRs. Count and authenticate all
+        # rows before excluding a run with a single distinct PR binding.
+        if target[0] != pr:
+            continue
+        matching.append(run)
         inventory[run_id] = (
             target,
             run["run_attempt"],
             run["status"],
             run["conclusion"],
         )
-    return runs, inventory
+    return matching, inventory
 
 
 def unique_pr_run(ctx, pr, head):
@@ -1451,6 +1459,12 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
                 ),
             }
         extra["rescan_run"] = completed_rescan(ctx, target, job, result, approval)
+    else:
+        # A deferred verdict has no rescan receipt to order these effects.
+        require(
+            not approval.coincident_effects,
+            "Ambiguous simultaneous App publication.",
+        )
     # Require two matching observations after archive reads. A competing
     # workflow can appear during review pagination, and checking skipped
     # jobs can overlap a newer verdict without dismissing an old approval.

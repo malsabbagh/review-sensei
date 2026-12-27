@@ -686,7 +686,10 @@ read alone does not change the historical Actions result. Only the original
 own Actions job is not replayed. A missing PR base holds before review.
 
 - Before choosing a retry, run the read-only inspector below. It must find
-  one matching PR run. It can disregard a skipped draft caller only when
+  one matching PR run. The complete listing counts every run on the commit.
+  A run bound to a single different PR is excluded after validation.
+  Missing or multiple PR associations and duplicate run IDs stop recovery.
+  The inspector can disregard a skipped draft caller only when
   GitHub confirms one skipped `review` job on attempt one with zero steps,
   on the same repository, PR, head and base. This proof is required whether
   the workflow reports `skipped` or `success`. The retry checks that history
@@ -761,6 +764,11 @@ own Actions job is not replayed. A missing PR base holds before review.
   An earlier command can be excluded only when its signed receipt shows
   no approval, a distinct live comment or change request in its review
   step, and an earlier generation and lease epoch than the approving rescan.
+  For a settled blocking verdict (`published_review_verdict=1`), the
+  verifier in `v6_post_delivery.py` requires a failed check and a matching
+  native change request. A comment paired with a failed check can leave
+  the runner on hold without a verified verdict. It cannot prove that
+  this earlier command settled.
   An earlier command can never supply the approval.
   A pre-publication policy skip or a read-only analysis can also rule
   out a command. A pause or uncertain write cannot.
@@ -784,7 +792,8 @@ own Actions job is not replayed. A missing PR base holds before review.
   a v6 publication marker blocks recovery even if the check stayed green.
   Ordinary discussion does not count as a published verdict. A marked
   review in the same second as the approval must match the rescan receipt
-  or a verified earlier generation. The same App check must pass before
+  or a verified earlier generation. A deferred verdict lacks that receipt,
+  so a coincident marked review stops its retry. The same App check must pass before
   and after each review search and live PR read.
   Before that last request, the inspector checks that the selected live
   run still reports a failed first attempt. A completed command attempt
