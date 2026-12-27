@@ -559,6 +559,39 @@ llm:
         assert "provider_options" not in switched.provenance
 
 
+@pytest.mark.parametrize(
+    ("previous", "selected"),
+    [("openai-compatible", "openai"), ("openai", "openai-compatible")],
+)
+def test_config_explains_discarded_options_after_openai_provider_change(
+    previous, selected, monkeypatch, tmp_path, capsys
+):
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".sensei.yml").write_text(
+        f"""schema: 1
+llm:
+  default:
+    provider: {previous}
+    model: gpt-6.3-astra
+    provider_options:
+      {previous}:
+        reasoning_effort: xhigh
+"""
+    )
+    monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_PROVIDER", selected)
+    monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_MODEL", "gpt-6.3-astra")
+    assert cli.main(["config", "show", "--explain"]) == 0
+    out = capsys.readouterr().out
+    assert f"backend: {selected} [SENSEI_REVIEW_PRIMARY_PROVIDER]" in out
+    assert "reasoning_effort:" not in out
+    discarded = (
+        "discarded options bound to a different route "
+        "[.sensei.yml llm.default.provider_options]"
+    )
+    assert out.count(discarded) == 1
+
+
 def test_primary_environment_requires_matching_openai_selectors(tmp_path):
     config = configuration(tmp_path, "schema: 1\n", None)
     env = {

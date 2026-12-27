@@ -2438,13 +2438,15 @@ def resolve_inference(
                 discarded.append(
                     Provenance(layer.reasoning.source, layer.reasoning.detail)
                 )
-        if not have_native_options and backend in layer.provider_options:
-            if options_apply_to_route(layers, index, backend=backend, model=model):
+        if not have_native_options and layer.provider_options:
+            # Report the source even when only the old provider has an option map.
+            if not options_apply_to_route(layers, index, backend=backend, model=model):
+                if layer.options_source is not None:
+                    discarded.append(Provenance(*layer.options_source))
+            elif backend in layer.provider_options:
                 option_values = layer.provider_options[backend]
                 option_source = layer.options_source
                 have_native_options = True
-            elif layer.options_source is not None:
-                discarded.append(Provenance(*layer.options_source))
     if reasoning_value is not None:
         provenance["reasoning"] = Provenance(
             reasoning_value.source, reasoning_value.detail
