@@ -777,7 +777,8 @@ own Actions job is not replayed. A missing PR base holds before review.
   current. An older approval can remain visible after a newer verdict.
   After pagination, a final listing must match the run IDs, PR bindings
   and attempt states whose jobs were checked. A direct read of the
-  selected approval catches dismissals. The final review page must still
+  selected approval is the last request on both paths so a dismissal
+  during the final page read also blocks recovery. The final page must still
   have the same IDs, states, commits and times after the workflow listing.
   A later App review with
   a v6 publication marker blocks recovery even if the check stayed green.
@@ -785,8 +786,10 @@ own Actions job is not replayed. A missing PR base holds before review.
   review in the same second as the approval must match the rescan receipt
   or a verified earlier generation. The same App check must pass before
   and after each review search and live PR read.
-  The inspector finishes by checking that the selected live run still
-  reports a failed first attempt. Inspection is a read-only snapshot.
+  Before that last request, the inspector checks that the selected live
+  run still reports a failed first attempt. A completed command attempt
+  with a verified empty job list cannot have published an approval.
+  An incomplete list still blocks recovery. Inspection is a read-only snapshot.
   The retry verifies the evidence again when it runs.
   Each terminal diagnostic must fit in 16 KiB. Too many candidates or
   missing, oversized or ambiguous records stop recovery.

@@ -266,7 +266,8 @@ def first_attempt_jobs(run_id, head, data):
     """Check the complete job inventory before using even a skipped step."""
     jobs = data["jobs"]
     require(
-        type(data["total_count"]) is int
+        type(jobs) is list
+        and type(data["total_count"]) is int
         and data["total_count"] == len(jobs) <= 100
         and all(
             j["run_id"] == run_id
@@ -489,18 +490,6 @@ def current_approval(target, job, *, ctx, reads, final_snapshot=None):
         # survived pagination. Never start another set of nested job reads.
         _, latest_runs = pr_run_listing(ctx, pr, head, discovery_reader(ctx))
         require(latest_runs == inventory, "Original PR history changed.")
-        # The approval may have been on the first page. Check for dismissal
-        # while later pages were read, after confirming the latest verdict.
-        selected = reads.read(ctx.repository, f"pulls/{pr}/reviews/{review_id}")
-        require(
-            number(selected["id"]) == review_id
-            and selected["user"]
-            and actor(selected["user"]) == APP
-            and selected["commit_id"] == head
-            and selected["state"] == "APPROVED"
-            and timestamp(selected["submitted_at"]) == submitted,
-            "Selected App approval changed during the final review search.",
-        )
         reads.confirm_tail(ctx.repository)
     live = api(f"pulls/{pr}", repository=ctx.repository)
     require(
@@ -923,7 +912,9 @@ def rescan_interval(record, window):
 def candidate_review_step(run_id, base, data, *, window, approved_at, failed_at):
     """Determine whether an authenticated attempt could have run the review."""
     jobs = first_attempt_jobs(run_id, base, data)
-    if skipped_caller(jobs):
+    # first_rescan_attempt has already authenticated a completed attempt.
+    # A cancellation before scheduling can have exactly zero jobs.
+    if not jobs or skipped_caller(jobs):
         return None
     reviews = [job for job in jobs if job["name"] == "review / v6"]
     require(len(reviews) == 1, "Missing or ambiguous rescan job.")
@@ -1482,13 +1473,25 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
         )
     if retry is None:
         # Listing history and reading reviews can take several pages. Check
-        # the live run itself last, not its immutable first-attempt record.
+        # the live run itself, not its immutable first-attempt record.
         selected = api(f"actions/runs/{run_id}", repository=slug)
         require(
             selected["id"] == run_id and run_binding(selected, ctx=ctx) == target,
             "Selected workflow changed during inspection.",
         )
         require_failed_first_attempt(selected)
+    # An approval on an earlier page can be dismissed during the tail,
+    # check or run reads. End both paths with that exact native review.
+    native = reads.read(ctx.repository, f"pulls/{pr}/reviews/{approved}")
+    require(
+        number(native["id"]) == approved
+        and native["user"]
+        and actor(native["user"]) == APP
+        and native["commit_id"] == head
+        and native["state"] == "APPROVED"
+        and timestamp(native["submitted_at"]) == approval.submitted_at,
+        "Selected App approval changed during recovery verification.",
+    )
     return {
         **extra,
         "mode": "approved" if retry else "eligible",

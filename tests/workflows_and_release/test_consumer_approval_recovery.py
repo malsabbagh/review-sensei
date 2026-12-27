@@ -727,6 +727,33 @@ class ConsumerApprovalTest(unittest.TestCase):
                     with self.assertRaises(policy.Ineligible):
                         self.probe(verify=verify)
 
+    def test_cancelled_command_with_a_complete_empty_job_list_cannot_publish(self):
+        self.provider_failure()
+        other = dict(self.rescan, id=45, conclusion="cancelled")
+        self.rescans = {"total_count": 2, "workflow_runs": [other, self.rescan]}
+        self.other_jobs = {"total_count": 0, "jobs": []}
+        for verify in (False, True):
+            with self.subTest(verify=verify):
+                self.assertEqual(
+                    self.probe(verify=verify), "approved" if verify else "eligible"
+                )
+                self.assertNotIn(
+                    45, [call.args[1]["run_id"] for call in self.log.call_args_list]
+                )
+            for obj, change in (
+                (self.other_jobs, {"total_count": 1}),
+                (self.other_jobs, {"total_count": False}),
+                (self.other_jobs, {"jobs": {}}),
+                (other, {"status": "in_progress", "conclusion": None}),
+                (self.rescans, {"total_count": 1, "workflow_runs": [other]}),
+            ):
+                with (
+                    self.subTest(change=change, verify=verify),
+                    patch.dict(obj, change),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=verify)
+
     def test_review_already_running_at_failure_cannot_compete_or_qualify(self):
         self.provider_failure()
         before = "2026-12-14T23:59:00Z"
@@ -978,6 +1005,34 @@ class ConsumerApprovalTest(unittest.TestCase):
                     self.assertRaises(policy.Ineligible),
                 ):
                     self.probe(verify=verify, inspect=not verify)
+
+    def test_first_page_dismissal_during_the_last_page_read_blocks_both_paths(self):
+        self.provider_failure()
+        self.other_publications = [
+            dict(self.approval_effect, id=1000 + i, commit_id=TAG) for i in range(99)
+        ]
+        for verify in (False, True):
+            tail_reads = []
+
+            def dismiss_during_tail(path, **kwargs):
+                response = self.read(path, **kwargs)
+                if path == self.review + "&page=2":
+                    tail_reads.append(path)
+                    if len(tail_reads) == 4:
+                        self.approval["state"] = "DISMISSED"
+                return response
+
+            with (
+                self.subTest(verify=verify),
+                patch.dict(self.approval, {}),
+                patch.object(policy, "api", dismiss_during_tail),
+                self.assertRaises(policy.Ineligible),
+            ):
+                self.probe(verify=verify, inspect=not verify)
+            self.assertEqual(len(tail_reads), 4)
+            self.assertEqual(
+                self.reads[-1][0], f"pulls/7/reviews/{self.approval['id']}"
+            )
 
     def test_final_history_read_cannot_hide_lost_approval(self):
         self.provider_failure()
