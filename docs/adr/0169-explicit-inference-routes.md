@@ -53,10 +53,11 @@ and requires a separately enabled same-origin policy.
 
 Reject explicit incomplete, filtered, refused or ambiguous Chat generations
 before interpreting findings. Both hosted Chat selectors require HTTP 200,
-an assistant message, an explicit normal stop, an exact match to the requested
-model and bounded integer usage. Totals must agree and the completion must
-use at least one token within the transmitted limit, if specified. This can
-withhold approvals on aliases that return a different model identifier.
+a complete HTTP body, an assistant message, an explicit normal stop, an
+exact match to the requested model and bounded integer usage. Totals must
+agree and the completion must leave at least one non-reasoning token for
+text within the transmitted limit, if specified. This can withhold
+approvals on aliases that return a different model identifier.
 Hosted text reviews reject malformed refusal and tool-call fields even
 when the response would otherwise contain no findings. Local compatibility
 mode still permits omitted metadata. Retain uncertain output reservations,

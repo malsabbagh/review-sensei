@@ -16,6 +16,7 @@ import stat
 import unicodedata
 from collections.abc import Callable
 from contextlib import suppress
+from http.client import HTTPException, HTTPResponse
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -60,6 +61,33 @@ MAX_CA_BUNDLE_BYTES = 1_048_576
 ALLOWLISTED_OPENAI_HOSTNAME = "api.openai.com"
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 OPENAI_CHAT_BACKENDS = frozenset({"openai", "openai-compatible"})
+
+
+def _require_complete_body(response: HTTPResponse, size: int) -> None:
+    """Sized reads can reach EOF with a valid JSON prefix and bytes still due."""
+    declared = response.getheader("Content-Length")
+    transfer = response.getheader("Transfer-Encoding")
+    if declared is not None:
+        declared = declared.strip(" \t")
+    # getheader joins duplicate values with commas. Require one unambiguous
+    # length and compare as decimal text without parsing an untrusted integer.
+    if (
+        response.length
+        or (
+            declared is not None
+            and (
+                transfer is not None
+                or not declared.isascii()
+                or not declared.isdecimal()
+                or (declared.lstrip("0") or "0") != str(size)
+            )
+        )
+        or (
+            transfer is not None
+            and (transfer.lower() != "chunked" or not response.chunked)
+        )
+    ):
+        raise ProviderError("Hosted Chat response framing is incomplete or invalid")
 
 
 def _openai_endpoint_has_userinfo(parsed: Any) -> bool:
@@ -495,6 +523,10 @@ class OpenAICompatibleProvider:
                     request.max_response_bytes,
                     label="OpenAI-compatible response",
                 )
+                if self._require_completion_metadata and isinstance(
+                    response, HTTPResponse
+                ):
+                    _require_complete_body(response, len(body))
         except ProviderError:
             raise
         except HTTPError as exc:
@@ -540,7 +572,7 @@ class OpenAICompatibleProvider:
             raise ProviderError(
                 "OpenAI-compatible response could not be opened"
             ) from None
-        except OSError as exc:
+        except (OSError, HTTPException) as exc:
             if "timed out" in str(exc).lower():
                 evidence.category = "timeout"
                 raise ProviderError(

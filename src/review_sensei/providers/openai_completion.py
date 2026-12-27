@@ -125,7 +125,7 @@ class ChatEvidence:
                 and "reasoning_tokens" in details
                 and (
                     self.reasoning_tokens is None
-                    or self.reasoning_tokens > usage.completion_tokens
+                    or self.reasoning_tokens >= usage.completion_tokens
                 )
             )
             or (

@@ -175,12 +175,15 @@ checking key availability. If a custom gateway returns any HTTP 5xx status,
 the request may already have reached the model. ReviewSensei retains the
 output reservation and does not retry that request automatically.
 
-Both hosted Chat selectors require HTTP 200, an explicit `assistant` message,
-`finish_reason: stop`, a response model that matches the requested identifier
+Both hosted Chat selectors require HTTP 200, a complete body, an explicit
+`assistant` message, `finish_reason: stop`, a model matching the requested identifier
 exactly, and integer `prompt_tokens`, `completion_tokens` and `total_tokens`
 that add up. Generated text requires a positive completion count within the
-request's output limit. If an alias returns a different identifier, choose
-a supported model that the service echoes exactly. A missing or inconsistent
+request's output limit. If the provider reports reasoning usage, at least
+one completion token must remain for the text. A truncated or ambiguously
+framed response retains its reservation and cannot approve a review.
+If an alias returns a different identifier, choose a supported model that
+the service echoes exactly. A missing or inconsistent
 receipt withholds approval even when the text contains a valid empty review.
 The local compatibility mode allows gateways to omit these fields.
 

@@ -288,6 +288,18 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
             ("too large", lambda r: r["usage"].update(total_tokens=2**64)),
             ("inconsistent", lambda r: r["usage"].update(total_tokens=29)),
             (
+                "one visible token",
+                lambda r: r["usage"].update(
+                    completion_tokens_details={"reasoning_tokens": 7}
+                ),
+            ),
+            (
+                "all reasoning",
+                lambda r: r["usage"].update(
+                    completion_tokens_details={"reasoning_tokens": 8}
+                ),
+            ),
+            (
                 "impossible reasoning count",
                 lambda r: r["usage"].update(
                     completion_tokens_details={"reasoning_tokens": 9}
@@ -340,7 +352,13 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                     )
                 self.assertEqual(h.wire_caps, [expected])
                 states = [r["state"] for r in h.pr.reviews]
-                if case in {"complete", "no calls", "higher cap", "provider default"}:
+                if case in {
+                    "complete",
+                    "no calls",
+                    "higher cap",
+                    "provider default",
+                    "one visible token",
+                }:
                     self.assertEqual(rc, 0, outcome)
                     self.assertEqual(states, ["COMMENTED", "APPROVED"])
                     self.assertEqual(outcome["check_conclusion"], "success")

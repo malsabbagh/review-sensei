@@ -4,6 +4,8 @@ import io
 import json
 import unittest
 from dataclasses import replace
+from http.client import HTTPResponse
+from unittest.mock import Mock
 from urllib.error import HTTPError
 
 from review_sensei_github.v6_recovery_ledger import (
@@ -21,7 +23,7 @@ from tests.support.provider_common_flow_contract import assert_transport_admissi
 
 
 class ReserveTransportTests(unittest.TestCase):
-    def _run(self, statuses, *, reserve, retry_after=0, gateway=False):
+    def _run(self, statuses, *, reserve, retry_after=0, gateway=False, framing="exact"):
         harness = pilot.PrimaryCallBudgetTests()
         config, _, decision = harness._prepare([0], cap=1)
         context = config.fresh_analysis_context_loader()
@@ -41,26 +43,54 @@ class ReserveTransportTests(unittest.TestCase):
                     {"Retry-After": str(retry_after)},
                     None,
                 )
-            return io.BytesIO(
-                json.dumps(
-                    {
-                        "model": "gpt-4o-mini",
-                        "choices": [
-                            {
-                                "finish_reason": "stop",
-                                "message": {
-                                    "content": '{"summary":"Reviewed","comments":[]}'
-                                },
-                            }
-                        ],
-                    }
-                ).encode()
+            body = json.dumps(
+                {
+                    "model": "gpt-4o-mini",
+                    "usage": {
+                        "prompt_tokens": 20,
+                        "completion_tokens": 8,
+                        "total_tokens": 28,
+                    },
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": '{"summary":"Reviewed","comments":[]}',
+                            },
+                        }
+                    ],
+                }
+            ).encode()
+            # Exercise the actual sized reader. A short body can itself be a
+            # complete, valid empty review even when the server promised more.
+            headers = {
+                "exact": f"Content-Length: {len(body)}",
+                "short": f"Content-Length: {len(body) + 1}",
+                "conflict": f"Content-Length: {len(body)}\r\nContent-Length: {len(body) + 1}",
+                "invalid": "Content-Length: invalid",
+                "chunked": "Transfer-Encoding: chunked",
+                "short_chunk": "Transfer-Encoding: chunked",
+                "mixed": f"Transfer-Encoding: chunked\r\nContent-Length: {len(body)}",
+                "duplicate": "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked",
+            }[framing]
+            if framing in {"chunked", "short_chunk", "mixed", "duplicate"}:
+                body = f"{len(body):x}\r\n".encode() + body + b"\r\n"
+                if framing != "short_chunk":
+                    body += b"0\r\n\r\n"
+            sock = Mock()
+            sock.makefile.return_value = io.BytesIO(
+                f"HTTP/1.1 200 OK\r\n{headers}\r\n\r\n".encode() + body
             )
+            response = HTTPResponse(sock, method="POST")
+            response.begin()
+            return response
 
         provider = OpenAICompatibleProvider(
             model="gpt-4o-mini",
             api_key="fixture",
             opener=open_fixture,
+            require_completion_metadata=True,
             base_url="https://gateway.example.invalid/v1"
             if gateway
             else "https://api.openai.com/v1",
@@ -102,6 +132,27 @@ class ReserveTransportTests(unittest.TestCase):
         if result.status != "completed":
             self.assertFalse(harness.fixture.pr.reviews)
         return result, usage
+
+    def test_incomplete_http_response_retains_output_even_with_valid_review_json(self):
+        for framing in (
+            "exact",
+            "chunked",
+            "short",
+            "conflict",
+            "invalid",
+            "short_chunk",
+            "mixed",
+            "duplicate",
+        ):
+            with self.subTest(framing=framing):
+                result, usage = self._run([200], reserve=1, framing=framing)
+                self.assertEqual(usage.transport_retries, 0)
+                if framing in {"exact", "chunked"}:
+                    self.assertEqual(result.status, "completed", result.diagnostic)
+                    self.assertEqual(usage.output_reserved, 0)
+                else:
+                    self.assertEqual(result.status, "hold")
+                    self.assertGreater(usage.output_reserved, 0)
 
     def test_transient_rejection_costs_one_call_and_retry_uses_reserve(self):
         for status in (429, 503):
