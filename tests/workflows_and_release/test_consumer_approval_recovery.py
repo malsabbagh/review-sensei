@@ -351,7 +351,7 @@ class ConsumerApprovalTest(unittest.TestCase):
                     self.probe(verify=verify)
 
     def provider_failure(self, diagnostic="v6_batch_partial:provider_failed"):
-        self.add_skipped_draft()
+        self._configure_rescan_runs()
         self.checks["check_runs"][0]["id"] = 71
         self.original_outcome = {
             "protocol": "v6",
@@ -369,6 +369,32 @@ class ConsumerApprovalTest(unittest.TestCase):
             "slot_key": SLOT,
         }
         self.log_bytes = terminal(self.original_outcome)
+        self.rescan_outcome = dict(
+            self.outcome,
+            coordinator_state="IDLE",
+            check_run_id=71,
+            check_conclusion="success",
+            github_effect_id=82,
+            receipt_record_id="receipt:2",
+            slot_key=SLOT,
+            published_review_verdict=0,
+            generation=2,
+            lease_epoch=2,
+            consumer_rescan_binding=dict(
+                policy.attestation(RID, 7, HEAD, BASE, 41),
+                original_run=21,
+                original_job=32,
+                event="issue_comment",
+            ),
+        )
+        self.approval_effect = dict(
+            self.approval, id=82, state="COMMENTED", submitted_at="2026-12-15T00:03:30Z"
+        )
+        self.later = self.approval_effect
+        self.save_rescan()
+
+    def _configure_rescan_runs(self):
+        self.add_skipped_draft()
         self.rescan = dict(
             deepcopy(self.original),
             id=41,
@@ -398,29 +424,6 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.other_jobs = deepcopy(self.rescan_jobs)
         for job in self.other_jobs["jobs"]:
             job.update(id=job["id"] + 10, run_id=45)
-        self.rescan_outcome = dict(
-            self.outcome,
-            coordinator_state="IDLE",
-            check_run_id=71,
-            check_conclusion="success",
-            github_effect_id=82,
-            receipt_record_id="receipt:2",
-            slot_key=SLOT,
-            published_review_verdict=0,
-            generation=2,
-            lease_epoch=2,
-            consumer_rescan_binding=dict(
-                policy.attestation(RID, 7, HEAD, BASE, 41),
-                original_run=21,
-                original_job=32,
-                event="issue_comment",
-            ),
-        )
-        self.approval_effect = dict(
-            self.approval, id=82, state="COMMENTED", submitted_at="2026-12-15T00:03:30Z"
-        )
-        self.later = self.approval_effect
-        self.save_rescan()
 
     def save_rescan(self):
         self.rescan_log = b"\n".join(
@@ -1114,8 +1117,23 @@ class ConsumerApprovalTest(unittest.TestCase):
                 self.cli("pull_request", review)
 
     def test_real_provider_hold_and_rescan_share_the_check_before_zero_call_retry(self):
+        self._exercise_provider_recovery("provider_failed")
+
+    def test_partial_batch_hold_and_rescan_before_zero_call_retry(self):
+        self._exercise_provider_recovery("v6_batch_partial:provider_failed")
+
+    def test_unverified_batch_hold_and_rescan_before_zero_call_retry(self):
+        self._exercise_provider_recovery("v6_batch_unverified:provider_failed")
+
+    def _exercise_provider_recovery(self, diagnostic):
         from functools import partial
         from urllib.error import HTTPError
+
+        from review_sensei_github.v6_recovery_ledger import (
+            BatchAttemptRecord,
+            DurableHoldRecord,
+            extract_v6_record_markers,
+        )
 
         from review_sensei.providers.ollama import OllamaProvider
         from tests.github.test_v6_wave2b_integration import _Wave2BHarness
@@ -1129,10 +1147,25 @@ class ConsumerApprovalTest(unittest.TestCase):
 
         # Keep one simulated GitHub, ledger and coordinator across all three
         # CLI invocations. The harness delegates to the real run_v6_pilot.
-        self.provider_failure()
+        self._configure_rescan_runs()
+        self.enterContext(
+            patch(
+                "socket.socket.connect",
+                side_effect=AssertionError("unexpected network"),
+            )
+        )
         h = _Wave2BHarness()
         self.addCleanup(h.doCleanups)
         h.setUp()
+        if diagnostic != "provider_failed":
+            with (h.tmp / ".reviewsensei.yml").open(
+                "a", encoding="utf-8"
+            ) as policy_file:
+                policy_file.write("advanced:\n  review_work:\n    mode: unified\n")
+                if diagnostic == "v6_batch_unverified:provider_failed":
+                    policy_file.write(
+                        "decision:\n  enabled: true\n  provider: ollama\n  model: fixture-decisions\n"
+                    )
         self.enterContext(patch.object(policy, "APP_ID", APP_ID))
         self.enterContext(patch.object(policy, "APP", (BOT_LOGIN, BOT_USER_ID, "Bot")))
         for run in [self.current, self.rescan, *self.runs["workflow_runs"]]:
@@ -1219,14 +1252,37 @@ class ConsumerApprovalTest(unittest.TestCase):
         rc, first = invoke("pull_request", 21)
         self.assertEqual(
             (rc, first["diagnostic"], h.store.state),
-            (1, "provider_failed", "RECONCILING"),
+            (1, diagnostic, "RECONCILING"),
         )
+        self.assertEqual(first["blocker"], diagnostic)
+        self.assertEqual(first["coordinator_state"], "RECONCILING")
+        self.assertIs(first["lease_released"], False)
+        self.assertEqual(calls, [21])
+        self.assertFalse(h.pr.reviews)
+        records = [
+            record
+            for comment in h.pr.comments
+            for record in extract_v6_record_markers(comment["body"])
+        ]
+        holds = [r.reason_code for r in records if isinstance(r, DurableHoldRecord)]
+        checkpointed = diagnostic == "v6_batch_partial:provider_failed"
+        self.assertEqual(holds, [] if checkpointed else [diagnostic])
+        if diagnostic != "provider_failed":
+            (attempt,) = [r for r in records if isinstance(r, BatchAttemptRecord)]
+            self.assertEqual(
+                (attempt.diagnostic, attempt.provider_calls, attempt.status),
+                (diagnostic, 1, "incomplete" if checkpointed else "partial"),
+            )
+            self.assertIs(attempt.has_checkpoint, checkpointed)
         self.assertEqual(first["check_conclusion"], "action_required")
         self.assertEqual(first.get("consumer_provider_retry_version"), 1)
         self.log_bytes = terminal(first)
         h.source_comment.update(id=99, body="@reviewsensei rescan")
         rc, self.rescan_outcome = invoke("issue_comment", 41)
         self.assertEqual((rc, h.store.state), (0, "IDLE"))
+        self.assertIs(self.rescan_outcome["lease_released"], True)
+        self.assertEqual(self.rescan_outcome["coordinator_state"], "IDLE")
+        self.assertEqual(calls, [21, 41])
         self.assertEqual(self.rescan_outcome["check_run_id"], first["check_run_id"])
         self.assertEqual(
             [(c["id"], c["conclusion"]) for c in h.pr.check_runs],
