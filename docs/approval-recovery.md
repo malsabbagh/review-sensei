@@ -740,6 +740,11 @@ own Actions job is not replayed. A missing PR base holds before review.
   compressed archive and the expanded step each have a 16 MiB limit.
   Each log download has a 30-second deadline that includes reading the
   pipe and waiting for the GitHub CLI to exit. A timeout stops recovery.
+  Discovery filters by command event and accepts at most 100 runs across
+  issue comments and manual dispatches combined. Both live review reads
+  share a limit of 20 pages of 100 reviews and 60 seconds of API time.
+  A full final page requires another read to confirm the end of history.
+  Exhausted limits, overlapping pages or a missing verdict stop recovery.
   Downstream recovery only accepts PRs targeting the repository's default
   branch. The rescan workflow must run on the same base commit. A separate
   signed record can exclude a completed publication for another PR or

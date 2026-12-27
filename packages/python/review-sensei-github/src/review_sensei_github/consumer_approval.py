@@ -16,7 +16,7 @@ import zipfile
 import zlib
 from datetime import datetime
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from urllib.parse import urlencode
 
 REPO = "malsabbagh/review-sensei"
@@ -33,6 +33,8 @@ PROVIDER_FAILURES = frozenset(
     }
 )
 RESCAN_EVENTS = frozenset({"issue_comment", "workflow_dispatch"})
+REVIEW_PAGE_LIMIT = 20
+REVIEW_READ_SECONDS = 60.0
 # This immutable runner emitted its serialized final outcome immediately before exit 1.
 # No other pre-marker format is admitted without independent qualification.
 LEGACY_DEFERRED_SOURCES = {
@@ -91,15 +93,14 @@ def gh_env():
     return env
 
 
-def api(path, *, pages=False, repository=REPO):
-    flags = ["--paginate", "--slurp"] if pages else []
+def api(path, *, repository=REPO, timeout=30):
     return json.loads(
         subprocess.run(
-            ["gh", "api", *flags, f"repos/{repository}/{path}".rstrip("/")],
+            ["gh", "api", f"repos/{repository}/{path}".rstrip("/")],
             check=True,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=timeout,
             env=gh_env(),
         ).stdout
     )
@@ -304,7 +305,44 @@ class Rescan(NamedTuple):
     outcome: dict
 
 
-def current_approval(target, job, *, ctx):
+class ReviewReads:
+    """One request and elapsed-time allowance across both live review reads."""
+
+    def __init__(self):
+        self.pages = REVIEW_PAGE_LIMIT
+        self.seconds = REVIEW_READ_SECONDS
+
+    def reviews(self, repository, pr):
+        seen = set()
+        page = 1
+        while True:
+            require(
+                self.pages > 0 and self.seconds > 0, "Incomplete App review history."
+            )
+            self.pages -= 1
+            start = time.monotonic()
+            try:
+                rows = api(
+                    f"pulls/{pr}/reviews?per_page=100&page={page}",
+                    repository=repository,
+                    timeout=min(30, self.seconds),
+                )
+            except subprocess.TimeoutExpired:
+                raise Ineligible("App review history timed out.") from None
+            self.seconds -= time.monotonic() - start
+            require(self.seconds > 0, "App review history timed out.")
+            require(type(rows) is list and len(rows) <= 100, "Invalid App review page.")
+            for review in rows:
+                review_id = number(review["id"])
+                require(review_id not in seen, "Overlapping App review pages.")
+                seen.add(review_id)
+                yield review
+            if len(rows) < 100:
+                return
+            page += 1
+
+
+def current_approval(target, job, *, ctx, reads):
     pr, head, _ = target
     checks = api(
         f"commits/{head}/check-runs?app_id={APP_ID}&check_name=ReviewSensei"
@@ -329,10 +367,7 @@ def current_approval(target, job, *, ctx):
     )
     app_reviews = [
         r
-        for page in api(
-            f"pulls/{pr}/reviews?per_page=100", pages=True, repository=ctx.repository
-        )
-        for r in page
+        for r in reads.reviews(ctx.repository, pr)
         if r["user"] and actor(r["user"]) == APP and r["commit_id"] == head
     ]
     verdicts = [
@@ -980,6 +1015,8 @@ def prior_publication_time(result, step, original, approval):
         and result["check_run_id"] == approval.check_id,
         "Unconfirmed same-revision command.",
     )
+    # The signed v6 post-delivery verifier issues verdict 1 only after
+    # matching a native CHANGES_REQUESTED review to this exact effect.
     records = (
         approval.change_requests
         if result["published_review_verdict"] == 1
@@ -1033,19 +1070,30 @@ def completed_rescan(ctx, target, job, original, approval):
             "created": "<=" + approved_at.isoformat(timespec="seconds"),
         }
     )
-    data = api(
-        f"actions/workflows/{ctx.workflow_id}/runs?head_sha={base}&per_page=100&{cutoff}",
-        repository=ctx.repository,
-    )
-    require(
-        type(data["total_count"]) is int
-        and data["total_count"] == len(data["workflow_runs"]) <= 100,
-        "Incomplete rescan history.",
-    )
+    commands: list[dict[str, Any]] = []
+    seen = set()
+    for event in sorted(RESCAN_EVENTS):
+        data = api(
+            f"actions/workflows/{ctx.workflow_id}/runs?head_sha={base}&per_page=100&event={event}&{cutoff}",
+            repository=ctx.repository,
+        )
+        runs = data["workflow_runs"]
+        require(
+            type(data["total_count"]) is int
+            and data["total_count"] == len(runs)
+            and len(commands) + len(runs) <= 100,
+            "Incomplete rescan history.",
+        )
+        for run in runs:
+            run_id = number(run["id"])
+            require(
+                run["event"] == event and run_id not in seen,
+                "Ambiguous command history.",
+            )
+            seen.add(run_id)
+            commands.append(run)
     candidates = []
-    for candidate in data["workflow_runs"]:
-        if candidate["event"] not in RESCAN_EVENTS:
-            continue
+    for candidate in commands:
         created = timestamp(candidate["created_at"])
         updated = timestamp(candidate["updated_at"])
         require(created <= updated, "Invalid rescan workflow interval.")
@@ -1262,7 +1310,8 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
         # Only an approval-only retry depends on the complete PR history.
         # An ordinary human retry has already authenticated its selected run.
         confirm_original_pr_run(ctx, target, run_id, inspecting=False)
-    approval = current_approval(target, job, ctx=ctx)
+    reads = ReviewReads()
+    approval = current_approval(target, job, ctx=ctx, reads=reads)
     approved = approval.review_id
     require(
         approval_id is None or number(approval_id) == approved,
@@ -1296,7 +1345,7 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
     # Even a skipped caller requires another job read. Recheck the live
     # check, approval and PR after those reads, on both recovery paths.
     require(
-        current_approval(target, job, ctx=ctx) == approval,
+        current_approval(target, job, ctx=ctx, reads=reads) == approval,
         "App evidence changed during recovery verification.",
     )
     return {

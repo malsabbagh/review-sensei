@@ -279,14 +279,28 @@ class ConsumerApprovalTest(unittest.TestCase):
     def store_outcome(self):
         (self.t / "outcome").write_text(json.dumps(self.outcome))
 
-    def read(self, path, *, repository=REPO, pages=False):
+    def read(self, path, *, repository=REPO, timeout=30):
         self.reads.append((path, repository))
         if path == "git/tags/" + self.tag["sha"]:
             self.assertEqual(repository, REPO)
             return self.tag
         self.assertEqual(repository, SLUG)
         if path.startswith(f"actions/workflows/{WORKFLOW}/runs?head_sha={BASE}&"):
-            return self.rescans
+            event = parse_qs(urlsplit(path).query)["event"][0]
+            all_runs = self.rescans["workflow_runs"]
+            runs = [r for r in all_runs if r["event"] == event]
+            return {
+                "total_count": len(runs) + self.rescans["total_count"] - len(all_runs),
+                "workflow_runs": runs[:100],
+            }
+        if path.startswith(self.review):
+            page = int(parse_qs(urlsplit(path).query)["page"][0])
+            rows = [
+                self.approval,
+                *([self.later] if self.later else []),
+                *self.other_publications,
+            ]
+            return rows[100 * (page - 1) : 100 * page]
         if path == "actions/runs/41/attempts/1/jobs?per_page=100":
             return self.rescan_jobs
         if path == "actions/runs/45/attempts/1/jobs?per_page=100":
@@ -311,11 +325,6 @@ class ConsumerApprovalTest(unittest.TestCase):
             f"contents/{CALLER}?ref={HEAD}": self.file,
             f"contents/{CALLER}?ref={BASE}": self.base_file,
             f"commits/{HEAD}/check-runs?app_id=4619866&check_name=ReviewSensei&filter=all&per_page=100": self.checks,
-            self.review: [
-                [self.approval],
-                [self.later] if self.later else [],
-                self.other_publications,
-            ],
             "pulls/7": self.live,
         }[path]
 
@@ -739,8 +748,8 @@ class ConsumerApprovalTest(unittest.TestCase):
             ):
                 calls = []
 
-                def live_read(path, *, repository=REPO, pages=False):
-                    result = self.read(path, repository=repository, pages=pages)
+                def live_read(path, *, repository=REPO, timeout=30):
+                    result = self.read(path, repository=repository, timeout=timeout)
                     if path == "actions/runs/20/attempts/1/jobs?per_page=100":
                         calls.append(path)
                         if len(calls) == 2:
@@ -796,7 +805,11 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
         self.assertEqual(self.probe(verify=True), "approved")
         listings = [p for p, _ in self.reads if f"runs?head_sha={BASE}" in p]
-        self.assertEqual(len(listings), 2)
+        self.assertEqual(len(listings), 4)
+        self.assertEqual(
+            [parse_qs(urlsplit(p).query)["event"][0] for p in listings],
+            ["issue_comment", "workflow_dispatch"] * 2,
+        )
         for path in listings:
             query = parse_qs(urlsplit(path).query)
             self.assertEqual(query["per_page"], ["100"])
@@ -808,6 +821,72 @@ class ConsumerApprovalTest(unittest.TestCase):
                 for verify in (False, True):
                     with self.assertRaises(policy.Ineligible):
                         self.probe(verify=verify)
+
+    def test_command_discovery_shares_one_budget_across_event_types(self):
+        self.provider_failure()
+        unrelated = [
+            dict(self.rescan, id=1000 + i, event="pull_request") for i in range(100)
+        ]
+        self.rescans = {"total_count": 101, "workflow_runs": [self.rescan, *unrelated]}
+        self.assertEqual(self.probe(verify=True), "approved")
+        # Neither filtered response exceeds 100, but the two together do.
+        for i, row in enumerate(unrelated):
+            row.update(
+                event="workflow_dispatch" if i % 2 else "issue_comment",
+                updated_at="2026-12-15T00:02:00Z",
+            )
+        with self.assertRaises(policy.Ineligible):
+            self.probe(verify=True)
+
+    def test_both_review_censuses_share_page_and_elapsed_time_limits(self):
+        self.provider_failure()
+        self.other_publications = [
+            dict(self.approval_effect, id=1000 + i, commit_id=TAG) for i in range(100)
+        ]
+        with patch.object(policy, "REVIEW_PAGE_LIMIT", 4):
+            self.assertEqual(self.probe(verify=True), "approved")
+        # A later page can conflict with page one's apparent approval.
+        with (
+            patch.dict(self.other_publications[-1], id=83),
+            self.assertRaisesRegex(policy.Ineligible, "Overlapping App review pages"),
+        ):
+            self.probe(verify=True)
+        with (
+            patch.dict(
+                self.other_publications[-1],
+                commit_id=HEAD,
+                state="CHANGES_REQUESTED",
+                submitted_at="2026-12-15T00:04:30Z",
+            ),
+            self.assertRaises(policy.Ineligible),
+        ):
+            self.probe(verify=True)
+        # Page one contains the approval but is full. A second census that
+        # cannot fetch the final page cannot establish the current verdict.
+        for verify in (False, True):
+            with (
+                patch.object(policy, "REVIEW_PAGE_LIMIT", 3),
+                self.assertRaises(policy.Ineligible),
+            ):
+                self.probe(verify=verify, inspect=not verify)
+
+        now, timeouts = [0.0], []
+
+        def delayed(path, *, repository=REPO, **kwargs):
+            if path.startswith(self.review):
+                timeouts.append(kwargs.get("timeout"))
+                now[0] += 2.0
+            return self.read(path, repository=repository, **kwargs)
+
+        with (
+            patch.object(policy, "REVIEW_READ_SECONDS", 7),
+            patch.object(policy, "time") as clock,
+            patch.object(policy, "api", delayed),
+            self.assertRaises(policy.Ineligible),
+        ):
+            clock.monotonic.side_effect = lambda: now[0]
+            self.probe(verify=True)
+        self.assertEqual(timeouts, [7, 5, 3, 1])
 
     def test_log_deadline_kills_and_reaps_stalled_partial_downloads(self):
         self.provider_failure()
@@ -1132,6 +1211,9 @@ class ConsumerApprovalTest(unittest.TestCase):
             (prior, {"github_effect_id": 82}),
             (prior, {"github_effect_id": 83}),
             (prior, {"receipt_record_id": "receipt:2"}),
+            # A failed check and a COMMENTED review cannot establish the
+            # signed runner's confirmed blocking verdict.
+            (prior, {"published_review_verdict": 1, "check_conclusion": "failure"}),
             (prior, {"generation": 3}),
             (prior, {"lease_epoch": 4}),
             (prior, {"lease_released": False}),
@@ -2075,7 +2157,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.log_repository = h.slug
         self.current["triggering_actor"] = h.actor
 
-        def read(path, *, repository=REPO, pages=False):
+        def read(path, *, repository=REPO, timeout=30):
             if repository == REPO:
                 return self.read(path)
             self.assertEqual(repository, h.slug)
@@ -2085,17 +2167,15 @@ class ConsumerApprovalTest(unittest.TestCase):
                 return h.pull
             # Simulate the GitHub read-side associations and timestamps
             # omitted by the in-memory writer. IDs and states come from it.
-            if path == f"pulls/{PR_NUMBER}/reviews?per_page=100":
+            if path == f"pulls/{PR_NUMBER}/reviews?per_page=100&page=1":
                 return [
-                    [
-                        dict(r, submitted_at=self.approval["submitted_at"])
-                        for r in h.pr.reviews
-                    ]
+                    dict(r, submitted_at=self.approval["submitted_at"])
+                    for r in h.pr.reviews
                 ]
             if path.startswith(f"commits/{HEAD}/check-runs?app_id={APP_ID}&"):
                 checks = [dict(c, pull_requests=[h.pull]) for c in h.pr.check_runs]
                 return {"total_count": len(checks), "check_runs": checks}
-            return self.read(path, repository=SLUG, pages=pages)
+            return self.read(path, repository=SLUG, timeout=timeout)
 
         self.enterContext(patch.object(policy, "api", side_effect=read))
         blobs, actions = runner.UrllibGitHubTransport(), h.pr.handle_wf
