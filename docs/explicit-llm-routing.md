@@ -4,6 +4,9 @@ ReviewSensei requires a configured provider and model for live inference. There
 is no fallback to Ollama or to an adapter's sample model. A fixture run is an
 explicit test mode, not a fallback route.
 
+[ADR 0169](adr/0169-explicit-inference-routes.md) explains the selection rules
+and how they interact with named profiles and adapter capabilities.
+
 ## Source and precedence
 
 For each supported live stage, from highest to lowest priority:
@@ -166,8 +169,9 @@ The packaged, versioned capability manifest records exact adapter evidence; it n
 `medium`, `high`). Portable `off` maps to `none` only where supported.
 Local Primary, unprofiled discovery stages and live Evaluation accept
 reasoning on the qualified first-party endpoint. Custom endpoints and models
-without matching evidence reject explicit reasoning. Hosted v6 Review roles use the same Chat capability checks. New reasoning
-overrides are unavailable for local transaction and recovery operations,
+without matching evidence reject explicit reasoning. Hosted v6 Review roles
+use the same Chat capability checks. New reasoning overrides are unavailable
+for local transaction and recovery operations,
 Architecture Semantic and native Decision protocols. First-party Chat sends
 `max_completion_tokens` without a temperature override. Custom compatible
 endpoints retain their existing request shape.
