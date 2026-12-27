@@ -1545,6 +1545,8 @@ def _current_native_verdict(
     app_id: int | None,
     bot_login: str | None,
     bot_id: int | None,
+    *,
+    expected_body: str | None = None,
 ) -> bool:
     # GitHub lists reviews chronologically. An older approval may still have
     # state APPROVED after the App has requested changes on the same head.
@@ -1558,6 +1560,7 @@ def _current_native_verdict(
                 review.get("id") == review_id
                 and review.get("commit_id") == head_sha
                 and review.get("state") == state
+                and (expected_body is None or review.get("body") == expected_body)
             )
     return False
 
@@ -2749,6 +2752,24 @@ def _approval_payload(
     return digest, {**payload, "body": f"{text}\n\n{_effect_tag(operation_id, digest)}"}
 
 
+def _approval_body_head(
+    body: object, repository_id: int, pull_request: int
+) -> str | None:
+    """Recover the original head from a canonical current or legacy body."""
+    if not isinstance(body, str):
+        return None
+    match = re.search(r":([0-9a-f]{40}):approval sha256=[0-9a-f]{64} -->\Z", body)
+    if match is None:
+        return None
+    original_head = match[1]
+    operation_id = f"v6:{repository_id}:{pull_request}:{original_head}:approval"
+    for legacy in (False, True):
+        _, payload = _approval_payload(original_head, operation_id, legacy=legacy)
+        if body == payload["body"]:
+            return original_head
+    return None
+
+
 def _publish_eligible_approval(
     *,
     dual_client: DualCredentialGitHubClient,
@@ -2771,11 +2792,23 @@ def _publish_eligible_approval(
     check_confirmed: bool,
 ) -> tuple[int | None, tuple[str, ...]]:
     """Reserve the one per-head native write and reconcile its receipt before release."""
-    existing_ids = [
-        rid
-        for rid, rev in owned_reviews.items()
-        if rev.get("state") == "APPROVED" and rev.get("commit_id") == head_sha
-    ]
+    existing_ids = []
+    for existing_id, review in owned_reviews.items():
+        if review.get("state") != "APPROVED":
+            continue
+        original_head = _approval_body_head(
+            review.get("body"), repository_id, pull_request
+        )
+        if original_head is None:
+            # A different REST commit alone cannot rule out a retargeted
+            # approval originally written for this head.
+            return None, ("approval_receipt_ambiguous",)
+        if original_head == head_sha:
+            if review.get("commit_id") != head_sha:
+                return None, ("approval_receipt_ambiguous",)
+            existing_ids.append(existing_id)
+        # A proven earlier-head effect does not spend this head's slot,
+        # even if GitHub has retargeted the REST commit to this head.
     if len(existing_ids) > 1:
         return None, ("approval_receipt_ambiguous",)
     operation_id = f"v6:{repository_id}:{pull_request}:{head_sha}:approval"
@@ -2863,8 +2896,31 @@ def _publish_eligible_approval(
             for i in unsubmitted
         ):
             return None, ("approval_write_rejected",)
+
+    def reused_approval(
+        review_id: int, bot_user_id: int | None
+    ) -> tuple[int | None, tuple[str, ...]]:
+        # A stored effect and a current verdict are separate facts. Re-read
+        # once after ledger work before reporting the original effect as current.
+        try:
+            current_reviews = evidence.fetch_reviews()
+        except (ReviewSenseiError, OSError):
+            current_reviews = None
+        if not _current_native_verdict(
+            current_reviews,
+            review_id,
+            "APPROVED",
+            head_sha,
+            expected_app_id,
+            expected_bot_login,
+            bot_user_id,
+            expected_body=owned_reviews[review_id]["body"],
+        ):
+            return None, ("v6_native_verdict_unconfirmed",)
+        return review_id, ("approval_already_submitted",)
+
     if existing_ids and predecessor is None:
-        return existing_ids[0], ("approval_already_submitted",)
+        return reused_approval(existing_ids[0], native_bot_user_id)
     if not check_confirmed:
         return None, ("approval_check_unconfirmed",)
     if writer is None:
@@ -3011,7 +3067,7 @@ def _publish_eligible_approval(
         # This receipt belongs to a predecessor. A clean successor release
         # must enumerate only intents created in its own generation.
         writer.unresolved_intent = False
-        return candidate, ("approval_already_submitted",)
+        return reused_approval(candidate, bound_bot_id)
 
     try:
         intent_id = persist("write_intent_comment", intent)

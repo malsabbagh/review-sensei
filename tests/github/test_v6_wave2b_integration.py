@@ -54,7 +54,11 @@ from review_sensei_github.v6_pilot_runner import (
     V6PilotRunConfig,
     run_v6_pilot,
 )
-from review_sensei_github.v6_post_delivery import V6ApprovalWriter, run_v6_post_delivery
+from review_sensei_github.v6_post_delivery import (
+    V6ApprovalWriter,
+    _approval_payload,
+    run_v6_post_delivery,
+)
 from review_sensei_github.v6_recovery_engine import (
     DEFAULT_MAX_NATIVE_REVIEW_BODY_BYTES,
     RecoveryCompleted,
@@ -1730,7 +1734,16 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         )
         self.assertNotIn("approval_review_id", unreadable)
         original["commit_id"] = HEAD_A
-        _, resolved = self._verify(428)
+        _, unbound = self._verify(428)
+        self.assertIn(
+            "approval_receipt_ambiguous", unbound["post_delivery_diagnostics"]
+        )
+        self.assertNotIn("approval_review_id", unbound)
+        _, payload = _approval_payload(
+            HEAD_A, f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A}:approval"
+        )
+        original["body"] = payload["body"]
+        _, resolved = self._verify(429)
         self.assertEqual(resolved["approval_review_id"], original["id"])
         self.assertEqual(
             [r["state"] for r in self.pr.reviews], ["COMMENTED", "APPROVED"]
@@ -1755,9 +1768,10 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
 
     def test_unlabelled_approval_requires_the_verified_review_writer_id(self) -> None:
         self._seed_review_envelope_and_thread(comments=())
-        native = self.pr.add_review(
-            "Existing approval", commit_id=HEAD_A, state="APPROVED"
+        _, payload = _approval_payload(
+            HEAD_A, f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A}:approval"
         )
+        native = self.pr.add_review(payload["body"], commit_id=HEAD_A, state="APPROVED")
         native.pop("performed_via_github_app")
         actor = native["user"]
         intent_comment = next(
