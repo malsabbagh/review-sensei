@@ -493,6 +493,48 @@ class ConsumerApprovalTest(unittest.TestCase):
                     with self.assertRaises(policy.Ineligible):
                         self.probe(verify=verify)
 
+    def test_skipped_command_caller_with_no_steps_cannot_publish_an_approval(self):
+        self.provider_failure()
+        other = dict(self.rescan, id=45)
+        self.rescans = {"total_count": 2, "workflow_runs": [other, self.rescan]}
+        skipped = dict(self.skipped["jobs"][0], run_id=45, head_sha=BASE)
+        self.other_jobs = {"total_count": 1, "jobs": [skipped]}
+        self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
+        self.assertEqual(self.probe(verify=True), "approved")
+        self.assertTrue(all(c.args[1]["run_id"] != 45 for c in self.log.call_args_list))
+        for obj, changes in (
+            (skipped, {"steps": [{"name": policy.REVIEW}]}),
+            (skipped, {"conclusion": "success"}),
+            (skipped, {"name": "unrelated"}),
+            (skipped, {"head_sha": HEAD}),
+            (skipped, {"status": "in_progress"}),
+            (self.other_jobs, {"total_count": 2}),
+            (self.other_jobs, {"total_count": True}),
+            (self.rescans, {"total_count": 1, "workflow_runs": [other]}),
+        ):
+            with self.subTest(changes=changes), patch.dict(obj, changes):
+                for verify in (False, True):
+                    with self.assertRaises(policy.Ineligible):
+                        self.probe(verify=verify)
+
+    def test_review_already_running_at_failure_cannot_compete_or_qualify(self):
+        self.provider_failure()
+        before = "2026-12-14T23:59:00Z"
+        other = dict(self.rescan, id=45, created_at=before)
+        self.rescans = {"total_count": 2, "workflow_runs": [other, self.rescan]}
+        step = self.other_jobs["jobs"][1]["steps"][6]
+        for start in (before, TIME):
+            with self.subTest(start=start), patch.dict(step, started_at=start):
+                self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
+                self.assertEqual(self.probe(verify=True), "approved")
+                with patch.dict(self.rescans, total_count=1, workflow_runs=[other]):
+                    for verify in (False, True):
+                        with self.assertRaisesRegex(
+                            policy.Ineligible, "No unique successful rescan"
+                        ):
+                            self.probe(verify=verify)
+        self.assertTrue(all(c.args[1]["run_id"] != 45 for c in self.log.call_args_list))
+
     def test_queued_rescan_is_ordered_by_review_start_and_not_creation(self):
         self.provider_failure()
         self.rescan["created_at"] = "2026-12-14T23:59:00Z"

@@ -184,17 +184,7 @@ def unique_pr_run(ctx, pr, head):
             repository=ctx.repository,
         )
         require(
-            jobs["total_count"] == len(jobs["jobs"]) == 1, "Ambiguous skipped caller."
-        )
-        job = jobs["jobs"][0]
-        require(
-            job["run_id"] == run_id
-            and job["head_sha"] == head
-            and job["run_attempt"] == 1
-            and job["name"] == "review"
-            and job["status"] == "completed"
-            and job["conclusion"] == "skipped"
-            and job["steps"] == [],
+            skipped_caller(first_attempt_jobs(run_id, head, jobs)),
             "Skipped caller executed steps or did not match the run.",
         )
     require(len(targets) == len(active) == 1, "No unique original PR review run.")
@@ -205,7 +195,8 @@ def first_attempt_jobs(run_id, head, data):
     """Check the complete job inventory before using even a skipped step."""
     jobs = data["jobs"]
     require(
-        data["total_count"] == len(jobs) <= 100
+        type(data["total_count"]) is int
+        and data["total_count"] == len(jobs) <= 100
         and all(
             j["run_id"] == run_id
             and j["head_sha"] == head
@@ -217,6 +208,16 @@ def first_attempt_jobs(run_id, head, data):
         "Incomplete or mismatched first-attempt jobs.",
     )
     return jobs
+
+
+def skipped_caller(jobs):
+    """Only a single, verified, zero-step caller proves no review ran."""
+    return (
+        len(jobs) == 1
+        and jobs[0]["name"] == "review"
+        and jobs[0]["conclusion"] == "skipped"
+        and jobs[0]["steps"] == []
+    )
 
 
 def review_job(run_id, head, data, *, success=False):
@@ -629,6 +630,8 @@ def verify_rescan_result(result, original, approval):
 def candidate_review_step(run_id, base, data):
     """Determine whether an authenticated attempt could have run the review."""
     jobs = first_attempt_jobs(run_id, base, data)
+    if skipped_caller(jobs):
+        return None
     reviews = [job for job in jobs if job["name"] == "review / v6"]
     require(len(reviews) == 1, "Missing or ambiguous rescan job.")
     review = reviews[0]
@@ -692,9 +695,10 @@ def completed_rescan(ctx, target, job, original, approval):
         require(
             created <= started <= completed <= updated, "Invalid rescan step interval."
         )
-        if not started <= approved_at <= completed:
+        # Another command can overlap approval while predating the failure.
+        # Only a later review can attest recovery of this particular job.
+        if not failed_at < started <= approved_at <= completed:
             continue
-        require(failed_at < started, "Rescan review did not start after the failure.")
         review = review_job(candidate_id, base, jobs, success=True)
         matches.append((candidate, review, step))
     require(len(matches) == 1, "No unique successful rescan for this approval.")
