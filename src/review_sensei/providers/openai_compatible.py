@@ -646,15 +646,15 @@ class OpenAICompatibleProvider:
             elif self._require_completion_metadata:
                 uncertain = status != 429
             else:
-                uncertain = 500 <= status < 600 and (
-                    self.name == "openai" or status in (502, 504)
-                )
+                # Either selector can use this same first-party endpoint.
+                # A server error cannot establish that generation never ran.
+                uncertain = 500 <= status < 600
             rejected = not opened and verified_head and status >= 300 and not uncertain
             if uncertain:
                 evidence.category = "gateway_uncertain"
             else:
                 evidence.category = "http_rejected" if rejected else "response_read"
-            transient = rejected and (status == 429 or 500 <= status < 600)
+            transient = rejected and status == 429
             failure = ProviderHTTPRejected if rejected else ProviderError
             retry_after = parse_retry_after_seconds(exc) if transient else None
             with suppress(OSError):

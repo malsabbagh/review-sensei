@@ -119,14 +119,24 @@ def _filter_blocks_review(data: dict[str, Any], choice: dict[str, Any]) -> bool:
     if any(
         not isinstance(item, dict)
         or _counter(item.get("prompt_index", 0)) != 0
-        or not _clear_filters(item.get("content_filter_results"))
+        or "content_filter_results" not in item
         for item in prompts
     ):
         return True
+    # An outer filtering decision cannot be cancelled by a clean category.
+    # Inspect only metadata on these wrappers, never the generated text.
+    envelopes = [data, choice, *prompts]
+    message = choice.get("message")
+    if isinstance(message, dict):
+        envelopes.append(message)
     return any(
-        "content_filter_results" in item
-        and not _clear_filters(item["content_filter_results"])
-        for item in (choice, data)
+        item.get("filtered", False) is not False
+        or item.get("error") is not None
+        or (
+            "content_filter_results" in item
+            and not _clear_filters(item["content_filter_results"])
+        )
+        for item in envelopes
     )
 
 

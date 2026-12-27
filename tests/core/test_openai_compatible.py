@@ -65,7 +65,7 @@ class _EnterTypeErrorResponse:
 class ChatCompletionEvidenceTest(unittest.TestCase):
     clean = '{"summary":"No actionable findings.","comments":[]}'
 
-    def dispatch(self, reply, *, cap=None, status=200):
+    def dispatch(self, reply, *, cap=None, status=200, first_party_only=True):
         self.sent = []
 
         def opener(request, timeout, context):
@@ -82,15 +82,21 @@ class ChatCompletionEvidenceTest(unittest.TestCase):
         )
         self.request = ProviderRequest(prompt="private-prompt", max_output_tokens=cap)
         adapter = OpenAICompatibleProvider(
-            model="gpt-5.1", api_key="private-key", opener=opener, first_party_only=True
+            model="gpt-5.1",
+            api_key="private-key",
+            opener=opener,
+            first_party_only=first_party_only,
         )
         return dispatch_primary(adapter, self.request, self.tracker, require_wire=True)
 
-    def failure(self, reply, *, rejected=False, status=200):
+    def failure(self, reply, *, rejected=False, status=200, first_party_only=True):
         with self.assertLogs("review_sensei.providers", level="WARNING") as logs:
             with self.assertRaises(ProviderError) as held:
-                self.dispatch(reply, status=status)
+                self.dispatch(reply, status=status, first_party_only=first_party_only)
         self.assertEqual(isinstance(held.exception, ProviderHTTPRejected), rejected)
+        if isinstance(reply, HTTPError) and 500 <= reply.code < 600:
+            self.assertFalse(held.exception.transient)
+            self.assertIsNone(held.exception.retry_after_seconds)
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(
             self.tracker.response_bytes_reserved,
@@ -333,19 +339,24 @@ class ChatCompletionEvidenceTest(unittest.TestCase):
                 self.assertEqual(tracker.transport_retries, 0)
 
     def test_first_party_server_errors_keep_the_full_output_reservation(self):
-        for code in (500, 502, 503, 504, 599):
-            with self.subTest(code=code):
-                body = Mock()
-                body.read.side_effect = AssertionError("unexpected error body read")
-                error = HTTPError(
-                    "https://example.invalid/private", code, "private-error", {}, body
-                )
-                self.assertEqual(
-                    self.failure(error),
-                    {"category": "gateway_uncertain", "http_status": code},
-                )
-                body.read.assert_not_called()
-                body.close.assert_called_once()
+        for selector in ("openai", "openai-compatible"):
+            for code in (500, 501, 502, 503, 504, 599):
+                with self.subTest(code=code, selector=selector):
+                    body = Mock()
+                    body.read.side_effect = AssertionError("unexpected error body read")
+                    error = HTTPError(
+                        "https://example.invalid/private",
+                        code,
+                        "private-error",
+                        {},
+                        body,
+                    )
+                    self.assertEqual(
+                        self.failure(error, first_party_only=selector == "openai"),
+                        {"category": "gateway_uncertain", "http_status": code},
+                    )
+                    body.read.assert_not_called()
+                    body.close.assert_called_once()
 
     def test_http_rejection_never_reads_a_body_or_implies_a_quota_diagnosis(self):
         body = Mock()
@@ -690,7 +701,7 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
         self.assertTrue(provider._ssl_context.check_hostname)
         self.assertEqual(provider._ssl_context.verify_mode, ssl.CERT_REQUIRED)
 
-    def test_http_rate_limit_and_server_errors_are_transient(self):
+    def test_only_rate_limits_authorize_a_first_party_retry(self):
 
         for code in (429, 500, 503):
             with self.subTest(code=code):
@@ -703,7 +714,10 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
                 )
                 with self.assertRaises(ProviderError) as raised:
                     provider.complete(ProviderRequest(prompt="private"))
-                self.assertTrue(raised.exception.transient)
+                self.assertEqual(raised.exception.transient, code == 429)
+                self.assertEqual(
+                    isinstance(raised.exception, ProviderHTTPRejected), code == 429
+                )
 
     def test_http_429_honors_bounded_retry_after_seconds(self):
         from email.message import Message

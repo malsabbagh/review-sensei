@@ -269,6 +269,17 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
         def choice(index):
             return lambda r: r["choices"][0].update(index=index)
 
+        def prompt_flag(value):
+            return lambda r: r.update(
+                prompt_filter_results=[
+                    {
+                        "prompt_index": 0,
+                        "filtered": value,
+                        "content_filter_results": {"hate": {"filtered": False}},
+                    }
+                ]
+            )
+
         def indexed(*indexes):
             return lambda r: r.update(
                 prompt_filter_results=[
@@ -313,6 +324,20 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
             ),
             ("invalid prompt entry", lambda r: r.update(prompt_filter_results=[False])),
             ("different prompt", indexed(1)),
+            ("unfiltered prompt wrapper", prompt_flag(False)),
+            ("filtered prompt wrapper", prompt_flag(True)),
+            ("null prompt flag", prompt_flag(None)),
+            ("numeric prompt flag", prompt_flag(0)),
+            ("text prompt flag", prompt_flag("false")),
+            ("filtered response wrapper", lambda r: r.update(filtered=True)),
+            (
+                "filtered choice wrapper",
+                lambda r: r["choices"][0].update(filtered=True),
+            ),
+            (
+                "filtered message wrapper",
+                lambda r: r["choices"][0]["message"].update(filtered=True),
+            ),
             ("negative prompt index", indexed(-1)),
             ("duplicate prompt", indexed(0, 0)),
             ("boolean prompt index", indexed(False)),
@@ -525,6 +550,7 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                     "allowed blocklist",
                     "clear prompt result",
                     "clear unindexed prompt",
+                    "unfiltered prompt wrapper",
                     "cached prompt",
                     "no calls",
                     "higher cap",

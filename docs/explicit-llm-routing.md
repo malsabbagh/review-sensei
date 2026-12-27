@@ -178,6 +178,9 @@ with a complete, well-formed status line and header block releases the
 output reservation and permits the normal retry allowance. All other HTTP
 errors and redirects keep the reservation without automatic resubmission.
 This includes a gateway 429. The adapter does not read the error body.
+Both local and hosted callers keep the full output reservation after a
+first-party HTTP 5xx response, regardless of which Chat selector they use.
+A server error cannot prove that generation never started.
 
 Both Chat selectors expect one choice. If supplied, its `index` must be
 the integer zero. A local opener may omit HTTP status. An explicit status
@@ -188,7 +191,9 @@ exactly, and positive integer `prompt_tokens`, `completion_tokens` and `total_to
 that add up. An explicit `object` must be `chat.completion`. A streaming
 response or a choice with `delta` cannot supply a review, even if a full
 message is also present. A filtering flag on the prompt or completion
-stops approval even when the finish reason is `stop`. A recognized filter
+stops approval even when the finish reason is `stop`. An explicit
+`filtered` flag on the reply, prompt, choice or assistant message must
+be boolean false, even when the nested categories are clear. A recognized filter
 category must be an object with a boolean `filtered` field. The
 `prompt_filter_results` list is optional. This adapter sends one prompt,
 so it accepts at most one result with a `content_filter_results` object.
