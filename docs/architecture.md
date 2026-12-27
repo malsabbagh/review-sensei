@@ -71,8 +71,8 @@ the complete set of roles before looking up a provider credential. The
 workflow digest binds the revision and the resolved routes, including each
 model, reasoning setting, capability catalog, endpoint, upstream and symbolic
 key. Recovery includes those bindings in the configuration identity and
-keeps the detached shadow study separate. Remote Decision requires the
-same HTTPS origin and key as Review and retains its native protocol.
+keeps the detached shadow study separate. Remote Decision uses its native
+protocol with the same HTTPS origin and key as Review.
 The signed channel and its permission matrix are unchanged.
 
 With [delivery integrity](adr/0166-delivery-integrity-assessment.md) enabled,
