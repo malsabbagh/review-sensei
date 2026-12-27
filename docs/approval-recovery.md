@@ -773,7 +773,10 @@ holds before review.
   `api_request_limit` after reserving up to three attempts each for the
   initial and final PR reads. An authenticated human retry that continues
   to ordinary review shares the remaining allowance across event checks,
-  workflow reads and App operations. A fresh search never resets it.
+  workflow reads, App operations and coordinator exchanges. Each exchange
+  reserves one OIDC request and one Worker request before either starts.
+  Acquisition also reserves a single lease release. A fresh search never
+  resets the allowance.
   Exhaustion stops verification before another request or a model call.
   Discovery filters by command event and accepts at most 100 runs across
   issue comments and manual dispatches combined. After the archive reads,
@@ -786,8 +789,9 @@ holds before review.
   All review searches and closing reads by ID share 60 seconds of API time.
   Up to four command receipts can each supply a review and an approval.
   The verifier checks every review ID used to order those receipts.
-  Its comparison includes a digest of each publication marker, so changing
-  the operation or payload under the same review ID stops recovery.
+  A rescan effect must have a valid publication marker on the first read.
+  Its comparison includes a digest of the marker, so changing the operation
+  or payload under the same review ID stops recovery.
   It rechecks those IDs after looking up the selected approval, including
   earlier approvals and tied change requests on previous pages. After those
   checks it confirms the selected approval again, by ID if that approval is

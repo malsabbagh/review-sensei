@@ -4688,12 +4688,13 @@ def run_v6_pilot(
 
 
 class _OrdinaryRetryRequests:
-    """Share the caller's remaining GitHub requests across both credentials."""
+    """Share the caller's remaining requests across GitHub and the coordinator."""
 
     def __init__(self, remaining: int, api_url: str) -> None:
         self.remaining = remaining
         self.api_url = api_url
         self.opener = build_opener(_NoRedirect())
+        self.release_reserved = False
 
     def reserve(self, count: int) -> None:
         if count > self.remaining:
@@ -4705,6 +4706,22 @@ class _OrdinaryRetryRequests:
     def open(self, request: Request, *, timeout: float) -> Any:
         self.reserve(1)
         return self.opener.open(request, timeout=timeout)
+
+    def reserve_exchange(self, route: str) -> None:
+        # Each exchange needs one OIDC GET and one Worker POST. Protect a
+        # single release before acquiring a writer, even if review runs out.
+        if route == "/github/v6/lease/release" and self.release_reserved:
+            self.release_reserved = False
+            return
+        acquiring = route == "/github/v6/lease/acquire"
+        try:
+            self.reserve(4 if acquiring else 2)
+        except ReviewInputError as exc:
+            raise V6CoordinatorError(
+                "Retry request limit exhausted.", diagnostic=exc.diagnostic
+            ) from None
+        if acquiring:
+            self.release_reserved = True
 
     def app_transport(self, grant: V6LeaseGrant) -> DualCredentialTransport:
         return UrllibGitHubTransport(
@@ -5064,7 +5081,10 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
                 reason, diagnostic="v6_retry_approval_unverified"
             ) from None
 
-    coordinator = V6CoordinatorClient(base_url=options.coordinator_url)
+    coordinator = V6CoordinatorClient(
+        base_url=options.coordinator_url,
+        reserve_exchange=retry_requests.reserve_exchange if retry_requests else None,
+    )
     writes_enabled = True
     if options.policy_root is not None:
         try:

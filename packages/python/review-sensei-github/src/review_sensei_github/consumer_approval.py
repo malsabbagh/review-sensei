@@ -594,7 +594,7 @@ def current_approval(target, failed_at, *, ctx, reads, read, final_snapshot=None
         {
             number(r["id"]): timestamp(r["submitted_at"])
             for r in app_reviews
-            if r["state"] == "COMMENTED"
+            if publication_identity(r) is not None
         },
         {
             number(r["id"]): timestamp(r["submitted_at"])
@@ -1369,10 +1369,8 @@ def excluded_command(result, expected, original, approval):
         and settled_publication(result)
         and result["check_run_id"] != approval.check_id
         and all(
-            value != approval.review_id
-            and value not in approval.publications
-            and value not in approval.change_requests
-            and value not in approval.approvals
+            # Even an unmarked comment cannot double as an unrelated effect.
+            value not in approval.identities
             for value in (result.get("approval_review_id"), result["github_effect_id"])
         )
     )

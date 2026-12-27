@@ -157,13 +157,16 @@ including redirects and the whole-job fallback. Cap the inspector at 512.
 On retry, reserve both event reads including transient attempts within
 the trusted request limit before allocating the verifier's share. On
 an ordinary human retry, carry forward the remaining allowance for
-event checks and both GitHub transports. The installed log downloader
+event checks, both GitHub transports and coordinator exchanges. Count
+the OIDC request and Worker request before dispatch and reserve a release
+when acquiring a writer lease. The installed log downloader
 uses a single API request and one credential-free storage request.
 Reject further redirects and failed responses without retrying. Installed
 metadata reads allow a single request with no redirect. Limit each
 metadata response to 16 MiB in the downloader and the receiving pipe.
 Require successful exit before JSON decoding. Compare the complete
 publication marker by digest during review rechecks without storing bodies.
+An unmarked comment cannot establish a rescan publication, even on the first read.
 Any exhausted allowance stops recovery. Stop if multiple
 native approvals share the latest timestamp. The signed command attests
 only to its own intent. It cannot supply the original job ID as proof.

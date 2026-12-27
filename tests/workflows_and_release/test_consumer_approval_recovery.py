@@ -542,7 +542,11 @@ class ConsumerApprovalTest(unittest.TestCase):
         )
         self.add_intent(self.rescan_outcome)
         self.approval_effect = dict(
-            self.approval, id=82, state="COMMENTED", submitted_at="2026-12-15T00:03:30Z"
+            self.approval,
+            id=82,
+            state="COMMENTED",
+            submitted_at="2026-12-15T00:03:30Z",
+            body=effect_tag("rescan", "a" * 64),
         )
         self.later = self.approval_effect
         self.other_result = deepcopy(self.rescan_outcome)
@@ -2112,6 +2116,19 @@ class ConsumerApprovalTest(unittest.TestCase):
                     self.probe(verify=verify, inspect=not verify)
                 self.assertEqual(order, [82, 83, 82, 83])
 
+    def test_rescan_needs_its_publication_marker_from_the_first_read(self):
+        self.provider_failure()
+        for verify, body in product(
+            (False, True),
+            (None, "ordinary comment", effect_tag("rescan", "a" * 64) + " edited"),
+        ):
+            with (
+                self.subTest(verify=verify, body=body),
+                patch.dict(self.approval_effect, body=body),
+                self.assertRaisesRegex(policy.Ineligible, "publication receipt"),
+            ):
+                self.probe(verify=verify, inspect=not verify)
+
     def test_publication_recheck_binds_the_operation_and_payload_marker(self):
         self.provider_failure()
         self.other_publications = [
@@ -2409,12 +2426,21 @@ class ConsumerApprovalTest(unittest.TestCase):
             )
             self.assertEqual(command[-1], f"repos/{SLUG}")
             sink = io.BytesIO()
-            with patch.dict(os.environ, kwargs["env"], clear=True):
-                policy.download_metadata(command[-1], sink)
+            code = 0
+            try:
+                with patch.dict(os.environ, kwargs["env"], clear=True):
+                    policy.download_metadata(command[-1], sink)
+            except policy.Ineligible:
+                code = 1
+            if response.endswith(b"\r\n\r\n{}"):
+                # Valid JSON is still a partial response when the child rejects
+                # the declared length. The parent must check the exit code.
+                self.assertEqual(sink.getvalue(), b"{}")
+                self.assertEqual(code, 1)
             child = MagicMock()
             child.__enter__.return_value = child
             child.stdout = io.BytesIO(sink.getvalue())
-            child.wait.return_value = 0
+            child.wait.return_value = code
             return child
 
         for response, ok in (
@@ -2446,7 +2472,9 @@ class ConsumerApprovalTest(unittest.TestCase):
                 if ok:
                     self.assertEqual(requests.read("", repository=SLUG), {"id": 1})
                 else:
-                    with self.assertRaises(policy.Ineligible):
+                    with self.assertRaisesRegex(
+                        policy.Ineligible, "Metadata could not be read"
+                    ):
                         requests.read("", repository=SLUG)
                 with self.assertRaisesRegex(policy.Ineligible, "request limit"):
                     requests.read("", repository=SLUG)
@@ -2937,6 +2965,15 @@ class ConsumerApprovalTest(unittest.TestCase):
         for record, changes in (
             (self.approval, {"state": "DISMISSED"}),
             (self.checks["check_runs"][0], {"id": 81}),
+            (self.approval_effect, {"body": None}),
+            (self.rescan_outcome["consumer_rescan_intent"], {"pr": 8}),
+            (
+                self.rescans,
+                {
+                    "total_count": 2,
+                    "workflow_runs": [self.rescan, dict(self.rescan, id=45)],
+                },
+            ),
         ):
             with (
                 self.subTest(changes=changes),
@@ -2951,6 +2988,7 @@ class ConsumerApprovalTest(unittest.TestCase):
                 ) as lease,
                 self.assertRaises(ReviewInputError) as caught,
             ):
+                self.save_rescan()
                 self.cli("pull_request", operation, attempt=2)
             self.assertEqual(
                 caught.exception.diagnostic, "v6_retry_approval_unverified"
@@ -3585,6 +3623,93 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.assertEqual(
             len(reads) + len(self.reads) + 2 * runner.EVENT_READ_ATTEMPTS, limit
         )
+
+    def test_retry_charges_coordinator_and_keeps_one_release_in_budget(self):
+        limit = 24
+        (self.t / ".reviewsensei.yml").write_text(
+            f"schema: 1\napi_request_limit: {limit}\n"
+        )
+        review = WorkflowOperation(HEAD, "review", lambda: None, base_sha=BASE)
+        calls = []
+        identity = dict(slot_key=SLOT, generation=1, lease_epoch=1)
+
+        def answer(request, **_):
+            endpoint = urlsplit(request.full_url).path.rsplit("/", 1)[-1]
+            calls.append(endpoint)
+            if endpoint == "identity":
+                return io.BytesIO(b'{"value":"synthetic"}')
+            if endpoint == "acquire":
+                data = dict(
+                    identity,
+                    state="ACTIVE",
+                    reservation_id="fixture",
+                    token="synthetic",
+                    token_expires_at_ms=10,
+                    app_id=4619866,
+                    installation_id=123,
+                    base_repo_id=RID,
+                    pull_request=7,
+                    head_sha=HEAD,
+                    coordinator_attestation_mac="a" * 64,
+                )
+            elif endpoint == "release":
+                data = dict(
+                    identity,
+                    state="IDLE",
+                    revocation_status="confirmed",
+                    token_cleared=True,
+                )
+            else:
+                self.assertEqual(endpoint, "user")
+                data = {}
+            return io.BytesIO(json.dumps(data).encode())
+
+        def exercise(config, *, coordinator, workflow_token_transport, **_):
+            config.workflow_operation.verify()
+            allowance = limit - len(self.reads) - 2 * runner.EVENT_READ_ATTEMPTS
+            self.assertGreater(allowance, available)
+            for _ in range(allowance - available):
+                workflow_token_transport.request("GET", "/user")
+            expected = ["user"] * (allowance - available)
+            if available == 4:
+                grant = coordinator.acquire(
+                    pull_request=7, head_sha=HEAD, capabilities=("review_publish",)
+                )
+                expected += ["identity", "acquire"]
+                with self.assertRaisesRegex(ReviewInputError, "request limit"):
+                    workflow_token_transport.request("GET", "/user")
+                coordinator.release(**identity, reservation_id=grant.reservation_id)
+                expected += ["identity", "release"]
+                with self.assertRaises(runner.V6CoordinatorError) as rejected:
+                    coordinator.status(pull_request=7)
+            else:
+                with self.assertRaises(runner.V6CoordinatorError) as rejected:
+                    coordinator.acquire(
+                        pull_request=7, head_sha=HEAD, capabilities=("review_publish",)
+                    )
+            self.assertEqual(rejected.exception.diagnostic, "v6_retry_request_limit")
+            self.assertEqual(calls, expected)
+            return runner.V6PilotRunOutcome(
+                status="hold", slot_key=SLOT, diagnostic=rejected.exception.diagnostic
+            )
+
+        for available in (1, 3, 4):
+            self.reads.clear()
+            calls.clear()
+            with (
+                self.subTest(available=available),
+                patch.dict(self.original, conclusion="success"),
+                patch.dict(
+                    os.environ,
+                    ACTIONS_ID_TOKEN_REQUEST_URL="https://fixture.invalid/identity",
+                    ACTIONS_ID_TOKEN_REQUEST_TOKEN="synthetic",
+                ),
+                patch.object(runner, "run_v6_pilot", side_effect=exercise),
+                patch("urllib.request.OpenerDirector.open", side_effect=answer),
+            ):
+                rc, outcome = self.cli("pull_request", review)
+                self.assertEqual(rc, 1)
+                self.assertEqual(outcome["diagnostic"], "v6_retry_request_limit")
 
     def test_retry_enforces_the_trusted_request_limit_before_new_effects(self):
         self.provider_failure()
