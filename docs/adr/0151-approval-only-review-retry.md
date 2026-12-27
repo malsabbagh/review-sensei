@@ -159,7 +159,8 @@ the trusted request limit before allocating the verifier's share. On
 an ordinary human retry, carry forward the remaining allowance for
 event checks, both GitHub transports and coordinator exchanges. Count
 the OIDC request and Worker request before dispatch and reserve a release
-when acquiring a writer lease. The installed log downloader
+when acquiring a writer lease. Local inspection requires the same
+bounded transport and stops without an environment credential. The log downloader
 uses a single API request and one credential-free storage request.
 Reject further redirects and failed responses without retrying. Installed
 metadata reads allow a single request with no redirect. Limit each
@@ -170,6 +171,8 @@ An unmarked comment cannot establish a rescan publication, even on the first rea
 Any exhausted allowance stops recovery. Stop if multiple
 native approvals share the latest timestamp. The signed command attests
 only to its own intent. It cannot supply the original job ID as proof.
+Only attempt one can prove publication. Check each later attempt against
+the same approval time and reject a competing or unverifiable writer.
 Exclude a verified empty attempt or a skipped zero-step caller. For an
 overlapping attempt with a reusable job, verify the signed workflow and
 its complete job layout before excluding skipped or nonoverlapping steps.

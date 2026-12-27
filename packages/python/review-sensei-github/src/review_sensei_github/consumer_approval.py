@@ -95,23 +95,20 @@ def actor(user):
 
 
 def gh_env():
-    # Do not pass any cloud provider, OIDC or other unrelated credential to gh.
-    env = {k: os.environ[k] for k in ("PATH", "HOME", "SYSTEMROOT") if k in os.environ}
+    # A CLI subprocess can follow redirects outside the shared request
+    # allowance. Use only the bounded downloader, including for inspection.
+    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT") if k in os.environ}
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    if token:
-        env["GH_TOKEN"] = token
-    env.update({"GH_HOST": "github.com", "GH_PROMPT_DISABLED": "1", "NO_COLOR": "1"})
+    if not token or not token.strip():
+        raise Ineligible("A bounded GitHub read requires GITHUB_TOKEN or GH_TOKEN.")
+    env["GH_TOKEN"] = token
     return env
 
 
 def api(path, *, repository=REPO, timeout=30):
     endpoint = f"repos/{repository}/{path}".rstrip("/")
     env = gh_env()
-    command = (
-        [sys.executable, "-I", "-B", __file__, "--metadata", endpoint]
-        if "GH_TOKEN" in env
-        else ["gh", "api", endpoint]
-    )
+    command = [sys.executable, "-I", "-B", __file__, "--metadata", endpoint]
 
     def read_metadata(stream):
         data = stream.read(MAX_METADATA_BYTES + 1)
@@ -284,7 +281,7 @@ def unique_pr_run(ctx, pr, head):
             "Unconfirmed skipped caller.",
         )
         jobs = read(f"actions/runs/{run_id}/attempts/1/jobs?per_page=100")
-        if not skipped_caller(first_attempt_jobs(run_id, head, jobs)):
+        if not skipped_caller(attempt_jobs(run_id, head, jobs, attempt=1)):
             require(run["conclusion"] != "skipped", "Unconfirmed skipped caller.")
             active.append(run)
     require(
@@ -318,7 +315,7 @@ def confirm_original_pr_run(ctx, target, run_id, *, attempt):
     return inventory
 
 
-def first_attempt_jobs(run_id, head, data):
+def attempt_jobs(run_id, head, data, *, attempt):
     """Check the complete job inventory before using even a skipped step."""
     jobs = data["jobs"]
     require(
@@ -329,11 +326,11 @@ def first_attempt_jobs(run_id, head, data):
             j["run_id"] == run_id
             and j["head_sha"] == head
             and type(j["run_attempt"]) is int
-            and j["run_attempt"] == 1
+            and j["run_attempt"] == attempt
             and j["status"] == "completed"
             for j in jobs
         ),
-        "Incomplete or mismatched first-attempt jobs.",
+        "Incomplete or mismatched attempt jobs.",
     )
     return jobs
 
@@ -351,7 +348,7 @@ def skipped_caller(jobs):
 def review_job(run_id, head, data, *, success=False):
     """Authenticate the exact first-attempt plan and review steps on either run."""
     conclusion = "success" if success else "failure"
-    jobs = first_attempt_jobs(run_id, head, data)
+    jobs = attempt_jobs(run_id, head, data, attempt=1)
     require(
         len(jobs) == 2
         and {(j["name"], j["conclusion"]) for j in jobs}
@@ -810,18 +807,7 @@ def read_log(repository, path, decode):
     """Bound the whole pipe read and child exit in Actions and local inspection."""
     env = gh_env()
     endpoint = f"repos/{repository}/{path}"
-    # Installed retries always supply the workflow token. Local, read-only
-    # inspection without an environment token retains the CLI's keyring.
-    command = (
-        [sys.executable, "-I", "-B", __file__, endpoint]
-        if "GH_TOKEN" in env
-        else [
-            "gh",
-            "api",
-            "--allow-escape-sequences",  # Raw log bytes: private pipe, never rendered.
-            endpoint,
-        ]
-    )
+    command = [sys.executable, "-I", "-B", __file__, endpoint]
     return _read_child(command, env, decode, LOG_TIMEOUT, "Job diagnostic")
 
 
@@ -1208,12 +1194,10 @@ def candidate_review_step(jobs, *, window, approved_at):
     return step
 
 
-def first_rescan_attempt(ctx, listed, base, approved_at, read):
-    """The workflow list describes the latest attempt, even for an old approval."""
-    attempt = listed.get("run_attempt")
-    require(type(attempt) is int and attempt > 0, "Unconfirmed rescan attempt.")
+def command_attempt(ctx, listed, base, approved_at, read, attempt):
+    """Use each attempt's own interval, never the latest to time a prior attempt."""
     run_id = number(listed["id"])
-    run = read(f"actions/runs/{run_id}/attempts/1")
+    run = read(f"actions/runs/{run_id}/attempts/{attempt}")
     require(
         run["id"] == run_id
         and run["event"] == listed["event"]
@@ -1224,22 +1208,30 @@ def first_rescan_attempt(ctx, listed, base, approved_at, read):
         and run["head_branch"] == ctx.default_branch
         and run["head_sha"] == base
         and type(run["run_attempt"]) is int
-        and run["run_attempt"] == 1
-        and (attempt > 1 or run["conclusion"] == listed["conclusion"]),
+        and run["run_attempt"] == attempt
+        and (
+            attempt != listed["run_attempt"]
+            or (
+                run["conclusion"] == listed["conclusion"]
+                and run["status"] == listed["status"]
+                and run["updated_at"] == listed["updated_at"]
+                and run.get("run_started_at") == listed.get("run_started_at")
+            )
+        ),
         "Rescan workflow or revision changed.",
     )
-    # A queued command can start after the approval. Use attempt one's
-    # own timestamp, never the start time of a later retry in the listing.
-    if run["status"] == "in_progress" and run["conclusion"] is None:
+    # Later attempts share the first attempt's creation timestamp. Require
+    # their own start time before excluding a possible second writer.
+    if attempt > 1 or (run["status"] == "in_progress" and run["conclusion"] is None):
         start = run.get("run_started_at")
-        require(isinstance(start, str), "Missing first-attempt start.")
+        require(isinstance(start, str), "Missing command attempt start.")
         try:
             started = timestamp(start)
         except ValueError:
-            raise Ineligible("Invalid first-attempt start.") from None
+            raise Ineligible("Invalid command attempt start.") from None
         require(
             timestamp(run["created_at"]) <= started <= timestamp(run["updated_at"]),
-            "Inconsistent first-attempt timing.",
+            "Inconsistent command attempt timing.",
         )
         if started > approved_at:
             return None
@@ -1489,6 +1481,7 @@ def command_listing(ctx, base, approved_at, read):
                     event,
                     run["created_at"],
                     run["updated_at"],
+                    run.get("run_started_at"),
                     run["status"],
                     run.get("conclusion"),
                     run.get("run_attempt"),
@@ -1504,8 +1497,39 @@ def command_listing(ctx, base, approved_at, read):
     return commands, inventory
 
 
+def overlapping_command(ctx, target, candidate, approved_at, read, attempt):
+    _, head, base = target
+    run = command_attempt(ctx, candidate, base, approved_at, read, attempt)
+    if run is None:
+        return None
+    start = timestamp(run["created_at"] if attempt == 1 else run["run_started_at"])
+    updated = timestamp(run["updated_at"])
+    require(start <= updated, "Invalid command attempt interval.")
+    if updated < approved_at:
+        return None
+    run_id = number(candidate["id"])
+    jobs = read(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
+    inventory = attempt_jobs(run_id, base, jobs, attempt=attempt)
+    # Cleanup can overlap approval. Authenticate the workflow before relying
+    # on the name and execution interval of its review step.
+    if not inventory or skipped_caller(inventory):
+        return None
+    confirm_workflow(run, head, base, ctx=ctx, read=read)
+    step = candidate_review_step(
+        inventory, window=(start, updated), approved_at=approved_at
+    )
+    if step is None:
+        return None
+    require(attempt == 1, "A later command attempt overlaps approval.")
+    require(
+        run["conclusion"] == "success",
+        "An unsuccessful command could have published during approval.",
+    )
+    return run, review_job(run_id, base, jobs, success=True), step
+
+
 def completed_approval_command(ctx, target, job, original, approval):
-    """Check every plausible first attempt for one matching publication."""
+    """Only attempt one can supply a receipt. Every attempt can compete."""
     _, head, base = target
     accounting_only = deferred(original)
     failed_at = failed_review_time(job)
@@ -1521,40 +1545,18 @@ def completed_approval_command(ctx, target, job, original, approval):
             candidate["status"] == "completed" and updated < approved_at
         ):
             continue
-        run = first_rescan_attempt(ctx, candidate, base, approved_at, read)
-        if run is None:
-            continue
-        updated = timestamp(run["updated_at"])
-        require(created <= updated, "Invalid first-attempt interval.")
-        if updated < approved_at:
-            continue
-        # Workflow cleanup can overlap another run's approval. Narrow the
-        # candidates by the actual review step before reading any rescan log.
-        candidate_id = number(candidate["id"])
-        jobs = read(f"actions/runs/{candidate_id}/attempts/1/jobs?per_page=100")
-        inventory = first_attempt_jobs(candidate_id, base, jobs)
-        # An empty attempt or one zero-step caller never ran a reusable
-        # workflow. For every other layout, authenticate the immutable tag
-        # and caller before using any job name or interval to exclude it.
-        if not inventory or skipped_caller(inventory):
-            continue
-        confirm_workflow(run, head, base, ctx=ctx, read=read)
-        step = candidate_review_step(
-            inventory,
-            window=(created, updated),
-            approved_at=approved_at,
-        )
-        if step is None:
-            continue
-        require(
-            run["conclusion"] == "success",
-            "An unsuccessful command could have published during approval.",
-        )
-        review = review_job(candidate_id, base, jobs, success=True)
-        candidates.append((run, review, step))
-        require(
-            len(candidates) <= MAX_RESCAN_RECEIPTS, "Too many overlapping rescan jobs."
-        )
+        latest = candidate.get("run_attempt")
+        require(type(latest) is int and latest > 0, "Unconfirmed rescan attempt.")
+        for attempt in range(1, latest + 1):
+            match = overlapping_command(
+                ctx, target, candidate, approved_at, read, attempt
+            )
+            if match is not None:
+                candidates.append(match)
+                require(
+                    len(candidates) <= MAX_RESCAN_RECEIPTS,
+                    "Too many overlapping rescan jobs.",
+                )
 
     # The command cannot attest to its original job. Finish that independent
     # lookup under the discovery deadline, before the per-archive deadlines.

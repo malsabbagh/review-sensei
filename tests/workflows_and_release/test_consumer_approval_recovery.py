@@ -39,6 +39,7 @@ from .test_approval_retry import (
 )
 
 SLUG, RID, WORKFLOW = "example/consumer", 109, 37
+WORKFLOW_FIXTURE = "fixture-only"
 USER = {"login": "maintainer", "type": "User", "id": 87}
 TIME = "2026-12-15T00:00:00Z"
 SLOT = f"v6-pr:github.com:4619866:123:{RID}:7"
@@ -194,7 +195,9 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.review = "pulls/7/reviews?per_page=100"
         self.later = None
         self.other_publications = []
+        self.command_retries = {}
         self.env = {
+            "GITHUB_TOKEN": WORKFLOW_FIXTURE,
             "GITHUB_REPOSITORY": SLUG,
             "GITHUB_REPOSITORY_ID": str(RID),
             "PR_NUMBER": "7",
@@ -327,6 +330,8 @@ class ConsumerApprovalTest(unittest.TestCase):
             return self.rescan_jobs
         if path == "actions/runs/45/attempts/1/jobs?per_page=100":
             return self.other_jobs
+        if path in self.command_retries:
+            return deepcopy(self.command_retries[path])
         if path == "actions/runs/41/attempts/1":
             return self.rescan
         if path == "actions/runs/45/attempts/1":
@@ -676,10 +681,13 @@ class ConsumerApprovalTest(unittest.TestCase):
                 if job["run_id"] == 41:
                     # The original first-attempt record is immutable. Only the
                     # list of current runs reflects the retry of that same ID.
-                    self.runs = {
-                        "total_count": 1,
-                        "workflow_runs": [dict(self.original, **change)],
-                    }
+                    self.runs = dict(
+                        initial,
+                        workflow_runs=[
+                            dict(run, **change) if run["id"] == 21 else run
+                            for run in initial["workflow_runs"]
+                        ],
+                    )
                 return record
 
             with (
@@ -1865,11 +1873,14 @@ class ConsumerApprovalTest(unittest.TestCase):
 
     def test_successful_rerun_cannot_identify_the_approving_rescan(self):
         self.provider_failure()
-        other = dict(self.rescan, id=45, run_attempt=2)
+        other = dict(
+            self.rescan, id=45, run_attempt=2, run_started_at="2026-12-15T00:04:30Z"
+        )
+        self.command_retries["actions/runs/45/attempts/2"] = deepcopy(other)
         self.rescans = {"total_count": 2, "workflow_runs": [other, self.rescan]}
         # The query reports the last attempt's success. Its failed first
         # attempt cannot be the successful first-attempt publication.
-        self.other_first = dict(other, run_attempt=1, conclusion="failure")
+        self.other_first = dict(self.rescan, id=45, run_attempt=1, conclusion="failure")
         self.other_jobs["jobs"][1]["conclusion"] = "failure"
         self.other_jobs["jobs"][1]["steps"][6].update(
             conclusion="failure", completed_at="2026-12-15T00:03:59Z"
@@ -1893,7 +1904,15 @@ class ConsumerApprovalTest(unittest.TestCase):
             ("completed", "success"),
             ("in_progress", None),
         ):
-            rerun = dict(self.rescan, run_attempt=2, status=status, conclusion=latest)
+            rerun = dict(
+                self.rescan,
+                run_attempt=2,
+                status=status,
+                conclusion=latest,
+                run_started_at="2026-12-15T00:06:00Z",
+                updated_at="2026-12-15T00:07:00Z",
+            )
+            self.command_retries["actions/runs/41/attempts/2"] = deepcopy(rerun)
             self.rescans = {"total_count": 1, "workflow_runs": [rerun]}
             with self.subTest(latest=latest):
                 self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
@@ -1917,6 +1936,55 @@ class ConsumerApprovalTest(unittest.TestCase):
                 for verify in (False, True):
                     with self.assertRaises(policy.Ineligible):
                         self.probe(verify=verify)
+
+    def test_only_attempt_one_may_publish_at_the_approval_instant(self):
+        self.provider_failure()
+        # Another command finished before approval and was then retried twice.
+        # The workflow listing only shows attempt three, which started later.
+        earlier = "2026-12-15T00:03:00Z"
+        self.other_first = dict(self.rescan, id=45, updated_at=earlier)
+        latest = dict(
+            self.rescan,
+            id=45,
+            run_attempt=3,
+            run_started_at="2026-12-15T00:06:00Z",
+            updated_at="2026-12-15T00:07:00Z",
+        )
+        second = dict(self.rescan, id=45, run_attempt=2, run_started_at=earlier)
+        self.rescans = {"total_count": 2, "workflow_runs": [latest, self.rescan]}
+        jobs = deepcopy(self.other_jobs)
+        for job in jobs["jobs"]:
+            job.update(run_attempt=2, started_at=earlier)
+        step = jobs["jobs"][1]["steps"][6]
+        step.update(started_at=earlier)
+        self.command_retries.update(
+            {
+                "actions/runs/45/attempts/2": second,
+                "actions/runs/45/attempts/2/jobs?per_page=100": jobs,
+                "actions/runs/45/attempts/3": deepcopy(latest),
+            }
+        )
+        for verify in (False, True):
+            for change in (
+                {},
+                {"run_started_at": None},
+                {"run_attempt": 1},
+                {"head_sha": TAG},
+            ):
+                with (
+                    self.subTest(verify=verify, change=change),
+                    patch.dict(second, change),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=verify, inspect=not verify)
+            with patch.dict(step, completed_at="2026-12-15T00:03:59Z"):
+                # Only the cleanup overlaps. Do not charge an archive for it.
+                self.log.reset_mock()
+                self.probe(verify=verify, inspect=not verify)
+                self.assertEqual(
+                    [c.args[1]["run_id"] for c in self.log.call_args_list], [21, 41]
+                )
+                self.assertIn(("actions/runs/45/attempts/3", SLUG), self.reads)
 
     def test_matching_receipt_disambiguates_overlapping_pr_commands(self):
         self.provider_failure()
@@ -2484,8 +2552,19 @@ class ConsumerApprovalTest(unittest.TestCase):
                     sent[0][1].startswith(f"GET /repos/{SLUG} HTTP/1.1".encode())
                 )
 
+    def test_inspection_without_a_bounded_transport_stops_before_dispatch(self):
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(subprocess, "Popen") as child,
+        ):
+            with self.assertRaisesRegex(policy.Ineligible, "bounded"):
+                self.live_api("", repository=SLUG)
+            with self.assertRaisesRegex(policy.Ineligible, "bounded"):
+                self.read_outcome(SLUG, self.job)
+            child.assert_not_called()
+
     def test_metadata_pipe_is_bounded_before_decoding_in_both_modes(self):
-        for env in ({}, {"GITHUB_TOKEN": "fixture-only"}):
+        for env in ({"GH_TOKEN": WORKFLOW_FIXTURE}, {"GITHUB_TOKEN": WORKFLOW_FIXTURE}):
             child = MagicMock()
             child.__enter__.return_value = child
             child.stdout.read.side_effect = io.BytesIO(b'{"id":1}' + b" " * 50).read
@@ -2501,9 +2580,7 @@ class ConsumerApprovalTest(unittest.TestCase):
                 self.assertRaisesRegex(policy.Ineligible, "size limit"),
             ):
                 self.live_api("", repository=SLUG)
-            self.assertEqual(
-                start.call_args.args[0][0], sys.executable if env else "gh"
-            )
+            self.assertEqual(start.call_args.args[0][0], sys.executable)
             child.stdout.read.assert_called_once_with(9)
             child.kill.assert_called_once()
             child.wait.assert_called_once()
@@ -2585,7 +2662,9 @@ class ConsumerApprovalTest(unittest.TestCase):
                 [host for host, _ in sent],
                 ["api.github.com", "logs.blob.core.windows.net"],
             )
-            self.assertIn(b"Authorization: Bearer fixture-only", sent[0][1])
+            self.assertIn(
+                b"Authorization: Bearer " + WORKFLOW_FIXTURE.encode(), sent[0][1]
+            )
             self.assertNotIn(b"Authorization:", sent[1][1])
             self.assertTrue(
                 sent[1][1].startswith(b"GET /run/archive?fixture=only HTTP/1.1")
@@ -3553,7 +3632,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             GITHUB_EVENT_PATH=str(event_path),
             GITHUB_RUN_ID=str(run_id),
             GITHUB_RUN_ATTEMPT=str(attempt),
-            GITHUB_TOKEN="fixture-only",
+            GITHUB_TOKEN=WORKFLOW_FIXTURE,
             GITHUB_WORKFLOW_SHA=TAG,
         )
         with (

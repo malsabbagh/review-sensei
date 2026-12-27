@@ -742,8 +742,9 @@ holds before review.
   [difference between retrying a job and rerunning the workflow](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations#behavior-of-reusable-workflows-when-re-running-jobs).
   If the exact historical diagnostic is expired, unsupported or ambiguous,
   don't rerun to clear the job. A failed proof never falls through to a model.
-- Check an open PR from a trusted checkout, using a logged-in, read-capable
-  GitHub CLI, with `python3 -I scripts/ci/retry_approved_review.py inspect-consumer OWNER/REPO REPOSITORY_ID PR_NUMBER FULL_HEAD_SHA`.
+- Check an open PR from a trusted checkout with read access already supplied
+  through `GITHUB_TOKEN` or `GH_TOKEN`. Run
+  `python3 -I scripts/ci/retry_approved_review.py inspect-consumer OWNER/REPO REPOSITORY_ID PR_NUMBER FULL_HEAD_SHA`.
   This reads canonical workflow bytes as data, executes no PR files and makes
   no writes. It reads the original first-attempt archive and, for provider
   recovery, up to four overlapping command archives in memory, one at a time.
@@ -763,9 +764,9 @@ holds before review.
   and rejects all redirects. The downloader streams metadata and stops
   at 16 MiB per response. Both the installed retry and the local inspector
   bound the pipe before JSON decoding and require a successful child exit.
-  A local inspector using only the GitHub CLI
-  keyring counts each CLI query and reserves two requests for each log
-  download. It cannot observe the CLI's internal HTTP attempts.
+  A local inspector uses the same downloader. With only a CLI keyring
+  login it stops before making requests, since the CLI can follow extra
+  redirects outside the request allowance.
   One counter covers all recovery reads. It charges each metadata query
   and reserves two requests for each log endpoint and its redirect,
   including the optional whole-job log. The standalone inspector has a
@@ -779,7 +780,11 @@ holds before review.
   resets the allowance.
   Exhaustion stops verification before another request or a model call.
   Discovery filters by command event and accepts at most 100 runs across
-  issue comments and manual dispatches combined. After the archive reads,
+  issue comments and manual dispatches combined. Only the first attempt
+  can supply a publication receipt. Later attempts must each have enough
+  timing evidence to rule out a competing review step during approval.
+  An overlapping cleanup step alone does not block recovery.
+  After the archive reads,
   the verifier repeats both filtered listings at each closing check.
   A changed run, attempt, interval or outcome stops recovery. Each workflow search
   has a 60-second deadline including nested attempt and job reads.
