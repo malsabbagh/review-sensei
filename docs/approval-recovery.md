@@ -696,7 +696,7 @@ own Actions job is not replayed. A missing PR base holds before review.
   again. Any competing execution or incomplete listing stops approval
   recovery. An ordinary human retry of a different failure checks its own
   selected run first and retains its normal behavior.
-- When the first attempt's archive exceeds 16 MiB, only an authenticated
+- When the first attempt's archive or expanded review step exceeds 16 MiB, only an authenticated
   human retry can use the selected job's streamed log. Its sole failed
   review step must have a time window disjoint from every other executed
   step. The terminal diagnostic must identify a different failure bound to
@@ -800,13 +800,18 @@ own Actions job is not replayed. A missing PR base holds before review.
   A later App review with
   a v6 publication marker blocks recovery even if the check stayed green.
   Ordinary discussion does not count as a published verdict. A marked
-  review in the same second as the approval must match the rescan receipt
-  or a verified earlier generation. A deferred verdict lacks that receipt,
-  so a coincident marked review stops its retry. The same App check must pass before
+  review in the same second as the approval requires a matching publication
+  receipt or a verified earlier generation. For a deferred verdict, the
+  signed approving command can account for its own comment only when its
+  successful step binds both live review IDs, the original slot and check,
+  and a newer generation and lease epoch. An unaccounted comment blocks
+  recovery. A provider failure still requires the full rescan binding.
+  The same App check must pass before
   and after each review search and live PR read.
   Before that last request, the inspector checks that the selected live
   run still reports a failed first attempt. A completed command attempt
-  with a verified empty job list cannot have published an approval.
+  with a verified empty job list or only a validated planning job cannot
+  have published an approval.
   An incomplete list still blocks recovery. Inspection is a read-only snapshot.
   The retry verifies the evidence again when it runs.
   Each terminal diagnostic must fit in 16 KiB. Too many candidates or

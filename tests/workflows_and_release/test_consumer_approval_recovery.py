@@ -752,6 +752,34 @@ class ConsumerApprovalTest(unittest.TestCase):
                     with self.assertRaises(policy.Ineligible):
                         self.probe(verify=verify)
 
+    def test_confirmed_plan_only_command_cannot_publish_an_approval(self):
+        self.provider_failure()
+        other = dict(self.rescan, id=45, conclusion="cancelled")
+        self.rescans = {"total_count": 2, "workflow_runs": [other, self.rescan]}
+        plan = self.other_jobs["jobs"][0]
+        self.other_jobs = {"total_count": 1, "jobs": [plan]}
+        for verify in (False, True):
+            self.assertEqual(
+                self.probe(verify=verify), "approved" if verify else "eligible"
+            )
+            self.assertNotIn(45, [c.args[1]["run_id"] for c in self.log.call_args_list])
+            for obj, change in (
+                (self.other_jobs, {"total_count": 2}),
+                (plan, {"run_attempt": 2}),
+                (plan, {"head_sha": HEAD}),
+                (plan, {"status": "in_progress"}),
+                (plan, {"name": "unrecognized"}),
+                (plan, {"steps": [{}]}),
+                (plan, {"steps": [{"name": policy.REVIEW}]}),
+                (self.rescans, {"total_count": 1, "workflow_runs": [other]}),
+            ):
+                with (
+                    self.subTest(verify=verify, change=change),
+                    patch.dict(obj, change),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=verify)
+
     def test_cancelled_command_with_a_complete_empty_job_list_cannot_publish(self):
         self.provider_failure()
         other = dict(self.rescan, id=45, conclusion="cancelled")
@@ -994,6 +1022,62 @@ class ConsumerApprovalTest(unittest.TestCase):
                 self.assertEqual(len(listings), 4)
                 self.assertEqual(self.approval["state"], "APPROVED")
                 self.assertEqual(self.checks["check_runs"][0]["id"], 71)
+
+    def test_deferred_same_second_requires_the_approving_commands_exact_receipt(self):
+        self.provider_failure()
+        self.log_bytes = terminal(
+            dict(
+                self.history,
+                generation=1,
+                lease_epoch=1,
+                slot_key=SLOT,
+                check_run_id=71,
+                consumer_retry_binding=policy.attestation(RID, 7, HEAD, BASE, 21),
+            )
+        )
+        self.approval_effect.update(
+            submitted_at=self.approval["submitted_at"],
+            body=effect_tag("approval", "a" * 64),
+        )
+        receipt = self.rescan_outcome
+        del receipt["consumer_rescan_binding"]
+        scope = dict(policy.attestation(RID, 7, HEAD, BASE, 41), event="issue_comment")
+        receipt["consumer_command_scope"] = scope
+        for verify in (False, True):
+            self.save_rescan()
+            self.assertEqual(
+                self.probe(verify=verify), "approved" if verify else "eligible"
+            )
+            for obj, change in (
+                (scope, {"pr": 8}),
+                (scope, {"head": TAG}),
+                (scope, {"run_id": 45}),
+                (receipt, {"generation": 1}),
+                (receipt, {"lease_epoch": 1}),
+                (receipt, {"github_effect_id": 91}),
+                (receipt, {"approval_review_id": 92}),
+                (receipt, {"check_run_id": 72}),
+                (receipt, {"slot_key": "other"}),
+                (receipt, {"lease_released": False}),
+                (receipt, {"receipt_record_id": ""}),
+                (receipt, {"consumer_command_scope": None}),
+                (self.rescan, {"conclusion": "failure"}),
+            ):
+                with (
+                    self.subTest(verify=verify, change=change),
+                    patch.dict(obj, change),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.save_rescan()
+                    self.probe(verify=verify, inspect=not verify)
+            self.save_rescan()
+            with (
+                patch.object(
+                    self, "other_publications", [dict(self.approval_effect, id=97)]
+                ),
+                self.assertRaises(policy.Ineligible),
+            ):
+                self.probe(verify=verify, inspect=not verify)
 
     def test_deferred_verdict_cannot_order_coincident_marked_publications(self):
         comment = dict(self.approval, id=92, state="COMMENTED", body="Discussion")
@@ -2196,7 +2280,13 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.later["submitted_at"] = "2026-12-15T00:03:59Z"
         self.assertEqual(self.probe(verify=True), "approved")
 
+    def test_expanded_step_limit_also_preserves_only_a_bound_ordinary_retry(self):
+        self._large_log_human_retry(expanded=True)
+
     def test_large_archive_only_allows_a_bound_ordinary_human_retry(self):
+        self._large_log_human_retry(expanded=False)
+
+    def _large_log_human_retry(self, *, expanded):
         archive_path = f"repos/{SLUG}/actions/runs/21/attempts/1/logs"
         job_path = f"repos/{SLUG}/actions/jobs/32/logs"
         earlier = "2026-12-14T23:59:59Z"
@@ -2220,12 +2310,21 @@ class ConsumerApprovalTest(unittest.TestCase):
             child.wait.return_value = 0
             return child
 
-        archive = self.attempt_archive(terminal(ordinary), b"unrelated upload" * 2048)
         limit = len(self.attempt_archive(terminal(ordinary)))
-        self.assertGreater(len(archive), limit)
-        job_log = terminal(ordinary)
+        prefix = b"unrelated output\n" * 2048
+        if expanded:
+            job_log = prefix + terminal(ordinary)
+            archive = self.attempt_archive(job_log)
+            limit_name = "MAX_REVIEW_STEP"
+            self.assertLess(len(archive), policy.MAX_ATTEMPT_ARCHIVE)
+            self.assertGreater(len(job_log), limit)
+        else:
+            job_log = terminal(ordinary)
+            archive = self.attempt_archive(job_log, prefix)
+            limit_name = "MAX_ATTEMPT_ARCHIVE"
+            self.assertGreater(len(archive), limit)
         with (
-            patch.object(policy, "MAX_ATTEMPT_ARCHIVE", limit),
+            patch.object(policy, limit_name, limit),
             patch.object(policy, "read_job_outcome", self.read_outcome),
             patch.object(subprocess, "Popen", side_effect=download),
         ):
@@ -2512,6 +2611,33 @@ class ConsumerApprovalTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(ordinary["consumer_command_scope"], expected_scope)
             self.assertNotIn("consumer_rescan_binding", ordinary)
+        # Only a deferred verdict can account for the command's concurrent
+        # publication this way. A provider failure still needs a full rescan.
+        deferred = terminal(
+            dict(
+                self.history,
+                slot_key=SLOT,
+                generation=1,
+                lease_epoch=1,
+                check_run_id=71,
+                consumer_retry_binding=original["consumer_retry_binding"],
+            )
+        )
+        with (
+            patch.object(self, "rescan_log", self.rescan_bytes(ordinary)),
+            patch.dict(
+                self.approval_effect,
+                submitted_at=self.approval["submitted_at"],
+                body=effect_tag("rescan", "0" * 64),
+            ),
+        ):
+            for verify in (False, True):
+                with self.assertRaises(policy.Ineligible):
+                    self.probe(verify=verify)
+                with patch.object(self, "log_bytes", deferred):
+                    self.assertEqual(
+                        self.probe(verify=verify), "approved" if verify else "eligible"
+                    )
         for command, scoped in (
             (
                 replace(success, approval_review_id=None, check_conclusion="neutral"),

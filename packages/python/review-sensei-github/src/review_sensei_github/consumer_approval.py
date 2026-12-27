@@ -628,8 +628,8 @@ def job_lines(stream):
             yield chunk.rstrip(b"\r\n")
 
 
-class AttemptArchiveTooLarge(Ineligible):
-    """The complete run exceeds the in-memory bound for approval evidence."""
+class ApprovalLogTooLarge(Ineligible):
+    """The compressed archive or selected step exceeds its approval limit."""
 
 
 def read_job_outcome(repository, job):
@@ -701,7 +701,7 @@ def read_log(repository, path, decode):
 def review_step_outcome(data, job):
     """Read only GitHub's numbered review-step member. Never extract files."""
     if len(data) > MAX_ATTEMPT_ARCHIVE:
-        raise AttemptArchiveTooLarge("Attempt log archive exceeds the size limit.")
+        raise ApprovalLogTooLarge("Attempt log archive exceeds the size limit.")
     require(data, "Empty attempt log archive.")
     reviews = [step for step in job["steps"] if step["name"] == REVIEW]
     require(
@@ -728,9 +728,13 @@ def review_step_outcome(data, job):
                 and entries[0].orig_filename == name
                 and entries[0].compress_type
                 in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
-                and 0 < entries[0].file_size <= MAX_REVIEW_STEP,
-                "Missing, oversized or ambiguous review step log.",
+                and entries[0].file_size > 0,
+                "Missing or ambiguous review step log.",
             )
+            if entries[0].file_size > MAX_REVIEW_STEP:
+                raise ApprovalLogTooLarge(
+                    "Expanded review step exceeds the size limit."
+                )
             with archive.open(entries[0]) as stream:
                 return terminal_outcome(job_lines(stream), job, step_scoped=True)
     except (zipfile.BadZipFile, EOFError, RuntimeError, zlib.error) as exc:
@@ -989,6 +993,24 @@ def candidate_review_step(run_id, base, data, *, window, approved_at, failed_at)
     # A cancellation before scheduling can have exactly zero jobs.
     if not jobs or skipped_caller(jobs):
         return None
+    # A cancelled attempt can finish planning without ever scheduling
+    # the review job. first_attempt_jobs checked the entire inventory.
+    if len(jobs) == 1 and jobs[0]["name"] == "review / plan":
+        plan = jobs[0]
+        require(
+            plan["conclusion"]
+            in {"success", "failure", "cancelled", "skipped", "timed_out"}
+            and type(plan["steps"]) is list
+            and all(
+                type(step) is dict
+                and isinstance(step.get("name"), str)
+                and step["name"]
+                and step["name"] != REVIEW
+                for step in plan["steps"]
+            ),
+            "Invalid plan-only attempt.",
+        )
+        return None
     reviews = [job for job in jobs if job["name"] == "review / v6"]
     require(len(reviews) == 1, "Missing or ambiguous rescan job.")
     review = reviews[0]
@@ -1223,13 +1245,16 @@ def verify_prior_publications(prior, matched, approval):
         )
 
 
-def completed_rescan(ctx, target, job, original, approval):
-    """Require one bound rescan after checking every plausible first attempt.
+def completed_approval_command(ctx, target, job, original, approval):
+    """Check every plausible first attempt for one matching publication.
 
     Times narrow the list of jobs. Only the signed runner's bound record,
     the live App review and the original check ID can qualify the result.
     """
     _, head, base = target
+    # A deferred verdict already has its own original publication. A command
+    # receipt can explain a simultaneous comment, never a provider failure.
+    accounting_only = deferred(original)
     # review_job already authenticated one failed review step. Uploads and
     # cleanup can overlap the next review, but approval must postdate the job.
     failed = next(step for step in job["steps"] if step["name"] == REVIEW)
@@ -1329,15 +1354,24 @@ def completed_rescan(ctx, target, job, original, approval):
                 exact_binding(result.get("consumer_command_scope"), scope),
                 "Unconfirmed same-revision scope.",
             )
-            prior.append(
-                (result, prior_publication_time(result, step, original, approval))
+            if not accounting_only or "approval_review_id" not in result:
+                prior.append(
+                    (result, prior_publication_time(result, step, original, approval))
+                )
+                continue
+        else:
+            require(
+                exact_binding(result.get("consumer_rescan_binding"), expected),
+                "Rescan receipt does not match the failed job.",
             )
-            continue
-        require(
-            exact_binding(result.get("consumer_rescan_binding"), expected),
-            "Rescan receipt does not match the failed job.",
-        )
         verify_rescan_result(result, original, approval)
+        if accounting_only:
+            require(
+                result["github_effect_id"] in approval.coincident_effects
+                and result["github_effect_id"] != original["github_effect_id"]
+                and result["receipt_record_id"] != original["receipt_record_id"],
+                "No distinct receipt for the coincident publication.",
+            )
         require(
             timestamp(step["started_at"])
             <= approval.publications[result["github_effect_id"]]
@@ -1434,7 +1468,7 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
     expected = attestation(rid, pr, head, target[2], run_id)
     try:
         result = read_job_outcome(ctx.repository, job)
-    except AttemptArchiveTooLarge:
+    except ApprovalLogTooLarge:
         if not human:
             raise
         require_ordinary_failure(ctx.repository, job, expected)
@@ -1529,13 +1563,24 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
                     ctx, target, job, rescan.run_id, rescan.event
                 ),
             }
-        extra["rescan_run"] = completed_rescan(ctx, target, job, result, approval)
-    else:
-        # A deferred verdict has no rescan receipt to order these effects.
-        require(
-            not approval.coincident_effects,
-            "Ambiguous simultaneous App publication.",
+        extra["rescan_run"] = completed_approval_command(
+            ctx, target, job, result, approval
         )
+    elif approval.coincident_effects:
+        # Do not infer order from timestamps or let a command attest to
+        # its own completion. A later inspector can read the signed job.
+        require(
+            bound
+            and deferred(result)
+            and type(result.get("check_run_id")) is int
+            and result["check_run_id"] == approval.check_id
+            and re.fullmatch(
+                rf"v6-pr:github\.com:{APP_ID}:[1-9][0-9]*:{ctx.repository_id}:{pr}",
+                result.get("slot_key", ""),
+            ),
+            "Missing original binding for simultaneous App publication.",
+        )
+        completed_approval_command(ctx, target, job, result, approval)
     # Require two matching observations after archive reads. A competing
     # workflow can appear during review pagination, and checking skipped
     # jobs can overlap a newer verdict without dismissing an old approval.
