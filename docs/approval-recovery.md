@@ -702,9 +702,13 @@ own Actions job is not replayed. A missing PR base holds before review.
   rescan must have run a signed version supporting provider recovery. The
   rescan is a separate, potentially paid review. A command that succeeds
   only on a later attempt cannot supply the first-attempt rescan receipt.
-  An approval or green App check alone cannot qualify the retry. Wait for
-  the rescan to finish and run the inspector. Only an eligible
-  `rerun-failed-job` result permits
+  The command may queue before the failure, but its review step must
+  start afterward and cover the approval. The inspector checks up to 100
+  successful workflow runs at the exact base commit. It ignores proven
+  skips and nonoverlapping review steps. An incomplete listing or ambiguous
+  match stops recovery. An approval or green App check alone cannot qualify
+  the retry. Wait for the rescan to finish and run the inspector.
+  Only an eligible `rerun-failed-job` result permits
   **Re-run failed jobs** on the original PR run. Attempt two verifies both
   published reviews, the original App check and the settled rescan receipt
   before acquiring a lease. It reports the original job and rescan run with

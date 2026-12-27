@@ -9,7 +9,7 @@ import json
 import os
 import re
 import subprocess
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
 
@@ -201,19 +201,30 @@ def unique_pr_run(ctx, pr, head):
     return active[0]
 
 
-def review_job(run_id, head, data, *, success=False):
-    """Authenticate the exact first-attempt plan and review steps on either run."""
-    conclusion = "success" if success else "failure"
+def first_attempt_jobs(run_id, head, data):
+    """Check the complete job inventory before using even a skipped step."""
     jobs = data["jobs"]
     require(
-        data["total_count"] == len(jobs) == 2
+        data["total_count"] == len(jobs) <= 100
         and all(
             j["run_id"] == run_id
             and j["head_sha"] == head
+            and type(j["run_attempt"]) is int
             and j["run_attempt"] == 1
             and j["status"] == "completed"
             for j in jobs
-        )
+        ),
+        "Incomplete or mismatched first-attempt jobs.",
+    )
+    return jobs
+
+
+def review_job(run_id, head, data, *, success=False):
+    """Authenticate the exact first-attempt plan and review steps on either run."""
+    conclusion = "success" if success else "failure"
+    jobs = first_attempt_jobs(run_id, head, data)
+    require(
+        len(jobs) == 2
         and {(j["name"], j["conclusion"]) for j in jobs}
         == {("review / plan", "success"), ("review / v6", conclusion)},
         "Unexpected first-attempt review jobs.",
@@ -615,6 +626,23 @@ def verify_rescan_result(result, original, approval):
     )
 
 
+def candidate_review_step(run_id, base, data):
+    """Determine whether an authenticated attempt could have run the review."""
+    jobs = first_attempt_jobs(run_id, base, data)
+    reviews = [job for job in jobs if job["name"] == "review / v6"]
+    require(len(reviews) == 1, "Missing or ambiguous rescan job.")
+    review = reviews[0]
+    if review["conclusion"] == "skipped" and review["steps"] == []:
+        return None
+    steps = [step for step in review["steps"] if step["name"] == REVIEW]
+    require(len(steps) == 1, "Missing or ambiguous rescan step.")
+    step = steps[0]
+    if step["conclusion"] == "skipped":
+        return None
+    require(step["conclusion"] == "success", "Unconfirmed rescan step outcome.")
+    return step
+
+
 def completed_rescan(ctx, target, job, original, approval):
     """Locate one completed base-branch run covering this exact App approval.
 
@@ -624,17 +652,15 @@ def completed_rescan(ctx, target, job, original, approval):
     _, head, base = target
     failed_at = timestamp(job["completed_at"])
     approved_at = approval.submitted_at
-    start, end = (
-        t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        for t in (failed_at, approved_at)
-    )
+    # One bounded page on the exact base. Creation may predate the failure
+    # while the command waits in the queue. Never assume a page is complete.
     data = api(
-        f"actions/workflows/{ctx.workflow_id}/runs?head_sha={base}&status=success"
-        f"&created={start}..{end}&per_page=100",
+        f"actions/workflows/{ctx.workflow_id}/runs?head_sha={base}&status=success&per_page=100",
         repository=ctx.repository,
     )
     require(
-        data["total_count"] == len(data["workflow_runs"]), "Incomplete rescan history."
+        data["total_count"] == len(data["workflow_runs"]) <= 100,
+        "Incomplete rescan history.",
     )
     matches = []
     for candidate in data["workflow_runs"]:
@@ -642,7 +668,8 @@ def completed_rescan(ctx, target, job, original, approval):
             continue
         created = timestamp(candidate["created_at"])
         updated = timestamp(candidate["updated_at"])
-        if not failed_at < created <= approved_at <= updated:
+        require(created <= updated, "Invalid rescan workflow interval.")
+        if not created <= approved_at <= updated:
             continue
         # The success filter describes the latest attempt. Only an original
         # first-attempt command can attest a new approval in this protocol.
@@ -657,15 +684,19 @@ def completed_rescan(ctx, target, job, original, approval):
             f"actions/runs/{candidate_id}/attempts/1/jobs?per_page=100",
             repository=ctx.repository,
         )
-        review = review_job(candidate_id, base, jobs, success=True)
-        step = next(s for s in review["steps"] if s["name"] == REVIEW)
+        step = candidate_review_step(candidate_id, base, jobs)
+        if step is None:
+            continue
         started = timestamp(step["started_at"])
         completed = timestamp(step["completed_at"])
         require(
             created <= started <= completed <= updated, "Invalid rescan step interval."
         )
-        if started <= approved_at <= completed:
-            matches.append((candidate, review, step))
+        if not started <= approved_at <= completed:
+            continue
+        require(failed_at < started, "Rescan review did not start after the failure.")
+        review = review_job(candidate_id, base, jobs, success=True)
+        matches.append((candidate, review, step))
     require(len(matches) == 1, "No unique successful rescan for this approval.")
     listed, rescan, step = matches[0]
     run_id = number(listed["id"])

@@ -455,6 +455,58 @@ class ConsumerApprovalTest(unittest.TestCase):
             ):
                 self.probe(verify=verify)
 
+    def test_skipped_or_finished_command_does_not_need_a_rescan_contract(self):
+        self.provider_failure()
+        self.rescans = {
+            "total_count": 2,
+            "workflow_runs": [dict(self.rescan, id=45), self.rescan],
+        }
+        other = self.other_jobs["jobs"][1]
+        other["labels"] = ["unsupported-runner"]
+        step = other["steps"][6]
+        for changes in (
+            {"conclusion": "skipped", "started_at": None, "completed_at": None},
+            {"completed_at": "2026-12-15T00:03:59Z"},
+            {"started_at": "2026-12-15T00:04:01Z"},
+        ):
+            with self.subTest(changes=changes), patch.dict(step, changes):
+                self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
+                self.assertEqual(self.probe(verify=True), "approved")
+        with patch.dict(other, conclusion="skipped", steps=[]):
+            self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
+            self.assertEqual(self.probe(verify=True), "approved")
+        self.assertTrue(all(c.args[1]["run_id"] != 45 for c in self.log.call_args_list))
+        for obj, changes in (
+            (other, {"steps": []}),
+            (other, {"steps": [step, step]}),
+            (other, {"labels": ["unsupported-runner"]}),
+            (self.other_jobs, {"total_count": 3}),
+            (other, {"head_sha": TAG}),
+            (other, {"run_attempt": True}),
+            (step, {"started_at": "2026-12-15T00:05:30Z"}),
+        ):
+            with self.subTest(changes=changes), patch.dict(obj, changes):
+                for verify in (False, True):
+                    with self.assertRaises(policy.Ineligible):
+                        self.probe(verify=verify)
+
+    def test_queued_rescan_is_ordered_by_review_start_and_not_creation(self):
+        self.provider_failure()
+        self.rescan["created_at"] = "2026-12-14T23:59:00Z"
+        self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
+        self.assertEqual(self.probe(verify=True), "approved")
+        listings = [p for p, _ in self.reads if f"runs?head_sha={BASE}" in p]
+        self.assertEqual(len(listings), 2)
+        for path in listings:
+            self.assertNotIn("created=2026-12-15T00:00:00Z", path)
+            self.assertIn("per_page=100", path)
+        step = self.rescan_jobs["jobs"][1]["steps"][6]
+        for start in (self.rescan["created_at"], TIME):
+            with self.subTest(start=start), patch.dict(step, started_at=start):
+                for verify in (False, True):
+                    with self.assertRaises(policy.Ineligible):
+                        self.probe(verify=verify)
+
     def test_successful_rerun_cannot_identify_the_approving_rescan(self):
         self.provider_failure()
         other = dict(self.rescan, id=45, run_attempt=2)
@@ -529,7 +581,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             (self.rescan, {"head_sha": HEAD}),
             (self.rescan, {"event": "pull_request"}),
             (self.rescan, {"run_attempt": 2}),
-            (self.rescan, {"created_at": TIME}),
+            (self.rescan, {"created_at": "2026-12-15T00:02:00Z"}),
             (self.rescan_jobs["jobs"][1], {"conclusion": "failure"}),
             (self.rescan_jobs["jobs"][1], {"labels": ["self-hosted"]}),
             (self.rescan_jobs["jobs"][1]["steps"][6], {"conclusion": "skipped"}),

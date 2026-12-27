@@ -120,8 +120,10 @@ channel update. This adds no automatic restart or new permission.
 An explicitly chosen human retry authenticates its own run and first
 attempt before classification. Only approval recovery requires a unique
 PR run. A later successful rerun of a command cannot be the first-attempt
-rescan. Match the review step to the approval time and reject ambiguous
-matches or incomplete evidence. Offline qualification follows one failed
+rescan. A queued command can predate a failure, so check when the review
+step started. Exclude proven skips and nonoverlapping steps before validating
+the full signed workflow. Require one match and a complete listing of at
+most 100 successes on the exact base. Offline qualification follows one failed
 provider call and one full rescan through the same coordinator and App
 check, then verifies the retry without a new lease or model call.
 
