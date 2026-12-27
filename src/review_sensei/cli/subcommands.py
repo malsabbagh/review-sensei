@@ -615,6 +615,7 @@ def _run_config_command(arguments: list[str]) -> int:
             customization_directories,
             load_configuration,
             render_configuration,
+            render_route_options,
             resolve_inference,
             retired_environment_remedies,
         )
@@ -717,8 +718,8 @@ def _run_config_command(arguments: list[str]) -> int:
             print(
                 f"discovery {json.dumps(name)}: {route.backend} / {route.model}{detail}"
             )
-            if route.reasoning_effort is not None:
-                print(f"  OpenAI reasoning_effort: {route.reasoning_effort}")
+            for line in render_route_options(route, explain=args.explain):
+                print(line)
         return 0
     except (OSError, ValueError, TypeError, ReviewSenseiError) as exc:
         _print_offline_error(exc)

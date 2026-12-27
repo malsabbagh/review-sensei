@@ -3321,6 +3321,37 @@ def _select_customization_directory(path: Path) -> Path | None:
     return path
 
 
+def render_route_options(resolved: ResolvedInference, *, explain: bool) -> list[str]:
+    """Show admitted reasoning and the sources of effective or discarded options."""
+    lines: list[str] = []
+    if resolved.reasoning is not None:
+        lines.append(
+            f"  reasoning: {resolved.reasoning}"
+            f"{_render_provenance(resolved, 'reasoning', explain)}"
+        )
+    if resolved.reasoning_effort is not None:
+        key = (
+            "provider_options"
+            if "provider_options" in resolved.provenance
+            else "reasoning"
+        )
+        lines.append(
+            f"  OpenAI reasoning_effort: {resolved.reasoning_effort}"
+            f"{_render_provenance(resolved, key, explain)}"
+        )
+    if resolved.capability_profile is not None:
+        lines.append(f"  capability profile: {resolved.capability_profile}")
+        lines.append(
+            f"  capability catalog sha256: {resolved.capability_catalog_digest}"
+        )
+    if explain and resolved.discarded_option_sources:
+        for discarded in resolved.discarded_option_sources:
+            lines.append(
+                f"  discarded options bound to a different route [{discarded.detail}]"
+            )
+    return lines
+
+
 def render_configuration(
     configuration: ProductConfiguration,
     resolved: ResolvedInference,
@@ -3362,31 +3393,7 @@ def render_configuration(
         lines.append(
             f"  {label}: {value}{_render_provenance(resolved, label, explain)}"
         )
-    if resolved.reasoning is not None:
-        lines.append(
-            f"  reasoning: {resolved.reasoning}"
-            f"{_render_provenance(resolved, 'reasoning', explain)}"
-        )
-    if resolved.reasoning_effort is not None:
-        key = (
-            "provider_options"
-            if "provider_options" in resolved.provenance
-            else "reasoning"
-        )
-        lines.append(
-            f"  OpenAI reasoning_effort: {resolved.reasoning_effort}"
-            f"{_render_provenance(resolved, key, explain)}"
-        )
-    if resolved.capability_profile is not None:
-        lines.append(f"  capability profile: {resolved.capability_profile}")
-        lines.append(
-            f"  capability catalog sha256: {resolved.capability_catalog_digest}"
-        )
-    if explain and resolved.discarded_option_sources:
-        for discarded in resolved.discarded_option_sources:
-            lines.append(
-                f"  discarded options bound to a different route [{discarded.detail}]"
-            )
+    lines.extend(render_route_options(resolved, explain=explain))
     if resolved.upstream_provider is not None:
         provenance = Provenance("packaged default", "documented routing policy")
         if configuration.advanced.routing.upstream_provider is not None:

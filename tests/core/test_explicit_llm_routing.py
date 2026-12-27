@@ -867,6 +867,16 @@ def test_cli_freezes_custom_discovery_reasoning_on_the_wire(
     monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_STYLE_MODEL", stage_model)
     if stage_reasoning:
         monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_STYLE_REASONING", stage_reasoning)
+    assert cli.main(["config", "show", "--explain", "--stages-dir", directory]) == 0
+    discovery = capsys.readouterr().out.split('discovery "Discovery":', 1)[1]
+    if effort is None:
+        assert "reasoning_effort:" not in discovery
+        assert "discarded options bound to a different route" in discovery
+        assert "SENSEI_REASONING" in discovery
+    else:
+        assert "SENSEI_REVIEW_PRIMARY_STYLE_REASONING" in discovery
+        assert "capability profile: openai.chat.text.v1" in discovery
+        assert "capability catalog sha256:" in discovery
     requests = []
 
     def opener(request, *, timeout, context):
@@ -1035,3 +1045,32 @@ def test_explicit_provider_scope_must_match_named_profile(
     for command in (["config", "validate"], ["--diff", "unused.patch"]):
         assert cli.main([*command, "--profile", profile, "--provider", backend]) == 2
         assert "llm_route_incompatible" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("provider", ["ollama", "local-ollama"])
+def test_named_stage_keeps_the_explicit_primary_adapter_scope(
+    provider, tmp_path, monkeypatch, capsys
+):
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    directory = _discovery_dir(tmp_path, "style")
+    monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_STYLE_MODEL", "qwen3.5:4b")
+    assert (
+        cli.main(
+            [
+                "config",
+                "show",
+                "--explain",
+                "--stages-dir",
+                directory,
+                "--profile",
+                "local-private",
+                "--provider",
+                provider,
+                "--model",
+                "qwen3.5:4b",
+            ]
+        )
+        == 0
+    )
+    assert 'discovery "Discovery": local-ollama / qwen3.5:4b' in capsys.readouterr().out

@@ -763,6 +763,14 @@ def _plan_primary_stage_routes(
     """Resolve registered stages once, before creating any adapters."""
     routes: dict[str, ResolvedInference] = {}
     primary_profile = get_provider_profile(run_profile) if run_profile else None
+    # Like primary, a named stage resolves an explicit adapter alias against
+    # the profile's scope. Do not inject a provider when none was specified.
+    if (
+        primary_profile
+        and explicit_provider
+        and primary_profile.accepts_provider(explicit_provider)
+    ):
+        explicit_provider = primary_profile.backend
     inherited = RouteLayer(
         RouteValue(backend, "primary", "admitted primary backend"),
         RouteValue(model, "primary", "admitted primary model") if model else None,
