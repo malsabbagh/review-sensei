@@ -759,7 +759,7 @@ own Actions job is not replayed. A missing PR base holds before review.
   Discovery filters by command event and accepts at most 100 runs across
   issue comments and manual dispatches combined. Each workflow search
   has a 60-second deadline including nested attempt and job reads.
-  Three live review searches and two rereads of the last page share a
+  Three live review searches and three rereads of the last page share a
   limit of 20 pages of 100 reviews.
   All searches and the final read of the selected approval by ID share
   a total of 60 seconds of API time.
@@ -798,19 +798,27 @@ own Actions job is not replayed. A missing PR base holds before review.
   out before another command can qualify.
   A failed, cancelled or timed-out command may already have published.
   Its job and review intervals must exclude it from the approval window.
+  A completed attempt with an empty job list or a single skipped caller
+  with no steps never started a reusable workflow. For any other attempt
+  that overlaps approval, the verifier authenticates the caller and its
+  recorded signed tag before using job names or times. It requires one
+  planning job and at most one review job. A plan cannot contain a
+  review step. An extra or unknown job stops recovery even when the
+  named review job was skipped or finished before approval.
   Approval must still postdate the entire failed job. After reading the
   archives, the inspector and retry each make two bounded checks of the
   workflow history followed by the full review history. Each must
   confirm the original run is unique and the same approval remains
   current. An older approval can remain visible after a newer verdict.
-  After pagination, the verifier checks the final review page twice.
-  Review IDs, states, commits, times, authors and publication markers
-  must match. Three workflow listings under one deadline surround these
-  two reads. They must agree with the authenticated inventory, including
-  run IDs, PR bindings and attempt states. The live PR and App check
-  must agree on both sides of the last page read. Finally, the verifier
-  checks the selected approval by ID for dismissal. These separate API
-  reads cannot lock GitHub against later changes. The retry independently
+  After pagination, the verifier compares three workflow listings with
+  the authenticated inventory, including run IDs, PR bindings and
+  attempt states. It checks the last review page between listings and
+  once more after the closing workflow, PR and App check reads. Review
+  IDs, states, commits, times, authors and publication markers must match.
+  A new verdict can leave the old approval in place. A dismissal of that
+  approval on an earlier page can leave the last page unchanged, so the
+  verifier also checks the selected review by ID at the end. These
+  separate API reads cannot lock GitHub against later changes. The retry independently
   verifies the evidence and the live approval and CI gates still apply.
   A later App review with
   a v6 publication marker blocks recovery even if the check stayed green.
@@ -824,14 +832,10 @@ own Actions job is not replayed. A missing PR base holds before review.
   thread reply does not create a marked PR review and cannot account
   for a simultaneous publication. A provider failure still requires
   the full rescan binding.
-  The same App check must pass before
-  and after each review search and live PR read.
-  Before that last request, the inspector checks that the selected live
-  run still reports a failed first attempt. A completed command attempt
-  with a verified empty job list or only a validated planning job cannot
-  have published an approval.
-  An incomplete list still blocks recovery. Inspection is a read-only snapshot.
-  The retry verifies the evidence again when it runs.
+  The same App check must pass before and after each full review search
+  and at the closing PR read. The inspector also checks that the selected
+  live run still reports a failed first attempt. An incomplete job list
+  blocks recovery.
   Each terminal diagnostic must fit in 16 KiB. Too many candidates or
   missing, oversized or ambiguous records stop recovery.
   No log content is saved, printed or sent to a provider.

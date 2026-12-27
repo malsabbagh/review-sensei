@@ -176,11 +176,11 @@ def discovery_reader(ctx):
     """Bound a whole workflow search, including nested attempt and job reads."""
     deadline = time.monotonic() + DISCOVERY_SECONDS
 
-    def read(path):
+    def read(path, *, repository=ctx.repository):
         remaining = deadline - time.monotonic()
         require(remaining > 0, "Workflow discovery timed out.")
         try:
-            result = api(path, repository=ctx.repository, timeout=min(30, remaining))
+            result = api(path, repository=repository, timeout=min(30, remaining))
         except subprocess.TimeoutExpired:
             raise Ineligible("Workflow discovery timed out.") from None
         require(time.monotonic() < deadline, "Workflow discovery timed out.")
@@ -572,10 +572,12 @@ def caller_variants(source, channel):
     return (standard, b"".join([*lines[: i + 2], HOSTED_SWITCH, *lines[i + 2 :]]))
 
 
-def confirm_workflow(run, head, base, *, ctx):
+def confirm_workflow(run, head, base, *, ctx, read=None):
     # Reject PR edits to the caller (including extra jobs/dependents). Never
     # run its contents. The immutable signed reference, not today's moving tag,
     # identifies the reusable workflow selected for this job.
+    if read is None:
+        read = api
     caller = (Path(__file__).with_name("fixtures") / "v6-caller.yml").read_bytes()
     refs = run["referenced_workflows"]
     require(len(refs) == 1, "Unexpected reusable workflow.")
@@ -592,7 +594,7 @@ def confirm_workflow(run, head, base, *, ctx):
     canonical = caller_variants(caller, channel)
     originals = []
     for revision in (head, base):
-        file = api(f"contents/{CALLER}?ref={revision}", repository=ctx.repository)
+        file = read(f"contents/{CALLER}?ref={revision}", repository=ctx.repository)
         actual = base64.b64decode(file["content"])
         originals.append(actual)
         # Setup may prepend this inert enrollment header, but only for this repository.
@@ -611,7 +613,7 @@ def confirm_workflow(run, head, base, *, ctx):
             "Caller is not the trusted review-only workflow.",
         )
     require(originals[0] == originals[1], "Caller changed in the pull request.")
-    tag = api("git/tags/" + refs[0]["sha"])
+    tag = read("git/tags/" + refs[0]["sha"], repository=REPO)
     require(
         tag["sha"] == refs[0]["sha"]
         and tag["tag"] == channel
@@ -1014,34 +1016,33 @@ def rescan_interval(record, window):
     return start, end
 
 
-def candidate_review_step(run_id, base, data, *, window, approved_at):
-    """Determine whether an authenticated attempt could have run the review."""
-    jobs = first_attempt_jobs(run_id, base, data)
-    # first_rescan_attempt has already authenticated a completed attempt.
-    # A cancellation before scheduling can have exactly zero jobs.
-    if not jobs or skipped_caller(jobs):
-        return None
-    # A cancelled attempt can finish planning without ever scheduling
-    # the review job. first_attempt_jobs checked the entire inventory.
-    if len(jobs) == 1 and jobs[0]["name"] == "review / plan":
-        plan = jobs[0]
-        require(
-            plan["conclusion"]
-            in {"success", "failure", "cancelled", "skipped", "timed_out"}
-            and type(plan["steps"]) is list
-            and all(
-                type(step) is dict
-                and isinstance(step.get("name"), str)
-                and step["name"]
-                and step["name"] != REVIEW
-                for step in plan["steps"]
-            ),
-            "Invalid plan-only attempt.",
-        )
-        return None
+def candidate_review_step(jobs, *, window, approved_at):
+    """Narrow an authenticated reusable workflow to its only possible writer."""
+    plans = [job for job in jobs if job["name"] == "review / plan"]
     reviews = [job for job in jobs if job["name"] == "review / v6"]
-    require(len(reviews) == 1, "Missing or ambiguous rescan job.")
+    require(
+        len(plans) == 1 and len(reviews) <= 1 and len(jobs) == 1 + len(reviews),
+        "Unknown or ambiguous rescan job layout.",
+    )
+    plan = plans[0]
+    require(
+        plan["conclusion"]
+        in {"success", "failure", "cancelled", "skipped", "timed_out"}
+        and type(plan["steps"]) is list
+        and all(
+            type(step) is dict
+            and isinstance(step.get("name"), str)
+            and step["name"]
+            and step["name"] != REVIEW
+            for step in plan["steps"]
+        ),
+        "Invalid rescan plan.",
+    )
+    # A cancellation can finish planning without scheduling a review.
+    if not reviews:
+        return None
     review = reviews[0]
+    require(number(plan["id"]) != number(review["id"]), "Duplicate rescan job.")
     if review["conclusion"] == "skipped" and review["steps"] == []:
         return None
     # Older jobs may use another step name. Only a job running at the
@@ -1343,10 +1344,15 @@ def completed_approval_command(ctx, target, job, original, approval):
         # candidates by the actual review step before reading any rescan log.
         candidate_id = number(candidate["id"])
         jobs = read(f"actions/runs/{candidate_id}/attempts/1/jobs?per_page=100")
+        inventory = first_attempt_jobs(candidate_id, base, jobs)
+        # An empty attempt or one zero-step caller never ran a reusable
+        # workflow. For every other layout, authenticate the immutable tag
+        # and caller before using any job name or interval to exclude it.
+        if not inventory or skipped_caller(inventory):
+            continue
+        confirm_workflow(run, head, base, ctx=ctx, read=read)
         step = candidate_review_step(
-            candidate_id,
-            base,
-            jobs,
+            inventory,
             window=(created, updated),
             approved_at=approved_at,
         )
@@ -1366,7 +1372,6 @@ def completed_approval_command(ctx, target, job, original, approval):
     prior = []
     for run, rescan, step in candidates:
         run_id = number(run["id"])
-        confirm_workflow(run, head, base, ctx=ctx)
         expected = rescan_binding(ctx, target, job, run_id, run["event"])
         result = read_job_outcome(ctx.repository, rescan)
         if excluded_command(result, expected, original, approval):
@@ -1648,14 +1653,16 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
             "Selected workflow changed during inspection.",
         )
         require_failed_first_attempt(selected)
-    # The final page is the observation point. Confirm the workflow
-    # inventory and live gates on both sides of it. These separate REST
-    # resources have no shared transaction. Reuse the deadline and never
-    # wait for a mismatch to become eligible.
+    # Bracket the closing workflow, PR and check observations with the
+    # same review page. These REST resources have no shared transaction.
+    # Stop on any change and never replenish the shared budgets.
     reads.confirm_tail(ctx.repository)
     _, final_runs = pr_run_listing(ctx, pr, head, closing_read)
     require(final_runs == inventory, "Original PR history changed.")
     confirm_live_target(target, ctx, approval.check_id, closing_read)
+    # A newer publication need not dismiss the old approval. Conversely,
+    # its dismissal on an earlier page need not change the last page.
+    reads.confirm_tail(ctx.repository)
     native = reads.read(ctx.repository, f"pulls/{pr}/reviews/{approved}")
     require(
         number(native["id"]) == approved

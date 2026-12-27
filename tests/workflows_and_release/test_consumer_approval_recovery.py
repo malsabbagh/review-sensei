@@ -12,6 +12,7 @@ import zipfile
 from contextlib import redirect_stdout
 from copy import deepcopy
 from dataclasses import replace
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
@@ -758,6 +759,45 @@ class ConsumerApprovalTest(unittest.TestCase):
                     with self.assertRaises(policy.Ineligible):
                         self.probe(verify=verify)
 
+    def test_excluding_an_inactive_job_requires_the_whole_signed_layout(self):
+        self.provider_failure()
+        other = deepcopy(dict(self.rescan, id=45))
+        self.rescans = {"total_count": 2, "workflow_runs": [other, self.rescan]}
+        plan, review = self.other_jobs["jobs"]
+        unknown = dict(review, id=65, name="another publisher")
+        for verify, changes in product(
+            (False, True),
+            (
+                {"conclusion": "skipped", "steps": []},
+                {"completed_at": "2026-12-15T00:03:59Z"},
+            ),
+        ):
+            with patch.dict(review, changes):
+                for jobs in (
+                    [plan, review, unknown],
+                    [unknown, review],
+                    [review],
+                    [plan, review, dict(plan, id=65)],
+                    [dict(plan, steps=[{"name": policy.REVIEW}]), review],
+                ):
+                    with (
+                        self.subTest(
+                            verify=verify,
+                            change=changes,
+                            names=[j["name"] for j in jobs],
+                        ),
+                        patch.dict(self.other_jobs, total_count=len(jobs), jobs=jobs),
+                        self.assertRaises(policy.Ineligible),
+                    ):
+                        self.probe(verify=verify, inspect=not verify)
+                with (
+                    self.subTest(verify=verify, change=changes, signed=False),
+                    patch.dict(other, referenced_workflows=[]),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=verify, inspect=not verify)
+        self.assertNotIn(45, [c.args[1]["run_id"] for c in self.log.call_args_list])
+
     def test_skipped_command_caller_with_no_steps_cannot_publish_an_approval(self):
         self.provider_failure()
         other = dict(self.rescan, id=45)
@@ -1047,7 +1087,7 @@ class ConsumerApprovalTest(unittest.TestCase):
 
     def test_new_approval_during_the_final_listing_cannot_reuse_an_old_receipt(self):
         self.provider_failure()
-        for verify, boundary in ((False, 4), (True, 4), (False, 5), (True, 5)):
+        for verify, boundary in product((False, True), (4, 5, 6)):
             for count in (0, 98):
                 listings = []
                 self.other_publications = [
@@ -1081,9 +1121,9 @@ class ConsumerApprovalTest(unittest.TestCase):
 
     def test_new_verdict_during_final_live_reads_invalidates_the_selected_receipt(self):
         self.provider_failure()
-        for verify in (False, True):
+        for verify, boundary in product((False, True), (5, 6)):
             paths = ["pulls/7", f"commits/{HEAD}/check-runs?"]
-            if not verify:
+            if not verify and boundary == 5:
                 paths.append("actions/runs/21")
             for at in paths:
                 for state in ("APPROVED", "COMMENTED"):
@@ -1094,7 +1134,7 @@ class ConsumerApprovalTest(unittest.TestCase):
                         response = self.read(path, **kwargs)
                         if "runs?event=pull_request" in path:
                             listings.append(path)
-                        if len(listings) == 5 and (
+                        if len(listings) == boundary and (
                             path == at or (at.endswith("?") and path.startswith(at))
                         ):
                             self.other_publications.append(
@@ -1109,7 +1149,9 @@ class ConsumerApprovalTest(unittest.TestCase):
                         return response
 
                     with (
-                        self.subTest(verify=verify, at=at, state=state),
+                        self.subTest(
+                            verify=verify, at=at, boundary=boundary, state=state
+                        ),
                         patch.object(policy, "api", supersede),
                         self.assertRaisesRegex(
                             policy.Ineligible, "Review history changed"
@@ -1122,7 +1164,7 @@ class ConsumerApprovalTest(unittest.TestCase):
                         self.checks["check_runs"][0]["conclusion"], "success"
                     )
 
-    def test_last_tail_cannot_hide_a_changed_pr_check_or_workflow(self):
+    def test_closing_live_checks_detect_changes_during_the_preceding_page(self):
         self.provider_failure()
         competitor = dict(self.original, id=99, status="in_progress", conclusion=None)
         for verify in (False, True):
@@ -1314,7 +1356,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.other_publications = [
             dict(self.approval_effect, id=1000 + i, commit_id=TAG) for i in range(99)
         ]
-        for verify, boundary in ((False, 4), (True, 4), (False, 5), (True, 5)):
+        for verify, boundary in product((False, True), (4, 5, 6)):
             tail_reads = []
 
             def dismiss_during_tail(path, **kwargs):
@@ -1332,7 +1374,7 @@ class ConsumerApprovalTest(unittest.TestCase):
                 self.assertRaises(policy.Ineligible),
             ):
                 self.probe(verify=verify, inspect=not verify)
-            self.assertEqual(len(tail_reads), 5)
+            self.assertEqual(len(tail_reads), 6)
             self.assertEqual(
                 self.reads[-1][0], f"pulls/7/reviews/{self.approval['id']}"
             )
@@ -1445,8 +1487,8 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.other_publications = [
             dict(self.approval_effect, id=1000 + i, commit_id=TAG) for i in range(100)
         ]
-        # Three two-page searches and two tail reads share this budget.
-        with patch.object(policy, "REVIEW_PAGE_LIMIT", 8):
+        # Three two-page searches and three tail reads share this budget.
+        with patch.object(policy, "REVIEW_PAGE_LIMIT", 9):
             self.assertEqual(self.probe(verify=True), "approved")
         # A later page can conflict with page one's apparent approval.
         with (
@@ -1467,7 +1509,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         # Page one contains the approval but is full. A census that cannot
         # fetch the final page cannot establish the current verdict.
         for verify in (False, True):
-            for limit in (3, 4, 5, 6, 7):
+            for limit in (3, 4, 5, 6, 7, 8):
                 with (
                     self.subTest(verify=verify, limit=limit),
                     patch.object(policy, "REVIEW_PAGE_LIMIT", limit),
@@ -3056,11 +3098,19 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.assertIs(first["lease_released"], False)
         self.assertEqual(calls, [21])
         self.assertFalse(h.pr.reviews)
-        records = [
-            record
-            for comment in h.pr.comments
-            for record in extract_v6_record_markers(comment["body"])
-        ]
+
+        def ledger_entries():
+            return [
+                (comment["id"], comment["body"], record)
+                for comment in h.pr.comments
+                for record in extract_v6_record_markers(comment["body"])
+                if isinstance(record, (BatchAttemptRecord, DurableHoldRecord))
+            ]
+
+        original_entries = ledger_entries()
+        records = [record for _, _, record in original_entries]
+        original_ids = {record.record_id for record in records}
+        self.assertTrue(original_ids)
         holds = [r.reason_code for r in records if isinstance(r, DurableHoldRecord)]
         checkpointed = diagnostic == "v6_batch_partial:provider_failed"
         self.assertEqual(holds, [] if checkpointed else [diagnostic])
@@ -3080,6 +3130,12 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.assertIs(self.rescan_outcome["lease_released"], True)
         self.assertEqual(self.rescan_outcome["coordinator_state"], "IDLE")
         self.assertEqual(calls, [21, 41])
+        # A successful rescan may append records. It must preserve every
+        # original charge and hold in its original comment, byte for byte.
+        self.assertCountEqual(
+            [entry for entry in ledger_entries() if entry[2].record_id in original_ids],
+            original_entries,
+        )
         self.assertEqual(self.rescan_outcome["check_run_id"], first["check_run_id"])
         self.assertEqual(
             [(c["id"], c["conclusion"]) for c in h.pr.check_runs],
