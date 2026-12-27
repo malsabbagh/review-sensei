@@ -36,7 +36,7 @@ jobs:
           python-version: "3.14"
       - name: Install the pinned workflow-data parser in the read-only job
         run: python -m pip install --disable-pip-version-check -r requirements/major-tag-validation.txt
-      - name: Verify full CI, installed entry points and unchanged public surface
+      - name: Verify full CI, installed entry points and compatible public surface
         id: admit
         env:
           GH_TOKEN: ${{ github.token }}
