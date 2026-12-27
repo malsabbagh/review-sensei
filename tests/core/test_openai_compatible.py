@@ -101,6 +101,19 @@ class ChatCompletionEvidenceTest(unittest.TestCase):
         [record] = logs.records
         return json.loads(record.getMessage().split("provider_diagnostic ", 1)[1])
 
+    def test_local_review_accepts_a_missing_role_but_not_a_contradictory_one(self):
+        for role in ({}, {"role": "assistant"}):
+            with self.subTest(role=role):
+                message = dict(role, content=self.clean)
+                result = self.dispatch({"choices": [{"message": message}]})
+                self.assertEqual(result.text, self.clean)
+                self.assertEqual(self.tracker.response_bytes_reserved, 0)
+        for role in ("user", "tool", "system", "", None, [], {"private-role": 1}):
+            with self.subTest(role=role):
+                message = {"role": role, "content": self.clean}
+                result = self.failure({"choices": [{"message": message}]})
+                self.assertEqual(result["category"], "invalid_envelope")
+
     def test_complete_empty_findings_and_explicit_truncation_have_opposite_results(
         self,
     ):

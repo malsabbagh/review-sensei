@@ -694,8 +694,34 @@ class SurfaceTests(unittest.TestCase):
     def test_provider_bindings_are_exclusive_to_the_review_environment(self):
         workflows = ROOT / ".github/workflows"
         source = (workflows / "review-sensei-v6.yml").read_text()
-        marker = "        env:\n"
-        review = source.index("      - name: Run ReviewSensei v6 review")
+        plan = source.index("\n  plan:\n")
+        runner = source.index("\n  v6:\n", plan)
+
+        def step_env(name, start, end):
+            heading = f"\n      - name: {name}\n"
+            self.assertEqual(source.count(heading, start, end), 1)
+            begin = source.index(heading, start, end) + len(heading)
+            # The event binding is the last step of the plan job.
+            stop = source.find("\n      - ", begin, end)
+            if stop == -1:
+                stop = end
+            marker = "        env:\n"
+            self.assertEqual(source.count(marker, begin, stop), 1)
+            return source.index(marker, begin, stop) + len(marker)
+
+        positions = {
+            "plan": step_env(
+                "Bind the event and choose the configured analysis runner", plan, runner
+            ),
+            "other step": step_env(
+                "Validate trusted v6 inputs and reject fork head execution",
+                runner,
+                len(source),
+            ),
+            "review alias": step_env("Run ReviewSensei v6 review", runner, len(source)),
+            "context": step_env("Resolve hosted runner label", plan, runner),
+        }
+        self.assertEqual(len(set(positions.values())), len(positions))
         for where, ref in (
             ("workflow", "${{ secrets.OPENAI_COMPATIBLE_API_KEY }}"),
             ("job", "${{ secrets.OPENAI_COMPATIBLE_API_KEY }}"),
@@ -710,10 +736,6 @@ class SurfaceTests(unittest.TestCase):
                 folder.mkdir(parents=True)
                 caller = "review-sensei-review.yml"
                 (folder / caller).write_bytes((workflows / caller).read_bytes())
-                start = {
-                    "review alias": review,
-                    "other step": source.index("  v6:\n"),
-                }.get(where, 0)
                 if where == "workflow":
                     pos = source.index("\njobs:\n") + 1
                     extra = f"env:\n  EXTRA: {ref}\n"
@@ -721,7 +743,7 @@ class SurfaceTests(unittest.TestCase):
                     pos = source.index("  v6:\n") + len("  v6:\n")
                     extra = f"    env:\n      EXTRA: {ref}\n"
                 else:
-                    pos = source.index(marker, start) + len(marker)
+                    pos = positions[where]
                     extra = f"          EXTRA: {ref}\n"
                 changed = source[:pos] + extra + source[pos:]
                 (folder / "review-sensei-v6.yml").write_text(changed)

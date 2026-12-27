@@ -211,10 +211,13 @@ class ChatEvidence:
         message = choice.get("message")
         # Only the local compatibility mode accepts missing completion metadata.
         strict = self.expected_model is not None
-        if strict and (
+        # Local gateways may omit the role, but an explicit role must
+        # identify the assistant in both modes.
+        require_assistant = strict or (isinstance(message, dict) and "role" in message)
+        if require_assistant and (
             not isinstance(message, dict) or message.get("role") != "assistant"
         ):
-            raise ProviderError("Hosted Chat requires an assistant message")
+            raise ProviderError("Chat completion requires an assistant message")
         if isinstance(message, dict):
             tools = message.get("tool_calls")
             function = message.get("function_call")
