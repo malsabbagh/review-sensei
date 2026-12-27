@@ -112,20 +112,25 @@ The read-only inspector and attempt two independently require a unique
 successful signed rescan on the trusted base, a newer settled generation
 and lease epoch for the same slot, a matching publication receipt, and
 the current designated App approval and successful original check. Bind
-the repository, PR, head, base, run and job IDs. Read only the two bounded
-terminal records. Reject missing evidence before any new lease, provider
-call or publication. Older provider failures stay ineligible even after a
-channel update. This adds no automatic restart or new permission.
+the repository, PR, head, base, run and job IDs. Read the original failure
+and up to four signed command jobs whose review steps could have produced
+that approval. Stream each log separately and retain only its bounded
+terminal record during verification. Reject missing evidence before any
+new lease, provider call or publication. Older provider failures stay
+ineligible even after a channel update. This adds no automatic restart
+or new permission.
 
 An explicitly chosen human retry authenticates its own run and first
 attempt before classification. Only approval recovery requires a unique
-PR run. A later successful rerun of a command cannot be the first-attempt
-rescan. A queued command can predate a failure, so check when the review
-step started. Exclude proven skips and nonoverlapping steps before validating
-the full signed workflow. Require one match and a complete listing of at
-most 100 successes on the exact base. Offline qualification follows one failed
-provider call and one full rescan through the same coordinator and App
-check, then verifies the retry without a new lease or model call.
+PR run. Read each candidate's first attempt independently of later reruns.
+A queued command can predate a failure, so check when the review step
+started. Exclude proven skips and nonoverlapping steps before validating
+the signed workflow. Require one matching receipt and a complete listing
+of at most 100 runs created by the approval time on the exact base. An
+overlapping job can be excluded only with a distinct, settled binding to
+another PR. Offline qualification follows one failed provider call and
+one full rescan through the same coordinator and App check, then verifies
+the retry without a new lease or model call.
 
 ### Historical deferred verdicts
 

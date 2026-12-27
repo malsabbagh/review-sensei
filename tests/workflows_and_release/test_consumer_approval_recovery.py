@@ -209,9 +209,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             patch.object(
                 policy,
                 "read_job_outcome",
-                side_effect=lambda repo, job: policy.terminal_outcome(
-                    self.log_bytes if job["run_id"] == 21 else self.rescan_log, job
-                ),
+                side_effect=self.recorded_outcome,
             )
         )
         self.enterContext(
@@ -239,6 +237,17 @@ class ConsumerApprovalTest(unittest.TestCase):
                 consumer_retry_binding=policy.attestation(RID, 7, HEAD, BASE, 21),
             )
         )
+
+    def recorded_outcome(self, repo, job):
+        self.assertEqual(repo, getattr(self, "log_repository", SLUG))
+        if job["run_id"] == 21:
+            raw = self.log_bytes
+        elif job["run_id"] == 41:
+            raw = self.rescan_log
+        else:
+            self.assertEqual(job["run_id"], 45)
+            raw = self.rescan_bytes(self.other_result, at="00:04:00")
+        return policy.terminal_outcome(raw, job)
 
     def probe(self, verify=False, inspect=False, *, attempt=2):
         evidence = policy.probe(
@@ -274,8 +283,12 @@ class ConsumerApprovalTest(unittest.TestCase):
             return self.rescan_jobs
         if path == "actions/runs/45/attempts/1/jobs?per_page=100":
             return self.other_jobs
-        if path == "actions/runs/41":
+        if path == "actions/runs/41/attempts/1":
             return self.rescan
+        if path == "actions/runs/45/attempts/1":
+            if hasattr(self, "other_first"):
+                return self.other_first
+            return next(r for r in self.rescans["workflow_runs"] if r["id"] == 45)
         return {
             "": {"id": RID, "full_name": SLUG, "default_branch": "master"},
             "actions/workflows/review-sensei-review.yml": {
@@ -417,6 +430,8 @@ class ConsumerApprovalTest(unittest.TestCase):
             self.approval, id=82, state="COMMENTED", submitted_at="2026-12-15T00:03:30Z"
         )
         self.later = self.approval_effect
+        self.other_result = deepcopy(self.rescan_outcome)
+        self.other_result["consumer_rescan_binding"]["run_id"] = 45
         self.save_rescan()
 
     def _configure_rescan_runs(self):
@@ -453,11 +468,13 @@ class ConsumerApprovalTest(unittest.TestCase):
             job.update(id=job["id"] + 10, run_id=45)
 
     def save_rescan(self):
-        self.rescan_log = b"\n".join(
-            ("2026-12-15T00:04:30.1234567Z " + line).encode()
-            for line in json.dumps(
-                self.rescan_outcome, sort_keys=True, indent=2
-            ).splitlines()
+        self.rescan_log = self.rescan_bytes(self.rescan_outcome)
+
+    @staticmethod
+    def rescan_bytes(result, at="00:04:30"):
+        return b"\n".join(
+            (f"2026-12-15T{at}.1234567Z " + line).encode()
+            for line in json.dumps(result, sort_keys=True, indent=2).splitlines()
         )
 
     def test_overlapping_cleanup_does_not_compete_with_the_approving_review(self):
@@ -651,9 +668,11 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.rescans = {"total_count": 2, "workflow_runs": [other, self.rescan]}
         # The query reports the last attempt's success. Its failed first
         # attempt cannot be the successful first-attempt publication.
+        self.other_first = dict(other, run_attempt=1, conclusion="failure")
         self.other_jobs["jobs"][1]["conclusion"] = "failure"
         self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
         self.assertEqual(self.probe(verify=True), "approved")
+        self.assertIn(("actions/runs/45/attempts/1", SLUG), self.reads)
         self.assertNotIn(
             ("actions/runs/45/attempts/1/jobs?per_page=100", SLUG), self.reads
         )
@@ -662,6 +681,95 @@ class ConsumerApprovalTest(unittest.TestCase):
                 for verify in (False, True):
                     with self.assertRaises(policy.Ineligible):
                         self.probe(verify=verify)
+
+    def test_successful_first_rescan_survives_later_attempts(self):
+        self.provider_failure()
+        for status, latest in (
+            ("completed", "failure"),
+            ("completed", "success"),
+            ("in_progress", None),
+        ):
+            rerun = dict(self.rescan, run_attempt=2, status=status, conclusion=latest)
+            self.rescans = {"total_count": 1, "workflow_runs": [rerun]}
+            with self.subTest(latest=latest):
+                self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
+                self.assertEqual(self.probe(verify=True), "approved")
+        queries = [
+            parse_qs(urlsplit(p).query)
+            for p, _ in self.reads
+            if f"runs?head_sha={BASE}" in p
+        ]
+        self.assertTrue(queries)
+        self.assertTrue(all("status" not in query for query in queries))
+        self.assertIn(("actions/runs/41/attempts/1", SLUG), self.reads)
+        self.assertNotIn(("actions/runs/41", SLUG), self.reads)
+        for changes in (
+            {"run_attempt": 2},
+            {"head_sha": TAG},
+            {"conclusion": "failure"},
+            {"status": "in_progress"},
+        ):
+            with self.subTest(changes=changes), patch.dict(self.rescan, changes):
+                for verify in (False, True):
+                    with self.assertRaises(policy.Ineligible):
+                        self.probe(verify=verify)
+
+    def test_matching_receipt_disambiguates_overlapping_pr_commands(self):
+        self.provider_failure()
+        other = dict(self.rescan, id=45)
+        self.rescans = {"total_count": 2, "workflow_runs": [other, self.rescan]}
+        ref = self.other_result["consumer_rescan_binding"]
+        ref.update(pr=8, head=TAG, original_run=27, original_job=36)
+        self.other_result.update(
+            slot_key=SLOT.removesuffix(":7") + ":8",
+            approval_review_id=93,
+            github_effect_id=92,
+            check_run_id=72,
+        )
+        for order in ([other, self.rescan], [self.rescan, other]):
+            with (
+                self.subTest(first=order[0]["id"]),
+                patch.dict(self.rescans, workflow_runs=order),
+            ):
+                self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
+                self.assertEqual(self.probe(verify=True), "approved")
+        for obj, changes in (
+            (ref, {"run_id": 41}),
+            (ref, {"pr": True}),
+            (ref, {"repository_id": RID + 1}),
+            (ref, {"base": TAG}),
+            (ref, {"attempt": 2}),
+            (ref, {"original_run": 21}),
+            (self.other_result, {"consumer_rescan_binding": None}),
+            (self.other_result, {"slot_key": SLOT}),
+            (self.other_result, {"approval_review_id": 83}),
+            (self.other_result, {"check_run_id": 71}),
+            (self.other_result, {"check_run_id": "72"}),
+            (self.other_result, {"github_effect_id": 82}),
+            (self.other_result, {"published_review_verdict": False}),
+            (self.other_result, {"diagnostic": "unconfirmed"}),
+            (self.other_result, {"receipt_record_id": ""}),
+            (self.other_result, {"lease_released": False}),
+            (other, {"head_branch": "different"}),
+        ):
+            with self.subTest(changes=changes), patch.dict(obj, changes):
+                for verify in (False, True):
+                    with self.assertRaises(policy.Ineligible):
+                        self.probe(verify=verify)
+
+    def test_overlap_limit_holds_before_reading_candidate_logs(self):
+        self.provider_failure()
+        self.rescans = {
+            "total_count": 2,
+            "workflow_runs": [self.rescan, dict(self.rescan, id=45)],
+        }
+        with patch.object(policy, "MAX_RESCAN_RECEIPTS", 1):
+            for verify in (False, True):
+                with self.assertRaisesRegex(policy.Ineligible, "Too many overlapping"):
+                    self.probe(verify=verify)
+        self.assertEqual(
+            [c.args[1]["run_id"] for c in self.log.call_args_list], [21, 21]
+        )
 
     def test_provider_failure_uses_only_fresh_completed_rescan_on_retry(self):
         self.provider_failure()
@@ -1316,6 +1424,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             if run["event"] == "pull_request":
                 run["pull_requests"] = [deepcopy(h.pull)]
         self.rescan["head_branch"] = h.repo_info["default_branch"]
+        self.log_repository = h.slug
         self.current["triggering_actor"] = h.actor
 
         def read(path, *, repository=REPO, pages=False):

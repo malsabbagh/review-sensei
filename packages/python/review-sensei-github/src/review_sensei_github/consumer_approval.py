@@ -425,6 +425,7 @@ def confirm_workflow(run, head, base, *, ctx):
 # Memory admission for the one terminal JSON document; this is *not* a size
 # ceiling on a job, its log, or its PR. Never retain unrelated private logs.
 OUTCOME_MEMORY = 16 * 1024
+MAX_RESCAN_RECEIPTS = 4
 CHUNK_BYTES = 64 * 1024
 STAMP = re.compile(rb"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{1,9}Z) (.*)")
 EXIT = b"##[error]Process completed with exit code 1."
@@ -628,33 +629,46 @@ def rescan_binding(ctx, target, job, run_id, event):
     )
 
 
-def verify_rescan_result(result, original, approval):
-    """A later, settled publication must supersede the same App check."""
-    effect = result.get("github_effect_id")
-    require(
+def settled_rescan(result):
+    """Only a complete publication can identify or exclude an overlapping job."""
+    return (
         result.get("protocol") == "v6"
         and result.get("status") == "completed"
         and "diagnostic" in result
         and result["diagnostic"] is None
         and result.get("coordinator_state") == "IDLE"
-        and result.get("slot_key") == original["slot_key"]
         and result.get("lease_released") is True
         and result.get("check_conclusion") == "success"
-        and type(result.get("check_run_id")) is int
-        and result["check_run_id"] == approval.check_id
         and type(result.get("published_review_verdict")) is int
         and result["published_review_verdict"] == 0
-        and type(result.get("approval_review_id")) is int
-        and result["approval_review_id"] == approval.review_id
         and isinstance(result.get("receipt_record_id"), str)
-        and result["receipt_record_id"].strip()
-        and type(effect) is int
+        and bool(result["receipt_record_id"].strip())
+        and all(
+            type(result.get(key)) is int and result[key] > 0
+            for key in (
+                "check_run_id",
+                "approval_review_id",
+                "github_effect_id",
+                "generation",
+                "lease_epoch",
+            )
+        )
+        and result["approval_review_id"] != result["github_effect_id"]
+    )
+
+
+def verify_rescan_result(result, original, approval):
+    """A later, settled publication must supersede the same App check."""
+    effect = result.get("github_effect_id")
+    require(
+        settled_rescan(result)
+        and result.get("slot_key") == original["slot_key"]
+        and result["check_run_id"] == approval.check_id
+        and result["approval_review_id"] == approval.review_id
         and effect in approval.publications
         and approval.publications[effect] <= approval.submitted_at
         and all(
-            type(result.get(key)) is int
-            and type(original.get(key)) is int
-            and result[key] > original[key] > 0
+            type(original.get(key)) is int and result[key] > original[key] > 0
             for key in ("generation", "lease_epoch")
         ),
         "Missing or stale full-rescan publication receipt.",
@@ -700,10 +714,75 @@ def candidate_review_step(run_id, base, data, *, window, approved_at, failed_at)
     return step
 
 
-def completed_rescan(ctx, target, job, original, approval):
-    """Locate one completed base-branch run covering this exact App approval.
+def first_rescan_attempt(ctx, listed, base):
+    """The workflow list describes the latest attempt, even for an old approval."""
+    attempt = listed.get("run_attempt")
+    require(type(attempt) is int and attempt > 0, "Unconfirmed rescan attempt.")
+    run_id = number(listed["id"])
+    run = api(f"actions/runs/{run_id}/attempts/1", repository=ctx.repository)
+    require(
+        run["id"] == run_id
+        and run["event"] == listed["event"]
+        and run["created_at"] == listed["created_at"]
+        and run["path"] == CALLER
+        and run["workflow_id"] == ctx.workflow_id
+        and run["repository"]["id"] == run["head_repository"]["id"] == ctx.repository_id
+        and run["head_branch"] == ctx.default_branch
+        and run["head_sha"] == base
+        and type(run["run_attempt"]) is int
+        and run["run_attempt"] == 1
+        and run["status"] == "completed"
+        and (attempt > 1 or run["conclusion"] == listed["conclusion"]),
+        "Rescan workflow or revision changed.",
+    )
+    if run["conclusion"] in (
+        "failure",
+        "skipped",
+        "cancelled",
+        "timed_out",
+        "neutral",
+        "stale",
+        "action_required",
+        "startup_failure",
+    ):
+        return None
+    require(run["conclusion"] == "success", "Unknown rescan outcome.")
+    return run
 
-    Times narrow the read to one job. Only the signed runner's bound record,
+
+def other_pr_rescan(result, expected, original, approval):
+    """Exclude only a signed terminal binding unambiguously for another PR."""
+    ref = result.get("consumer_rescan_binding")
+    if not isinstance(ref, dict) or ref.get("pr") == expected["pr"]:
+        return False
+    pr = number(ref.get("pr"))
+    other = dict(
+        expected,
+        pr=pr,
+        head=ref.get("head"),
+        original_run=number(ref.get("original_run")),
+        original_job=number(ref.get("original_job")),
+    )
+    return (
+        exact_binding(ref, other)
+        and isinstance(other["head"], str)
+        and re.fullmatch(r"[0-9a-f]{40}", other["head"])
+        and other["original_run"] not in (expected["original_run"], expected["run_id"])
+        and other["original_job"] != expected["original_job"]
+        and result.get("slot_key") == original["slot_key"].rsplit(":", 1)[0] + f":{pr}"
+        and settled_rescan(result)
+        and result["check_run_id"] != approval.check_id
+        and all(
+            value != approval.review_id and value not in approval.publications
+            for value in (result["approval_review_id"], result["github_effect_id"])
+        )
+    )
+
+
+def completed_rescan(ctx, target, job, original, approval):
+    """Require one bound rescan after checking every plausible first attempt.
+
+    Times narrow the list of jobs. Only the signed runner's bound record,
     the live App review and the original check ID can qualify the result.
     """
     _, head, base = target
@@ -713,7 +792,7 @@ def completed_rescan(ctx, target, job, original, approval):
     # after the approval. Exclude those later runs before bounding the page.
     cutoff = urlencode({"created": "<=" + approved_at.isoformat(timespec="seconds")})
     data = api(
-        f"actions/workflows/{ctx.workflow_id}/runs?head_sha={base}&status=success&per_page=100&{cutoff}",
+        f"actions/workflows/{ctx.workflow_id}/runs?head_sha={base}&per_page=100&{cutoff}",
         repository=ctx.repository,
     )
     require(
@@ -721,7 +800,7 @@ def completed_rescan(ctx, target, job, original, approval):
         and data["total_count"] == len(data["workflow_runs"]) <= 100,
         "Incomplete rescan history.",
     )
-    matches = []
+    candidates = []
     for candidate in data["workflow_runs"]:
         if candidate["event"] not in RESCAN_EVENTS:
             continue
@@ -730,11 +809,12 @@ def completed_rescan(ctx, target, job, original, approval):
         require(created <= updated, "Invalid rescan workflow interval.")
         if not created <= approved_at <= updated:
             continue
-        # The success filter describes the latest attempt. Only an original
-        # first-attempt command can attest a new approval in this protocol.
-        attempt = candidate.get("run_attempt")
-        require(type(attempt) is int and attempt > 0, "Unconfirmed rescan attempt.")
-        if attempt > 1:
+        run = first_rescan_attempt(ctx, candidate, base)
+        if run is None:
+            continue
+        updated = timestamp(run["updated_at"])
+        require(created <= updated, "Invalid first-attempt interval.")
+        if updated < approved_at:
             continue
         # Workflow cleanup can overlap another run's approval. Narrow the
         # candidates by the actual review step before reading any rescan log.
@@ -754,43 +834,34 @@ def completed_rescan(ctx, target, job, original, approval):
         if step is None:
             continue
         review = review_job(candidate_id, base, jobs, success=True)
-        matches.append((candidate, review, step))
+        candidates.append((run, review, step))
+        require(
+            len(candidates) <= MAX_RESCAN_RECEIPTS, "Too many overlapping rescan jobs."
+        )
+
+    matches = []
+    for run, rescan, step in candidates:
+        run_id = number(run["id"])
+        confirm_workflow(run, head, base, ctx=ctx)
+        expected = rescan_binding(ctx, target, job, run_id, run["event"])
+        result = read_job_outcome(ctx.repository, rescan)
+        if other_pr_rescan(result, expected, original, approval):
+            continue
+        require(
+            exact_binding(result.get("consumer_rescan_binding"), expected),
+            "Rescan receipt does not match the failed job.",
+        )
+        verify_rescan_result(result, original, approval)
+        require(
+            timestamp(step["started_at"])
+            <= approval.publications[result["github_effect_id"]]
+            <= approved_at
+            <= timestamp(step["completed_at"]),
+            "App publications fall outside the confirmed rescan step.",
+        )
+        matches.append(run_id)
     require(len(matches) == 1, "No unique successful rescan for this approval.")
-    listed, rescan, step = matches[0]
-    run_id = number(listed["id"])
-    run = api(f"actions/runs/{run_id}", repository=ctx.repository)
-    require(
-        run["id"] == run_id
-        and run["event"] == listed["event"]
-        and run["created_at"] == listed["created_at"]
-        and run["path"] == CALLER
-        and run["workflow_id"] == ctx.workflow_id
-        and run["repository"]["id"] == run["head_repository"]["id"] == ctx.repository_id
-        and run["head_branch"] == ctx.default_branch
-        and run["head_sha"] == base
-        and run["run_attempt"] == 1
-        and run["status"] == "completed"
-        and run["conclusion"] == "success",
-        "Rescan workflow or revision changed.",
-    )
-    confirm_workflow(run, head, base, ctx=ctx)
-    result = read_job_outcome(ctx.repository, rescan)
-    expected = rescan_binding(ctx, target, job, run_id, run["event"])
-    require(
-        exact_binding(result.get("consumer_rescan_binding"), expected),
-        "Rescan receipt does not match the failed job.",
-    )
-    verify_rescan_result(result, original, approval)
-    require(
-        timestamp(run["created_at"])
-        <= timestamp(step["started_at"])
-        <= approval.publications[result["github_effect_id"]]
-        <= approved_at
-        <= timestamp(step["completed_at"])
-        <= timestamp(run["updated_at"]),
-        "App publications fall outside the confirmed rescan step.",
-    )
-    return run_id
+    return matches[0]
 
 
 def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):

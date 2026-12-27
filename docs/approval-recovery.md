@@ -703,9 +703,10 @@ own Actions job is not replayed. A missing PR base holds before review.
   rescan must have run a signed version supporting provider recovery. The
   rescan is a separate, potentially paid review. A command that succeeds
   only on a later attempt cannot supply the first-attempt rescan receipt.
+  A later rerun does not invalidate an earlier successful first attempt.
   The command may queue before the failure, but its review step must
   start afterward and cover the approval. The inspector checks up to 100
-  successful workflow runs created by the approval time at the exact base
+  workflow runs created by the approval time at the exact base
   commit. Later runs cannot crowd out a valid rescan. It ignores proven
   skips and reviews whose job or step ran outside the approval time. An
   older step name is harmless only when the job timing rules it out.
@@ -734,8 +735,10 @@ own Actions job is not replayed. A missing PR base holds before review.
   GitHub CLI, with `python3 -I scripts/ci/retry_approved_review.py inspect-consumer OWNER/REPO REPOSITORY_ID PR_NUMBER FULL_HEAD_SHA`.
   This reads canonical workflow bytes as data, executes no PR files and makes
   no writes. It streams the failed job's log and, for provider recovery,
-  the matching successful rescan job's log. Each terminal diagnostic must
-  fit in 16 KiB. Missing, oversized or ambiguous records stop recovery.
+  up to four signed first-attempt jobs with overlapping review steps.
+  Every other candidate must have a settled binding to a different PR.
+  Each terminal diagnostic must fit in 16 KiB. Too many candidates or
+  missing, oversized or ambiguous records stop recovery.
   No log content is saved, printed or sent to a provider.
 - Fork PRs, changed caller bytes, a stale head or base, unrelated failures,
   and ambiguous runs, reviews or checks are ineligible. Keep normal CI and
