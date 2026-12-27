@@ -602,13 +602,17 @@ class OpenAICompatibleProvider:
             # not open the error body or log HTTP reason text or headers.
             evidence.status = http_status(exc.code)
             status = evidence.status or 0
-            # Even a first-party server can fail after generation. Preserve
-            # the historical retry policy only for local compatibility mode.
-            uncertain = 500 <= status < 600 and (
-                self._require_completion_metadata
-                or self.name == "openai"
-                or status in (502, 504)
-                or not supports_first_party_chat_endpoint(self.base_url)
+            # A hosted gateway's status alone cannot prove that it rejected
+            # the POST before forwarding it, even when it reports a 429.
+            gateway = not supports_first_party_chat_endpoint(self.base_url)
+            uncertain = (gateway and self._require_completion_metadata) or (
+                500 <= status < 600
+                and (
+                    self._require_completion_metadata
+                    or self.name == "openai"
+                    or status in (502, 504)
+                    or gateway
+                )
             )
             rejected = not opened and status >= 300 and not uncertain
             if uncertain:

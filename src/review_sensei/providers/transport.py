@@ -7,11 +7,12 @@ import math
 import re
 import socket
 import ssl
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import Future
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 from functools import partial
-from threading import TIMEOUT_MAX
+from threading import TIMEOUT_MAX, BoundedSemaphore, Thread
 from time import monotonic
 from typing import Any
 from urllib.error import URLError
@@ -208,6 +209,39 @@ def has_request_deadline(response: object) -> bool:
     )
 
 
+# getaddrinfo has no portable cancellation API. Bound even the lookups
+# whose callers have already stopped waiting. A resolver never owns a
+# socket, HTTP request or credential and cannot start a late connection.
+_DNS_SLOTS = BoundedSemaphore(4)
+_Addresses = Sequence[tuple[int, int, int, str, tuple[Any, ...]]]
+
+
+def _resolve_before(deadline: float, address: tuple[str, int]) -> _Addresses:
+    result: Future[_Addresses] = Future()
+    slots = _DNS_SLOTS
+
+    def lookup() -> None:
+        try:
+            _remaining(deadline)
+            result.set_result(socket.getaddrinfo(*address, 0, socket.SOCK_STREAM))
+        except BaseException as exc:
+            result.set_exception(exc)
+        finally:
+            slots.release()
+
+    worker = Thread(
+        target=Context().run, args=(lookup,), name="review-sensei-dns", daemon=True
+    )
+    if not slots.acquire(timeout=_remaining(deadline)):
+        raise TimeoutError("Provider resolution deadline expired")
+    try:
+        worker.start()
+    except RuntimeError:
+        slots.release()
+        raise ProviderError("Provider resolver unavailable") from None
+    return result.result(timeout=_remaining(deadline))
+
+
 def _connect_before(
     deadline: float,
     address: tuple[str, int],
@@ -215,8 +249,7 @@ def _connect_before(
     source: tuple[str, int] | None,
 ) -> socket.socket:
     """Charge resolution and every fallback address to the same request."""
-    _remaining(deadline)
-    addresses = socket.getaddrinfo(*address, 0, socket.SOCK_STREAM)
+    addresses = _resolve_before(deadline, address)
     _remaining(deadline)
     failure = OSError("Provider hostname resolved to no addresses")
     for family, kind, proto, _, target in addresses:

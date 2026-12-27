@@ -318,12 +318,19 @@ class ReserveTransportTests(unittest.TestCase):
                     self.assertGreater(usage.output_reserved, 0)
 
     def test_transient_rejection_costs_one_call_and_retry_uses_reserve(self):
-        for gateway in (False, True):
-            with self.subTest(gateway=gateway):
-                result, usage = self._run([429, 200], reserve=1, gateway=gateway)
-                self.assertEqual(result.status, "completed", result.diagnostic)
-                self.assertEqual(usage.transport_retries, 1)
-                self.assertEqual(usage.output_reserved, 0)
+        result, usage = self._run([429, 200], reserve=1)
+        self.assertEqual(result.status, "completed", result.diagnostic)
+        self.assertEqual(usage.transport_retries, 1)
+        self.assertEqual(usage.output_reserved, 0)
+
+    def test_custom_gateway_cannot_prove_pre_execution_rejection_by_status(self):
+        for status in (400, 408, 429):
+            with self.subTest(status=status):
+                result, usage = self._run([status], reserve=1, gateway=True)
+                self.assertEqual(result.status, "hold")
+                self.assertEqual(usage.metered_calls, 1)
+                self.assertGreater(usage.output_reserved, 0)
+                self.assertEqual(usage.transport_retries, 0)
 
     def test_hosted_5xx_never_retries_an_uncertain_generation(self):
         for gateway in (False, True):

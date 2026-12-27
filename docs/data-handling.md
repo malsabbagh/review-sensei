@@ -355,10 +355,11 @@ explicit trusted HTTPS endpoint. Chat failure warnings contain only a
 category, an optional HTTP status, recognized finish and error codes and
 bounded token counters. They exclude headers, URLs, prompts, model text,
 credential values and raw error bodies. The adapter leaves rejected HTTP
-bodies unread. HTTP 502 and 504, and any HTTP 5xx from a custom gateway,
-can follow an upstream submission. The Chat adapter retains the output
-reservation and does not retry these responses automatically. A provider's reported usage cannot release a
-reservation for uncertain output.
+bodies unread. Either hosted Chat endpoint can return HTTP 5xx after a
+submission. A custom gateway can also return an error such as HTTP 429
+after forwarding the request. ReviewSensei keeps the reservation for all
+hosted 5xx responses and all custom gateway errors, with no automatic
+retry. Reported usage cannot release a reservation for uncertain output.
 
 ## Google Gemini Developer API
 

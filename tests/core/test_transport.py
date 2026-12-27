@@ -3,6 +3,7 @@ import io
 import socket
 import ssl
 import sys
+import threading
 import unittest
 from contextlib import contextmanager
 from unittest.mock import patch
@@ -215,6 +216,65 @@ class ResponseConstructionTests(unittest.TestCase):
                         for i, name in enumerate(order[: order.index(exhausted) + 1])
                     ],
                 )
+
+    def test_blocked_lookup_cannot_outlive_the_callers_wait_or_connect_late(self):
+        handler, _ = self.handlers()[-1]
+        slots = threading.BoundedSemaphore(1)
+        release = threading.Event()
+        finished = threading.Event()
+        workers = []
+
+        def blocked(*args):
+            workers.append(threading.current_thread())
+            release.wait(3)
+            finished.set()
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 443))]
+
+        with (
+            patch("review_sensei.providers.transport._DNS_SLOTS", slots),
+            patch("socket.getaddrinfo", side_effect=blocked),
+            patch("socket.socket") as connect,
+        ):
+            try:
+                with self.assertRaises(URLError) as error, response_read_deadline(0.25):
+                    self.open(handler, "https")
+                self.assertIsInstance(error.exception.reason, TimeoutError)
+                self.assertEqual(len(workers), 1)
+                self.assertFalse(finished.is_set())
+                # Timing out the first caller must not abandon its slot and
+                # allow an unbounded number of background lookups.
+                with (
+                    self.assertRaises(URLError) as saturated,
+                    response_read_deadline(0.05),
+                ):
+                    self.open(handler, "https")
+                self.assertIsInstance(saturated.exception.reason, TimeoutError)
+                self.assertEqual(len(workers), 1)
+            finally:
+                release.set()
+                for worker in workers:
+                    if worker is not threading.current_thread():
+                        worker.join(3)
+                        self.assertFalse(worker.is_alive())
+            self.assertTrue(finished.is_set())
+            connect.assert_not_called()
+            self.assertTrue(slots.acquire(blocking=False))
+            slots.release()
+
+    def test_failed_resolver_launch_releases_capacity_without_a_connection(self):
+        slots = threading.BoundedSemaphore(1)
+        handler, _ = self.handlers()[-1]
+        with (
+            patch("review_sensei.providers.transport._DNS_SLOTS", slots),
+            patch.object(threading.Thread, "start", side_effect=RuntimeError),
+            patch("socket.socket") as connect,
+            self.assertRaisesRegex(ProviderError, "resolver unavailable"),
+            response_read_deadline(1),
+        ):
+            self.open(handler, "https")
+        connect.assert_not_called()
+        self.assertTrue(slots.acquire(blocking=False))
+        slots.release()
 
     def test_deadline_includes_resolution_fallback_and_proxy_connect(self):
         handler, _ = self.handlers()[-1]

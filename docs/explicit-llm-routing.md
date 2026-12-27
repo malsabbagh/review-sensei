@@ -171,9 +171,10 @@ callers under operator control. Managed migration and approval recovery that
 require canonical caller bytes cannot attest a customized caller.
 
 `host-plan` and the workflow reject other gateway credential names before
-checking key availability. If either hosted Chat endpoint returns HTTP 5xx,
-the request may already have reached the model. ReviewSensei retains the
-output reservation and does not retry that request automatically.
+checking key availability. A hosted Chat HTTP 5xx or any custom gateway
+HTTP error can follow a submission. ReviewSensei keeps the reservation
+and does not retry that request automatically. This includes a gateway
+429. A first-party 429 remains subject to normal retry limits.
 
 Both hosted Chat selectors require HTTP 200, a complete body, an explicit
 `assistant` message, `finish_reason: stop`, a model matching the requested identifier
@@ -190,10 +191,11 @@ the final empty line. Connection close alone cannot prove delivery.
 Hosted Chat uses the built-in HTTPS transport. It rejects custom openers,
 responses without the current request's deadline, header parsing defects
 and invalid JSON numbers such as `NaN`. Each connection attempt, proxy tunnel,
-TLS handshake, upload and read uses the remaining request budget. System
-name resolution can return late. Its elapsed time counts against the
-budget, and an expired lookup cannot start a connection. A slow or
-incomplete response retains its reservation and cannot approve a review.
+TLS handshake, upload and read uses the remaining request budget. The
+caller stops waiting for DNS at the same deadline. Up to four system
+lookups per process can remain in flight. Late results cannot start a
+connection. A slow or incomplete response retains its reservation and
+cannot approve a review.
 If an alias returns a different identifier, choose a supported model that
 the service echoes exactly. A missing or inconsistent
 receipt withholds approval even when the text contains a valid empty review.

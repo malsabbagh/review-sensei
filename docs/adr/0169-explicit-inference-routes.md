@@ -62,7 +62,8 @@ approvals on aliases that return a different model identifier.
 Hosted text reviews reject malformed refusal and tool-call fields even
 when the response would otherwise contain no findings. Local compatibility
 mode still permits omitted metadata. Retain uncertain output reservations
-on any HTTP 5xx from either hosted Chat endpoint after a possible submission.
+on any HTTP 5xx from either hosted Chat endpoint. A custom gateway HTTP
+error, including 429, cannot establish that no upstream call occurred.
 Emit only fixed categories, known protocol values and bounded counters.
 
 ## Scope
