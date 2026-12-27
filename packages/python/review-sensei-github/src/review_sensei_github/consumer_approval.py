@@ -35,6 +35,7 @@ PROVIDER_FAILURES = frozenset(
 RESCAN_EVENTS = frozenset({"issue_comment", "workflow_dispatch"})
 REVIEW_PAGE_LIMIT = 20
 REVIEW_READ_SECONDS = 60.0
+DISCOVERY_SECONDS = 60.0
 # This immutable runner emitted its serialized final outcome immediately before exit 1.
 # No other pre-marker format is admitted without independent qualification.
 LEGACY_DEFERRED_SOURCES = {
@@ -160,11 +161,28 @@ def run_binding(run, *, ctx):
     return target
 
 
+def discovery_reader(ctx):
+    """Bound a whole workflow search, including nested attempt and job reads."""
+    deadline = time.monotonic() + DISCOVERY_SECONDS
+
+    def read(path):
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, "Workflow discovery timed out.")
+        try:
+            result = api(path, repository=ctx.repository, timeout=min(30, remaining))
+        except subprocess.TimeoutExpired:
+            raise Ineligible("Workflow discovery timed out.") from None
+        require(time.monotonic() < deadline, "Workflow discovery timed out.")
+        return result
+
+    return read
+
+
 def unique_pr_run(ctx, pr, head):
     """Prove a skipped draft caller ran no steps, including on the retry."""
-    data = api(
+    read = discovery_reader(ctx)
+    data = read(
         f"actions/workflows/{ctx.workflow_id}/runs?event=pull_request&head_sha={head}&per_page=100",
-        repository=ctx.repository,
     )
     runs = data["workflow_runs"]
     require(data["total_count"] == len(runs), "Incomplete PR workflow history.")
@@ -190,10 +208,7 @@ def unique_pr_run(ctx, pr, head):
             and run["run_attempt"] == 1,
             "Unconfirmed skipped caller.",
         )
-        jobs = api(
-            f"actions/runs/{run_id}/attempts/1/jobs?per_page=100",
-            repository=ctx.repository,
-        )
+        jobs = read(f"actions/runs/{run_id}/attempts/1/jobs?per_page=100")
         if not skipped_caller(first_attempt_jobs(run_id, head, jobs)):
             require(run["conclusion"] != "skipped", "Unconfirmed skipped caller.")
             active.append(run)
@@ -342,8 +357,8 @@ class ReviewReads:
             page += 1
 
 
-def current_approval(target, job, *, ctx, reads):
-    pr, head, _ = target
+def current_check(target, ctx):
+    _, head, _ = target
     checks = api(
         f"commits/{head}/check-runs?app_id={APP_ID}&check_name=ReviewSensei"
         "&filter=all&per_page=100",
@@ -365,6 +380,12 @@ def current_approval(target, job, *, ctx, reads):
         and binding(check["pull_requests"][0], ctx) == target,
         "App check is not a unique success for this PR and commit.",
     )
+    return check.get("id")
+
+
+def current_approval(target, job, *, ctx, reads):
+    pr, head, _ = target
+    check_id = current_check(target, ctx)
     app_reviews = [
         r
         for r in reads.reviews(ctx.repository, pr)
@@ -404,10 +425,14 @@ def current_approval(target, job, *, ctx, reads):
         and binding(live, ctx) == target,
         "PR closed, draft or no longer at the original head and base.",
     )
+    require(
+        current_check(target, ctx) == check_id,
+        "App check changed while reading native reviews.",
+    )
     return Approval(
         number(latest["id"]),
         submitted,
-        check.get("id"),
+        check_id,
         {
             number(r["id"]): timestamp(r["submitted_at"])
             for r in app_reviews
@@ -846,12 +871,12 @@ def candidate_review_step(run_id, base, data, *, window, approved_at, failed_at)
     return step
 
 
-def first_rescan_attempt(ctx, listed, base, approved_at):
+def first_rescan_attempt(ctx, listed, base, approved_at, read):
     """The workflow list describes the latest attempt, even for an old approval."""
     attempt = listed.get("run_attempt")
     require(type(attempt) is int and attempt > 0, "Unconfirmed rescan attempt.")
     run_id = number(listed["id"])
-    run = api(f"actions/runs/{run_id}/attempts/1", repository=ctx.repository)
+    run = read(f"actions/runs/{run_id}/attempts/1")
     require(
         run["id"] == run_id
         and run["event"] == listed["event"]
@@ -1060,7 +1085,13 @@ def completed_rescan(ctx, target, job, original, approval):
     the live App review and the original check ID can qualify the result.
     """
     _, head, base = target
-    failed_at = timestamp(job["completed_at"])
+    # review_job already authenticated one failed review step. Uploads and
+    # cleanup can overlap the next review, but approval must postdate the job.
+    failed = next(step for step in job["steps"] if step["name"] == REVIEW)
+    require(failed.get("status") == "completed", "Unconfirmed review failure.")
+    _, failed_at = rescan_interval(
+        failed, (timestamp(job["started_at"]), timestamp(job["completed_at"]))
+    )
     approved_at = approval.submitted_at
     # An approving run can queue before the failure, but cannot be created
     # after the approval. Exclude those later runs before bounding the page.
@@ -1072,10 +1103,10 @@ def completed_rescan(ctx, target, job, original, approval):
     )
     commands: list[dict[str, Any]] = []
     seen = set()
+    read = discovery_reader(ctx)
     for event in sorted(RESCAN_EVENTS):
-        data = api(
+        data = read(
             f"actions/workflows/{ctx.workflow_id}/runs?head_sha={base}&per_page=100&event={event}&{cutoff}",
-            repository=ctx.repository,
         )
         runs = data["workflow_runs"]
         require(
@@ -1101,7 +1132,7 @@ def completed_rescan(ctx, target, job, original, approval):
             candidate["status"] == "completed" and updated < approved_at
         ):
             continue
-        run = first_rescan_attempt(ctx, candidate, base, approved_at)
+        run = first_rescan_attempt(ctx, candidate, base, approved_at, read)
         if run is None:
             continue
         updated = timestamp(run["updated_at"])
@@ -1111,10 +1142,7 @@ def completed_rescan(ctx, target, job, original, approval):
         # Workflow cleanup can overlap another run's approval. Narrow the
         # candidates by the actual review step before reading any rescan log.
         candidate_id = number(candidate["id"])
-        jobs = api(
-            f"actions/runs/{candidate_id}/attempts/1/jobs?per_page=100",
-            repository=ctx.repository,
-        )
+        jobs = read(f"actions/runs/{candidate_id}/attempts/1/jobs?per_page=100")
         step = candidate_review_step(
             candidate_id,
             base,

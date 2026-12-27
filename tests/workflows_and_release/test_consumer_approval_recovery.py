@@ -175,7 +175,10 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.skipped = downstream(g.skipped)
         self.rescans = {"total_count": 0, "workflow_runs": []}
         self.job = self.jobs["jobs"][1]
-        self.job["steps"][6].update(started_at=TIME, completed_at=TIME)
+        self.job["started_at"] = TIME
+        self.job["steps"][6].update(
+            started_at=TIME, completed_at=TIME, status="completed"
+        )
         self.approval = g.approval
         self.live, self.checks, self.tag = (
             downstream(g.live),
@@ -737,6 +740,72 @@ class ConsumerApprovalTest(unittest.TestCase):
                         ):
                             self.probe(verify=verify)
         self.assertTrue(all(c.args[1]["run_id"] != 45 for c in self.log.call_args_list))
+
+    def test_check_must_still_pass_after_the_final_review_page(self):
+        self.provider_failure()
+        check = self.checks["check_runs"][0]
+        for verify in (False, True):
+            for change in (
+                {"conclusion": "failure"},
+                {"conclusion": "action_required"},
+                {"id": 999},
+            ):
+                pages = []
+
+                def change_during_review(path, **kwargs):
+                    response = self.read(path, **kwargs)
+                    if path.startswith(self.review):
+                        pages.append(path)
+                        if len(pages) == 2:
+                            check.update(change)
+                    return response
+
+                with (
+                    self.subTest(change=change, verify=verify),
+                    patch.dict(check, {}),
+                    patch.object(policy, "api", change_during_review),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=verify, inspect=not verify)
+                self.assertEqual(len(pages), 2)
+
+    def test_rescan_may_start_after_failure_during_original_job_cleanup(self):
+        self.provider_failure()
+        # Review failed at 00:00, rescan started at 00:01, cleanup finished
+        # at 00:02, and the native approval arrived at 00:04.
+        self.job["completed_at"] = "2026-12-15T00:02:00Z"
+        self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
+        self.assertEqual(self.probe(verify=True), "approved")
+        for obj, changes in (
+            (self.job, {"completed_at": self.approval["submitted_at"]}),
+            (self.job["steps"][6], {"completed_at": self.rescan["created_at"]}),
+            (self.job["steps"][6], {"completed_at": self.approval["submitted_at"]}),
+            (self.job["steps"][6], {"status": "in_progress"}),
+        ):
+            for verify in (False, True):
+                with patch.dict(obj, changes), self.assertRaises(policy.Ineligible):
+                    self.probe(verify=verify, inspect=not verify)
+
+    def test_run_discovery_deadline_spans_both_listings_attempt_and_jobs(self):
+        self.provider_failure()
+        now, timeouts = [0.0], []
+
+        def delayed(path, **kwargs):
+            if f"runs?head_sha={BASE}" in path or path.startswith("actions/runs/41/"):
+                timeouts.append(kwargs.get("timeout"))
+                now[0] += 2.0
+            return self.read(path, **kwargs)
+
+        with (
+            patch.object(policy, "DISCOVERY_SECONDS", 7),
+            patch.object(policy, "time") as clock,
+            patch.object(policy, "api", delayed),
+            self.assertRaises(policy.Ineligible),
+        ):
+            clock.monotonic.side_effect = lambda: now[0]
+            self.probe(verify=True)
+        self.assertEqual(timeouts, [7, 5, 3, 1])
+        self.assertEqual([c.args[1]["run_id"] for c in self.log.call_args_list], [21])
 
     def test_final_history_read_cannot_hide_lost_approval(self):
         self.provider_failure()

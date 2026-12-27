@@ -741,8 +741,10 @@ own Actions job is not replayed. A missing PR base holds before review.
   Each log download has a 30-second deadline that includes reading the
   pipe and waiting for the GitHub CLI to exit. A timeout stops recovery.
   Discovery filters by command event and accepts at most 100 runs across
-  issue comments and manual dispatches combined. Both live review reads
-  share a limit of 20 pages of 100 reviews and 60 seconds of API time.
+  issue comments and manual dispatches combined. Each workflow search
+  has a 60-second deadline including nested attempt and job reads.
+  The two live review reads share a limit of 20 pages of 100 reviews
+  and 60 seconds of API time.
   A full final page requires another read to confirm the end of history.
   Exhausted limits, overlapping pages or a missing verdict stop recovery.
   Downstream recovery only accepts PRs targeting the repository's default
@@ -761,8 +763,11 @@ own Actions job is not replayed. A missing PR base holds before review.
   The matching rescan still needs the exact PR head, original base,
   failed run and job. An in-progress command can be excluded only when
   its authenticated first attempt started strictly after approval.
-  After reading the archives, the inspector and retry confirm the original
-  run remains unique, then recheck the live App check, approval and PR.
+  A rescan may begin after the failed review step while cleanup runs.
+  Approval must still postdate the entire failed job. After reading the
+  archives, the inspector and retry confirm the original run remains unique.
+  The same App check must pass before and after the final read of the
+  native reviews and live PR.
   The inspector also confirms the run still reports a failed first
   attempt. It cannot recommend a retry that has already started.
   Each terminal diagnostic must fit in 16 KiB. Too many candidates or
