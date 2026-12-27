@@ -57,6 +57,8 @@ class ChatEvidence:
     error_code: str | None = None
     tokens: ProviderTokenUsage | None = None
     reasoning_tokens: int | None = None
+    expected_model: str | None = None
+    output_limit: int | None = None
 
     def warn(self) -> None:
         fields: dict[str, object] = {
@@ -101,6 +103,37 @@ class ChatEvidence:
         details = raw.get("completion_tokens_details")
         if isinstance(details, dict):
             self.reasoning_tokens = _counter(details.get("reasoning_tokens"))
+
+    def _require_metadata(self, data: dict[str, Any]) -> None:
+        if data.get("model") != self.expected_model:
+            self.category = "model_mismatch"
+            raise ProviderError("Chat completion model does not match the request")
+        usage = self.tokens
+        raw = data.get("usage")
+        details = (
+            raw.get("completion_tokens_details") if isinstance(raw, dict) else None
+        )
+        if (
+            usage is None
+            or usage.prompt_tokens is None
+            or usage.completion_tokens is None
+            or usage.total_tokens != usage.prompt_tokens + usage.completion_tokens
+            or (details is not None and not isinstance(details, dict))
+            or (
+                isinstance(details, dict)
+                and "reasoning_tokens" in details
+                and (
+                    self.reasoning_tokens is None
+                    or self.reasoning_tokens > usage.completion_tokens
+                )
+            )
+            or (
+                self.output_limit is not None
+                and usage.completion_tokens > self.output_limit
+            )
+        ):
+            self.category = "invalid_usage"
+            raise ProviderError("Chat completion token accounting is invalid")
 
     def decode(self, body: bytearray) -> tuple[dict[str, Any], str]:
         self.category = "invalid_json"
@@ -154,10 +187,10 @@ class ChatEvidence:
                 else "unknown"
             )
         message = choice.get("message")
-        # Non-streaming legacy gateways may omit finish_reason. An explicit
-        # non-stop result overrides even syntactically valid empty findings.
+        # Only the local compatibility mode accepts missing completion metadata.
         if (
             self.finish not in {None, "stop"}
+            or (self.expected_model is not None and self.finish != "stop")
             or incomplete
             or choice.get("status", "completed") != "completed"
             or choice.get("error") is not None
@@ -175,6 +208,8 @@ class ChatEvidence:
         if isinstance(message, dict) and message.get("refusal"):
             self.category = "refusal"
             raise ProviderError("OpenAI-compatible response was refused")
+        if self.expected_model is not None:
+            self._require_metadata(data)
         text = message.get("content") if isinstance(message, dict) else None
         if not isinstance(text, str) or not text.strip():
             self.category = "empty_content"

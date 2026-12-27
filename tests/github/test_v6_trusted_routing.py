@@ -247,6 +247,7 @@ class HostedChatRouteTest(unittest.TestCase):
                 self.assertEqual(plan.route("primary").credential, key)
                 self.assertFalse(plan.decision.enabled)
                 self.assertEqual(settings.name, selector)
+                self.assertTrue(settings.require_chat_metadata)
                 provider = default_registry().create(settings)
                 self.assertEqual(provider.name, selector)
                 encoded = provider.encode_request(ProviderRequest(prompt="synthetic"))
@@ -256,9 +257,18 @@ class HostedChatRouteTest(unittest.TestCase):
                 self.assertIn(wire_cap, json.loads(encoded.body))
                 # Keep the real registry, credential selection and HTTP headers.
                 # Replace only the final send with a socket-free response.
-                body = io.BytesIO(
-                    b'{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}'
-                )
+                reply = {
+                    "model": settings.model,
+                    "choices": [
+                        {"message": {"content": "ok"}, "finish_reason": "stop"}
+                    ],
+                    "usage": {
+                        "prompt_tokens": 3,
+                        "completion_tokens": 1,
+                        "total_tokens": 4,
+                    },
+                }
+                body = io.BytesIO(json.dumps(reply).encode())
                 with patch.object(
                     provider._safe_opener, "open", return_value=body
                 ) as send:
@@ -270,6 +280,16 @@ class HostedChatRouteTest(unittest.TestCase):
                 self.assertEqual(
                     request.get_header("Authorization"), f"Bearer {settings.api_key}"
                 )
+                del reply["usage"]
+                with (
+                    patch.object(
+                        provider._safe_opener,
+                        "open",
+                        return_value=io.BytesIO(json.dumps(reply).encode()),
+                    ),
+                    self.assertRaisesRegex(ProviderError, "token accounting"),
+                ):
+                    provider.complete(ProviderRequest(prompt="synthetic"))
                 redirect = next(
                     h
                     for h in provider._safe_opener.handlers

@@ -1642,8 +1642,9 @@ def v6_provider_settings(
         name=adapter_name,
         model=plan.model,
         freeze_model=plan.extended
-        or adapter_name == "openai"
+        or adapter_name in OPENAI_CHAT_BACKENDS
         or plan.allow_custom_endpoint,
+        require_chat_metadata=adapter_name in OPENAI_CHAT_BACKENDS,
         reasoning_effort=plan.route("primary").effort,
         base_url=effective_base_url,
         api_key=api_key,

@@ -380,6 +380,12 @@ class _LocalV6Cluster:
                 resp_payload = {
                     "id": f"chatcmpl-{call_idx}",
                     "object": "chat.completion",
+                    "model": req["model"],
+                    "usage": {
+                        "prompt_tokens": 20,
+                        "completion_tokens": 8,
+                        "total_tokens": 28,
+                    },
                     "choices": [
                         {
                             "index": 0,

@@ -36,6 +36,7 @@ class ProviderSettings:
     reasoning_effort: str | None = None
     allow_custom_endpoint: bool = False
     openrouter_policy: OpenRouterRoutingPolicy | None = None
+    require_chat_metadata: bool = False
 
     @classmethod
     def for_profile(
@@ -258,6 +259,7 @@ def default_registry() -> ProviderRegistry:
         return OpenAICompatibleProvider(
             base_url=settings.base_url or DEFAULT_OPENAI_BASE_URL,
             first_party_only=name == "openai",
+            require_completion_metadata=settings.require_chat_metadata,
             model=_required_live_model(settings),
             api_key=settings.api_key,
             reasoning_effort=settings.reasoning_effort,

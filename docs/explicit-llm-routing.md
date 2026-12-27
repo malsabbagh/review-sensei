@@ -170,6 +170,14 @@ for first-party Decision on a gateway stops before inference. Keep custom
 callers under operator control. Managed migration and approval recovery that
 require canonical caller bytes cannot attest a customized caller.
 
+Both hosted Chat selectors require `finish_reason: stop`, a response model
+that matches the requested identifier exactly, and integer `prompt_tokens`,
+`completion_tokens` and `total_tokens` that add up. Completion usage must fit
+the request's output limit. If an alias returns a different identifier, choose
+a supported model that the service echoes exactly. A missing or inconsistent
+receipt withholds approval even when the text contains a valid empty review.
+The local compatibility mode allows gateways to omit these fields.
+
 ### Stage settings
 
 For a built-in role, set a non-secret repository variable such as

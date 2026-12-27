@@ -181,8 +181,12 @@ class OpenAICompatibleProvider:
         allow_model_override: bool = True,
         allow_custom_endpoint: bool = False,
         first_party_only: bool = False,
+        require_completion_metadata: bool = False,
         opener: Callable[..., Any] = urlopen,
     ) -> None:
+        if type(require_completion_metadata) is not bool:
+            raise ValueError("Chat completion metadata policy must be boolean")
+        self._require_completion_metadata = require_completion_metadata
         if first_party_only:
             require_openai_chat_endpoint(
                 base_url, allow_custom_endpoint=allow_custom_endpoint
@@ -266,7 +270,9 @@ class OpenAICompatibleProvider:
             (model, selected_reasoning) if selected_reasoning is not None else None
         )
         self.allow_model_override = (
-            allow_model_override and self._reasoning_binding is None
+            allow_model_override
+            and self._reasoning_binding is None
+            and not require_completion_metadata
         )
         self.allow_custom_endpoint = allow_custom_endpoint
         self._expected_hostname = hostname
@@ -451,7 +457,10 @@ class OpenAICompatibleProvider:
             method="POST",
         )
 
-        evidence = ChatEvidence()
+        evidence = ChatEvidence(
+            expected_model=model if self._require_completion_metadata else None,
+            output_limit=encoded.output_tokens,
+        )
         try:
             return self._send(http_request, request, model, timeout, evidence)
         except ProviderError:

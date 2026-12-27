@@ -2088,6 +2088,11 @@ def _make_openai_provider_handler(
                     "id": f"chatcmpl-v6-test-{call_num}",
                     "object": "chat.completion",
                     "model": provider_state.model,
+                    "usage": {
+                        "prompt_tokens": 20,
+                        "completion_tokens": 8,
+                        "total_tokens": 28,
+                    },
                     "choices": [
                         {
                             "index": 0,

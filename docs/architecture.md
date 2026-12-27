@@ -10,8 +10,10 @@ compatible route can bind a custom HTTPS endpoint in trusted policy.
 The [hosted planner](explicit-llm-routing.md#choosing-a-chat-endpoint)
 binds the selector, endpoint and credential reference before the runner
 reads a key. The first-party and gateway credentials are separate. Native
-Decision uses its own protocol. The Chat adapter rejects incomplete
-generations before review text can enter verdict processing.
+Decision uses its own protocol. Both hosted Chat routes validate an explicit
+normal stop, the exact requested model and bounded, consistent usage before
+review text can enter verdict processing. Local compatibility mode permits
+omitted metadata.
 
 ## Standalone architecture evidence
 

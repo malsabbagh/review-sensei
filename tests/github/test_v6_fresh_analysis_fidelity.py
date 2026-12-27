@@ -389,6 +389,11 @@ def _reviewed_response(request, **_transport):
         json.dumps(
             {
                 "model": "gpt-4o-mini",
+                "usage": {
+                    "prompt_tokens": 20,
+                    "completion_tokens": 8,
+                    "total_tokens": 28,
+                },
                 "choices": [
                     {
                         "finish_reason": "stop",

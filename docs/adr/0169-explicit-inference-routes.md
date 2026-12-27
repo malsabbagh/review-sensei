@@ -4,7 +4,7 @@
 - Date: 2026-12-27
 - Reviewers: ReviewSensei maintainers and Sensei CLI contract owners
 - Related issue: [#42](https://github.com/malsabbagh/review-sensei/issues/42) established provider profiles and per-stage conformance.
-- PR: pending
+- PR: [#910](https://github.com/malsabbagh/review-sensei/pull/910)
 
 ## Context
 
@@ -52,8 +52,13 @@ access to another origin. Native OpenAI Decision keeps its own protocol
 and requires a separately enabled same-origin policy.
 
 Reject explicit incomplete, filtered, refused or ambiguous Chat generations
-before interpreting findings. Retain uncertain output reservations. Emit
-only fixed categories, known protocol values and bounded counters.
+before interpreting findings. Both hosted Chat selectors require an explicit
+normal stop, an exact match to the requested model and bounded integer usage
+whose totals agree and whose completion fits the transmitted limit. This can
+withhold approvals on aliases that return a different model identifier.
+Local compatibility mode still permits omitted metadata. Retain uncertain
+output reservations. Emit only fixed categories, known protocol values and
+bounded counters.
 
 ## Scope
 

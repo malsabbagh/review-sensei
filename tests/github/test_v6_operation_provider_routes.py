@@ -68,7 +68,7 @@ KEYS = {
 
 class InstalledOperationProviderRoutesTest(unittest.TestCase):
     @contextmanager
-    def fixture(self, route, kind, *, finish_reason="stop"):
+    def fixture(self, route, kind, *, edit_response=None):
         h = _Wave2BHarness()
         try:
             h.setUp()
@@ -171,14 +171,21 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                     if route.backend in {"cloud-ollama", "local-ollama"}
                     else {
                         "model": route.model,
+                        "usage": {
+                            "prompt_tokens": 20,
+                            "completion_tokens": 8,
+                            "total_tokens": 28,
+                        },
                         "choices": [
                             {
-                                "finish_reason": finish_reason,
+                                "finish_reason": "stop",
                                 "message": {"content": encoded},
                             }
                         ],
                     }
                 )
+                if edit_response is not None:
+                    edit_response(envelope)
                 return io.BytesIO(json.dumps(envelope).encode())
 
             for cls, seam in (
@@ -227,10 +234,33 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
             "https://api.openai.com/v1/chat/completions",
             "OPENAI_API_KEY",
         )
-        for finish in ("stop", "length"):
+        for case, edit in (
+            ("complete", None),
+            ("length", lambda r: r["choices"][0].update(finish_reason="length")),
+            ("missing finish", lambda r: r["choices"][0].pop("finish_reason")),
+            ("missing model", lambda r: r.pop("model")),
+            ("other model", lambda r: r.update(model="unexpected-model")),
+            ("missing usage", lambda r: r.pop("usage")),
+            ("partial usage", lambda r: r["usage"].pop("total_tokens")),
+            ("bool usage", lambda r: r["usage"].update(prompt_tokens=True)),
+            ("too large", lambda r: r["usage"].update(total_tokens=2**64)),
+            ("inconsistent", lambda r: r["usage"].update(total_tokens=29)),
+            (
+                "impossible reasoning count",
+                lambda r: r["usage"].update(
+                    completion_tokens_details={"reasoning_tokens": 9}
+                ),
+            ),
+            (
+                "over cap",
+                lambda r: r["usage"].update(
+                    completion_tokens=20000, total_tokens=20020
+                ),
+            ),
+        ):
             with (
-                self.subTest(finish=finish),
-                self.fixture(route, "pull_request", finish_reason=finish) as (
+                self.subTest(case=case),
+                self.fixture(route, "pull_request", edit_response=edit) as (
                     h,
                     requests,
                 ),
@@ -243,7 +273,7 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                 self.assertEqual(requests, [route.endpoint])
                 self.assertEqual(h.wire_efforts, ["medium"])
                 states = [r["state"] for r in h.pr.reviews]
-                if finish == "stop":
+                if case == "complete":
                     self.assertEqual(rc, 0, outcome)
                     self.assertEqual(states, ["COMMENTED", "APPROVED"])
                     self.assertEqual(outcome["check_conclusion"], "success")

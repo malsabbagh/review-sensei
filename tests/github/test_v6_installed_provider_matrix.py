@@ -243,6 +243,11 @@ class _MatrixHarnessMixin(unittest.TestCase):
                     if request.full_url.endswith("/api/generate")
                     else {
                         "model": body["model"],
+                        "usage": {
+                            "prompt_tokens": 20,
+                            "completion_tokens": 8,
+                            "total_tokens": 28,
+                        },
                         "choices": [
                             {"finish_reason": "stop", "message": {"content": encoded}}
                         ],
