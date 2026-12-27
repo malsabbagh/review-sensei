@@ -420,6 +420,36 @@ class ConsumerApprovalTest(unittest.TestCase):
                 ):
                     self.probe(verify=verify)
 
+    def test_stacked_neighbor_must_be_a_distinct_authenticated_pr(self):
+        self.provider_failure()
+        other = dict(deepcopy(self.original), id=29)
+        neighbor = other["pull_requests"][0]
+        neighbor["number"] = 9
+        neighbor["base"].update(ref="stack-parent", sha=TAG)
+        self.runs["workflow_runs"].append(other)
+        self.runs["total_count"] += 1
+        for verify in (False, True):
+            self.assertEqual(
+                self.probe(verify=verify), "approved" if verify else "eligible"
+            )
+            for record, changes in (
+                (neighbor, {"number": 7}),
+                (neighbor, {"number": True}),
+                (neighbor["base"], {"ref": ""}),
+                (neighbor["base"], {"sha": "invalid"}),
+                (neighbor["head"], {"sha": TAG}),
+                (neighbor["head"]["repo"], {"id": RID + 1}),
+                (other, {"workflow_id": WORKFLOW + 1}),
+                (other, {"head_sha": TAG}),
+                (other, {"pull_requests": []}),
+            ):
+                with (
+                    self.subTest(verify=verify, changes=changes),
+                    patch.dict(record, changes),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=verify, inspect=not verify)
+
     def test_skip_is_checked_again_and_real_competitors_hold(self):
         self.add_skipped_draft()
         for record, changes in (
@@ -871,7 +901,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             self.assertRaises(policy.Ineligible),
         ):
             self.probe(inspect=True)
-        self.assertEqual(len(pages), 5)
+        self.assertEqual(len(pages), 4)
         self.assertEqual(self.original["run_attempt"], 1)
 
     def test_another_run_can_appear_during_the_final_review_page(self):
@@ -1048,6 +1078,49 @@ class ConsumerApprovalTest(unittest.TestCase):
                 self.assertEqual(len(listings), boundary)
                 self.assertEqual(self.approval["state"], "APPROVED")
                 self.assertEqual(self.checks["check_runs"][0]["id"], 71)
+
+    def test_new_verdict_during_final_live_reads_invalidates_the_selected_receipt(self):
+        self.provider_failure()
+        for verify in (False, True):
+            paths = ["pulls/7", f"commits/{HEAD}/check-runs?"]
+            if not verify:
+                paths.append("actions/runs/21")
+            for at in paths:
+                for state in ("APPROVED", "COMMENTED"):
+                    self.other_publications = []
+                    listings = []
+
+                    def supersede(path, **kwargs):
+                        response = self.read(path, **kwargs)
+                        if "runs?event=pull_request" in path:
+                            listings.append(path)
+                        if len(listings) == 5 and (
+                            path == at or (at.endswith("?") and path.startswith(at))
+                        ):
+                            self.other_publications.append(
+                                dict(
+                                    self.approval,
+                                    id=3001,
+                                    state=state,
+                                    body=effect_tag("new", "b" * 64),
+                                    submitted_at="2026-12-15T00:04:50Z",
+                                )
+                            )
+                        return response
+
+                    with (
+                        self.subTest(verify=verify, at=at, state=state),
+                        patch.object(policy, "api", supersede),
+                        self.assertRaisesRegex(
+                            policy.Ineligible, "Review history changed"
+                        ),
+                    ):
+                        self.probe(verify=verify, inspect=not verify)
+                    self.assertEqual(len(self.other_publications), 1)
+                    self.assertEqual(self.approval["state"], "APPROVED")
+                    self.assertEqual(
+                        self.checks["check_runs"][0]["conclusion"], "success"
+                    )
 
     def test_deferred_same_second_requires_the_approving_commands_exact_receipt(self):
         self.provider_failure()

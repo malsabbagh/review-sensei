@@ -763,7 +763,10 @@ own Actions job is not replayed. A missing PR base holds before review.
   A full final page requires another read to confirm the end of history.
   Exhausted limits, overlapping pages or a missing verdict stop recovery.
   Downstream recovery only accepts PRs targeting the repository's default
-  branch. The rescan workflow must run on the same base commit. A separate
+  branch. A run on the same head for a different PR may target a stack
+  branch. The verifier excludes it only after authenticating the repository,
+  workflow, head and single distinct PR association. The selected PR must
+  retain its original base. The rescan workflow must run on that commit. A separate
   signed record can exclude a completed publication for another PR or
   a different commit of the same PR. The check and review IDs must be
   distinct from the current approval. Only a different PR, such as a
@@ -774,9 +777,12 @@ own Actions job is not replayed. A missing PR base holds before review.
   step, and an earlier generation and lease epoch than the approving rescan.
   For a settled blocking verdict (`published_review_verdict=1`), the
   verifier in `v6_post_delivery.py` requires a failed check and a matching
-  native change request. A comment paired with a failed check can leave
-  the runner on hold without a verified verdict. It cannot prove that
-  this earlier command settled.
+  native change request. The [App review policy](github-app-auth.md)
+  distinguishes auto-approval from comment-only policies. A check can
+  block a merge on its own. A comment paired with a failed check can
+  leave the runner on hold without a verified verdict, even with a
+  receipt for the comment itself. That receipt confirms delivery only.
+  It cannot prove that this earlier command settled.
   An earlier command can never supply the approval.
   A pre-publication policy skip or a read-only analysis can also rule
   out a command. A pause or uncertain write cannot.
@@ -799,10 +805,10 @@ own Actions job is not replayed. A missing PR base holds before review.
   PR bindings, attempt states and reviews already checked. These bounded
   reads give a consistent observation window. They cannot lock GitHub
   against later changes, so the retry repeats the inspection independently.
-  A direct read of the
-  selected approval is the last request on both paths so a dismissal
-  during the final page read also blocks recovery. The final page must still
-  have the same IDs, states, commits and times after the workflow listing.
+  The second page check comes after the live PR, App check and any
+  selected-run read. It must still have the same IDs, states, commits and
+  times. A direct read of the selected approval immediately follows it
+  on both paths so a dismissal during the last page read also blocks recovery.
   A later App review with
   a v6 publication marker blocks recovery even if the check stayed green.
   Ordinary discussion does not count as a published verdict. A marked

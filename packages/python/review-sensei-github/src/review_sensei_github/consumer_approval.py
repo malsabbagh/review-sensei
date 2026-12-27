@@ -138,28 +138,36 @@ def consumer_context(slug, rid):
     return Context(slug, number(meta["id"]), default, number(workflow["id"]))
 
 
-def binding(pr, ctx):
+def binding(pr, ctx, *, selected_pr=None):
     head, base = pr["head"], pr["base"]
+    pr_number = number(pr["number"])
+    # Only workflow listing can exclude an authenticated sibling PR.
+    # Its parent may be a stack branch, even for an identical head SHA.
+    other_pr = selected_pr is not None and pr_number != selected_pr
     require(
-        head["repo"]["id"] == base["repo"]["id"] == ctx.repository_id
-        and base["ref"] == ctx.default_branch
+        number(head["repo"]["id"]) == number(base["repo"]["id"]) == ctx.repository_id
+        and isinstance(base["ref"], str)
+        and bool(base["ref"].strip())
+        and (other_pr or base["ref"] == ctx.default_branch)
         and all(re.fullmatch(r"[0-9a-f]{40}", item["sha"]) for item in (head, base)),
         "Untrusted PR repositories, base or commits.",
     )
-    return number(pr["number"]), head["sha"], base["sha"]
+    return pr_number, head["sha"], base["sha"]
 
 
-def run_binding(run, *, ctx):
+def run_binding(run, *, ctx, selected_pr=None):
     path, workflow_id, event = CALLER, ctx.workflow_id, "pull_request"
     require(
         run["path"] == path
-        and run["workflow_id"] == workflow_id
+        and number(run["workflow_id"]) == workflow_id
         and run["event"] == event
-        and run["repository"]["id"] == run["head_repository"]["id"] == ctx.repository_id
+        and number(run["repository"]["id"])
+        == number(run["head_repository"]["id"])
+        == ctx.repository_id
         and len(run["pull_requests"]) == 1,
         "Unexpected workflow, repository or PR association.",
     )
-    target = binding(run["pull_requests"][0], ctx)
+    target = binding(run["pull_requests"][0], ctx, selected_pr=selected_pr)
     require(run["head_sha"] == target[1], "Run SHA differs from PR.")
     return target
 
@@ -195,7 +203,7 @@ def pr_run_listing(ctx, pr, head, read):
     matching = []
     inventory = {}
     for run in runs:
-        target = run_binding(run, ctx=ctx)
+        target = run_binding(run, ctx=ctx, selected_pr=pr)
         run_id = number(run["id"])
         require(
             target[1] == head
@@ -494,15 +502,15 @@ def current_approval(target, job, *, ctx, reads, final_snapshot=None):
     if final_snapshot is not None:
         expected_review_id, inventory = final_snapshot
         require(review_id == expected_review_id, "Another native approval is current.")
-        # Collect the same pair twice, in the same order, after pagination.
-        # Both workflow listings must match the authenticated inventory and
-        # each is followed by a tail check. The two observation intervals
-        # overlap without restarting discovery or extending either budget.
+        # Bracket the first tail read with identical workflow listings.
+        # The second tail read follows all live checks in probe(), just
+        # before retrieving the approval by ID. Neither budget is reset.
         read = discovery_reader(ctx)
-        for _ in range(2):
+        for first in (True, False):
             _, latest_runs = pr_run_listing(ctx, pr, head, read)
             require(latest_runs == inventory, "Original PR history changed.")
-            reads.confirm_tail(ctx.repository)
+            if first:
+                reads.confirm_tail(ctx.repository)
     live = api(f"pulls/{pr}", repository=ctx.repository)
     require(
         live["state"] == "open"
@@ -1616,8 +1624,10 @@ def probe(slug, rid, pr, head, *, retry=None, approval_id=None, rescan=None):
             "Selected workflow changed during inspection.",
         )
         require_failed_first_attempt(selected)
-    # An approval on an earlier page can be dismissed during the tail,
-    # check or run reads. End both paths with that exact native review.
+    # A later verdict need not dismiss an earlier approval. End both
+    # paths with adjacent checks for supersession and dismissal, after
+    # the PR, App check and any selected workflow run have been reread.
+    reads.confirm_tail(ctx.repository)
     native = reads.read(ctx.repository, f"pulls/{pr}/reviews/{approved}")
     require(
         number(native["id"]) == approved
