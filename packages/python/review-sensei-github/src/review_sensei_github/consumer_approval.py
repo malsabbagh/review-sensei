@@ -1667,20 +1667,11 @@ def completed_approval_command(ctx, target, job, original, approval):
 
 def original_review_job(data, run_id, head):
     """Identify the review job without making any claim about its result."""
-    jobs = data["jobs"]
+    jobs = attempt_jobs(run_id, head, data, attempt=1)
     require(
-        type(jobs) is list
-        and type(data["total_count"]) is int
-        and data["total_count"] == len(jobs) == 2
+        len(jobs) == 2
         and {j["name"] for j in jobs} == {"review / plan", "review / v6"}
-        and len({number(j["id"]) for j in jobs}) == 2
-        and all(
-            j["run_id"] == run_id
-            and j["head_sha"] == head
-            and type(j["run_attempt"]) is int
-            and j["run_attempt"] == 1
-            for j in jobs
-        ),
+        and len({number(j["id"]) for j in jobs}) == 2,
         "Unconfirmed original job identity.",
     )
     return next(j for j in jobs if j["name"] == "review / v6")
@@ -1760,20 +1751,21 @@ def probe(
         and run_binding(original, ctx=ctx) == target,
         "Original workflow attempt not confirmed.",
     )
-    if original["conclusion"] != "failure" and human:
-        return ordinary_review()
-    require(original["conclusion"] == "failure", "Original run did not fail.")
     data = requests.read(
         f"actions/runs/{run_id}/attempts/1/jobs?per_page=100", repository=slug
     )
     actual = original_review_job(data, run_id, head)
-    failed = [
-        s["name"]
-        for s in actual["steps"]
-        if s["conclusion"] not in {"success", "skipped"}
+    # Cancellation during artifact upload can mask an earlier provider hold.
+    # Classify the review step before allowing a new ordinary review.
+    review_results = [
+        step["conclusion"] for step in actual["steps"] if step["name"] == REVIEW
     ]
-    if human and REVIEW not in failed:
+    if human and (
+        review_results in (["success"], ["skipped"])
+        or (actual["conclusion"] == "skipped" and actual["steps"] == [])
+    ):
         return ordinary_review()
+    require(original["conclusion"] == "failure", "Original run did not fail.")
     job = review_job(run_id, head, data)
     source = confirm_workflow(original, head, target[2], ctx=ctx)
     expected = attestation(rid, pr, head, target[2], run_id)

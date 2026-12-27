@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import tomllib
 import unittest
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -147,6 +147,15 @@ class ConsumerWorkflowContractTest(unittest.TestCase):
 
 
 class ConsumerApprovalTest(ConsumerApprovalFixture):
+    @contextmanager
+    def successful_review(self):
+        with (
+            patch.dict(self.original, conclusion="success"),
+            patch.dict(self.job, conclusion="success"),
+            patch.dict(self.job["steps"][6], conclusion="success"),
+        ):
+            yield
+
     def test_native_command_then_original_run_verifies_same_head_without_inference(
         self,
     ):
@@ -243,6 +252,65 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
                 for verify in (False, True):
                     with self.assertRaises(policy.Ineligible):
                         self.probe(verify=verify)
+
+    def test_interrupted_upload_cannot_reclassify_a_failed_review_as_ordinary(self):
+        self.provider_failure()
+        operation = WorkflowOperation(HEAD, "review", lambda: None, base_sha=BASE)
+        for conclusion in ("cancelled", "timed_out"):
+            self.reads.clear()
+            with (
+                self.subTest(conclusion=conclusion),
+                patch.dict(self.original, conclusion=conclusion),
+                patch.dict(self.job, conclusion=conclusion),
+                patch.dict(self.job["steps"][-1], conclusion="cancelled"),
+                patch.object(
+                    runner, "run_v6_pilot", side_effect=AssertionError("inference")
+                ) as pilot,
+                patch.object(
+                    runner, "V6CoordinatorClient", side_effect=AssertionError("lease")
+                ) as lease,
+            ):
+                self.assertEqual(self.job["steps"][6]["name"], policy.REVIEW)
+                self.assertEqual(self.job["steps"][6]["conclusion"], "failure")
+                with self.assertRaises(ReviewInputError) as error:
+                    self.cli("pull_request", operation)
+                self.assertEqual(
+                    error.exception.diagnostic, "v6_retry_approval_unverified"
+                )
+                self.assertIn(
+                    ("actions/runs/21/attempts/1/jobs?per_page=100", SLUG), self.reads
+                )
+                pilot.assert_not_called()
+                lease.assert_not_called()
+                # The same cancellation after a successful review has no failed
+                # review to reconcile and can still take the human retry path.
+                with patch.dict(self.job["steps"][6], conclusion="success"):
+                    self.assertEqual(self.probe(verify=True), "review")
+
+    def test_interrupted_attempt_needs_an_unambiguous_review_step(self):
+        self.provider_failure()
+        steps = self.job["steps"]
+        with patch.dict(self.original, conclusion="cancelled"):
+            for case, changes in (
+                ("missing", {"steps": steps[:6] + steps[7:]}),
+                ("incomplete", {"status": "in_progress"}),
+                (
+                    "duplicate",
+                    {"steps": [*steps, dict(steps[6], conclusion="success")]},
+                ),
+                (
+                    "cancelled review",
+                    {"steps": [dict(steps[6], conclusion="cancelled")]},
+                ),
+            ):
+                with (
+                    self.subTest(case=case),
+                    patch.dict(self.job, changes),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=True)
+            with patch.dict(self.job, conclusion="skipped", steps=[]):
+                self.assertEqual(self.probe(verify=True), "review")
 
     def test_attempt_two_rejects_lost_approval_before_coordinator_or_inference(self):
         self.provider_failure()
@@ -407,7 +475,7 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
             self.runs = {"total_count": 2, "workflow_runs": history}
             with self.subTest(listed=len(history)):
                 self.reads.clear()
-                with patch.dict(self.original, conclusion="success"):
+                with self.successful_review():
                     self.assertEqual(self.probe(verify=True), "review")
                 with patch.dict(self.job["steps"][6], conclusion="skipped"):
                     self.assertEqual(self.probe(verify=True), "review")
@@ -434,7 +502,7 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
                         self.probe(verify=verify)
                 with (
                     patch.dict(self.current, head_sha=TAG),
-                    patch.dict(self.original, conclusion="success"),
+                    self.successful_review(),
                     self.assertRaises(policy.Ineligible),
                 ):
                     self.probe(verify=True)
@@ -497,7 +565,7 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
             self.fail("an ordinary review reset the request allowance")
 
         with (
-            patch.dict(self.original, conclusion="success"),
+            self.successful_review(),
             patch.object(runner, "run_v6_pilot", side_effect=exercise),
             patch("urllib.request.OpenerDirector.open", side_effect=open_fixture),
             self.assertRaisesRegex(ReviewInputError, "request limit"),
@@ -583,7 +651,7 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
             calls.clear()
             with (
                 self.subTest(available=available),
-                patch.dict(self.original, conclusion="success"),
+                self.successful_review(),
                 patch.dict(
                     os.environ,
                     ACTIONS_ID_TOKEN_REQUEST_URL="https://fixture.invalid/identity",
@@ -683,7 +751,7 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
         self.assertIsNone(published["diagnostic"])
         self.assertEqual(published["published_review_verdict"], 1)
         self.assertEqual(published["check_conclusion"], "failure")
-        with patch.dict(self.original, conclusion="success"):
+        with self.successful_review():
             self.assertEqual(self.probe(verify=True), "review")
         # A reported failure paired with this zero-exit payload is contradictory.
         with patch.object(self, "log_bytes", terminal(published)):

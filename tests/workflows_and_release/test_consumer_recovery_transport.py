@@ -294,7 +294,24 @@ class ConsumerRecoveryTransportTest(ConsumerApprovalFixture):
                 self.probe(verify=True, request_limit=bad)
             self.assertFalse(self.reads)
 
+    def seed_parent_environment(self):
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                OPENAI_API_KEY="fixture-provider",
+                ACTIONS_ID_TOKEN_REQUEST_TOKEN="fixture-oidc",
+                GH_DEBUG="api",
+            )
+        )
+
+    def assert_download_environment(self, env):
+        self.assertEqual(os.environ["OPENAI_API_KEY"], "fixture-provider")
+        self.assertEqual(os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"], "fixture-oidc")
+        self.assertEqual(env["GH_TOKEN"], os.environ["GITHUB_TOKEN"])
+        self.assertLessEqual(set(env), {"PATH", "SYSTEMROOT", "GH_TOKEN"})
+
     def test_installed_metadata_uses_one_get_and_refuses_redirects(self):
+        self.seed_parent_environment()
         sent = []
 
         def connect(connection):
@@ -303,6 +320,7 @@ class ConsumerRecoveryTransportTest(ConsumerApprovalFixture):
             sock.makefile.return_value = io.BytesIO(response)
 
         def download(command, **kwargs):
+            self.assert_download_environment(kwargs["env"])
             self.assertEqual(
                 command[:5], [sys.executable, "-I", "-B", policy.__file__, "--metadata"]
             )
@@ -400,6 +418,7 @@ class ConsumerRecoveryTransportTest(ConsumerApprovalFixture):
             child.wait.assert_called_once()
 
     def test_archive_transport_cannot_spend_a_third_request_on_retry(self):
+        self.seed_parent_environment()
         self.provider_failure()
         operation = WorkflowOperation(HEAD, "review", lambda: None, base_sha=BASE)
         config = self.t / ".reviewsensei.yml"
@@ -415,6 +434,7 @@ class ConsumerRecoveryTransportTest(ConsumerApprovalFixture):
             sock.makefile.return_value = io.BytesIO(responses.pop(0))
 
         def download(command, **kwargs):
+            self.assert_download_environment(kwargs["env"])
             self.assertEqual(command[:4], [sys.executable, "-I", "-B", policy.__file__])
             self.assertEqual(
                 command[-1], f"repos/{SLUG}/actions/runs/21/attempts/1/logs"
