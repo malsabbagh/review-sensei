@@ -675,7 +675,7 @@ def test_checkout_defaults_match_admitted_primary_and_decision_routes():
         "cloud-ollama",
         "deepseek-v4.1-flash:cloud",
     )
-    assert (decision.backend, decision.model) == ("cloud-ollama", "clef")
+    assert (decision.backend, decision.model) == ("openai-compatible", "gpt-6-luna")
     assert config.decision.enabled and config.decision.model == decision.model
     assert config.shared_routes.review_stages.keys() == {"decision"}
     assert not config.advanced.egress.allow_data_egress
