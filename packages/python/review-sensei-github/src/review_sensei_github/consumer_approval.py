@@ -25,6 +25,9 @@ CALLER = ".github/workflows/review-sensei-review.yml"
 REUSABLE_PATH = f"{REPO}/.github/workflows/review-sensei-v6.yml"
 MARKER = "Route ReviewSensei approval-only retry v1"
 REVIEW = "Run ReviewSensei v6 review"
+EFFECT_TRAILER = re.compile(
+    r"(?:^|\n)<!-- reviewsensei:v6:effect op=\S+ sha256=[0-9a-f]{64} -->\Z"
+)
 PROVIDER_FAILURES = frozenset(
     {
         "provider_failed",
@@ -331,6 +334,7 @@ class Approval(NamedTuple):
     check_id: int | None
     publications: dict[int, datetime]
     change_requests: dict[int, datetime]
+    coincident_effects: frozenset[int]
 
 
 class Rescan(NamedTuple):
@@ -346,6 +350,7 @@ class ReviewReads:
     def __init__(self):
         self.pages = REVIEW_PAGE_LIMIT
         self.seconds = REVIEW_READ_SECONDS
+        self.tail: tuple[str, tuple] | None = None
 
     def read(self, repository, path):
         require(self.seconds > 0, "App review history timed out.")
@@ -358,22 +363,46 @@ class ReviewReads:
         require(self.seconds > 0, "App review history timed out.")
         return result
 
+    def page(self, repository, path):
+        require(self.pages > 0, "Incomplete App review history.")
+        self.pages -= 1
+        rows = self.read(repository, path)
+        require(type(rows) is list and len(rows) <= 100, "Invalid App review page.")
+        return rows
+
+    @staticmethod
+    def page_identity(rows):
+        return tuple(
+            (number(r["id"]), r.get("state"), r.get("commit_id"), r.get("submitted_at"))
+            for r in rows
+        )
+
+    def confirm_tail(self, repository):
+        # GitHub lists reviews chronologically. A new submission changes
+        # the last non-full page, including an initially empty next page.
+        # One bounded read verifies the end without restarting either search.
+        if self.tail is None:
+            raise Ineligible("Missing final review page.")
+        path, expected = self.tail
+        rows = self.page(repository, path)
+        require(
+            self.page_identity(rows) == expected,
+            "Review history changed during the final workflow listing.",
+        )
+
     def reviews(self, repository, pr):
         seen = set()
         page = 1
         while True:
-            require(
-                self.pages > 0 and self.seconds > 0, "Incomplete App review history."
-            )
-            self.pages -= 1
-            rows = self.read(repository, f"pulls/{pr}/reviews?per_page=100&page={page}")
-            require(type(rows) is list and len(rows) <= 100, "Invalid App review page.")
+            path = f"pulls/{pr}/reviews?per_page=100&page={page}"
+            rows = self.page(repository, path)
             for review in rows:
                 review_id = number(review["id"])
                 require(review_id not in seen, "Overlapping App review pages.")
                 seen.add(review_id)
                 yield review
             if len(rows) < 100:
+                self.tail = path, self.page_identity(rows)
                 return
             page += 1
 
@@ -425,6 +454,19 @@ def current_approval(target, job, *, ctx, reads, final_snapshot=None):
     if latest is None:
         raise Ineligible("No current App approval after the failure.")
     submitted = timestamp(latest["submitted_at"])
+    # A later, non-approving v6 publication can reuse a green check. An
+    # App-authored effect marker can only stop recovery, never grant it.
+    # Ordinary comments carry no such publication marker.
+    coincident = set()
+    for review in app_reviews:
+        if review["state"] != "COMMENTED" or not EFFECT_TRAILER.search(
+            (review.get("body") or "").rstrip()
+        ):
+            continue
+        published = timestamp(review["submitted_at"])
+        require(published <= submitted, "App publication superseded this approval.")
+        if published == submitted:
+            coincident.add(number(review["id"]))
     # GitHub may report several events in the same second. A review ID
     # cannot establish the order of conflicting verdicts or job completion.
     require(
@@ -459,6 +501,7 @@ def current_approval(target, job, *, ctx, reads, final_snapshot=None):
             and timestamp(selected["submitted_at"]) == submitted,
             "Selected App approval changed during the final review search.",
         )
+        reads.confirm_tail(ctx.repository)
     live = api(f"pulls/{pr}", repository=ctx.repository)
     require(
         live["state"] == "open"
@@ -484,6 +527,7 @@ def current_approval(target, job, *, ctx, reads, final_snapshot=None):
             for r in app_reviews
             if r["state"] == "CHANGES_REQUESTED"
         },
+        frozenset(coincident),
     )
 
 
@@ -1241,6 +1285,14 @@ def completed_rescan(ctx, target, job, original, approval):
     require(len(matches) == 1, "No unique successful rescan for this approval.")
     run_id, matched = matches[0]
     verify_prior_publications(prior, matched, approval)
+    # Equal timestamps provide no order. Only the matching receipt or a
+    # proven earlier generation on this check can account for such a review.
+    accounted = {matched["github_effect_id"]}
+    accounted.update(result["github_effect_id"] for result, _ in prior)
+    require(
+        approval.coincident_effects <= accounted,
+        "Ambiguous simultaneous App publication.",
+    )
     return run_id
 
 

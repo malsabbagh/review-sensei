@@ -745,7 +745,8 @@ own Actions job is not replayed. A missing PR base holds before review.
   Discovery filters by command event and accepts at most 100 runs across
   issue comments and manual dispatches combined. Each workflow search
   has a 60-second deadline including nested attempt and job reads.
-  Three live review searches share a limit of 20 pages of 100 reviews.
+  Three live review searches and a reread of the last page share a
+  limit of 20 pages of 100 reviews.
   All searches and the final read of the selected approval by ID share
   a total of 60 seconds of API time.
   A full final page requires another read to confirm the end of history.
@@ -776,7 +777,13 @@ own Actions job is not replayed. A missing PR base holds before review.
   current. An older approval can remain visible after a newer verdict.
   After pagination, a final listing must match the run IDs, PR bindings
   and attempt states whose jobs were checked. A direct read of the
-  selected approval catches dismissals. The same App check must pass before
+  selected approval catches dismissals. The final review page must still
+  have the same IDs, states, commits and times after the workflow listing.
+  A later App review with
+  a v6 publication marker blocks recovery even if the check stayed green.
+  Ordinary discussion does not count as a published verdict. A marked
+  review in the same second as the approval must match the rescan receipt
+  or a verified earlier generation. The same App check must pass before
   and after each review search and live PR read.
   The inspector finishes by checking that the selected live run still
   reports a failed first attempt. Inspection is a read-only snapshot.

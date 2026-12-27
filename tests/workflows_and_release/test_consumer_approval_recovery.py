@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, urlsplit
 import yaml
 from review_sensei_github import consumer_approval as policy
 from review_sensei_github import v6_pilot_runner as runner
-from review_sensei_github.v6_recovery_ledger import CompletionReceiptRecord
+from review_sensei_github.v6_recovery_ledger import CompletionReceiptRecord, effect_tag
 from review_sensei_github.v6_workflow_event import WorkflowOperation
 
 from review_sensei.errors import ReviewInputError
@@ -765,7 +765,7 @@ class ConsumerApprovalTest(unittest.TestCase):
             self.assertRaises(policy.Ineligible),
         ):
             self.probe(inspect=True)
-        self.assertEqual(len(pages), 3)
+        self.assertEqual(len(pages), 4)
         self.assertEqual(self.original["run_attempt"], 1)
 
     def test_another_run_can_appear_during_the_final_review_page(self):
@@ -902,6 +902,83 @@ class ConsumerApprovalTest(unittest.TestCase):
                 self.assertEqual(self.approval["state"], "APPROVED")
                 self.assertEqual(self.checks["check_runs"][0]["conclusion"], "success")
 
+    def test_new_approval_during_the_final_listing_cannot_reuse_an_old_receipt(self):
+        self.provider_failure()
+        for verify in (False, True):
+            for count in (0, 98):
+                listings = []
+                self.other_publications = [
+                    dict(self.approval_effect, id=1000 + i, commit_id=TAG)
+                    for i in range(count)
+                ]
+
+                def approve_during_listing(path, **kwargs):
+                    response = self.read(path, **kwargs)
+                    if "runs?event=pull_request" in path:
+                        listings.append(path)
+                        if len(listings) == 4:
+                            self.other_publications.append(
+                                dict(
+                                    self.approval,
+                                    id=3000,
+                                    submitted_at="2026-12-15T00:04:40Z",
+                                )
+                            )
+                    return response
+
+                with (
+                    self.subTest(verify=verify, count=count),
+                    patch.object(policy, "api", approve_during_listing),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=verify, inspect=not verify)
+                self.assertEqual(len(listings), 4)
+                self.assertEqual(self.approval["state"], "APPROVED")
+                self.assertEqual(self.checks["check_runs"][0]["id"], 71)
+
+    def test_later_app_publication_is_distinct_from_an_ordinary_comment(self):
+        self.provider_failure()
+        when = "2026-12-15T00:06:00Z"
+        receipt = CompletionReceiptRecord("receipt:3", "later", 3, 92, "a" * 64, when)
+        later = dict(
+            self.approval_effect, id=receipt.github_effect_id, submitted_at=when
+        )
+        marker = effect_tag(receipt.operation_id, receipt.payload_sha256)
+        # A successful, non-approving publication can reuse the same check.
+        result = dict(
+            self.rescan_outcome,
+            generation=3,
+            lease_epoch=3,
+            github_effect_id=receipt.github_effect_id,
+            receipt_record_id=receipt.record_id,
+        )
+        del result["approval_review_id"], result["consumer_rescan_binding"]
+        self.assertTrue(policy.settled_publication(result))
+        self.assertEqual(result["check_run_id"], self.checks["check_runs"][0]["id"])
+        for verify in (False, True):
+            for changes in (
+                {"body": "Ordinary conversation"},
+                {"body": marker, "commit_id": TAG},
+                {"body": marker, "user": USER},
+            ):
+                self.other_publications = [dict(later, **changes)]
+                self.assertEqual(
+                    self.probe(verify=verify), "approved" if verify else "eligible"
+                )
+            for submitted in (when, self.approval["submitted_at"]):
+                self.other_publications = [
+                    dict(
+                        later,
+                        body="A later review\n\n" + marker,
+                        submitted_at=submitted,
+                    )
+                ]
+                with (
+                    self.subTest(verify=verify, submitted=submitted),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=verify, inspect=not verify)
+
     def test_final_history_read_cannot_hide_lost_approval(self):
         self.provider_failure()
         for verify in (False, True):
@@ -1010,7 +1087,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         self.other_publications = [
             dict(self.approval_effect, id=1000 + i, commit_id=TAG) for i in range(100)
         ]
-        with patch.object(policy, "REVIEW_PAGE_LIMIT", 6):
+        with patch.object(policy, "REVIEW_PAGE_LIMIT", 7):
             self.assertEqual(self.probe(verify=True), "approved")
         # A later page can conflict with page one's apparent approval.
         with (
@@ -1031,7 +1108,7 @@ class ConsumerApprovalTest(unittest.TestCase):
         # Page one contains the approval but is full. A census that cannot
         # fetch the final page cannot establish the current verdict.
         for verify in (False, True):
-            for limit in (3, 4, 5):
+            for limit in (3, 4, 5, 6):
                 with (
                     self.subTest(verify=verify, limit=limit),
                     patch.object(policy, "REVIEW_PAGE_LIMIT", limit),
@@ -1416,9 +1493,15 @@ class ConsumerApprovalTest(unittest.TestCase):
                 self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
                 self.assertEqual(self.probe(verify=True), "approved")
         with (
-            patch.dict(publication, submitted_at=self.approval["submitted_at"]),
             patch.dict(
-                self.approval_effect, submitted_at=self.approval["submitted_at"]
+                publication,
+                submitted_at=self.approval["submitted_at"],
+                body=effect_tag("earlier", "a" * 64),
+            ),
+            patch.dict(
+                self.approval_effect,
+                submitted_at=self.approval["submitted_at"],
+                body=effect_tag("rescan", "b" * 64),
             ),
         ):
             self.assertEqual(self.probe(verify=True), "approved")
