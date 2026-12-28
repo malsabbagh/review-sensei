@@ -674,7 +674,7 @@ class BootstrapContracts(unittest.TestCase):
     def test_current_operation_receipts_require_the_declared_inventory(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "results.json"
-            for name, count in (("operations", 60), ("operation_state", 94)):
+            for name, count in (("operations", 60), ("operation_state", 95)):
                 ids = operation_inventory(name)
                 self.assertEqual(len(ids), count)
                 if name == "operation_state":
@@ -683,6 +683,7 @@ class BootstrapContracts(unittest.TestCase):
                         + method
                         for method in (
                             "test_approved_rescan_of_partial_review_stays_superseded_on_next_head",
+                            "test_historical_rescan_requires_unambiguous_submission_order",
                             "test_historical_rescan_must_retain_its_publication_and_approval_proof",
                             "test_ambiguous_origin_threads_cannot_share_a_rescan_proof",
                             "test_dismissed_rescan_approval_does_not_satisfy_next_head",

@@ -1385,6 +1385,10 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         fresh = self._rescan_above_original_thread()
         self.assertEqual(fresh["approval_review_id"], self.pr.reviews[-1]["id"])
         self.assertFalse(self.pr.review_threads[0]["isResolved"])
+        # The synthetic API has no clock. Model the timestamps returned by
+        # GitHub for the original review, full rescan and native approval.
+        for index, row in enumerate(self.pr.reviews):
+            row["submitted_at"] = f"2026-12-15T00:00:0{index}Z"
 
     def _successor_history(self, head: str) -> PriorFindingHistory:
         self.pull["head"]["sha"] = self.pr.head_sha = self.store.live_head_sha = head
@@ -1461,6 +1465,66 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertEqual(self.pr.reviews[-1]["commit_id"], head)
         self.assertEqual(self.pr.reviews[: len(previous)], previous)
         self.assertFalse(self.pr.review_threads[0]["isResolved"])
+
+    def test_historical_rescan_requires_unambiguous_submission_order(self) -> None:
+        self._approved_rescan_over_partial()
+        head = "d" * 40
+        original, scan, approval = self.pr.reviews
+        # A pending review can receive its ID before the rescan and be
+        # submitted after approval. Keep all three authenticated receipts.
+        later = dict(
+            original,
+            id=original["id"] - 1,
+            body="Another verdict",
+            state="CHANGES_REQUESTED",
+            submitted_at="2026-12-15T00:00:03Z",
+        )
+
+        def assert_open():
+            (old,) = self._successor_history(head).prior_findings
+            self.assertEqual(old.thread_id, "THREAD-1")
+            self.assertTrue(old.blocks_approval)
+
+        with patch.object(self.pr, "reviews", [later, original, scan, approval]):
+            assert_open()
+            with patch.dict(later, id=approval["id"] + 1):
+                del later["commit_id"]
+                assert_open()
+            for commit in (None, "", "not a SHA", "x" * 40, 123):
+                with (
+                    self.subTest(commit=commit),
+                    patch.dict(later, id=approval["id"] + 1, commit_id=commit),
+                ):
+                    assert_open()
+            with patch.dict(later, commit_id="e" * 40):
+                self.assertEqual(self._successor_history(head).prior_findings, ())
+            # A higher ID submitted before the rescan cannot invalidate the
+            # later pair just because the ID would sort after the approval.
+            with patch.dict(
+                later, id=approval["id"] + 1, submitted_at="2026-12-15T00:00:00.500Z"
+            ):
+                self.assertEqual(self._successor_history(head).prior_findings, ())
+        for row, stamp in (
+            (original, scan["submitted_at"]),
+            (scan, approval["submitted_at"]),
+            (approval, original["submitted_at"]),
+            (original, None),
+            (scan, "2026-02-30T00:00:00Z"),
+            (approval, "2026-12-15T00:00:02"),
+        ):
+            with (
+                self.subTest(review=row["id"], stamp=stamp),
+                patch.dict(row, submitted_at=stamp),
+            ):
+                assert_open()
+        # Delivery must make the same decision even when analysis omitted
+        # the earlier finding. Do not rely on the order of the API rows.
+        self.pr.reviews.insert(0, later)
+        history = self._successor_history(head)
+        rc, out = self._review_successor(head, replace(history, prior_findings=()))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("approval_blocking_thread_open", out["post_delivery_diagnostics"])
+        self.assertNotIn("approval_review_id", out)
 
     def test_historical_rescan_must_retain_its_publication_and_approval_proof(
         self,

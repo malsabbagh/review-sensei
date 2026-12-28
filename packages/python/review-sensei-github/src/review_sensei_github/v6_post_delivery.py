@@ -2269,27 +2269,47 @@ class _ReviewEvidence:
         )
 
     @cached_property
-    def _approved_rescans(self) -> dict[str, tuple[int, str]]:
+    def _approved_rescans(self) -> dict[str, tuple[frozenset[int], str]]:
         """Index clean rescans paired with the App approval they actually produced."""
-        groups: dict[str, list[int]] = {}
+        groups: dict[str, list[tuple[datetime, int]]] = {}
+        ambiguous: set[str] = set()
         ids_in_snapshot = [review.get("id") for review in self.reviews or ()]
-        if any(type(rid) is not int for rid in ids_in_snapshot) or len(
+        if any(type(rid) is not int or rid <= 0 for rid in ids_in_snapshot) or len(
             set(ids_in_snapshot)
         ) != len(ids_in_snapshot):
             return {}
         for rid, review in self.owned_reviews.items():
             head = review.get("commit_id")
-            if isinstance(head, str) and head != self.head_sha:
-                groups.setdefault(head, []).append(rid)
-        admitted = {}
+            # An unattributed verdict could supersede any historical pair.
+            if not isinstance(head, str) or not re.fullmatch("[a-f0-9]{40}", head):
+                return {}
+            if head == self.head_sha:
+                continue
+            submitted = review.get("submitted_at")
+            if not isinstance(submitted, str) or not re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z",
+                submitted,
+            ):
+                ambiguous.add(head)
+                continue
+            try:
+                when = datetime.fromisoformat(submitted[:-1] + "+00:00")
+            except ValueError:
+                ambiguous.add(head)
+                continue
+            groups.setdefault(head, []).append((when, rid))
+        admitted: dict[str, tuple[frozenset[int], str]] = {}
         scope = f"v6:{self.repository_id}:{self.pull_request}"
         path = f"/repos/{self.repository}/pulls/{self.pull_request}/reviews"
-        for head, ids in groups.items():
-            if len(ids) < 3:
+        for head, rows in groups.items():
+            if head in ambiguous or len(rows) < 3:
                 continue
-            # Only the last publication and its immediately following native
-            # approval qualify. A later App verdict invalidates this proof.
-            last, approval = sorted(ids)[-2:]
+            # A pending review can be created before another review but
+            # submitted after it. IDs identify receipts, never chronology.
+            rows.sort(key=lambda row: row[0])
+            (published_at, last), (approved_at, approval) = rows[-2:]
+            if not rows[-3][0] < published_at < approved_at:
+                continue
             native = self.owned_reviews[approval]
             reviewed = self.owned_reviews[last]
             if (
@@ -2349,7 +2369,7 @@ class _ReviewEvidence:
                 and native.get("body") == payload["body"]
                 and _approval_effect_matches(native, effect[1])
             ):
-                admitted[head] = last, scan.base
+                admitted[head] = frozenset(rid for _, rid in rows[:-2]), scan.base
         return admitted
 
     def superseded_partial(self, review_id: int, instance: str) -> bool:
@@ -2366,7 +2386,7 @@ class _ReviewEvidence:
         pair = self._approved_rescans.get(original.intent.pr_head_sha)
         return (
             pair is not None
-            and review_id < pair[0]
+            and review_id in pair[0]
             and original.base == pair[1]
             and instance in original.targets.instances
         )
