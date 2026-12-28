@@ -1728,3 +1728,288 @@ def test_preplan_hold_verifies_historical_review_head_and_presence(hosted, case)
         h.pr.reviews.pop(0)
     _held(h, SETUP)
     _assert_blocked(h)
+
+
+def _seed_command_reply(
+    h,
+    head,
+    *,
+    command_id,
+    effect_kind,
+    effect_id,
+    root_id=501,
+    wrapper_review_id=9301,
+    omit_app_on_inline=False,
+    include_receipt=True,
+    include_comment=True,
+    tamper_body=False,
+    wrong_parent_thread=False,
+    wrong_target_location=False,
+    wrong_app_id=False,
+    wrong_bot_user=False,
+    receipt_after_hold=False,
+):
+    gen = h.store.generation + 1
+    epoch = h.store.lease_epoch + 1
+    cmd_op = f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:command:{command_id}"
+    _append_owner_and_sync(h, op_id=cmd_op, head=head, gen=gen, epoch=epoch)
+    bot_user = dict(_records(h, OwnerMarkerRecord)[0][0]["user"])
+    app_id = _records(h, OwnerMarkerRecord)[0][0]["performed_via_github_app"]["id"]
+    state_rec = MaintainerStateRecord(
+        record_id=f"maintainer-state:{cmd_op}:{'a' * 12}",
+        operation_id=cmd_op,
+        pr_head_sha=head,
+        paused=False,
+        dispositions=(),
+        actor=bot_user["login"],
+        updated_at="2025-11-29T01:33:20Z",
+    )
+    h.pr.add_comment(format_v6_record_comment(state_rec))
+    reply_marker = f"<!-- reviewsensei:command-reply op={cmd_op} -->"
+    raw_body = f"Recorded.\n\n{reply_marker}"
+    if effect_kind == "inline_reply":
+        target = (
+            f"/repos/{h.slug}/pulls/{workflow.PR_NUMBER}/comments/{root_id + 99}/replies"
+            if wrong_target_location
+            else f"/repos/{h.slug}/pulls/{workflow.PR_NUMBER}/comments/{root_id}/replies"
+        )
+    else:
+        target = (
+            f"/repos/{h.slug}/issues/{workflow.PR_NUMBER + 1}/comments"
+            if wrong_target_location
+            else f"/repos/{h.slug}/issues/{workflow.PR_NUMBER}/comments"
+        )
+    payload = {
+        "schema": "reviewsensei:v6:command-reply:v1",
+        "kind": effect_kind,
+        "source_id": command_id,
+        "root_id": root_id if effect_kind == "inline_reply" else None,
+        "pr_head_sha": head,
+        "target_location": target,
+        "body": raw_body,
+    }
+    digest = canonical_sha256(payload)
+    reply_body = (
+        f"{raw_body}\n\n<!-- reviewsensei:v6:effect op={cmd_op} sha256={digest} -->"
+    )
+    intent_rec = WriteIntentRecord(
+        record_id=f"intent:{cmd_op}:{epoch}",
+        operation_id=cmd_op,
+        pr_head_sha=head,
+        effect_kind=effect_kind,
+        target_location=target,
+        target_digest=canonical_sha256({"body": reply_body}),
+        payload_sha256=digest,
+        writer_epoch=epoch,
+        generation=gen,
+    )
+    h.pr.add_comment(format_v6_record_comment(intent_rec))
+    receipt_rec = CompletionReceiptRecord(
+        record_id=f"receipt:{cmd_op}:{epoch}",
+        operation_id=cmd_op,
+        payload_sha256=digest,
+        github_effect_id=effect_id,
+        writer_epoch=epoch,
+        completed_at="2025-11-29T01:33:20Z",
+    )
+    if include_receipt and not receipt_after_hold:
+        h.pr.add_comment(format_v6_record_comment(receipt_rec))
+    if include_comment:
+        author = dict(bot_user)
+        if wrong_bot_user:
+            author["id"] = bot_user["id"] + 1
+        comment_body = "Tampered command reply." if tamper_body else reply_body
+        if effect_kind == "inline_reply":
+            comment_row = {
+                "id": effect_id,
+                "in_reply_to_id": root_id + 1 if wrong_parent_thread else root_id,
+                "pull_request_review_id": wrapper_review_id,
+                "commit_id": head,
+                "pull_request_url": f"https://api.github.com/repos/{h.slug}/pulls/{workflow.PR_NUMBER}",
+                "body": comment_body,
+                "user": author,
+            }
+            if not omit_app_on_inline:
+                comment_row["performed_via_github_app"] = {
+                    "id": app_id + 1 if wrong_app_id else app_id
+                }
+            h.pr.review_comments.append(comment_row)
+            h.pr.reviews.append(
+                {
+                    "id": wrapper_review_id,
+                    "commit_id": head,
+                    "state": "COMMENTED",
+                    "body": "",
+                    "user": dict(bot_user),
+                    "performed_via_github_app": {"id": app_id},
+                }
+            )
+        else:
+            h.pr.comments.append(
+                {
+                    "id": effect_id,
+                    "body": comment_body,
+                    "html_url": f"https://github.com/{h.slug}/pull/{workflow.PR_NUMBER}#issuecomment-{effect_id}",
+                    "user": author,
+                    "performed_via_github_app": {
+                        "id": app_id + 1 if wrong_app_id else app_id
+                    },
+                }
+            )
+    return cmd_op, receipt_rec
+
+
+@pytest.mark.parametrize(
+    "effect_kind,omit_app_on_inline",
+    [
+        ("inline_reply", False),
+        ("inline_reply", True),
+        ("issue_reply", False),
+    ],
+)
+def test_preplan_hold_recovers_after_receipted_command_reply(
+    hosted, effect_kind, omit_app_on_inline
+):
+    h = hosted
+    assert _run(h, "a" * 40, blocking=True)[0] == 0
+    _seed_command_reply(
+        h,
+        HELD,
+        command_id=801,
+        effect_kind=effect_kind,
+        effect_id=7801,
+        omit_app_on_inline=omit_app_on_inline,
+    )
+    _held(h, SETUP)
+    rc, result, prepared, calls = _run(h, NEW)
+    assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+    assert result["generation"] == 4
+    assert h.store.state == "IDLE" and result["lease_released"]
+
+
+@pytest.mark.parametrize(
+    "effect_kind,case",
+    [
+        ("inline_reply", "missing_receipt"),
+        ("inline_reply", "missing_comment"),
+        ("inline_reply", "tampered_body"),
+        ("inline_reply", "wrong_parent_thread"),
+        ("inline_reply", "wrong_target_location"),
+        ("inline_reply", "wrong_bot_user"),
+        ("inline_reply", "duplicate_effect_id"),
+        ("inline_reply", "late_receipt_after_hold"),
+        ("issue_reply", "missing_receipt"),
+        ("issue_reply", "missing_comment"),
+        ("issue_reply", "tampered_body"),
+        ("issue_reply", "wrong_target_location"),
+        ("issue_reply", "wrong_app_id"),
+        ("issue_reply", "duplicate_effect_id"),
+        ("issue_reply", "late_receipt_after_hold"),
+    ],
+)
+def test_preplan_hold_rejects_invalid_receipted_command_reply(
+    hosted, effect_kind, case
+):
+    h = hosted
+    assert _run(h, "a" * 40, blocking=True)[0] == 0
+    if case == "duplicate_effect_id":
+        _seed_command_reply(
+            h,
+            HELD,
+            command_id=810,
+            effect_kind=effect_kind,
+            effect_id=7810,
+            wrapper_review_id=9810,
+            include_comment=False,
+        )
+        _seed_command_reply(
+            h,
+            HELD,
+            command_id=811,
+            effect_kind=effect_kind,
+            effect_id=7810,
+            wrapper_review_id=9811,
+            include_comment=True,
+        )
+        _held(h, SETUP)
+        _assert_blocked(h)
+        return
+    _cmd_op, receipt_rec = _seed_command_reply(
+        h,
+        HELD,
+        command_id=812,
+        effect_kind=effect_kind,
+        effect_id=7812,
+        omit_app_on_inline=case == "wrong_bot_user",
+        include_receipt=case != "missing_receipt",
+        include_comment=case != "missing_comment",
+        tamper_body=case == "tampered_body",
+        wrong_parent_thread=case == "wrong_parent_thread",
+        wrong_target_location=case == "wrong_target_location",
+        wrong_app_id=case == "wrong_app_id",
+        wrong_bot_user=case == "wrong_bot_user",
+        receipt_after_hold=case == "late_receipt_after_hold",
+    )
+    _held(h, SETUP)
+    if case == "late_receipt_after_hold":
+        # Place the receipt after the hold comment so ordering fails closed.
+        h.pr.add_comment(format_v6_record_comment(receipt_rec))
+    _assert_blocked(h)
+
+
+def test_preplan_hold_rejects_legacy_unreceipted_other_head_command_reply(hosted):
+    h = hosted
+    old = "a" * 40
+    assert _run(h, old, blocking=True)[0] == 0
+    gen = h.store.generation + 1
+    epoch = h.store.lease_epoch + 1
+    cmd_op = f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:command:820"
+    _append_owner_and_sync(h, op_id=cmd_op, head=old, gen=gen, epoch=epoch)
+    bot_user = dict(_records(h, OwnerMarkerRecord)[0][0]["user"])
+    app_id = _records(h, OwnerMarkerRecord)[0][0]["performed_via_github_app"]["id"]
+    state_rec = MaintainerStateRecord(
+        record_id=f"maintainer-state:{cmd_op}:{'b' * 12}",
+        operation_id=cmd_op,
+        pr_head_sha=old,
+        paused=False,
+        dispositions=(),
+        actor=bot_user["login"],
+        updated_at="2025-11-29T01:33:20Z",
+    )
+    h.pr.add_comment(format_v6_record_comment(state_rec))
+    # Human parent comment + legacy unreceipted command-reply ack and empty wrapper review.
+    h.pr.review_comments.append(
+        {
+            "id": 820,
+            "in_reply_to_id": 501,
+            "pull_request_review_id": 1001,
+            "commit_id": old,
+            "body": "@reviewsensei override RS-14D99D acceptable risk",
+            "user": {"id": 4242, "login": "maintainer", "type": "User"},
+        }
+    )
+    h.pr.review_comments.append(
+        {
+            "id": 821,
+            "in_reply_to_id": 501,
+            "pull_request_review_id": 9821,
+            "commit_id": old,
+            "created_at": "2025-11-29T01:33:21Z",
+            "body": f"Recorded.\n\n<!-- reviewsensei:command-reply op={cmd_op} -->",
+            "user": dict(bot_user),
+            "performed_via_github_app": {"id": app_id},
+        }
+    )
+    h.pr.reviews.append(
+        {
+            "id": 9821,
+            "commit_id": old,
+            "state": "COMMENTED",
+            "submitted_at": "2025-11-29T01:33:21Z",
+            "body": "",
+            "user": dict(bot_user),
+            "performed_via_github_app": {"id": app_id},
+        }
+    )
+    _held(h, SETUP)
+    _assert_blocked(h)

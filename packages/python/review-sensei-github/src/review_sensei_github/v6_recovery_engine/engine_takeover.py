@@ -120,6 +120,7 @@ from .effects_and_fencing import (
     _classify_effect,
     _EffectMatch,
     _exact_ledger_marker_at,
+    _is_command_reply_effect,
     _match_native_effects_for_intent,
     _mention_effect_matches,
     _native_review_writer,
@@ -1196,7 +1197,12 @@ class _V6TakeoverBase:
             return True, False, None
         if resp.status not in (200, 201) or not isinstance(resp.body, Mapping):
             return False, False, None
-        if _MENTION_EFFECT.fullmatch(target_op_id) and (
+        if (
+            _MENTION_EFFECT.fullmatch(target_op_id)
+            or _is_command_reply_effect(
+                target_op_id, effect_kind or request.effect_kind
+            )
+        ) and (
             intent is None
             or resp.body.get("id") != candidate_effect_id
             or not _mention_effect_matches(resp.body, intent)

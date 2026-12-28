@@ -1190,7 +1190,11 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.source_comment.update(id=724, body="@reviewsensei review status")
         rc, status = self._invoke_cli("issue_comment")
         self.assertEqual(rc, 0, status)
-        status_body = self.pr.comments[-1]["body"]
+        status_body = next(
+            c["body"]
+            for c in reversed(self.pr.comments)
+            if "<!-- reviewsensei:command-reply op=" in c["body"]
+        )
         self.assertIn("Open blocking findings**: 1", status_body)
         self.assertIn(current.body, status_body)
 
@@ -1201,7 +1205,12 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         rc, missing = self._invoke_cli("issue_comment")
         self.assertEqual(rc, 0, missing)
         self.assertEqual(missing["diagnostic"], "v6_disposition_target_not_found")
-        for reply in (status_body, self.pr.comments[-1]["body"]):
+        latest_reply = next(
+            c["body"]
+            for c in reversed(self.pr.comments)
+            if "<!-- reviewsensei:command-reply op=" in c["body"]
+        )
+        for reply in (status_body, latest_reply):
             self.assertEqual(reply.count(warning), 1)
             for detail in (
                 excluded.path,
@@ -1901,8 +1910,12 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         (check_resolution,) = [
             r for r in resolutions if r["operation_id"].endswith(":check")
         ]
-        self.assertEqual(len(resolutions), 2)
+        (reply_resolution,) = [
+            r for r in resolutions if ":command:466" in r["operation_id"]
+        ]
+        self.assertEqual(len(resolutions), 3)
         self.assertEqual(check_resolution["resolution"], "receipt_present")
+        self.assertEqual(reply_resolution["resolution"], "receipt_present")
         self.assertEqual(resolution["resolution"], "adopted_effect")
         self.assertEqual(resolution["native_effect_id"], approval_id)
         _, replay = self._verify(468)
@@ -2397,7 +2410,11 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.pr.add_comment(format_v6_record_marker(result), is_app=True)
         self.source_comment.update(id=720, body="@reviewsensei review status")
         self._invoke_cli("issue_comment")
-        status = self.pr.comments[-1]["body"]
+        status = next(
+            c["body"]
+            for c in reversed(self.pr.comments)
+            if "<!-- reviewsensei:command-reply op=" in c["body"]
+        )
         self.assertIn("Open blocking findings**: 1", status)
         self.assertIn("Open human-decision findings**: 1", status)
         self._append_partitioned_result(
@@ -2405,7 +2422,11 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         )
         self.source_comment.update(id=721)
         self._invoke_cli("issue_comment")
-        status = self.pr.comments[-1]["body"]
+        status = next(
+            c["body"]
+            for c in reversed(self.pr.comments)
+            if "<!-- reviewsensei:command-reply op=" in c["body"]
+        )
         self.assertIn("Open blocking findings**: 0", status)
         self.assertIn("Open human-decision findings**: 0", status)
 
@@ -2701,7 +2722,12 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertEqual(out_verify_paused["status"], "completed")
         self.assertEqual(out_verify_paused["diagnostic"], "v6_paused_by_maintainer")
         self.assertTrue(out_verify_paused["lease_released"])
-        self.assertIn("paused", self.pr.comments[-1]["body"].lower())
+        latest_verify_reply = next(
+            c["body"]
+            for c in reversed(self.pr.comments)
+            if "<!-- reviewsensei:command-reply op=" in c["body"]
+        )
+        self.assertIn("paused", latest_verify_reply.lower())
 
         # 4. @reviewsensei review status reports current paused & open finding state.
         self.source_comment = {
@@ -2712,7 +2738,12 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         rc_status, out_status = self._invoke_cli("issue_comment")
         self.assertEqual(rc_status, 0, out_status)
         self.assertEqual(out_status["status"], "completed")
-        self.assertIn("Open blocking findings**: 1", self.pr.comments[-1]["body"])
+        latest_status_reply = next(
+            c["body"]
+            for c in reversed(self.pr.comments)
+            if "<!-- reviewsensei:command-reply op=" in c["body"]
+        )
+        self.assertIn("Open blocking findings**: 1", latest_status_reply)
 
         # 5. @reviewsensei review continue unpauses; head already has complete review so no new review run.
         self.source_comment = {
@@ -2750,6 +2781,37 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             )
         )
         self.assertEqual(self.pr.reviews[-1]["state"], "APPROVED")
+
+        # Verify the inline command reply also persisted its durable intent and receipt.
+        inline_op = f"v6:{REPO_ID}:{PR_NUMBER}:command:205"
+        inline_reply_comment = next(
+            rc
+            for rc in self.pr.review_comments
+            if "Recorded human disposition" in rc["body"]
+        )
+        inline_markers = [
+            r
+            for c in self.pr.comments
+            for r in extract_v6_record_markers(c["body"])
+            if getattr(r, "operation_id", None) == inline_op
+        ]
+        (inline_intent,) = [
+            r for r in inline_markers if isinstance(r, WriteIntentRecord)
+        ]
+        (inline_receipt,) = [
+            r for r in inline_markers if isinstance(r, CompletionReceiptRecord)
+        ]
+        self.assertEqual(inline_intent.effect_kind, "inline_reply")
+        self.assertEqual(
+            inline_intent.target_location,
+            f"/repos/{self.slug}/pulls/{PR_NUMBER}/comments/17/replies",
+        )
+        self.assertEqual(
+            inline_intent.target_digest,
+            canonical_sha256({"body": inline_reply_comment["body"]}),
+        )
+        self.assertEqual(inline_receipt.payload_sha256, inline_intent.payload_sha256)
+        self.assertEqual(inline_receipt.github_effect_id, inline_reply_comment["id"])
 
         # 7. Unauthorized actor is rejected before acquiring write lease.
         self.actor_permission = "read"
@@ -2835,6 +2897,116 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertFalse(
             load_v6_maintainer_state(fresh_pr.comments, head_sha=HEAD_A).paused
         )
+
+    def test_command_reply_reconciles_lost_receipt_without_duplicate_post(
+        self,
+    ) -> None:
+        self._seed_review_envelope_and_thread(
+            comments=(ReviewComment("src/a.py", 2, "Needs guard.", blocking=True),)
+        )
+        for event, comment_id, body, is_inline in (
+            ("issue_comment", 881, "@reviewsensei review status", False),
+            (
+                "pull_request_review_comment",
+                882,
+                "@reviewsensei review status",
+                True,
+            ),
+        ):
+            with self.subTest(event=event):
+                op_id = f"v6:{REPO_ID}:{PR_NUMBER}:command:{comment_id}"
+                self.source_comment = {
+                    **self.source_comment,
+                    "id": comment_id,
+                    "body": body,
+                    "in_reply_to_id": 17 if is_inline else None,
+                }
+                orig_handle_app = self.pr.handle_app
+                dropped_receipt = False
+
+                def drop_first_receipt(call: dict[str, Any]):
+                    nonlocal dropped_receipt
+                    if (
+                        not dropped_receipt
+                        and call["method"] == "POST"
+                        and call["path"]
+                        == f"/repos/{self.slug}/issues/{PR_NUMBER}/comments"
+                        and isinstance(call.get("body"), Mapping)
+                        and '"schema":"reviewsensei:v6:receipt:v1"'
+                        in str(call["body"].get("body", ""))
+                        and op_id in str(call["body"].get("body", ""))
+                    ):
+                        dropped_receipt = True
+                        raise ConnectionError("lost receipt post")
+                    status, headers, payload = orig_handle_app(call)
+                    if (
+                        is_inline
+                        and call["method"] == "POST"
+                        and call["path"].endswith("/comments/17/replies")
+                        and status == 201
+                        and isinstance(payload, Mapping)
+                    ):
+                        # Mirror GitHub's pulls/{pr}/comments REST surface omitting performed_via_github_app.
+                        stripped = dict(payload)
+                        stripped.pop("performed_via_github_app", None)
+                        self.pr.review_comments[-1].pop(
+                            "performed_via_github_app", None
+                        )
+                        return status, headers, stripped
+                    return status, headers, payload
+
+                with patch.object(
+                    self.pr, "handle_app", side_effect=drop_first_receipt
+                ):
+                    rc1, out1 = self._invoke_cli(event)
+                self.assertNotEqual(rc1, 0, out1)
+                self.assertEqual(out1["status"], "hold", out1)
+                self.assertEqual(out1["diagnostic"], "v6_ledger_write_unconfirmed")
+                self.assertTrue(dropped_receipt)
+
+                replies_after_first = [
+                    r
+                    for r in (
+                        self.pr.review_comments if is_inline else self.pr.comments
+                    )
+                    if f"<!-- reviewsensei:command-reply op={op_id} -->"
+                    in str(r.get("body", ""))
+                ]
+                self.assertEqual(len(replies_after_first), 1)
+                first_reply_id = replies_after_first[0]["id"]
+
+                # Retry reconciles the already-landed reply and persists its receipt without re-posting.
+                self.pr.run_status = "completed"
+                rc2, out2 = self._invoke_cli(event)
+                self.assertEqual(rc2, 0, out2)
+                self.assertEqual(out2["status"], "completed", out2)
+                self.assertTrue(out2["lease_released"])
+
+                replies_after_retry = [
+                    r
+                    for r in (
+                        self.pr.review_comments if is_inline else self.pr.comments
+                    )
+                    if f"<!-- reviewsensei:command-reply op={op_id} -->"
+                    in str(r.get("body", ""))
+                ]
+                self.assertEqual(len(replies_after_retry), 1)
+                self.assertEqual(replies_after_retry[0]["id"], first_reply_id)
+
+                records = [
+                    r
+                    for c in self.pr.comments
+                    for r in extract_v6_record_markers(c["body"])
+                    if getattr(r, "operation_id", None) == op_id
+                ]
+                intents = [r for r in records if isinstance(r, WriteIntentRecord)]
+                receipts = [
+                    r for r in records if isinstance(r, CompletionReceiptRecord)
+                ]
+                self.assertEqual(len(intents), 1)
+                self.assertEqual(len(receipts), 1)
+                self.assertEqual(receipts[0].github_effect_id, first_reply_id)
+                self.assertEqual(receipts[0].payload_sha256, intents[0].payload_sha256)
 
     def test_unreadable_pause_state_holds_before_lease_or_analysis(self) -> None:
         sizes = []

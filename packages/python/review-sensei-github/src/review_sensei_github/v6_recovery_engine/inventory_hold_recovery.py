@@ -59,7 +59,6 @@ if TYPE_CHECKING:
 _INTERRUPTED_FETCH = re.compile(
     r"failed to fetch git blob [a-f0-9]{40}: GitHub HTTP request failed \(RemoteDisconnected\)"
 )
-_COMMAND_REPLY_TAG_RE = re.compile(r"<!-- reviewsensei:command-reply op=([^\s>]+) -->")
 _REVIEW_EFFECT_KINDS = frozenset(
     {
         "pr_review_publish",
@@ -74,8 +73,7 @@ class _VerifiedHistory:
     inline_reply_intents_by_effect_id: dict[int, WriteIntentRecord]
     issue_reply_intents_by_effect_id: dict[int, WriteIntentRecord]
     published_review_heads: Mapping[int, str]
-    prior_other_head_command_owners: Mapping[str, tuple[OwnerMarkerRecord, str]]
-    prior_mention_ops: frozenset[str]
+    prior_reply_ops: frozenset[str]
     prior_interaction_check_keys: frozenset[tuple[int, int, str]]
     prior_interaction_check_receipt_effects: Mapping[tuple[int, str], int]
 
@@ -98,31 +96,6 @@ def _is_app_record(
         expected_app_id=request.expected_app_id,
         expected_bot_login=login,
         expected_bot_user_id=bot_user_id,
-    )
-
-
-def _within_prior_command_window(
-    ts_raw: object,
-    *,
-    cmd_owner: OwnerMarkerRecord,
-    next_acquired_at: str,
-    hold_owner_acquired: datetime,
-    hold_at: datetime,
-) -> bool:
-    if not isinstance(ts_raw, str):
-        return False
-    try:
-        ts = datetime.fromisoformat(ts_raw)
-        cmd_acq = datetime.fromisoformat(cmd_owner.acquired_at)
-        cmd_exp = datetime.fromisoformat(cmd_owner.expires_at)
-        next_acq = datetime.fromisoformat(next_acquired_at)
-    except (ValueError, TypeError):
-        return False
-    return (
-        cmd_acq <= ts < cmd_exp
-        and ts < next_acq
-        and ts < hold_owner_acquired
-        and ts < hold_at
     )
 
 
@@ -392,7 +365,6 @@ def _published_history(
             ):
                 return None
             published_review_heads[review_rec.github_effect_id] = intent.pr_head_sha
-    owners_by_gen = {o.generation: o for o in ledger.owners}
     for op, owner in review_owners.items():
         verified = ledger.verified_plan_and_prompts(
             operation_id=op, pr_head_sha=owner.pr_head_sha
@@ -468,10 +440,22 @@ def _published_history(
             return None
     prior_interaction_check_keys: set[tuple[int, int, str]] = set()
     prior_interaction_check_receipt_effects: dict[tuple[int, str], int] = {}
-    prior_other_head_command_owners: dict[str, tuple[OwnerMarkerRecord, str]] = {}
+    prior_reply_ops: set[str] = set()
+    inline_reply_intents_by_effect_id: dict[int, WriteIntentRecord] = {}
+    issue_reply_intents_by_effect_id: dict[int, WriteIntentRecord] = {}
+    inline_target_re = re.compile(
+        rf"/repos/{re.escape(request.owner)}/{re.escape(request.repo)}"
+        rf"/pulls/{request.pull_request}/comments/[1-9][0-9]*/replies"
+    )
+    issue_target = (
+        f"/repos/{request.owner}/{request.repo}/issues/{request.pull_request}/comments"
+    )
     for op, owner in command_owners.items():
         if not ledger._has_no_operation_analysis_writes(
-            op, owner.generation, allow_check_run_intents=True
+            op,
+            owner.generation,
+            allow_check_run_intents=True,
+            allow_command_reply_intents=True,
         ):
             return None
         owner_cid = _comment_id(ledger, request, owner)
@@ -501,13 +485,74 @@ def _published_history(
             or i.writer_epoch == owner.lease_epoch
             or i.operation_id == op
         ]
+        reply_intents = [i for i in op_intents if i.operation_id == op]
+        extra_intents = [i for i in op_intents if i.operation_id != op]
+        if len(reply_intents) > 1:
+            return None
+        if reply_intents:
+            reply_intent = reply_intents[0]
+            if (
+                reply_intent.generation != owner.generation
+                or reply_intent.writer_epoch != owner.lease_epoch
+                or reply_intent.pr_head_sha != owner.pr_head_sha
+                or reply_intent.effect_kind not in {"inline_reply", "issue_reply"}
+                or reply_intent.record_id
+                not in {
+                    f"intent:{op}:{owner.lease_epoch}",
+                    f"intent:{op}:g{owner.generation}:{owner.lease_epoch}",
+                }
+            ):
+                return None
+            if reply_intent.effect_kind == "issue_reply":
+                if reply_intent.target_location != issue_target:
+                    return None
+            elif inline_target_re.fullmatch(reply_intent.target_location or "") is None:
+                return None
+            op_receipts = [
+                r
+                for r in ledger.receipts
+                if r.operation_id == op and r.writer_epoch == owner.lease_epoch
+            ]
+            if len(op_receipts) != 1:
+                return None
+            reply_receipt = op_receipts[0]
+            if (
+                reply_receipt.payload_sha256 != reply_intent.payload_sha256
+                or reply_receipt.record_id != f"receipt:{op}:{owner.lease_epoch}"
+                or type(reply_receipt.github_effect_id) is not int
+                or reply_receipt.github_effect_id <= 0
+            ):
+                return None
+            intent_cid = _comment_id(ledger, request, reply_intent)
+            receipt_cid = _comment_id(ledger, request, reply_receipt)
+            if (
+                intent_cid is None
+                or receipt_cid is None
+                or not 0 < owner_cid < intent_cid < receipt_cid
+                or (upper_bound_cid is not None and not receipt_cid < upper_bound_cid)
+            ):
+                return None
+            if reply_intent.effect_kind == "inline_reply":
+                if reply_receipt.github_effect_id in inline_reply_intents_by_effect_id:
+                    return None
+                inline_reply_intents_by_effect_id[reply_receipt.github_effect_id] = (
+                    reply_intent
+                )
+            else:
+                if reply_receipt.github_effect_id in issue_reply_intents_by_effect_id:
+                    return None
+                issue_reply_intents_by_effect_id[reply_receipt.github_effect_id] = (
+                    reply_intent
+                )
+            if owner.generation < hold.generation:
+                prior_reply_ops.add(op)
         chk_ok, chk_effect_id = _verify_interaction_check_write(
             ledger,
             request=request,
             owner=owner,
             owner_cid=owner_cid,
             check_op=check_op,
-            extra_intents=op_intents,
+            extra_intents=extra_intents,
             upper_bound_cid=upper_bound_cid,
         )
         if not chk_ok:
@@ -519,14 +564,6 @@ def _published_history(
             prior_interaction_check_receipt_effects[(owner.lease_epoch, check_op)] = (
                 chk_effect_id
             )
-        if owner.generation < hold.generation and owner.pr_head_sha != hold.pr_head_sha:
-            next_owner = owners_by_gen.get(owner.generation + 1)
-            if next_owner is None:
-                return None
-            prior_other_head_command_owners[op] = (owner, next_owner.acquired_at)
-    prior_mention_ops: set[str] = set()
-    inline_reply_intents_by_effect_id: dict[int, WriteIntentRecord] = {}
-    issue_reply_intents_by_effect_id: dict[int, WriteIntentRecord] = {}
     for op, owner in mention_owners.items():
         match = _MENTION_EFFECT.fullmatch(op)
         if match is None:
@@ -655,7 +692,7 @@ def _published_history(
                 return None
             issue_reply_intents_by_effect_id[receipt.github_effect_id] = primary_intent
         if owner.generation < hold.generation:
-            prior_mention_ops.add(op)
+            prior_reply_ops.add(op)
             if chk_effect_id is not None:
                 prior_interaction_check_keys.add(
                     (owner.generation, owner.lease_epoch, check_op)
@@ -687,8 +724,7 @@ def _published_history(
         inline_reply_intents_by_effect_id=inline_reply_intents_by_effect_id,
         issue_reply_intents_by_effect_id=issue_reply_intents_by_effect_id,
         published_review_heads=published_review_heads,
-        prior_other_head_command_owners=prior_other_head_command_owners,
-        prior_mention_ops=frozenset(prior_mention_ops),
+        prior_reply_ops=frozenset(prior_reply_ops),
         prior_interaction_check_keys=frozenset(prior_interaction_check_keys),
         prior_interaction_check_receipt_effects=prior_interaction_check_receipt_effects,
     )
@@ -923,7 +959,7 @@ def prove_inventory_hold(
             and not (
                 i.generation is not None
                 and i.generation < owner.generation
-                and i.operation_id in history.prior_mention_ops
+                and i.operation_id in history.prior_reply_ops
                 and i.effect_kind in {"inline_reply", "issue_reply"}
             )
             and (i.generation, i.writer_epoch, i.operation_id)
@@ -1020,11 +1056,6 @@ def prove_inventory_hold(
         )
     ):
         return None
-    try:
-        hold_owner_acquired = datetime.fromisoformat(owner.acquired_at)
-        hold_at = datetime.fromisoformat(hold.held_at)
-    except (ValueError, TypeError):
-        return None
     verified_published_review_ids: set[int] = set()
     for item in reviews:
         payload = item.payload
@@ -1047,14 +1078,7 @@ def prove_inventory_hold(
             verified_published_review_ids.add(rid)
     if verified_published_review_ids != set(history.published_review_heads):
         return None
-    review_comments_by_id: dict[int, Mapping[str, Any]] = {}
-    for item in review_comments:
-        rc_raw_id = item.payload.get("id")
-        if type(rc_raw_id) is int:
-            review_comments_by_id[rc_raw_id] = item.payload
     verified_reply_review_ids: set[int] = set()
-    verified_prior_cmd_wrappers: dict[int, tuple[OwnerMarkerRecord, str]] = {}
-    seen_prior_cmd_reply_ops: set[str] = set()
     unaccounted_review_ids: set[int] = set()
     seen_inline_reply_effect_ids: set[int] = set()
     for item in review_comments:
@@ -1086,57 +1110,6 @@ def prove_inventory_hold(
             continue
         if type(rc_review_id) is int and rc_review_id in verified_published_review_ids:
             continue
-        body = payload.get("body")
-        if isinstance(body, str):
-            tags = _COMMAND_REPLY_TAG_RE.findall(body)
-            if (
-                len(tags) == 1
-                and body.rstrip().endswith(
-                    f"<!-- reviewsensei:command-reply op={tags[0]} -->"
-                )
-                and tags[0] in history.prior_other_head_command_owners
-                and tags[0] not in seen_prior_cmd_reply_ops
-            ):
-                cmd_op = tags[0]
-                try:
-                    src_id = int(cmd_op.rsplit(":", 1)[1])
-                except (IndexError, ValueError):
-                    return None
-                src = review_comments_by_id.get(src_id)
-                if src is None or _is_app_record(
-                    src,
-                    request=request,
-                    login=login,
-                    bot_user_id=actor["id"],
-                ):
-                    return None
-                expected_root = (
-                    src.get("in_reply_to_id")
-                    if type(src.get("in_reply_to_id")) is int
-                    else src.get("id")
-                )
-                cmd_owner, next_acq = history.prior_other_head_command_owners[cmd_op]
-                if (
-                    type(expected_root) is int
-                    and expected_root > 0
-                    and payload.get("in_reply_to_id") == expected_root
-                    and _within_prior_command_window(
-                        payload.get("created_at"),
-                        cmd_owner=cmd_owner,
-                        next_acquired_at=next_acq,
-                        hold_owner_acquired=hold_owner_acquired,
-                        hold_at=hold_at,
-                    )
-                ):
-                    seen_prior_cmd_reply_ops.add(cmd_op)
-                    if type(rc_review_id) is int and rc_review_id > 0:
-                        if rc_review_id in verified_prior_cmd_wrappers:
-                            return None
-                        verified_prior_cmd_wrappers[rc_review_id] = (
-                            cmd_owner,
-                            next_acq,
-                        )
-                    continue
         return None
     if seen_inline_reply_effect_ids != set(history.inline_reply_intents_by_effect_id):
         return None
@@ -1172,7 +1145,6 @@ def prove_inventory_hold(
         ):
             continue
         rid = payload.get("id")
-        r_commit = payload.get("commit_id")
         if type(rid) is int and rid in verified_published_review_ids:
             continue
         if (
@@ -1180,23 +1152,6 @@ def prove_inventory_hold(
             and not str(payload.get("body") or "").strip()
             and type(rid) is int
             and rid in allowed_wrapper_review_ids
-        ):
-            continue
-        if (
-            payload.get("state") == "COMMENTED"
-            and not str(payload.get("body") or "").strip()
-            and type(rid) is int
-            and rid in verified_prior_cmd_wrappers
-            and rid not in unaccounted_review_ids
-            and r_commit == verified_prior_cmd_wrappers[rid][0].pr_head_sha
-            and r_commit != head
-            and _within_prior_command_window(
-                payload.get("submitted_at"),
-                cmd_owner=verified_prior_cmd_wrappers[rid][0],
-                next_acquired_at=verified_prior_cmd_wrappers[rid][1],
-                hold_owner_acquired=hold_owner_acquired,
-                hold_at=hold_at,
-            )
         ):
             continue
         return None

@@ -92,7 +92,12 @@ from .v6_recovery_engine import (
     StaleWriterOwnershipError,
     TakeoverReconciliationResult,
     V6RecoveryEngine,
+    _AmbiguousWriteOutcomeError,
+    _inline_reply_matches_intent,
+    _mention_effect_matches,
+    _native_review_writer,
     _ThrottlePausedSignal,
+    _UnconfirmedLedgerRecord,
     render_v6_hold_summary,
     write_v6_step_summary,
 )
@@ -102,9 +107,12 @@ from .v6_recovery_ledger import (
     GitHubThrottleCheckpoint,
     MaintainerStateRecord,
     OwnerMarkerRecord,
+    WriteIntentRecord,
     WriterOwnershipProof,
     canonical_sha256,
+    effect_tag,
     extract_v6_record_markers,
+    reconcile_immutable_records,
     record_to_dict,
     redact_secrets,
     verify_app_authored_record,
@@ -1257,6 +1265,11 @@ class V6PilotRunner:
         existing_owners: list[OwnerMarkerRecord] = []
         existing_record_ids: set[str] = set()
         existing_state_operation_ids: set[str] = set()
+        existing_reply_intents: list[
+            tuple[WriteIntentRecord, Mapping[str, Any], int | None]
+        ] = []
+        existing_reply_receipts: list[CompletionReceiptRecord] = []
+        existing_comment_ids_by_record_id: dict[str, int] = {}
         for comment in issue_comments:
             body_text = comment.get("body")
             if (
@@ -1275,14 +1288,31 @@ class V6PilotRunner:
                 recs = extract_v6_record_markers(body_text, strict=False)
             except ReviewInputError:
                 continue
+            raw_cid = comment.get("id")
+            comment_cid = raw_cid if type(raw_cid) is int and raw_cid > 0 else None
             for rec in recs:
                 rec_id = getattr(rec, "record_id", None)
                 if isinstance(rec_id, str):
                     existing_record_ids.add(rec_id)
+                    if comment_cid is not None:
+                        existing_comment_ids_by_record_id.setdefault(
+                            rec_id, comment_cid
+                        )
                 if isinstance(rec, MaintainerStateRecord):
                     existing_state_operation_ids.add(rec.operation_id)
                 if isinstance(rec, OwnerMarkerRecord):
                     existing_owners.append(rec)
+                if (
+                    isinstance(rec, WriteIntentRecord)
+                    and rec.operation_id == config.operation_id
+                    and rec.effect_kind in {"inline_reply", "issue_reply"}
+                ):
+                    existing_reply_intents.append((rec, comment, comment_cid))
+                if (
+                    isinstance(rec, CompletionReceiptRecord)
+                    and rec.operation_id == config.operation_id
+                ):
+                    existing_reply_receipts.append(rec)
 
         cmd_result = execute_v6_maintainer_command(
             dual_client=dual_client,
@@ -1415,31 +1445,271 @@ class V6PilotRunner:
             or cmd_result.state_record.operation_id in existing_state_operation_ids
         )
         inline_command = config.event == GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT
-        reply_comments = issue_comments
-        if inline_command and cmd_result.reply_body and op.root_id is not None:
-            reply_comments = self._paginate_workflow_get(
-                dual_client,
-                endpoint_id="pr_review_comments",
-                initial_path=f"/repos/{config.owner}/{config.repo}/pulls/{config.pull_request}/comments?per_page=100",
-                config=config,
+        issue_comments_path = (
+            f"/repos/{config.owner}/{config.repo}/issues/{config.pull_request}/comments"
+        )
+        command_resolutions: list[dict[str, Any]] = []
+        reply_receipt_verified = True
+
+        def _command_reply_hold(
+            blocker: str, missing: tuple[str, ...]
+        ) -> tuple[
+            RecoveryOutcome | None,
+            str,
+            str | None,
+            int | None,
+            list[dict[str, Any]],
+            bool,
+            V6MaintainerState | None,
+            Sequence[Mapping[str, Any]] | None,
+            tuple[str, ...],
+            str | None,
+        ]:
+            return (
+                RecoveryHold(
+                    operation_id=config.operation_id,
+                    blocker=blocker,
+                    missing_evidence=missing,
+                    model_calls_started=0,
+                    zero_model_calls_started=True,
+                ),
+                "hold",
+                blocker,
+                current_gen_owner_cid,
+                command_resolutions,
+                False,
+                cmd_result.updated_state,
+                None,
+                (),
+                None,
             )
-        reply_already_posted = any(
-            verify_app_authored_record(
-                c,
+
+        def _build_command_reply_envelope(
+            *,
+            effect_kind: str,
+            target_location: str,
+            base_body: str,
+        ) -> tuple[str, str, str]:
+            raw_body = f"{base_body}\n\n{reply_marker}"
+            payload = {
+                "schema": "reviewsensei:v6:command-reply:v1",
+                "kind": effect_kind,
+                "source_id": op.source_id,
+                "root_id": op.root_id if effect_kind == "inline_reply" else None,
+                "pr_head_sha": config.head_sha,
+                "target_location": target_location,
+                "body": raw_body,
+            }
+            payload_sha256 = canonical_sha256(payload)
+            tagged_body = (
+                f"{raw_body}\n\n{effect_tag(config.operation_id, payload_sha256)}"
+            )
+            return tagged_body, payload_sha256, canonical_sha256({"body": tagged_body})
+
+        def _reply_response_effect_id(
+            resp_body: Any,
+            *,
+            intent_rec: WriteIntentRecord,
+            reply_writer: Any,
+        ) -> int | None:
+            if not isinstance(resp_body, Mapping):
+                return None
+            raw_eff_id = resp_body.get("id")
+            if type(raw_eff_id) is not int or raw_eff_id <= 0:
+                return None
+            if intent_rec.effect_kind == "inline_reply":
+                app_info = resp_body.get("performed_via_github_app")
+                if app_info is None and expected_app_id is not None:
+                    authored = (
+                        reply_writer is not None
+                        and reply_writer.app_id == expected_app_id
+                        and verify_app_authored_record(
+                            resp_body,
+                            expected_bot_login=reply_writer.login,
+                            expected_bot_user_id=reply_writer.user_id,
+                        )
+                    )
+                else:
+                    authored = verify_app_authored_record(
+                        resp_body,
+                        expected_app_id=expected_app_id,
+                        expected_bot_login=config.expected_bot_login,
+                        expected_bot_user_id=config.expected_bot_user_id,
+                    )
+                return (
+                    raw_eff_id
+                    if authored and _inline_reply_matches_intent(resp_body, intent_rec)
+                    else None
+                )
+            authored = verify_app_authored_record(
+                resp_body,
                 expected_app_id=expected_app_id,
                 expected_bot_login=config.expected_bot_login,
                 expected_bot_user_id=config.expected_bot_user_id,
             )
-            and isinstance(c.get("body"), str)
-            and reply_marker in c["body"]
-            for c in reply_comments
-        )
-        issue_comments_path = (
-            f"/repos/{config.owner}/{config.repo}/issues/{config.pull_request}/comments"
-        )
+            return (
+                raw_eff_id
+                if authored and _mention_effect_matches(resp_body, intent_rec)
+                else None
+            )
 
         guard = NoProgressGuard(operation_id=config.operation_id)
         current_gen_owner_cid = owner_comment_id
+        reply_summary = reconcile_immutable_records(
+            tuple(intent for intent, _, _ in existing_reply_intents),
+            tuple(existing_reply_receipts),
+        )
+        if reply_summary.conflicting_records or reply_summary.orphan_receipts:
+            return _command_reply_hold(
+                "contradictory_effect_match",
+                (f"effect_verification:{config.operation_id}",),
+            )
+        if (
+            len(reply_summary.matched_receipts) > 1
+            or len(reply_summary.unreconciled_intents) > 1
+        ):
+            return _command_reply_hold(
+                "ambiguous_write_outcome",
+                (f"effect_verification:{config.operation_id}",),
+            )
+
+        reply_already_posted = False
+        unreconciled_not_landed: (
+            tuple[WriteIntentRecord, Mapping[str, Any], int | None, Any] | None
+        ) = None
+        if reply_summary.matched_receipts and not reply_summary.unreconciled_intents:
+            matched_receipt = reply_summary.matched_receipts[0]
+            reply_already_posted = True
+            for intent_rec, _comment_payload, intent_cid in existing_reply_intents:
+                if (
+                    intent_rec.operation_id == matched_receipt.operation_id
+                    and intent_rec.writer_epoch == matched_receipt.writer_epoch
+                    and intent_rec.payload_sha256 == matched_receipt.payload_sha256
+                ):
+                    receipt_cid = existing_comment_ids_by_record_id.get(
+                        matched_receipt.record_id
+                    )
+                    if (
+                        intent_rec.generation == grant.generation
+                        and intent_cid is not None
+                        and receipt_cid is not None
+                    ):
+                        command_resolutions.append(
+                            {
+                                "operation_id": intent_rec.operation_id,
+                                "intent_comment_id": intent_cid,
+                                "resolution": "receipt_present",
+                                "receipt_comment_id": receipt_cid,
+                            }
+                        )
+                    break
+        elif reply_summary.unreconciled_intents:
+            pending_intent = reply_summary.unreconciled_intents[0]
+            pending_payload, pending_cid = next(
+                (payload, cid)
+                for intent, payload, cid in existing_reply_intents
+                if intent == pending_intent
+            )
+            pending_writer = _native_review_writer(
+                pending_intent,
+                pending_payload,
+                expected_app_id=expected_app_id,
+                expected_bot_login=config.expected_bot_login,
+                expected_bot_user_id=config.expected_bot_user_id,
+            )
+            if current_gen_owner_cid is None:
+                current_gen_owner_cid = engine._persist_owner_marker_if_needed(
+                    request=request,
+                    guard=guard,
+                    prior_hint=None,
+                    existing_owners=tuple(existing_owners),
+                )
+            outcome_known, landed, verified_id, _gets = (
+                engine._reconcile_effect_surface(
+                    request=request,
+                    guard=guard,
+                    prior_hint=None,
+                    expected_payload_sha256=pending_intent.payload_sha256,
+                    scanned_reviews=(),
+                    expected_head_sha=pending_intent.pr_head_sha,
+                    rescan_before_verify=True,
+                    operation_id=pending_intent.operation_id,
+                    effect_kind=pending_intent.effect_kind,
+                    intent=pending_intent,
+                    review_writer=pending_writer,
+                )
+            )
+            if not outcome_known:
+                return _command_reply_hold(
+                    "ambiguous_write_outcome",
+                    (
+                        f"effect_verification:{pending_intent.operation_id}:{pending_intent.payload_sha256}",
+                    ),
+                )
+            if landed and verified_id is not None:
+                try:
+                    _receipt, _rgets, receipt_cid = engine._persist_completion_receipt(
+                        request=request,
+                        guard=guard,
+                        prior_hint=None,
+                        github_effect_id=verified_id,
+                        payload_sha256=pending_intent.payload_sha256,
+                        existing_receipts=existing_reply_receipts,
+                        comment_ids_by_record_id=existing_comment_ids_by_record_id,
+                        operation_id=pending_intent.operation_id,
+                        effect_writer_epoch=pending_intent.writer_epoch,
+                    )
+                except (StaleWriterOwnershipError, _ThrottlePausedSignal):
+                    raise
+                except Exception:
+                    return _command_reply_hold(
+                        "v6_ledger_write_unconfirmed",
+                        (
+                            f"completion_receipt:{pending_intent.operation_id}:{pending_intent.payload_sha256}",
+                        ),
+                    )
+                if (
+                    pending_intent.generation == grant.generation
+                    and pending_cid is not None
+                    and receipt_cid is not None
+                ):
+                    command_resolutions.append(
+                        {
+                            "operation_id": pending_intent.operation_id,
+                            "intent_comment_id": pending_cid,
+                            "resolution": "receipt_present",
+                            "receipt_comment_id": receipt_cid,
+                        }
+                    )
+                reply_already_posted = True
+            else:
+                unreconciled_not_landed = (
+                    pending_intent,
+                    pending_payload,
+                    pending_cid,
+                    pending_writer,
+                )
+        else:
+            reply_comments = issue_comments
+            if inline_command and cmd_result.reply_body and op.root_id is not None:
+                reply_comments = self._paginate_workflow_get(
+                    dual_client,
+                    endpoint_id="pr_review_comments",
+                    initial_path=f"/repos/{config.owner}/{config.repo}/pulls/{config.pull_request}/comments?per_page=100",
+                    config=config,
+                )
+            reply_already_posted = any(
+                verify_app_authored_record(
+                    c,
+                    expected_app_id=expected_app_id,
+                    expected_bot_login=config.expected_bot_login,
+                    expected_bot_user_id=config.expected_bot_user_id,
+                )
+                and isinstance(c.get("body"), str)
+                and reply_marker in c["body"]
+                for c in reply_comments
+            )
+
         if current_gen_owner_cid is None:
             current_gen_owner_cid = engine._persist_owner_marker_if_needed(
                 request=request,
@@ -1447,6 +1717,208 @@ class V6PilotRunner:
                 prior_hint=None,
                 existing_owners=tuple(existing_owners),
             )
+
+        def _post_receipted_command_reply(
+            *,
+            reply_effect_kind: str,
+            reply_target_path: str,
+            base_body: str,
+        ) -> (
+            tuple[
+                RecoveryOutcome | None,
+                str,
+                str | None,
+                int | None,
+                list[dict[str, Any]],
+                bool,
+                V6MaintainerState | None,
+                Sequence[Mapping[str, Any]] | None,
+                tuple[str, ...],
+                str | None,
+            ]
+            | None
+        ):
+            nonlocal current_gen_owner_cid
+            if op.source_id is None or op.source_id <= 0:
+                return _command_reply_hold(
+                    "ambiguous_write_outcome",
+                    (f"effect_verification:{config.operation_id}",),
+                )
+            tagged_body, payload_sha256, target_digest = _build_command_reply_envelope(
+                effect_kind=reply_effect_kind,
+                target_location=reply_target_path,
+                base_body=base_body,
+            )
+            if unreconciled_not_landed is not None:
+                intent_rec, _intent_payload, intent_cid, reply_writer = (
+                    unreconciled_not_landed
+                )
+                if (
+                    intent_rec.effect_kind != reply_effect_kind
+                    or intent_rec.target_location != reply_target_path
+                    or intent_rec.pr_head_sha != config.head_sha
+                    or intent_rec.payload_sha256 != payload_sha256
+                    or intent_rec.target_digest != target_digest
+                ):
+                    return _command_reply_hold(
+                        "ambiguous_write_outcome",
+                        (
+                            f"effect_verification:{intent_rec.operation_id}:{intent_rec.payload_sha256}",
+                        ),
+                    )
+            else:
+                intent_rec = WriteIntentRecord(
+                    record_id=f"intent:{config.operation_id}:{grant.lease_epoch}",
+                    operation_id=config.operation_id,
+                    writer_epoch=grant.lease_epoch,
+                    pr_head_sha=config.head_sha,
+                    effect_kind=reply_effect_kind,
+                    payload_sha256=payload_sha256,
+                    target_digest=target_digest,
+                    generation=grant.generation,
+                    target_location=reply_target_path,
+                )
+                try:
+                    confirmed_intent = engine._post_publication_record(
+                        request, guard, None, intent_rec, "write_intent"
+                    )
+                except (StaleWriterOwnershipError, _ThrottlePausedSignal):
+                    raise
+                except _UnconfirmedLedgerRecord:
+                    return _command_reply_hold(
+                        "v6_ledger_write_unconfirmed",
+                        (
+                            f"write_intent:{intent_rec.operation_id}:{intent_rec.payload_sha256}",
+                        ),
+                    )
+                raw_intent_cid = confirmed_intent.get("id")
+                intent_cid = (
+                    raw_intent_cid
+                    if type(raw_intent_cid) is int and raw_intent_cid > 0
+                    else None
+                )
+                reply_writer = _native_review_writer(
+                    intent_rec,
+                    confirmed_intent,
+                    expected_app_id=expected_app_id,
+                    expected_bot_login=config.expected_bot_login,
+                    expected_bot_user_id=config.expected_bot_user_id,
+                )
+
+            if verify_post_write is not None:
+                verify_post_write(
+                    reply_effect_kind, reply_effect_kind, reply_target_path
+                )
+            verified_reply_id: int | None = None
+            try:
+                reply_resp = dual_client.execute(
+                    reply_effect_kind,
+                    method="POST",
+                    path=reply_target_path,
+                    event=config.event,
+                    visibility=config.visibility,
+                    granted_scopes=config.granted_scopes,
+                    credential_kind=CredentialKind.APP_BROKER,
+                    body={"body": tagged_body},
+                    now_epoch=self.clock(),
+                )
+            except (StaleWriterOwnershipError, _ThrottlePausedSignal):
+                raise
+            except (
+                _AmbiguousWriteOutcomeError,
+                GitHubHTTPTransientError,
+                TimeoutError,
+                ConnectionError,
+                OSError,
+            ):
+                reply_resp = None
+
+            if reply_resp is not None and reply_resp.status in {
+                400,
+                403,
+                404,
+                409,
+                410,
+                413,
+                422,
+            }:
+                return _command_reply_hold(
+                    "v6_command_reply_rejected",
+                    (
+                        f"effect_verification:{intent_rec.operation_id}:{intent_rec.payload_sha256}",
+                    ),
+                )
+            if reply_resp is not None and reply_resp.status in {200, 201}:
+                verified_reply_id = _reply_response_effect_id(
+                    reply_resp.body,
+                    intent_rec=intent_rec,
+                    reply_writer=reply_writer,
+                )
+            if verified_reply_id is None:
+                outcome_known, landed, reconciled_id, _gets = (
+                    engine._reconcile_effect_surface(
+                        request=request,
+                        guard=guard,
+                        prior_hint=None,
+                        expected_payload_sha256=intent_rec.payload_sha256,
+                        scanned_reviews=(),
+                        expected_head_sha=intent_rec.pr_head_sha,
+                        rescan_before_verify=True,
+                        operation_id=intent_rec.operation_id,
+                        effect_kind=intent_rec.effect_kind,
+                        intent=intent_rec,
+                        review_writer=reply_writer,
+                    )
+                )
+                if (
+                    not outcome_known
+                    or not landed
+                    or type(reconciled_id) is not int
+                    or reconciled_id <= 0
+                ):
+                    return _command_reply_hold(
+                        "ambiguous_write_outcome",
+                        (
+                            f"effect_verification:{intent_rec.operation_id}:{intent_rec.payload_sha256}",
+                        ),
+                    )
+                verified_reply_id = reconciled_id
+
+            try:
+                _receipt, _rgets, receipt_cid = engine._persist_completion_receipt(
+                    request=request,
+                    guard=guard,
+                    prior_hint=None,
+                    github_effect_id=verified_reply_id,
+                    payload_sha256=intent_rec.payload_sha256,
+                    existing_receipts=existing_reply_receipts,
+                    comment_ids_by_record_id=existing_comment_ids_by_record_id,
+                    operation_id=intent_rec.operation_id,
+                    effect_writer_epoch=intent_rec.writer_epoch,
+                )
+            except (StaleWriterOwnershipError, _ThrottlePausedSignal):
+                raise
+            except Exception:
+                return _command_reply_hold(
+                    "v6_ledger_write_unconfirmed",
+                    (
+                        f"completion_receipt:{intent_rec.operation_id}:{intent_rec.payload_sha256}",
+                    ),
+                )
+            if (
+                intent_rec.generation == grant.generation
+                and intent_cid is not None
+                and receipt_cid is not None
+            ):
+                command_resolutions.append(
+                    {
+                        "operation_id": intent_rec.operation_id,
+                        "intent_comment_id": intent_cid,
+                        "resolution": "receipt_present",
+                        "receipt_comment_id": receipt_cid,
+                    }
+                )
+            return None
 
         if inline_command:
             needs_inline_state = (
@@ -1481,23 +1953,18 @@ class V6PilotRunner:
                     now_epoch=self.clock(),
                 )
             if needs_inline_reply:
+                assert cmd_result.reply_body is not None
                 inline_reply_path = (
                     f"/repos/{config.owner}/{config.repo}/pulls/"
                     f"{config.pull_request}/comments/{op.root_id}/replies"
                 )
-                if verify_post_write is not None:
-                    verify_post_write("inline_reply", "inline_reply", inline_reply_path)
-                dual_client.execute(
-                    "inline_reply",
-                    method="POST",
-                    path=inline_reply_path,
-                    event=config.event,
-                    visibility=config.visibility,
-                    granted_scopes=config.granted_scopes,
-                    credential_kind=CredentialKind.APP_BROKER,
-                    body={"body": f"{cmd_result.reply_body}\n\n{reply_marker}"},
-                    now_epoch=self.clock(),
+                reply_hold = _post_receipted_command_reply(
+                    reply_effect_kind="inline_reply",
+                    reply_target_path=inline_reply_path,
+                    base_body=cmd_result.reply_body,
                 )
+                if reply_hold is not None:
+                    return reply_hold
         else:
             needs_issue_state = (
                 cmd_result.state_comment_body is not None
@@ -1515,33 +1982,22 @@ class V6PilotRunner:
                 config.workflow_operation.verify()
             if needs_issue_state:
                 assert cmd_result.state_comment_body is not None
-                if verify_post_write is not None:
-                    verify_post_write("issue_reply", "issue_reply", issue_comments_path)
-                dual_client.execute(
-                    "issue_reply",
-                    method="POST",
-                    path=issue_comments_path,
-                    event=config.event,
-                    visibility=config.visibility,
-                    granted_scopes=config.granted_scopes,
-                    credential_kind=CredentialKind.APP_BROKER,
-                    body={"body": f"{cmd_result.state_comment_body}\n\n{reply_marker}"},
-                    now_epoch=self.clock(),
+                reply_hold = _post_receipted_command_reply(
+                    reply_effect_kind="issue_reply",
+                    reply_target_path=issue_comments_path,
+                    base_body=cmd_result.state_comment_body,
                 )
+                if reply_hold is not None:
+                    return reply_hold
             elif needs_issue_reply:
-                if verify_post_write is not None:
-                    verify_post_write("issue_reply", "issue_reply", issue_comments_path)
-                dual_client.execute(
-                    "issue_reply",
-                    method="POST",
-                    path=issue_comments_path,
-                    event=config.event,
-                    visibility=config.visibility,
-                    granted_scopes=config.granted_scopes,
-                    credential_kind=CredentialKind.APP_BROKER,
-                    body={"body": f"{cmd_result.reply_body}\n\n{reply_marker}"},
-                    now_epoch=self.clock(),
+                assert cmd_result.reply_body is not None
+                reply_hold = _post_receipted_command_reply(
+                    reply_effect_kind="issue_reply",
+                    reply_target_path=issue_comments_path,
+                    base_body=cmd_result.reply_body,
                 )
+                if reply_hold is not None:
+                    return reply_hold
 
         if (
             cmd_result.should_trigger_review
@@ -1583,7 +2039,7 @@ class V6PilotRunner:
                 review_remaining=False,
             )
             rev_outcome = engine.recover_and_publish(review_request)
-            resolutions: list[dict[str, Any]] = []
+            resolutions: list[dict[str, Any]] = list(command_resolutions)
             owner_cid = current_gen_owner_cid
             verified_before_release = False
             if isinstance(rev_outcome, RecoveryCompleted):
@@ -1609,9 +2065,12 @@ class V6PilotRunner:
                                 "receipt_comment_id": rev_outcome.receipt_comment_id,
                             }
                         )
-                        verified_before_release = True
+                        verified_before_release = reply_receipt_verified
                 else:
-                    verified_before_release = rev_outcome.receipt_comment_id is not None
+                    verified_before_release = (
+                        rev_outcome.receipt_comment_id is not None
+                        and reply_receipt_verified
+                    )
                 return (
                     rev_outcome,
                     "completed",
@@ -1655,8 +2114,8 @@ class V6PilotRunner:
             "completed",
             cmd_result.diagnostic,
             current_gen_owner_cid,
-            [],
-            True,
+            command_resolutions,
+            reply_receipt_verified,
             cmd_result.updated_state,
             review_payloads,
             cmd_result.resolved_fingerprints,
@@ -3811,6 +4270,17 @@ class V6PilotRunner:
                 )
                 skip_post_delivery = (
                     recovery_outcome is None and post_review_payloads is None
+                ) or (
+                    outcome_status == "hold"
+                    and post_review_payloads is None
+                    and isinstance(recovery_outcome, RecoveryHold)
+                    and recovery_outcome.blocker
+                    in {
+                        "ambiguous_write_outcome",
+                        "contradictory_effect_match",
+                        "v6_ledger_write_unconfirmed",
+                        "v6_command_reply_rejected",
+                    }
                 )
             else:
                 reaction_id = self._best_effort_add_mention_reaction(
