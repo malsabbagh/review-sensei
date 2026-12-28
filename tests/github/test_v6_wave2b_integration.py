@@ -1628,6 +1628,81 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertEqual(out["approval_review_id"], self.pr.reviews[-1]["id"])
         self.assertEqual(self.pr.reviews[-1]["commit_id"], head)
 
+    def test_lost_linked_approval_recovers_without_reposting_at_tied_time(self) -> None:
+        self._seed_original_finding()
+        self.source_comment.update(id=494, body="@reviewsensei rescan")
+        send = self.pr.handle_app
+        approvals = []
+
+        def lose_after_storage(call):
+            result = send(call)
+            if (call.get("body") or {}).get("event") == "APPROVE":
+                approvals.append(self.pr.reviews[-1]["id"])
+                raise TimeoutError("approval response unavailable")
+            if approvals and call["method"] == "GET" and "/reviews/" in call["path"]:
+                raise TimeoutError("initial readback unavailable")
+            return result
+
+        with (
+            patch.object(self.pr, "handle_app", side_effect=lose_after_storage),
+            patch(
+                "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+                return_value=self._fresh_context(),
+            ),
+        ):
+            rc, held = self._invoke_cli("issue_comment")
+        self.assertEqual(rc, 1, held)
+        self.assertFalse(held["lease_released"])
+        self.assertIn(
+            "approval_write_outcome_unverified", held["post_delivery_diagnostics"]
+        )
+        self._stamp_review_order()
+        _, scan, approval = self.pr.reviews
+        scan["submitted_at"] = approval["submitted_at"]
+        self.assertEqual(approvals, [approval["id"]])
+        _, intent = self._rescan_approval_intent()
+
+        def receipts_for(effect_id):
+            return [
+                record
+                for row in self.pr.comments
+                for record in extract_v6_record_markers(row["body"])
+                if isinstance(record, CompletionReceiptRecord)
+                and record.github_effect_id == effect_id
+            ]
+
+        (confirmed,) = receipts_for(scan["id"])
+        self.assertEqual(
+            intent.record_id,
+            f"intent:{intent.operation_id}:{intent.writer_epoch}:rescan:"
+            + canonical_sha256(record_to_dict(confirmed)),
+        )
+        self.assertEqual(receipts_for(approval["id"]), [])
+        with patch.object(self.pr, "handle_app", wraps=send) as recovery:
+            rc, recovered = self._verify(495)
+        self.assertEqual(rc, 0, recovered)
+        self.assertTrue(recovered["lease_released"])
+        self.assertEqual(recovered["model_calls_started"], 0)
+        self.assertEqual(recovered["approval_review_id"], approval["id"])
+        self.assertFalse(
+            any(
+                (call.args[0].get("body") or {}).get("event") == "APPROVE"
+                for call in recovery.call_args_list
+            )
+        )
+        self.assertEqual(self._rescan_approval_intent()[1], intent)
+        (receipt,) = receipts_for(approval["id"])
+        self.assertEqual(receipt.writer_epoch, intent.writer_epoch)
+        self.assertEqual(receipt.operation_id, intent.operation_id)
+        self.assertEqual(receipt.payload_sha256, intent.payload_sha256)
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+        head = "d" * 40
+        history = self._successor_history(head)
+        self.assertEqual(history.prior_findings, ())
+        rc, out = self._review_successor(head, history)
+        self.assertEqual((rc, out["check_conclusion"]), (0, "success"), out)
+        self.assertEqual(self.pr.reviews[-1]["commit_id"], head)
+
     def _rescan_approval_intent(self):
         (pair,) = [
             (row, record)
