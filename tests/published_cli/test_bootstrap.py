@@ -675,7 +675,7 @@ class BootstrapContracts(unittest.TestCase):
     def test_current_operation_receipts_require_the_declared_inventory(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "results.json"
-            for name, count in (("operations", 62), ("operation_state", 96)):
+            for name, count in (("operations", 62), ("operation_state", 130)):
                 ids = operation_inventory(name)
                 self.assertEqual(len(ids), count)
                 if name == "operations":
@@ -693,6 +693,34 @@ class BootstrapContracts(unittest.TestCase):
                         "tests.github.test_v6_wave2b_integration.V6Wave2BIntegrationTests."
                         + method
                         for method in (
+                            "test_approved_rescan_of_partial_review_stays_superseded_on_next_head",
+                            "test_historical_rescan_proofs_are_loaded_only_for_the_requested_head",
+                            "test_approved_rescan_cannot_retire_a_reopened_partial_blocker",
+                            "test_complete_review_without_confirmed_rescan_keeps_partial_blocker_open",
+                            "test_rescan_with_tied_or_missing_submission_order_keeps_blocker_open",
+                            "test_third_tied_or_unattributed_review_blocks_live_rescan_supersession",
+                            "test_retry_with_existing_approval_rejects_newly_reopened_root",
+                            "test_mismatched_approval_receipt_payload_rejects_same_head_rescan_root",
+                            "test_different_writer_owner_cannot_mint_linked_rescan_approval",
+                            "test_verify_after_reopened_partial_blocker_without_root_proof_holds",
+                            "test_competing_approval_blocks_same_head_rescan_replay",
+                            "test_authenticated_same_head_rescan_root_allows_verify_replay",
+                            "test_non_clean_confirmed_rescan_cannot_skip_open_partial_blocker",
+                            "test_rewriting_approval_intent_id_cannot_claim_resolved_root_superseded",
+                            "test_rescan_with_changed_policy_cannot_retire_partial_finding",
+                            "test_rescan_with_changed_config_cannot_retire_partial_finding",
+                            "test_rescan_proof_requires_matching_policy_and_config_binding",
+                            "test_lost_linked_approval_recovers_without_reposting_at_tied_time",
+                            "test_historical_rescan_requires_unambiguous_submission_order",
+                            "test_historical_rescan_must_retain_its_publication_and_approval_proof",
+                            "test_duplicate_open_blocking_threads_block_rescan_approval",
+                            "test_duplicate_open_advisory_threads_allow_rescan_without_supersedes",
+                            "test_resolved_duplicate_does_not_block_superseding_the_remaining_open_root",
+                            "test_approval_supersession_capacity_holds_at_intent_boundary",
+                            "test_ambiguous_origin_threads_cannot_share_a_rescan_proof",
+                            "test_duplicate_classified_advisories_stay_open_without_blocking",
+                            "test_dismissed_rescan_approval_does_not_satisfy_next_head",
+                            "test_an_approval_on_the_origin_does_not_retire_a_different_open_thread",
                             "test_workspace_rebuild_reports_native_approval_and_preserves_batches",
                             "test_workspace_rebuild_uses_the_two_native_instances_without_copying_prose",
                             "test_workspace_rebuild_needs_both_native_surfaces_and_a_stable_writer",

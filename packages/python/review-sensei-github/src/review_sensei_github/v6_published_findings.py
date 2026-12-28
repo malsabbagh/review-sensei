@@ -36,6 +36,7 @@ from .v6_post_delivery import (
     _receipted_inline_findings,
     _reconstruct_review_result,
     _review_intent_bot_id,
+    _ReviewEvidence,
     _scan_review_threads,
 )
 from .v6_recovery_engine import (
@@ -205,6 +206,7 @@ def published_prior_findings(
     app_id: int | None,
     bot_login: str | None,
     bot_user_id: int | None,
+    resolved_out: list[PriorFinding] | None = None,
 ) -> tuple[str | None, tuple[PriorFinding, ...]]:
     repository = f"{owner}/{repo}"
     root_path = f"/repos/{repository}"
@@ -299,8 +301,10 @@ def published_prior_findings(
 
     login = bot_login or "reviewsensei[bot]"
     reviews: dict[int, Mapping[str, Any]] | None = None
+    evidence: _ReviewEvidence | None = None
     nodes: list[Mapping[str, Any]] | None = None
     active: dict[tuple[str, str, str | None], PriorFinding] = {}
+    resolved_threads: dict[tuple[str, str, str], PriorFinding] = {}
     published_threads: dict[tuple[str, str, str], str] = {}
     body_fixes: set[tuple[str, str, str]] = set()
     linked: list[tuple[Mapping[str, Any], str, PriorFinding]] = []
@@ -325,11 +329,21 @@ def published_prior_findings(
         native = None
         if completed is not None:
             if reviews is None:
-                reviews = {
-                    r["id"]: r
-                    for r in read_collection("pr_reviews", review_path)
-                    if type(r.get("id")) is int
-                }
+                rows = read_collection("pr_reviews", review_path)
+                reviews = {r["id"]: r for r in rows if type(r.get("id")) is int}
+                if len(reviews) == len(rows):
+                    evidence = _ReviewEvidence(
+                        repository=repository,
+                        repository_id=repository_id or 0,
+                        pull_request=pull_request,
+                        head_sha=head_sha,
+                        app_id=app_id,
+                        app_slug=login,
+                        configured_bot_id=bot_user_id,
+                        expected_bot_login=bot_login,
+                        fetch_comments=lambda: comments,
+                        fetch_reviews=lambda: rows,
+                    )
             candidate = reviews.get(completed[0])
             if (
                 candidate
@@ -482,10 +496,33 @@ def published_prior_findings(
                 continue
             matches = threads.get(instance, [])
             if matches:
+                open_matches = [
+                    node for node in matches if node.get("isResolved") is False
+                ]
+                thread_id = (
+                    open_matches[0].get("id") if len(open_matches) == 1 else None
+                )
+                if (
+                    len(open_matches) == 1
+                    and isinstance(thread_id, str)
+                    and thread_id.strip()
+                    and evidence is not None
+                    and review_id is not None
+                    and not pf.needs_human
+                    and review.review_status == "partial"
+                    and evidence.superseded_partial(
+                        review_id, instance, thread_id=thread_id
+                    )
+                ):
+                    continue
                 for node in matches:
                     published_threads[origin, instance, node["id"]] = pf.fingerprint
                     if node["isResolved"] is False:
                         active[origin, instance, node["id"]] = replace(
+                            pf, thread_id=node["id"]
+                        )
+                    elif node["isResolved"] is True:
+                        resolved_threads[origin, instance, node["id"]] = replace(
                             pf, thread_id=node["id"]
                         )
             elif render_row(comment).rstrip() in sections or _in_overflow(
@@ -542,4 +579,8 @@ def published_prior_findings(
         finding = active.get((fixed_head, fixed_instance, None))
         if finding and not finding.needs_human and finding.fingerprint == fingerprint:
             active.pop((fixed_head, fixed_instance, None))
+    if resolved_out is not None:
+        resolved_out.extend(
+            pf for key, pf in resolved_threads.items() if key not in active
+        )
     return latest, tuple(active.values())

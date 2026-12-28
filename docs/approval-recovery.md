@@ -435,6 +435,11 @@ and keeps the thread open. An authorized finding disposition for the current
 head can clear the matching thread. A human reassessment clears only the
 identified human decision.
 
+If multiple open threads match one original finding, none can inherit a clean
+rescan's proof by that match alone. Each keeps its own classification. A
+verified advisory can stay open during approval. A required fix still blocks
+unless an applicable disposition clears it.
+
 A conversational inline reply is not a finding disposition, even if its text
 agrees with the maintainer. The v6 runner can verify an inline reply (for both
 mentions and commands) when GitHub omits App attribution on
@@ -505,6 +510,32 @@ Replace the prefix with the current head. Reconcile that one operation before
 requesting another. A full rescan can discover new findings or remain incomplete;
 it does not waive evidence requirements or guarantee approval. This full-rescan
 route is already available in core 0.8.11 / hosted 0.3.12.
+
+When a later commit arrives, a clean full rescan can keep an earlier partial
+finding from reappearing. The original inline thread must match one recorded
+finding on the rescanned commit, base, trusted review policy and trusted
+configuration (including stage configuration). The App's latest review pair on
+that commit must still show a complete, finding-free rescan and its approval.
+Both writes need matching receipts and the same recorded coordinator owner.
+A review ID can be assigned before submission. The App's submission times
+must place the original strictly before the rescan. A new rescan approval commits the digest of its confirmed review receipt and
+the exact open partial-review thread roots it superseded inside the native
+approval body and receipt (and mirrors them in the approval intent ID). Policy
+and configuration bindings are likewise committed inside the receipted
+`findings_payload` (`review_binding` / `exception_binding`). A thread
+that was resolved during rescan approval and reopened before the next push, or
+whose trusted policy or configuration cannot be verified from receipted
+evidence to match, stays open.
+If GitHub gives the rescan and approval the same timestamp, only that exact
+link can establish the order of those two writes. A legacy pair with tied
+times, a third tied review, a mismatched link or a missing time keeps the
+finding open. An App
+verdict with no valid commit ID prevents reuse of historical approvals.
+A dismissed approval, changed review, ambiguous thread or missing record keeps
+the finding open. Human review requirements and unrelated threads remain in
+force. ReviewSensei keeps the original GitHub thread unresolved. If the target
+branch requires conversation resolution, that thread can still block merging
+even after the new commit earns its own successful check and approval.
 
 If the previous writer is still in reconciliation after its credential was
 revoked, a verified maintainer full rescan may reserve one read-only analysis

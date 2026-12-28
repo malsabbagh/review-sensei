@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import logging
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from review_sensei.decision_configuration import DecisionConfiguration
 from review_sensei.errors import ReviewInputError
@@ -222,6 +222,18 @@ class V6PlannedBatch:
         }
 
 
+class MeasureRetainedPriors(Protocol):
+    """Pure local measurement of planned batches against historical priors."""
+
+    def __call__(
+        self,
+        selected: tuple[PriorFinding, ...],
+        partition: tuple[V6PlannedBatch, ...],
+        *,
+        prior_head_sha: str | None = None,
+    ) -> tuple[V6PlannedBatch, ...]: ...
+
+
 @dataclass(frozen=True)
 class V6FreshAnalysisContext:
     """Complete immutable PR diff context and restartable batch execution plan."""
@@ -263,6 +275,7 @@ class V6FreshAnalysisContext:
     deleted_lines: Mapping[str, frozenset[int]] | None = None
     prior_head_sha: str | None = None
     prior_findings: tuple[PriorFinding, ...] = ()
+    resolved_prior_findings: tuple[PriorFinding, ...] = ()
     incremental_changed_paths: tuple[str, ...] = ()
     incremental_changed_lines: Mapping[str, frozenset[int]] | None = None
     incremental_deleted_lines: Mapping[str, frozenset[int]] | None = None
@@ -292,13 +305,9 @@ class V6FreshAnalysisContext:
     )
 
     # Pure local measurement of this exact partition; never executes a provider.
-    measure_retained_priors: (
-        Callable[
-            [tuple[PriorFinding, ...], tuple[V6PlannedBatch, ...]],
-            tuple[V6PlannedBatch, ...],
-        ]
-        | None
-    ) = field(default=None, compare=False, repr=False)
+    measure_retained_priors: MeasureRetainedPriors | None = field(
+        default=None, compare=False, repr=False
+    )
 
     # Legacy dispatch has a byte ceiling without a unified recovery ledger.
     legacy_prompt_ceiling_bytes: int | None = None
