@@ -1180,6 +1180,136 @@ def test_later_review_succeeds_after_recovery_and_post_recovery_interactions(hos
     assert h.store.state == "IDLE" and result["lease_released"]
 
 
+def test_preplan_hold_recovers_after_same_head_command_check_write(hosted):
+    h = hosted
+    assert _run(h, "a" * 40, blocking=True)[0] == 0
+    gen = h.store.generation + 1
+    epoch = h.store.lease_epoch + 1
+    cmd_op = f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:command:401"
+    _append_owner_and_sync(h, op_id=cmd_op, head=HELD, gen=gen, epoch=epoch)
+    bot_user = dict(_records(h, OwnerMarkerRecord)[0][0]["user"])
+    app_id = _records(h, OwnerMarkerRecord)[0][0]["performed_via_github_app"]["id"]
+    state_rec = MaintainerStateRecord(
+        record_id=f"maintainer-state:{cmd_op}:{'c' * 12}",
+        operation_id=cmd_op,
+        pr_head_sha=HELD,
+        paused=False,
+        dispositions=(),
+        actor=bot_user["login"],
+        updated_at="2025-11-29T01:33:20Z",
+    )
+    h.pr.add_comment(format_v6_record_comment(state_rec))
+    from review_sensei_github.v6_post_delivery import _hold_check_outcome
+    from review_sensei_github.v6_recovery_engine.models import RecoveryHold
+
+    check_op = f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:{HELD}:check"
+    check_identity = {
+        "head_sha": HELD,
+        "name": "ReviewSensei",
+        "external_id": "reviewsensei-review-v1",
+    }
+    hold_digest = canonical_sha256(
+        {"resource": check_identity, "operation_id": check_op}
+    )
+    target = f"/repos/{h.slug}/check-runs"
+    chk_intent = WriteIntentRecord(
+        record_id=f"intent:{check_op}:{epoch}",
+        operation_id=check_op,
+        pr_head_sha=HELD,
+        effect_kind="check_run",
+        target_location=target,
+        target_digest=canonical_sha256({"target": target}),
+        payload_sha256=hold_digest,
+        writer_epoch=epoch,
+        generation=gen,
+    )
+    cmd_chk_intent_row = h.pr.add_comment(format_v6_record_comment(chk_intent))
+    chk_receipt = CompletionReceiptRecord(
+        record_id=f"receipt:{check_op}:{epoch}",
+        operation_id=check_op,
+        payload_sha256=hold_digest,
+        github_effect_id=88002,
+        writer_epoch=epoch,
+        completed_at="2025-11-29T01:33:20Z",
+    )
+    cmd_chk_receipt_row = h.pr.add_comment(format_v6_record_comment(chk_receipt))
+
+    # Build the settled gen-3 pre-plan hold sharing the same NativeCheck identity
+    # and effect ID as gen 2's completed command check refresh.
+    gen += 1
+    epoch += 1
+    hold_op = (
+        f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:{HELD[:12]}:pr_review_publish"
+    )
+    hold = DurableHoldRecord(
+        record_id=f"hold:{hold_op}:{gen}:{epoch}",
+        slot_key=h.store.slot_key,
+        operation_id=hold_op,
+        pr_head_sha=HELD,
+        reason_code=SETUP[0],
+        missing_evidence=(SETUP[1],),
+        generation=gen,
+        lease_epoch=epoch,
+        held_at="2025-11-29T01:33:20Z",
+    )
+    h.pr.add_comment(format_v6_record_comment(hold))
+    _append_owner_and_sync(h, op_id=hold_op, head=HELD, gen=gen, epoch=epoch)
+    expected_check = _hold_check_outcome(
+        RecoveryHold(hold_op, SETUP[0], (SETUP[1],)),
+        policy="auto-approve",
+        head_sha=HELD,
+    )
+    check_payload = {
+        **check_identity,
+        "status": "completed",
+        "conclusion": "action_required",
+        "output": {
+            "title": expected_check.title,
+            "summary": expected_check.summary,
+            "text": f"<!-- reviewsensei:v6:effect op={check_op} sha256={hold_digest} -->",
+        },
+    }
+    hold_intent = WriteIntentRecord(
+        record_id=f"intent:{check_op}:{epoch}",
+        operation_id=check_op,
+        pr_head_sha=HELD,
+        effect_kind="check_run",
+        target_location=target,
+        target_digest=canonical_sha256(check_payload),
+        payload_sha256=hold_digest,
+        writer_epoch=epoch,
+        generation=gen,
+    )
+    hold_intent_row = h.pr.add_comment(format_v6_record_comment(hold_intent))
+    hold_receipt = CompletionReceiptRecord(
+        record_id=f"receipt:{check_op}:{epoch}",
+        operation_id=check_op,
+        payload_sha256=hold_digest,
+        github_effect_id=88002,
+        writer_epoch=epoch,
+        completed_at="2025-11-29T01:33:20Z",
+    )
+    hold_receipt_row = h.pr.add_comment(format_v6_record_comment(hold_receipt))
+    h.pr.check_runs.append(
+        {
+            "id": 88002,
+            **check_payload,
+            "app": {"id": app_id},
+        }
+    )
+    h.store.state = "RECONCILING"
+    h.store.token_cleared = True
+    h.store.last_reason_code = SETUP[0]
+    h.store.calls.clear()
+    assert cmd_chk_intent_row["id"] < cmd_chk_receipt_row["id"] < hold_intent_row["id"]
+    assert hold_intent_row["id"] < hold_receipt_row["id"]
+
+    rc, result, prepared, calls = _run(h, NEW)
+    assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+    assert result["generation"] == 4
+    assert h.store.state == "IDLE" and result["lease_released"]
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -1190,12 +1320,13 @@ def test_later_review_succeeds_after_recovery_and_post_recovery_interactions(hos
         "wrapper_review_orphan",
         "wrapper_review_extra_comment",
         "stray_review_comment",
+        "unverified_command_reply_wrapper",
     ],
 )
 def test_preplan_hold_rejects_invalid_command_or_inline_reply_history(hosted, case):
     h = hosted
     assert _run(h, "a" * 40, blocking=True)[0] == 0
-    _seed_command_and_inline_reply(
+    cmd_op, _reply_op, _eff_id = _seed_command_and_inline_reply(
         h,
         HELD,
         command_id=301,
@@ -1230,6 +1361,28 @@ def test_preplan_hold_rejects_invalid_command_or_inline_reply_history(hosted, ca
                 "pull_request_review_id": 9299,
                 "commit_id": HELD,
                 "body": "Stray app comment on held head.",
+                "user": dict(bot_user),
+                "performed_via_github_app": {"id": app_id},
+            }
+        )
+    elif case == "unverified_command_reply_wrapper":
+        h.pr.review_comments.append(
+            {
+                "id": 999003,
+                "in_reply_to_id": 501,
+                "pull_request_review_id": 9298,
+                "commit_id": HELD,
+                "body": f"Recorded.\n\n<!-- reviewsensei:command-reply op={cmd_op} -->",
+                "user": dict(bot_user),
+                "performed_via_github_app": {"id": app_id},
+            }
+        )
+        h.pr.reviews.append(
+            {
+                "id": 9298,
+                "commit_id": HELD,
+                "state": "COMMENTED",
+                "body": "",
                 "user": dict(bot_user),
                 "performed_via_github_app": {"id": app_id},
             }

@@ -3373,6 +3373,13 @@ class _V6TakeoverBase:
         receipt_by_op_payload: dict[tuple[str, str], CompletionReceiptRecord] = {
             (r.operation_id, r.payload_sha256): r for r in summary.matched_receipts
         }
+        receipt_by_op_epoch_payload: dict[
+            tuple[str, int, str], CompletionReceiptRecord
+        ] = {
+            (r.operation_id, r.writer_epoch, r.payload_sha256): r
+            for r in receipts
+            if (r.operation_id, r.payload_sha256) in receipt_by_op_payload
+        }
         adopted: list[tuple[WriteIntentRecord, str | int]] = []
         unsubmitted: list[WriteIntentRecord] = []
         intent_resolutions: list[dict[str, Any]] = []
@@ -3394,9 +3401,9 @@ class _V6TakeoverBase:
                 hold_op_id = hold_op_id or intent.operation_id
                 continue
 
-            existing_receipt = receipt_by_op_payload.get(
-                (intent.operation_id, intent.payload_sha256)
-            )
+            existing_receipt = receipt_by_op_epoch_payload.get(
+                (intent.operation_id, intent.writer_epoch, intent.payload_sha256)
+            ) or receipt_by_op_payload.get((intent.operation_id, intent.payload_sha256))
             if existing_receipt is not None:
                 if existing_receipt.writer_epoch != intent.writer_epoch:
                     hold_blocker = hold_blocker or "ambiguous_receipt_outcome"
