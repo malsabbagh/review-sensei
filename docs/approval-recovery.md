@@ -508,8 +508,9 @@ Tied or missing times at either boundary keep the finding open. An App
 verdict with no valid commit ID prevents reuse of historical approvals.
 A dismissed approval, changed review, ambiguous thread or missing record keeps
 the finding open. Human review requirements and unrelated threads remain in
-force. This preserves history without resolving a GitHub thread. The new
-commit still needs its own review, check and approval.
+force. ReviewSensei keeps the original GitHub thread unresolved. If the target
+branch requires conversation resolution, that thread can still block merging
+even after the new commit earns its own successful check and approval.
 
 If the previous writer is still in reconciliation after its credential was
 revoked, a verified maintainer full rescan may reserve one read-only analysis

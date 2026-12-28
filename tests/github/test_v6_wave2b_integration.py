@@ -1366,7 +1366,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             self.assertIn(saved, self.pr.comments)
         return fresh
 
-    def _approved_rescan_over_partial(self, *, rescan_base: str | None = None) -> None:
+    def _seed_original_partial(self) -> None:
         self._seed_review_envelope_and_thread(
             comments=(
                 ReviewComment(
@@ -1382,6 +1382,9 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             ),
             review_status="partial",
         )
+
+    def _approved_rescan_over_partial(self, *, rescan_base: str | None = None) -> None:
+        self._seed_original_partial()
         if rescan_base is not None:
             # Retarget the live PR before constructing the second review.
             # Each publication keeps its own valid base and receipts.
@@ -1474,6 +1477,23 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         other_base = "c" * 40
         self.assertNotEqual(self.pull["base"]["sha"], other_base)
         self._approved_rescan_over_partial(rescan_base=other_base)
+        self._assert_original_still_blocks_successor()
+
+    def test_ordinary_approval_cannot_retire_a_reopened_partial_finding(self) -> None:
+        self._seed_original_partial()
+        # Temporarily resolve the thread so the ordinary pull_request run
+        # can publish a complete review and approval with genuine receipts.
+        # Reopen it before either successor reader examines the evidence.
+        with patch.dict(self.pr.review_threads[0], isResolved=True):
+            rc, ordinary = self._run_workflow_verdict(self._fresh_context())
+        self.assertEqual(rc, 0, ordinary)
+        self.assertEqual(ordinary["check_conclusion"], "success")
+        self.assertEqual(ordinary["approval_review_id"], self.pr.reviews[-1]["id"])
+        for index, row in enumerate(self.pr.reviews):
+            row["submitted_at"] = f"2026-12-15T00:00:0{index}Z"
+        self._assert_original_still_blocks_successor()
+
+    def _assert_original_still_blocks_successor(self) -> None:
         self.assertEqual(
             [(r["state"], r["commit_id"]) for r in self.pr.reviews],
             [("COMMENTED", HEAD_A), ("COMMENTED", HEAD_A), ("APPROVED", HEAD_A)],
@@ -1482,6 +1502,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         history = self._successor_history(head)
         (old,) = history.prior_findings
         self.assertEqual(old.thread_id, "THREAD-1")
+        self.assertTrue(old.blocks_approval)
         # Independently exercise delivery even if analysis omitted the thread.
         rc, out = self._review_successor(head, replace(history, prior_findings=()))
         self.assertNotEqual(rc, 0)
