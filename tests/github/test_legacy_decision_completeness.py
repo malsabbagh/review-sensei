@@ -961,6 +961,30 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
         self.assertEqual(scoped_undersized.decision_pass["schema_version"], "1.0")
         self.assertNotIn("unprocessed_reasons", scoped_undersized.decision_pass)
 
+        # RS-5DAAF2: Absent provenance where single-reason count exceeds kept
+        # total (2 > 1) but is still smaller than orig_unprocessed (2 < 3) must
+        # fail closed to 1.0 without unprocessed_reasons or primary_complete.
+        raw_mismatch = deferred_fixture._make_sample_dp(
+            comments_3, unprocessed_indices=(0, 1, 2)
+        )
+        raw_mismatch["schema_version"] = "1.2"
+        raw_mismatch["head_sha"] = HEAD
+        raw_mismatch["primary_complete"] = True
+        raw_mismatch["candidate_inventory_changed"] = False
+        raw_mismatch["partial_reasons"] = ["unassessed_candidate"]
+        raw_mismatch["unprocessed_reasons"] = {"budget_exhausted": 2}
+        mismatched_3 = replace(
+            base,
+            comments=comments_3,
+            decision_pass=None,
+            decision_origin_provenance=None,
+        )
+        object.__setattr__(mismatched_3, "decision_pass", raw_mismatch)
+        scoped_mismatched = scope_v6_batch_result_to_paths(mismatched_3, ("src/a.py",))
+        self.assertEqual(scoped_mismatched.decision_pass["schema_version"], "1.0")
+        self.assertNotIn("unprocessed_reasons", scoped_mismatched.decision_pass)
+        self.assertNotIn("primary_complete", scoped_mismatched.decision_pass)
+
     def test_merge_does_not_fabricate_reasons_for_batch_without_unprocessed_reasons(
         self,
     ):

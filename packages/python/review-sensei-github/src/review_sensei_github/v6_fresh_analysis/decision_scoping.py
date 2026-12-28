@@ -1094,11 +1094,16 @@ def scope_v6_batch_result_to_paths(
                             and result.decision_origin_provenance is None
                         ):
                             only_key, only_count = next(iter(raw_reasons.items()))
+                            orig_unprocessed = sum(
+                                1
+                                for cand in raw_candidates
+                                if cand.get("status") == "unprocessed"
+                            )
                             if (
                                 isinstance(only_key, str)
                                 and only_key in _ALLOWED_DECISION_REASONS
                                 and type(only_count) is int
-                                and only_count >= unprocessed_kept
+                                and only_count == orig_unprocessed
                             ):
                                 dp_copy["unprocessed_reasons"] = {
                                     only_key: unprocessed_kept
