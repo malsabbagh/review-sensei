@@ -36,6 +36,7 @@ from .v6_post_delivery import (
     _receipted_inline_findings,
     _reconstruct_review_result,
     _review_intent_bot_id,
+    _ReviewEvidence,
     _scan_review_threads,
 )
 from .v6_recovery_engine import (
@@ -299,6 +300,7 @@ def published_prior_findings(
 
     login = bot_login or "reviewsensei[bot]"
     reviews: dict[int, Mapping[str, Any]] | None = None
+    evidence: _ReviewEvidence | None = None
     nodes: list[Mapping[str, Any]] | None = None
     active: dict[tuple[str, str, str | None], PriorFinding] = {}
     published_threads: dict[tuple[str, str, str], str] = {}
@@ -325,11 +327,21 @@ def published_prior_findings(
         native = None
         if completed is not None:
             if reviews is None:
-                reviews = {
-                    r["id"]: r
-                    for r in read_collection("pr_reviews", review_path)
-                    if type(r.get("id")) is int
-                }
+                rows = read_collection("pr_reviews", review_path)
+                reviews = {r["id"]: r for r in rows if type(r.get("id")) is int}
+                if len(reviews) == len(rows):
+                    evidence = _ReviewEvidence(
+                        repository=repository,
+                        repository_id=repository_id or 0,
+                        pull_request=pull_request,
+                        head_sha=head_sha,
+                        app_id=app_id,
+                        app_slug=login,
+                        configured_bot_id=bot_user_id,
+                        expected_bot_login=bot_login,
+                        fetch_comments=lambda: comments,
+                        fetch_reviews=lambda: rows,
+                    )
             candidate = reviews.get(completed[0])
             if (
                 candidate
@@ -482,6 +494,15 @@ def published_prior_findings(
                 continue
             matches = threads.get(instance, [])
             if matches:
+                if (
+                    len(matches) == 1
+                    and evidence is not None
+                    and review_id is not None
+                    and not pf.needs_human
+                    and review.review_status == "partial"
+                    and evidence.superseded_partial(review_id, instance)
+                ):
+                    continue
                 for node in matches:
                     published_threads[origin, instance, node["id"]] = pf.fingerprint
                     if node["isResolved"] is False:

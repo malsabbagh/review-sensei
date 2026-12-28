@@ -497,6 +497,16 @@ requesting another. A full rescan can discover new findings or remain incomplete
 it does not waive evidence requirements or guarantee approval. This full-rescan
 route is already available in core 0.8.11 / hosted 0.3.12.
 
+When a later commit arrives, a clean full rescan can keep an earlier partial
+finding from reappearing. The original inline thread must match one recorded
+finding on the rescanned commit and base. The App's latest review pair on
+that commit must still show a complete, finding-free rescan and its approval.
+Both writes need matching receipts and the same recorded coordinator owner.
+A dismissed approval, changed review, ambiguous thread or missing record keeps
+the finding open. Human review requirements and unrelated threads remain in
+force. This preserves history without resolving a GitHub thread. The new
+commit still needs its own review, check and approval.
+
 If the previous writer is still in reconciliation after its credential was
 revoked, a verified maintainer full rescan may reserve one read-only analysis
 for the exact current head. The coordinator rereads the unedited source comment

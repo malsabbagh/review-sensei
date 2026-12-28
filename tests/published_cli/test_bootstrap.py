@@ -674,7 +674,7 @@ class BootstrapContracts(unittest.TestCase):
     def test_current_operation_receipts_require_the_declared_inventory(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "results.json"
-            for name, count in (("operations", 60), ("operation_state", 89)):
+            for name, count in (("operations", 60), ("operation_state", 94)):
                 ids = operation_inventory(name)
                 self.assertEqual(len(ids), count)
                 if name == "operation_state":
@@ -682,6 +682,11 @@ class BootstrapContracts(unittest.TestCase):
                         "tests.github.test_v6_wave2b_integration.V6Wave2BIntegrationTests."
                         + method
                         for method in (
+                            "test_approved_rescan_of_partial_review_stays_superseded_on_next_head",
+                            "test_historical_rescan_must_retain_its_publication_and_approval_proof",
+                            "test_ambiguous_origin_threads_cannot_share_a_rescan_proof",
+                            "test_dismissed_rescan_approval_does_not_satisfy_next_head",
+                            "test_an_approval_on_the_origin_does_not_retire_a_different_open_thread",
                             "test_workspace_rebuild_reports_native_approval_and_preserves_batches",
                             "test_workspace_rebuild_uses_the_two_native_instances_without_copying_prose",
                             "test_workspace_rebuild_needs_both_native_surfaces_and_a_stable_writer",
