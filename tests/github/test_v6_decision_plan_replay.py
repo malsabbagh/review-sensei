@@ -1556,12 +1556,16 @@ class TestDecisionPlanReplay(unittest.TestCase):
         )
         self.assertIsNone(self.recover(ledger=led_inc, unresolved_results=(res_inc,)))
 
-        # 9. malformed/unhashable disposition status values fail closed (RS-F1689F)
+        # 9. malformed/unhashable disposition status values fail closed (RS-F1689F / RS-810FD3):
+        # keep the valid fixed row and its proof intact and mutate the uncertain row
+        # so execution reaches the isinstance(status, str) guard directly.
+        self.assertEqual(env["prior_finding_dispositions"][0]["status"], "fixed")
+        self.assertEqual(env["prior_finding_dispositions"][1]["status"], "uncertain")
         for bad_status in (["fixed"], {"status": "fixed"}, None, 123):
             with self.subTest(bad_status=bad_status):
                 malformed = dict(env)
                 malformed["prior_finding_dispositions"] = [
-                    dict(row, status=bad_status) if idx == 0 else row
+                    dict(row, status=bad_status) if idx == 1 else row
                     for idx, row in enumerate(env["prior_finding_dispositions"])
                 ]
                 mal_sha = canonical_sha256((malformed,))
