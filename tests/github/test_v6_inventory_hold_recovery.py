@@ -2362,6 +2362,9 @@ def test_missing_inventory_hold_preserved_without_strict_pre_dispatch_abort_proo
         "runs_non_object_entry",
         "runs_total_mismatch",
         "runs_bad_entry_shape",
+        "runs_missing_output",
+        "runs_missing_output_text",
+        "runs_missing_output_summary",
         "suites_at_1000_bound",
         "suites_total_mismatch",
         "suites_http_error",
@@ -2409,6 +2412,53 @@ def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
                             "head_sha": HELD,
                             "app": {"id": app_id},
                             "output": "bad",
+                        }
+                    ],
+                },
+            )
+        }
+    elif case == "runs_missing_output":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (
+                200,
+                headers,
+                {
+                    "total_count": 1,
+                    "check_runs": [{"id": 1, "head_sha": HELD, "app": {"id": app_id}}],
+                },
+            )
+        }
+    elif case == "runs_missing_output_text":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (
+                200,
+                headers,
+                {
+                    "total_count": 1,
+                    "check_runs": [
+                        {
+                            "id": 1,
+                            "head_sha": HELD,
+                            "app": {"id": app_id},
+                            "output": {"summary": "ok"},
+                        }
+                    ],
+                },
+            )
+        }
+    elif case == "runs_missing_output_summary":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (
+                200,
+                headers,
+                {
+                    "total_count": 1,
+                    "check_runs": [
+                        {
+                            "id": 1,
+                            "head_sha": HELD,
+                            "app": {"id": app_id},
+                            "output": {"text": "ok"},
                         }
                     ],
                 },

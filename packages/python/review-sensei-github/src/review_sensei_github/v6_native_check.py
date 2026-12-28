@@ -304,13 +304,13 @@ class NativeCheck:
             app = item.get("app")
             head_sha = item.get("head_sha")
             output = item.get("output")
-            output_ok = output is None or (
-                isinstance(output, Mapping)
-                and (output.get("text") is None or isinstance(output.get("text"), str))
-                and (
-                    output.get("summary") is None
-                    or isinstance(output.get("summary"), str)
-                )
+            output_ok = (
+                "output" in item
+                and isinstance(output, Mapping)
+                and "text" in output
+                and "summary" in output
+                and (output["text"] is None or isinstance(output["text"], str))
+                and (output["summary"] is None or isinstance(output["summary"], str))
             )
             return (
                 type(item.get("id")) is int
