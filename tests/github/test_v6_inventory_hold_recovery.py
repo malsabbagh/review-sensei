@@ -2623,15 +2623,38 @@ def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
                 "check_suites": [{"id": 7001, "head_sha": HELD, "app": {"id": app_id}}],
             },
         )
-    elif case == "runs_pagination_extra_filter":
-        serve_kwargs["runs_response_by_id"] = {
-            7001: (
+    elif case in {"runs_pagination_extra_filter", "runs_pagination_duplicate_param"}:
+        bad_query = (
+            "filter=all&check_name=other&per_page=100&page=2"
+            if case == "runs_pagination_extra_filter"
+            else "filter=all&filter=latest&per_page=100&page=2"
+        )
+
+        def _bad_continuation_runs(path: str, _q: str = bad_query):
+            if "page=2" in path:
+                return (
+                    200,
+                    headers,
+                    {
+                        "total_count": 2,
+                        "check_runs": [
+                            {
+                                "id": 2,
+                                "head_sha": HELD,
+                                "app": {"id": app_id},
+                                "check_suite": {"id": 7001},
+                                "output": {"text": "other-2", "summary": "other-2"},
+                            }
+                        ],
+                    },
+                )
+            return (
                 200,
                 {
                     **headers,
                     "Link": (
                         f"<https://api.github.com/repos/{h.slug}/check-suites/7001"
-                        '/check-runs?filter=all&check_name=other&per_page=100&page=2>; rel="next"'
+                        f'/check-runs?{_q}>; rel="next"'
                     ),
                 },
                 {
@@ -2647,32 +2670,8 @@ def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
                     ],
                 },
             )
-        }
-    elif case == "runs_pagination_duplicate_param":
-        serve_kwargs["runs_response_by_id"] = {
-            7001: (
-                200,
-                {
-                    **headers,
-                    "Link": (
-                        f"<https://api.github.com/repos/{h.slug}/check-suites/7001"
-                        '/check-runs?filter=all&filter=latest&per_page=100&page=2>; rel="next"'
-                    ),
-                },
-                {
-                    "total_count": 2,
-                    "check_runs": [
-                        {
-                            "id": 1,
-                            "head_sha": HELD,
-                            "app": {"id": app_id},
-                            "check_suite": {"id": 7001},
-                            "output": {"text": "other", "summary": "other"},
-                        }
-                    ],
-                },
-            )
-        }
+
+        serve_kwargs["runs_response_by_id"] = {7001: _bad_continuation_runs}
 
     before = deepcopy((h.pr.comments, h.pr.check_runs, h.pr.reviews))
     observed = []
@@ -2684,7 +2683,7 @@ def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
         return res
 
     with (
-        _serve_check_suites(h, **serve_kwargs),
+        _serve_check_suites(h, **serve_kwargs) as paths,
         patch.object(
             V6RecoveryEngine, "reconcile_takeover_read_only", new=record_takeover
         ),
@@ -2692,6 +2691,8 @@ def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
         rc, result, prepared, calls = _run(h, NEW)
     assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
     assert result["diagnostic"] == "unresolved_durable_hold"
+    if case in {"runs_pagination_extra_filter", "runs_pagination_duplicate_param"}:
+        assert not any("page=2" in p for p in paths)
     assert len(observed) == 1
     assert observed[0].blocker == "unresolved_durable_hold"
     assert observed[0].missing_evidence == ("inventory_hold_witness",)
