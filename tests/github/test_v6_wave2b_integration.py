@@ -1543,6 +1543,71 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             )
         )
 
+    def test_same_second_approval_requires_the_exact_confirmed_rescan(self) -> None:
+        self._approved_rescan_over_partial()
+        original, scan, approval = self.pr.reviews
+        scan["submitted_at"] = approval["submitted_at"]
+        # Neither API order nor review IDs establish a happens-before edge.
+        self.pr.reviews[:] = [approval, original, scan]
+        head = "d" * 40
+        history = self._successor_history(head)
+        self.assertEqual(history.prior_findings, ())
+        row, intent = self._rescan_approval_intent()
+        (confirmed,) = [
+            record
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.github_effect_id == scan["id"]
+        ]
+        old_id = f"intent:{intent.operation_id}:{intent.writer_epoch}"
+        self.assertEqual(
+            intent.record_id,
+            old_id + ":rescan:" + canonical_sha256(record_to_dict(confirmed)),
+        )
+        for other in (old_id, old_id + ":rescan:" + "0" * 64):
+            with (
+                self.subTest(link=other),
+                patch.dict(
+                    row, body=format_v6_record_marker(replace(intent, record_id=other))
+                ),
+            ):
+                (prior,) = self._successor_history(head).prior_findings
+                self.assertTrue(prior.blocks_approval)
+                self.assertEqual(prior.thread_id, "THREAD-1")
+        # A third submission at that timestamp is ambiguous even with the link.
+        with patch.dict(original, submitted_at=approval["submitted_at"]):
+            self.assertTrue(self._successor_history(head).prior_findings)
+        rc, out = self._review_successor(head, history)
+        self.assertEqual((rc, out["check_conclusion"]), (0, "success"), out)
+        self.assertEqual(out["approval_review_id"], self.pr.reviews[-1]["id"])
+        self.assertEqual(self.pr.reviews[-1]["commit_id"], head)
+
+    def _rescan_approval_intent(self):
+        (pair,) = [
+            (row, record)
+            for row in self.pr.comments
+            for record in extract_v6_record_markers(row["body"])
+            if isinstance(record, WriteIntentRecord)
+            and record.operation_id.endswith(":approval")
+        ]
+        return pair
+
+    def test_legacy_same_second_approval_keeps_both_successor_gates_closed(
+        self,
+    ) -> None:
+        self._approved_rescan_over_partial()
+        _, scan, approval = self.pr.reviews
+        row, record = self._rescan_approval_intent()
+        row["body"] = format_v6_record_marker(
+            replace(
+                record, record_id=f"intent:{record.operation_id}:{record.writer_epoch}"
+            )
+        )
+        self.assertEqual(self._successor_history("d" * 40).prior_findings, ())
+        scan["submitted_at"] = approval["submitted_at"]
+        self._assert_original_still_blocks_successor()
+
     def test_historical_rescan_requires_unambiguous_submission_order(self) -> None:
         self._approved_rescan_over_partial()
         head = "d" * 40
@@ -1583,7 +1648,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                 self.assertEqual(self._successor_history(head).prior_findings, ())
         for row, stamp in (
             (original, scan["submitted_at"]),
-            (scan, approval["submitted_at"]),
+            (scan, "2026-12-15T00:00:03Z"),
             (approval, original["submitted_at"]),
             (original, None),
             (scan, "2026-02-30T00:00:00Z"),

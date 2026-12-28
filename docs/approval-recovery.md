@@ -503,8 +503,12 @@ finding on the rescanned commit and base. The App's latest review pair on
 that commit must still show a complete, finding-free rescan and its approval.
 Both writes need matching receipts and the same recorded coordinator owner.
 A review ID can be assigned before submission. The App's submission times
-must place the original before the rescan and the rescan before its approval.
-Tied or missing times at either boundary keep the finding open. An App
+must place the original strictly before the rescan. A new rescan approval
+records the digest of its confirmed review receipt in the approval intent ID.
+If GitHub gives the rescan and approval the same timestamp, only that exact
+link can establish the order of those two writes. A legacy pair with tied
+times, a third tied review, a mismatched link or a missing time keeps the
+finding open. An App
 verdict with no valid commit ID prevents reuse of historical approvals.
 A dismissed approval, changed review, ambiguous thread or missing record keeps
 the finding open. Human review requirements and unrelated threads remain in

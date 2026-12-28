@@ -1858,6 +1858,7 @@ class _ReceiptedReviewProof:
     carried_instances: frozenset[str] = frozenset()
     operation_id: str | None = None
     intent: WriteIntentRecord | None = None
+    receipt: CompletionReceiptRecord | None = None
     base: str | None = None
     full_review: bool = False
 
@@ -2035,6 +2036,7 @@ def _receipted_review_proof(
         carried_instances=carried_instances,
         operation_id=receipt.operation_id,
         intent=completed[1],
+        receipt=receipt,
         base=next(iter(bases)) if len(bases) == 1 else None,
         full_review="prior_head_sha" in record.findings_payload[0]
         and record.findings_payload[0]["prior_head_sha"] is None,
@@ -2308,8 +2310,13 @@ class _ReviewEvidence:
             # submitted after it. IDs identify receipts, never chronology.
             rows.sort(key=lambda row: row[0])
             (published_at, last), (approved_at, approval) = rows[-2:]
-            if not rows[-3][0] < published_at < approved_at:
+            if rows[-3][0] >= published_at:
                 continue
+            # For a tied pair only the two distinct native roles select the
+            # candidates. The approval intent must prove their causal order.
+            tied = published_at == approved_at
+            if tied and self.owned_reviews[last].get("state") == "APPROVED":
+                last, approval = approval, last
             native = self.owned_reviews[approval]
             reviewed = self.owned_reviews[last]
             if (
@@ -2330,6 +2337,7 @@ class _ReviewEvidence:
                 or not scan.base
                 or not re.fullmatch("[a-f0-9]{40}", scan.base)
                 or scan.intent is None
+                or scan.receipt is None
                 or not scan.intent.generation
                 or scan.native_anchors
                 or scan.intent.target_digest
@@ -2361,8 +2369,16 @@ class _ReviewEvidence:
             effect = _completed_effect(
                 self.ledger, operation, head, digest, "pr_approval_publish", path
             )
+            if effect is None:
+                continue
+            intent = effect[1]
+            linked = _approval_intent_id(operation, intent.writer_epoch, scan.receipt)
+            legacy = _approval_intent_id(operation, intent.writer_epoch, None)
             if (
-                effect is not None
+                (
+                    intent.record_id == linked
+                    or (not tied and intent.record_id == legacy)
+                )
                 and effect[0] == approval
                 and effect[1].generation == scan.intent.generation
                 and effect[1].writer_epoch == scan.intent.writer_epoch
@@ -2699,6 +2715,7 @@ def _maybe_publish_approval(
     check_confirmed: bool = True,
     current_binding: V6ReviewBinding | None = None,
     evidence: _ReviewEvidence,
+    confirmed_rescan: CompletionReceiptRecord | None = None,
 ) -> tuple[int | None, tuple[str, ...]]:
     if not prepared.has_envelope:
         return None, ("review_incomplete",)
@@ -2889,7 +2906,18 @@ def _maybe_publish_approval(
         owned_reviews=owned_reviews,
         writer=writer,
         check_confirmed=check_confirmed,
+        confirmed_rescan=confirmed_rescan,
     )
+
+
+def _approval_intent_id(
+    operation: str, epoch: int, rescan: CompletionReceiptRecord | None
+) -> str:
+    """Bind a new approval intent to the exact rescan receipt already confirmed."""
+    key = f"intent:{operation}:{epoch}"
+    if rescan is not None:
+        key += f":rescan:{canonical_sha256(record_to_dict(rescan))}"
+    return key
 
 
 def _approval_payload(
@@ -2950,6 +2978,7 @@ def _publish_eligible_approval(
     owned_reviews: Mapping[int, Mapping[str, Any]],
     writer: V6ApprovalWriter | None,
     check_confirmed: bool,
+    confirmed_rescan: CompletionReceiptRecord | None = None,
 ) -> tuple[int | None, tuple[str, ...]]:
     """Reserve the one per-head native write and reconcile its receipt before release."""
     existing_ids = []
@@ -3087,7 +3116,9 @@ def _publish_eligible_approval(
         return None, ("approval_writer_unavailable",)
 
     intent = predecessor or WriteIntentRecord(
-        record_id=f"intent:{operation_id}:{writer.writer_epoch}",
+        record_id=_approval_intent_id(
+            operation_id, writer.writer_epoch, confirmed_rescan
+        ),
         operation_id=operation_id,
         writer_epoch=writer.writer_epoch,
         pr_head_sha=head_sha,
@@ -4407,6 +4438,7 @@ def run_v6_post_delivery(
     )
     delivery_integrity_verified = False
     confirmed_native_review_id = None
+    confirmed_rescan = None
     exact_prior_base = None
     verified_finding_state = None
     claimed_exception = _has_exception_receipt(effective_review_payloads)
@@ -4498,6 +4530,23 @@ def run_v6_post_delivery(
                 )
                 if require_published_verdict and current_binding is not None:
                     verified_finding_state = verified.native_review_state
+                if (
+                    not reply_effect
+                    and effective_review_outcome is not None
+                    and _RESCAN_OWNER_OPERATION_RE.fullmatch(
+                        effective_review_outcome.operation_id
+                    )
+                    and verified.native_review_id is not None
+                    and verified.native_review_id
+                    == effective_review_outcome.github_effect_id
+                    and verified.native_review_id
+                    == effective_review_outcome.receipt.github_effect_id
+                    and effective_review_outcome.receipt.operation_id
+                    == effective_review_outcome.operation_id
+                    and effective_review_outcome.receipt.payload_sha256
+                    == canonical_sha256(verified.payloads)
+                ):
+                    confirmed_rescan = effective_review_outcome.receipt
                 if current_binding is not None and _has_exception_receipt(
                     verified.payloads
                 ):
@@ -4787,6 +4836,7 @@ def run_v6_post_delivery(
                 writer=approval_writer,
                 current_binding=current_binding,
                 evidence=evidence,
+                confirmed_rescan=confirmed_rescan,
                 check_confirmed=not _has_capability(capabilities, "check_publish")
                 or check_conclusion == "success",
             )
