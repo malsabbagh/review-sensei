@@ -2551,6 +2551,29 @@ class _ReviewEvidence:
         scan_at = _review_submitted_at(reviewed)
         if origin_at is None or scan_at is None or origin_at >= scan_at:
             return False
+        ids_in_snapshot = [review.get("id") for review in self.reviews or ()]
+        if any(type(rid) is not int or rid <= 0 for rid in ids_in_snapshot) or len(
+            set(ids_in_snapshot)
+        ) != len(ids_in_snapshot):
+            return False
+        scan_head = scan.intent.pr_head_sha if scan.intent is not None else None
+        for other_id, other in self.owned_reviews.items():
+            other_head = other.get("commit_id")
+            if not isinstance(other_head, str) or not re.fullmatch(
+                "[a-f0-9]{40}", other_head
+            ):
+                return False
+            if other_head != scan_head or other_id == scan_id:
+                continue
+            other_at = _review_submitted_at(other)
+            if other_at is None:
+                return False
+            if other.get("state") == "APPROVED":
+                if other_at < scan_at:
+                    return False
+                continue
+            if other_at >= scan_at:
+                return False
         scope = f"v6:{self.repository_id}:{self.pull_request}"
         owner = _RESCAN_OWNER_OPERATION_RE.fullmatch(scan.operation_id or "")
         if not (
@@ -3240,6 +3263,28 @@ def _maybe_publish_approval(
                 or scan_proof.intent.writer_epoch != writer.writer_epoch
             ):
                 effective_confirmed_rescan_id = None
+        if effective_confirmed_rescan_id is not None:
+            approval_op = f"v6:{repository_id}:{pull_request}:{head_sha}:approval"
+            try:
+                all_ledger = evidence.ledger
+            except (ReviewSenseiError, OSError):
+                effective_confirmed_rescan_id = None
+            else:
+                if any(
+                    (
+                        isinstance(record, CompletionReceiptRecord)
+                        and record.operation_id == approval_op
+                    )
+                    or (
+                        isinstance(record, WriteIntentRecord)
+                        and record.operation_id == approval_op
+                        and not _proved_unsubmitted(all_ledger, record)
+                    )
+                    for record in all_ledger
+                ):
+                    # Reuse the existing approval intent/receipt root set rather
+                    # than collecting newly reopened roots on retry.
+                    effective_confirmed_rescan_id = None
         superseded_roots: set[str] = set()
         thread_diagnostic = _evaluate_open_app_blocking_threads(
             dual_client,

@@ -2029,6 +2029,136 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         )
         self.assertFalse(self.pr.review_threads[0]["isResolved"])
 
+    def test_third_tied_or_unattributed_review_blocks_live_rescan_supersession(
+        self,
+    ) -> None:
+        self._seed_original_finding(review_status="partial", blocking=True)
+        original = self.pr.reviews[0]
+        # Add a third App review whose commit_id is malformed/missing, then
+        # test a third review on HEAD_A tied with the rescan's submission time.
+        for label, extra in (
+            (
+                "unattributed",
+                dict(
+                    original,
+                    id=original["id"] + 1,
+                    commit_id="not-a-sha",
+                    submitted_at="2026-12-15T00:00:00Z",
+                ),
+            ),
+            (
+                "tied_with_rescan",
+                dict(
+                    original,
+                    id=original["id"] + 1,
+                    commit_id=HEAD_A,
+                    submitted_at="2026-12-15T00:00:02Z",
+                ),
+            ),
+        ):
+            with self.subTest(case=label):
+                self.pr.reviews[:] = [original, extra]
+                fresh = self._rescan_above_original_thread()
+                self.assertIn(
+                    "approval_blocking_thread_open", fresh["post_delivery_diagnostics"]
+                )
+                self.assertNotIn("approval_review_id", fresh)
+                self.assertFalse(
+                    any(r.get("state") == "APPROVED" for r in self.pr.reviews)
+                )
+                self.pr.reviews[:] = [original]
+                self.pr.comments[:] = [
+                    entry
+                    for entry in self.pr.comments
+                    if not any(
+                        ":rescan:" in getattr(record, "operation_id", "")
+                        for record in extract_v6_record_markers(entry["body"])
+                    )
+                ]
+
+    def test_retry_with_existing_approval_rejects_newly_reopened_root(self) -> None:
+        self._seed_original_finding(review_status="partial", blocking=True)
+        self._approve_rescan_while_resolved()
+        # Same writer and confirmed rescan on retry, but THREAD-1 was resolved
+        # when the original approval was reserved and is now open.
+        _, scan, approval = self.pr.reviews
+        (scan_receipt,) = [
+            record
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.github_effect_id == scan["id"]
+        ]
+        _, scan_intent = [
+            (entry, record)
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, WriteIntentRecord)
+            and record.operation_id == scan_receipt.operation_id
+        ][0]
+        original = self.pr.reviews[0]
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        writer = V6ApprovalWriter(
+            generation=scan_intent.generation or 1,
+            writer_epoch=scan_intent.writer_epoch,
+            before_write=lambda *_: self.fail("must not write new intent or approval"),
+        )
+        prepared = SimpleNamespace(
+            has_envelope=True,
+            result=ReviewResult(
+                summary="Clean rescan",
+                comments=(),
+                provider="fixture",
+                model="fixture",
+                review_status="complete",
+            ),
+            targets=evidence.review_targets(scan["id"]),
+            inventory_sha256="c" * 64,
+            carried_instances=frozenset(),
+            cleared_fresh_instances=frozenset(),
+            cleared_fresh_review_id=None,
+            cf_blocking=False,
+            cf_needs_human=False,
+        )
+        from review_sensei_github.v6_post_delivery import _maybe_publish_approval
+
+        approval_id, diagnostics = _maybe_publish_approval(
+            dual_client=DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(self.pr.handle_wf),
+                broker_app_transport=_ScriptedTransport(self.pr.handle_app),
+            ),
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            prepared=prepared,
+            maintainer_state=V6MaintainerState(),
+            expected_app_id=APP_ID,
+            expected_bot_login="reviewsensei[bot]",
+            now_epoch=None,
+            writer=writer,
+            evidence=evidence,
+            confirmed_rescan=scan_receipt,
+        )
+        self.assertIsNone(approval_id)
+        self.assertIn("approval_blocking_thread_open", diagnostics)
+        self.assertEqual(approval["state"], "APPROVED")
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+
     def test_rescan_with_tied_or_missing_submission_order_keeps_blocker_open(
         self,
     ) -> None:
