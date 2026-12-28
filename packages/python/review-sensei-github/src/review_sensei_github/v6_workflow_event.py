@@ -62,6 +62,7 @@ from .v6_fresh_analysis import (
 )
 from .v6_hosted_routing import (
     ROUTE_INPUTS,
+    WORKFLOW_CREDENTIALS,
     bind_routes,
     verify_workflow_plan,
     workflow_plan_digest,
@@ -982,7 +983,10 @@ def analyze_mention(
                 base_url=settings.base_url
                 if settings.base_url is not None
                 else plan.base_url,
-                allow_custom_endpoint=settings.allow_custom_endpoint,
+                # Match the exact legacy invocation identity verified before
+                # selecting the credential, including its inert CLI flag.
+                allow_custom_endpoint=bool(allow_custom_endpoint)
+                or settings.allow_custom_endpoint,
             ),
             expected_plan_sha=expected_plan_sha,
             journal_plan_sha=journal.provider_plan,
@@ -1308,11 +1312,7 @@ def plan_workflow(
         environ=_planning_environment(),
         stages=_resolve_trusted_v6_stages(config, policy_root=Path(env["POLICY_ROOT"])),
     )
-    if plan.credential_required and plan.credential_env not in {
-        "OLLAMA_API_KEY",
-        "OPENROUTER_API_KEY",
-        "OPENAI_API_KEY",
-    }:
+    if plan.credential_required and plan.credential_env not in WORKFLOW_CREDENTIALS:
         raise refuse("v6_undeclared_provider_credential")
     if plan.runner_kind not in {"hosted", "local"}:
         raise refuse("v6_unsupported_runner_kind")

@@ -11,10 +11,14 @@ import errno
 import json
 import math
 import os
+import re
 import ssl
 import stat
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from contextlib import suppress
+from email.message import Message
+from http.client import HTTPException, HTTPResponse
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -29,6 +33,7 @@ from urllib.request import (
 import certifi
 
 from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
+from ..llm_routing import LLMRouteError
 from ..models import ProviderRequest, ProviderResponse
 from ..request_packing import EncodedRequest, consume_transport, primary_adapter
 from ..stage_limits import (
@@ -38,13 +43,16 @@ from ..stage_limits import (
     valid_tokens,
 )
 from ..validation import validate_bounded_text
+from .openai_completion import ChatEvidence, http_status
 from .openai_reasoning import openai_chat_reasoning_effort
 from .transport import (
     MAX_TRANSPORT_TIMEOUT_SECONDS,
     DestinationBoundHTTPSHandler,
     bounded_transport_timeout,
+    has_request_deadline,
     parse_retry_after_seconds,
     read_bounded_body,
+    response_read_deadline,
     urllib_error_is_transient,
 )
 
@@ -55,6 +63,166 @@ from .transport import (
 MAX_API_KEY_BYTES = 4_096
 MAX_CA_BUNDLE_BYTES = 1_048_576
 ALLOWLISTED_OPENAI_HOSTNAME = "api.openai.com"
+DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+OPENAI_CHAT_BACKENDS = frozenset({"openai", "openai-compatible"})
+
+
+# RFC 9112 section 7.1. Bound framing separately from generated content.
+_CHUNK_FRAMING_BYTES = 64 * 1024
+_TRAILER_BYTES = 16 * 1024
+_TOKEN = rb"[!#$%&'*+.^_\x60|~0-9A-Za-z-]++"
+_QUOTED = rb'"(?:[\t !#-\x5b\x5d-\x7e\x80-\xff]|\\[\t \x21-\x7e\x80-\xff])*+"'
+_CHUNK_HEADER = re.compile(
+    rb"([0-9a-fA-F]++)"
+    rb"(?:[ \t]*+;[ \t]*+"
+    + _TOKEN
+    + rb"(?:[ \t]*+=[ \t]*+(?:"
+    + _TOKEN
+    + rb"|"
+    + _QUOTED
+    + rb"))?)*+\r\n"
+)
+_TRAILER = re.compile(_TOKEN + rb":[\t \x21-\x7e\x80-\xff]*+\r\n")
+_CHAT_MEDIA_TYPE = re.compile(
+    r'[ \t]*application/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?[ \t]*',
+    re.ASCII | re.IGNORECASE,
+)
+
+
+def _read_chunked_body(response: HTTPResponse, maximum: int) -> bytearray:
+    """Read the buffered wire once, before http.client discards delimiters."""
+    stream = response.fp
+    body = bytearray()
+    remaining = _CHUNK_FRAMING_BYTES
+    while True:
+        header = stream.readline(remaining)
+        match = _CHUNK_HEADER.fullmatch(header)
+        if not match:
+            raise ProviderError("Hosted Chat chunk header is invalid or too long")
+        remaining -= len(header)
+        size = int(match[1], 16)
+        if not size:
+            break
+        if size > maximum - len(body) or remaining < 2:
+            raise ProviderError("Hosted Chat chunk exceeds the configured limit")
+        chunk = stream.read(size)
+        if len(chunk) != size or stream.read(2) != b"\r\n":
+            raise ProviderError("Hosted Chat chunk is incomplete")
+        remaining -= 2
+        body.extend(chunk)
+
+    remaining = _TRAILER_BYTES
+    while True:
+        line = stream.readline(remaining)
+        if line == b"\r\n":
+            return body
+        if not _TRAILER.fullmatch(line) or line.partition(b":")[0].lower() in {
+            b"content-encoding",
+            b"content-length",
+            b"content-range",
+            b"content-type",
+            b"transfer-encoding",
+        }:
+            raise ProviderError("Chat trailer is invalid or too long")
+        remaining -= len(line)
+
+
+def _valid_chunked_head(
+    response: HTTPResponse, transfer: str, length: str | None
+) -> bool:
+    # RFC 9112 section 6.1 forbids accepting transfer coding on HTTP/1.0.
+    # http.client may leave chunked false for legal trailing whitespace.
+    return (
+        response.version == 11
+        and length is None
+        and transfer.strip(" \t").lower() == "chunked"
+    )
+
+
+def _verified_error_head(error: HTTPError) -> bool:
+    """Confirm the actual first-party HTTP rejection without reading its body."""
+    response = error.fp
+    if (
+        not isinstance(response, HTTPResponse)
+        or not has_request_deadline(response)
+        or response.status != error.code
+        or response.headers is not error.headers
+        or response.headers.defects
+        or len(response.headers.get_all("Retry-After", [])) > 1
+    ):
+        return False
+    length = response.getheader("Content-Length")
+    transfer = response.getheader("Transfer-Encoding")
+    if transfer is not None:
+        return _valid_chunked_head(response, transfer, length)
+    return length is None or bool(re.fullmatch(r"[ \t]*[0-9]+[ \t]*", length))
+
+
+def _framing_header(response: Any, name: str) -> str | None:
+    """Accept a local reader without headers, but never ambiguous framing."""
+    headers = getattr(response, "headers", None)
+    if isinstance(headers, (Message, Mapping)):
+        values = [
+            value
+            for key, value in headers.items()
+            if isinstance(key, str) and key.lower() == name.lower()
+        ]
+        if not values:
+            return None
+        if len(values) != 1 or not isinstance(values[0], str):
+            raise ProviderError("Chat response has ambiguous framing")
+        return values[0]
+    getheader = getattr(response, "getheader", None)
+    value = getheader(name) if callable(getheader) else None
+    if value is not None and not isinstance(value, str):
+        raise ProviderError("Chat response has invalid framing")
+    return value
+
+
+def _read_chat_body(response: Any, maximum: int, *, hosted: bool) -> bytearray:
+    """A valid JSON prefix is insufficient without a complete HTTP message."""
+    if isinstance(response, HTTPResponse) and response.headers.defects:
+        raise ProviderError("Chat response has malformed headers")
+    # A single event can itself contain a plausible, fully formed completion.
+    # Check the representation before reading either fixed or chunked data.
+    if _framing_header(response, "Content-Range") is not None:
+        raise ProviderError("Chat response declares a byte range")
+    media_type = _framing_header(response, "Content-Type")
+    if media_type is not None and not _CHAT_MEDIA_TYPE.fullmatch(media_type):
+        raise ProviderError("Chat response does not declare a JSON completion")
+    encoding = _framing_header(response, "Content-Encoding")
+    if encoding is not None and not re.fullmatch(
+        r"[ \t]*identity[ \t]*", encoding, re.ASCII | re.IGNORECASE
+    ):
+        raise ProviderError("Chat response uses an unsupported content encoding")
+    declared = _framing_header(response, "Content-Length")
+    transfer = _framing_header(response, "Transfer-Encoding")
+    label = "OpenAI-compatible response"
+    if transfer is not None:
+        if not isinstance(response, HTTPResponse) or not _valid_chunked_head(
+            response, transfer, declared
+        ):
+            raise ProviderError("Chat response has ambiguous framing")
+        return _read_chunked_body(response, maximum)
+    # Only local readers can omit framing. Check any explicit length against
+    # the bytes received, even if a sized read silently stopped at EOF.
+    if declared is None and not hosted:
+        return read_bounded_body(response, maximum, label=label)
+    length = (declared or "").strip(" \t")
+    if not length.isascii() or not length.isdecimal():
+        raise ProviderError("Chat response needs one declared length")
+    # Compare canonical decimal strings before touching the body. A header
+    # may contain more digits than the interpreter permits for int().
+    length = length.lstrip("0") or "0"
+    ceiling = str(maximum)
+    if (len(length), length) > (len(ceiling), ceiling):
+        raise ProviderError("Chat response exceeds the byte limit")
+    body = read_bounded_body(response, maximum, label=label)
+    if (isinstance(response, HTTPResponse) and response.length) or length != str(
+        len(body)
+    ):
+        raise ProviderError("Chat response length does not match its body")
+    return body
 
 
 def _openai_endpoint_has_userinfo(parsed: Any) -> bool:
@@ -90,8 +258,31 @@ def is_allowlisted_openai_compatible_endpoint(base_url: str) -> bool:
 
 def supports_first_party_chat_endpoint(base_url: str) -> bool:
     """Identify the fixed Chat Completions wire profile, not another API."""
-    return is_allowlisted_openai_compatible_endpoint(base_url) and (
-        urlsplit(base_url).path.rstrip("/") in {"/v1", "/v1/chat/completions"}
+    if not is_allowlisted_openai_compatible_endpoint(base_url):
+        return False
+    parsed = urlsplit(base_url)
+    return (
+        parsed.netloc.lower() in {"api.openai.com", "api.openai.com:443"}
+        and parsed.path.rstrip("/") in {"/v1", "/v1/chat/completions"}
+        and not any(c in "?#" or c.isspace() or ord(c) < 32 for c in base_url)
+    )
+
+
+def require_openai_chat_endpoint(
+    base_url: str, *, allow_custom_endpoint: bool = False
+) -> None:
+    """The first-party selector cannot opt into a custom Chat service."""
+    try:
+        if allow_custom_endpoint is False and supports_first_party_chat_endpoint(
+            base_url
+        ):
+            return
+    except ValueError:
+        pass
+    raise LLMRouteError(
+        "llm_route_incompatible",
+        "openai requires the first-party OpenAI Chat Completions endpoint. "
+        "Use openai-compatible for an explicitly authorized custom service",
     )
 
 
@@ -102,12 +293,14 @@ def validate_openai_compatible_endpoint(
 
     if not isinstance(allow_custom_endpoint, bool):
         raise ValueError("allow_custom_endpoint must be a boolean")
+    if any(c == "\\" or c.isspace() or ord(c) < 32 for c in base_url):
+        raise ValueError("OpenAI-compatible endpoint contains an invalid character")
     parsed = urlsplit(base_url)
     if parsed.scheme.casefold() != "https" or parsed.hostname is None:
         raise ValueError("OpenAI-compatible endpoint must use HTTPS")
     if _openai_endpoint_has_userinfo(parsed):
         raise ValueError("OpenAI-compatible endpoint must not contain credentials")
-    if parsed.query or parsed.fragment:
+    if "?" in base_url or "#" in base_url:
         raise ValueError(
             "OpenAI-compatible endpoint must not contain a query or fragment"
         )
@@ -148,7 +341,7 @@ class OpenAICompatibleProvider:
     def __init__(
         self,
         *,
-        base_url: str = "https://api.openai.com/v1",
+        base_url: str = DEFAULT_OPENAI_BASE_URL,
         model: str,
         api_key: str | None = None,
         timeout_seconds: float = 120,
@@ -157,8 +350,20 @@ class OpenAICompatibleProvider:
         reasoning_effort: str | None = None,
         allow_model_override: bool = True,
         allow_custom_endpoint: bool = False,
+        first_party_only: bool = False,
+        require_completion_metadata: bool = False,
         opener: Callable[..., Any] = urlopen,
     ) -> None:
+        if type(require_completion_metadata) is not bool:
+            raise ValueError("Chat completion metadata policy must be boolean")
+        if require_completion_metadata and opener is not urlopen:
+            raise ValueError("Hosted Chat requires the built-in HTTPS transport")
+        self._require_completion_metadata = require_completion_metadata
+        if first_party_only:
+            require_openai_chat_endpoint(
+                base_url, allow_custom_endpoint=allow_custom_endpoint
+            )
+            self.name = "openai"
         if not isinstance(base_url, str) or not base_url.strip():
             raise ValueError("OpenAI-compatible base_url must be non-empty")
         if not isinstance(model, str) or not model.strip():
@@ -232,7 +437,9 @@ class OpenAICompatibleProvider:
             (model, selected_reasoning) if selected_reasoning is not None else None
         )
         self.allow_model_override = (
-            allow_model_override and self._reasoning_binding is None
+            allow_model_override
+            and self._reasoning_binding is None
+            and not require_completion_metadata
         )
         self.allow_custom_endpoint = allow_custom_endpoint
         self._expected_hostname = hostname
@@ -338,10 +545,10 @@ class OpenAICompatibleProvider:
                 timeout=timeout,
                 context=self._ssl_context,
             )
-        except TypeError as exc:
+        except TypeError:
             raise ProviderError(
                 "OpenAI-compatible opener must accept timeout and context kwargs"
-            ) from exc
+            ) from None
 
     def encode_request(self, request: ProviderRequest) -> EncodedRequest:
         binding = self._reasoning_binding
@@ -414,84 +621,147 @@ class OpenAICompatibleProvider:
             method="POST",
         )
 
-        opened = False
+        evidence = ChatEvidence(
+            expected_model=model if self._require_completion_metadata else None,
+            output_limit=encoded.output_tokens,
+        )
         try:
-            if self._opener is urlopen:
-                response_ctx = self._safe_opener.open(http_request, timeout=timeout)
-            else:
-                response_ctx = self._call_custom_opener(http_request, timeout=timeout)
-            opened = True
-            with response_ctx as response:
-                body = read_bounded_body(
-                    response,
-                    request.max_response_bytes,
-                    label="OpenAI-compatible response",
-                )
+            return self._send(http_request, request, model, timeout, evidence)
+        except ProviderError:
+            evidence.warn()
+            raise
+
+    def _send(
+        self,
+        http_request: Request,
+        request: ProviderRequest,
+        model: str,
+        timeout: float,
+        evidence: ChatEvidence,
+    ) -> ProviderResponse:
+        opened = False
+        verified_head = not self._require_completion_metadata
+        try:
+            with response_read_deadline(
+                timeout if self._require_completion_metadata else None
+            ):
+                if self._opener is urlopen:
+                    try:
+                        response_ctx = self._safe_opener.open(
+                            http_request, timeout=timeout
+                        )
+                    except HTTPError as error:
+                        # Check the reader while the request deadline is live.
+                        verified_head = verified_head or _verified_error_head(error)
+                        raise
+                elif self._require_completion_metadata:
+                    raise ProviderError(
+                        "Hosted Chat requires the built-in HTTPS transport"
+                    )
+                else:
+                    response_ctx = self._call_custom_opener(
+                        http_request, timeout=timeout
+                    )
+                opened = True
+                evidence.category = "response_read"
+                with response_ctx as response:
+                    # A local opener may omit HTTP metadata. An explicit
+                    # partial or pending response cannot prove completion.
+                    status = getattr(response, "status", None)
+                    getcode = getattr(response, "getcode", None)
+                    if callable(getcode):
+                        code = getcode()
+                        if status is None:
+                            status = code
+                        elif code is not None and http_status(code) != http_status(
+                            status
+                        ):
+                            raise ProviderError(
+                                "Chat response has conflicting HTTP statuses"
+                            )
+                    evidence.status = http_status(status)
+                    if evidence.status != 200 and (
+                        self._require_completion_metadata or status is not None
+                    ):
+                        raise ProviderError(
+                            "OpenAI-compatible response has an unexpected HTTP status"
+                        )
+                    if self._require_completion_metadata and not has_request_deadline(
+                        response
+                    ):
+                        raise ProviderError(
+                            "Hosted Chat response lacks a deadline-bound HTTP reader"
+                        )
+                    body = _read_chat_body(
+                        response,
+                        request.max_response_bytes,
+                        hosted=self._require_completion_metadata,
+                    )
         except ProviderError:
             raise
         except HTTPError as exc:
-            transient = exc.code == 429 or 500 <= exc.code < 600
-            failure = ProviderError if opened else ProviderHTTPRejected
+            # Keep a pre-body rejection distinct from uncertain output. Do
+            # not open the error body or log HTTP reason text or headers.
+            evidence.status = http_status(exc.code)
+            status = evidence.status or 0
+            gateway = not supports_first_party_chat_endpoint(self.base_url)
+            if gateway:
+                # Local and hosted gateways can report an HTTP error after
+                # forwarding the request, including a rate limit.
+                uncertain = True
+            elif self._require_completion_metadata:
+                uncertain = status != 429
+            else:
+                # Either selector can use this same first-party endpoint.
+                # Refusing to follow a redirect does not undo the original
+                # POST. Neither redirects nor 5xx prove non-generation.
+                uncertain = 300 <= status < 400 or 500 <= status < 600
+            rejected = not opened and verified_head and status >= 300 and not uncertain
+            if uncertain:
+                evidence.category = (
+                    "gateway_uncertain" if gateway else "http_outcome_uncertain"
+                )
+            else:
+                evidence.category = "http_rejected" if rejected else "response_read"
+            transient = rejected and status == 429
+            failure = ProviderHTTPRejected if rejected else ProviderError
+            retry_after = parse_retry_after_seconds(exc) if transient else None
+            with suppress(OSError):
+                exc.close()
             raise failure(
-                f"OpenAI-compatible request failed with HTTP {exc.code}",
+                f"OpenAI-compatible request failed with HTTP {status or 'unknown'}",
                 transient=transient,
-                retry_after_seconds=parse_retry_after_seconds(exc),
-            ) from exc
+                retry_after_seconds=retry_after,
+            ) from None
         except (TimeoutError, URLError) as exc:
-            if isinstance(exc, HTTPError):
-                transient = exc.code == 429 or 500 <= exc.code < 600
-                raise ProviderError(
-                    f"OpenAI-compatible request failed with HTTP {exc.code}",
-                    transient=transient,
-                ) from exc
             if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
+                evidence.category = "timeout"
                 raise ProviderError(
                     "OpenAI-compatible request timed out", transient=True
-                ) from exc
+                ) from None
             transient = isinstance(exc, URLError) and urllib_error_is_transient(exc)
             raise ProviderError(
                 "OpenAI-compatible request failed", transient=transient
-            ) from exc
-        except TypeError as exc:
+            ) from None
+        except TypeError:
             # Context-manager protocol and builtin opener TypeErrors only.
             # Custom opener TypeErrors are normalized in ``_call_custom_opener``;
             # reader TypeErrors are normalized in ``read_bounded_body``.
             raise ProviderError(
                 "OpenAI-compatible response could not be opened"
-            ) from exc
-        except OSError as exc:
+            ) from None
+        except (OSError, HTTPException) as exc:
             if "timed out" in str(exc).lower():
+                evidence.category = "timeout"
                 raise ProviderError(
                     "OpenAI-compatible request timed out", transient=True
-                ) from exc
+                ) from None
             if isinstance(exc, ConnectionError):
                 raise ProviderError(
                     "OpenAI-compatible request failed", transient=True
-                ) from exc
-            raise ProviderError("OpenAI-compatible request failed") from exc
-        try:
-            body_text = body.decode("utf-8", errors="strict")
-            data = json.loads(body_text)
-        except UnicodeDecodeError as exc:
-            raise ProviderError(
-                "OpenAI-compatible response was not valid UTF-8"
-            ) from exc
-        except (TypeError, json.JSONDecodeError) as exc:
-            raise ProviderError(
-                "OpenAI-compatible response was not valid JSON"
-            ) from exc
-
-        text: object = None
-        if isinstance(data, dict):
-            choices = data.get("choices")
-            if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-                message = choices[0].get("message")
-                if isinstance(message, dict):
-                    text = message.get("content")
-        if not isinstance(text, str) or not text.strip():
-            raise ProviderError(
-                "OpenAI-compatible response did not contain review text"
-            )
+                ) from None
+            raise ProviderError("OpenAI-compatible request failed") from None
+        data, text = evidence.decode(body)
         try:
             validate_bounded_text(
                 text,
@@ -526,20 +796,12 @@ class OpenAICompatibleProvider:
                         "configured size limit"
                     ) from exc
                 revision = candidate.strip()
-        # Retain only normalized completion evidence for response replay.
-        # The transport owns envelope validation and diagnostics.
-        assert isinstance(data, dict)
-        finish = data["choices"][0].get("finish_reason")
-        if (
-            data.get("status") == "incomplete"
-            or data.get("incomplete_details") is not None
-        ):
-            finish = "incomplete"
         return ProviderResponse(
             text=text,
-            finish_reason=finish,
+            finish_reason=evidence.finish,
             provider=self.name,
             model=model,
             limits=request.limits,
             revision=revision,
+            token_usage=evidence.tokens,
         )

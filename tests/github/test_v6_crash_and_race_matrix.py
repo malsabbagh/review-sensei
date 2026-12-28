@@ -380,6 +380,12 @@ class _LocalV6Cluster:
                 resp_payload = {
                     "id": f"chatcmpl-{call_idx}",
                     "object": "chat.completion",
+                    "model": req["model"],
+                    "usage": {
+                        "prompt_tokens": 20,
+                        "completion_tokens": 8,
+                        "total_tokens": 28,
+                    },
                     "choices": [
                         {
                             "index": 0,
@@ -701,6 +707,7 @@ class V6ChildProcessCrashRecoveryTests(unittest.TestCase):
             "  endpoint:\n"
             f"    base_url: https://127.0.0.1:{self.cluster.provider_port}/v1\n"
             "    allow_custom_endpoint: true\n"
+            "    credential_env: OPENAI_COMPATIBLE_API_KEY\n"
             "  resources:\n" + "\n".join(resources) + "\n",
             encoding="utf-8",
             newline="\n",
@@ -897,7 +904,7 @@ class V6ChildProcessCrashRecoveryTests(unittest.TestCase):
             "ACTIONS_ID_TOKEN_REQUEST_URL": f"https://127.0.0.1:{self.cluster.gh_port}/oidc/token",
             "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "oidc-req-secret",
             "V6_EXPECTED_PLAN_SHA": plan_sha,
-            "OPENAI_API_KEY": PROVIDER_KEY,
+            "OPENAI_COMPATIBLE_API_KEY": PROVIDER_KEY,
         }
         proc = subprocess.Popen(
             argv,

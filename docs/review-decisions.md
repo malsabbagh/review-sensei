@@ -227,12 +227,13 @@ ZDR routing flags are not a promise about other services.
 Core CLI deployments can explicitly configure hybrid review and decision routing.
 A named local-only review profile rejects remote decisions. On the hosted v6
 workflow **the single review credential is not shared across providers**. A remote
-decision route requires the matching review backend (`cloud-ollama`, `openrouter`,
-or `openai-compatible` on api.openai.com), the provider's HTTPS origin, and
-the same explicitly named credential. A different provider, custom origin or
+decision route requires the matching review backend, the provider's HTTPS
+origin and the same explicitly named credential. OpenAI Decision accepts
+`openai` and the first-party `openai-compatible` route on api.openai.com.
+Ollama Cloud and OpenRouter retain their own routes. A different provider, custom origin or
 different credential variable is refused rather than silently rerouted. Local
-hosted decisions still require the local runner. No new workflow secrets,
-permissions, or repository defaults are introduced.
+hosted decisions still require the local runner. A hosted Chat gateway
+cannot use its dedicated key to enable first-party Decision.
 
 The [hosted role inspection](validation/hosted-decision-roles.md) exercises
 one proposed split using synthetic transports. The command reports a hold for

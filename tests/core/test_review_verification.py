@@ -449,6 +449,53 @@ class SharedVerificationTests(unittest.TestCase):
         self.assertEqual(tuple(item.candidate for item in held), many)
         self.assertEqual(sent_tokens, [8192])
 
+    def test_chat_verification_requests_json_without_relying_on_evidence(self):
+        from unittest.mock import patch
+        from urllib.error import HTTPError
+
+        from review_sensei.providers.openai_compatible import OpenAICompatibleProvider
+
+        provider = OpenAICompatibleProvider(
+            model="gpt-6.2-sol",
+            api_key="fixture-only-key",
+            reasoning_effort="medium",
+            allow_model_override=False,
+            require_completion_metadata=True,
+            max_output_tokens=32768,
+        )
+        work = _work()
+        [item] = self._plan(_packets()[:1], work, provider)
+        self.assertIsInstance(item, VerificationRequest)
+        records = {"c0000": {}}
+        error = HTTPError(
+            "https://api.openai.com/v1/chat/completions",
+            400,
+            "private-reason",
+            {"X-Detail": "private-header"},
+            BytesIO(b"private-body"),
+        )
+        with (
+            patch.object(provider._safe_opener, "open", side_effect=error) as post,
+            self.assertLogs("review_sensei", "WARNING") as logs,
+        ):
+            result = execute_verification(item, provider, work, records)
+        post.assert_called_once()
+        request = post.call_args.args[0]
+        self.assertEqual(request.data, item.wire.body)
+        body = json.loads(request.data)
+        self.assertEqual(body["response_format"], {"type": "json_object"})
+        [message] = body["messages"]
+        self.assertIn("JSON", json.loads(message["content"])["instructions"])
+        self.assertEqual(result, DecisionReason.TRANSPORT_ERROR)
+        self.assertEqual(records["c0000"]["verification"], "unavailable")
+        self.assertEqual(records["c0000"]["action"], "human_review")
+        diagnostics = "\n".join(logs.output)
+        self.assertIn('"http_status":400', diagnostics)
+        self.assertIn('"category":"http_outcome_uncertain"', diagnostics)
+        self.assertNotIn("private-", diagnostics)
+        self.assertNotIn("fixture-only-key", diagnostics)
+        self.assertNotIn("src/quoted.py", diagnostics)
+
     def test_provider_error_logs_closed_diagnostic_without_raw_message(self):
         from review_sensei.errors import ProviderHTTPRejected
 

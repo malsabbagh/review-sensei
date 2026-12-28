@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import re
 from pathlib import Path
 
@@ -57,6 +59,7 @@ def _validate_caller_jobs(
     inputs: dict,
     required_inputs: set[str],
     secrets: dict,
+    managed_bindings: dict[str, str] | None = None,
 ) -> list[str]:
     calls = []
     for job in caller.get("jobs", {}).values():
@@ -70,24 +73,36 @@ def _validate_caller_jobs(
             )
         if not required_inputs <= set(supplied) or job.get("secrets") == "inherit":
             raise ValueError("caller/reusable invocation or secret contract differs")
+        if managed_bindings is not None and job.get("secrets") != managed_bindings:
+            raise ValueError(
+                "v6 caller must forward each named provider secret to itself"
+            )
         if not set(job.get("secrets", {})) <= set(secrets):
             raise ValueError("caller exposes an undeclared secret")
         calls.append(job["uses"])
     return calls
 
 
-def _validate_provider_secrets(call: dict) -> dict:
+_MANAGED_PROVIDER_SECRETS = {"OLLAMA_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY"}
+_V6_PROVIDER_INPUTS = _MANAGED_PROVIDER_SECRETS | {"OPENAI_COMPATIBLE_API_KEY"}
+
+
+def _validate_provider_secrets(call: dict, *, v6: bool = False) -> dict:
     secrets = call.get("secrets", {})
-    if set(secrets) != {
-        "OLLAMA_API_KEY",
-        "OPENROUTER_API_KEY",
-        "OPENAI_API_KEY",
-    } or any(value.get("required") is not False for value in secrets.values()):
+    # Existing three-key workflows remain valid rollback candidates. A v6
+    # gateway declaration and its conditional binding must appear together.
+    names = set(secrets)
+    if (
+        names != _MANAGED_PROVIDER_SECRETS and not (v6 and names == _V6_PROVIDER_INPUTS)
+    ) or any(
+        not isinstance(value, dict) or value.get("required") is not False
+        for value in secrets.values()
+    ):
         raise ValueError("provider secrets must remain explicitly optional")
     return secrets
 
 
-def _validate_managed_v6_invocation(caller, inputs, secrets):
+def _validate_managed_v6_invocation(caller, inputs):
     # The managed caller passes GitHub identity and event data. The remaining
     # invocation values take their defaults in the called source.
     bindings = {
@@ -130,12 +145,32 @@ def _validate_managed_v6_invocation(caller, inputs, secrets):
             raise ValueError(
                 "v6 caller must forward the managed repository, head, PR and event bindings"
             )
-        if job.get("secrets") != {
-            name: "${{ secrets." + name + " }}" for name in secrets
-        }:
-            raise ValueError(
-                "v6 caller must forward each named provider secret to itself"
-            )
+
+
+def _require_isolated_provider_bindings(workflow, review_env_path, names):
+    """The reviewed bindings are the only consumers of the secrets context."""
+
+    def check(node, path=(), *, condition=False):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                # Scope exemptions to the exact workflow location, not object
+                # identity, so a shared mapping in another step cannot bypass checks.
+                if path == review_env_path and key in names:
+                    continue  # Already verified byte-for-byte against the plan.
+                if key.casefold() == "secrets" and path != ("on", "workflow_call"):
+                    raise ValueError("secrets forwarded outside the planned binding")
+                entry_path = (*path, key)
+                check(key, entry_path)
+                check(value, entry_path, condition=key.casefold() == "if")
+        elif isinstance(node, list):
+            for index, item in enumerate(node):
+                check(item, (*path, index))
+        elif isinstance(node, str) and (condition or "${{" in node):
+            # Includes bracket access, mixed case and the whole context.
+            if re.search(r"\bsecrets\b", node, re.IGNORECASE):
+                raise ValueError("secret reference outside the planned binding")
+
+    check(workflow)
 
 
 def _validate_v6_surface(
@@ -164,7 +199,7 @@ def _validate_v6_surface(
         for name in minimum_required
     ):
         raise ValueError("v6 invocation identity contract is incompatible")
-    secrets = _validate_provider_secrets(call)
+    secrets = _validate_provider_secrets(call, v6=True)
     for job in v6_workflow.get("jobs", {}).values():
         permissions = job.get("permissions", v6_workflow.get("permissions", {}))
         if not isinstance(permissions, dict) or any(
@@ -172,18 +207,60 @@ def _validate_v6_surface(
         ):
             raise ValueError("reusable v6 runner expands repository write permissions")
     if workflow_source:
-        _validate_managed_v6_invocation(caller, inputs, secrets)
-        _require_v6_source_entry(v6_workflow)
+        _validate_managed_v6_invocation(caller, inputs)
+    # Both release paths can select the v6 workflow. Its declared inputs
+    # and the conditional review-step bindings must agree in either path.
+    review_envs = [
+        (index, step.get("env", {}))
+        for index, step in enumerate(
+            v6_workflow.get("jobs", {}).get("v6", {}).get("steps", [])
+        )
+        if step.get("name") == "Run ReviewSensei v6 review"
+    ]
+    if (
+        len(review_envs) != 1
+        or not isinstance(review_envs[0][1], dict)
+        or _V6_PROVIDER_INPUTS.intersection(review_envs[0][1]) != set(secrets)
+        or any(
+            review_envs[0][1].get(name)
+            != f"${{{{ needs.plan.outputs.credential == '{name}' && secrets.{name} || '' }}}}"
+            for name in secrets
+        )
+    ):
+        raise ValueError("v6 review must bind only the planned provider secret")
+    review_step_index = review_envs[0][0]
+    _require_isolated_provider_bindings(
+        v6_workflow, ("jobs", "v6", "steps", review_step_index, "env"), secrets
+    )
+    _require_v6_source_entry(v6_workflow, provider_secrets=set(secrets))
     return _validate_caller_jobs(
         caller,
         workflow_fragment="/.github/workflows/review-sensei-v6.yml@",
         inputs=inputs,
         required_inputs=required,
         secrets=secrets,
+        # A gateway requires operator opt-in. Neither release path may
+        # start forwarding the optional fourth key from a managed caller.
+        managed_bindings={
+            name: "${{ secrets." + name + " }}" for name in _MANAGED_PROVIDER_SECRETS
+        },
     )
 
 
-def _require_v6_source_entry(workflow):
+# Review the parsed jobs together before updating either digest. Both
+# runs-on expressions and the plan outputs that select the runner matter
+# before a review step can enforce its own provider policy.
+_V6_REVIEW_JOBS_SHA256 = (
+    "feb2c96e98390b654341157052523e0d9d48f0fbddb464e7f03f32043cc5cbfc"
+)
+# The signed three-key release (9edf136) is an approved rollback target.
+# Its exact jobs omit the gateway binding. Never strip fields to match it.
+_V6_ROLLBACK_JOBS_SHA256 = (
+    "963f48e0a40e366e85047fa92d42a55fcb2125da7a95f60b6abf10e32ebb3c97"
+)
+
+
+def _require_v6_source_entry(workflow, *, provider_secrets):
     jobs = workflow["jobs"]
     plan_steps = jobs["plan"]["steps"]
     source_checkouts = [
@@ -229,29 +306,37 @@ def _require_v6_source_entry(workflow):
         )
     ):
         raise ValueError("v6 runner installation and entry must bind to the callee SHA")
-    script = " ".join(install[0]["run"].replace("\\\n", " ").split())
-    if not all(
-        fragment in script
-        for fragment in (
-            'fetch --depth=1 https://github.com/malsabbagh/review-sensei.git "$REVIEW_SENSEI_WORKFLOW_SHA"',
-            'rev-parse "${REVIEW_SENSEI_WORKFLOW_SHA}^{commit}"',
-            'archive "$workflow_commit"',
-            '-m pip wheel --disable-pip-version-check --no-deps --wheel-dir "$wheel_dir" "$src_checkout" "$src_checkout/packages/python/review-sensei-github"',
-            '-m pip install --disable-pip-version-check "$wheel_dir"/*.whl',
-            "review_sensei_v6_workflow_commit=",
-            "review_sensei_v6_wheel_sha256",
-        )
-    ) or not all(
-        fragment in run[0]["run"]
-        for fragment in (
-            "v6-run",
-            '--workflow-sha "$REVIEW_SENSEI_WORKFLOW_SHA"',
-            '"$RUNNER_TEMP/review-sensei-v6-venv/bin/review-sensei-github" "${args[@]}"',
+    entry = run[0]
+    if (
+        set(entry) != {"name", "if", "env", "run"}
+        or entry["if"] != "steps.retry.outputs.mode == 'review'"
+        or not isinstance(entry["run"], str)
+        or any(
+            key.casefold() in {"env", "defaults", "container"}
+            for scope in (workflow, runner)
+            for key in scope
         )
     ):
+        raise ValueError("v6 review requires the approved execution environment")
+    index = steps.index(entry)
+    try:
+        execution = json.dumps(
+            jobs, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
         raise ValueError(
-            "v6 runner must build, identify and execute both called-source wheels"
-        )
+            "v6 requires the approved installer and review environment"
+        ) from exc
+    expected = (
+        _V6_REVIEW_JOBS_SHA256
+        if provider_secrets == _V6_PROVIDER_INPUTS
+        else _V6_ROLLBACK_JOBS_SHA256
+    )
+    if (
+        steps.index(install[0]) + 1 != index
+        or hashlib.sha256(execution).hexdigest() != expected
+    ):
+        raise ValueError("v6 requires the approved installer and review environment")
 
 
 def validate_v6_source_surface(root: Path):

@@ -472,7 +472,8 @@ The following adapter examples require explicit model selection.
 | `local-ollama` | `qwen3.5:4b` | `http://127.0.0.1:11434/api` | `OLLAMA_API_KEY` optional, not implicitly forwarded; 900 s |
 | `cloud-ollama` | `deepseek-v4.1-flash:cloud` | `https://ollama.com/api` | `OLLAMA_API_KEY` required; 900 s |
 | `openrouter` | `deepseek/deepseek-v4.1-flash` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` required; 120 s; default upstream `morph` |
-| `openai-compatible` | `gpt-4o-mini` | `https://api.openai.com/v1` | `OPENAI_API_KEY` required; canonical backend timeout 900 s (raw adapter default 120 s) |
+| `openai` | Explicit model required | `https://api.openai.com/v1` | `OPENAI_API_KEY` required, 900 s (raw adapter default 120 s) |
+| `openai-compatible` | Explicit model required | `https://api.openai.com/v1` by default | `OPENAI_API_KEY` for first-party or a [dedicated hosted gateway key](explicit-llm-routing.md#choosing-a-chat-endpoint), 900 s |
 
 Adapter output-token caps and byte admission are separate. Ordinary
 OpenAI-compatible, Gemini and OpenRouter requests default to 32,768

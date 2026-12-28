@@ -1,5 +1,20 @@
 # Architecture
 
+## Explicit Review routes
+
+[ADR 0169](adr/0169-explicit-inference-routes.md) describes how each enabled
+stage selects a provider and model. The [local CLI](explicit-llm-routing.md#openai-and-compatible-services-in-the-local-cli)
+keeps `openai` and `openai-compatible` distinct while sharing the Chat
+Completions adapter. The first-party selector fixes the destination. A
+compatible route can bind a custom HTTPS endpoint in trusted policy.
+The [hosted planner](explicit-llm-routing.md#choosing-a-chat-endpoint)
+binds the selector, endpoint and credential reference before the runner
+reads a key. The first-party and gateway credentials are separate. Native
+Decision uses its own protocol. Both hosted Chat routes validate an explicit
+normal stop, the exact requested model and bounded, consistent usage before
+review text can enter verdict processing. Local compatibility mode permits
+omitted metadata.
+
 ## Standalone architecture evidence
 
 [ADR 0168](adr/0168-advisory-architecture-audit.md) isolates the opt-in audit from PR delivery. Its core maps immutable Git objects and approved scoped rules to advisory evidence. Manager owns scheduling, QA owns independent assurance and Code owns explicitly authorized candidate work.

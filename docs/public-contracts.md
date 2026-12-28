@@ -691,9 +691,11 @@ read bounded response bodies, and must sanitize transport errors before they
 reach the review service. Timeout and network failures should raise
 `ProviderError(transient=True)`.
 
-The built-in `openai-compatible` adapter targets an explicit HTTPS
-`/v1/chat/completions` endpoint and requires a non-empty API key; it has no
-provider fallback. The built-in `openrouter` adapter targets the allowlisted
+The `openai` selector fixes Chat Completions to the first-party HTTPS
+endpoint. The `openai-compatible` selector also supports an explicitly
+authorized [gateway](explicit-llm-routing.md#choosing-a-chat-endpoint).
+Both require a key and reject redirects and incomplete generations.
+The built-in `openrouter` adapter targets the allowlisted
 `https://openrouter.ai/api/v1` Chat Completions endpoint, requires
 `OPENROUTER_API_KEY` (resolved only at the CLI boundary), and applies a typed
 `OpenRouterRoutingPolicy` (upstream provider slug, no fallbacks, deny data
@@ -755,7 +757,7 @@ The command is `review-sensei`. Supported flags are:
 | `--version` | none | Print the installed ReviewSensei version and exit |
 | `--diff` | none | Required unified diff file path |
 | `--profile` | none | Named provider profile (`local-private`, `fast-triage`, `deep-verification`, `openrouter-sonnet`, `openrouter-gpt`). A profile selects its own provider, model, endpoint, credential, and timeout, so `--profile` alone is a complete invocation; an explicit `--provider` is optional and must match it when supplied |
-| `--provider` | `REVIEWSENSEI_PROVIDER` | Canonical backends are `local-ollama`, `cloud-ollama`, `openai-compatible`, `openrouter`, `gemini` (core CLI), and `fixture` |
+| `--provider` | `REVIEWSENSEI_PROVIDER` | Canonical backends are `local-ollama`, `cloud-ollama`, `openai`, `openai-compatible`, `openrouter`, `gemini` (core CLI), and `fixture` |
 | `--base-url` | none | Explicit endpoint override. A non-allowlisted OpenAI-compatible endpoint requires an explicit CLI opt-in or permission bound to the same URL in YAML; no environment variable can move a review endpoint |
 | `--allow-custom-endpoint` | none | Allow an `openai-compatible` base URL outside `api.openai.com`; CLI opt-in authorizes the invocation URL; YAML permission authorizes only its declared `base_url`. Never valid with `--profile` |
 | `--model` | `REVIEWSENSEI_MODEL` | Explicit model override validated against the selected backend |

@@ -10,7 +10,6 @@ from dataclasses import asdict, dataclass, replace
 from typing import TypedDict
 
 from review_sensei.configuration import (
-    BACKEND_DEFAULTS,
     ConfigurationError,
     ProductConfiguration,
     ResolvedInference,
@@ -21,7 +20,11 @@ from review_sensei.decision_configuration import (
     DecisionConfiguration,
 )
 from review_sensei.errors import ReviewInputError
-from review_sensei.hosted import HostedPlan, resolve_hosted_execution
+from review_sensei.hosted import (
+    HOSTED_GATEWAY_KEY,
+    HostedPlan,
+    resolve_hosted_execution,
+)
 from review_sensei.llm_routing import (
     RouteLayer,
     RouteValue,
@@ -51,7 +54,9 @@ _FIXED = (*_REVIEW_ROLES, *_DECISION_ROLES)
 ROUTE_INPUTS = frozenset({"SENSEI_STAGE_ROUTES"}).union(
     *(review_route_environment_names(stage) for stage in _FIXED)
 )
-_CREDENTIALS = frozenset({"OPENAI_API_KEY", "OLLAMA_API_KEY", "OPENROUTER_API_KEY"})
+WORKFLOW_CREDENTIALS = frozenset(
+    {"OPENAI_API_KEY", HOSTED_GATEWAY_KEY, "OLLAMA_API_KEY", "OPENROUTER_API_KEY"}
+)
 _LEGACY = frozenset({"REVIEWSENSEI_PROVIDER", "REVIEWSENSEI_MODEL"})
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+-]{0,255}")
 
@@ -415,10 +420,7 @@ def _resolve_bindings(
     plan, primary = resolve_hosted_execution(
         configuration, cli_provider=cli_provider, cli_model=cli_model, environ=values
     )
-    if plan.credential_required and (
-        plan.credential_env not in _CREDENTIALS
-        or plan.credential_env != BACKEND_DEFAULTS[plan.backend].credential_env
-    ):
+    if plan.credential_required and plan.credential_env not in WORKFLOW_CREDENTIALS:
         raise _reject("v6_undeclared_provider_credential")
     if "decision-shadow" in requested or (
         not plan.decision.enabled

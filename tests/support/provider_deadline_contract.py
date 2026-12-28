@@ -626,8 +626,8 @@ ResourceBudgetTracker.admit_transport_retry = observe
             self.assertEqual(outcome["provider_calls"], 1)
             self.assertEqual(outcome["retry_attempts"], 0)
             self.assertEqual(outcome["response_bytes"], 0)
-            if expect_early or "output_budget" in result["summary"]:
-                self.assertIn("output_budget", result["summary"])
+            if expect_early or "provider_failed" in result["summary"]:
+                self.assertIn("provider_failed", result["summary"])
                 self.assertNotIn("deadline_exceeded", result["summary"])
                 remaining, reserved = json.loads((root / "retry.json").read_text())
                 self.assertGreater(remaining, 0)
@@ -639,21 +639,44 @@ ResourceBudgetTracker.admit_transport_retry = observe
     @unittest.skipUnless(os.name == "posix", "POSIX signal delivery")
     def test_fresh_cli_cancels_cleanly_at_response_initialization_boundaries(self):
         for signum in (signal.SIGINT, signal.SIGTERM):
-            for initialized in (False, True):
+            for target, initialized, worker in (
+                ("http.client.HTTPResponse", False, False),
+                ("http.client.HTTPResponse", True, False),
+                ("socket.SocketIO", False, False),
+                ("socket.SocketIO", False, True),
+            ):
                 # Deliver a real signal at the otherwise nondeterministic
-                # HTTPResponse construction window, in the fresh CLI only.
+                # response and inner socket construction boundaries.
                 initialize = "    original(self, *args, **kwargs)\n"
+                delivery = f"    os.kill(os.getpid(), {int(signum)})\n"
+                if worker:
+                    # CPython runs the handler on the main thread even when
+                    # the OS delivers the signal to a different thread.
+                    delivery = (
+                        "    def deliver():\n"
+                        f"        signal.pthread_sigmask(signal.SIG_UNBLOCK, {{{int(signum)}}})\n"
+                        f"        signal.raise_signal({int(signum)})\n"
+                        "    sender=threading.Thread(target=deliver)\n"
+                        "    sender.start()\n"
+                        "    sender.join()\n"
+                    )
                 bootstrap_prefix = (
-                    "import http.client,os,signal\n"
-                    "original=http.client.HTTPResponse.__init__\n"
+                    "import http.client,os,signal,socket,threading\n"
+                    f"original={target}.__init__\n"
                     "def interrupt(self,*args,**kwargs):\n"
+                    f"    {target}.__init__=original\n"
                     + (initialize if initialized else "")
-                    + f"    os.kill(os.getpid(), {int(signum)})\n"
+                    + delivery
                     + ("" if initialized else initialize)
-                    + "http.client.HTTPResponse.__init__=interrupt\n"
+                    + f"{target}.__init__=interrupt\n"
                 )
                 with (
-                    self.subTest(signal=signum, initialized=initialized),
+                    self.subTest(
+                        signal=signum,
+                        target=target,
+                        initialized=initialized,
+                        worker=worker,
+                    ),
                     tempfile.TemporaryDirectory() as directory,
                     self.blocked_transport() as (endpoint, entered),
                 ):

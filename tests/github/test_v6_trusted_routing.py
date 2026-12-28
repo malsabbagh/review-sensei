@@ -26,6 +26,7 @@ from review_sensei.configuration import parse_configuration_text, with_shared_ro
 from review_sensei.errors import ReviewInputError
 from review_sensei.hosted import plan_hosted_execution
 from review_sensei.service import DEFAULT_STAGES
+from tests.support.framed_response import framed_response
 
 _NATIVE = "schema: 1\ninference:\n  backend: local-ollama\n  model: native-model\n"
 _SHARED = """schema: 1
@@ -165,11 +166,342 @@ class ObservedEnvironment(dict):
             self.lookups.append(name)
         return super().__getitem__(name)
 
+    def __contains__(self, name):
+        if isinstance(name, str) and name.endswith("_KEY"):
+            self.lookups.append(name)
+        return super().__contains__(name)
+
     def get(self, name, default=None):
         try:
             return self[name]
         except KeyError:
             return default
+
+
+_GATEWAY = (
+    _OPENAI
+    + """advanced:
+  endpoint:
+    base_url: https://gateway.example.invalid/v1
+    allow_custom_endpoint: true
+    credential_env: OPENAI_COMPATIBLE_API_KEY
+"""
+)
+
+
+class HostedChatRouteTest(unittest.TestCase):
+    def setUp(self):
+        self.environment = ObservedEnvironment(
+            OPENAI_API_KEY="synthetic-first-party",
+            OPENAI_COMPATIBLE_API_KEY="synthetic-gateway",
+            OPENAI_BASE_URL="https://untrusted.invalid/v1",
+        )
+        self.enterContext(patch.object(os, "environ", self.environment))
+
+    def resolve(self, text, **options):
+        return v6_provider_settings(
+            parse_configuration_text(text), stages=(), **options
+        )
+
+    def test_literal_identity_and_origin_are_frozen_before_credential_access(self):
+        from urllib.request import HTTPRedirectHandler
+
+        from review_sensei.errors import ProviderError
+        from review_sensei.models import ProviderRequest
+        from review_sensei.providers.registry import default_registry
+
+        identities = set()
+        for policy, selector, host, key, wire_cap in (
+            (
+                _OPENAI,
+                "openai-compatible",
+                "api.openai.com",
+                "OPENAI_API_KEY",
+                "max_completion_tokens",
+            ),
+            (
+                _OPENAI.replace("openai-compatible", "openai"),
+                "openai",
+                "api.openai.com",
+                "OPENAI_API_KEY",
+                "max_completion_tokens",
+            ),
+            (
+                _GATEWAY,
+                "openai-compatible",
+                "gateway.example.invalid",
+                "OPENAI_COMPATIBLE_API_KEY",
+                "max_tokens",
+            ),
+        ):
+            with self.subTest(selector=selector, host=host):
+                self.environment.lookups.clear()
+                planning = ObservedEnvironment(**_planning_environment())
+                planned = bind_routes(
+                    parse_configuration_text(policy),
+                    environ=planning,
+                    stages=(),
+                )
+                digest = workflow_plan_digest(planned)
+                self.assertEqual(planning.lookups, [])
+                self.assertEqual(self.environment.lookups, [])
+                identities.add(digest)
+                plan, settings = self.resolve(policy, expected_plan_sha=digest)
+                self.assertEqual(self.environment.lookups, [key])
+                self.assertEqual(
+                    settings.api_key, dict.__getitem__(self.environment, key)
+                )
+                self.assertEqual(plan.route("primary").credential, key)
+                self.assertFalse(plan.decision.enabled)
+                self.assertEqual(settings.name, selector)
+                self.assertTrue(settings.require_chat_metadata)
+                provider = default_registry().create(settings)
+                self.assertEqual(provider.name, selector)
+                encoded = provider.encode_request(ProviderRequest(prompt="synthetic"))
+                self.assertEqual(
+                    encoded.endpoint, f"https://{host}/v1/chat/completions"
+                )
+                self.assertEqual(json.loads(encoded.body)[wire_cap], 32768)
+                # Keep the real registry, credential selection and HTTP headers.
+                # Replace only the final send with a socket-free response.
+                reply = {
+                    "model": settings.model,
+                    "choices": [
+                        {
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 3,
+                        "completion_tokens": 1,
+                        "total_tokens": 4,
+                    },
+                }
+
+                def received(*args, **kwargs):
+                    return framed_response(json.dumps(reply).encode())
+
+                with patch.object(
+                    provider._safe_opener, "open", side_effect=received
+                ) as send:
+                    result = provider.complete(ProviderRequest(prompt="synthetic"))
+                self.assertEqual(result.provider, selector)
+                send.assert_called_once()
+                request = send.call_args.args[0]
+                self.assertEqual(request.full_url, encoded.endpoint)
+                sent = json.loads(request.data)
+                self.assertEqual(
+                    {
+                        key: sent[key]
+                        for key in ("max_tokens", "max_completion_tokens")
+                        if key in sent
+                    },
+                    {wire_cap: 32768},
+                )
+                self.assertEqual(
+                    request.get_header("Authorization"), f"Bearer {settings.api_key}"
+                )
+                del reply["usage"]
+                with (
+                    patch.object(
+                        provider._safe_opener,
+                        "open",
+                        side_effect=received,
+                    ),
+                    self.assertRaisesRegex(ProviderError, "token accounting"),
+                ):
+                    provider.complete(ProviderRequest(prompt="synthetic"))
+                redirect = next(
+                    h
+                    for h in provider._safe_opener.handlers
+                    if isinstance(h, HTTPRedirectHandler)
+                )
+                with self.assertRaisesRegex(ProviderError, "redirected"):
+                    redirect.redirect_request(
+                        request, None, 307, "", {}, "https://elsewhere.invalid/v1"
+                    )
+        self.assertEqual(len(identities), 3)
+
+    def test_real_opener_refuses_a_redirect_before_a_second_connection(self):
+        import io
+        from unittest.mock import Mock
+
+        from review_sensei.errors import ProviderError
+        from review_sensei.models import ProviderRequest
+        from review_sensei.providers.registry import default_registry
+        from review_sensei.providers.transport import _CancellationSafeHTTPSConnection
+
+        for policy, host in (
+            (_OPENAI.replace("openai-compatible", "openai"), "api.openai.com"),
+            (_OPENAI, "api.openai.com"),
+            (_GATEWAY, "gateway.example.invalid"),
+        ):
+            for status in (302, 307, 308):
+                destinations = []
+                sock = Mock()
+                sock.makefile.return_value = io.BytesIO(
+                    f"HTTP/1.1 {status} Redirect\r\n".encode("ascii")
+                    + b"Location: https://elsewhere.invalid/v1/chat/completions\r\n"
+                    + b"Content-Length: 0\r\n\r\n"
+                )
+
+                def connect(connection):
+                    destinations.append(connection.host)
+                    self.assertEqual(destinations, [host])
+                    connection.sock = sock
+
+                # Preserve urllib's request, response and redirect handlers.
+                # Only the HTTPS connection receives a synthetic socket.
+                with (
+                    self.subTest(host=host, status=status),
+                    patch("urllib.request.getproxies", return_value={}),
+                    patch(
+                        "socket.getaddrinfo",
+                        side_effect=AssertionError("unexpected DNS"),
+                    ),
+                    patch.object(_CancellationSafeHTTPSConnection, "connect", connect),
+                ):
+                    _, settings = self.resolve(policy)
+                    provider = default_registry().create(settings)
+                    with self.assertRaisesRegex(ProviderError, "redirected"):
+                        provider.complete(ProviderRequest(prompt="synthetic"))
+                    self.assertEqual(destinations, [host])
+                    self.assertTrue(sock.sendall.called)
+
+    def test_legacy_flag_never_grants_gateway_authority(self):
+        legacy = bind_routes(parse_configuration_text(_OPENAI), stages=(), environ={})
+        original = workflow_plan_digest(replace(legacy, allow_custom_endpoint=True))
+        with self.assertRaises(ReviewInputError):
+            self.resolve(
+                _OPENAI,
+                allow_custom_endpoint=True,
+                journal_plan_sha=workflow_plan_digest(legacy),
+            )
+        self.assertEqual(self.environment.lookups, [])
+        plan, settings = self.resolve(
+            _OPENAI, allow_custom_endpoint=True, journal_plan_sha=original
+        )
+        self.assertFalse(plan.allow_custom_endpoint)
+        self.assertFalse(settings.allow_custom_endpoint)
+        self.assertEqual(settings.base_url, "https://api.openai.com/v1")
+        self.assertEqual(self.environment.lookups, ["OPENAI_API_KEY"])
+
+    def test_untrusted_origin_or_selector_never_probes_a_credential(self):
+        first = _OPENAI.replace("openai-compatible", "openai")
+        gateway_key = "OPENAI_COMPATIBLE_API_KEY"
+        for policy, opts in (
+            (_GATEWAY.replace(gateway_key, "OPENAI_API_KEY"), {}),
+            (_GATEWAY.replace("    credential_env: " + gateway_key, ""), {}),
+            (_GATEWAY.replace(gateway_key, "OLLAMA_API_KEY"), {}),
+            (_GATEWAY.replace("gateway.example.invalid", "api.openai.com"), {}),
+            (_GATEWAY.replace("gateway.example.invalid", "api.openai.com:8443"), {}),
+            (
+                _GATEWAY.replace(
+                    "gateway.example.invalid", "user@gateway.example.invalid"
+                ),
+                {},
+            ),
+            (
+                _GATEWAY.replace(
+                    "gateway.example.invalid/v1", "gateway.example.invalid/v1?"
+                ),
+                {},
+            ),
+            (_GATEWAY.replace("https://", "http://"), {}),
+            (
+                _GATEWAY.replace(
+                    "allow_custom_endpoint: true", "allow_custom_endpoint: false"
+                ),
+                {},
+            ),
+            (_GATEWAY + _DECISION, {}),
+            (_GATEWAY.replace("openai-compatible", "openai"), {}),
+            (_GATEWAY, {"provider_base_url": "https://other.invalid/v1"}),
+            (first, {"allow_custom_endpoint": True}),
+            (
+                _OPENAI,
+                {
+                    "provider_base_url": "https://other.invalid/v1",
+                    "allow_custom_endpoint": True,
+                },
+            ),
+        ):
+            with (
+                self.subTest(policy=policy, options=opts),
+                self.assertRaises(ReviewInputError),
+            ):
+                self.resolve(policy, **opts)
+        gateway = bind_routes(parse_configuration_text(_GATEWAY), environ={}, stages=())
+        with self.assertRaises(ReviewInputError):
+            self.resolve(
+                _GATEWAY.replace("gateway.example.invalid", "changed.invalid"),
+                journal_plan_sha=workflow_plan_digest(gateway),
+            )
+        self.environment.update(
+            SENSEI_REVIEW_PRIMARY_PROVIDER="openai",
+            REVIEWSENSEI_PROVIDER="openai-compatible",
+        )
+        with self.assertRaises(ReviewInputError) as conflict:
+            self.resolve(first)
+        self.assertEqual(conflict.exception.diagnostic, "llm_route_conflict")
+        self.assertEqual(self.environment.lookups, [])
+
+    def test_gateway_rejects_first_party_idna_host_before_lookup(self):
+        # Ideographic full stops map to DNS label separators under IDNA.
+        host = "api\u3002openai\u3002com"
+        self.assertEqual(host.encode("idna"), b"api.openai.com")
+        for name, diagnostic in (
+            (host, "llm_route_incompatible"),
+            (host + ".", "v6_invalid_provider_endpoint"),
+        ):
+            with self.subTest(trailing_dot=name.endswith(".")):
+                policy = _GATEWAY.replace("gateway.example.invalid", name)
+                config = parse_configuration_text(policy)
+                planning = ObservedEnvironment(**_planning_environment())
+                with self.assertRaises(ReviewInputError) as preview:
+                    plan_hosted_execution(config, environ=self.environment)
+                with self.assertRaises(ReviewInputError) as planner:
+                    bind_routes(config, stages=(), environ=planning)
+                with self.assertRaises(ReviewInputError) as workflow:
+                    self.resolve(policy)
+                self.assertEqual(preview.exception.diagnostic, diagnostic)
+                self.assertEqual(planner.exception.diagnostic, diagnostic)
+                self.assertEqual(
+                    workflow.exception.diagnostic, preview.exception.diagnostic
+                )
+                self.assertEqual(planning.lookups, [])
+                self.assertEqual(self.environment.lookups, [])
+
+    def test_host_preview_and_workflow_reject_unsupported_gateway_keys_before_lookup(
+        self,
+    ):
+        for key in ("GATEWAY_KEY", "OPENAI_API_KEY", "OLLAMA_API_KEY"):
+            self.environment.lookups.clear()
+            config = parse_configuration_text(
+                _GATEWAY.replace("OPENAI_COMPATIBLE_API_KEY", key)
+            )
+            with self.subTest(key=key):
+                planning = ObservedEnvironment(**_planning_environment())
+                with self.assertRaises(ReviewInputError) as preview:
+                    plan_hosted_execution(config, environ=self.environment)
+                with self.assertRaises(ReviewInputError) as workflow:
+                    bind_routes(config, stages=(), environ=planning)
+                self.assertEqual(
+                    preview.exception.diagnostic, "v6_undeclared_provider_credential"
+                )
+                self.assertEqual(
+                    workflow.exception.diagnostic, preview.exception.diagnostic
+                )
+                self.assertEqual(planning.lookups, [])
+                self.assertEqual(self.environment.lookups, [])
+
+    def test_missing_gateway_key_never_falls_back_to_first_party(self):
+        del self.environment["OPENAI_COMPATIBLE_API_KEY"]
+        with self.assertRaises(ReviewInputError) as missing:
+            self.resolve(_GATEWAY)
+        self.assertEqual(missing.exception.diagnostic, "v6_missing_provider_credential")
+        self.assertEqual(self.environment.lookups, ["OPENAI_COMPATIBLE_API_KEY"])
 
 
 class HostedRoleAdmissionTest(unittest.TestCase):
@@ -375,9 +707,21 @@ class HostedRoleAdmissionTest(unittest.TestCase):
         self.assertEqual(self.environment.lookups, ["OPENAI_API_KEY"])
 
     def test_native_decision_wire_keeps_protocol_and_selected_credential(self):
+        self._assert_decision_wire("openai-compatible")
+
+    def test_first_party_chat_does_not_replace_the_native_decision_protocol(self):
+        self.environment.update(
+            SENSEI_REVIEW_PRIMARY_PROVIDER="openai",
+            SENSEI_REVIEW_PRIMARY_MODEL="gpt-5.1",
+        )
+        self._assert_decision_wire("openai")
+
+    def _assert_decision_wire(self, expected):
         from tests.core import test_review_decision_adapters as fixtures
 
         plan, settings = self.resolve()
+        self.assertEqual(settings.name, expected)
+        self.assertEqual(settings.reasoning_effort, "medium")
         decision = plan.decision
         wire = fixtures.Wire(
             {

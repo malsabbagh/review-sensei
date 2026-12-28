@@ -331,6 +331,7 @@ class ConfigurationResolutionTests(unittest.TestCase):
                 "local-ollama",
                 "cloud-ollama",
                 "openrouter",
+                "openai",
                 "openai-compatible",
                 "gemini",
             ),

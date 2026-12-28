@@ -691,6 +691,237 @@ class SurfaceTests(unittest.TestCase):
             {"malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6"},
         )
 
+    def test_gateway_input_name_matches_the_reusable_workflow(self):
+        source = (ROOT / ".github/workflows/review-sensei-v6.yml").read_text()
+        call = surface.workflow_data(source)["on"]["workflow_call"]
+        declared = surface._validate_provider_secrets(call, v6=True)
+        self.assertEqual(
+            set(declared),
+            {
+                "OLLAMA_API_KEY",
+                "OPENROUTER_API_KEY",
+                "OPENAI_API_KEY",
+                "OPENAI_COMPATIBLE_API_KEY",
+            },
+        )
+        self.assertIs(declared["OPENAI_COMPATIBLE_API_KEY"]["required"], False)
+        wrong = dict(declared)
+        wrong["MISNAMED_FIXTURE"] = wrong.pop("OPENAI_COMPATIBLE_API_KEY")
+        with self.assertRaisesRegex(ValueError, "explicitly optional"):
+            surface._validate_provider_secrets(dict(call, secrets=wrong), v6=True)
+
+    def test_provider_bindings_require_the_review_executable_on_both_paths(self):
+        workflows = ROOT / ".github/workflows"
+        caller = surface.workflow_data(
+            (workflows / "review-sensei-review.yml").read_text()
+        )
+        source = (workflows / "review-sensei-v6.yml").read_text()
+        command = (
+            '"$RUNNER_TEMP/review-sensei-v6-venv/bin/review-sensei-github" "${args[@]}"'
+        )
+        self.assertEqual(source.count(command), 1)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            folder = root / ".github/workflows"
+            folder.mkdir(parents=True)
+            workflow = folder / "review-sensei-v6.yml"
+            for mode in (False, True):
+                workflow.write_text(source)
+                self.assertTrue(
+                    surface._validate_v6_surface(root, caller, workflow_source=mode)
+                )
+                for replacement in ('echo "fixture"', "# " + command):
+                    with self.subTest(workflow_source=mode, change=replacement):
+                        workflow.write_text(source.replace(command, replacement))
+                        with self.assertRaises(ValueError):
+                            surface._validate_v6_surface(
+                                root, caller, workflow_source=mode
+                            )
+
+    def test_review_requires_the_approved_installer_on_both_paths(self):
+        workflows = ROOT / ".github/workflows"
+        caller = surface.workflow_data(
+            (workflows / "review-sensei-review.yml").read_text()
+        )
+        source = (workflows / "review-sensei-v6.yml").read_text()
+        install = '"$python_bin" -m pip install --disable-pip-version-check "$wheel_dir"/*.whl'
+        runner = "      - name: Run ReviewSensei v6 review"
+        for needle in (install, runner, "        id: runner-install"):
+            self.assertEqual(source.count(needle), 1)
+        candidates = {
+            "comment": source.replace(install, "# " + install),
+            "unreachable": source.replace(install, "exit 0\n          " + install),
+            "shell": source.replace(
+                "        id: runner-install",
+                "        id: runner-install\n        shell: sh",
+            ),
+            "between": source.replace(
+                runner,
+                "      - name: Additional preparation\n        run: echo fixture\n"
+                + runner,
+            ),
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            folder = root / ".github/workflows"
+            folder.mkdir(parents=True)
+            workflow = folder / "review-sensei-v6.yml"
+            for mode in (False, True):
+                workflow.write_text(source)
+                self.assertTrue(
+                    surface._validate_v6_surface(root, caller, workflow_source=mode)
+                )
+                for case, changed in candidates.items():
+                    with self.subTest(workflow_source=mode, change=case):
+                        self.assertEqual(
+                            changed.split(runner)[1], source.split(runner)[1]
+                        )
+                        workflow.write_text(changed)
+                        with self.assertRaisesRegex(ValueError, "approved installer"):
+                            surface._validate_v6_surface(
+                                root, caller, workflow_source=mode
+                            )
+
+    def test_review_execution_environment_is_fixed_on_both_release_paths(self):
+        workflows = ROOT / ".github/workflows"
+        source = (workflows / "review-sensei-v6.yml").read_text()
+        caller = surface.workflow_data(
+            (workflows / "review-sensei-review.yml").read_text()
+        )
+        review = source.index("      - name: Run ReviewSensei v6 review\n")
+        review_env = source.index("        env:\n", review) + len("        env:\n")
+        job = source.index("\n  v6:\n") + len("\n  v6:\n")
+        workflow = source.index("\njobs:\n") + 1
+        install = source.index("      - name: Install ReviewSensei v6 runner\n")
+        edits = {
+            "workflow": (workflow, "env:\n  BASH_ENV: fixture\n"),
+            "job": (job, "    env:\n      BASH_ENV: fixture\n"),
+            "step": (review_env, "          BASH_ENV: fixture\n"),
+            "interpreter": (review_env, "          PYTHONHOME: fixture\n"),
+            "preparation": (
+                install,
+                "      - name: Unapproved preparation\n        run: echo fixture\n",
+            ),
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            folder = root / ".github/workflows"
+            folder.mkdir(parents=True)
+            target = folder / "review-sensei-v6.yml"
+            for mode in (False, True):
+                target.write_text(source)
+                self.assertTrue(
+                    surface._validate_v6_surface(root, caller, workflow_source=mode)
+                )
+                for name, (pos, extra) in edits.items():
+                    with self.subTest(workflow_source=mode, scope=name):
+                        target.write_text(source[:pos] + extra + source[pos:])
+                        with self.assertRaisesRegex(
+                            ValueError, "approved.*environment"
+                        ):
+                            surface._validate_v6_surface(
+                                root, caller, workflow_source=mode
+                            )
+
+    def test_planner_and_review_runner_selection_are_bound_on_both_paths(self):
+        workflows = ROOT / ".github/workflows"
+        caller = surface.workflow_data(
+            (workflows / "review-sensei-review.yml").read_text()
+        )
+        source = (workflows / "review-sensei-v6.yml").read_text()
+        placement = source.index("    runs-on:", source.index("\n  v6:\n"))
+        edits = (
+            (
+                source[placement : source.index("\n", placement)],
+                "    runs-on: self-hosted",
+            ),
+            (
+                "    runs-on: ${{ inputs.hosted_runner || 'ubuntu-latest' }}",
+                "    runs-on: self-hosted",
+            ),
+            (
+                "      hosted_runner: ${{ steps.hosted-runner.outputs.label }}",
+                "      hosted_runner: self-hosted",
+            ),
+            (
+                "      runner_kind: ${{ steps.entry.outputs.runner_kind }}",
+                "      runner_kind: local",
+            ),
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            folder = root / ".github/workflows"
+            folder.mkdir(parents=True)
+            target = folder / "review-sensei-v6.yml"
+            for needle, replacement in edits:
+                self.assertEqual(source.count(needle), 1)
+                target.write_text(source.replace(needle, replacement))
+                for mode in (False, True):
+                    with (
+                        self.subTest(workflow_source=mode, placement=needle),
+                        self.assertRaisesRegex(ValueError, "approved.*environment"),
+                    ):
+                        surface._validate_v6_surface(root, caller, workflow_source=mode)
+
+    def test_provider_bindings_are_exclusive_to_the_review_environment(self):
+        workflows = ROOT / ".github/workflows"
+        source = (workflows / "review-sensei-v6.yml").read_text()
+        plan = source.index("\n  plan:\n")
+        runner = source.index("\n  v6:\n", plan)
+
+        def step_env(name, start, end):
+            heading = f"\n      - name: {name}\n"
+            self.assertEqual(source.count(heading, start, end), 1)
+            begin = source.index(heading, start, end) + len(heading)
+            # The event binding is the last step of the plan job.
+            stop = source.find("\n      - ", begin, end)
+            if stop == -1:
+                stop = end
+            marker = "        env:\n"
+            self.assertEqual(source.count(marker, begin, stop), 1)
+            return source.index(marker, begin, stop) + len(marker)
+
+        positions = {
+            "plan": step_env(
+                "Bind the event and choose the configured analysis runner", plan, runner
+            ),
+            "other step": step_env(
+                "Validate trusted v6 inputs and reject fork head execution",
+                runner,
+                len(source),
+            ),
+            "review alias": step_env("Run ReviewSensei v6 review", runner, len(source)),
+            "context": step_env("Resolve hosted runner label", plan, runner),
+        }
+        self.assertEqual(len(set(positions.values())), len(positions))
+        for where, ref in (
+            ("workflow", "${{ secrets.OPENAI_COMPATIBLE_API_KEY }}"),
+            ("job", "${{ secrets.OPENAI_COMPATIBLE_API_KEY }}"),
+            ("plan", "${{ secrets.OPENAI_COMPATIBLE_API_KEY }}"),
+            ("other step", "${{ secrets['OPENAI_API_KEY'] }}"),
+            ("review alias", "${{ SeCrets.OLLAMA_API_KEY }}"),
+            ("context", "${{ toJSON(secrets) }}"),
+        ):
+            with self.subTest(where=where), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                folder = root / ".github/workflows"
+                folder.mkdir(parents=True)
+                caller = "review-sensei-review.yml"
+                (folder / caller).write_bytes((workflows / caller).read_bytes())
+                if where == "workflow":
+                    pos = source.index("\njobs:\n") + 1
+                    extra = f"env:\n  EXTRA: {ref}\n"
+                elif where == "job":
+                    pos = source.index("  v6:\n") + len("  v6:\n")
+                    extra = f"    env:\n      EXTRA: {ref}\n"
+                else:
+                    pos = positions[where]
+                    extra = f"          EXTRA: {ref}\n"
+                changed = source[:pos] + extra + source[pos:]
+                (folder / "review-sensei-v6.yml").write_text(changed)
+                with self.assertRaisesRegex(ValueError, "outside the planned binding"):
+                    surface.validate_v6_source_surface(root)
+
     def test_caller_context_substitution_is_not_a_callee_identity_fix(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -722,6 +953,31 @@ class SurfaceTests(unittest.TestCase):
             with self.assertRaises(Exception):
                 surface.workflow_data(text)
         self.assertIn("on", surface.workflow_data("on:\n  workflow_call: {}\n"))
+
+    def test_shared_env_mapping_in_other_step_is_rejected_by_location(self):
+        shared_env = {
+            "OPENAI_API_KEY": "${{ needs.plan.outputs.credential == 'OPENAI_API_KEY' && secrets.OPENAI_API_KEY || '' }}"
+        }
+        workflow = {
+            "on": {"workflow_call": {"secrets": {"OPENAI_API_KEY": {}}}},
+            "jobs": {
+                "v6": {
+                    "steps": [
+                        {"name": "Other step", "env": shared_env},
+                        {"name": "Run ReviewSensei v6 review", "env": shared_env},
+                    ]
+                }
+            },
+        }
+        with self.assertRaisesRegex(ValueError, "outside the planned binding"):
+            surface._require_isolated_provider_bindings(
+                workflow, ("jobs", "v6", "steps", 1, "env"), {"OPENAI_API_KEY"}
+            )
+        # Valid when the approved binding appears only at the validated step.
+        workflow["jobs"]["v6"]["steps"][0]["env"] = {}
+        surface._require_isolated_provider_bindings(
+            workflow, ("jobs", "v6", "steps", 1, "env"), {"OPENAI_API_KEY"}
+        )
 
     def test_incompatible_install_secret_permission_and_metadata_paths_fail(self):
         caller = (ROOT / ".github/workflows/review-sensei-review.yml").read_text()

@@ -4,7 +4,7 @@
 - Date: 2026-12-27
 - Reviewers: ReviewSensei maintainers and Sensei CLI contract owners
 - Related issue: [#42](https://github.com/malsabbagh/review-sensei/issues/42) established provider profiles and per-stage conformance.
-- PR: pending
+- PR: [#910](https://github.com/malsabbagh/review-sensei/pull/910)
 
 ## Context
 
@@ -35,6 +35,37 @@ to validate optional reasoning for the exact adapter protocol and model.
 Omission and explicit suppression have different wire behavior. Discard
 options tied to a displaced provider or model. Reject conflicting portable
 and native options. Keep provider-specific serialization in the adapter.
+
+For local Review, preserve the selected provider name all the way through
+request encoding. The `openai` selector admits only the first-party Chat
+Completions endpoint. The `openai-compatible` selector retains its original
+first-party default and its explicit custom endpoint option. Both use the
+same capability evidence at the first-party endpoint. Neither selector can
+inherit native options bound to the other.
+
+In hosted v6, require the trusted policy to bind every custom Chat service
+to an explicit HTTPS URL and the dedicated `OPENAI_COMPATIBLE_API_KEY`
+reference. The managed caller retains its existing three mappings. A custom
+caller must opt into the gateway separately. Keep the first-party key on the
+first-party endpoint for both selectors. An endpoint override cannot grant
+access to another origin. Native OpenAI Decision keeps its own protocol
+and requires a separately enabled same-origin policy.
+
+Reject explicit incomplete, filtered, refused or ambiguous Chat generations
+before interpreting findings. Both hosted Chat selectors require HTTP 200,
+a complete HTTP body, an assistant message, an explicit normal stop, an
+exact match to the requested model and bounded integer usage. Totals must
+agree and the completion must leave at least one token for text after
+accounting for reasoning, rejected predictions and audio. Completions
+must stay within the transmitted limit, if specified. This can withhold
+approvals on aliases that return a different model identifier.
+Hosted text reviews reject malformed refusal and tool-call fields even
+when the response would otherwise contain no findings. Local compatibility
+mode still permits omitted metadata. Reject streaming fragments even when
+they also contain a full assistant message. For hosted Chat, only a verified
+first-party HTTP 429 qualifies as a pre-execution HTTP rejection. Retain
+output reservations after redirects, other errors and all gateway errors.
+Emit only fixed categories, known protocol values and bounded counters.
 
 ## Scope
 
@@ -78,6 +109,9 @@ tests, mock adapter contracts and installed-wheel probes. Exercise missing
 routes, unsupported options and disabled roles with zero model calls. Reopen
 a completed result with a changed environment and verify that replay retains
 its original identity.
+Compare a complete and a truncated response containing the same empty
+findings. Check that only the complete case can pass review. Verify that a
+changed gateway, missing credential or stale digest cannot send a request.
 
 ## Rollout and rollback
 
@@ -90,6 +124,10 @@ together. Keep existing receipts and budget holds intact.
 The signed `@v6` channel retains its own workflow and package pins. The
 source change alone cannot enable these routes for existing consumers.
 A hosted rollout or rollback must use a matching workflow and wheels.
+Before rolling back an operator-managed gateway, stop new work on that
+route, settle active reviews and remove the gateway mapping. Restore the
+previous approved caller and policy together. Never repurpose a first-party
+key as the gateway credential.
 
 ## Follow-up work
 

@@ -10,7 +10,11 @@ from .base import ReviewProvider, validate_provider_contract
 from .fixture import FixtureProvider
 from .gemini import GEMINI_BASE_URL, GeminiProvider
 from .ollama import OllamaProvider
-from .openai_compatible import OpenAICompatibleProvider
+from .openai_compatible import (
+    DEFAULT_OPENAI_BASE_URL,
+    OPENAI_CHAT_BACKENDS,
+    OpenAICompatibleProvider,
+)
 from .openrouter import (
     DEFAULT_OPENROUTER_BASE_URL,
     OpenRouterProvider,
@@ -60,6 +64,7 @@ class ProviderSettings:
     allow_custom_endpoint: bool = False
     openrouter_policy: OpenRouterRoutingPolicy | None = None
     stage_limits: StageLimits = StageLimits()
+    require_chat_metadata: bool = False
 
     def with_limits(self, limits: StageLimits) -> ProviderSettings:
         """Apply route limits without displacing an immutable profile's policy."""
@@ -157,7 +162,7 @@ class ProviderRegistry:
         self, settings: ProviderSettings, *, stage_routed: bool
     ) -> ReviewProvider:
         name = settings.name.strip().lower()
-        if settings.reasoning_effort is not None and name != "openai-compatible":
+        if settings.reasoning_effort is not None and name not in OPENAI_CHAT_BACKENDS:
             raise ProviderError(
                 "llm_route_incompatible: adapter does not declare reasoning support"
             )
@@ -299,11 +304,14 @@ def default_registry() -> ProviderRegistry:
 
     registry.register("gemini", gemini_factory)
 
-    def openai_compatible_factory(settings: ProviderSettings) -> ReviewProvider:
+    def openai_chat_factory(settings: ProviderSettings) -> ReviewProvider:
+        name = settings.name.strip().lower()
         if settings.api_key is None:
-            raise ProviderError("openai-compatible provider requires an API key")
+            raise ProviderError(f"{name} provider requires an API key")
         return OpenAICompatibleProvider(
-            base_url=settings.base_url or "https://api.openai.com/v1",
+            base_url=settings.base_url or DEFAULT_OPENAI_BASE_URL,
+            first_party_only=name == "openai",
+            require_completion_metadata=settings.require_chat_metadata,
             model=_required_live_model(settings),
             api_key=settings.api_key,
             reasoning_effort=settings.reasoning_effort,
@@ -318,7 +326,8 @@ def default_registry() -> ProviderRegistry:
             allow_custom_endpoint=settings.allow_custom_endpoint,
         )
 
-    registry.register("openai-compatible", openai_compatible_factory)
+    registry.register("openai", openai_chat_factory)
+    registry.register("openai-compatible", openai_chat_factory)
 
     def openrouter_factory(settings: ProviderSettings) -> ReviewProvider:
         if settings.api_key is None:

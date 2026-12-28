@@ -1346,7 +1346,9 @@ def _sigterm_as_keyboard_interrupt():
     """
 
     import signal
-    from contextlib import contextmanager
+    from contextlib import ExitStack, contextmanager
+
+    from .._cancellation import request_interrupt
 
     @contextmanager
     def _manager():
@@ -1355,16 +1357,19 @@ def _sigterm_as_keyboard_interrupt():
             return
 
         def _raise_interrupt(signum, frame):
-            raise KeyboardInterrupt
+            request_interrupt()
 
-        try:
-            previous = signal.signal(signal.SIGTERM, _raise_interrupt)
-        except (ValueError, OSError):
+        with ExitStack() as restore:
+            try:
+                previous = signal.signal(signal.SIGTERM, _raise_interrupt)
+                restore.callback(signal.signal, signal.SIGTERM, previous)
+                # Preserve an embedding caller's ignored or custom SIGINT.
+                if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+                    previous = signal.signal(signal.SIGINT, _raise_interrupt)
+                    restore.callback(signal.signal, signal.SIGINT, previous)
+            except (ValueError, OSError):
+                # Signal registration is unavailable outside the main thread.
+                restore.close()
             yield
-            return
-        try:
-            yield
-        finally:
-            signal.signal(signal.SIGTERM, previous)
 
     return _manager()
