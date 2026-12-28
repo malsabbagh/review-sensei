@@ -57,7 +57,7 @@ advanced:
     allow_data_egress: false
   resources:
     # Provider request timeout in seconds
-    timeout_seconds: 60
+    timeout_seconds: 900
     # Maximum provider calls for one review
     max_provider_calls: 64
     # Whole-review wall clock deadline in seconds (up to the 1800s ceiling).
