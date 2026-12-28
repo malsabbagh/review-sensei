@@ -563,6 +563,57 @@ class PriorThreadTests(unittest.TestCase):
         self.assertLessEqual(len(history.incremental_diff_text.encode("utf-8")), cap)
         transport.request.assert_called_once()
 
+    def test_prior_evidence_excludes_ambiguous_paths_when_only_one_record_fits(self):
+        ctx, _, _, _ = _case()
+        docs = "docs/preface.md"
+        prefix = {
+            "filename": docs,
+            "status": "modified",
+            "patch": "@@ -1 +1,401 @@\n Preface.\n" + ("+" + "ø" * 40 + "\n") * 400,
+        }
+        first, second = (
+            {
+                "filename": PATH,
+                "status": "modified",
+                "patch": "@@ -1 +1,201 @@\n Existing text.\n"
+                + ("+" + character * 40 + "\n") * 200,
+            }
+            for character in ("é", "à")
+        )
+        for leading_docs in (False, True):
+            with self.subTest(leading_docs=leading_docs):
+                transport = mock.Mock(spec=["request"])
+                transport.request.return_value = (
+                    200,
+                    {},
+                    {
+                        "status": "ahead",
+                        "merge_base_commit": {"sha": OLD},
+                        "files": [prefix, first, second]
+                        if leading_docs
+                        else [first, second],
+                    },
+                )
+                with mock.patch(
+                    "review_sensei_github.v6_published_findings.published_prior_findings",
+                    return_value=(OLD, ctx.prior_findings),
+                ):
+                    history = load_prior_finding_history(
+                        owner=OWNER,
+                        repo=REPO,
+                        pull_request=PR_NUMBER,
+                        current_head_sha=HEAD_A,
+                        workflow_token_transport=transport,
+                        granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    )
+
+                self.assertIn(PATH, history.incremental_changed_paths)
+                self.assertNotIn(PATH, history.incremental_diff_covered_paths)
+                self.assertLessEqual(
+                    len(history.incremental_diff_text.encode("utf-8")),
+                    MAX_PRIOR_VERIFICATION_DIFF_BYTES,
+                )
+
     def test_duplicate_lifecycle_is_not_thread_identity_and_decision_stays_incomplete(
         self,
     ):

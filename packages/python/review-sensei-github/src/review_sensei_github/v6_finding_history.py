@@ -1122,10 +1122,8 @@ def _bound_prior_finding_diff(
 ) -> tuple[str, tuple[str, ...]]:
     """Prefer complete changed files named by carried findings within the existing cap."""
     prefix, covered = _bound_incremental_diff_with_paths(diff_text)
-    previously_covered = set(covered)
     requested = set(finding_paths)
-    missing = requested - previously_covered
-    if not missing or prefix == diff_text:
+    if not requested or prefix == diff_text:
         return prefix, covered
 
     analysis = _parse_bounded_diff_analysis(diff_text)
@@ -1139,12 +1137,24 @@ def _bound_prior_finding_diff(
     occurrences = Counter(
         path for record in analysis.file_records for path in record.coverage_paths
     )
-    files = [
+    unique_records = [
         record
         for record in analysis.file_records
+        if all(occurrences[path] == 1 for path in record.coverage_paths)
+    ]
+    unique_paths = {path for record in unique_records for path in record.coverage_paths}
+    # A file boundary can end the prefix before a later record claims the same path.
+    covered = tuple(path for path in covered if path in unique_paths)
+    previously_covered = set(covered)
+    missing = requested - previously_covered
+    if not missing:
+        return prefix, covered
+
+    files = [
+        record
+        for record in unique_records
         if not record.binary
         and record.hunks
-        and all(occurrences[path] == 1 for path in record.coverage_paths)
         and (
             (
                 record.new_path is not None
