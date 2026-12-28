@@ -615,7 +615,13 @@ from .effects_and_fencing import (
     _inline_reply_matches_intent as _inline_reply_matches_intent,
 )
 from .effects_and_fencing import (
+    _is_command_reply_effect as _is_command_reply_effect,
+)
+from .effects_and_fencing import (
     _is_inline_mention as _is_inline_mention,
+)
+from .effects_and_fencing import (
+    _is_inline_reply_effect as _is_inline_reply_effect,
 )
 from .effects_and_fencing import (
     _match_check_run_payload as _match_check_run_payload,

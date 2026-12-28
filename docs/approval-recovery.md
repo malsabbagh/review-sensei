@@ -441,11 +441,20 @@ verified advisory can stay open during approval. A required fix still blocks
 unless an applicable disposition clears it.
 
 A conversational inline reply is not a finding disposition, even if its text
-agrees with the maintainer. The v6 runner can verify an inline reply when GitHub
-omits App attribution by matching the exact reply and thread to the durable
-write intent and checking the immutable bot identity on that App-authored
-intent. If a response was lost, a listed candidate must still pass the broker's
-by-ID readback; conflicting or duplicate evidence remains on hold.
+agrees with the maintainer. The v6 runner can verify an inline reply (for both
+mentions and commands) when GitHub omits App attribution on
+`pulls/{pr}/comments` by matching the exact reply and parent thread to the
+durable `WriteIntentRecord` and checking the immutable bot identity on that
+App-authored intent. If a response was lost, a listed candidate must still pass
+the broker's by-ID readback; conflicting or duplicate evidence remains on hold.
+
+V6 `command` replies (`inline_reply` and `issue_reply`) persist a durable
+`WriteIntentRecord` before posting and a `CompletionReceiptRecord` after
+confirming the reply, binding `operation_id`, `target_location`,
+`target_digest`, `payload_sha256`, and `github_effect_id` with the trailing
+`<!-- reviewsensei:v6:effect op=... sha256=... -->` marker. On retry after a
+lost receipt, the runner reconciles the existing authenticated comment and
+persists the missing receipt instead of posting a duplicate reply.
 
 ## Continue a published partial text review
 
@@ -509,11 +518,14 @@ configuration (including stage configuration). The App's latest review pair on
 that commit must still show a complete, finding-free rescan and its approval.
 Both writes need matching receipts and the same recorded coordinator owner.
 A review ID can be assigned before submission. The App's submission times
-must place the original strictly before the rescan. A new rescan approval
-records the digest of its confirmed review receipt and the exact open
-partial-review thread roots it superseded in the approval intent ID. A thread
+must place the original strictly before the rescan. A new rescan approval commits the digest of its confirmed review receipt and
+the exact open partial-review thread roots it superseded inside the native
+approval body and receipt (and mirrors them in the approval intent ID). Policy
+and configuration bindings are likewise committed inside the receipted
+`findings_payload` (`review_binding` / `exception_binding`). A thread
 that was resolved during rescan approval and reopened before the next push, or
-whose trusted policy or configuration cannot be verified to match, stays open.
+whose trusted policy or configuration cannot be verified from receipted
+evidence to match, stays open.
 If GitHub gives the rescan and approval the same timestamp, only that exact
 link can establish the order of those two writes. A legacy pair with tied
 times, a third tied review, a mismatched link or a missing time keeps the
@@ -535,6 +547,26 @@ and publication receipts remain intact. The reservation never issues a writer
 token, clears a hold, resolves a thread, or approves a PR. The coordinator
 deduplicates a rescan by head and source comment. Posting another comment
 can consume more calls. Reconcile the original run before any further action.
+
+### Review service setup rejected
+
+If review service construction rejects its inputs before dispatch, look for
+`v6_service_setup_rejected` and `review_service_configuration` in the durable
+hold. Construction starts no model calls. Preserve any earlier accounting,
+the owner record and the check receipt. The check still requires action.
+
+Correcting configuration does not settle a writer or authorize a retry.
+The proposed [ADR 0163](adr/0163-interrupted-inventory-recovery.md) also
+covers this exact rejection before a review plan exists. Only an independently
+authorized review on a different head can proceed after both the original
+check and the cleared writer have been verified. The coordinator must accept
+the original receipt, grant a new lease and pass the second evidence check.
+An older check without a matching durable hold remains unresolved. Never
+infer a missing record from the check, a zero call count or lease expiry.
+Pre-plan hold recovery also requires authenticated `WriteIntentRecord` and
+`CompletionReceiptRecord` readback for any prior command reply (effect ID,
+App/bot author, parent thread, and body commitment); historical unreceipted
+`<!-- reviewsensei:command-reply op=... -->` acks stay held by design.
 
 ### Interrupted blob fetch before review planning (proposed)
 

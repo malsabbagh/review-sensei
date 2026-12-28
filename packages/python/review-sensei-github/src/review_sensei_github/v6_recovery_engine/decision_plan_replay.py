@@ -182,6 +182,7 @@ def _verified_projection(
         "content_digest",
         "resolved_finding_fingerprints",
         "exception_binding",
+        "review_binding",
         "legacy_settlement_binding",
         "verified_prior_thread_fixes",
         "evidence_policy",

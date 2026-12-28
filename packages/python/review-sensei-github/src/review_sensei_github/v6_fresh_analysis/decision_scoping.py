@@ -1529,6 +1529,7 @@ def _review_result_to_unresolved_payload(
         envelope["persistence_status"] = result.persistence_status
     digests: list[str] = [f"diff:sha256:{diff_sha256}"]
     if binding_metadata is not None:
+        binding_payload: dict[str, str] = {}
         for key in (
             "base_sha",
             "merge_base_sha",
@@ -1539,8 +1540,17 @@ def _review_result_to_unresolved_payload(
             val = binding_metadata.get(key)
             if isinstance(val, str) and val:
                 digests.append(f"v6:{key}:{val}")
+                binding_payload[key] = val
                 if key == "inventory_sha256":
                     envelope[key] = val
+        if (
+            "base_sha" in binding_payload
+            and "policy_digest" in binding_payload
+            and "configuration_digest" in binding_payload
+        ):
+            # Commit policy/config binding inside findings_payload so publication
+            # receipts and native effect tags authenticate it directly.
+            envelope["review_binding"] = binding_payload
     return (envelope,), tuple(digests)
 
 

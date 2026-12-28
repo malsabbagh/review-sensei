@@ -117,6 +117,8 @@ from ..v6_prior_finding_verification import (
 )
 from ..v6_recovery_ledger import (
     PARTIAL_BATCH_REASONS,
+    SERVICE_SETUP_EVIDENCE,
+    SERVICE_SETUP_FAILURE,
     canonical_sha256,
 )
 from ..v6_transport import DualCredentialGitHubClient, DualCredentialTransport
@@ -388,7 +390,9 @@ def prepare_v6_fresh_analysis_context(
         return registry.create(plan.settings_for(role, settings))
 
     prior_provider = review_role("prior-verification")
-    evidence_provider = review_role("evidence-verification")
+    evidence_provider = (
+        review_role("evidence-verification") if real_decision.enabled else None
+    )
     max_provider_calls = (
         configuration.advanced.resources.max_provider_calls
         or DEFAULT_TOTAL_WORK_MAX_PROVIDER_CALLS
@@ -405,17 +409,28 @@ def prepare_v6_fresh_analysis_context(
         budget_kwargs["timeout_ms"] = review_deadline_seconds * 1000
     resource_budget = ResourceBudget.create(**budget_kwargs)
 
-    service = _facade().ReviewService(
-        review_provider,
-        stages=resolved_stages,
-        stage_providers=stage_providers,
-        work_budgets=configuration.advanced.review_work,
-        budget=resource_budget,
-        decision_configuration=real_decision,
-        decision_provider=decision_provider,
-        verification_provider=evidence_provider,
-        generated_mirrors=mirror_rules,
-    )
+    try:
+        service = _facade().ReviewService(
+            review_provider,
+            stages=resolved_stages,
+            stage_providers=stage_providers,
+            work_budgets=configuration.advanced.review_work,
+            budget=resource_budget,
+            decision_configuration=real_decision,
+            decision_provider=decision_provider,
+            verification_provider=evidence_provider,
+            generated_mirrors=mirror_rules,
+        )
+    except ReviewInputError as exc:
+        # Only construction precedes review dispatch. Keep typed failures and
+        # their accounting intact, and never persist arbitrary adapter messages.
+        if type(exc) is not ReviewInputError:
+            raise
+        raise V6FreshAnalysisError(
+            SERVICE_SETUP_FAILURE,
+            SERVICE_SETUP_EVIDENCE,
+            provider_calls=0,
+        ) from None
 
     effective_work_budget: EffectiveWorkBudget = (
         configuration.advanced.review_work.effective(

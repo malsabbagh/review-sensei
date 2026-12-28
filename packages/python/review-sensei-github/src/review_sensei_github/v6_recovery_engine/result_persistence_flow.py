@@ -9,6 +9,7 @@ from review_sensei.errors import ReviewInputError, ReviewSenseiError
 
 from ..v6_fresh_analysis import V6FreshAnalysisContext
 from ..v6_recovery_ledger import (
+    PREPLAN_HOLD_REASONS,
     BatchPlanRecord,
     DurableHoldRecord,
     OwnerMarkerRecord,
@@ -32,7 +33,7 @@ def publication_owner_login(
 ) -> str | None:
     """Find the single bot login on owner comments already authenticated to this App ID."""
     if expected_app_id is None or not any(
-        h.reason_code == "v6_diff_inventory_incomplete"
+        h.reason_code in PREPLAN_HOLD_REASONS
         or (
             h.reason_code == "ambiguous_write_outcome"
             and h.missing_evidence[:1]

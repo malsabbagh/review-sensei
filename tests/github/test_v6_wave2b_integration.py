@@ -95,7 +95,10 @@ from review_sensei_github.v6_transport import (
     DEFAULT_APP_CHECKPOINT_RESERVE,
     DualCredentialGitHubClient,
 )
-from review_sensei_github.v6_workflow_event import resolve_workflow_event
+from review_sensei_github.v6_workflow_event import (
+    WorkflowOperation,
+    resolve_workflow_event,
+)
 
 from review_sensei.bounded_evidence import evidence_manifest, partition_evidence
 from review_sensei.context import finding_lifecycle_for_comment
@@ -1206,7 +1209,11 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.source_comment.update(id=724, body="@reviewsensei review status")
         rc, status = self._invoke_cli("issue_comment")
         self.assertEqual(rc, 0, status)
-        status_body = self.pr.comments[-1]["body"]
+        status_body = next(
+            c["body"]
+            for c in reversed(self.pr.comments)
+            if "<!-- reviewsensei:command-reply op=" in c["body"]
+        )
         self.assertIn("Open blocking findings**: 1", status_body)
         self.assertIn(current.body, status_body)
 
@@ -1217,7 +1224,12 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         rc, missing = self._invoke_cli("issue_comment")
         self.assertEqual(rc, 0, missing)
         self.assertEqual(missing["diagnostic"], "v6_disposition_target_not_found")
-        for reply in (status_body, self.pr.comments[-1]["body"]):
+        latest_reply = next(
+            c["body"]
+            for c in reversed(self.pr.comments)
+            if "<!-- reviewsensei:command-reply op=" in c["body"]
+        )
+        for reply in (status_body, latest_reply):
             self.assertEqual(reply.count(warning), 1)
             for detail in (
                 excluded.path,
@@ -1670,8 +1682,8 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         # Confirm the unmutated baseline still passes.
         self.assertEqual(self._successor_history(head).prior_findings, ())
 
-        # Removing the origin's BatchPlanRecord must withhold supersession even
-        # when required_evidence_digests tags still match the rescan.
+        # Replacing tags and plan together (or using a partless manifest) must
+        # fail when the receipted review_binding disagrees.
         origin_plan_entry = next(
             entry
             for entry in self.pr.comments
@@ -1680,26 +1692,15 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             and record.operation_id == origin_rec.operation_id
         )
         without_plan = [row for row in self.pr.comments if row is not origin_plan_entry]
-        with patch.object(self.pr, "comments", without_plan):
-            assert_open()
-            history = self._successor_history(head)
-            rc, out = self._review_successor(head, replace(history, prior_findings=()))
-            self.assertNotEqual(rc, 0)
-            self.assertIn(
-                "approval_blocking_thread_open", out["post_delivery_diagnostics"]
-            )
-            self.assertNotIn("approval_review_id", out)
-
-        # A matching BatchPlanManifestRecord is accepted as plan evidence.
         _, current_config = self._trusted_digests()
-        origin_manifest = BatchPlanManifestRecord(
+        replacement_manifest = BatchPlanManifestRecord(
             record_id=f"plan-manifest:{origin_rec.operation_id}",
             operation_id=origin_rec.operation_id,
             base_sha=base_sha,
             merge_base_sha=base_sha,
             pr_head_sha=HEAD_A,
             inventory_sha256="c" * 64,
-            policy_digest=policy,
+            policy_digest=other_policy,
             configuration_digest=current_config,
             max_provider_calls=2,
             plan_sha256="f" * 64,
@@ -1708,20 +1709,97 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             part_sha256s=("e" * 64,),
             batch_count=0,
         )
-        with patch.object(
-            self.pr,
-            "comments",
-            [
-                *without_plan,
-                {
-                    "id": 999996,
-                    "user": dict(original["user"]),
-                    "performed_via_github_app": {"id": APP_ID},
-                    "body": format_v6_record_marker(origin_manifest),
-                },
-            ],
+        replaced_digests = tuple(
+            f"v6:policy_digest:{other_policy}"
+            if d.startswith("v6:policy_digest:")
+            else d
+            for d in original_digests
+        )
+        with (
+            patch.dict(
+                origin_entry,
+                body=format_v6_record_marker(
+                    replace(origin_rec, required_evidence_digests=replaced_digests)
+                ),
+            ),
+            patch.object(
+                self.pr,
+                "comments",
+                [
+                    *without_plan,
+                    {
+                        "id": 999996,
+                        "user": dict(original["user"]),
+                        "performed_via_github_app": {"id": APP_ID},
+                        "body": format_v6_record_marker(replacement_manifest),
+                    },
+                ],
+            ),
         ):
+            assert_open()
+
+        # Removing the origin's BatchPlanRecord while keeping the receipted
+        # review_binding still passes (the receipt authenticates the binding).
+        with patch.object(self.pr, "comments", without_plan):
             self.assertEqual(self._successor_history(head).prior_findings, ())
+
+        # Stripping review_binding from the envelope (even with matching tags,
+        # plan, and a matching receipt digest) must withhold supersession.
+        unbound_env = {
+            k: v
+            for k, v in origin_rec.findings_payload[0].items()
+            if k != "review_binding"
+        }
+        unbound_payload = (unbound_env,)
+        unbound_sha = canonical_sha256(unbound_payload)
+        unbound_rec = replace(
+            origin_rec,
+            payload_sha256=unbound_sha,
+            findings_payload=unbound_payload,
+        )
+        (origin_intent_entry, origin_intent) = [
+            (entry, record)
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, WriteIntentRecord)
+            and record.operation_id == origin_rec.operation_id
+        ][0]
+        (origin_receipt_entry, origin_receipt) = [
+            (entry, record)
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.github_effect_id == original["id"]
+        ][0]
+        old_tag = _effect_tag(origin_rec.operation_id, origin_rec.payload_sha256)
+        new_tag = _effect_tag(origin_rec.operation_id, unbound_sha)
+        with (
+            patch.dict(origin_entry, body=format_v6_record_marker(unbound_rec)),
+            patch.dict(
+                origin_intent_entry,
+                body=format_v6_record_marker(
+                    replace(origin_intent, payload_sha256=unbound_sha)
+                ),
+            ),
+            patch.dict(
+                origin_receipt_entry,
+                body=format_v6_record_marker(
+                    replace(origin_receipt, payload_sha256=unbound_sha)
+                ),
+            ),
+            patch.dict(
+                original,
+                body=original["body"].replace(old_tag, new_tag),
+            ),
+        ):
+            assert_open()
+            history = self._successor_history(head)
+            rc, out = self._review_successor(head, replace(history, prior_findings=()))
+            self.assertNotEqual(rc, 0)
+            self.assertIn(
+                "approval_blocking_thread_open", out["post_delivery_diagnostics"]
+            )
+            self.assertNotIn("approval_review_id", out)
 
         # Editing a mismatched policy/config tag to match the rescan without
         # rewriting the original receipt or plan must stay blocked.
@@ -1916,6 +1994,44 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         _, intent = self._rescan_approval_intent()
         self.assertNotIn(":supersedes:", intent.record_id)
         self._assert_original_still_blocks_successor()
+
+    def test_rewriting_approval_intent_id_cannot_claim_resolved_root_superseded(
+        self,
+    ) -> None:
+        self._seed_original_finding(review_status="partial")
+        self._approve_rescan_while_resolved()
+        original, scan, approval = self.pr.reviews
+        self.assertNotIn("rescan-supersession", approval["body"])
+        intent_entry, intent = self._rescan_approval_intent()
+        (scan_receipt,) = [
+            record
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.github_effect_id == scan["id"]
+        ]
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha="d" * 40,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        root_digest = _superseded_root_digest(original["id"], instance, "THREAD-1")
+        forged_id = (
+            f"intent:{intent.operation_id}:{intent.writer_epoch}:rescan:"
+            f"{canonical_sha256(record_to_dict(scan_receipt))}:supersedes:{root_digest}"
+        )
+        with patch.dict(
+            intent_entry,
+            body=format_v6_record_marker(replace(intent, record_id=forged_id)),
+        ):
+            self._assert_original_still_blocks_successor()
 
     def test_approved_rescan_cannot_retire_an_open_human_decision(self) -> None:
         self._seed_original_finding(needs_human=True)
@@ -3095,8 +3211,12 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         (check_resolution,) = [
             r for r in resolutions if r["operation_id"].endswith(":check")
         ]
-        self.assertEqual(len(resolutions), 2)
+        (reply_resolution,) = [
+            r for r in resolutions if ":command:466" in r["operation_id"]
+        ]
+        self.assertEqual(len(resolutions), 3)
         self.assertEqual(check_resolution["resolution"], "receipt_present")
+        self.assertEqual(reply_resolution["resolution"], "receipt_present")
         self.assertEqual(resolution["resolution"], "adopted_effect")
         self.assertEqual(resolution["native_effect_id"], approval_id)
         _, replay = self._verify(468)
@@ -3591,7 +3711,11 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.pr.add_comment(format_v6_record_marker(result), is_app=True)
         self.source_comment.update(id=720, body="@reviewsensei review status")
         self._invoke_cli("issue_comment")
-        status = self.pr.comments[-1]["body"]
+        status = next(
+            c["body"]
+            for c in reversed(self.pr.comments)
+            if "<!-- reviewsensei:command-reply op=" in c["body"]
+        )
         self.assertIn("Open blocking findings**: 1", status)
         self.assertIn("Open human-decision findings**: 1", status)
         self._append_partitioned_result(
@@ -3599,7 +3723,11 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         )
         self.source_comment.update(id=721)
         self._invoke_cli("issue_comment")
-        status = self.pr.comments[-1]["body"]
+        status = next(
+            c["body"]
+            for c in reversed(self.pr.comments)
+            if "<!-- reviewsensei:command-reply op=" in c["body"]
+        )
         self.assertIn("Open blocking findings**: 0", status)
         self.assertIn("Open human-decision findings**: 0", status)
 
@@ -3895,7 +4023,12 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertEqual(out_verify_paused["status"], "completed")
         self.assertEqual(out_verify_paused["diagnostic"], "v6_paused_by_maintainer")
         self.assertTrue(out_verify_paused["lease_released"])
-        self.assertIn("paused", self.pr.comments[-1]["body"].lower())
+        latest_verify_reply = next(
+            c["body"]
+            for c in reversed(self.pr.comments)
+            if "<!-- reviewsensei:command-reply op=" in c["body"]
+        )
+        self.assertIn("paused", latest_verify_reply.lower())
 
         # 4. @reviewsensei review status reports current paused & open finding state.
         self.source_comment = {
@@ -3906,7 +4039,12 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         rc_status, out_status = self._invoke_cli("issue_comment")
         self.assertEqual(rc_status, 0, out_status)
         self.assertEqual(out_status["status"], "completed")
-        self.assertIn("Open blocking findings**: 1", self.pr.comments[-1]["body"])
+        latest_status_reply = next(
+            c["body"]
+            for c in reversed(self.pr.comments)
+            if "<!-- reviewsensei:command-reply op=" in c["body"]
+        )
+        self.assertIn("Open blocking findings**: 1", latest_status_reply)
 
         # 5. @reviewsensei review continue unpauses; head already has complete review so no new review run.
         self.source_comment = {
@@ -3944,6 +4082,37 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             )
         )
         self.assertEqual(self.pr.reviews[-1]["state"], "APPROVED")
+
+        # Verify the inline command reply also persisted its durable intent and receipt.
+        inline_op = f"v6:{REPO_ID}:{PR_NUMBER}:command:205"
+        inline_reply_comment = next(
+            rc
+            for rc in self.pr.review_comments
+            if "Recorded human disposition" in rc["body"]
+        )
+        inline_markers = [
+            r
+            for c in self.pr.comments
+            for r in extract_v6_record_markers(c["body"])
+            if getattr(r, "operation_id", None) == inline_op
+        ]
+        (inline_intent,) = [
+            r for r in inline_markers if isinstance(r, WriteIntentRecord)
+        ]
+        (inline_receipt,) = [
+            r for r in inline_markers if isinstance(r, CompletionReceiptRecord)
+        ]
+        self.assertEqual(inline_intent.effect_kind, "inline_reply")
+        self.assertEqual(
+            inline_intent.target_location,
+            f"/repos/{self.slug}/pulls/{PR_NUMBER}/comments/17/replies",
+        )
+        self.assertEqual(
+            inline_intent.target_digest,
+            canonical_sha256({"body": inline_reply_comment["body"]}),
+        )
+        self.assertEqual(inline_receipt.payload_sha256, inline_intent.payload_sha256)
+        self.assertEqual(inline_receipt.github_effect_id, inline_reply_comment["id"])
 
         # 7. Unauthorized actor is rejected before acquiring write lease.
         self.actor_permission = "read"
@@ -4029,6 +4198,916 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertFalse(
             load_v6_maintainer_state(fresh_pr.comments, head_sha=HEAD_A).paused
         )
+
+    def test_command_reply_reconciles_lost_receipt_without_duplicate_post(
+        self,
+    ) -> None:
+        self._seed_review_envelope_and_thread(
+            comments=(ReviewComment("src/a.py", 2, "Needs guard.", blocking=True),)
+        )
+        for event, comment_id, body, is_inline in (
+            ("issue_comment", 881, "@reviewsensei review status", False),
+            (
+                "pull_request_review_comment",
+                882,
+                "@reviewsensei review status",
+                True,
+            ),
+        ):
+            with self.subTest(event=event):
+                op_id = f"v6:{REPO_ID}:{PR_NUMBER}:command:{comment_id}"
+                self.source_comment = {
+                    **self.source_comment,
+                    "id": comment_id,
+                    "body": body,
+                    "in_reply_to_id": 17 if is_inline else None,
+                }
+                orig_handle_app = self.pr.handle_app
+                dropped_receipt = False
+
+                def drop_first_receipt(call: dict[str, Any]):
+                    nonlocal dropped_receipt
+                    if (
+                        not dropped_receipt
+                        and call["method"] == "POST"
+                        and call["path"]
+                        == f"/repos/{self.slug}/issues/{PR_NUMBER}/comments"
+                        and isinstance(call.get("body"), Mapping)
+                        and '"schema":"reviewsensei:v6:receipt:v1"'
+                        in str(call["body"].get("body", ""))
+                        and op_id in str(call["body"].get("body", ""))
+                    ):
+                        dropped_receipt = True
+                        raise ConnectionError("lost receipt post")
+                    status, headers, payload = orig_handle_app(call)
+                    if (
+                        is_inline
+                        and call["method"] == "POST"
+                        and call["path"].endswith("/comments/17/replies")
+                        and status == 201
+                        and isinstance(payload, Mapping)
+                    ):
+                        # Mirror GitHub's pulls/{pr}/comments REST surface omitting performed_via_github_app.
+                        stripped = dict(payload)
+                        stripped.pop("performed_via_github_app", None)
+                        self.pr.review_comments[-1].pop(
+                            "performed_via_github_app", None
+                        )
+                        return status, headers, stripped
+                    return status, headers, payload
+
+                with patch.object(
+                    self.pr, "handle_app", side_effect=drop_first_receipt
+                ):
+                    rc1, out1 = self._invoke_cli(event)
+                self.assertNotEqual(rc1, 0, out1)
+                self.assertEqual(out1["status"], "hold", out1)
+                self.assertEqual(out1["diagnostic"], "v6_ledger_write_unconfirmed")
+                self.assertTrue(dropped_receipt)
+
+                replies_after_first = [
+                    r
+                    for r in (
+                        self.pr.review_comments if is_inline else self.pr.comments
+                    )
+                    if f"<!-- reviewsensei:command-reply op={op_id} -->"
+                    in str(r.get("body", ""))
+                ]
+                self.assertEqual(len(replies_after_first), 1)
+                first_reply_id = replies_after_first[0]["id"]
+
+                # Retry reconciles the already-landed reply and persists its receipt without re-posting.
+                self.pr.run_status = "completed"
+                rc2, out2 = self._invoke_cli(event)
+                self.assertEqual(rc2, 0, out2)
+                self.assertEqual(out2["status"], "completed", out2)
+                self.assertTrue(out2["lease_released"])
+
+                replies_after_retry = [
+                    r
+                    for r in (
+                        self.pr.review_comments if is_inline else self.pr.comments
+                    )
+                    if f"<!-- reviewsensei:command-reply op={op_id} -->"
+                    in str(r.get("body", ""))
+                ]
+                self.assertEqual(len(replies_after_retry), 1)
+                self.assertEqual(replies_after_retry[0]["id"], first_reply_id)
+
+                records = [
+                    r
+                    for c in self.pr.comments
+                    for r in extract_v6_record_markers(c["body"])
+                    if getattr(r, "operation_id", None) == op_id
+                ]
+                intents = [r for r in records if isinstance(r, WriteIntentRecord)]
+                receipts = [
+                    r for r in records if isinstance(r, CompletionReceiptRecord)
+                ]
+                self.assertEqual(len(intents), 1)
+                self.assertEqual(len(receipts), 1)
+                self.assertEqual(receipts[0].github_effect_id, first_reply_id)
+                self.assertEqual(receipts[0].payload_sha256, intents[0].payload_sha256)
+
+    def test_command_reply_reuses_stored_receipt_after_lost_response(self) -> None:
+        self._seed_review_envelope_and_thread(
+            comments=(ReviewComment("src/a.py", 2, "Needs guard.", blocking=True),)
+        )
+        comment_id = 883
+        op_id = f"v6:{REPO_ID}:{PR_NUMBER}:command:{comment_id}"
+        self.source_comment = {
+            **self.source_comment,
+            "id": comment_id,
+            "body": "@reviewsensei review status",
+            "in_reply_to_id": None,
+        }
+        orig_handle_app = self.pr.handle_app
+        dropped_after_store = False
+        reply_posts = 0
+        receipt_posts = 0
+
+        def store_then_drop_receipt(call: dict[str, Any]):
+            nonlocal dropped_after_store, reply_posts, receipt_posts
+            body_text = (
+                str(call["body"].get("body", ""))
+                if isinstance(call.get("body"), Mapping)
+                else ""
+            )
+            is_receipt_post = (
+                call["method"] == "POST"
+                and call["path"] == f"/repos/{self.slug}/issues/{PR_NUMBER}/comments"
+                and '"schema":"reviewsensei:v6:receipt:v1"' in body_text
+                and op_id in body_text
+            )
+            is_reply_post = (
+                call["method"] == "POST"
+                and call["path"] == f"/repos/{self.slug}/issues/{PR_NUMBER}/comments"
+                and f"<!-- reviewsensei:command-reply op={op_id} -->" in body_text
+            )
+            if is_reply_post:
+                reply_posts += 1
+            if is_receipt_post:
+                receipt_posts += 1
+            status, headers, payload = orig_handle_app(call)
+            if is_receipt_post and not dropped_after_store and status == 201:
+                dropped_after_store = True
+                raise ConnectionError("receipt response lost after GitHub stored it")
+            return status, headers, payload
+
+        with patch.object(self.pr, "handle_app", side_effect=store_then_drop_receipt):
+            rc1, out1 = self._invoke_cli("issue_comment")
+        self.assertEqual(rc1, 0, out1)
+        self.assertEqual(out1["status"], "completed", out1)
+        self.assertTrue(dropped_after_store)
+        self.assertEqual((reply_posts, receipt_posts), (1, 1))
+
+        stored_receipt_ids = [
+            c["id"]
+            for c in self.pr.comments
+            if any(
+                isinstance(r, CompletionReceiptRecord) and r.operation_id == op_id
+                for r in extract_v6_record_markers(c["body"])
+            )
+        ]
+        stored_reply_ids = [
+            c["id"]
+            for c in self.pr.comments
+            if f"<!-- reviewsensei:command-reply op={op_id} -->" in c["body"]
+        ]
+        self.assertEqual(len(stored_receipt_ids), 1)
+        self.assertEqual(len(stored_reply_ids), 1)
+
+        # Retry must reuse the stored receipt and reply with zero additional POSTs.
+        with patch.object(self.pr, "handle_app", side_effect=store_then_drop_receipt):
+            rc2, out2 = self._invoke_cli("issue_comment")
+        self.assertEqual(rc2, 0, out2)
+        self.assertEqual(out2["status"], "completed", out2)
+        self.assertTrue(out2["lease_released"])
+        self.assertEqual((reply_posts, receipt_posts), (1, 1))
+        self.assertEqual(
+            [
+                c["id"]
+                for c in self.pr.comments
+                if any(
+                    isinstance(r, CompletionReceiptRecord) and r.operation_id == op_id
+                    for r in extract_v6_record_markers(c["body"])
+                )
+            ],
+            stored_receipt_ids,
+        )
+        self.assertEqual(
+            [
+                c["id"]
+                for c in self.pr.comments
+                if f"<!-- reviewsensei:command-reply op={op_id} -->" in c["body"]
+            ],
+            stored_reply_ids,
+        )
+
+    def test_command_reply_holds_on_legacy_unreceipted_ack_and_mixed_state(
+        self,
+    ) -> None:
+        self._seed_review_envelope_and_thread(
+            comments=(ReviewComment("src/a.py", 2, "Needs guard.", blocking=True),)
+        )
+        # 1. RS-E5BE9D: legacy App-authored ack marker with no intent/receipt must HOLD, not complete or repost.
+        legacy_id = 884
+        legacy_op = f"v6:{REPO_ID}:{PR_NUMBER}:command:{legacy_id}"
+        self.pr.add_comment(
+            f"Recorded.\n\n<!-- reviewsensei:command-reply op={legacy_op} -->",
+            is_app=True,
+        )
+        self.source_comment = {
+            **self.source_comment,
+            "id": legacy_id,
+            "body": "@reviewsensei review status",
+            "in_reply_to_id": None,
+        }
+        before_comments = len(self.pr.comments)
+        rc_legacy, out_legacy = self._invoke_cli("issue_comment")
+        self.assertNotEqual(rc_legacy, 0, out_legacy)
+        self.assertEqual(out_legacy["status"], "hold", out_legacy)
+        self.assertEqual(out_legacy["diagnostic"], "ambiguous_write_outcome")
+        self.assertFalse(out_legacy["lease_released"])
+        # No duplicate ack comment was posted.
+        self.assertEqual(
+            sum(
+                1
+                for c in self.pr.comments[before_comments:]
+                if f"<!-- reviewsensei:command-reply op={legacy_op} -->" in c["body"]
+            ),
+            0,
+        )
+
+        # 2. RS-E6FB9F: mixed state (one matched receipt + one unreconciled intent under different writer epochs) must HOLD before any reply mutation.
+        from review_sensei_github.v6_pilot_runner import V6PilotRunner
+        from review_sensei_github.v6_recovery_engine import RecoveryRequest
+
+        mixed_pr = _SimulatedPRSurface(
+            head_sha=HEAD_A, enable_v6_post_delivery_graphql=True
+        )
+        mixed_id = 885
+        mixed_op = f"v6:{REPO_ID}:{PR_NUMBER}:command:{mixed_id}"
+        target = f"/repos/{self.slug}/issues/{PR_NUMBER}/comments"
+        digest1 = canonical_sha256({"body": "first"})
+        mixed_pr.add_comment(
+            format_v6_record_comment(
+                WriteIntentRecord(
+                    record_id=f"intent:{mixed_op}:1",
+                    operation_id=mixed_op,
+                    writer_epoch=1,
+                    pr_head_sha=HEAD_A,
+                    effect_kind="issue_reply",
+                    payload_sha256=digest1,
+                    target_digest=digest1,
+                    generation=1,
+                    target_location=target,
+                )
+            ),
+            is_app=True,
+        )
+        mixed_pr.add_comment(
+            format_v6_record_comment(
+                CompletionReceiptRecord(
+                    record_id=f"receipt:{mixed_op}:1",
+                    operation_id=mixed_op,
+                    writer_epoch=1,
+                    github_effect_id=9001,
+                    payload_sha256=digest1,
+                    completed_at="2026-11-29T00:00:00Z",
+                )
+            ),
+            is_app=True,
+        )
+        mixed_pr.add_comment(
+            format_v6_record_comment(
+                WriteIntentRecord(
+                    record_id=f"intent:{mixed_op}:2",
+                    operation_id=mixed_op,
+                    writer_epoch=2,
+                    pr_head_sha=HEAD_A,
+                    effect_kind="issue_reply",
+                    payload_sha256=digest1,
+                    target_digest=digest1,
+                    generation=2,
+                    target_location=target,
+                )
+            ),
+            is_app=True,
+        )
+        mixed_mutations: list[tuple[str, str]] = []
+        orig_mixed_app = mixed_pr.handle_app
+
+        def track_mixed_app(call: dict[str, Any]):
+            if call["method"] == "POST":
+                mixed_mutations.append((call["method"], call["path"]))
+            return orig_mixed_app(call)
+
+        mixed_op_obj = WorkflowOperation(
+            head_sha=HEAD_A,
+            operation="command",
+            verify=lambda: None,
+            source_id=mixed_id,
+            command_kind="issue",
+            command_body="@reviewsensei review status",
+            command_actor="maintainer",
+            command_actor_association="OWNER",
+            command_actor_user_type="User",
+        )
+        mixed_cfg = V6PilotRunConfig(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            operation_id=mixed_op,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            capabilities=("issue_reply",),
+            effect_kind="command",
+            effect_endpoint_id="command",
+            run_id=5099,
+            workflow_operation=mixed_op_obj,
+            policy_root=self.tmp,
+            expected_app_id=APP_ID,
+        )
+        mixed_client = DualCredentialGitHubClient(
+            workflow_token_transport=_ScriptedTransport(mixed_pr.handle_wf),
+            broker_app_transport=_ScriptedTransport(track_mixed_app),
+        )
+        ownership = SimpleNamespace(
+            writer_epoch=2,
+            pr_head_sha=HEAD_A,
+            operation_id=mixed_op,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+        )
+        mixed_grant = SimpleNamespace(
+            generation=2,
+            lease_epoch=2,
+            to_ownership_proof=Mock(return_value=ownership),
+        )
+        mixed_req = RecoveryRequest(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            operation_id=mixed_op,
+            ownership_proof=ownership,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            visibility=mixed_cfg.visibility,
+            granted_scopes=mixed_cfg.granted_scopes,
+        )
+        mixed_engine = Mock()
+        mixed_runner = V6PilotRunner(
+            coordinator=Mock(),
+            workflow_token_transport=_ScriptedTransport(mixed_pr.handle_wf),
+            clock=lambda: self.now,
+        )
+        mixed_res = mixed_runner._execute_maintainer_command(
+            config=mixed_cfg,
+            grant=mixed_grant,
+            dual_client=mixed_client,
+            engine=mixed_engine,
+            request=mixed_req,
+            expected_app_id=APP_ID,
+            current_binding=Mock(),
+            configuration=_load_trusted_configuration(self.tmp),
+            owner_comment_id=99,
+        )
+        self.assertEqual(mixed_res[1], "hold", mixed_res)
+        self.assertEqual(mixed_res[2], "ambiguous_write_outcome")
+        self.assertFalse(mixed_res[5])
+        self.assertEqual(mixed_mutations, [])
+        mixed_engine._post_publication_record.assert_not_called()
+        mixed_engine._reconcile_effect_surface.assert_not_called()
+        mixed_engine._persist_completion_receipt.assert_not_called()
+
+    def test_command_reply_holds_on_legacy_inline_reply_without_app_metadata(
+        self,
+    ) -> None:
+        self._seed_review_envelope_and_thread(
+            comments=(ReviewComment("src/a.py", 2, "Needs guard.", blocking=True),)
+        )
+        # 1. Bot identity matches configured/owner-marker bot actor with performed_via_github_app omitted.
+        legacy_id = 886
+        legacy_op = f"v6:{REPO_ID}:{PR_NUMBER}:command:{legacy_id}"
+        self.pr.review_comments.append(
+            {
+                "id": 9886,
+                "in_reply_to_id": 17,
+                "pull_request_review_id": 1001,
+                "commit_id": HEAD_A,
+                "pull_request_url": f"https://api.github.com/repos/{self.slug}/pulls/{PR_NUMBER}",
+                "body": f"Recorded.\n\n<!-- reviewsensei:command-reply op={legacy_op} -->",
+                "user": dict(self.pr.comments[0]["user"]),
+            }
+        )
+        self.source_comment = {
+            **self.source_comment,
+            "id": legacy_id,
+            "body": "@reviewsensei review status",
+            "in_reply_to_id": 17,
+        }
+        before_inline = len(self.pr.review_comments)
+        rc, out = self._invoke_cli("pull_request_review_comment")
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(out["status"], "hold", out)
+        self.assertEqual(out["diagnostic"], "ambiguous_write_outcome")
+        self.assertFalse(out["lease_released"])
+        self.assertEqual(len(self.pr.review_comments), before_inline)
+
+        # 2. Authorship cannot be established (no app metadata, no trusted bot identity) for
+        # a plausible marker+parent match -> still hold rather than repost.
+        from review_sensei_github.v6_pilot_runner import V6PilotRunner
+        from review_sensei_github.v6_recovery_engine import RecoveryRequest
+
+        unknown_pr = _SimulatedPRSurface(
+            head_sha=HEAD_A, enable_v6_post_delivery_graphql=True
+        )
+        unk_id = 887
+        unk_op = f"v6:{REPO_ID}:{PR_NUMBER}:command:{unk_id}"
+        unknown_pr.review_comments.append(
+            {
+                "id": 9887,
+                "in_reply_to_id": 17,
+                "pull_request_review_id": 1002,
+                "commit_id": HEAD_A,
+                "pull_request_url": f"https://api.github.com/repos/{self.slug}/pulls/{PR_NUMBER}",
+                "body": f"Recorded.\n\n<!-- reviewsensei:command-reply op={unk_op} -->",
+                "user": {"id": 999999, "login": "unknown[bot]", "type": "Bot"},
+            }
+        )
+        unk_mutations: list[tuple[str, str]] = []
+        orig_unk_app = unknown_pr.handle_app
+
+        def track_unk_app(call: dict[str, Any]):
+            if call["method"] == "POST":
+                unk_mutations.append((call["method"], call["path"]))
+            return orig_unk_app(call)
+
+        unk_op_obj = WorkflowOperation(
+            head_sha=HEAD_A,
+            operation="command",
+            verify=lambda: None,
+            source_id=unk_id,
+            root_id=17,
+            command_kind="inline",
+            command_body="@reviewsensei review status",
+            command_actor="maintainer",
+            command_actor_association="OWNER",
+            command_actor_user_type="User",
+        )
+        unk_cfg = V6PilotRunConfig(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            operation_id=unk_op,
+            event=GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT,
+            capabilities=("inline_reply",),
+            effect_kind="command",
+            effect_endpoint_id="command",
+            run_id=5100,
+            workflow_operation=unk_op_obj,
+            policy_root=self.tmp,
+            expected_app_id=APP_ID,
+        )
+        unk_client = DualCredentialGitHubClient(
+            workflow_token_transport=_ScriptedTransport(unknown_pr.handle_wf),
+            broker_app_transport=_ScriptedTransport(track_unk_app),
+        )
+        ownership = SimpleNamespace(
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            operation_id=unk_op,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+        )
+        unk_res = V6PilotRunner(
+            coordinator=Mock(),
+            workflow_token_transport=_ScriptedTransport(unknown_pr.handle_wf),
+            clock=lambda: self.now,
+        )._execute_maintainer_command(
+            config=unk_cfg,
+            grant=SimpleNamespace(
+                generation=1,
+                lease_epoch=1,
+                to_ownership_proof=Mock(return_value=ownership),
+            ),
+            dual_client=unk_client,
+            engine=Mock(),
+            request=RecoveryRequest(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                operation_id=unk_op,
+                ownership_proof=ownership,
+                event=GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT,
+                visibility=unk_cfg.visibility,
+                granted_scopes=unk_cfg.granted_scopes,
+            ),
+            expected_app_id=APP_ID,
+            current_binding=Mock(),
+            configuration=_load_trusted_configuration(self.tmp),
+            owner_comment_id=99,
+        )
+        self.assertEqual(unk_res[1], "hold", unk_res)
+        self.assertEqual(unk_res[2], "ambiguous_write_outcome")
+        self.assertFalse(unk_res[5])
+        self.assertEqual(unk_mutations, [])
+
+    def test_command_reply_holds_on_intent_head_kind_or_target_mismatch(self) -> None:
+        from review_sensei_github.v6_pilot_runner import V6PilotRunner
+        from review_sensei_github.v6_recovery_engine import RecoveryRequest
+
+        other_head = "b" * 40
+        issue_target = f"/repos/{self.slug}/issues/{PR_NUMBER}/comments"
+        other_target = f"/repos/{self.slug}/issues/{PR_NUMBER + 1}/comments"
+        for branch in ("matched_receipt", "unreconciled_intent"):
+            for mismatch in ("head", "kind", "target"):
+                with self.subTest(branch=branch, mismatch=mismatch):
+                    pr = _SimulatedPRSurface(
+                        head_sha=HEAD_A, enable_v6_post_delivery_graphql=True
+                    )
+                    cid = 890
+                    op_id = f"v6:{REPO_ID}:{PR_NUMBER}:command:{cid}"
+                    digest = canonical_sha256({"body": f"{branch}-{mismatch}"})
+                    intent = WriteIntentRecord(
+                        record_id=f"intent:{op_id}:1",
+                        operation_id=op_id,
+                        writer_epoch=1,
+                        pr_head_sha=other_head if mismatch == "head" else HEAD_A,
+                        effect_kind="inline_reply"
+                        if mismatch == "kind"
+                        else "issue_reply",
+                        payload_sha256=digest,
+                        target_digest=digest,
+                        generation=1,
+                        target_location=other_target
+                        if mismatch == "target"
+                        else issue_target,
+                    )
+                    pr.add_comment(format_v6_record_comment(intent), is_app=True)
+                    if branch == "matched_receipt":
+                        pr.add_comment(
+                            format_v6_record_comment(
+                                CompletionReceiptRecord(
+                                    record_id=f"receipt:{op_id}:1",
+                                    operation_id=op_id,
+                                    writer_epoch=1,
+                                    github_effect_id=9890,
+                                    payload_sha256=digest,
+                                    completed_at="2026-11-29T00:00:00Z",
+                                )
+                            ),
+                            is_app=True,
+                        )
+                    mutations: list[tuple[str, str]] = []
+                    orig_app = pr.handle_app
+
+                    def track_app(
+                        call: dict[str, Any],
+                        _orig=orig_app,
+                        _mutations=mutations,
+                    ):
+                        if call["method"] == "POST":
+                            _mutations.append((call["method"], call["path"]))
+                        return _orig(call)
+
+                    op_obj = WorkflowOperation(
+                        head_sha=HEAD_A,
+                        operation="command",
+                        verify=lambda: None,
+                        source_id=cid,
+                        command_kind="issue",
+                        command_body="@reviewsensei review status",
+                        command_actor="maintainer",
+                        command_actor_association="OWNER",
+                        command_actor_user_type="User",
+                    )
+                    cfg = V6PilotRunConfig(
+                        owner=OWNER,
+                        repo=REPO,
+                        repository_id=REPO_ID,
+                        pull_request=PR_NUMBER,
+                        head_sha=HEAD_A,
+                        operation_id=op_id,
+                        event=GitHubEventKind.ISSUE_COMMENT,
+                        capabilities=("issue_reply",),
+                        effect_kind="command",
+                        effect_endpoint_id="command",
+                        run_id=5101,
+                        workflow_operation=op_obj,
+                        policy_root=self.tmp,
+                        expected_app_id=APP_ID,
+                    )
+                    ownership = SimpleNamespace(
+                        writer_epoch=1,
+                        pr_head_sha=HEAD_A,
+                        operation_id=op_id,
+                        repository_id=REPO_ID,
+                        pull_request=PR_NUMBER,
+                    )
+                    engine = Mock()
+                    res = V6PilotRunner(
+                        coordinator=Mock(),
+                        workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                        clock=lambda: self.now,
+                    )._execute_maintainer_command(
+                        config=cfg,
+                        grant=SimpleNamespace(
+                            generation=1,
+                            lease_epoch=1,
+                            to_ownership_proof=Mock(return_value=ownership),
+                        ),
+                        dual_client=DualCredentialGitHubClient(
+                            workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                            broker_app_transport=_ScriptedTransport(track_app),
+                        ),
+                        engine=engine,
+                        request=RecoveryRequest(
+                            owner=OWNER,
+                            repo=REPO,
+                            repository_id=REPO_ID,
+                            pull_request=PR_NUMBER,
+                            operation_id=op_id,
+                            ownership_proof=ownership,
+                            event=GitHubEventKind.ISSUE_COMMENT,
+                            visibility=cfg.visibility,
+                            granted_scopes=cfg.granted_scopes,
+                        ),
+                        expected_app_id=APP_ID,
+                        current_binding=Mock(),
+                        configuration=_load_trusted_configuration(self.tmp),
+                        owner_comment_id=99,
+                    )
+                    self.assertEqual(res[1], "hold", res)
+                    self.assertEqual(res[2], "ambiguous_write_outcome")
+                    self.assertFalse(res[5])
+                    self.assertEqual(mutations, [])
+                    engine._reconcile_effect_surface.assert_not_called()
+                    engine._post_publication_record.assert_not_called()
+                    engine._persist_completion_receipt.assert_not_called()
+
+    def test_command_reply_holds_on_pending_intent_with_legacy_ack(self) -> None:
+        from review_sensei_github.v6_pilot_runner import V6PilotRunner
+        from review_sensei_github.v6_recovery_engine import RecoveryRequest
+
+        for event, effect_kind, is_inline in (
+            (GitHubEventKind.ISSUE_COMMENT, "issue_reply", False),
+            (GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT, "inline_reply", True),
+        ):
+            with self.subTest(effect_kind=effect_kind):
+                pr = _SimulatedPRSurface(
+                    head_sha=HEAD_A, enable_v6_post_delivery_graphql=True
+                )
+                cid = 895 if not is_inline else 896
+                op_id = f"v6:{REPO_ID}:{PR_NUMBER}:command:{cid}"
+                target = (
+                    f"/repos/{self.slug}/pulls/{PR_NUMBER}/comments/17/replies"
+                    if is_inline
+                    else f"/repos/{self.slug}/issues/{PR_NUMBER}/comments"
+                )
+                # Seed a pending intent (epoch 1) AND a legacy-only ack (no v6 effect tag).
+                digest = canonical_sha256({"body": "pending-plus-legacy"})
+                intent = WriteIntentRecord(
+                    record_id=f"intent:{op_id}:1",
+                    operation_id=op_id,
+                    writer_epoch=1,
+                    pr_head_sha=HEAD_A,
+                    effect_kind=effect_kind,
+                    payload_sha256=digest,
+                    target_digest=digest,
+                    generation=1,
+                    target_location=target,
+                )
+                pr.add_comment(format_v6_record_comment(intent), is_app=True)
+                if is_inline:
+                    # Omit performed_via_github_app to mirror GitHub's pulls/{pr}/comments surface.
+                    pr.review_comments.append(
+                        {
+                            "id": 9896,
+                            "in_reply_to_id": 17,
+                            "pull_request_review_id": 1001,
+                            "commit_id": HEAD_A,
+                            "pull_request_url": f"https://api.github.com/repos/{self.slug}/pulls/{PR_NUMBER}",
+                            "body": f"Recorded.\n\n<!-- reviewsensei:command-reply op={op_id} -->",
+                            "user": dict(pr.comments[0]["user"]),
+                        }
+                    )
+                else:
+                    pr.add_comment(
+                        f"Recorded.\n\n<!-- reviewsensei:command-reply op={op_id} -->",
+                        is_app=True,
+                    )
+                mutations: list[tuple[str, str]] = []
+                orig_app = pr.handle_app
+
+                def track_app(
+                    call: dict[str, Any], _orig=orig_app, _mutations=mutations
+                ):
+                    if call["method"] == "POST":
+                        _mutations.append((call["method"], call["path"]))
+                    return _orig(call)
+
+                op_obj = WorkflowOperation(
+                    head_sha=HEAD_A,
+                    operation="command",
+                    verify=lambda: None,
+                    source_id=cid,
+                    root_id=17 if is_inline else None,
+                    command_kind="inline" if is_inline else "issue",
+                    command_body="@reviewsensei review status",
+                    command_actor="maintainer",
+                    command_actor_association="OWNER",
+                    command_actor_user_type="User",
+                )
+                cfg = V6PilotRunConfig(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    head_sha=HEAD_A,
+                    operation_id=op_id,
+                    event=event,
+                    capabilities=(effect_kind,),
+                    effect_kind="command",
+                    effect_endpoint_id="command",
+                    run_id=5102,
+                    workflow_operation=op_obj,
+                    policy_root=self.tmp,
+                    expected_app_id=APP_ID,
+                )
+                ownership = SimpleNamespace(
+                    writer_epoch=1,
+                    pr_head_sha=HEAD_A,
+                    operation_id=op_id,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                )
+                engine = Mock()
+                # v6 effect scan finds nothing because the ack has no v6 effect tag.
+                engine._reconcile_effect_surface.return_value = (True, False, None, 1)
+                res = V6PilotRunner(
+                    coordinator=Mock(),
+                    workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                    clock=lambda: self.now,
+                )._execute_maintainer_command(
+                    config=cfg,
+                    grant=SimpleNamespace(
+                        generation=1,
+                        lease_epoch=1,
+                        to_ownership_proof=Mock(return_value=ownership),
+                    ),
+                    dual_client=DualCredentialGitHubClient(
+                        workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                        broker_app_transport=_ScriptedTransport(track_app),
+                    ),
+                    engine=engine,
+                    request=RecoveryRequest(
+                        owner=OWNER,
+                        repo=REPO,
+                        repository_id=REPO_ID,
+                        pull_request=PR_NUMBER,
+                        operation_id=op_id,
+                        ownership_proof=ownership,
+                        event=event,
+                        visibility=cfg.visibility,
+                        granted_scopes=cfg.granted_scopes,
+                    ),
+                    expected_app_id=APP_ID,
+                    current_binding=Mock(),
+                    configuration=_load_trusted_configuration(self.tmp),
+                    owner_comment_id=99,
+                )
+                self.assertEqual(res[1], "hold", res)
+                self.assertEqual(res[2], "ambiguous_write_outcome")
+                self.assertFalse(res[5])
+                self.assertEqual(mutations, [])
+                engine._post_publication_record.assert_not_called()
+                engine._persist_completion_receipt.assert_not_called()
+
+    def test_command_reply_recovers_or_holds_on_missing_comment_ids(self) -> None:
+        from review_sensei_github.v6_pilot_runner import V6PilotRunner
+        from review_sensei_github.v6_recovery_engine import RecoveryRequest
+
+        def run_case(*, include_intent_on_pr: bool):
+            pr = _SimulatedPRSurface(
+                head_sha=HEAD_A, enable_v6_post_delivery_graphql=True
+            )
+            cid = 897 if include_intent_on_pr else 898
+            op_id = f"v6:{REPO_ID}:{PR_NUMBER}:command:{cid}"
+            op_obj = WorkflowOperation(
+                head_sha=HEAD_A,
+                operation="command",
+                verify=lambda: None,
+                source_id=cid,
+                command_kind="issue",
+                command_body="@reviewsensei review status",
+                command_actor="maintainer",
+                command_actor_association="OWNER",
+                command_actor_user_type="User",
+            )
+            cfg = V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id=op_id,
+                event=GitHubEventKind.ISSUE_COMMENT,
+                capabilities=("issue_reply",),
+                effect_kind="command",
+                effect_endpoint_id="command",
+                run_id=5103,
+                workflow_operation=op_obj,
+                policy_root=self.tmp,
+                expected_app_id=APP_ID,
+            )
+            ownership = SimpleNamespace(
+                writer_epoch=1,
+                pr_head_sha=HEAD_A,
+                operation_id=op_id,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+            )
+            engine = Mock()
+
+            def post_intent(_req, _guard, _hint, record, _label):
+                if include_intent_on_pr:
+                    # Persist on PR, but omit id from the returned payload to force readback recovery.
+                    row = pr.add_comment(format_v6_record_comment(record), is_app=True)
+                    return {k: v for k, v in row.items() if k != "id"}
+                # Return no id and do NOT persist on PR -> authenticated readback cannot recover it.
+                return {}
+
+            engine._post_publication_record.side_effect = post_intent
+            engine._persist_completion_receipt.side_effect = lambda **kw: (
+                CompletionReceiptRecord(
+                    record_id=f"receipt:{kw['operation_id']}:{kw['effect_writer_epoch']}",
+                    operation_id=kw["operation_id"],
+                    writer_epoch=kw["effect_writer_epoch"],
+                    github_effect_id=kw["github_effect_id"],
+                    payload_sha256=kw["payload_sha256"],
+                    completed_at="2026-11-29T00:00:00Z",
+                ),
+                0,
+                9050,
+            )
+            res = V6PilotRunner(
+                coordinator=Mock(),
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                clock=lambda: self.now,
+            )._execute_maintainer_command(
+                config=cfg,
+                grant=SimpleNamespace(
+                    generation=1,
+                    lease_epoch=1,
+                    to_ownership_proof=Mock(return_value=ownership),
+                ),
+                dual_client=DualCredentialGitHubClient(
+                    workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                    broker_app_transport=_ScriptedTransport(pr.handle_app),
+                ),
+                engine=engine,
+                request=RecoveryRequest(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    operation_id=op_id,
+                    ownership_proof=ownership,
+                    event=GitHubEventKind.ISSUE_COMMENT,
+                    visibility=cfg.visibility,
+                    granted_scopes=cfg.granted_scopes,
+                ),
+                expected_app_id=APP_ID,
+                current_binding=Mock(),
+                configuration=_load_trusted_configuration(self.tmp),
+                owner_comment_id=99,
+            )
+            return pr, op_id, res
+
+        pr_ok, op_ok, res_ok = run_case(include_intent_on_pr=True)
+        self.assertEqual(res_ok[1], "completed", res_ok)
+        self.assertTrue(res_ok[5])
+        self.assertEqual(len(res_ok[4]), 1)
+        self.assertEqual(res_ok[4][0]["resolution"], "receipt_present")
+        self.assertEqual(res_ok[4][0]["operation_id"], op_ok)
+        self.assertGreater(res_ok[4][0]["intent_comment_id"], 0)
+        self.assertEqual(res_ok[4][0]["receipt_comment_id"], 9050)
+        self.assertEqual(
+            pr_ok.comments[-2]["id"],
+            res_ok[4][0]["intent_comment_id"],
+        )
+
+        _pr_bad, _op_bad, res_bad = run_case(include_intent_on_pr=False)
+        self.assertEqual(res_bad[1], "hold", res_bad)
+        self.assertEqual(res_bad[2], "v6_ledger_write_unconfirmed")
+        self.assertFalse(res_bad[5])
+        self.assertEqual(res_bad[4], [])
 
     def test_unreadable_pause_state_holds_before_lease_or_analysis(self) -> None:
         sizes = []

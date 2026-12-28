@@ -1979,6 +1979,7 @@ def _receipted_review_proof(
     ]
     envelope = record.findings_payload[0]
     env_inventory = envelope.get("inventory_sha256")
+    review_binding = envelope.get("review_binding")
     exception_binding = envelope.get("exception_binding")
     inventory_tags = {
         tag.split(":", 2)[2]
@@ -2011,37 +2012,47 @@ def _receipted_review_proof(
         return True
 
     def _binding_value(name: str, alias: str, size: int) -> str | None:
+        # Only accept policy/config/base values committed inside the receipted
+        # findings_payload (review_binding or exception_binding). Unreceipted
+        # required_evidence_digests tags and replaceable plan comments cannot
+        # establish historical binding on their own.
+        receipted_values: set[str] = set()
+        if isinstance(review_binding, Mapping):
+            rb_val = review_binding.get(name)
+            if not isinstance(rb_val, str):
+                return None
+            receipted_values.add(rb_val)
+            rb_inv = review_binding.get("inventory_sha256")
+            if isinstance(rb_inv, str) and isinstance(env_inventory, str):
+                if rb_inv != env_inventory:
+                    return None
+            rb_mb = review_binding.get("merge_base_sha")
+            if isinstance(rb_mb, str) and merge_bases and merge_bases != {rb_mb}:
+                return None
+        if isinstance(exception_binding, Mapping):
+            eb_val = exception_binding.get(name)
+            if exception_binding.get("head_sha") != head or not isinstance(eb_val, str):
+                return None
+            receipted_values.add(eb_val)
+        if len(receipted_values) != 1:
+            return None
+        value = next(iter(receipted_values))
+        if re.fullmatch(rf"[0-9a-f]{{{size}}}", value) is None:
+            return None
+        # Tags and any plans that are present must agree with the receipted value.
         values = {
             tag.split(":", 2)[2]
             for tag in record.required_evidence_digests
             if tag.startswith((f"v6:{name}:", f"v6:{alias}:"))
         }
-        # Never backfill missing tags from a plan, and never trust unreceipted
-        # tags alone without a matching verified plan or manifest (plus any
-        # receipt-bound exception_binding on the findings payload).
-        if len(values) != 1:
-            return None
-        value = next(iter(values))
-        if re.fullmatch(rf"[0-9a-f]{{{size}}}", value) is None:
-            return None
-        if not plans:
+        if values != {value}:
             return None
         if any(
             not _plan_matches_result(plan) or getattr(plan, name) != value
             for plan in plans
         ):
             return None
-        return (
-            None
-            if (
-                isinstance(exception_binding, Mapping)
-                and (
-                    exception_binding.get("head_sha") != head
-                    or exception_binding.get(name) != value
-                )
-            )
-            else value
-        )
+        return value
 
     bases = {
         digest.split(":", 2)[2]
@@ -2464,24 +2475,39 @@ class _ReviewEvidence:
         ):
             return None
         operation = f"{scope}:{head}:approval"
-        digest, payload = _approval_payload(head, operation)
+        approval_receipts = [
+            record
+            for record in self.ledger
+            if isinstance(record, CompletionReceiptRecord)
+            and record.operation_id == operation
+        ]
+        if len(approval_receipts) != 1:
+            return None
+        matching_intents = [
+            record
+            for record in self.ledger
+            if isinstance(record, WriteIntentRecord)
+            and record.operation_id == operation
+            and record.writer_epoch == approval_receipts[0].writer_epoch
+        ]
+        if len(matching_intents) != 1:
+            return None
+        link = _parse_rescan_intent_link(
+            matching_intents[0].record_id,
+            operation,
+            matching_intents[0].writer_epoch,
+        )
+        rescan_receipt_sha = canonical_sha256(record_to_dict(scan.receipt))
+        if link is None or link[0] != rescan_receipt_sha:
+            return None
+        supersession_sha256 = _rescan_supersession_digest(link[0], link[1])
+        digest, payload = _approval_payload(
+            head, operation, supersession_sha256=supersession_sha256
+        )
         effect = _completed_effect(
             self.ledger, operation, head, digest, "pr_approval_publish", path
         )
         if effect is None:
-            return None
-        intent = effect[1]
-        linked = _approval_intent_id(operation, intent.writer_epoch, scan.receipt)
-        supersedes_prefix = linked + ":supersedes:"
-        if not intent.record_id.startswith(supersedes_prefix):
-            return None
-        encoded = intent.record_id[len(supersedes_prefix) :]
-        parts = encoded.split(",")
-        if (
-            not parts
-            or any(re.fullmatch(r"[0-9a-f]{64}", part) is None for part in parts)
-            or parts != sorted(set(parts))
-        ):
             return None
         if (
             effect[0] == approval
@@ -2493,7 +2519,7 @@ class _ReviewEvidence:
             return (
                 frozenset(rid for _, rid in rows[:-2]),
                 scan.binding,
-                frozenset(parts),
+                frozenset(link[1]),
             )
         return None
 
@@ -3111,8 +3137,53 @@ def _approval_intent_id(
     return key
 
 
+_RESCAN_SUPERSESSION_MARKER_RE = re.compile(
+    r"<!-- reviewsensei:v6:rescan-supersession sha256=([0-9a-f]{64}) -->"
+)
+
+
+def _rescan_supersession_digest(
+    rescan_receipt_sha256: str, superseded_roots: Collection[str]
+) -> str:
+    """Authenticate the exact rescan receipt hash and canonical root set."""
+    return canonical_sha256(
+        {
+            "rescan_receipt_sha256": rescan_receipt_sha256,
+            "superseded_roots": sorted(set(superseded_roots)),
+        }
+    )
+
+
+def _parse_rescan_intent_link(
+    record_id: str, operation: str, epoch: int
+) -> tuple[str, tuple[str, ...]] | None:
+    """Extract (rescan_receipt_sha256, sorted_roots) from a superseding approval intent ID."""
+    prefix = f"intent:{operation}:{epoch}:rescan:"
+    if not record_id.startswith(prefix):
+        return None
+    rest = record_id[len(prefix) :]
+    sep = ":supersedes:"
+    if sep not in rest:
+        return None
+    rescan_sha, encoded = rest.split(sep, 1)
+    if re.fullmatch(r"[0-9a-f]{64}", rescan_sha) is None:
+        return None
+    parts = encoded.split(",")
+    if (
+        not parts
+        or any(re.fullmatch(r"[0-9a-f]{64}", part) is None for part in parts)
+        or parts != sorted(set(parts))
+    ):
+        return None
+    return rescan_sha, tuple(parts)
+
+
 def _approval_payload(
-    head_sha: str, operation_id: str, *, legacy: bool = False
+    head_sha: str,
+    operation_id: str,
+    *,
+    legacy: bool = False,
+    supersession_sha256: str | None = None,
 ) -> tuple[str, dict[str, str]]:
     # Approval can follow an explicit acceptance of partial coverage. Only
     # attest to the native approval of this commit in a newly issued review.
@@ -3126,6 +3197,11 @@ def _approval_payload(
         if legacy
         else f"✅ **ReviewSensei approved** commit `{head_sha[:12]}`."
     )
+    if not legacy and supersession_sha256 is not None:
+        text = (
+            f"{text}\n\n"
+            f"<!-- reviewsensei:v6:rescan-supersession sha256={supersession_sha256} -->"
+        )
     payload = {"commit_id": head_sha, "event": "APPROVE", "body": text}
     digest = canonical_sha256(payload)
     return digest, {**payload, "body": f"{text}\n\n{_effect_tag(operation_id, digest)}"}
@@ -3142,6 +3218,14 @@ def _approval_body_head(
         return None
     original_head = match[1]
     operation_id = f"v6:{repository_id}:{pull_request}:{original_head}:approval"
+    marker_matches = _RESCAN_SUPERSESSION_MARKER_RE.findall(body)
+    if len(marker_matches) > 1:
+        return None
+    if marker_matches:
+        _, payload = _approval_payload(
+            original_head, operation_id, supersession_sha256=marker_matches[0]
+        )
+        return original_head if body == payload["body"] else None
     for legacy in (False, True):
         _, payload = _approval_payload(original_head, operation_id, legacy=legacy)
         if body == payload["body"]:
@@ -3192,8 +3276,17 @@ def _publish_eligible_approval(
         # even if GitHub has retargeted the REST commit to this head.
     if len(existing_ids) > 1:
         return None, ("approval_receipt_ambiguous",)
+    supersession_sha256 = (
+        _rescan_supersession_digest(
+            canonical_sha256(record_to_dict(confirmed_rescan)), superseded_roots
+        )
+        if confirmed_rescan is not None and superseded_roots
+        else None
+    )
     operation_id = f"v6:{repository_id}:{pull_request}:{head_sha}:approval"
-    digest, payload = _approval_payload(head_sha, operation_id)
+    digest, payload = _approval_payload(
+        head_sha, operation_id, supersession_sha256=supersession_sha256
+    )
     review_path = f"/repos/{owner}/{repo}/pulls/{pull_request}/reviews"
     comment_path = f"/repos/{owner}/{repo}/issues/{pull_request}/comments"
     try:
@@ -3211,7 +3304,21 @@ def _publish_eligible_approval(
         # A retry must reproduce the bytes of the originally reserved write.
         # The intent and receipt checks below still require one exact format.
         if intents and intents[0].payload_sha256 != digest:
-            digest, payload = _approval_payload(head_sha, operation_id, legacy=True)
+            link = _parse_rescan_intent_link(
+                intents[0].record_id, operation_id, intents[0].writer_epoch
+            )
+            if link is not None:
+                candidate_digest, candidate_payload = _approval_payload(
+                    head_sha,
+                    operation_id,
+                    supersession_sha256=_rescan_supersession_digest(link[0], link[1]),
+                )
+                if candidate_digest == intents[0].payload_sha256:
+                    digest, payload = candidate_digest, candidate_payload
+            if intents[0].payload_sha256 != digest:
+                digest, payload = _approval_payload(head_sha, operation_id, legacy=True)
+                if intents[0].payload_sha256 != digest:
+                    digest, payload = _approval_payload(head_sha, operation_id)
         receipts = [r for r in prior if isinstance(r, CompletionReceiptRecord)]
         if (
             not intents
