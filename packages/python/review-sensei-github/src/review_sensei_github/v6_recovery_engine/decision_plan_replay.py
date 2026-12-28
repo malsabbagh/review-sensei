@@ -467,7 +467,8 @@ def decision_plan_replay(
         instance = d.get("instance")
         fingerprint = d.get("fingerprint")
         if (
-            status not in {"uncertain", "fixed"}
+            not isinstance(status, str)
+            or status not in {"uncertain", "fixed"}
             or not isinstance(thread_id, str)
             or not thread_id.strip()
             or not isinstance(instance, str)

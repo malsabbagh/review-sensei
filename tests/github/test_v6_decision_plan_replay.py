@@ -1556,6 +1556,32 @@ class TestDecisionPlanReplay(unittest.TestCase):
         )
         self.assertIsNone(self.recover(ledger=led_inc, unresolved_results=(res_inc,)))
 
+        # 9. malformed/unhashable disposition status values fail closed (RS-F1689F)
+        for bad_status in (["fixed"], {"status": "fixed"}, None, 123):
+            with self.subTest(bad_status=bad_status):
+                malformed = dict(env)
+                malformed["prior_finding_dispositions"] = [
+                    dict(row, status=bad_status) if idx == 0 else row
+                    for idx, row in enumerate(env["prior_finding_dispositions"])
+                ]
+                mal_sha = canonical_sha256((malformed,))
+                res_mal = replace(
+                    self.result,
+                    findings_payload=(malformed,),
+                    payload_sha256=mal_sha,
+                )
+                led_mal = replace(
+                    self.ledger,
+                    unresolved_results=(res_mal,),
+                    intents=(replace(self.ledger.intents[0], payload_sha256=mal_sha),),
+                    receipts=(
+                        replace(self.ledger.receipts[0], payload_sha256=mal_sha),
+                    ),
+                )
+                self.assertIsNone(
+                    self.recover(ledger=led_mal, unresolved_results=(res_mal,))
+                )
+
     def test_engine_routes_empty_disposed_fixed_priors_to_deferred_decision(self):
         from unittest.mock import patch
 
@@ -1579,6 +1605,281 @@ class TestDecisionPlanReplay(unittest.TestCase):
             self.assertEqual(kw["context"].prior_findings, ())
             self.assertTrue(kw["reset_window_allowance"])
             self.assertEqual(kw["remaining_review_calls"], 4)
+            return DeferredDecisionPassOutcome(
+                tuple(kw["batch_results"]),
+                hold_blocker="v6_deferred_decision_budget_exhausted",
+            )
+
+        with (
+            patch(
+                "review_sensei_github.v6_recovery_engine.execute_v6_batch",
+                side_effect=AssertionError("primary must not run"),
+            ) as primary,
+            patch(
+                "review_sensei_github.v6_recovery_engine.run_deferred_decision_pass",
+                side_effect=stop_at_decision,
+            ) as decision,
+        ):
+            out = engine.recover_and_publish(request)
+        self.assertIsInstance(out, RecoveryHold)
+        self.assertEqual(out.blocker, "v6_deferred_decision_budget_exhausted")
+        self.assertEqual(out.model_calls_started, 0)
+        decision.assert_called_once()
+        primary.assert_not_called()
+
+    def test_cold_replay_via_real_load_prior_finding_history_after_auto_resolve(self):
+        # RS-B5B9BB: start from a real published prior review whose thread is
+        # marked resolved, load history via load_prior_finding_history, and run
+        # review remaining with no maintainer disposition.
+        from unittest.mock import patch
+
+        from review_sensei_github.v6_credential_matrix import (
+            WORKFLOW_READ_ONLY_SCOPES,
+            GitHubEventKind,
+        )
+        from review_sensei_github.v6_deferred_decision import (
+            DeferredDecisionPassOutcome,
+        )
+        from review_sensei_github.v6_finding_history import (
+            PriorFindingResolution,
+            exact_prior_thread_key,
+            load_prior_finding_history,
+        )
+        from review_sensei_github.v6_fresh_analysis import restore_v6_finding
+        from review_sensei_github.v6_recovery_engine import (
+            MutationSanityBound,
+            RecoveryHold,
+            V6RecoveryEngine,
+            _effect_tag,
+        )
+        from review_sensei_github.v6_recovery_ledger import format_v6_record_marker
+        from review_sensei_github.v6_transport import DualCredentialGitHubClient
+
+        from tests.github.test_v6_remaining_review import (
+            REPO_ID,
+            SLOT_REM,
+            _fence_verifier,
+            _make_owner_record,
+            _make_recovery_request,
+            _ScriptedTransport,
+        )
+        from tests.github.test_v6_wave2b_integration import APP_ID, _Wave2BHarness
+
+        harness = _Wave2BHarness("runTest")
+        harness.setUp()
+        self.addCleanup(harness.tearDown)
+
+        prior_comment = ReviewComment(
+            path="src/a.py",
+            line=1,
+            side="RIGHT",
+            body="Require bounds check for case 0.",
+            blocking=True,
+            effective_blocking=True,
+            needs_human=False,
+        )
+        harness._seed_review_envelope_and_thread(
+            comments=(prior_comment,), review_head=BASE_SHA
+        )
+        harness.pr.review_threads[0]["isResolved"] = True
+        thread_id = harness.pr.review_threads[0]["id"]
+        bot_user_id = harness.pr.reviews[-1]["user"]["id"]
+
+        def read_wf(call):
+            if call["path"] == f"/repos/{OWNER}/{REPO}/compare/{BASE_SHA}...{HEAD_A}":
+                return (
+                    200,
+                    {},
+                    {
+                        "status": "identical",
+                        "merge_base_commit": {"sha": BASE_SHA},
+                        "files": [],
+                    },
+                )
+            return harness.pr.handle_wf(call)
+
+        # Observe the resolved prior thread through the real history loader.
+        history = load_prior_finding_history(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            current_head_sha=HEAD_A,
+            workflow_token_transport=_ScriptedTransport(read_wf),
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            expected_app_id=APP_ID,
+            expected_bot_user_id=bot_user_id,
+        )
+        self.assertEqual(history.prior_head_sha, BASE_SHA)
+        self.assertEqual(history.prior_findings, ())
+        self.assertEqual(len(history.resolved_prior_findings), 1)
+        resolved_pf = history.resolved_prior_findings[0]
+        self.assertEqual(resolved_pf.thread_id, thread_id)
+
+        # Build Run 1's retained partial result & ledger using resolved_pf as
+        # the prior finding that Run 1 auto-resolved as fixed.
+        self._fixture(1)
+        priors = (resolved_pf,)
+
+        def sized(selected, current, *, prior_head_sha=None):
+            effective_sha = (
+                history.prior_head_sha if prior_head_sha is None else prior_head_sha
+            )
+            sha_tag = 0 if effective_sha is None else 1
+            return tuple(
+                replace(
+                    b,
+                    prompt_bytes=100 + len(selected) + sha_tag,
+                    sized_request_bytes=200 + len(selected) + sha_tag,
+                )
+                for b in current
+            )
+
+        base_batches = tuple(
+            replace(b, input_window_bytes=4096) for b in self.context.planned_batches
+        )
+        original_batches = sized(priors, base_batches, prior_head_sha=BASE_SHA)
+        current_batches = sized(
+            history.prior_findings,
+            base_batches,
+            prior_head_sha=history.prior_head_sha,
+        )
+        context = replace(
+            self.context,
+            planned_batches=current_batches,
+            prior_head_sha=history.prior_head_sha,
+            prior_findings=history.prior_findings,
+            resolved_prior_findings=history.resolved_prior_findings,
+            measure_retained_priors=Mock(side_effect=sized),
+        )
+        plan, _, _ = _make_batch_plan(
+            operation_id=self.op,
+            head_sha=HEAD_A,
+            inv_sha=context.inventory_sha256,
+            policy_digest=context.policy_digest,
+            config_digest=context.configuration_digest,
+            batches=original_batches,
+            max_provider_calls=4,
+        )
+        plan = replace(plan, primary_call_budget=True)
+        plan_digest = canonical_sha256(record_to_dict(plan))
+        sends = tuple(
+            replace(
+                d,
+                plan_sha256=plan_digest,
+                prompt_sha256=canonical_sha256(plan.batches[i]),
+            )
+            for i, d in enumerate(self.ledger.batch_dispatches)
+        )
+        outs = tuple(
+            replace(o, plan_sha256=plan_digest) for o in self.ledger.batch_outputs
+        )
+        per_batch = [
+            ReviewResult(
+                summary=o.summary,
+                comments=tuple(restore_v6_finding(f) for f in o.findings),
+                provider=o.provider,
+                model=o.model,
+                review_status=o.review_status,
+                decision_pass=o.decision_pass,
+            )
+            for o in outs
+        ]
+        key = exact_prior_thread_key(resolved_pf, HEAD_A)
+        self.assertIsNotNone(key)
+        env = finalize_v6_fresh_analysis_result(
+            replace(
+                context,
+                planned_batches=original_batches,
+                prior_head_sha=BASE_SHA,
+                prior_findings=priors,
+                resolved_prior_findings=(),
+            ),
+            per_batch,
+            assessments={
+                key: PriorFindingResolution(
+                    fingerprint=resolved_pf.fingerprint,
+                    head_sha=HEAD_A,
+                    status="fixed",
+                    reason="Verified exact replacement adds explicit guard check.",
+                    evidence_path=resolved_pf.path,
+                    evidence_excerpt="+    if value is None: return None",
+                )
+            },
+        )[0][0]
+        payload = (env,)
+        payload_sha = canonical_sha256(payload)
+        result = replace(
+            self.result, findings_payload=payload, payload_sha256=payload_sha
+        )
+        intent = replace(self.ledger.intents[0], payload_sha256=payload_sha)
+        receipt = replace(self.ledger.receipts[0], payload_sha256=payload_sha)
+
+        harness.pr.base_sha = context.base_sha
+        harness.pr.native_review_diff = "".join(
+            b.diff_text for b in context.planned_batches
+        )
+        source_owner = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=1,
+            lease_epoch=1,
+            operation_id=self.op,
+            pr_head_sha=HEAD_A,
+        )
+        for marker in (source_owner, plan, *sends, *outs, result, intent, receipt):
+            harness.pr.add_comment(format_v6_record_marker(marker), is_app=True)
+        harness.pr.add_review(
+            f"Partial review\n\n{_effect_tag(self.op, payload_sha)}",
+            commit_id=HEAD_A,
+            is_app=True,
+            state="COMMENTED",
+        )
+
+        op = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:18"
+        request = replace(
+            _make_recovery_request(
+                operation_id=op,
+                event=GitHubEventKind.ISSUE_COMMENT,
+                context_loader=lambda: context,
+                review_remaining=True,
+                generation=2,
+                owner_marker=_make_owner_record(
+                    slot_key=SLOT_REM,
+                    generation=2,
+                    lease_epoch=2,
+                    operation_id=op,
+                    pr_head_sha=HEAD_A,
+                ),
+            ),
+            remaining_disposed_instances=frozenset(),
+        )
+        engine = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(read_wf),
+                broker_app_transport=_ScriptedTransport(harness.pr.handle_app),
+            ),
+            now_fn=lambda: 1700000000.0,
+            sleeper=lambda _: None,
+            broker_fence_verifier=_fence_verifier,
+            mutation_bound=MutationSanityBound(max_writes=64),
+        )
+
+        def stop_at_decision(**kw):
+            self.assertEqual(kw["context"].prior_findings, ())
+            self.assertEqual(kw["context"].prior_head_sha, BASE_SHA)
+            self.assertEqual(
+                kw["context"].planned_batches[0].to_plan_dict(), plan.batches[0]
+            )
+            self.assertTrue(kw["reset_window_allowance"])
+            self.assertEqual(kw["remaining_review_calls"], 4)
+            # Current remaining window performed zero primary calls; Run 1's
+            # original primary-call accounting is preserved on outputs_by_id.
+            self.assertEqual(kw["primary_usage"].provider_calls, 0)
+            output = next(iter(kw["outputs_by_id"].values()))
+            self.assertEqual(output.operation_id, self.op)
+            self.assertEqual(output.accounting.usage.provider_calls, 2)
+            self.assertEqual(output.accounting.usage.decision_api_calls, 1)
+            self.assertEqual(output.accounting.deadline_ms, 42000)
             return DeferredDecisionPassOutcome(
                 tuple(kw["batch_results"]),
                 hold_blocker="v6_deferred_decision_budget_exhausted",
