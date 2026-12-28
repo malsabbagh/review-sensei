@@ -352,10 +352,9 @@ def skipped_caller(jobs):
     )
 
 
-def known_step_layout(steps, declared):
-    """Only the declared steps and GitHub's ordered action wrappers may run."""
+def _strip_step_wrappers(steps, declared):
     if type(steps) is not list or not all(type(s) is dict for s in steps):
-        return False
+        return None
     names = [s.get("name") for s in steps]
     if names[:1] == ["Set up job"]:
         names.pop(0)
@@ -368,14 +367,30 @@ def known_step_layout(steps, declared):
         if declared == PLAN_STEPS
         else (DECLARED_STEPS[1], DECLARED_STEPS[3], DECLARED_STEPS[4])
     )
+    post = []
     for action in actions:
         if names[-1:] == [f"Post {action}"]:
             names.pop()
-    return tuple(names) == declared
+            post.append(action)
+    if any(action not in names for action in post):
+        return None
+    return tuple(names)
 
 
-def known_plan(steps):
-    return steps == [] or known_step_layout(steps, PLAN_STEPS)
+def known_step_layout(steps, declared):
+    """Only the declared steps and GitHub's ordered action wrappers may run."""
+    return _strip_step_wrappers(steps, declared) == declared
+
+
+def known_plan(steps, *, allow_prefix=False):
+    if steps == []:
+        return True
+    names = _strip_step_wrappers(steps, PLAN_STEPS)
+    if names is None:
+        return False
+    if allow_prefix:
+        return names == PLAN_STEPS[: len(names)]
+    return names == PLAN_STEPS
 
 
 def review_job(run_id, head, data, *, success=False):
@@ -1252,7 +1267,10 @@ def candidate_review_step(jobs, *, window, approved_at):
     require(
         plan["conclusion"]
         in {"success", "failure", "cancelled", "skipped", "timed_out"}
-        and known_plan(plan["steps"]),
+        and known_plan(
+            plan["steps"],
+            allow_prefix=plan["conclusion"] in {"cancelled", "timed_out"},
+        ),
         "Invalid rescan plan.",
     )
     # A cancellation can finish planning without scheduling a review.
@@ -1897,7 +1915,10 @@ def probe(
             plan["name"] == "review / plan"
             and number(plan["id"]) > 0
             and plan["conclusion"] in {"success", "cancelled", "timed_out"}
-            and known_plan(plan["steps"]),
+            and known_plan(
+                plan["steps"],
+                allow_prefix=plan["conclusion"] in {"cancelled", "timed_out"},
+            ),
             "Unconfirmed plan-only interruption.",
         )
         return ordinary_review()
@@ -2150,12 +2171,11 @@ def probe(
     confirm_inventory()
     for review_id in reversed(ordered):
         confirm_witness(review_id)
-    # The App can update a check in place without publishing a new review.
-    # After the reverse pass, read the exact run from the unique listing
-    # again under the same deadline and shared request allowance.
-    check = closing_read(f"check-runs/{approval.check_id}")
+    # The App can update a check in place or publish a second check without
+    # adding a review. After the reverse pass, re-read the unique listing
+    # under the same deadline and shared request allowance.
     require(
-        verified_check_id(check, target, ctx) == approval.check_id,
+        current_check(target, ctx, closing_read) == approval.check_id,
         "App check changed during the final review reads.",
     )
     reads.confirm_end(ctx.repository, pr)

@@ -519,6 +519,52 @@ class ConsumerCommandHistoryTest(ConsumerApprovalFixture):
                     self.assertRaises(policy.Ineligible),
                 ):
                     self.probe(verify=verify)
+            for prefix in (
+                [{"name": "Set up job"}],
+                [{"name": "Set up job"}, {"name": policy.PLAN_STEPS[0]}],
+                [
+                    {"name": "Set up job"},
+                    {"name": policy.PLAN_STEPS[0]},
+                    {"name": policy.PLAN_STEPS[1]},
+                    {"name": f"Post {policy.PLAN_STEPS[1]}"},
+                    {"name": "Complete job"},
+                ],
+            ):
+                with (
+                    self.subTest(verify=verify, prefix=prefix),
+                    patch.dict(plan, conclusion="cancelled", steps=prefix),
+                ):
+                    self.assertEqual(
+                        self.probe(verify=verify),
+                        "approved" if verify else "conditional",
+                    )
+                    self.assertNotIn(
+                        45, [c.args[1]["run_id"] for c in self.log.call_args_list]
+                    )
+                with (
+                    self.subTest(verify=verify, prefix=prefix, plan="success"),
+                    patch.dict(plan, conclusion="success", steps=prefix),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=verify)
+            for invalid in (
+                [
+                    {"name": "Set up job"},
+                    {"name": policy.PLAN_STEPS[0]},
+                    {"name": f"Post {policy.PLAN_STEPS[1]}"},
+                ],
+                [
+                    {"name": "Set up job"},
+                    {"name": policy.PLAN_STEPS[0]},
+                    {"name": policy.PLAN_STEPS[2]},
+                ],
+            ):
+                with (
+                    self.subTest(verify=verify, invalid=invalid),
+                    patch.dict(plan, conclusion="cancelled", steps=invalid),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=verify)
 
     def test_cancelled_command_with_a_complete_empty_job_list_cannot_publish(self):
         self.provider_failure()

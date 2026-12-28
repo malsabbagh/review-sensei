@@ -671,11 +671,15 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
                     "/check-runs?",
                 ),
             ):
-                last = max(
+                matching = [
                     i
                     for i, path in enumerate(paths)
                     if (path == part if part == "pulls/7" else part in path)
-                )
+                ]
+                # The final /check-runs? read runs after the reverse review-ID pass.
+                last = matching[-2] if part == "/check-runs?" else matching[-1]
+                if part == "/check-runs?":
+                    self.assertEqual(paths[last - 1], "pulls/7")
                 observed = []
 
                 def mutate(path, **kwargs):
@@ -734,7 +738,9 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
             self.assertEqual(
                 self.probe(verify=verify), "approved" if verify else "conditional"
             )
-            last = sum("/check-runs?" in path for path, _ in self.reads)
+            # Target confirm_inventory()'s /check-runs? read, which precedes
+            # the reverse review-ID pass and the final unique check listing.
+            last = sum("/check-runs?" in path for path, _ in self.reads) - 1
             checks = []
 
             def edit(path, **kwargs):
@@ -818,19 +824,66 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
                 self.assertEqual(check["conclusion"], "failure")
                 self.assertEqual(self.approval["state"], "APPROVED")
 
+    def test_second_check_during_reverse_review_pass_blocks_recovery(self):
+        self.provider_failure()
+        self.other_publications = [
+            dict(self.approval_effect, id=2400 + i, body="Normal discussion")
+            for i in range(4)
+        ]
+        for verify in (False, True):
+            seen = []
+            original_runs = list(self.checks["check_runs"])
+
+            def add_second_check(path, **kwargs):
+                row = deepcopy(self.read(path, **kwargs))
+                if path == "pulls/7/reviews/2402":
+                    seen.append(len(self.checks["check_runs"]))
+                    if len(seen) == 2:
+                        self.checks["check_runs"] = [
+                            *original_runs,
+                            dict(original_runs[0], id=72),
+                        ]
+                        self.checks["total_count"] = 2
+                return row
+
+            with (
+                self.subTest(verify=verify),
+                patch.dict(self.checks, total_count=1, check_runs=list(original_runs)),
+                patch.object(policy, "api", add_second_check),
+            ):
+                with self.assertRaisesRegex(
+                    policy.Ineligible, "Missing or ambiguous App check"
+                ):
+                    self.probe(verify=verify, inspect=not verify)
+                self.assertEqual(seen, [1, 1])
+                self.assertEqual(len(self.checks["check_runs"]), 2)
+                self.assertEqual(self.approval["state"], "APPROVED")
+
     def test_final_check_lookup_cannot_substitute_a_different_success(self):
         self.provider_failure()
+        self.other_publications = [
+            dict(self.approval_effect, id=2400 + i, body="Normal discussion")
+            for i in range(4)
+        ]
         for verify in (False, True):
+            seen = []
             lookups = []
 
             def substitute(path, **kwargs):
-                row = self.read(path, **kwargs)
-                if path == "check-runs/71":
-                    lookups.append(row["id"])
-                    return dict(row, id=72)
+                row = deepcopy(self.read(path, **kwargs))
+                if path == "pulls/7/reviews/2402":
+                    seen.append(path)
+                elif len(seen) == 2 and path.startswith(
+                    f"commits/{HEAD}/check-runs?app_id="
+                ):
+                    lookups.append(row["check_runs"][0]["id"])
+                    row["check_runs"][0]["id"] = 72
                 return row
 
-            with self.subTest(verify=verify), patch.object(policy, "api", substitute):
+            with (
+                self.subTest(verify=verify),
+                patch.object(policy, "api", substitute),
+            ):
                 with self.assertRaisesRegex(policy.Ineligible, "App check changed"):
                     self.probe(verify=verify, inspect=not verify)
                 self.assertEqual(lookups, [71])
@@ -902,7 +955,11 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
                 def matches(path):
                     return path == part if part == "pulls/7" else part in path
 
-                last = max(i for i, path in enumerate(paths) if matches(path))
+                matching = [i for i, path in enumerate(paths) if matches(path)]
+                # The final /check-runs? read runs after the reverse review-ID pass.
+                last = matching[-2] if part == "/check-runs?" else matching[-1]
+                if part == "/check-runs?":
+                    self.assertEqual(paths[last - 1], "pulls/7")
                 seen = []
 
                 def dismiss(path, **kwargs):

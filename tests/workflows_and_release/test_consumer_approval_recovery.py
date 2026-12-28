@@ -378,6 +378,71 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
                     self.assertRaises(policy.Ineligible),
                 ):
                     self.probe(verify=True)
+            for prefix in (
+                [{"name": "Set up job"}],
+                [{"name": "Set up job"}, {"name": policy.PLAN_STEPS[0]}],
+                [
+                    {"name": "Set up job"},
+                    {"name": policy.PLAN_STEPS[0]},
+                    {"name": policy.PLAN_STEPS[1]},
+                    {"name": f"Post {policy.PLAN_STEPS[1]}"},
+                    {"name": "Complete job"},
+                ],
+                [
+                    {"name": "Set up job"},
+                    {"name": policy.PLAN_STEPS[0]},
+                    {"name": policy.PLAN_STEPS[1]},
+                    {"name": policy.PLAN_STEPS[2]},
+                    {"name": f"Post {policy.PLAN_STEPS[2]}"},
+                    {"name": f"Post {policy.PLAN_STEPS[1]}"},
+                    {"name": "Complete job"},
+                ],
+            ):
+                for plan_result in ("cancelled", "timed_out"):
+                    with (
+                        self.subTest(prefix=prefix, plan=plan_result),
+                        patch.dict(plan, conclusion=plan_result, steps=prefix),
+                    ):
+                        self.assertEqual(self.probe(verify=True), "review")
+                        with self.assertRaises(policy.Ineligible):
+                            self.probe(inspect=True)
+                with (
+                    self.subTest(prefix=prefix, plan="success"),
+                    patch.dict(plan, conclusion="success", steps=prefix),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=True)
+            for invalid in (
+                [
+                    {"name": "Set up job"},
+                    {"name": policy.PLAN_STEPS[0]},
+                    {"name": f"Post {policy.PLAN_STEPS[1]}"},
+                ],
+                [
+                    {"name": "Set up job"},
+                    {"name": policy.PLAN_STEPS[0]},
+                    {"name": policy.PLAN_STEPS[2]},
+                ],
+                [
+                    {"name": "Set up job"},
+                    {"name": policy.PLAN_STEPS[0]},
+                    {"name": f"Post {policy.PLAN_STEPS[0]}"},
+                ],
+                [
+                    {"name": "Set up job"},
+                    {"name": policy.PLAN_STEPS[0]},
+                    {"name": policy.PLAN_STEPS[1]},
+                    {"name": policy.PLAN_STEPS[2]},
+                    {"name": f"Post {policy.PLAN_STEPS[1]}"},
+                    {"name": f"Post {policy.PLAN_STEPS[2]}"},
+                ],
+            ):
+                with (
+                    self.subTest(invalid=invalid),
+                    patch.dict(plan, conclusion="cancelled", steps=invalid),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=True)
         self.log.assert_not_called()
 
     def test_interrupted_before_scheduling_requires_verified_empty_history(self):

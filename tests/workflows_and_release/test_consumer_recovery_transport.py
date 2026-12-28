@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import zipfile
 from unittest.mock import MagicMock, patch
 
 from review_sensei_github import consumer_approval as policy
@@ -512,23 +513,43 @@ class ConsumerRecoveryTransportTest(ConsumerApprovalFixture):
         # A successful pair returns exactly the archived review step. The
         # same path rejects an incomplete stream or an unrelated destination.
         archive = self.attempt_archive(self.log_bytes)
+        with zipfile.ZipFile(io.BytesIO(archive)) as zf:
+            self.assertIsNone(zf.testzip())
         body = (
             f"HTTP/1.1 200 OK\r\nContent-Length: {len(archive)}\r\n\r\n".encode()
             + archive
         )
+        short = (
+            f"HTTP/1.1 200 OK\r\nContent-Length: {len(archive) + 1}\r\n\r\n".encode()
+            + archive
+        )
+        exits = []
+
+        def tracked_download(command, **kwargs):
+            child = download(command, **kwargs)
+            exits.append(child.wait.return_value)
+            return child
+
         with (
             patch.dict(os.environ, GITHUB_TOKEN="fixture-only"),
-            patch.object(subprocess, "Popen", side_effect=download),
+            patch.object(subprocess, "Popen", side_effect=tracked_download),
             patch.object(http.client.HTTPSConnection, "connect", connect),
         ):
-            for first, second, count in (
-                (redirect, body, 2),
-                (redirect, body[:-1], 2),
-                (redirect.replace(b".windows.net/", b".windows.net.invalid/"), body, 1),
+            for first, second, count, expected_exit in (
+                (redirect, body, 2, [0]),
+                (redirect, body[:-1], 2, [1]),
+                (redirect, short, 2, [1]),
+                (
+                    redirect.replace(b".windows.net/", b".windows.net.invalid/"),
+                    body,
+                    1,
+                    [1],
+                ),
             ):
                 responses = [first, second]
                 sent.clear()
                 connections.clear()
+                exits.clear()
                 if first == redirect and second == body:
                     self.assertEqual(
                         self.read_outcome(SLUG, self.job), self.original_outcome
@@ -536,6 +557,7 @@ class ConsumerRecoveryTransportTest(ConsumerApprovalFixture):
                 else:
                     with self.assertRaises(policy.Ineligible):
                         self.read_outcome(SLUG, self.job)
+                self.assertEqual(exits, expected_exit)
                 self.assertEqual(len(sent), count)
                 self.assertEqual(len(connections), count)
 
