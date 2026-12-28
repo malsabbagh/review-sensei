@@ -419,6 +419,7 @@ class ReviewReads:
         self.pages = REVIEW_PAGE_LIMIT
         self.seconds = REVIEW_READ_SECONDS
         self.tail: tuple[str, tuple] | None = None
+        self.review_count = 0
 
     def read(self, repository, path):
         require(self.seconds > 0, "App review history timed out.")
@@ -467,6 +468,14 @@ class ReviewReads:
             "Review history changed during the final workflow listing.",
         )
 
+    def confirm_end(self, repository, pr):
+        # Once the closing inventory and individual review IDs match, check
+        # the first position beyond the verified chronological history. A
+        # later publication need not dismiss the selected approval.
+        require(self.review_count > 0, "Missing App review history.")
+        path = f"pulls/{pr}/reviews?per_page=1&page={self.review_count + 1}"
+        require(not self.page(repository, path), "A new review was submitted.")
+
     def reviews(self, repository, pr):
         seen = set()
         page = 1
@@ -480,6 +489,7 @@ class ReviewReads:
                 yield review
             if len(rows) < 100:
                 self.tail = path, self.page_identity(rows)
+                self.review_count = len(seen)
                 return
             page += 1
 
@@ -1760,15 +1770,21 @@ def probe(
         and original["conclusion"] in {"cancelled", "timed_out"}
         and len(jobs) == 1
     ):
-        # A completed plan can be the only job if the workflow was interrupted
-        # before the runner was scheduled. No approval can come from this path.
+        # The interruption can occur during planning or before the next job
+        # is scheduled. This permits ordinary review, never approval recovery.
         plan = jobs[0]
         require(
             plan["name"] == "review / plan"
             and number(plan["id"]) > 0
-            and plan["conclusion"] == "success"
+            and plan["conclusion"] in {"success", "cancelled", "timed_out"}
             and type(plan["steps"]) is list
-            and all(step["name"] != REVIEW for step in plan["steps"])
+            and all(
+                type(step) is dict
+                and isinstance(step.get("name"), str)
+                and step["name"]
+                and step["name"] != REVIEW
+                for step in plan["steps"]
+            )
             and current["referenced_workflows"] == original["referenced_workflows"],
             "Unconfirmed plan-only interruption.",
         )
@@ -1979,14 +1995,12 @@ def probe(
         confirm_witness(review_id)
     if reads.tail and all(row.review_id != approved for row in reads.tail[1]):
         confirm_witness(approved)
-    reads.confirm_tail(ctx.repository)
     confirm_inventory()
-    # The tail cannot attest to older IDs. Recheck those individually across
-    # the closing inventory, without starting another search or polling.
-    if reads.tail:
-        on_tail = {row.review_id for row in reads.tail[1]}
-        for review_id in sorted((witnesses | {approved}) - on_tail):
-            confirm_witness(review_id)
+    # The inventory may overlap a dismissal or marker edit on any page.
+    # Recheck every relied-on ID and the first unoccupied review position.
+    for review_id in sorted(witnesses | {approved}):
+        confirm_witness(review_id)
+    reads.confirm_end(ctx.repository, pr)
     return {
         **extra,
         "mode": "approved" if retry else "eligible",

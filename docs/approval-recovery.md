@@ -696,6 +696,12 @@ holds before review.
   again. Any competing execution or incomplete listing stops approval
   recovery. An ordinary human retry of a different failure checks its own
   selected run first and retains its normal behavior.
+- If cancellation or timeout interrupted the first attempt, an authenticated
+  human may restart ordinary review when the complete job list contains
+  only a finished `review / plan` job. Its conclusion must be `success`,
+  `cancelled` or `timed_out`. The caller and signed workflow must match
+  and the plan must contain no review step. This retry can use inference.
+  It grants no approval and is unavailable to the inspector and bot.
 - When the first attempt's archive or expanded review step exceeds 16 MiB, only an authenticated
   human retry can use the selected job's streamed log. Its sole failed
   review step must have a time window disjoint from every other executed
@@ -789,8 +795,8 @@ holds before review.
   A changed run, attempt, interval or outcome stops recovery. Each workflow search
   has a 60-second deadline including nested attempt and job reads.
   Discovery checks the original job by ID before downloading command logs.
-  Three live review searches and up to five rereads of the last page share a
-  limit of 20 pages of 100 reviews.
+  Three live review searches, up to four rereads of the last page and one
+  check for new submissions share a limit of 20 pages of at most 100 reviews.
   All review searches and closing reads by ID share 60 seconds of API time.
   Up to four command receipts can each supply a review and an approval.
   The verifier checks every review ID used to order those receipts.
@@ -798,11 +804,11 @@ holds before review.
   Its comparison includes a digest of the marker, so changing the operation
   or payload under the same review ID stops recovery.
   It rechecks those IDs after looking up the selected approval, including
-  earlier approvals and tied change requests on previous pages. After those
-  checks it confirms the selected approval again, by ID if that approval is
-  outside the final page. The retry must still have the same attempt number
-  and triggering actor. The verifier then checks the workflow inventory,
-  PR, App check and final review page once more.
+  earlier approvals and tied change requests on previous pages. The retry
+  must still have the same attempt number and triggering actor. After the
+  closing workflow inventory, PR and App check, the verifier confirms every
+  relied-on review by ID and checks that the first position beyond the
+  observed review history is still empty.
   A full final page requires another read to confirm the end of history.
   Exhausted limits, overlapping pages or a missing verdict stop recovery.
   Downstream recovery only accepts PRs targeting the repository's default
@@ -866,7 +872,7 @@ holds before review.
   authenticated inventory, including run IDs, PR bindings and attempt
   states. When command receipts establish publication order, the
   verifier checks the workflow, PR and App check between two reads of
-  the relevant review IDs. It finishes by comparing the last page. Review
+  the relevant review IDs. It checks for new submissions last. Review
   IDs, states, commits, times, authors and publication markers must match.
   The signed command records a digest of the expected marker from its
   confirmed delivery receipt. Each command used to order a publication
@@ -874,9 +880,9 @@ holds before review.
   verification. A missing digest or a substituted marker stops recovery.
   A new verdict can leave the old approval in place. A dismissal of that
   approval or an earlier change request can leave the last page unchanged,
-  so the verifier also checks those reviews by ID. An approval outside the
-  last page gets its second direct read after the closing App check,
-  even without a command witness. These
+  so the verifier also checks those reviews by ID. The selected approval
+  gets a direct read after the closing App check on every page, even
+  without a command witness. These
   separate API reads cannot lock GitHub against later changes. The retry
   independently verifies the evidence. Live approval and CI still apply.
   A later App review with a v6 publication marker blocks recovery even

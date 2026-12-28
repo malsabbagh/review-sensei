@@ -195,8 +195,11 @@ class ConsumerApprovalFixture(unittest.TestCase):
                 "total_count": len(runs) + self.rescans["total_count"] - len(all_runs),
                 "workflow_runs": runs[:100],
             }
-        if path.startswith(self.review):
-            page = int(parse_qs(urlsplit(path).query)["page"][0])
+        if path.startswith("pulls/7/reviews?"):
+            query = parse_qs(urlsplit(path).query)
+            page = int(query["page"][0])
+            size = int(query["per_page"][0])
+            self.assertIn(size, (1, 100))
             rows = [
                 self.approval,
                 *([self.later] if self.later else []),
@@ -204,7 +207,7 @@ class ConsumerApprovalFixture(unittest.TestCase):
             ]
             # Each GitHub read returns its own snapshot. A later dismissal
             # must be detected by a new read, never by aliased fixture state.
-            return deepcopy(rows[100 * (page - 1) : 100 * page])
+            return deepcopy(rows[size * (page - 1) : size * page])
         for review in (self.approval, self.later, *self.other_publications):
             if review and path == f"pulls/7/reviews/{review['id']}":
                 return review

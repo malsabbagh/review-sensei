@@ -11,6 +11,7 @@ import unittest
 from contextlib import contextmanager, redirect_stdout
 from copy import deepcopy
 from dataclasses import replace
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
@@ -290,10 +291,13 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
     def test_only_a_verified_human_can_restart_an_interrupted_plan_only_run(self):
         plan = self.jobs["jobs"][0]
         self.jobs = {"total_count": 1, "jobs": [plan]}
-        for conclusion in ("cancelled", "timed_out"):
+        for conclusion, plan_result in product(
+            ("cancelled", "timed_out"), ("success", "cancelled", "timed_out")
+        ):
             with (
-                self.subTest(conclusion=conclusion),
+                self.subTest(conclusion=conclusion, plan=plan_result),
                 patch.dict(self.original, conclusion=conclusion),
+                patch.dict(plan, conclusion=plan_result),
             ):
                 self.assertEqual(self.probe(verify=True), "review")
                 with self.assertRaises(policy.Ineligible):
@@ -313,6 +317,9 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
                 (plan, {"run_id": 45}),
                 (plan, {"run_attempt": 2}),
                 (plan, {"status": "in_progress"}),
+                (plan, {"conclusion": "failure"}),
+                (plan, {"conclusion": "skipped"}),
+                (plan, {"conclusion": None}),
                 (plan, {"steps": [{"name": policy.REVIEW}]}),
                 (self.tag, {"verification": {"verified": False}}),
                 (self.file, {"content": "bm90LXRoZS1jYWxsZXI="}),
@@ -1126,6 +1133,11 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
                     dict(r, submitted_at=self.approval["submitted_at"])
                     for r in h.pr.reviews
                 ]
+            if (
+                path
+                == f"pulls/{PR_NUMBER}/reviews?per_page=1&page={len(h.pr.reviews) + 1}"
+            ):
+                return []
             if path.startswith(f"commits/{HEAD}/check-runs?app_id={APP_ID}&"):
                 checks = [dict(c, pull_requests=[h.pull]) for c in h.pr.check_runs]
                 return {"total_count": len(checks), "check_runs": checks}

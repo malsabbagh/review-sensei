@@ -38,8 +38,8 @@ class ConsumerRecoveryTransportTest(ConsumerApprovalFixture):
         self.other_publications = [
             dict(self.approval_effect, id=1000 + i, commit_id=TAG) for i in range(100)
         ]
-        # Three two-page searches and five tail reads, including the
-        # closing read after approval verification, share one page budget.
+        # Three two-page searches, four tail reads and the final empty
+        # position check share one page budget.
         with patch.object(policy, "REVIEW_PAGE_LIMIT", 11):
             self.assertEqual(self.probe(verify=True), "approved")
         # A later page can conflict with page one's apparent approval.

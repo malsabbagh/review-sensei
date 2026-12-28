@@ -143,9 +143,10 @@ distinct approval within its review step. Verify the publication order,
 then reread every relied-on review by ID under the shared review deadline.
 After the selected approval lookup, finish the live workflow, PR and App
 check reads before rechecking the relied-on reviews. Include earlier approvals
-and tied change requests on previous pages. Confirm the selected approval
-by ID for an earlier page, then compare the review tail. This brackets the
-closing checks without adding a third round or extending the deadline.
+and tied change requests on previous pages. Recheck the selected approval
+by ID regardless of page. Use the last page allowance to check the first
+position beyond the verified history for a new submission. This brackets
+the closing checks without another search or a longer deadline.
 Compare both filtered command listings against their initial identities,
 attempts and intervals at each closing check after the archive downloads.
 Require the authenticated retry attempt in the closing inventory and

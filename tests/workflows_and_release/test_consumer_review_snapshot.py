@@ -286,6 +286,8 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
                 response = self.read(path, **kwargs)
                 if path == review_path:
                     reads.append(path)
+                    if len(reads) > 1:
+                        return response
                     if event == "check":
                         self.checks["check_runs"][0]["conclusion"] = "failure"
                     elif event == "workflow":
@@ -319,7 +321,11 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
             ):
                 with self.assertRaises(policy.Ineligible):
                     self.probe(verify=verify, inspect=not verify)
-                self.assertEqual(reads, [review_path])
+                # A publication concurrent with the selected approval (83)
+                # leaves its identity unchanged. The closing check reads that
+                # ID once more, then rejects the newly occupied position.
+                expected = 2 if review_id == 83 and event == "publication" else 1
+                self.assertEqual(reads, [review_path] * expected)
                 self.assertEqual(self.approval["state"], "APPROVED")
 
     def test_closing_live_checks_detect_changes_during_the_preceding_page(self):
@@ -638,6 +644,67 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
                 ):
                     self.probe(verify=verify)
                 self.assertEqual(len(observed), expected)
+
+    def test_last_page_changes_during_closing_inventory_with_a_green_check(self):
+        self.provider_failure()
+        for verify, count in product((False, True), (0, 98)):
+            self.other_publications = [
+                dict(self.approval, id=1200 + i, commit_id=TAG) for i in range(count)
+            ]
+            self.reads.clear()
+            self.assertEqual(
+                self.probe(verify=verify), "approved" if verify else "eligible"
+            )
+            paths = [path for path, _ in self.reads]
+            for change, part in product(
+                ("approval", "marker", "new"),
+                (
+                    "event=issue_comment",
+                    "event=pull_request",
+                    "pulls/7",
+                    "/check-runs?",
+                ),
+            ):
+                last = max(
+                    i
+                    for i, path in enumerate(paths)
+                    if (path == part if part == "pulls/7" else part in path)
+                )
+                observed = []
+
+                def mutate(path, **kwargs):
+                    row = deepcopy(self.read(path, **kwargs))
+                    observed.append(path)
+                    if len(observed) - 1 == last:
+                        self.assertEqual(path, paths[last])
+                        if change == "approval":
+                            self.approval["state"] = "DISMISSED"
+                        elif change == "marker":
+                            self.approval_effect["body"] = effect_tag("other", "c" * 64)
+                        else:
+                            self.other_publications.append(
+                                dict(
+                                    self.approval_effect,
+                                    id=2400,
+                                    submitted_at="2026-12-15T00:04:50Z",
+                                    body=effect_tag("new", "b" * 64),
+                                )
+                            )
+                    return row
+
+                with (
+                    self.subTest(verify=verify, count=count, change=change, part=part),
+                    patch.dict(self.approval, {}),
+                    patch.dict(self.approval_effect, {}),
+                    patch.object(
+                        self, "other_publications", self.other_publications.copy()
+                    ),
+                    patch.object(policy, "api", mutate),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=verify)
+                self.assertGreater(len(observed), last + 1)
+                self.assertEqual(self.checks["check_runs"][0]["conclusion"], "success")
 
     def test_earlier_page_dismissal_during_closing_live_reads(self):
         self.provider_failure()
@@ -979,8 +1046,9 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
             (prior, {"receipt_record_id": "receipt:2"}),
             (prior, {"consumer_marker_sha256": None}),
             (publication, {"body": effect_tag("substituted", "b" * 64)}),
-            # A failed check and a COMMENTED review cannot establish the
-            # signed runner's confirmed blocking verdict.
+            # The producer's _assert_no_change_request in
+            # test_v6_wave2b_integration explicitly checks for a hold and
+            # no published_review_verdict after failure plus COMMENTED.
             (prior, {"published_review_verdict": 1, "check_conclusion": "failure"}),
             (prior, {"generation": 3}),
             (prior, {"lease_epoch": 4}),
