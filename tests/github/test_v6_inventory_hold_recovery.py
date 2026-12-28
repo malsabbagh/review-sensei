@@ -2195,7 +2195,11 @@ def _serve_check_suites(
         ]
     if suite_runs_by_id is None:
         suite_runs_by_id = {
-            7001: [dict(cr) for cr in h.pr.check_runs if cr.get("head_sha") == head]
+            7001: [
+                {**dict(cr), "check_suite": {"id": 7001}}
+                for cr in h.pr.check_runs
+                if cr.get("head_sha") == head
+            ]
         }
 
     def handle(call):
@@ -2365,6 +2369,10 @@ def test_missing_inventory_hold_preserved_without_strict_pre_dispatch_abort_proo
         "runs_missing_output",
         "runs_missing_output_text",
         "runs_missing_output_summary",
+        "runs_wrong_app_id",
+        "runs_wrong_head_sha",
+        "runs_missing_check_suite",
+        "runs_wrong_suite_id",
         "suites_at_1000_bound",
         "suites_total_mismatch",
         "suites_http_error",
@@ -2464,6 +2472,81 @@ def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
                 },
             )
         }
+    elif case == "runs_wrong_app_id":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (
+                200,
+                headers,
+                {
+                    "total_count": 1,
+                    "check_runs": [
+                        {
+                            "id": 1,
+                            "head_sha": HELD,
+                            "app": {"id": app_id + 1},
+                            "check_suite": {"id": 7001},
+                            "output": {"text": "ok", "summary": "ok"},
+                        }
+                    ],
+                },
+            )
+        }
+    elif case == "runs_wrong_head_sha":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (
+                200,
+                headers,
+                {
+                    "total_count": 1,
+                    "check_runs": [
+                        {
+                            "id": 1,
+                            "head_sha": NEW,
+                            "app": {"id": app_id},
+                            "check_suite": {"id": 7001},
+                            "output": {"text": "ok", "summary": "ok"},
+                        }
+                    ],
+                },
+            )
+        }
+    elif case == "runs_missing_check_suite":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (
+                200,
+                headers,
+                {
+                    "total_count": 1,
+                    "check_runs": [
+                        {
+                            "id": 1,
+                            "head_sha": HELD,
+                            "app": {"id": app_id},
+                            "output": {"text": "ok", "summary": "ok"},
+                        }
+                    ],
+                },
+            )
+        }
+    elif case == "runs_wrong_suite_id":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (
+                200,
+                headers,
+                {
+                    "total_count": 1,
+                    "check_runs": [
+                        {
+                            "id": 1,
+                            "head_sha": HELD,
+                            "app": {"id": app_id},
+                            "check_suite": {"id": 9999},
+                            "output": {"text": "ok", "summary": "ok"},
+                        }
+                    ],
+                },
+            )
+        }
     elif case == "suites_at_1000_bound":
         serve_kwargs["suites_response"] = (
             200,
@@ -2496,6 +2579,7 @@ def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
                     "status": "completed",
                     "conclusion": "action_required",
                     "app": {"id": app_id},
+                    "check_suite": {"id": 7001},
                     "output": {
                         "title": "ReviewSensei",
                         "summary": "pre-dispatch aborted",

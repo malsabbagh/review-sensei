@@ -300,9 +300,9 @@ class NativeCheck:
                 and item.get("head_sha") == self.head
             )
 
-        def _valid_run(item: Mapping[str, Any]) -> bool:
+        def _valid_run(item: Mapping[str, Any], *, suite_id: int) -> bool:
             app = item.get("app")
-            head_sha = item.get("head_sha")
+            check_suite = item.get("check_suite")
             output = item.get("output")
             output_ok = (
                 "output" in item
@@ -317,9 +317,11 @@ class NativeCheck:
                 and item["id"] > 0
                 and isinstance(app, Mapping)
                 and type(app.get("id")) is int
-                and app["id"] > 0
-                and isinstance(head_sha, str)
-                and bool(head_sha)
+                and app["id"] == app_id
+                and item.get("head_sha") == self.head
+                and isinstance(check_suite, Mapping)
+                and type(check_suite.get("id")) is int
+                and check_suite["id"] == suite_id
                 and output_ok
             )
 
@@ -336,6 +338,10 @@ class NativeCheck:
         runs_by_id: dict[int, Mapping[str, Any]] = {}
         for suite in suites:
             suite_id = int(suite["id"])
+
+            def _valid_suite_run(item: Mapping[str, Any], _sid: int = suite_id) -> bool:
+                return _valid_run(item, suite_id=_sid)
+
             suite_runs = self._scan_strict_collection(
                 base=f"/repos/{self.repository}/check-suites/{suite_id}/check-runs",
                 alt_base=(
@@ -345,7 +351,7 @@ class NativeCheck:
                 filters={"filter": "all"},
                 key="check_runs",
                 phase_name=f"native_check_suite_runs:{suite_id}",
-                validate_item=_valid_run,
+                validate_item=_valid_suite_run,
                 execute_fn=execute_fn,
             )
             for run in suite_runs:
