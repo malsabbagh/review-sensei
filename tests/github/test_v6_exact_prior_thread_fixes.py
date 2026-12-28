@@ -585,10 +585,26 @@ class PriorThreadTests(unittest.TestCase):
             "status": "modified",
             "patch": "@@ -1 +1,2 @@\n Existing text.\n",
         }
+        renamed = "docs/setup-guide.md"
+        rename = {
+            "filename": renamed,
+            "previous_filename": PATH,
+            "status": "renamed",
+            "patch": DIFF.replace(f"b/{PATH}", f"b/{renamed}").replace(
+                "index 1234567..1234568 100644\n",
+                f"similarity index 66%\nrename from {PATH}\nrename to {renamed}\n",
+            ),
+        }
         cases = {
             "duplicate_after_cutoff": [first, second],
             "both_after_cutoff": [prefix, first, second],
             "malformed_tail": [first, second, truncated],
+            "rename_with_malformed_tail": [
+                rename,
+                prefix,
+                {**second, "filename": renamed},
+                truncated,
+            ],
         }
         for label, files in cases.items():
             with self.subTest(label=label):
@@ -616,7 +632,10 @@ class PriorThreadTests(unittest.TestCase):
                     )
 
                 self.assertIn(PATH, history.incremental_changed_paths)
-                self.assertNotIn(PATH, history.incremental_diff_covered_paths)
+                if label == "rename_with_malformed_tail":
+                    self.assertEqual(history.incremental_renames, {PATH: renamed})
+                    self.assertEqual(history.incremental_diff_text, rename["patch"])
+                self.assertEqual(history.incremental_diff_covered_paths, ())
                 self.assertLessEqual(
                     len(history.incremental_diff_text.encode("utf-8")),
                     MAX_PRIOR_VERIFICATION_DIFF_BYTES,
