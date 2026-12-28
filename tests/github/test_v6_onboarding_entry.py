@@ -1623,7 +1623,13 @@ class InstalledWorkflowTests(unittest.TestCase):
             rem_result["diagnostic"], "v6_remaining_requires_retained_coverage"
         )
         self.assertEqual(rem_result["model_calls_started"], 0)
-        for event in ("issue_comment", "pull_request_review_comment"):
+        for event, expected_write in (
+            ("issue_comment", f"/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments"),
+            (
+                "pull_request_review_comment",
+                f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/comments/17/replies",
+            ),
+        ):
             with (
                 self.subTest(event=event),
                 patch.dict(self.source, {"body": "@sensei review pause"}),
@@ -1632,8 +1638,8 @@ class InstalledWorkflowTests(unittest.TestCase):
                 pause_result = self.invoke(event)
                 self.assertEqual(pause_result["status"], "completed", pause_result)
                 self.assertTrue(pause_result["lease_released"])
+                self.assertEqual(self.writes, [expected_write])
         self.provider.complete.assert_not_called()
-        self.assertEqual(self.writes, [])
 
     def _reset_pr_surface(self):
         self.pr = _SimulatedPRSurface()

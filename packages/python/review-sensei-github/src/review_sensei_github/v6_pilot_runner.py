@@ -1564,9 +1564,26 @@ class V6PilotRunner:
                 "contradictory_effect_match",
                 (f"effect_verification:{config.operation_id}",),
             )
+        matched_reply_keys = {
+            (r.operation_id, r.writer_epoch, r.payload_sha256)
+            for r in reply_summary.matched_receipts
+        }
+        unreconciled_reply_intent_keys = {
+            (i.operation_id, i.writer_epoch, i.payload_sha256)
+            for i, _, _ in existing_reply_intents
+            if (i.operation_id, i.writer_epoch, i.payload_sha256)
+            not in matched_reply_keys
+        }
         if (
             len(reply_summary.matched_receipts) > 1
             or len(reply_summary.unreconciled_intents) > 1
+            or len(unreconciled_reply_intent_keys) > 1
+            or (
+                reply_summary.matched_receipts
+                and (
+                    reply_summary.unreconciled_intents or unreconciled_reply_intent_keys
+                )
+            )
         ):
             return _command_reply_hold(
                 "ambiguous_write_outcome",
@@ -1698,7 +1715,7 @@ class V6PilotRunner:
                     initial_path=f"/repos/{config.owner}/{config.repo}/pulls/{config.pull_request}/comments?per_page=100",
                     config=config,
                 )
-            reply_already_posted = any(
+            if any(
                 verify_app_authored_record(
                     c,
                     expected_app_id=expected_app_id,
@@ -1708,7 +1725,11 @@ class V6PilotRunner:
                 and isinstance(c.get("body"), str)
                 and reply_marker in c["body"]
                 for c in reply_comments
-            )
+            ):
+                return _command_reply_hold(
+                    "ambiguous_write_outcome",
+                    (f"effect_verification:{config.operation_id}",),
+                )
 
         if current_gen_owner_cid is None:
             current_gen_owner_cid = engine._persist_owner_marker_if_needed(

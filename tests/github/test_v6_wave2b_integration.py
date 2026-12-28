@@ -78,6 +78,7 @@ from review_sensei_github.v6_recovery_ledger import (
     WriteIntentRecord,
     canonical_sha256,
     extract_v6_record_markers,
+    format_v6_record_comment,
     format_v6_record_marker,
     record_to_dict,
 )
@@ -85,7 +86,10 @@ from review_sensei_github.v6_transport import (
     DEFAULT_APP_CHECKPOINT_RESERVE,
     DualCredentialGitHubClient,
 )
-from review_sensei_github.v6_workflow_event import resolve_workflow_event
+from review_sensei_github.v6_workflow_event import (
+    WorkflowOperation,
+    resolve_workflow_event,
+)
 
 from review_sensei.bounded_evidence import evidence_manifest, partition_evidence
 from review_sensei.context import finding_lifecycle_for_comment
@@ -3007,6 +3011,279 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                 self.assertEqual(len(receipts), 1)
                 self.assertEqual(receipts[0].github_effect_id, first_reply_id)
                 self.assertEqual(receipts[0].payload_sha256, intents[0].payload_sha256)
+
+    def test_command_reply_reuses_stored_receipt_after_lost_response(self) -> None:
+        self._seed_review_envelope_and_thread(
+            comments=(ReviewComment("src/a.py", 2, "Needs guard.", blocking=True),)
+        )
+        comment_id = 883
+        op_id = f"v6:{REPO_ID}:{PR_NUMBER}:command:{comment_id}"
+        self.source_comment = {
+            **self.source_comment,
+            "id": comment_id,
+            "body": "@reviewsensei review status",
+            "in_reply_to_id": None,
+        }
+        orig_handle_app = self.pr.handle_app
+        dropped_after_store = False
+        reply_posts = 0
+        receipt_posts = 0
+
+        def store_then_drop_receipt(call: dict[str, Any]):
+            nonlocal dropped_after_store, reply_posts, receipt_posts
+            body_text = (
+                str(call["body"].get("body", ""))
+                if isinstance(call.get("body"), Mapping)
+                else ""
+            )
+            is_receipt_post = (
+                call["method"] == "POST"
+                and call["path"] == f"/repos/{self.slug}/issues/{PR_NUMBER}/comments"
+                and '"schema":"reviewsensei:v6:receipt:v1"' in body_text
+                and op_id in body_text
+            )
+            is_reply_post = (
+                call["method"] == "POST"
+                and call["path"] == f"/repos/{self.slug}/issues/{PR_NUMBER}/comments"
+                and f"<!-- reviewsensei:command-reply op={op_id} -->" in body_text
+            )
+            if is_reply_post:
+                reply_posts += 1
+            if is_receipt_post:
+                receipt_posts += 1
+            status, headers, payload = orig_handle_app(call)
+            if is_receipt_post and not dropped_after_store and status == 201:
+                dropped_after_store = True
+                raise ConnectionError("receipt response lost after GitHub stored it")
+            return status, headers, payload
+
+        with patch.object(self.pr, "handle_app", side_effect=store_then_drop_receipt):
+            rc1, out1 = self._invoke_cli("issue_comment")
+        self.assertEqual(rc1, 0, out1)
+        self.assertEqual(out1["status"], "completed", out1)
+        self.assertTrue(dropped_after_store)
+        self.assertEqual((reply_posts, receipt_posts), (1, 1))
+
+        stored_receipt_ids = [
+            c["id"]
+            for c in self.pr.comments
+            if any(
+                isinstance(r, CompletionReceiptRecord) and r.operation_id == op_id
+                for r in extract_v6_record_markers(c["body"])
+            )
+        ]
+        stored_reply_ids = [
+            c["id"]
+            for c in self.pr.comments
+            if f"<!-- reviewsensei:command-reply op={op_id} -->" in c["body"]
+        ]
+        self.assertEqual(len(stored_receipt_ids), 1)
+        self.assertEqual(len(stored_reply_ids), 1)
+
+        # Retry must reuse the stored receipt and reply with zero additional POSTs.
+        with patch.object(self.pr, "handle_app", side_effect=store_then_drop_receipt):
+            rc2, out2 = self._invoke_cli("issue_comment")
+        self.assertEqual(rc2, 0, out2)
+        self.assertEqual(out2["status"], "completed", out2)
+        self.assertTrue(out2["lease_released"])
+        self.assertEqual((reply_posts, receipt_posts), (1, 1))
+        self.assertEqual(
+            [
+                c["id"]
+                for c in self.pr.comments
+                if any(
+                    isinstance(r, CompletionReceiptRecord) and r.operation_id == op_id
+                    for r in extract_v6_record_markers(c["body"])
+                )
+            ],
+            stored_receipt_ids,
+        )
+        self.assertEqual(
+            [
+                c["id"]
+                for c in self.pr.comments
+                if f"<!-- reviewsensei:command-reply op={op_id} -->" in c["body"]
+            ],
+            stored_reply_ids,
+        )
+
+    def test_command_reply_holds_on_legacy_unreceipted_ack_and_mixed_state(
+        self,
+    ) -> None:
+        self._seed_review_envelope_and_thread(
+            comments=(ReviewComment("src/a.py", 2, "Needs guard.", blocking=True),)
+        )
+        # 1. RS-E5BE9D: legacy App-authored ack marker with no intent/receipt must HOLD, not complete or repost.
+        legacy_id = 884
+        legacy_op = f"v6:{REPO_ID}:{PR_NUMBER}:command:{legacy_id}"
+        self.pr.add_comment(
+            f"Recorded.\n\n<!-- reviewsensei:command-reply op={legacy_op} -->",
+            is_app=True,
+        )
+        self.source_comment = {
+            **self.source_comment,
+            "id": legacy_id,
+            "body": "@reviewsensei review status",
+            "in_reply_to_id": None,
+        }
+        before_comments = len(self.pr.comments)
+        rc_legacy, out_legacy = self._invoke_cli("issue_comment")
+        self.assertNotEqual(rc_legacy, 0, out_legacy)
+        self.assertEqual(out_legacy["status"], "hold", out_legacy)
+        self.assertEqual(out_legacy["diagnostic"], "ambiguous_write_outcome")
+        self.assertFalse(out_legacy["lease_released"])
+        # No duplicate ack comment was posted.
+        self.assertEqual(
+            sum(
+                1
+                for c in self.pr.comments[before_comments:]
+                if f"<!-- reviewsensei:command-reply op={legacy_op} -->" in c["body"]
+            ),
+            0,
+        )
+
+        # 2. RS-E6FB9F: mixed state (one matched receipt + one unreconciled intent under different writer epochs) must HOLD before any reply mutation.
+        from review_sensei_github.v6_pilot_runner import V6PilotRunner
+        from review_sensei_github.v6_recovery_engine import RecoveryRequest
+
+        mixed_pr = _SimulatedPRSurface(
+            head_sha=HEAD_A, enable_v6_post_delivery_graphql=True
+        )
+        mixed_id = 885
+        mixed_op = f"v6:{REPO_ID}:{PR_NUMBER}:command:{mixed_id}"
+        target = f"/repos/{self.slug}/issues/{PR_NUMBER}/comments"
+        digest1 = canonical_sha256({"body": "first"})
+        mixed_pr.add_comment(
+            format_v6_record_comment(
+                WriteIntentRecord(
+                    record_id=f"intent:{mixed_op}:1",
+                    operation_id=mixed_op,
+                    writer_epoch=1,
+                    pr_head_sha=HEAD_A,
+                    effect_kind="issue_reply",
+                    payload_sha256=digest1,
+                    target_digest=digest1,
+                    generation=1,
+                    target_location=target,
+                )
+            ),
+            is_app=True,
+        )
+        mixed_pr.add_comment(
+            format_v6_record_comment(
+                CompletionReceiptRecord(
+                    record_id=f"receipt:{mixed_op}:1",
+                    operation_id=mixed_op,
+                    writer_epoch=1,
+                    github_effect_id=9001,
+                    payload_sha256=digest1,
+                    completed_at="2026-11-29T00:00:00Z",
+                )
+            ),
+            is_app=True,
+        )
+        mixed_pr.add_comment(
+            format_v6_record_comment(
+                WriteIntentRecord(
+                    record_id=f"intent:{mixed_op}:2",
+                    operation_id=mixed_op,
+                    writer_epoch=2,
+                    pr_head_sha=HEAD_A,
+                    effect_kind="issue_reply",
+                    payload_sha256=digest1,
+                    target_digest=digest1,
+                    generation=2,
+                    target_location=target,
+                )
+            ),
+            is_app=True,
+        )
+        mixed_mutations: list[tuple[str, str]] = []
+        orig_mixed_app = mixed_pr.handle_app
+
+        def track_mixed_app(call: dict[str, Any]):
+            if call["method"] == "POST":
+                mixed_mutations.append((call["method"], call["path"]))
+            return orig_mixed_app(call)
+
+        mixed_op_obj = WorkflowOperation(
+            head_sha=HEAD_A,
+            operation="command",
+            verify=lambda: None,
+            source_id=mixed_id,
+            command_kind="issue",
+            command_body="@reviewsensei review status",
+            command_actor="maintainer",
+            command_actor_association="OWNER",
+            command_actor_user_type="User",
+        )
+        mixed_cfg = V6PilotRunConfig(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            operation_id=mixed_op,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            capabilities=("issue_reply",),
+            effect_kind="command",
+            effect_endpoint_id="command",
+            run_id=5099,
+            workflow_operation=mixed_op_obj,
+            policy_root=self.tmp,
+            expected_app_id=APP_ID,
+        )
+        mixed_client = DualCredentialGitHubClient(
+            workflow_token_transport=_ScriptedTransport(mixed_pr.handle_wf),
+            broker_app_transport=_ScriptedTransport(track_mixed_app),
+        )
+        ownership = SimpleNamespace(
+            writer_epoch=2,
+            pr_head_sha=HEAD_A,
+            operation_id=mixed_op,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+        )
+        mixed_grant = SimpleNamespace(
+            generation=2,
+            lease_epoch=2,
+            to_ownership_proof=Mock(return_value=ownership),
+        )
+        mixed_req = RecoveryRequest(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            operation_id=mixed_op,
+            ownership_proof=ownership,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            visibility=mixed_cfg.visibility,
+            granted_scopes=mixed_cfg.granted_scopes,
+        )
+        mixed_engine = Mock()
+        mixed_runner = V6PilotRunner(
+            coordinator=Mock(),
+            workflow_token_transport=_ScriptedTransport(mixed_pr.handle_wf),
+            clock=lambda: self.now,
+        )
+        mixed_res = mixed_runner._execute_maintainer_command(
+            config=mixed_cfg,
+            grant=mixed_grant,
+            dual_client=mixed_client,
+            engine=mixed_engine,
+            request=mixed_req,
+            expected_app_id=APP_ID,
+            current_binding=Mock(),
+            configuration=_load_trusted_configuration(self.tmp),
+            owner_comment_id=99,
+        )
+        self.assertEqual(mixed_res[1], "hold", mixed_res)
+        self.assertEqual(mixed_res[2], "ambiguous_write_outcome")
+        self.assertFalse(mixed_res[5])
+        self.assertEqual(mixed_mutations, [])
+        mixed_engine._post_publication_record.assert_not_called()
+        mixed_engine._reconcile_effect_surface.assert_not_called()
+        mixed_engine._persist_completion_receipt.assert_not_called()
 
     def test_unreadable_pause_state_holds_before_lease_or_analysis(self) -> None:
         sizes = []

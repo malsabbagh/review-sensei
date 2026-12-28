@@ -1364,8 +1364,9 @@ class V6ChildProcessCrashRecoveryTests(unittest.TestCase):
         self.assertEqual(recovered["check_conclusion"], "action_required")
         self.assertIsNone(recovered.get("approval_review_id"))
 
-        # Sub-case B: Inline maintainer command SIGKILL after MaintainerStateRecord,
-        # BEFORE inline_reply -> cold replay must NOT duplicate MaintainerStateRecord.
+        # Sub-case B: Inline maintainer command SIGKILL after MaintainerStateRecord
+        # and inline_reply acceptance (before CompletionReceiptRecord) -> cold replay
+        # must reconcile the existing reply and NOT duplicate MaintainerStateRecord or the reply.
         second_fp = instances[1]
         inline_cmd = {
             "id": 9102,
@@ -1388,7 +1389,7 @@ class V6ChildProcessCrashRecoveryTests(unittest.TestCase):
                 path_suffix="/replies",
                 process=proc,
                 sig=_KILL_SIGNAL,
-                after_accept=False,
+                after_accept=True,
             ),
             event_kind="pull_request_review_comment",
             comment=inline_cmd,
@@ -1400,6 +1401,16 @@ class V6ChildProcessCrashRecoveryTests(unittest.TestCase):
         )
         self.assertEqual((rc_cmd, done_cmd["status"]), (0, "completed"), done_cmd)
         self.assertEqual(len(self._records(MaintainerStateRecord)), 2)
+        self.assertEqual(
+            len(
+                [
+                    rc
+                    for rc in self.cluster.pr.review_comments
+                    if "<!-- reviewsensei:command-reply op=" in str(rc.get("body", ""))
+                ]
+            ),
+            1,
+        )
         self.assertEqual(done_cmd["check_conclusion"], "success")
         self.assertIsNotNone(done_cmd.get("approval_review_id"))
         self.assertEqual(

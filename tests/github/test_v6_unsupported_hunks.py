@@ -214,7 +214,12 @@ class V6UnsupportedHunkTests(_Wave2BHarness):
         code, status = self._invoke_cli("issue_comment")
         self.assertEqual(code, 0, status)
         self.provider.complete.assert_not_called()
-        for body in (self.pr.reviews[0]["body"], self.pr.comments[-1]["body"]):
+        latest_status = next(
+            c["body"]
+            for c in reversed(self.pr.comments)
+            if "<!-- reviewsensei:command-reply op=" in c["body"]
+        )
+        for body in (self.pr.reviews[0]["body"], latest_status):
             self.assertIn(
                 "The saved PR inventory lists all 13 unsupported ranges.", body
             )
@@ -258,7 +263,11 @@ class V6UnsupportedHunkTests(_Wave2BHarness):
             return response
 
         command(431, "@reviewsensei review status")
-        before = self.pr.comments[-1]["body"]
+        before = next(
+            c["body"]
+            for c in reversed(self.pr.comments)
+            if "<!-- reviewsensei:command-reply op=" in c["body"]
+        )
         self.assertIn("1/1 complete, 0 remaining", before)
         self.assertIn(
             "- **Remaining files**: `image.bin`, `script.sh`", before.splitlines()
@@ -266,7 +275,11 @@ class V6UnsupportedHunkTests(_Wave2BHarness):
         media = command(432, "@reviewsensei I reviewed the media files and I approve")
         self.assertEqual(media["check_conclusion"], "action_required")
         command(433, "@reviewsensei review status")
-        after = self.pr.comments[-1]["body"]
+        after = next(
+            c["body"]
+            for c in reversed(self.pr.comments)
+            if "<!-- reviewsensei:command-reply op=" in c["body"]
+        )
         self.assertIn("- **Remaining files**: `script.sh`", after.splitlines())
         self.assertIn("**Media accepted**: `yes`", after)
 
@@ -287,7 +300,11 @@ class V6UnsupportedHunkTests(_Wave2BHarness):
         self.assertEqual(len(entry["unsupported_hunks"]), 11)
         code, status = self._invoke_cli("issue_comment")
         self.assertEqual(code, 0, status)
-        body = self.pr.comments[-1]["body"]
+        body = next(
+            c["body"]
+            for c in reversed(self.pr.comments)
+            if "<!-- reviewsensei:command-reply op=" in c["body"]
+        )
         self.assertIn("0 planned", body)
         self.assertIn("- **Remaining files**: `generated.txt`", body.splitlines())
         self.assertIn("@@ -0,0 +1,1 @@", body)
@@ -334,7 +351,11 @@ class V6UnsupportedHunkTests(_Wave2BHarness):
                 )
                 code, status = self._invoke_cli("issue_comment")
                 self.assertEqual(code, 0, status)
-                body = self.pr.comments[-1]["body"]
+                body = next(
+                    c["body"]
+                    for c in reversed(self.pr.comments)
+                    if "<!-- reviewsensei:command-reply op=" in c["body"]
+                )
                 self.assertIn("Remaining files**: unknown", body)
                 self.assertIn("partial review", body)
                 self.assertNotIn("previous.txt", body)
@@ -544,7 +565,11 @@ class V6UnsupportedHunkTests(_Wave2BHarness):
             self.assertEqual(response["check_conclusion"], "action_required")
             self.assertNotIn("approval_review_id", response)
         command(433, "@reviewsensei review status")
-        status = self.pr.comments[-1]["body"]
+        status = next(
+            c["body"]
+            for c in reversed(self.pr.comments)
+            if "<!-- reviewsensei:command-reply op=" in c["body"]
+        )
         self.assertIn(f"{len(plan.batches)}/{len(plan.batches)} complete", status)
         self.assertIn("human assessment", status)
         self.assertIn("@@ -16,0 +16,1 @@", status)

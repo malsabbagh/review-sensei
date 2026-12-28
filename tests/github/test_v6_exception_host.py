@@ -526,12 +526,23 @@ class HostedExceptionTests(unittest.TestCase):
                 head,
                 "command",
                 Mock(),
+                source_id=501,
                 command_body="@reviewsensei verify",
                 command_actor="maintainer",
             ),
         )
-        ownership = Mock()
-        grant = SimpleNamespace(to_ownership_proof=Mock(return_value=ownership))
+        ownership = SimpleNamespace(
+            writer_epoch=1,
+            pr_head_sha=head,
+            operation_id=config.operation_id,
+            repository_id=scope["repository_id"],
+            pull_request=scope["pull_request"],
+        )
+        grant = SimpleNamespace(
+            generation=1,
+            lease_epoch=1,
+            to_ownership_proof=Mock(return_value=ownership),
+        )
         request = RecoveryRequest(
             **scope,
             operation_id=config.operation_id,
@@ -542,6 +553,12 @@ class HostedExceptionTests(unittest.TestCase):
         )
         runner = V6PilotRunner(coordinator=Mock(), workflow_token_transport=Mock())
         engine = Mock()
+        engine._post_publication_record.return_value = {"id": 900}
+        engine._persist_completion_receipt.return_value = (
+            SimpleNamespace(record_id="receipt:verify-saved-receipt:1"),
+            0,
+            902,
+        )
         engine.recover_and_publish.return_value = RecoveryHold(
             operation_id="verify-saved-receipt:verify",
             blocker="fixture_intercepted_analysis",
@@ -580,7 +597,14 @@ class HostedExceptionTests(unittest.TestCase):
             )
             self.assertEqual(out[7][0]["review_status"], "partial")
             self.assertEqual(out[7][0]["decision_pass"]["status"], "incomplete")
-            self.assertIn("Rechecking the recorded review", gh.comments[-1]["body"])
+            latest_reply = next(
+                c["body"]
+                for c in reversed(gh.comments)
+                if "<!-- reviewsensei:command-reply op=" in c["body"]
+            )
+            self.assertIn("Rechecking the recorded review", latest_reply)
+            self.assertEqual(engine._post_publication_record.call_count, 1)
+            self.assertEqual(engine._persist_completion_receipt.call_count, 1)
             return {
                 **kwargs,
                 "event": event,
