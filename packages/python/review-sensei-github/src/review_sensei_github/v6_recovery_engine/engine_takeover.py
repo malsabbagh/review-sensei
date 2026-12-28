@@ -2222,7 +2222,17 @@ class _V6TakeoverBase:
         journal = usage_journal.get()
         overflow: tuple[str, ...] = ()
         if journal is not None and usage_rows:
-            marker_body, overflow = journal.decorate(marker_body, record, usage_rows)
+            # Historical finding qualification compares the whole review result
+            # comment. Reply results use the line-framed recovery reader.
+            keep_body = isinstance(
+                record, (UnresolvedResultRecord, ResultManifestRecord)
+            ) and (request.effect_kind not in {"issue_reply", "inline_reply"})
+            marker_body, overflow = journal.decorate(
+                marker_body,
+                record,
+                usage_rows,
+                keep_body=keep_body,
+            )
         marker_path = (
             f"/repos/{request.owner}/{request.repo}/issues/"
             f"{request.pull_request}/comments"

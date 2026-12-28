@@ -1,5 +1,7 @@
 """Physical publication oracle for current installed, single-batch finding fixtures."""
 
+import json
+
 from review_sensei_github.v6_finding_markers import finding_instance_from_body
 from review_sensei_github.v6_recovery_ledger import (
     BatchDispatchRecord,
@@ -13,6 +15,7 @@ from review_sensei_github.v6_recovery_ledger import (
     canonical_sha256,
     effect_tag,
     extract_v6_record_markers,
+    format_v6_record_comment,
     record_to_dict,
     verify_app_authored_record,
 )
@@ -68,6 +71,7 @@ def assert_packed_head(
     posted = [e for e in events if e["kind"] == "issue_comment"]
     case.assertEqual([e["id"] for e in posted], [c["id"] for c in fresh])
     records = []
+    detached_usage = []
     for e, c in zip(posted, fresh, strict=True):
         case.assertEqual(
             (e["method"], e["status"], e["path"]),
@@ -82,9 +86,24 @@ def assert_packed_head(
             ),
             "wrong App or bot on a new comment",
         )
-        markers = extract_v6_record_markers(c["body"])
+        body = c["body"]
+        usage_prefix = "<!-- reviewsensei:usage:v1 sha256="
+        if body.startswith(usage_prefix):
+            digest, separator, payload = body.removeprefix(usage_prefix).partition(
+                " payload="
+            )
+            case.assertTrue(separator and payload.endswith(" -->"))
+            doc = json.loads(payload.removesuffix(" -->"))
+            case.assertEqual(canonical_sha256(doc), digest)
+            case.assertEqual(
+                (doc["repository_id"], doc["pull_request"], doc["head"]),
+                (REPO_ID, PR_NUMBER, head),
+            )
+            detached_usage.append((e, doc))
+            continue
+        markers = extract_v6_record_markers(body)
         case.assertEqual(
-            len(markers), 1, "each new comment must contain one typed record"
+            len(markers), 1, "each normal ledger comment must contain one typed record"
         )
         records.append(markers[0])
     expected = [
@@ -112,6 +131,19 @@ def assert_packed_head(
     owner, plan, dispatch, output = records[:4]
     saved_at = 4 + int(bool(dispositions))
     saved, intent, receipt, check, checked = records[saved_at : saved_at + 5]
+    if result["outcome"].get("provider_usage") is not None:
+        case.assertEqual(len(detached_usage), int(bool(dispositions)))
+        if dispositions:
+            [(event, doc)] = detached_usage
+            case.assertEqual(doc["source"], canonical_sha256(record_to_dict(saved)))
+            case.assertEqual((doc["part"], doc["parts"]), (0, 1))
+            case.assertEqual(doc["digest"], canonical_sha256(doc["rows"]))
+            case.assertEqual(doc["count"], len(doc["rows"]))
+            case.assertIn("carried-verification", {row["stage"] for row in doc["rows"]})
+            case.assertEqual(fresh[saved_at]["body"], format_v6_record_comment(saved))
+            case.assertEqual(posted[-1], event)
+    else:
+        case.assertEqual(detached_usage, [])
     operation = f"v6:{REPO_ID}:{PR_NUMBER}:{head[:12]}:pr_review_publish"
     effect_prefix = f"v6:{REPO_ID}:{PR_NUMBER}:{head}"
     ops = [operation] * (saved_at + 3) + [f"{effect_prefix}:check"] * 2
