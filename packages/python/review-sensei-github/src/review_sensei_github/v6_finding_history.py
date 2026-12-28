@@ -321,6 +321,7 @@ class PriorFindingHistory:
 
     prior_head_sha: str | None = None
     prior_findings: tuple[PriorFinding, ...] = ()
+    resolved_prior_findings: tuple[PriorFinding, ...] = ()
     incremental_changed_paths: tuple[str, ...] = ()
     incremental_changed_lines: Mapping[str, frozenset[int]] = field(
         default_factory=lambda: MappingProxyType({})
@@ -1648,6 +1649,7 @@ def load_prior_finding_history(
             )
         ]
 
+    resolved_prior_findings: list[PriorFinding] = []
     prior_head_sha, prior_findings = published_prior_findings(
         owner=owner,
         repo=repo,
@@ -1663,6 +1665,7 @@ def load_prior_finding_history(
         app_id=expected_app_id,
         bot_login=expected_bot_login,
         bot_user_id=expected_bot_user_id,
+        resolved_out=resolved_prior_findings,
     )
     if prior_head_sha is None:
         return PriorFindingHistory()
@@ -1690,6 +1693,7 @@ def load_prior_finding_history(
     return PriorFindingHistory(
         prior_head_sha=prior_head_sha,
         prior_findings=prior_findings,
+        resolved_prior_findings=tuple(resolved_prior_findings),
         incremental_changed_paths=inc_paths,
         incremental_changed_lines=inc_changed_lines,
         incremental_deleted_lines=inc_deleted_lines,
