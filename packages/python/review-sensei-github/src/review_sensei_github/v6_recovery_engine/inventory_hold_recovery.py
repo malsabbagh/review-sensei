@@ -52,6 +52,7 @@ from .models import (
     _COMMAND_OWNER_OPERATION_RE,
     _MENTION_EFFECT,
     _RESCAN_OWNER_OPERATION_RE,
+    _SAFE_PREPLAN_DIAGNOSTIC_RE,
     RecoveryHold,
     RecoveryRequest,
 )
@@ -123,8 +124,15 @@ def _is_valid_preplan_hold_payload(hold: DurableHoldRecord) -> bool:
     rejected = hold.reason_code == SERVICE_SETUP_FAILURE and hold.missing_evidence == (
         SERVICE_SETUP_EVIDENCE,
     )
-    preplan_failed = hold.reason_code == PREPLAN_FAILURE and hold.missing_evidence == (
-        PREPLAN_FAILURE_EVIDENCE,
+    preplan_failed = hold.reason_code == PREPLAN_FAILURE and (
+        hold.missing_evidence == (PREPLAN_FAILURE_EVIDENCE,)
+        or (
+            len(hold.missing_evidence) == 2
+            and hold.missing_evidence[0] == PREPLAN_FAILURE_EVIDENCE
+            and _SAFE_PREPLAN_DIAGNOSTIC_RE.fullmatch(hold.missing_evidence[1])
+            is not None
+            and hold.missing_evidence[1] not in PREPLAN_HOLD_REASONS
+        )
     )
     return interrupted or rejected or preplan_failed
 

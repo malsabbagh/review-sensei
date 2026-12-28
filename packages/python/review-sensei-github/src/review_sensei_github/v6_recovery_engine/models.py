@@ -431,6 +431,7 @@ _COMMAND_OWNER_OPERATION_RE = re.compile(
 _RESCAN_OWNER_OPERATION_RE = re.compile(
     r"^(v6:[1-9][0-9]*:[1-9][0-9]*):rescan:[1-9][0-9]*$"
 )
+_SAFE_PREPLAN_DIAGNOSTIC_RE = re.compile(r"^v6_[a-z0-9_]{1,96}$")
 _EFFECT_VERIFICATION_EVIDENCE_RE = re.compile(
     r"^effect_verification:(.+):([0-9a-f]{64})$"
 )

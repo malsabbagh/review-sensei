@@ -3550,6 +3550,48 @@ def test_generic_preplan_failure_does_not_forge_service_setup_hold(hosted):
     assert holds[0].missing_evidence == ("pre_plan_execution_failed",)
 
 
+def test_generic_preplan_failure_preserves_safe_diagnostic_code_and_recovers(hosted):
+    from review_sensei.errors import ReviewInputError
+
+    h = hosted
+    h.pull["head"]["sha"] = h.pr.head_sha = h.store.live_head_sha = HELD
+    h.pr.run_id += 1
+    event = h._event("pull_request")
+    event["action"] = "synchronize"
+    with (
+        patch.dict(os.environ, {"GITHUB_RUN_ID": str(h.pr.run_id)}),
+        patch(
+            PREPARE,
+            side_effect=ReviewInputError(
+                "environment variable OPENAI_API_KEY is unavailable",
+                diagnostic="v6_missing_provider_credential",
+            ),
+        ),
+    ):
+        rc, result = h._invoke_cli(
+            "pull_request", event, require_published_verdict=True
+        )
+    assert (rc, result["status"], result["diagnostic"]) == (
+        1,
+        "hold",
+        "v6_pre_plan_failed_closed",
+    ), result
+    holds = [rec for _, rec in _records(h, DurableHoldRecord)]
+    assert len(holds) == 1
+    assert holds[0].reason_code == "v6_pre_plan_failed_closed"
+    assert holds[0].missing_evidence == (
+        "pre_plan_execution_failed",
+        "v6_missing_provider_credential",
+    )
+    assert "OPENAI_API_KEY" not in str(holds[0].missing_evidence)
+    h.store.calls.clear()
+
+    rc2, result2, prepared2, calls2 = _run(h, NEW)
+    assert (rc2, result2["status"], prepared2, calls2) == (0, "completed", 1, 1), (
+        result2
+    )
+
+
 @pytest.mark.parametrize("kind", ["rate_limit", "throttle", "stale_writer"])
 def test_context_loader_propagates_rate_limit_throttle_and_stale_writer(hosted, kind):
     from review_sensei_github.errors import GitHubHTTPRateLimitError

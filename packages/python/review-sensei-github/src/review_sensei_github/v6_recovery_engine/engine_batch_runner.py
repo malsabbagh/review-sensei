@@ -142,6 +142,7 @@ from .ledger_window import (
 )
 from .models import (
     _LOGGER,
+    _SAFE_PREPLAN_DIAGNOSTIC_RE,
     REVIEW_REMAINING_RERUN_COMMAND,
     MutationSanityBoundError,
     RecoveryHold,
@@ -904,19 +905,26 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                     and raw_diag != SERVICE_SETUP_FAILURE
                 ):
                     blocker = raw_diag
-                    evidence = (
-                        (str(exc) or PREPLAN_FAILURE_EVIDENCE)
+                    missing_evidence: tuple[str, ...] = (
+                        (str(exc) or PREPLAN_FAILURE_EVIDENCE,)
                         if raw_diag == INVENTORY_FAILURE
-                        else PREPLAN_FAILURE_EVIDENCE
+                        else (PREPLAN_FAILURE_EVIDENCE,)
                     )
                 else:
                     blocker = PREPLAN_FAILURE
-                    evidence = PREPLAN_FAILURE_EVIDENCE
+                    if (
+                        isinstance(raw_diag, str)
+                        and raw_diag not in PREPLAN_HOLD_REASONS
+                        and _SAFE_PREPLAN_DIAGNOSTIC_RE.fullmatch(raw_diag) is not None
+                    ):
+                        missing_evidence = (PREPLAN_FAILURE_EVIDENCE, raw_diag)
+                    else:
+                        missing_evidence = (PREPLAN_FAILURE_EVIDENCE,)
             else:
                 blocker = _normalize_hold_blocker(
                     raw_diag, default="v6_fresh_analysis_failed"
                 )
-                evidence = str(exc) or PREPLAN_FAILURE_EVIDENCE
+                missing_evidence = (str(exc) or PREPLAN_FAILURE_EVIDENCE,)
             return (
                 request,
                 None,
@@ -932,7 +940,7 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                     guard=guard,
                     prior_hint=prior_hint,
                     blocker=blocker,
-                    missing_evidence=(evidence,),
+                    missing_evidence=missing_evidence,
                     model_calls_started=calls_started_this_run,
                     operation_model_calls_total=(
                         None if op_calls_unknown else known_op_calls
