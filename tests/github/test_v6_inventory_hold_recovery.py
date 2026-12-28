@@ -2913,3 +2913,92 @@ def test_missing_inventory_hold_preserved_when_suite_appears_during_readback(hos
     assert observed[0].blocker == "unresolved_durable_hold"
     assert observed[0].missing_evidence == ("inventory_hold_witness",)
     assert h.store.generation == gen
+
+
+def test_missing_inventory_hold_preserved_when_run_appears_in_existing_suite_on_close(
+    hosted,
+):
+    h = hosted
+    gen, _, _, _, _, app_id, check_op = _seed_aborted_check_only_gen(h)
+    headers = {"X-RateLimit-Remaining": "999"}
+    run_reads = 0
+    tag = f"<!-- reviewsensei:v6:effect op={check_op} sha256={'c' * 64} -->"
+    matching_run = {
+        "id": 5557,
+        "name": "ReviewSensei",
+        "external_id": None,
+        "head_sha": HELD,
+        "status": "completed",
+        "conclusion": "action_required",
+        "app": {"id": app_id},
+        "check_suite": {"id": 7001},
+        "output": {
+            "title": "ReviewSensei",
+            "summary": "pre-dispatch aborted",
+            "text": tag,
+        },
+    }
+
+    def appearing_runs(_path: str):
+        nonlocal run_reads
+        run_reads += 1
+        runs = [] if run_reads == 1 else [matching_run]
+        return 200, headers, {"total_count": len(runs), "check_runs": runs}
+
+    observed = []
+    orig = V6RecoveryEngine.reconcile_takeover_read_only
+
+    def record_takeover(self, *args, **kw):
+        res = orig(self, *args, **kw)
+        observed.append(res)
+        return res
+
+    with (
+        _serve_check_suites(
+            h,
+            app_id=app_id,
+            runs_response_by_id={7001: appearing_runs},
+            hide_commit_check_runs=True,
+        ),
+        patch.object(
+            V6RecoveryEngine, "reconcile_takeover_read_only", new=record_takeover
+        ),
+    ):
+        rc, result, prepared, calls = _run(h, NEW)
+    assert run_reads == 2
+    assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+    assert result["diagnostic"] == "unresolved_durable_hold"
+    assert len(observed) == 1
+    assert observed[0].blocker == "unresolved_durable_hold"
+    assert observed[0].missing_evidence == ("inventory_hold_witness",)
+    assert h.store.generation == gen
+
+
+def test_general_reconciliation_rejects_proof_preceding_intent(hosted):
+    h = hosted
+    gen, _, intent_row, proof_row, _, app_id, _ = _seed_aborted_check_only_gen(h)
+    assert proof_row is not None
+    intent_row["body"], proof_row["body"] = proof_row["body"], intent_row["body"]
+    observed = []
+    orig = V6RecoveryEngine.reconcile_takeover_read_only
+
+    def without_inventory_slot(self, *args, **kw):
+        kw["inventory_slot"] = None
+        # Keep head_sha equal to HELD so stale-head zero-effect cannot mask the order check.
+        kw["current_head_sha"] = HELD
+        res = orig(self, *args, **kw)
+        observed.append(res)
+        return res
+
+    with (
+        _serve_check_suites(h, app_id=app_id),
+        patch.object(
+            V6RecoveryEngine, "reconcile_takeover_read_only", new=without_inventory_slot
+        ),
+    ):
+        rc, result, prepared, calls = _run(h, HELD)
+    assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+    assert len(observed) == 1
+    assert observed[0].reconciliation_outcome == "ambiguous_hold"
+    assert observed[0].blocker == "unproved_non_submission_after_intent"
+    assert h.store.generation == gen

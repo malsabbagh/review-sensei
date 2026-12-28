@@ -361,6 +361,48 @@ class NativeCheck:
                 and output_ok
             )
 
+        def _run_fingerprint(run: Mapping[str, Any]) -> dict[str, Any]:
+            return {
+                "app_id": int(run["app"]["id"]),
+                "head_sha": run["head_sha"],
+                "check_suite_id": int(run["check_suite"]["id"]),
+                "projection": _check_create_projection(run),
+            }
+
+        def _read_all_runs(
+            target_suites: tuple[Mapping[str, Any], ...], *, phase_suffix: str
+        ) -> dict[int, Mapping[str, Any]]:
+            by_id: dict[int, Mapping[str, Any]] = {}
+            for suite in target_suites:
+                suite_id = int(suite["id"])
+
+                def _valid_suite_run(
+                    item: Mapping[str, Any], _sid: int = suite_id
+                ) -> bool:
+                    return _valid_run(item, suite_id=_sid)
+
+                suite_runs = self._scan_strict_collection(
+                    base=f"/repos/{self.repository}/check-suites/{suite_id}/check-runs",
+                    alt_base=(
+                        f"/repositories/{self.repository_id}"
+                        f"/check-suites/{suite_id}/check-runs"
+                    ),
+                    filters={"filter": "all"},
+                    key="check_runs",
+                    phase_name=f"native_check_suite_runs:{suite_id}{phase_suffix}",
+                    validate_item=_valid_suite_run,
+                    execute_fn=execute_fn,
+                )
+                for run in suite_runs:
+                    run_id = int(run["id"])
+                    existing = by_id.get(run_id)
+                    if existing is not None and _run_fingerprint(
+                        existing
+                    ) != _run_fingerprint(run):
+                        raise _Unverified("conflicting check run across suites")
+                    by_id[run_id] = run
+            return by_id
+
         suites = self._scan_strict_collection(
             base=f"/repos/{self.repository}/commits/{self.head}/check-suites",
             alt_base=f"/repositories/{self.repository_id}/commits/{self.head}/check-suites",
@@ -371,31 +413,7 @@ class NativeCheck:
             max_total_count=1000,
             execute_fn=execute_fn,
         )
-        runs_by_id: dict[int, Mapping[str, Any]] = {}
-        for suite in suites:
-            suite_id = int(suite["id"])
-
-            def _valid_suite_run(item: Mapping[str, Any], _sid: int = suite_id) -> bool:
-                return _valid_run(item, suite_id=_sid)
-
-            suite_runs = self._scan_strict_collection(
-                base=f"/repos/{self.repository}/check-suites/{suite_id}/check-runs",
-                alt_base=(
-                    f"/repositories/{self.repository_id}"
-                    f"/check-suites/{suite_id}/check-runs"
-                ),
-                filters={"filter": "all"},
-                key="check_runs",
-                phase_name=f"native_check_suite_runs:{suite_id}",
-                validate_item=_valid_suite_run,
-                execute_fn=execute_fn,
-            )
-            for run in suite_runs:
-                run_id = int(run["id"])
-                existing = runs_by_id.get(run_id)
-                if existing is not None and existing != run:
-                    raise _Unverified("conflicting check run across suites")
-                runs_by_id[run_id] = run
+        opening_runs = _read_all_runs(suites, phase_suffix="")
         closing_suites = self._scan_strict_collection(
             base=f"/repos/{self.repository}/commits/{self.head}/check-suites",
             alt_base=f"/repositories/{self.repository_id}/commits/{self.head}/check-suites",
@@ -408,7 +426,12 @@ class NativeCheck:
         )
         if {int(s["id"]) for s in closing_suites} != {int(s["id"]) for s in suites}:
             raise _Unverified("check suites changed during readback")
-        return tuple(runs_by_id.values())
+        closing_runs = _read_all_runs(closing_suites, phase_suffix=":close")
+        if {rid: _run_fingerprint(r) for rid, r in closing_runs.items()} != {
+            rid: _run_fingerprint(r) for rid, r in opening_runs.items()
+        }:
+            raise _Unverified("check runs changed during readback")
+        return tuple(opening_runs.values())
 
     def persist(
         self,

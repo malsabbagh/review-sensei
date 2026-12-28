@@ -3199,6 +3199,9 @@ class _V6TakeoverBase:
         def _match_non_submission_proof(
             intent: WriteIntentRecord,
         ) -> tuple[NonSubmissionProofRecord | None, int | None]:
+            intent_cid = collected.comment_ids_by_record_id.get(intent.record_id)
+            if intent_cid is None:
+                return None, None
             intent_gen = (
                 intent.generation
                 if intent.generation is not None
@@ -3214,7 +3217,7 @@ class _V6TakeoverBase:
                     and proof.proof_kind in VALID_NON_SUBMISSION_PROOF_KINDS
                 ):
                     pcid = collected.comment_ids_by_record_id.get(proof.record_id)
-                    if pcid is not None:
+                    if pcid is not None and pcid > intent_cid:
                         return proof, pcid
             return None, None
 
@@ -3254,9 +3257,6 @@ class _V6TakeoverBase:
             and recovered_inventory_hold is None
         ):
             check_intent = target_intents[0]
-            check_intent_cid = collected.comment_ids_by_record_id.get(
-                check_intent.record_id
-            )
             has_receipt = any(
                 r.operation_id == check_intent.operation_id for r in receipts
             )
@@ -3265,10 +3265,8 @@ class _V6TakeoverBase:
             )
             if (
                 not has_receipt
-                and check_intent_cid is not None
                 and matched_check_proof is not None
                 and matched_check_proof_cid is not None
-                and matched_check_proof_cid > check_intent_cid
                 and matched_check_proof.proof_kind == "pre_dispatch_terminal_abort"
             ):
                 from ..v6_native_check import NativeCheck
