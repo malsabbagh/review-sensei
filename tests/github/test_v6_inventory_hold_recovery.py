@@ -1180,7 +1180,10 @@ def test_later_review_succeeds_after_recovery_and_post_recovery_interactions(hos
     assert h.store.state == "IDLE" and result["lease_released"]
 
 
-def test_preplan_hold_recovers_after_same_head_command_check_write(hosted):
+@pytest.mark.parametrize("same_effect_id", [True, False])
+def test_preplan_hold_recovers_after_same_head_command_check_write(
+    hosted, same_effect_id
+):
     h = hosted
     assert _run(h, "a" * 40, blocking=True)[0] == 0
     gen = h.store.generation + 1
@@ -1228,7 +1231,7 @@ def test_preplan_hold_recovers_after_same_head_command_check_write(hosted):
         record_id=f"receipt:{check_op}:{epoch}",
         operation_id=check_op,
         payload_sha256=hold_digest,
-        github_effect_id=88002,
+        github_effect_id=88002 if same_effect_id else 88001,
         writer_epoch=epoch,
         completed_at="2025-11-29T01:33:20Z",
     )
@@ -1304,6 +1307,9 @@ def test_preplan_hold_recovers_after_same_head_command_check_write(hosted):
     assert cmd_chk_intent_row["id"] < cmd_chk_receipt_row["id"] < hold_intent_row["id"]
     assert hold_intent_row["id"] < hold_receipt_row["id"]
 
+    if not same_effect_id:
+        _assert_blocked(h)
+        return
     rc, result, prepared, calls = _run(h, NEW)
     assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
     assert result["generation"] == 4
@@ -1318,6 +1324,7 @@ def test_preplan_hold_recovers_after_same_head_command_check_write(hosted):
         "unknown_reply_calls",
         "wrapper_review_body",
         "wrapper_review_orphan",
+        "missing_reply_and_wrapper",
         "wrapper_review_extra_comment",
         "stray_review_comment",
         "unverified_command_reply_wrapper",
@@ -1335,7 +1342,9 @@ def test_preplan_hold_rejects_invalid_command_or_inline_reply_history(hosted, ca
         provider_calls=0 if case == "unknown_reply_calls" else 1,
         include_state=case != "missing_command_state",
         include_receipt=case != "missing_reply_receipt",
-        include_inline_comment=case != "wrapper_review_orphan",
+        include_wrapper_review=case != "missing_reply_and_wrapper",
+        include_inline_comment=case
+        not in {"wrapper_review_orphan", "missing_reply_and_wrapper"},
     )
     bot_user = dict(_records(h, OwnerMarkerRecord)[0][0]["user"])
     app_id = _records(h, OwnerMarkerRecord)[0][0]["performed_via_github_app"]["id"]

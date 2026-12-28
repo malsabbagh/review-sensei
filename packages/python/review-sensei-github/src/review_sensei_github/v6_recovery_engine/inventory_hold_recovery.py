@@ -62,7 +62,7 @@ class _VerifiedHistory:
     inline_reply_intents_by_effect_id: dict[int, WriteIntentRecord]
     prior_mention_ops: frozenset[str]
     prior_interaction_check_keys: frozenset[tuple[int, int, str]]
-    prior_interaction_check_receipt_keys: frozenset[tuple[int, str]]
+    prior_interaction_check_receipt_effects: Mapping[tuple[int, str], int]
 
 
 def _verify_interaction_check_write(
@@ -73,12 +73,12 @@ def _verify_interaction_check_write(
     owner_cid: int,
     check_op: str,
     extra_intents: Sequence[WriteIntentRecord],
-) -> bool:
+) -> tuple[bool, int | None]:
     """Verify at most one receipted ``check_run`` write on an interaction generation."""
     if not extra_intents:
-        return True
+        return True, None
     if len(extra_intents) != 1:
-        return False
+        return False, None
     chk = extra_intents[0]
     expected_path = f"/repos/{request.owner}/{request.repo}/check-runs"
     if (
@@ -90,14 +90,14 @@ def _verify_interaction_check_write(
         or chk.record_id != f"intent:{check_op}:{owner.lease_epoch}"
         or chk.target_location != expected_path
     ):
-        return False
+        return False, None
     chk_receipts = [
         r
         for r in ledger.receipts
         if r.operation_id == check_op and r.writer_epoch == owner.lease_epoch
     ]
     if len(chk_receipts) != 1:
-        return False
+        return False, None
     chk_receipt = chk_receipts[0]
     if (
         chk_receipt.payload_sha256 != chk.payload_sha256
@@ -105,14 +105,16 @@ def _verify_interaction_check_write(
         or type(chk_receipt.github_effect_id) is not int
         or chk_receipt.github_effect_id <= 0
     ):
-        return False
+        return False, None
     chk_intent_cid = _comment_id(ledger, request, chk)
     chk_receipt_cid = _comment_id(ledger, request, chk_receipt)
-    return (
-        chk_intent_cid is not None
-        and chk_receipt_cid is not None
-        and 0 < owner_cid < chk_intent_cid < chk_receipt_cid
-    )
+    if (
+        chk_intent_cid is None
+        or chk_receipt_cid is None
+        or not 0 < owner_cid < chk_intent_cid < chk_receipt_cid
+    ):
+        return False, None
+    return True, chk_receipt.github_effect_id
 
 
 def _is_interaction_op(operation_id: str, *, prefix: str) -> bool:
@@ -350,7 +352,7 @@ def _published_history(
         ):
             return None
     prior_interaction_check_keys: set[tuple[int, int, str]] = set()
-    prior_interaction_check_receipt_keys: set[tuple[int, str]] = set()
+    prior_interaction_check_receipt_effects: dict[tuple[int, str], int] = {}
     for op, owner in command_owners.items():
         if not ledger._has_no_operation_analysis_writes(
             op, owner.generation, allow_check_run_intents=True
@@ -377,20 +379,23 @@ def _published_history(
             or i.writer_epoch == owner.lease_epoch
             or i.operation_id == op
         ]
-        if not _verify_interaction_check_write(
+        chk_ok, chk_effect_id = _verify_interaction_check_write(
             ledger,
             request=request,
             owner=owner,
             owner_cid=owner_cid,
             check_op=check_op,
             extra_intents=op_intents,
-        ):
+        )
+        if not chk_ok:
             return None
-        if op_intents and owner.generation < hold.generation:
+        if chk_effect_id is not None and owner.generation < hold.generation:
             prior_interaction_check_keys.add(
                 (owner.generation, owner.lease_epoch, check_op)
             )
-            prior_interaction_check_receipt_keys.add((owner.lease_epoch, check_op))
+            prior_interaction_check_receipt_effects[(owner.lease_epoch, check_op)] = (
+                chk_effect_id
+            )
     prior_mention_ops: set[str] = set()
     inline_reply_intents_by_effect_id: dict[int, WriteIntentRecord] = {}
     for op, owner in mention_owners.items():
@@ -481,14 +486,15 @@ def _published_history(
             or not 0 < owner_cid < result_cid < intent_cid < receipt_cid
         ):
             return None
-        if not _verify_interaction_check_write(
+        chk_ok, chk_effect_id = _verify_interaction_check_write(
             ledger,
             request=request,
             owner=owner,
             owner_cid=owner_cid,
             check_op=check_op,
             extra_intents=extra_intents,
-        ):
+        )
+        if not chk_ok:
             return None
         states = [s for s in ledger.maintainer_states if s.operation_id == op]
         if len(states) > 1:
@@ -509,11 +515,13 @@ def _published_history(
                 inline_reply_intents_by_effect_id[receipt.github_effect_id] = (
                     primary_intent
                 )
-            if extra_intents:
+            if chk_effect_id is not None:
                 prior_interaction_check_keys.add(
                     (owner.generation, owner.lease_epoch, check_op)
                 )
-                prior_interaction_check_receipt_keys.add((owner.lease_epoch, check_op))
+                prior_interaction_check_receipt_effects[
+                    (owner.lease_epoch, check_op)
+                ] = chk_effect_id
     if (
         any(x.operation_id not in review_owners for x in ledger.batch_dispatches)
         or any(x.operation_id not in review_owners for x in ledger.batch_attempts)
@@ -538,9 +546,7 @@ def _published_history(
         inline_reply_intents_by_effect_id=inline_reply_intents_by_effect_id,
         prior_mention_ops=frozenset(prior_mention_ops),
         prior_interaction_check_keys=frozenset(prior_interaction_check_keys),
-        prior_interaction_check_receipt_keys=frozenset(
-            prior_interaction_check_receipt_keys
-        ),
+        prior_interaction_check_receipt_effects=prior_interaction_check_receipt_effects,
     )
 
 
@@ -788,12 +794,21 @@ def prove_inventory_hold(
         or (
             r.operation_id == check.op
             and (r.writer_epoch, r.operation_id)
-            not in history.prior_interaction_check_receipt_keys
+            not in history.prior_interaction_check_receipt_effects
         )
     ]
     if len(intents) != 1 or len(receipts) != 1:
         return None
     intent, receipt = intents[0], receipts[0]
+    if any(
+        effect_id != receipt.github_effect_id
+        for (
+            _epoch,
+            op_id,
+        ), effect_id in history.prior_interaction_check_receipt_effects.items()
+        if op_id == check.op
+    ):
+        return None
     if (
         intent.effect_kind != "check_run"
         or intent.target_location != check.path
@@ -863,6 +878,7 @@ def prove_inventory_hold(
         return None
     verified_reply_review_ids: set[int] = set()
     unaccounted_review_ids: set[int] = set()
+    seen_inline_reply_effect_ids: set[int] = set()
     for item in review_comments:
         payload = item.payload
         rc_review_id = payload.get("pull_request_review_id")
@@ -881,6 +897,8 @@ def prove_inventory_hold(
                 payload, intent_for_reply
             ):
                 verified_reply = True
+                if type(rc_id) is int:
+                    seen_inline_reply_effect_ids.add(rc_id)
         if verified_reply:
             if type(rc_review_id) is int and rc_review_id > 0:
                 verified_reply_review_ids.add(rc_review_id)
@@ -889,6 +907,8 @@ def prove_inventory_hold(
                 unaccounted_review_ids.add(rc_review_id)
             if is_app_comment and payload.get("commit_id") == head:
                 return None
+    if seen_inline_reply_effect_ids != set(history.inline_reply_intents_by_effect_id):
+        return None
     allowed_wrapper_review_ids = verified_reply_review_ids - unaccounted_review_ids
     if any(
         item.payload.get("commit_id") == head
