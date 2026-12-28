@@ -21,7 +21,7 @@ from urllib.error import HTTPError
 from urllib.response import addinfourl
 
 from review_sensei_github import v6_pilot_runner
-from review_sensei_github.v6_provider_usage import USAGE_PREFIX
+from review_sensei_github.v6_provider_usage import USAGE_APPEND_PREFIX, USAGE_PREFIX
 from review_sensei_github.v6_recovery_ledger import (
     BatchDispatchRecord,
     BatchOutputRecord,
@@ -1316,9 +1316,9 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
             )
 
     def test_usage_overflow_follows_publication_and_replays_without_new_spend(self):
-        for retained in (True, False):
+        for mode in ("retained", "refused", "lost_response", "lost_intent_response"):
             with (
-                self.subTest(retained=retained),
+                self.subTest(mode=mode),
                 self.matrix_fixture() as (h, requests),
             ):
                 original = h.pr.handle_app
@@ -1326,9 +1326,25 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
 
                 def handle_app(call):
                     body = str((call.get("body") or {}).get("body", ""))
+                    if call["method"] == "POST" and body.startswith(
+                        USAGE_APPEND_PREFIX
+                    ):
+                        if mode == "lost_intent_response":
+                            original(call)
+                            raise TimeoutError("fixture lost intent response")
                     if call["method"] == "POST" and body.startswith(USAGE_PREFIX):
                         state_on_usage_write.append([r["state"] for r in h.pr.reviews])
-                        if not retained:
+                        self.assertEqual(
+                            sum(
+                                c["body"].startswith(USAGE_APPEND_PREFIX)
+                                for c in h.pr.comments
+                            ),
+                            1,
+                        )
+                        if mode == "lost_response":
+                            original(call)
+                            raise TimeoutError("fixture lost usage response")
+                        if mode == "refused":
                             return (
                                 403,
                                 {},
@@ -1350,6 +1366,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 self.assertEqual(rc, 0, first)
                 self.assertEqual(state_on_usage_write, [["COMMENTED", "APPROVED"]])
                 self.assertEqual(len(requests), 1)
+                retained = mode != "refused"
                 first_usage = first["provider_usage"]
                 self.assertIs(first_usage["dispatch_inventory_complete"], retained)
                 self.assertEqual(first_usage["dispatched_attempts"], int(retained))

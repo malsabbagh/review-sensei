@@ -45,7 +45,13 @@ from ..v6_pagination import (
     StabilityVerifiedPaginator,
 )
 from ..v6_provider_pricing import ProviderRateTable
-from ..v6_provider_usage import USAGE_PREFIX, UsageJournal, UsageSubject, usage_journal
+from ..v6_provider_usage import (
+    USAGE_APPEND_PREFIX,
+    USAGE_PREFIX,
+    UsageJournal,
+    UsageSubject,
+    usage_journal,
+)
 from ..v6_reassessment_parts import (
     JOINT_DISPATCH_UNCONFIRMED,
     PART_DISPATCH_UNCONFIRMED,
@@ -995,7 +1001,9 @@ class _V6TakeoverBase:
                 continue
             body = payload.get("body")
             if not isinstance(body, str) or (
-                "<!-- reviewsensei:v6:" not in body and USAGE_PREFIX not in body
+                "<!-- reviewsensei:v6:" not in body
+                and USAGE_PREFIX not in body
+                and USAGE_APPEND_PREFIX not in body
             ):
                 continue
             raw_cid = payload.get("id", item.record_id)
@@ -1024,7 +1032,7 @@ class _V6TakeoverBase:
                     # Preserve spoofed owner comments so validate_owner_lineage fails closed.
                     app_marker_comments.append(item)
                 continue
-            if USAGE_PREFIX in body:
+            if USAGE_PREFIX in body or USAGE_APPEND_PREFIX in body:
                 usage_comment_bodies.append(body)
             if "<!-- reviewsensei:v6:" not in body:
                 continue

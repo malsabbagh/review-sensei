@@ -20,7 +20,9 @@ allocated under the existing dispatch lock. Attach it to the App-authored
 batch attempt or output, deferred packet outcome, mention part or result that
 records the work. A replay reads the existing observation. A rescan uses its
 own operation identity. The dispatch state distinguishes a local preflight
-refusal, an attempted send with an unknown outcome, and a received response.
+refusal, an unobserved dispatch, a witnessed send with an unknown outcome, and
+a received response. An unobserved dispatch leaves the physical inventory
+incomplete. A received response can still carry usage when its send time is unknown.
 An adapter can report bounded usage from a response whose review output is
 later rejected. A cache hit uses an existing result and creates no observation.
 
@@ -30,8 +32,10 @@ and full head SHA. The source record supplies the operation and batch attempt,
 deferred packet, or mention identity. Part indexes, row counts and digests
 support lossless partitioning and exact duplicate readback. Oversized
 annotations and annotations for whole-body-verified result roots use
-ancillary App comments after normal delivery writes. The summary can
-retain verified portions of a missing manifest. Its complete
+ancillary App comments after normal delivery writes. A reporting-only intent
+commits to the exact source and part. An authenticated readback can settle an
+append after a lost response. An unsettled append leaves the inventory incomplete.
+The summary can retain verified portions of a missing manifest. Its complete
 totals require the whole inventory. Canonical V6 records and resource
 accounting still govern recovery, allowance and approval.
 

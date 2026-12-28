@@ -72,6 +72,7 @@ def assert_packed_head(
     case.assertEqual([e["id"] for e in posted], [c["id"] for c in fresh])
     records = []
     detached_usage = []
+    usage_intents = []
     for e, c in zip(posted, fresh, strict=True):
         case.assertEqual(
             (e["method"], e["status"], e["path"]),
@@ -87,6 +88,9 @@ def assert_packed_head(
             "wrong App or bot on a new comment",
         )
         body = c["body"]
+        if body.startswith("<!-- reviewsensei:usage-append:v1 "):
+            usage_intents.append((e, body))
+            continue
         usage_prefix = "<!-- reviewsensei:usage:v1 sha256="
         if body.startswith(usage_prefix):
             digest, separator, payload = body.removeprefix(usage_prefix).partition(
@@ -133,17 +137,26 @@ def assert_packed_head(
     saved, intent, receipt, check, checked = records[saved_at : saved_at + 5]
     if result["outcome"].get("provider_usage") is not None:
         case.assertEqual(len(detached_usage), int(bool(dispositions)))
+        case.assertEqual(len(usage_intents), len(detached_usage))
         if dispositions:
             [(event, doc)] = detached_usage
+            [(intent_event, intent_body)] = usage_intents
             case.assertEqual(doc["source"], canonical_sha256(record_to_dict(saved)))
             case.assertEqual((doc["part"], doc["parts"]), (0, 1))
             case.assertEqual(doc["digest"], canonical_sha256(doc["rows"]))
             case.assertEqual(doc["count"], len(doc["rows"]))
             case.assertIn("carried-verification", {row["stage"] for row in doc["rows"]})
             case.assertEqual(fresh[saved_at]["body"], format_v6_record_comment(saved))
+            case.assertEqual(posted[-2], intent_event)
             case.assertEqual(posted[-1], event)
+            case.assertEqual(
+                intent_body,
+                f"<!-- reviewsensei:usage-append:v1 repo={REPO_ID} pr={PR_NUMBER} head={head} "
+                f"source={doc['source']} part=0/1 sha256={canonical_sha256(fresh[-1]['body'])} -->",
+            )
     else:
         case.assertEqual(detached_usage, [])
+        case.assertEqual(usage_intents, [])
     operation = f"v6:{REPO_ID}:{PR_NUMBER}:{head[:12]}:pr_review_publish"
     effect_prefix = f"v6:{REPO_ID}:{PR_NUMBER}:{head}"
     ops = [operation] * (saved_at + 3) + [f"{effect_prefix}:check"] * 2

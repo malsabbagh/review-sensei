@@ -21,7 +21,9 @@ from .models import (
 )
 
 RetryKind = Literal["initial", "structural", "transport"]
-DispatchState = Literal["not_dispatched", "outcome_unknown", "response_received"]
+DispatchState = Literal[
+    "not_dispatched", "dispatch_unobserved", "outcome_unknown", "response_received"
+]
 TOKEN_FIELDS = (
     "prompt_tokens",
     "completion_tokens",
@@ -307,12 +309,27 @@ def mark_opaque_provider_call() -> None:
         mark_provider_sent()
 
 
+def mark_opaque_decision_dispatch(*, preflight_refused: bool = False) -> None:
+    route = _route.get()
+    if route is not None and route.attempt is not None and not route.observes_transport:
+        with route.capture._lock:
+            before: DispatchState
+            after: DispatchState
+            before, after = (
+                ("dispatch_unobserved", "not_dispatched")
+                if preflight_refused
+                else ("not_dispatched", "dispatch_unobserved")
+            )
+            if route.attempt.state == before:
+                route.attempt.state = after
+
+
 def mark_provider_sent() -> None:
     route = _route.get()
     if route is not None and route.attempt is not None:
         with route.capture._lock:
             attempt = route.attempt
-            if attempt.state == "not_dispatched":
+            if attempt.state in ("not_dispatched", "dispatch_unobserved"):
                 attempt.state = "outcome_unknown"
                 attempt.dispatched_at_ms = int(route.capture.clock() * 1000)
 
@@ -328,10 +345,11 @@ def report_provider_usage(
     if route is None or route.attempt is None:
         return
     attempt = route.attempt
-    mark_provider_sent()
     with route.capture._lock:
         if attempt.state == "response_received":
             return
+        if attempt.state == "not_dispatched":
+            attempt.dispatched_at_ms = int(route.capture.clock() * 1000)
         attempt.state = "response_received"
         attempt.observed_model = usage_identifier(model)
         attempt.observed_provider = usage_identifier(provider, 128)

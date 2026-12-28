@@ -875,6 +875,9 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
             )
 
         def flush() -> Mapping[str, Any]:
+            if snapshots:
+                for body in snapshots[0].usage_comment_bodies:
+                    journal.read_body(body)
             self._flush_usage_overflow(request, guard, journal)
             return summary()
 
@@ -890,7 +893,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
         guard: NoProgressGuard,
         journal: UsageJournal,
     ) -> None:
-        """Post bounded ancillary parts after normal recovery writes have settled."""
+        """Settle optional usage appends without changing publication recovery."""
         path = f"/repos/{request.owner}/{request.repo}/issues/{request.pull_request}/comments"
         endpoint = "write_intent_comment"
         fence = self._make_write_pre_attempt_hook(
@@ -900,10 +903,25 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
             endpoint_id=endpoint,
             target_path=path,
         )
-        for line in dict.fromkeys(journal.overflow):
+
+        def owns_body(data: object, body: str) -> bool:
+            return (
+                isinstance(data, Mapping)
+                and type(data.get("id")) is int
+                and data["id"] > 0
+                and data.get("body") == body
+                and verify_app_authored_record(
+                    data,
+                    expected_app_id=request.expected_app_id,
+                    expected_bot_login=request.expected_bot_login,
+                    expected_bot_user_id=request.expected_bot_user_id,
+                )
+            )
+
+        def append(body: str) -> bool:
+            fence()
+            self.mutation_bound.consume(endpoint, "provider_usage")
             try:
-                fence()
-                self.mutation_bound.consume(endpoint, "provider_usage")
                 response = self.client.execute(
                     endpoint,
                     method="POST",
@@ -912,27 +930,44 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                     visibility=request.visibility,
                     granted_scopes=request.granted_scopes,
                     credential_kind=CredentialKind.APP_BROKER,
-                    body={"body": line},
+                    body={"body": body},
                     now_epoch=self.now_fn(),
                 )
+            except (TimeoutError, ConnectionError, GitHubHTTPTransientError):
+                pass
+            else:
+                if response.status == 201 and owns_body(response.body, body):
+                    return True
+                if 400 <= response.status < 500:
+                    return False
+            # A lost response may follow a successful append. Only a matching
+            # App-authored comment settles it. Never POST again on this path.
+            scan = self.paginator.scan_rest(
+                endpoint_id="pr_issue_comments",
+                path=f"{path}?per_page=100",
+                event=request.event,
+                visibility=request.visibility,
+                granted_scopes=request.granted_scopes,
+                progress_guard=guard,
+                phase_name="rescan_usage_append",
+                now_epoch=self.now_fn(),
+            )
+            return any(owns_body(item.payload, body) for item in scan.records)
+
+        for line in dict.fromkeys(journal.overflow):
+            if line in journal.lines:
+                continue
+            intent = journal.subject.append_intent(line)
+            if intent is None:
+                continue
+            try:
+                if intent in journal.lines or not append(intent):
+                    return
+                journal.read_body(intent)
+                if not append(line):
+                    return
             except Exception:
-                # The canonical result has settled. A reporting write failure
-                # leaves the manifest incomplete and cannot pause recovery.
-                return
-            data = response.body
-            if (
-                response.status != 201
-                or not isinstance(data, Mapping)
-                or type(data.get("id")) is not int
-                or data["id"] < 1
-                or data.get("body") != line
-                or not verify_app_authored_record(
-                    data,
-                    expected_app_id=request.expected_app_id,
-                    expected_bot_login=request.expected_bot_login,
-                    expected_bot_user_id=request.expected_bot_user_id,
-                )
-            ):
+                # An unsettled reporting append leaves its source incomplete.
                 return
             journal.read_body(line)
 

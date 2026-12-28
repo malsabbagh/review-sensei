@@ -32,6 +32,10 @@ from review_sensei.request_packing import (
     dispatch_primary,
     verify_primary,
 )
+from review_sensei.review_decision_contract import (
+    ReviewDecisionAnswer,
+    ReviewDecisionResponse,
+)
 from tests.core.test_review_decision_adapters import (
     Wire,
     request_for,
@@ -103,6 +107,52 @@ def test_verification_that_refuses_after_reservation_is_not_a_send(monkeypatch):
         "not_dispatched",
         None,
     )
+
+
+@pytest.mark.parametrize(
+    ("failure", "state"),
+    [
+        (RequestHeld("request_encoding_unavailable"), "not_dispatched"),
+        (ProviderError("offline transport"), "dispatch_unobserved"),
+        (None, "response_received"),
+    ],
+)
+def test_opaque_decision_requires_evidence_to_establish_dispatch(failure, state):
+    config = settings()
+
+    class OpaqueDecision:
+        name = config.provider
+        model = config.model
+
+        def serialize_request(self, request):
+            return request.state
+
+        def evaluate(self, request, execution):
+            def send(_timeout, _limit):
+                if failure is not None:
+                    raise failure
+                return "fixture response"
+
+            execution.execute(request.state, send)
+            return ReviewDecisionResponse(
+                request.digest(),
+                self.name,
+                self.model,
+                self.model,
+                (ReviewDecisionAnswer("concern", "uncertain"),),
+                input_tokens=1,
+            )
+
+    work = DecisionExecution(tracker(), config, 8)
+    with capture_provider_usage() as scope:
+        if failure is None:
+            dispatch_decision(OpaqueDecision(), request_for(config), work)
+        else:
+            with pytest.raises(ProviderError):
+                dispatch_decision(OpaqueDecision(), request_for(config), work)
+    assert work.calls == 1
+    (row,) = scope.snapshot()
+    assert (row.state, row.dispatched_at_ms) == (state, None)
 
 
 def test_openrouter_reported_charge_survives_rejected_output():

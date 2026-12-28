@@ -430,7 +430,17 @@ def test_partitioned_batch_output_must_be_complete_and_authenticated(scenario): 
 
 
 @pytest.mark.parametrize(
-    "case", ["complete", "same-run", "missing-part", "wrong-receipt"]
+    "case",
+    [
+        "complete",
+        "same-run",
+        "missing-part",
+        "wrong-receipt",
+        "wrong-batch",
+        "different-packet",
+        "adopted-origin",
+        "unrelated-operation",
+    ],
 )
 def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  # noqa: F811
     s = _source(scenario, packed=True)
@@ -442,43 +452,69 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
     )
     packed, parts = _partition_batch_output(s, output)
     op = output.operation_id
+    plans = (s.plan,)
+    if case in ("adopted-origin", "unrelated-operation"):
+        op = op.removesuffix(":7001") + ":7002"
+        plans = (*plans, replace(s.plan, operation_id=op, record_id=f"batch-plan:{op}"))
     prefix = deferred_decision_prefix(op)
     subject = UsageSubject(s.request.repository_id, s.request.pull_request, HEAD_A)
     journal = UsageJournal(subject, op)
+    batch = s.records[2].batch_id if case == "wrong-batch" else packed.batch_id
     request_key = {
-        "originating_batch_id": packed.batch_id,
+        "originating_batch_id": batch,
         "request_seq": 1,
         "request_digest": "e" * 64,
+        "request_kind": "decision",
     }
     receipt = {} if case == "wrong-receipt" else dict(output.decision_pass)
+    origin = {
+        "originating_batch_id": batch,
+        "originating_output_record_id": packed.record_id,
+        "originating_output_sha256": canonical_sha256(
+            {"output_record": record_to_dict(packed), "decision_pass": receipt}
+        ),
+    }
+    windows = ()
+    if case == "adopted-origin":
+        windows = (
+            ReassessmentPartRecord(
+                record_id=f"{prefix}window:{batch}",
+                operation_id=op,
+                pr_head_sha=HEAD_A,
+                binding="d" * 64,
+                part_payload={**origin, "kind": "window"},
+            ),
+        )
     intent = ReassessmentPartRecord(
-        record_id=f"{prefix}intent:{packed.batch_id}:001:eeeeeeeeeeee",
+        record_id=f"{prefix}intent:{batch}:001:eeeeeeeeeeee",
         operation_id=op,
         pr_head_sha=HEAD_A,
         binding="f" * 64,
         part_payload={
             **request_key,
+            **origin,
             "kind": "intent",
-            "originating_output_record_id": packed.record_id,
-            "originating_output_sha256": canonical_sha256(
-                {"output_record": record_to_dict(packed), "decision_pass": receipt}
-            ),
         },
     )
     outcome = ReassessmentPartRecord(
-        record_id=f"{prefix}outcome:{packed.batch_id}:001:eeeeeeeeeeee",
+        record_id=f"{prefix}outcome:{batch}:001:eeeeeeeeeeee",
         operation_id=op,
         pr_head_sha=HEAD_A,
         binding=intent.binding,
         part_payload={
             **request_key,
+            **(
+                {"request_digest": "e" * 12 + "d" * 52}
+                if case == "different-packet"
+                else {}
+            ),
             "kind": "outcome",
             "intent_record_id": intent.record_id,
             "actual_charge": {"calls": 1},
         },
     )
     pr = _SimulatedPRSurface(head_sha=HEAD_A)
-    for record in (s.plan, dispatch, *parts, packed, intent, outcome):
+    for record in (*plans, dispatch, *parts, packed, *windows, intent, outcome):
         body = format_v6_record_marker(record)
         if record in (packed, outcome):
             row = ProviderUsageObservation(
@@ -511,7 +547,7 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         repository=f"{s.request.owner}/{s.request.repo}",
         expected_app_id=s.request.expected_app_id,
     )
-    complete = case in ("complete", "same-run")
+    complete = case in ("complete", "same-run", "adopted-origin")
     assert result["dispatch_inventory_complete"] is complete
     assert result["dispatched_attempts"] == (2 if complete else 1)
     assert result["tokens"]["prompt_tokens"]["known_subtotal"] == (

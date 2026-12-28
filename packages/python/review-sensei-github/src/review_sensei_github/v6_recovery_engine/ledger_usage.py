@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
+from review_sensei.decision_provider import sha256
 from review_sensei.errors import ReviewInputError
 from review_sensei.review_decision_receipt import canonical_decision_receipt
 
@@ -33,7 +34,11 @@ from ..v6_recovery_ledger import (
     UnresolvedResultRecord,
 )
 from .batch_planning import _read_partitioned_batch_output_for_plan
-from .ledger_window import _CollectedLedger, _summarize_operation_provider_calls
+from .ledger_window import (
+    _CollectedLedger,
+    _plan_content_sha256,
+    _summarize_operation_provider_calls,
+)
 from .models import _MENTION_EFFECT
 
 _RECORD_FIELDS = {
@@ -49,6 +54,32 @@ _RECORD_FIELDS = {
     ResultManifestRecord: "result_manifests",
     DurableHoldRecord: "holds",
 }
+
+
+def _packet_key(record: ReassessmentPartRecord) -> tuple[str, int, str, str] | None:
+    payload = record.part_payload
+    batch = payload.get("originating_batch_id")
+    sequence = payload.get("request_seq")
+    request = payload.get("request_digest")
+    request_kind = payload.get("request_kind")
+    kind = payload.get("kind")
+    if (
+        not isinstance(batch, str)
+        or not batch
+        or type(sequence) is not int
+        or sequence < 0
+        or not isinstance(request, str)
+        or not sha256(request)
+        or request_kind not in ("decision", "verification")
+        or kind not in ("intent", "outcome")
+        or record.record_id
+        != (
+            f"{deferred_decision_prefix(record.operation_id)}{kind}:"
+            f"{batch}:{sequence:03d}:{request[:12]}"
+        )
+    ):
+        return None
+    return batch, sequence, request, request_kind
 
 
 def recovery_usage_summary(
@@ -263,6 +294,35 @@ def _read_usage_summary(
         return partitioned_origins[output.record_id]
 
     parts = unique_records("assessment_parts")
+    output_batches = {
+        (out.operation_id, out.batch_id) for out in canonical_outputs.values()
+    }
+
+    def eligible_origin(
+        operation_id: str, output: BatchOutputRecord, commitment: str
+    ) -> bool:
+        if operation_id == output.operation_id:
+            return True
+        # Adoption requires a separate durable window for this same output and
+        # an identical plan. A different operation's batch is not a fallback.
+        window = parts.get(
+            f"{deferred_decision_prefix(operation_id)}window:{output.batch_id}"
+        )
+        operation_plan = verified_plans.get(operation_id)
+        return bool(
+            window is not None
+            and window.operation_id == operation_id
+            and window.part_payload.get("kind") == "window"
+            and window.part_payload.get("originating_batch_id") == output.batch_id
+            and window.part_payload.get("originating_output_record_id")
+            == output.record_id
+            and window.part_payload.get("originating_output_sha256") == commitment
+            and (operation_id, output.batch_id) not in output_batches
+            and operation_plan is not None
+            and _plan_content_sha256(operation_plan[0])
+            == _plan_content_sha256(verified_plans[output.operation_id][0])
+        )
+
     for record in parts.values():
         payload = record.part_payload
         op = record.operation_id
@@ -287,14 +347,21 @@ def _read_usage_summary(
             charge = payload.get("actual_charge")
             calls = charge.get("calls") if isinstance(charge, Mapping) else None
             origin_sha = intent.part_payload.get("originating_output_sha256")
+            packet = _packet_key(intent)
             if (
                 intent.part_payload.get("kind") != "intent"
+                or packet is None
+                or packet != _packet_key(record)
+                or intent.part_payload.get("candidate_ids")
+                != payload.get("candidate_ids")
                 or origin is None
+                or origin.batch_id != packet[0]
                 or source_digest(origin) not in sources
                 or not isinstance(origin_sha, str)
                 or type(calls) is not int
                 or calls < 0
                 or origin_sha != verify_origin(origin)
+                or not eligible_origin(op, origin, origin_sha)
             ):
                 conflicted.add(op)
                 continue

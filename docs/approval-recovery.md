@@ -1426,6 +1426,8 @@ an individual review or rescan. The annotation source digest and ordinal
 identify a dispatch, including a retry or a shared Decision packet.
 
 `dispatch_inventory_complete` describes the physical attempt inventory.
+`unobserved_dispatch_attempts` counts admitted attempts whose opaque adapter
+provided no send or response evidence. They leave the inventory incomplete.
 `unknown_response_attempts` includes sends that can have incurred a charge
 even though the runner lacks a usable response. Each token counter includes a
 known subtotal, the number of measured attempts, and a complete total when

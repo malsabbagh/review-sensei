@@ -16,10 +16,15 @@ from review_sensei.errors import ProviderError, ReviewInputError
 from review_sensei.hosted import plan_hosted_execution
 from review_sensei.models import ProviderRequest
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+from review_sensei.provider_usage import capture_provider_usage
 from review_sensei.providers.decision import default_decision_registry
 from review_sensei.providers.gemini import GEMINI_BASE_URL, GeminiProvider
 from review_sensei.providers.registry import ProviderSettings, default_registry
-from review_sensei.request_packing import RequestHeld, dispatch_primary
+from review_sensei.request_packing import (
+    RequestHeld,
+    dispatch_decision,
+    dispatch_primary,
+)
 from review_sensei.review_decision_contract import (
     ReviewDecisionQuestion,
     ReviewDecisionRequest,
@@ -70,6 +75,25 @@ class GeminiAdapterTests(unittest.TestCase):
             settings or self.settings,
             8,
         )
+
+    def test_decision_usage_distinguishes_reported_total_from_absence(self):
+        for total in (None, 0):
+            usage = {"total_input_tokens": 0, "total_output_tokens": 0}
+            if total is not None:
+                usage["total_tokens"] = total
+            with (
+                self.subTest(total=total),
+                capture_provider_usage() as scope,
+                patch(
+                    "review_sensei.providers.gemini.GeminiAPI.post",
+                    return_value=json.dumps(
+                        {"answers": {"prior_1": self.choice}, "usage": usage}
+                    ),
+                ),
+            ):
+                dispatch_decision(self.adapter, self.request, self.work())
+                (row,) = scope.snapshot()
+                self.assertEqual(row.token_counts()["total_tokens"], total)
 
     def test_primary_and_decision_post_the_admitted_wire_on_their_bound_routes(self):
         posts = []

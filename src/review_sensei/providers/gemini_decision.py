@@ -87,6 +87,7 @@ class GeminiDecisionProvider:
                 tokens=normalize_usage(
                     prompt=fields.get("total_input_tokens"),
                     output=fields.get("total_output_tokens"),
+                    total=fields.get("total_tokens"),
                     reasoning_in_completion=True,
                 ),
             )

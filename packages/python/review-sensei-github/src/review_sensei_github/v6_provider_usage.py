@@ -35,12 +35,23 @@ from .v6_recovery_ledger import (
 )
 
 USAGE_PREFIX = "<!-- reviewsensei:usage:v1 "
+USAGE_APPEND_PREFIX = "<!-- reviewsensei:usage-append:v1 "
 SUMMARY_SCHEMA = "reviewsensei:usage-summary:v1"
 _MARKER = re.compile(
     re.escape(USAGE_PREFIX) + r"sha256=([0-9a-f]{64}) payload=(\{.*\}) -->"
 )
 _SHA = re.compile(r"[0-9a-f]{64}")
-_STATES = {"not_dispatched", "outcome_unknown", "response_received"}
+_APPEND_MARKER = re.compile(
+    re.escape(USAGE_APPEND_PREFIX)
+    + r"repo=([0-9]+) pr=([0-9]+) head=([0-9a-f]{40}) "
+    + r"source=([0-9a-f]{64}) part=([0-9]{1,16})/([0-9]{1,16}) sha256=([0-9a-f]{64}) -->"
+)
+_STATES = {
+    "not_dispatched",
+    "dispatch_unobserved",
+    "outcome_unknown",
+    "response_received",
+}
 _STAGES = {
     "primary",
     "decision",
@@ -135,10 +146,13 @@ def _row_from_doc(doc: object) -> ProviderUsageObservation | None:
         or retry not in _RETRIES
         or not isinstance(state, str)
         or state not in _STATES
+        or (state == "outcome_unknown" and timestamp is None)
         or (
             timestamp is not None
-            if state == "not_dispatched"
-            else not _strict_int(timestamp)
+            and (
+                state in ("not_dispatched", "dispatch_unobserved")
+                or not _strict_int(timestamp)
+            )
         )
     ):
         return None
@@ -306,6 +320,29 @@ class UsageSubject:
             tuple(valid),
         )
 
+    def append_intent(self, line: str) -> str | None:
+        part = self.parse(line)
+        if part is None:
+            return None
+        return (
+            f"{USAGE_APPEND_PREFIX}repo={self.repository_id} pr={self.pull_request} "
+            f"head={self.head} source={part.source} part={part.index}/{part.parts} "
+            f"sha256={canonical_sha256(line)} -->"
+        )
+
+    def parse_append_intent(self, line: str) -> tuple[str, int, int, str] | None:
+        matched = _APPEND_MARKER.fullmatch(line)
+        if matched is None or matched.group(1, 2, 3) != (
+            str(self.repository_id),
+            str(self.pull_request),
+            self.head,
+        ):
+            return None
+        source, index, parts, digest = matched.group(4, 5, 6, 7)
+        if not 0 <= int(index) < int(parts) < 2**53:
+            return None
+        return source, int(index), int(parts), digest
+
 
 @dataclass(frozen=True)
 class _Part:
@@ -330,7 +367,9 @@ class UsageJournal:
 
     def read_body(self, body: str) -> None:
         self.lines.update(
-            line for line in iter_v6_ledger_lines(body) if line.startswith(USAGE_PREFIX)
+            line
+            for line in iter_v6_ledger_lines(body)
+            if line.startswith((USAGE_PREFIX, USAGE_APPEND_PREFIX))
         )
 
     def decorate(
@@ -366,14 +405,27 @@ class UsageJournal:
         sources: Mapping[str, UsageSource],
     ) -> tuple[dict[UsageSource, tuple[ProviderUsageObservation, ...]], set[str], bool]:
         by_source: dict[str, set[_Part]] = defaultdict(set)
+        intended: set[tuple[str, int, int, str]] = set()
+        observed: set[tuple[str, int, int, str]] = set()
         for line in self.lines:
             part = self.subject.parse(line)
             if part is not None:
                 by_source[part.source].add(part)
+                observed.add(
+                    (part.source, part.index, part.parts, canonical_sha256(line))
+                )
+            elif (append := self.subject.parse_append_intent(line)) is not None:
+                intended.add(append)
         grouped: dict[UsageSource, tuple[ProviderUsageObservation, ...]] = {}
         incomplete: set[str] = set()
         conflicted: set[UsageSource] = set()
-        orphan = any(source not in sources for source in by_source)
+        pending_sources = {source for source, *_ in intended - observed}
+        orphan = any(
+            source not in sources for source in set(by_source) | pending_sources
+        )
+        incomplete.update(
+            sources[source].operation for source in pending_sources if source in sources
+        )
         for digest, source in sources.items():
             parts = by_source.get(digest)
             if not parts:
@@ -429,6 +481,7 @@ class UsageSource:
 class _Totals:
     accounted: int = 0
     refused: int = 0
+    unobserved: int = 0
     uncertain: int = 0
     unknown_cost: int = 0
     token_subtotal: Counter[str] = field(default_factory=Counter)
@@ -440,6 +493,9 @@ class _Totals:
         self.accounted += 1
         if row.state == "not_dispatched":
             self.refused += 1
+            return
+        if row.state == "dispatch_unobserved":
+            self.unobserved += 1
             return
         self.uncertain += int(row.state == "outcome_unknown")
         for name, count in _rollup_counts(row).items():
@@ -457,7 +513,7 @@ class _Totals:
                 )
 
     def document(self, complete: bool) -> dict[str, Any]:
-        calls = self.accounted - self.refused
+        calls = self.accounted - self.refused - self.unobserved
         tokens = {}
         for key in (*TOKEN_FIELDS, "uncached_prompt_tokens", "inclusive_output_tokens"):
             subtotal = self.token_subtotal[key] if self.token_reports[key] else None
@@ -477,6 +533,7 @@ class _Totals:
             "dispatch_inventory_complete": complete,
             "dispatched_attempts": calls,
             "preflight_refusals": self.refused,
+            "unobserved_dispatch_attempts": self.unobserved,
             "unknown_response_attempts": self.uncertain,
             "tokens": tokens,
             "cost": {
@@ -581,6 +638,7 @@ def summarize_usage(
     complete = {
         op: journal.scanned
         and op not in incomplete
+        and counts.unobserved == 0
         and expected.get(op) == (counts.accounted, False)
         for op, counts in operations.items()
     }

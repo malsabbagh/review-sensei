@@ -241,3 +241,29 @@ def test_conflicting_receipt_or_orphan_cannot_inflate_known_subtotals():
     assert not result["dispatch_inventory_complete"]
     assert result["orphan_usage"]
     assert result["tokens"]["prompt_tokens"]["known_subtotal"] is None
+
+
+def test_unobservable_dispatch_is_preserved_without_inflating_physical_count():
+    subject = UsageSubject(101, 12, HEAD)
+    source = "1" * 64
+    journal = UsageJournal(subject, OP, scanned=True)
+    unobserved = replace(
+        row(1, "decision"),
+        state="dispatch_unobserved",
+        dispatched_at_ms=None,
+        observed_model=None,
+        observed_provider=None,
+    )
+    response = replace(
+        row(2, "decision", tokens=normalize_usage(prompt=7)), dispatched_at_ms=None
+    )
+    (marker,) = subject.parts(source, (unobserved, response))
+    journal.read_body(marker)
+    result = summarize_usage(
+        journal, {source: UsageSource(OP, ("packet", 1), 2)}, {OP: (2, False)}
+    )
+    assert not result["dispatch_inventory_complete"]
+    assert result["unobserved_dispatch_attempts"] == 1
+    assert result["unknown_response_attempts"] == 0
+    assert result["dispatched_attempts"] == 1
+    assert result["tokens"]["prompt_tokens"]["known_subtotal"] == 7
