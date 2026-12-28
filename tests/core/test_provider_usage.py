@@ -8,7 +8,11 @@ from review_sensei.decision_execution import DecisionExecution
 from review_sensei.errors import ProviderError, ReviewInputError
 from review_sensei.models import ProviderRequest
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
-from review_sensei.provider_usage import TOKEN_FIELDS, capture_provider_usage
+from review_sensei.provider_usage import (
+    TOKEN_FIELDS,
+    ProviderCharge,
+    capture_provider_usage,
+)
 from review_sensei.providers.decision import OllamaDecisionProvider
 from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.providers.openrouter import (
@@ -85,6 +89,40 @@ def test_openrouter_reported_charge_survives_rejected_output():
     assert row.tokens.reasoning_in_completion is True
     assert row.charge.amount == Decimal("0.000012345678901234567890")
     assert row.charge.currency == "USD"
+
+
+@pytest.mark.parametrize(
+    ("cost", "charge"),
+    [
+        (b"1e999999999999999999999", None),
+        (
+            b"0.000012345678901234567890",
+            ProviderCharge(Decimal("0.000012345678901234567890"), "USD"),
+        ),
+    ],
+)
+def test_openrouter_keeps_review_when_decimal_metadata_is_out_of_range(cost, charge):
+    raw = b"""{
+        "model":"observed/model", "provider":"Fixture Upstream",
+        "ignored":1e999999999999999999999,
+        "usage":{"prompt_tokens":40,"completion_tokens":10,"cost":COST},
+        "choices":[{"finish_reason":"stop","message":{"content":"review"}}]
+    }""".replace(b"COST", cost)
+    wire = Wire(raw=raw)
+    provider = OpenRouterProvider(
+        model="requested/model",
+        api_key="offline",
+        routing_policy=OpenRouterRoutingPolicy("morph"),
+        _test_opener=lambda request, timeout, context: wire(request, timeout=timeout),
+    )
+    with capture_provider_usage() as scope:
+        result = dispatch_primary(provider, ProviderRequest("synthetic"), tracker())
+    (row,) = scope.snapshot()
+    assert result.text == "review"
+    assert len(wire.requests) == 1
+    assert row.state == "response_received"
+    assert row.token_counts() == dict(zip(TOKEN_FIELDS, (40, 10, None, None, None)))
+    assert row.charge == charge
 
 
 @pytest.mark.parametrize(

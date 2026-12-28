@@ -3,6 +3,7 @@
 from dataclasses import replace
 from decimal import Decimal
 
+import pytest
 from review_sensei_github.v6_provider_pricing import RATE_SCHEMA, ProviderRateTable
 from review_sensei_github.v6_provider_usage import (
     ROWS_PER_PART,
@@ -19,6 +20,7 @@ from review_sensei_github.v6_recovery_ledger import (
     format_v6_record_marker,
 )
 
+from review_sensei.errors import ReviewInputError
 from review_sensei.provider_usage import (
     ProviderCharge,
     ProviderUsageObservation,
@@ -27,6 +29,20 @@ from review_sensei.provider_usage import (
 
 HEAD = "a" * 40
 OP = "v6:101:12:aaaaaaaaaaaa:pr_review_publish"
+
+
+def test_rate_table_rejects_out_of_range_decimal_as_input_error(tmp_path):
+    path = tmp_path / "rates.json"
+    path.write_text(
+        f'''{{"schema":"{RATE_SCHEMA}","version":"test","rates":[{{
+            "provider":"observed","model":"m1","currency":"USD","effective_at_ms":0,
+            "uncached_input_per_million":1e999999999999999999999,
+            "cached_input_per_million":null,"output_per_million":2
+        }}]}}''',
+        encoding="utf-8",
+    )
+    with pytest.raises(ReviewInputError, match="provider rate"):
+        ProviderRateTable.read(path)
 
 
 def rates(*models):

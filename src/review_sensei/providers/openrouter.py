@@ -18,7 +18,7 @@ import stat
 import unicodedata
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -517,7 +517,11 @@ class OpenRouterProvider:
 
         try:
             body_text = body.decode("utf-8", errors="strict")
-            data = json.loads(body_text, parse_float=Decimal)
+            with localcontext() as context:
+                # Unrepresentable JSON numbers become non-finite, so an optional
+                # cost can stay unknown while the rest of the response is usable.
+                context.traps[InvalidOperation] = False
+                data = json.loads(body_text, parse_float=Decimal)
         except UnicodeDecodeError as exc:
             raise ProviderError("OpenRouter response was not valid UTF-8") from exc
         except (TypeError, ValueError) as exc:

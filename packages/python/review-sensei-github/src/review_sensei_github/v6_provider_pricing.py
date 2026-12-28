@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from decimal import Decimal, localcontext
+from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any
 
@@ -143,7 +143,7 @@ class ProviderRateTable:
                     contents, object_pairs_hook=unique_fields, parse_float=Decimal
                 )
             )
-        except (OSError, ValueError, RecursionError) as exc:
+        except (OSError, ValueError, RecursionError, InvalidOperation) as exc:
             raise ReviewInputError("could not read provider rate table") from exc
 
     def digest(self) -> str:
