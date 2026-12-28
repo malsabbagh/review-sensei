@@ -50,6 +50,7 @@ from .ledger_window import (
 from .models import (
     _ACCOUNTED_UNVERIFIED_BATCH_HOLD_REASONS,
     _COMMAND_OWNER_OPERATION_RE,
+    _INTERRUPTED_FETCH,
     _MENTION_EFFECT,
     _RESCAN_OWNER_OPERATION_RE,
     _SAFE_PREPLAN_DIAGNOSTIC_RE,
@@ -62,9 +63,6 @@ if TYPE_CHECKING:
     from ..v6_coordinator_client import V6SlotStatus
     from ..v6_native_check import NativeCheck
 
-_INTERRUPTED_FETCH = re.compile(
-    r"failed to fetch git blob [a-f0-9]{40}: GitHub HTTP request failed \(RemoteDisconnected\)"
-)
 _REVIEW_EFFECT_KINDS = frozenset(
     {
         "pr_review_publish",
@@ -276,12 +274,12 @@ def _published_partition(
     manifest: ResultManifestRecord,
     check: NativeCheck,
 ) -> UnresolvedResultRecord | None:
-    """Read a later automatic review under its own plan, without replaying it."""
+    """Read a later automatic or explicit rescan review under its own plan, without replaying it."""
     op, head = owner.operation_id, owner.pr_head_sha
-    if (
-        len(manifest.part_record_ids) > MAX_PARTS
-        or op
-        != f"v6:{request.repository_id}:{request.pull_request}:{head[:12]}:pr_review_publish"
+    prefix = f"v6:{request.repository_id}:{request.pull_request}:"
+    if len(manifest.part_record_ids) > MAX_PARTS or (
+        op != f"{prefix}{head[:12]}:pr_review_publish"
+        and not _is_clean_rescan_op(op, prefix=prefix)
     ):
         return None
     owner_id = _comment_id(ledger, request, owner)
@@ -387,6 +385,7 @@ def _published_history(
     prior_preplan_hold_owners: dict[
         str, tuple[OwnerMarkerRecord, DurableHoldRecord]
     ] = {}
+    historical_check_only_owners: dict[str, OwnerMarkerRecord] = {}
     review_owners: dict[str, OwnerMarkerRecord] = {}
     holds_by_gen: dict[int, list[DurableHoldRecord]] = {}
     for h in ledger.holds:
@@ -430,6 +429,16 @@ def _published_history(
                     expected_holds.append(gen_hold)
                     continue
             review_owners[op] = owner
+        elif (
+            owner.generation < target_generation
+            and op == f"{prefix}{owner.pr_head_sha[:12]}:pr_review_publish"
+            and not holds_by_gen.get(owner.generation)
+            and not any(p.operation_id == op for p in ledger.batch_plans)
+            and not any(p.operation_id == op for p in ledger.batch_plan_manifests)
+            and not any(r.operation_id == op for r in ledger.unresolved_results)
+            and not any(m.operation_id == op for m in ledger.result_manifests)
+        ):
+            historical_check_only_owners[op] = owner
         else:
             review_owners[op] = owner
     if {h.record_id for h in ledger.holds} != {
@@ -764,6 +773,129 @@ def _published_history(
             ):
                 return None
         except (ValueError, TypeError):
+            return None
+    marker_ids = tuple(item.payload.get("id") for item in ledger.app_marker_comments)
+    for op, owner in historical_check_only_owners.items():
+        if (
+            owner.pr_head_sha == request.ownership_proof.pr_head_sha
+            or owner.pr_head_sha == target_head
+            or owner.generation + 1 not in ledger.owner_comment_ids_by_generation
+            or not ledger._has_no_operation_analysis_writes(
+                op, owner.generation, allow_check_run_intents=True
+            )
+            or any(
+                d.operation_id == op or d.generation == owner.generation
+                for d in ledger.batch_dispatches
+            )
+            or any(a.operation_id == op for a in ledger.batch_attempts)
+            or any(o.operation_id == op for o in ledger.batch_outputs)
+            or any(p.operation_id == op for p in ledger.assessment_parts)
+            or any(p.operation_id == op for p in ledger.result_parts)
+            or any(s.operation_id == op for s in ledger.maintainer_states)
+            or any(
+                h.generation == owner.generation or h.operation_id == op
+                for h in ledger.holds
+            )
+            or _summarize_operation_provider_calls(ledger, operation_id=op)
+            != (0, False, 0)
+        ):
+            return None
+        owner_cid = _comment_id(ledger, request, owner)
+        bound_ok, upper_bound_cid = _interaction_upper_bound_cid(
+            ledger,
+            request=request,
+            target_generation=target_generation,
+            target_hold=target_hold,
+            owner=owner,
+        )
+        if (
+            not bound_ok
+            or owner_cid is None
+            or owner_cid <= 0
+            or (upper_bound_cid is not None and not owner_cid < upper_bound_cid)
+        ):
+            return None
+        op_intents = [
+            i
+            for i in ledger.intents
+            if i.generation == owner.generation
+            or i.writer_epoch == owner.lease_epoch
+            or i.operation_id == op
+        ]
+        check_for_gen = replace(check, head=owner.pr_head_sha)
+        if (
+            len(op_intents) != 1
+            or op_intents[0].payload_sha256 != check_for_gen.digest
+            or any(
+                r.operation_id == op
+                or (
+                    r.writer_epoch == owner.lease_epoch
+                    and r.operation_id != check_for_gen.op
+                )
+                for r in ledger.receipts
+            )
+        ):
+            return None
+        chk_ok, chk_effect_id = _verify_interaction_check_write(
+            ledger,
+            request=request,
+            owner=owner,
+            owner_cid=owner_cid,
+            check_op=check_for_gen.op,
+            extra_intents=op_intents,
+            upper_bound_cid=upper_bound_cid,
+        )
+        chk_receipt = next(
+            (
+                r
+                for r in ledger.receipts
+                if r.operation_id == check_for_gen.op
+                and r.writer_epoch == owner.lease_epoch
+            ),
+            None,
+        )
+        if not chk_ok or chk_effect_id is None or chk_receipt is None:
+            return None
+        ids = tuple(
+            _comment_id(ledger, request, rec)
+            for rec in (owner, op_intents[0], chk_receipt)
+        )
+        if (
+            None in ids
+            or ids[0] not in marker_ids
+            or len(set(ids)) != 3
+            or list(ids) != sorted(x for x in ids if x is not None)
+        ):
+            return None
+        start = marker_ids.index(ids[0])
+        if marker_ids[start : start + 3] != ids:
+            return None
+        try:
+            if not (
+                datetime.fromisoformat(owner.acquired_at)
+                <= datetime.fromisoformat(chk_receipt.completed_at)
+                < datetime.fromisoformat(owner.expires_at)
+            ):
+                return None
+            row = check_for_gen.scan()
+        except (ReviewSenseiError, OSError, ValueError, TypeError):
+            return None
+        output = row.get("output") if isinstance(row, Mapping) else None
+        summary_text = output.get("summary") if isinstance(output, Mapping) else None
+        if (
+            row is None
+            or row["id"] != chk_effect_id
+            or _match_check_run_payload(
+                row, intent=op_intents[0], expected_app_id=request.expected_app_id
+            )
+            != (True, False)
+            or row.get("status") != "completed"
+            or row.get("conclusion") != "action_required"
+            or not isinstance(output, Mapping)
+            or output.get("title") != _CHECK_ONLY_HOLD_TITLE
+            or not isinstance(summary_text, str)
+            or not summary_text.startswith(_CHECK_ONLY_HOLD_SUMMARY_PREFIXES)
+        ):
             return None
     prior_interaction_check_keys: set[tuple[int, int, str]] = set()
     prior_interaction_check_receipt_effects: dict[tuple[int, str], int] = {}
@@ -1354,8 +1486,11 @@ def prove_inventory_hold(
             or successor.generation > last_generation
             or successor.pr_head_sha == head
             or successor.operation_id == op
-            or successor.operation_id
-            != f"{prefix}{successor.pr_head_sha[:12]}:pr_review_publish"
+            or (
+                successor.operation_id
+                != f"{prefix}{successor.pr_head_sha[:12]}:pr_review_publish"
+                and not _is_clean_rescan_op(successor.operation_id, prefix=prefix)
+            )
         ):
             return None
     elif slot is not None:

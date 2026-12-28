@@ -141,6 +141,7 @@ from .ledger_window import (
     _sanitize_attempt_diagnostic,
 )
 from .models import (
+    _INTERRUPTED_FETCH,
     _LOGGER,
     _SAFE_PREPLAN_DIAGNOSTIC_RE,
     REVIEW_REMAINING_RERUN_COMMAND,
@@ -894,37 +895,33 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
             )
         except ReviewSenseiError as exc:
             raw_diag = getattr(exc, "diagnostic", None)
+            raw_message = str(exc)
             if (
                 calls_started_this_run == 0
                 and known_op_calls == 0
                 and not op_calls_unknown
             ):
                 if (
-                    isinstance(raw_diag, str)
-                    and raw_diag in PREPLAN_HOLD_REASONS
-                    and raw_diag != SERVICE_SETUP_FAILURE
+                    raw_diag == INVENTORY_FAILURE
+                    and _INTERRUPTED_FETCH.fullmatch(raw_message) is not None
                 ):
-                    blocker = raw_diag
-                    missing_evidence: tuple[str, ...] = (
-                        (str(exc) or PREPLAN_FAILURE_EVIDENCE,)
-                        if raw_diag == INVENTORY_FAILURE
-                        else (PREPLAN_FAILURE_EVIDENCE,)
-                    )
+                    blocker = INVENTORY_FAILURE
+                    missing_evidence: tuple[str, ...] = (raw_message,)
+                elif (
+                    isinstance(raw_diag, str)
+                    and raw_diag not in PREPLAN_HOLD_REASONS
+                    and _SAFE_PREPLAN_DIAGNOSTIC_RE.fullmatch(raw_diag) is not None
+                ):
+                    blocker = PREPLAN_FAILURE
+                    missing_evidence = (PREPLAN_FAILURE_EVIDENCE, raw_diag)
                 else:
                     blocker = PREPLAN_FAILURE
-                    if (
-                        isinstance(raw_diag, str)
-                        and raw_diag not in PREPLAN_HOLD_REASONS
-                        and _SAFE_PREPLAN_DIAGNOSTIC_RE.fullmatch(raw_diag) is not None
-                    ):
-                        missing_evidence = (PREPLAN_FAILURE_EVIDENCE, raw_diag)
-                    else:
-                        missing_evidence = (PREPLAN_FAILURE_EVIDENCE,)
+                    missing_evidence = (PREPLAN_FAILURE_EVIDENCE,)
             else:
                 blocker = _normalize_hold_blocker(
                     raw_diag, default="v6_fresh_analysis_failed"
                 )
-                missing_evidence = (str(exc) or PREPLAN_FAILURE_EVIDENCE,)
+                missing_evidence = (PREPLAN_FAILURE_EVIDENCE,)
             return (
                 request,
                 None,
