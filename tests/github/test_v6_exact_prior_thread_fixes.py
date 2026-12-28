@@ -14,10 +14,12 @@ from review_sensei_github.v6_credential_matrix import (
     RepositoryVisibility,
 )
 from review_sensei_github.v6_finding_history import (
+    MAX_PRIOR_VERIFICATION_DIFF_BYTES,
     PriorFinding,
     exact_fixed_prior_threads,
     exact_prior_thread_key,
     fixed_prior_rows,
+    load_prior_finding_history,
 )
 from review_sensei_github.v6_fresh_analysis import (
     V6FreshAnalysisContext,
@@ -380,6 +382,286 @@ def _deliver(payloads, digests, original, optional, *, negative=None):
 
 
 class PriorThreadTests(unittest.TestCase):
+    def test_prior_evidence_keeps_the_complete_target_after_a_large_docs_patch(self):
+        docs = "docs/changes.md"
+        patch = "@@ -1 +1,401 @@\n Existing text.\n" + ("+" + "é" * 40 + "\n") * 400
+        docs_diff = f"diff --git a/{docs} b/{docs}\n--- a/{docs}\n+++ b/{docs}\n{patch}"
+        for source in ("json", "raw"):
+            with self.subTest(source=source):
+                ctx, result, _, _ = _case(distinct=True)
+                files = [
+                    {"filename": docs, "status": "modified", "patch": patch},
+                    {"filename": PATH, "status": "modified", "patch": DIFF},
+                ]
+                if source == "raw":
+                    del files[0]["patch"]
+                compare = {
+                    "status": "ahead",
+                    "merge_base_commit": {"sha": OLD},
+                    "files": files,
+                }
+                transport = mock.Mock(spec=["request"])
+                transport.request.side_effect = [(200, {}, compare)]
+                if source == "raw":
+                    transport.request.side_effect = [
+                        (200, {}, compare),
+                        (200, {}, docs_diff + DIFF),
+                    ]
+                with mock.patch(
+                    "review_sensei_github.v6_published_findings.published_prior_findings",
+                    return_value=(OLD, ctx.prior_findings),
+                ):
+                    history = load_prior_finding_history(
+                        owner=OWNER,
+                        repo=REPO,
+                        pull_request=PR_NUMBER,
+                        current_head_sha=HEAD_A,
+                        workflow_token_transport=transport,
+                        granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    )
+                self.assertEqual(set(history.incremental_changed_paths), {docs, PATH})
+                self.assertEqual(history.incremental_diff_covered_paths, (PATH,))
+                self.assertEqual(history.incremental_diff_text, DIFF)
+                for call in transport.request.call_args_list:
+                    self.assertEqual(
+                        call.args[:2],
+                        ("GET", f"/repos/{OWNER}/{REPO}/compare/{OLD}...{HEAD_A}"),
+                    )
+                ctx = replace(
+                    ctx,
+                    incremental_changed_paths=history.incremental_changed_paths,
+                    incremental_diff_text=history.incremental_diff_text,
+                    incremental_diff_covered_paths=history.incremental_diff_covered_paths,
+                )
+                payloads, _, calls, provider_calls = _evaluate(
+                    ctx, result, scenario="distinct"
+                )
+                self.assertEqual((calls, provider_calls), (1, 1))
+                envelope = payloads[0]
+                self.assertEqual(envelope["review_status"], "partial")
+                self.assertEqual(envelope["decision_pass"]["status"], "incomplete")
+                self.assertEqual(
+                    list(exact_fixed_prior_threads(envelope, HEAD_A)), ["THREAD-FIXED"]
+                )
+                self.assertEqual(
+                    [row["thread_id"] for row in envelope["carried_forward_findings"]],
+                    ["THREAD-OPTIONAL"],
+                )
+                self.assertEqual(
+                    envelope["findings"], [serialize_v6_finding(result.comments[0])]
+                )
+
+    def test_prior_evidence_uses_the_old_path_of_a_renamed_file(self):
+        ctx, _, _, _ = _case()
+        renamed = "docs/setup-guide.md"
+        renamed_diff = DIFF.replace(f"b/{PATH}", f"b/{renamed}").replace(
+            "index 1234567..1234568 100644\n",
+            f"similarity index 66%\nrename from {PATH}\nrename to {renamed}\n",
+        )
+        transport = mock.Mock(spec=["request"])
+        transport.request.return_value = (
+            200,
+            {},
+            {
+                "status": "ahead",
+                "merge_base_commit": {"sha": OLD},
+                "files": [
+                    {
+                        "filename": "docs/changes.md",
+                        "status": "modified",
+                        "patch": "@@ -1 +1,401 @@\n Existing text.\n"
+                        + ("+" + "é" * 40 + "\n") * 400,
+                    },
+                    {
+                        "filename": renamed,
+                        "previous_filename": PATH,
+                        "status": "renamed",
+                        "patch": renamed_diff,
+                    },
+                ],
+            },
+        )
+        with mock.patch(
+            "review_sensei_github.v6_published_findings.published_prior_findings",
+            return_value=(OLD, ctx.prior_findings),
+        ):
+            history = load_prior_finding_history(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                current_head_sha=HEAD_A,
+                workflow_token_transport=transport,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            )
+
+        self.assertEqual(history.incremental_renames, {PATH: renamed})
+        self.assertEqual(history.incremental_diff_covered_paths, (PATH, renamed))
+        self.assertEqual(history.incremental_diff_text, renamed_diff)
+        transport.request.assert_called_once()
+
+    def test_prior_evidence_shares_the_utf8_cap_across_carried_findings(self):
+        first, second, third = "docs/first.md", "docs/second.md", "docs/third.md"
+
+        def file_diff(path, rows):
+            return (
+                f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+                f"@@ -1 +1,{rows + 1} @@\n Existing text.\n"
+                + ("+" + "é" * 40 + "\n")
+                * rows
+            )
+
+        contents = {
+            "docs/preface.md": file_diff("docs/preface.md", 400),
+            first: file_diff(first, 200),
+            second: file_diff(second, 200),
+            third: file_diff(third, 1),
+        }
+        cap = MAX_PRIOR_VERIFICATION_DIFF_BYTES
+        competing = contents[first] + contents[second]
+        self.assertLessEqual(len(contents[first].encode("utf-8")), cap)
+        self.assertLessEqual(len(contents[second].encode("utf-8")), cap)
+        self.assertLessEqual(len(competing), cap)
+        self.assertGreater(len(competing.encode("utf-8")), cap)
+        priors = tuple(
+            _as_prior(
+                ReviewComment(path=path, line=1, body="Update the example."),
+                f"THREAD-{index}",
+            )
+            for index, path in enumerate((first, second, third))
+        )
+        transport = mock.Mock(spec=["request"])
+        transport.request.return_value = (
+            200,
+            {},
+            {
+                "status": "ahead",
+                "merge_base_commit": {"sha": OLD},
+                "files": [
+                    {"filename": path, "status": "modified", "patch": diff}
+                    for path, diff in contents.items()
+                ],
+            },
+        )
+        with mock.patch(
+            "review_sensei_github.v6_published_findings.published_prior_findings",
+            return_value=(OLD, priors),
+        ):
+            history = load_prior_finding_history(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                current_head_sha=HEAD_A,
+                workflow_token_transport=transport,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            )
+
+        self.assertEqual(history.incremental_changed_paths, tuple(contents))
+        self.assertEqual(history.incremental_diff_covered_paths, (first, third))
+        self.assertEqual(
+            history.incremental_diff_text, contents[first] + contents[third]
+        )
+        self.assertLessEqual(len(history.incremental_diff_text.encode("utf-8")), cap)
+        transport.request.assert_called_once()
+
+    def test_prior_evidence_excludes_ambiguous_paths_when_only_one_record_fits(self):
+        ctx, _, _, _ = _case()
+        docs = "docs/preface.md"
+        prefix = {
+            "filename": docs,
+            "status": "modified",
+            "patch": "@@ -1 +1,401 @@\n Preface.\n" + ("+" + "ø" * 40 + "\n") * 400,
+        }
+        first, second = (
+            {
+                "filename": PATH,
+                "status": "modified",
+                "patch": "@@ -1 +1,201 @@\n Existing text.\n"
+                + ("+" + character * 40 + "\n") * 200,
+            }
+            for character in ("é", "à")
+        )
+        truncated = {
+            "filename": "docs/truncated.md",
+            "status": "modified",
+            "patch": "@@ -1 +1,2 @@\n Existing text.\n",
+        }
+        unrelated = {
+            "filename": "docs/unrelated.md",
+            "status": "modified",
+            "patch": "@@ -1 +1,2 @@\n Existing text.\n+Keep me covered.\n",
+        }
+        renamed = "docs/setup-guide.md"
+        rename = {
+            "filename": renamed,
+            "previous_filename": PATH,
+            "status": "renamed",
+            "patch": DIFF.replace(f"b/{PATH}", f"b/{renamed}").replace(
+                "index 1234567..1234568 100644\n",
+                f"similarity index 66%\nrename from {PATH}\nrename to {renamed}\n",
+            ),
+        }
+        cases = {
+            "duplicate_after_cutoff": [first, second],
+            "both_after_cutoff": [prefix, first, second],
+            "malformed_tail": [first, second, truncated],
+            "rename_with_malformed_tail": [
+                rename,
+                prefix,
+                {**second, "filename": renamed},
+                truncated,
+            ],
+            "rename_destination_duplicate_with_clean_tail": [
+                unrelated,
+                rename,
+                {**prefix, "filename": renamed},
+            ],
+        }
+        for label, files in cases.items():
+            with self.subTest(label=label):
+                transport = mock.Mock(spec=["request"])
+                transport.request.return_value = (
+                    200,
+                    {},
+                    {
+                        "status": "ahead",
+                        "merge_base_commit": {"sha": OLD},
+                        "files": files,
+                    },
+                )
+                with mock.patch(
+                    "review_sensei_github.v6_published_findings.published_prior_findings",
+                    return_value=(OLD, ctx.prior_findings),
+                ):
+                    history = load_prior_finding_history(
+                        owner=OWNER,
+                        repo=REPO,
+                        pull_request=PR_NUMBER,
+                        current_head_sha=HEAD_A,
+                        workflow_token_transport=transport,
+                        granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    )
+
+                self.assertIn(PATH, history.incremental_changed_paths)
+                if label == "rename_with_malformed_tail":
+                    self.assertEqual(history.incremental_renames, {PATH: renamed})
+                    self.assertEqual(history.incremental_diff_text, rename["patch"])
+                    self.assertEqual(history.incremental_diff_covered_paths, ())
+                elif label == "rename_destination_duplicate_with_clean_tail":
+                    self.assertEqual(history.incremental_renames, {PATH: renamed})
+                    self.assertIn(rename["patch"], history.incremental_diff_text)
+                    self.assertEqual(
+                        history.incremental_diff_covered_paths,
+                        (unrelated["filename"],),
+                    )
+                    self.assertNotIn(PATH, history.incremental_diff_covered_paths)
+                    self.assertNotIn(renamed, history.incremental_diff_covered_paths)
+                else:
+                    self.assertEqual(history.incremental_diff_covered_paths, ())
+                self.assertLessEqual(
+                    len(history.incremental_diff_text.encode("utf-8")),
+                    MAX_PRIOR_VERIFICATION_DIFF_BYTES,
+                )
+
     def test_duplicate_lifecycle_is_not_thread_identity_and_decision_stays_incomplete(
         self,
     ):
@@ -438,6 +720,7 @@ class PriorThreadTests(unittest.TestCase):
             "missing-coverage",
             "unsupported",
             "missing-planned-hunk",
+            "intervening-head",
             "budget",
             "human",
             "same-exact-current",
@@ -448,6 +731,8 @@ class PriorThreadTests(unittest.TestCase):
                     ctx = replace(ctx, has_unsupported=True)
                 elif mode == "missing-planned-hunk":
                     ctx = replace(ctx, all_expected_hunk_ids=("h-1", "h-2"))
+                elif mode == "intervening-head":
+                    ctx = replace(ctx, prior_head_sha="b" * 40)
                 elif mode == "human":
                     ctx = replace(
                         ctx,
