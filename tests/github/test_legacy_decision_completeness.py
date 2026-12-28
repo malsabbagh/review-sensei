@@ -1459,6 +1459,81 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
             merged_shadowed_batch.decision_pass,
         )
 
+        # RS-9981AB: Batch 1 retains assessed finding A; batch 2 reports A as
+        # unprocessed with schema 1.0 and no histogram; batch 3 retains
+        # unprocessed B with valid budget_exhausted count. Because batch 2's
+        # unprocessed row is discarded, keep B's valid histogram in schema 1.1
+        # (do not fabricate primary_complete since batch 2 is schema 1.0).
+        a_only = decision_engine.ReviewComment(
+            path="src/rs9981_a.py",
+            line=1,
+            side="RIGHT",
+            body="Assessed finding A",
+            blocking=True,
+        )
+        b_only = decision_engine.ReviewComment(
+            path="src/rs9981_b.py",
+            line=2,
+            side="RIGHT",
+            body="Retained unprocessed finding B",
+            blocking=True,
+        )
+        b1_assessed_a = ReviewResult(
+            "Batch 1 assessed A",
+            (a_only,),
+            "cloud-ollama",
+            model="test-model",
+            review_status="complete",
+            decision_pass=with_legacy_completeness(
+                deferred_fixture._make_sample_dp(
+                    (a_only,),
+                    status="complete",
+                    calls=1,
+                    input_bytes=12_000,
+                    output_bytes=128,
+                    output_reserved=512,
+                ),
+                head_sha=HEAD,
+                primary_complete=True,
+                claims=(finding_instance_fingerprint(a_only),),
+            ),
+        )
+        b2_v10_unproc_a_dp = deferred_fixture._make_sample_dp(
+            (a_only,), unprocessed_indices=(0,)
+        )
+        b2_v10_unproc_a_dp.pop("unprocessed_reasons", None)
+        b2_v10_unproc_a_dp["schema_version"] = "1.0"
+        b2_v10_unproc_a = ReviewResult(
+            "Batch 2 v1.0 unprocessed A",
+            (a_only,),
+            "cloud-ollama",
+            model="test-model",
+            review_status="partial",
+            decision_pass=b2_v10_unproc_a_dp,
+        )
+        b3_unproc_b = self._build_legacy_unprocessed_result(
+            (b_only,),
+            reasons_by_idx={0: "budget_exhausted"},
+        )
+        merged_shadowed_v10 = _merge_batch_results(
+            (b1_assessed_a, b2_v10_unproc_a, b3_unproc_b),
+            provider_name="cloud-ollama",
+            model_name="test-model",
+            has_unsupported=False,
+        )
+        self.assertEqual(len(merged_shadowed_v10.comments), 2)
+        self.assertEqual(merged_shadowed_v10.review_status, "partial")
+        self.assertEqual(merged_shadowed_v10.decision_pass["schema_version"], "1.1")
+        self.assertNotIn("primary_complete", merged_shadowed_v10.decision_pass)
+        self.assertEqual(
+            merged_shadowed_v10.decision_pass["unprocessed_reasons"],
+            {"budget_exhausted": 1},
+        )
+        self.assertEqual(
+            canonical_decision_receipt(merged_shadowed_v10.decision_pass),
+            merged_shadowed_v10.decision_pass,
+        )
+
     def test_multi_batch_200_plus_67_drop_retains_resumable_primary_complete_receipt(
         self,
     ):

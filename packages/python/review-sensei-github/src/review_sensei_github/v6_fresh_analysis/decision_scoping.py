@@ -748,6 +748,37 @@ def _merge_decision_passes(
         )
         raw_reasons = batch_dp.get("unprocessed_reasons")
         if dp_unprocessed > 0:
+            batch_unproc_items = (
+                [
+                    (
+                        idx,
+                        (
+                            batch.comments[idx].path,
+                            batch.comments[idx].line,
+                            batch.comments[idx].side,
+                            batch.comments[idx].body.strip(),
+                        ),
+                    )
+                    for idx, cand in enumerate(raw_cands)
+                    if isinstance(cand, Mapping) and cand.get("status") == "unprocessed"
+                ]
+                if isinstance(raw_cands, list) and len(raw_cands) == len(batch.comments)
+                else None
+            )
+            batch_unproc_keys = (
+                [k for _, k in batch_unproc_items]
+                if batch_unproc_items is not None
+                else None
+            )
+            # Skip batches whose unprocessed rows are all absent from the
+            # retained unprocessed inventory (e.g., shadowed by earlier assessed
+            # copies or dropped by bounding) before requiring a histogram.
+            if (
+                dedup_reconcilable
+                and batch_unproc_keys is not None
+                and not any(k in retained_unprocessed_keys for k in batch_unproc_keys)
+            ):
+                continue
             if not isinstance(raw_reasons, Mapping):
                 all_unprocessed_reasons_valid = False
                 dedup_reconcilable = False
@@ -772,23 +803,13 @@ def _merge_decision_passes(
                 summed_reasons[key] = summed_reasons.get(key, 0) + count
             if not dedup_reconcilable:
                 continue
-            if not isinstance(raw_cands, list) or len(raw_cands) != len(batch.comments):
+            if (
+                not isinstance(raw_cands, list)
+                or batch_unproc_items is None
+                or batch_unproc_keys is None
+            ):
                 dedup_reconcilable = False
                 continue
-            batch_unproc_items = [
-                (
-                    idx,
-                    (
-                        batch.comments[idx].path,
-                        batch.comments[idx].line,
-                        batch.comments[idx].side,
-                        batch.comments[idx].body.strip(),
-                    ),
-                )
-                for idx, cand in enumerate(raw_cands)
-                if isinstance(cand, Mapping) and cand.get("status") == "unprocessed"
-            ]
-            batch_unproc_keys = [k for _, k in batch_unproc_items]
             # If every unprocessed row from this batch survived uniquely (no
             # intra- or cross-batch collision and not dropped by bounding), its
             # validated histogram transfers directly without row-level evidence.
@@ -804,11 +825,6 @@ def _merge_decision_passes(
                 for key, count in raw_reasons.items():
                     dedup_counts[key] += count
                 covered_unprocessed_keys.update(batch_unproc_keys)
-                continue
-            # If none of this batch's unprocessed rows survived into the merged
-            # unprocessed inventory (e.g., all were shadowed by earlier assessed
-            # copies or dropped by bounding), skip row-level reason resolution.
-            if not any(k in retained_unprocessed_keys for k in batch_unproc_keys):
                 continue
             row_reasons: dict[int, str] | None
             if len(raw_reasons) == 1 and batch.decision_origin_provenance is None:
