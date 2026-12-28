@@ -308,17 +308,32 @@ class NativeCheck:
             app = item.get("app")
             check_suite = item.get("check_suite")
             output = item.get("output")
+            name = item.get("name")
+            status = item.get("status")
+            conclusion = item.get("conclusion")
+            external_id = item.get("external_id")
             output_ok = (
                 "output" in item
                 and isinstance(output, Mapping)
-                and "text" in output
-                and "summary" in output
-                and (output["text"] is None or isinstance(output["text"], str))
-                and (output["summary"] is None or isinstance(output["summary"], str))
+                and all(
+                    k in output and (output[k] is None or isinstance(output[k], str))
+                    for k in ("title", "summary", "text")
+                )
             )
             return (
                 type(item.get("id")) is int
                 and item["id"] > 0
+                and isinstance(name, str)
+                and bool(name.strip())
+                and isinstance(status, str)
+                and bool(status.strip())
+                and "conclusion" in item
+                and (
+                    conclusion is None
+                    or (isinstance(conclusion, str) and bool(conclusion.strip()))
+                )
+                and "external_id" in item
+                and (external_id is None or isinstance(external_id, str))
                 and isinstance(app, Mapping)
                 and type(app.get("id")) is int
                 and app["id"] == app_id

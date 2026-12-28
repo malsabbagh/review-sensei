@@ -2196,7 +2196,11 @@ def _serve_check_suites(
     if suite_runs_by_id is None:
         suite_runs_by_id = {
             7001: [
-                {**dict(cr), "check_suite": {"id": 7001}}
+                {
+                    **dict(cr),
+                    "external_id": cr.get("external_id"),
+                    "check_suite": {"id": 7001},
+                }
                 for cr in h.pr.check_runs
                 if cr.get("head_sha") == head
             ]
@@ -2368,8 +2372,13 @@ def test_missing_inventory_hold_preserved_without_strict_pre_dispatch_abort_proo
         "runs_total_mismatch",
         "runs_bad_entry_shape",
         "runs_missing_output",
+        "runs_missing_output_title",
         "runs_missing_output_text",
         "runs_missing_output_summary",
+        "runs_missing_name",
+        "runs_missing_status",
+        "runs_missing_conclusion",
+        "runs_missing_external_id",
         "runs_wrong_app_id",
         "runs_wrong_head_sha",
         "runs_missing_check_suite",
@@ -2392,6 +2401,17 @@ def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
     gen, _, intent_row, _, _, app_id, check_op = _seed_aborted_check_only_gen(h)
     headers = {"X-RateLimit-Remaining": "999"}
     serve_kwargs: dict[str, object] = {"app_id": app_id}
+    valid_run_stub = {
+        "id": 1,
+        "name": "OtherCheck",
+        "external_id": None,
+        "status": "completed",
+        "conclusion": "success",
+        "head_sha": HELD,
+        "app": {"id": app_id},
+        "check_suite": {"id": 7001},
+        "output": {"title": "Other", "summary": "ok", "text": "ok"},
+    }
     if case == "suites_missing_key":
         serve_kwargs["suites_response"] = (200, headers, {})
     elif case == "suites_non_object_entry":
@@ -2415,21 +2435,15 @@ def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
             7001: (
                 200,
                 headers,
-                {
-                    "total_count": 1,
-                    "check_runs": [
-                        {
-                            "id": 1,
-                            "head_sha": HELD,
-                            "app": {"id": app_id},
-                            "check_suite": {"id": 7001},
-                            "output": "bad",
-                        }
-                    ],
-                },
+                {"total_count": 1, "check_runs": [{**valid_run_stub, "output": "bad"}]},
             )
         }
     elif case == "runs_missing_output":
+        bad_run = {k: v for k, v in valid_run_stub.items() if k != "output"}
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (200, headers, {"total_count": 1, "check_runs": [bad_run]})
+        }
+    elif case == "runs_missing_output_title":
         serve_kwargs["runs_response_by_id"] = {
             7001: (
                 200,
@@ -2437,12 +2451,7 @@ def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
                 {
                     "total_count": 1,
                     "check_runs": [
-                        {
-                            "id": 1,
-                            "head_sha": HELD,
-                            "app": {"id": app_id},
-                            "check_suite": {"id": 7001},
-                        }
+                        {**valid_run_stub, "output": {"summary": "ok", "text": "ok"}}
                     ],
                 },
             )
@@ -2456,11 +2465,8 @@ def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
                     "total_count": 1,
                     "check_runs": [
                         {
-                            "id": 1,
-                            "head_sha": HELD,
-                            "app": {"id": app_id},
-                            "check_suite": {"id": 7001},
-                            "output": {"summary": "ok"},
+                            **valid_run_stub,
+                            "output": {"title": "Other", "summary": "ok"},
                         }
                     ],
                 },
@@ -2474,16 +2480,21 @@ def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
                 {
                     "total_count": 1,
                     "check_runs": [
-                        {
-                            "id": 1,
-                            "head_sha": HELD,
-                            "app": {"id": app_id},
-                            "check_suite": {"id": 7001},
-                            "output": {"text": "ok"},
-                        }
+                        {**valid_run_stub, "output": {"title": "Other", "text": "ok"}}
                     ],
                 },
             )
+        }
+    elif case in {
+        "runs_missing_name",
+        "runs_missing_status",
+        "runs_missing_conclusion",
+        "runs_missing_external_id",
+    }:
+        missing_key = case.removeprefix("runs_missing_")
+        bad_run = {k: v for k, v in valid_run_stub.items() if k != missing_key}
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (200, headers, {"total_count": 1, "check_runs": [bad_run]})
         }
     elif case == "runs_wrong_app_id":
         serve_kwargs["runs_response_by_id"] = {
@@ -2492,15 +2503,7 @@ def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
                 headers,
                 {
                     "total_count": 1,
-                    "check_runs": [
-                        {
-                            "id": 1,
-                            "head_sha": HELD,
-                            "app": {"id": app_id + 1},
-                            "check_suite": {"id": 7001},
-                            "output": {"text": "ok", "summary": "ok"},
-                        }
-                    ],
+                    "check_runs": [{**valid_run_stub, "app": {"id": app_id + 1}}],
                 },
             )
         }
@@ -2509,37 +2512,13 @@ def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
             7001: (
                 200,
                 headers,
-                {
-                    "total_count": 1,
-                    "check_runs": [
-                        {
-                            "id": 1,
-                            "head_sha": NEW,
-                            "app": {"id": app_id},
-                            "check_suite": {"id": 7001},
-                            "output": {"text": "ok", "summary": "ok"},
-                        }
-                    ],
-                },
+                {"total_count": 1, "check_runs": [{**valid_run_stub, "head_sha": NEW}]},
             )
         }
     elif case == "runs_missing_check_suite":
+        bad_run = {k: v for k, v in valid_run_stub.items() if k != "check_suite"}
         serve_kwargs["runs_response_by_id"] = {
-            7001: (
-                200,
-                headers,
-                {
-                    "total_count": 1,
-                    "check_runs": [
-                        {
-                            "id": 1,
-                            "head_sha": HELD,
-                            "app": {"id": app_id},
-                            "output": {"text": "ok", "summary": "ok"},
-                        }
-                    ],
-                },
-            )
+            7001: (200, headers, {"total_count": 1, "check_runs": [bad_run]})
         }
     elif case == "runs_wrong_suite_id":
         serve_kwargs["runs_response_by_id"] = {
@@ -2548,15 +2527,7 @@ def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
                 headers,
                 {
                     "total_count": 1,
-                    "check_runs": [
-                        {
-                            "id": 1,
-                            "head_sha": HELD,
-                            "app": {"id": app_id},
-                            "check_suite": {"id": 9999},
-                            "output": {"text": "ok", "summary": "ok"},
-                        }
-                    ],
+                    "check_runs": [{**valid_run_stub, "check_suite": {"id": 9999}}],
                 },
             )
         }
@@ -2588,6 +2559,7 @@ def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
                 {
                     "id": 5555,
                     "name": "ReviewSensei",
+                    "external_id": None,
                     "head_sha": HELD,
                     "status": "completed",
                     "conclusion": "action_required",
@@ -2637,15 +2609,7 @@ def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
                     headers,
                     {
                         "total_count": 2,
-                        "check_runs": [
-                            {
-                                "id": 2,
-                                "head_sha": HELD,
-                                "app": {"id": app_id},
-                                "check_suite": {"id": 7001},
-                                "output": {"text": "other-2", "summary": "other-2"},
-                            }
-                        ],
+                        "check_runs": [{**valid_run_stub, "id": 2}],
                     },
                 )
             return (
@@ -2659,15 +2623,7 @@ def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
                 },
                 {
                     "total_count": 2,
-                    "check_runs": [
-                        {
-                            "id": 1,
-                            "head_sha": HELD,
-                            "app": {"id": app_id},
-                            "check_suite": {"id": 7001},
-                            "output": {"text": "other", "summary": "other"},
-                        }
-                    ],
+                    "check_runs": [dict(valid_run_stub)],
                 },
             )
 
@@ -2736,6 +2692,7 @@ def test_multipage_suite_runs_inventory(hosted, match_on_page_2):
     page1_run = {
         "id": 4001,
         "name": "OtherCheck",
+        "external_id": None,
         "head_sha": HELD,
         "status": "completed",
         "conclusion": "success",
@@ -2748,6 +2705,7 @@ def test_multipage_suite_runs_inventory(hosted, match_on_page_2):
         page2_run = {
             "id": 4002,
             "name": "ReviewSensei",
+            "external_id": None,
             "head_sha": HELD,
             "status": "completed",
             "conclusion": "action_required",
@@ -2763,6 +2721,7 @@ def test_multipage_suite_runs_inventory(hosted, match_on_page_2):
         page2_run = {
             "id": 4002,
             "name": "AnotherCheck",
+            "external_id": None,
             "head_sha": HELD,
             "status": "completed",
             "conclusion": "success",
