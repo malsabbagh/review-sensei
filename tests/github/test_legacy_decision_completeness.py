@@ -822,6 +822,95 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
                     downgraded.decision_pass,
                 )
 
+    def test_scope_rebinds_distinct_unprocessed_reasons_when_non_trailing_dropped(self):
+        # RS-D3F62B: Dropping leading and middle unprocessed candidates shifts
+        # retained candidate IDs; verify exact reasons under the new IDs,
+        # aggregate histogram, candidate_claims, and primary_complete.
+        from review_sensei.human_assessment import finding_instance_fingerprint
+
+        comments = (
+            decision_engine.ReviewComment(
+                path="src/b.py",
+                line=1,
+                side="RIGHT",
+                body="Dropped leading B0",
+                blocking=True,
+            ),
+            decision_engine.ReviewComment(
+                path="src/a.py",
+                line=2,
+                side="RIGHT",
+                body="Kept A1 (budget)",
+                blocking=True,
+            ),
+            decision_engine.ReviewComment(
+                path="src/b.py",
+                line=3,
+                side="RIGHT",
+                body="Dropped middle B2",
+                blocking=True,
+            ),
+            decision_engine.ReviewComment(
+                path="src/a.py",
+                line=4,
+                side="RIGHT",
+                body="Kept A3 (timeout)",
+                blocking=True,
+            ),
+        )
+        result = self._build_legacy_unprocessed_result(
+            comments,
+            reasons_by_idx={
+                0: "deadline_exceeded",
+                1: "budget_exhausted",
+                2: "http_error",
+                3: "transport_timeout",
+            },
+        )
+        scoped = scope_v6_batch_result_to_paths(result, ("src/a.py",), batch_id="b0")
+        self.assertEqual(scoped.decision_pass["schema_version"], "1.2")
+        self.assertIs(scoped.decision_pass["primary_complete"], True)
+        self.assertEqual(
+            scoped.decision_pass["unprocessed_reasons"],
+            {"budget_exhausted": 1, "transport_timeout": 1},
+        )
+        self.assertEqual(
+            scoped.decision_pass["candidate_claims"],
+            [
+                finding_instance_fingerprint(comments[1]),
+                finding_instance_fingerprint(comments[3]),
+            ],
+        )
+        self.assertEqual(
+            [c["candidate_id"] for c in scoped.decision_pass["candidates"]],
+            ["c0000", "c0001"],
+        )
+        self.assertEqual(
+            [c["fingerprint"] for c in scoped.decision_pass["candidates"]],
+            [
+                result.decision_pass["candidates"][1]["fingerprint"],
+                result.decision_pass["candidates"][3]["fingerprint"],
+            ],
+        )
+        self.assertEqual(
+            scoped.decision_origin_provenance["candidates"],
+            {
+                "c0000": result.decision_origin_provenance["candidates"]["c0001"],
+                "c0001": result.decision_origin_provenance["candidates"]["c0003"],
+            },
+        )
+        self.assertEqual(
+            scoped.decision_origin_provenance["candidates"]["c0000"]["reason"],
+            "budget_exhausted",
+        )
+        self.assertEqual(
+            scoped.decision_origin_provenance["candidates"]["c0001"]["reason"],
+            "transport_timeout",
+        )
+        self.assertEqual(
+            canonical_decision_receipt(scoped.decision_pass), scoped.decision_pass
+        )
+
     def test_scope_rejects_provenance_conflict_exposed_only_by_dropped_row(self):
         # RS-320A30: Receipt reports 2 budget_exhausted + 1 transport_timeout,
         # while provenance assigns timeout to the kept row (fitting within the
