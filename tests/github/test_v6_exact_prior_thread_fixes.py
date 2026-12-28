@@ -585,6 +585,11 @@ class PriorThreadTests(unittest.TestCase):
             "status": "modified",
             "patch": "@@ -1 +1,2 @@\n Existing text.\n",
         }
+        unrelated = {
+            "filename": "docs/unrelated.md",
+            "status": "modified",
+            "patch": "@@ -1 +1,2 @@\n Existing text.\n+Keep me covered.\n",
+        }
         renamed = "docs/setup-guide.md"
         rename = {
             "filename": renamed,
@@ -604,6 +609,11 @@ class PriorThreadTests(unittest.TestCase):
                 prefix,
                 {**second, "filename": renamed},
                 truncated,
+            ],
+            "rename_destination_duplicate_with_clean_tail": [
+                unrelated,
+                rename,
+                {**prefix, "filename": renamed},
             ],
         }
         for label, files in cases.items():
@@ -635,7 +645,18 @@ class PriorThreadTests(unittest.TestCase):
                 if label == "rename_with_malformed_tail":
                     self.assertEqual(history.incremental_renames, {PATH: renamed})
                     self.assertEqual(history.incremental_diff_text, rename["patch"])
-                self.assertEqual(history.incremental_diff_covered_paths, ())
+                    self.assertEqual(history.incremental_diff_covered_paths, ())
+                elif label == "rename_destination_duplicate_with_clean_tail":
+                    self.assertEqual(history.incremental_renames, {PATH: renamed})
+                    self.assertIn(rename["patch"], history.incremental_diff_text)
+                    self.assertEqual(
+                        history.incremental_diff_covered_paths,
+                        (unrelated["filename"],),
+                    )
+                    self.assertNotIn(PATH, history.incremental_diff_covered_paths)
+                    self.assertNotIn(renamed, history.incremental_diff_covered_paths)
+                else:
+                    self.assertEqual(history.incremental_diff_covered_paths, ())
                 self.assertLessEqual(
                     len(history.incremental_diff_text.encode("utf-8")),
                     MAX_PRIOR_VERIFICATION_DIFF_BYTES,
