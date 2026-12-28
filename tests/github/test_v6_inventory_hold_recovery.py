@@ -1598,3 +1598,106 @@ def test_preplan_hold_rejects_duplicate_reply_effect_ids(hosted, reply_kind):
         )
     _held(h, SETUP)
     _assert_blocked(h)
+
+
+@pytest.mark.parametrize("case", ["reply_and_wrapper", "reply_only", "wrapper_only"])
+def test_preplan_hold_rejects_unreceipted_reply_on_older_thread(hosted, case):
+    h = hosted
+    old = "a" * 40
+    assert _run(h, old, blocking=True)[0] == 0
+    _held(h, SETUP)
+    bot_user = dict(_records(h, OwnerMarkerRecord)[0][0]["user"])
+    app_id = _records(h, OwnerMarkerRecord)[0][0]["performed_via_github_app"]["id"]
+    if case in {"reply_and_wrapper", "reply_only"}:
+        h.pr.review_comments.append(
+            {
+                "id": 9802,
+                "in_reply_to_id": 501,
+                "pull_request_review_id": 9801,
+                "commit_id": old,
+                "body": "Late unreceipted reply on older thread.",
+                "user": dict(bot_user),
+                "performed_via_github_app": {"id": app_id},
+            }
+        )
+    if case in {"reply_and_wrapper", "wrapper_only"}:
+        h.pr.reviews.append(
+            {
+                "id": 9801,
+                "commit_id": old,
+                "state": "COMMENTED",
+                "body": "",
+                "user": dict(bot_user),
+                "performed_via_github_app": {"id": app_id},
+            }
+        )
+    _assert_blocked(h)
+
+
+@pytest.mark.parametrize("same_effect_id", [True, False])
+def test_preplan_hold_rejects_mismatched_check_effect_id_on_other_head(
+    hosted, same_effect_id
+):
+    h = hosted
+    old = "a" * 40
+    assert _run(h, old, blocking=True)[0] == 0
+    check_op = f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:{old}:check"
+    orig_receipt = next(
+        rec
+        for _row, rec in _records(h, CompletionReceiptRecord)
+        if rec.operation_id == check_op
+    )
+    gen = h.store.generation + 1
+    epoch = h.store.lease_epoch + 1
+    cmd_op = f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:command:701"
+    _append_owner_and_sync(h, op_id=cmd_op, head=old, gen=gen, epoch=epoch)
+    bot_user = dict(_records(h, OwnerMarkerRecord)[0][0]["user"])
+    state_rec = MaintainerStateRecord(
+        record_id=f"maintainer-state:{cmd_op}:{'f' * 12}",
+        operation_id=cmd_op,
+        pr_head_sha=old,
+        paused=False,
+        dispositions=(),
+        actor=bot_user["login"],
+        updated_at="2025-11-29T01:33:20Z",
+    )
+    h.pr.add_comment(format_v6_record_comment(state_rec))
+    target = f"/repos/{h.slug}/check-runs"
+    chk_intent = WriteIntentRecord(
+        record_id=f"intent:{check_op}:{epoch}",
+        operation_id=check_op,
+        pr_head_sha=old,
+        effect_kind="check_run",
+        target_location=target,
+        target_digest=canonical_sha256({"target": target}),
+        payload_sha256=orig_receipt.payload_sha256,
+        writer_epoch=epoch,
+        generation=gen,
+    )
+    h.pr.add_comment(format_v6_record_comment(chk_intent))
+    chk_receipt = CompletionReceiptRecord(
+        record_id=f"receipt:{check_op}:{epoch}",
+        operation_id=check_op,
+        payload_sha256=orig_receipt.payload_sha256,
+        github_effect_id=(
+            orig_receipt.github_effect_id
+            if same_effect_id
+            else orig_receipt.github_effect_id + 1
+        ),
+        writer_epoch=epoch,
+        completed_at="2025-11-29T01:33:20Z",
+    )
+    h.pr.add_comment(format_v6_record_comment(chk_receipt))
+    _held(h, SETUP)
+    if same_effect_id:
+        rc, result, prepared, calls = _run(h, NEW)
+        assert (rc, result["status"], prepared, calls) == (
+            0,
+            "completed",
+            1,
+            1,
+        ), result
+        assert result["generation"] == 4
+        assert h.store.state == "IDLE" and result["lease_released"]
+    else:
+        _assert_blocked(h)
