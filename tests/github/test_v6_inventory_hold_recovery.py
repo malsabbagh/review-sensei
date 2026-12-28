@@ -3076,6 +3076,8 @@ def _seed_qa_sensei_110_topology(
     throttle_marker=False,
     gen1_reason_code="v6_batch_unverified:provider_failed",
     gen1_is_preplan=False,
+    gen1_intent_summary=None,
+    gen1_live_summary=None,
 ):
     slot_key = h.store.slot_key
     prefix = f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:"
@@ -3122,6 +3124,12 @@ def _seed_qa_sensei_110_topology(
     check1_tag = (
         f"<!-- reviewsensei:v6:effect op={check1_op} sha256={check1_digest} -->"
     )
+    default_gen1_summary = (
+        "Fail-closed review hold: `v6_pre_plan_failed_closed`. "
+        "Missing evidence: pre_plan_execution_failed."
+        if gen1_is_preplan
+        else check_only_summary
+    )
     check1_proj = {
         "name": "ReviewSensei",
         "external_id": "reviewsensei-review-v1",
@@ -3131,10 +3139,9 @@ def _seed_qa_sensei_110_topology(
         "output": {
             "title": "Review held — action required",
             "summary": (
-                "Fail-closed review hold: `v6_pre_plan_failed_closed`. "
-                "Missing evidence: pre_plan_execution_failed."
-                if gen1_is_preplan
-                else check_only_summary
+                default_gen1_summary
+                if gen1_intent_summary is None
+                else gen1_intent_summary
             ),
             "text": check1_tag,
         },
@@ -3250,7 +3257,17 @@ def _seed_qa_sensei_110_topology(
     )
     h.pr.add_comment(format_v6_record_comment(intent1))
     h.pr.add_comment(format_v6_record_comment(receipt1))
-    h.pr.check_runs.append({**check1_proj, "id": 161222534127, "app": {"id": app_id}})
+    live_check1_proj = (
+        check1_proj
+        if gen1_live_summary is None
+        else {
+            **check1_proj,
+            "output": {**check1_proj["output"], "summary": gen1_live_summary},
+        }
+    )
+    h.pr.check_runs.append(
+        {**live_check1_proj, "id": 161222534127, "app": {"id": app_id}}
+    )
     if include_gen1_review:
         h.pr.reviews.append(
             {
@@ -4109,6 +4126,137 @@ def test_qa_sensei_110_three_gen_check_only_preplan_hold_recovery(hosted, trigge
     assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
     assert h.store.generation == 4
     assert any(r["commit_id"] == NEW for r in h.pr.reviews)
+
+
+@pytest.mark.parametrize("trigger", ["pull_request", "full_rescan"])
+def test_qa_sensei_110_same_head_patched_historical_check_recovers(hosted, trigger):
+    """Gen 1 intent digest binds initial provider_failed check; gen 2 rescan PATCHes summary in-place."""
+    h = hosted
+    gen1_initial_summary = (
+        "Fail-closed review hold: `v6_batch_unverified:provider_failed`. "
+        "Missing evidence: batch_attempt:batch-000-291895f125b3:attempt:1:calls:1:status:partial."
+    )
+    gen2_patched_summary = (
+        "Fail-closed review hold: `v6_runner_failed_closed`. "
+        "Missing evidence: decision adapter requires explicit opt-in configuration."
+    )
+    gen, _, _, _ = _seed_qa_sensei_110_topology(
+        h,
+        gen1_intent_summary=gen1_initial_summary,
+        gen1_live_summary=gen2_patched_summary,
+    )
+    assert gen == 3
+    if trigger == "pull_request":
+        rc, result, prepared, calls = _run(h, NEW)
+    else:
+        rc, result, prepared, calls = _run_rescan(h, NEW, comment_id=910021)
+    assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+    assert h.store.generation == 4
+    assert any(r["commit_id"] == NEW for r in h.pr.reviews)
+
+
+def test_same_head_patched_historical_check_rejected_without_rescan_owner(hosted):
+    h = hosted
+    gen1_initial_summary = (
+        "Fail-closed review hold: `v6_batch_unverified:provider_failed`. "
+        "Missing evidence: batch_attempt:batch-000-291895f125b3:attempt:1:calls:1:status:partial."
+    )
+    gen2_patched_summary = (
+        "Fail-closed review hold: `v6_runner_failed_closed`. "
+        "Missing evidence: decision adapter requires explicit opt-in configuration."
+    )
+    _seed_qa_sensei_110_topology(
+        h,
+        include_gen2_rescan=False,
+        gen1_intent_summary=gen1_initial_summary,
+        gen1_live_summary=gen2_patched_summary,
+    )
+    _assert_blocked(h, head=NEW)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "effect_tag",
+        "head_sha",
+        "name",
+        "external_id",
+        "app_id",
+        "status",
+        "conclusion",
+        "title",
+        "non_hold_summary",
+    ],
+)
+def test_same_head_patched_historical_check_rejects_identity_or_state_mutation(
+    hosted, mutation
+):
+    h = hosted
+    gen1_initial_summary = (
+        "Fail-closed review hold: `v6_batch_unverified:provider_failed`. "
+        "Missing evidence: batch_attempt:batch-000-291895f125b3:attempt:1:calls:1:status:partial."
+    )
+    gen2_patched_summary = (
+        "Fail-closed review hold: `v6_runner_failed_closed`. "
+        "Missing evidence: decision adapter requires explicit opt-in configuration."
+    )
+    _seed_qa_sensei_110_topology(
+        h,
+        gen1_intent_summary=gen1_initial_summary,
+        gen1_live_summary=gen2_patched_summary,
+    )
+    gen1_check = next(c for c in h.pr.check_runs if c["id"] == 161222534127)
+    if mutation == "effect_tag":
+        gen1_check["output"]["text"] = (
+            gen1_check["output"]["text"].rsplit("sha256=", 1)[0]
+            + f"sha256={'0' * 64} -->"
+        )
+    elif mutation == "head_sha":
+        gen1_check["head_sha"] = "c" * 40
+    elif mutation == "name":
+        gen1_check["name"] = "OtherCheck"
+    elif mutation == "external_id":
+        gen1_check["external_id"] = "other-external-id"
+    elif mutation == "app_id":
+        gen1_check["app"]["id"] = gen1_check["app"]["id"] + 1
+    elif mutation == "status":
+        gen1_check["status"] = "in_progress"
+    elif mutation == "conclusion":
+        gen1_check["conclusion"] = "success"
+    elif mutation == "title":
+        gen1_check["output"]["title"] = "Tampered title"
+    elif mutation == "non_hold_summary":
+        gen1_check["output"]["summary"] = "Everything looks good."
+    _assert_blocked(h, head=NEW)
+
+
+@pytest.mark.parametrize("include_rescan", [True, False])
+def test_prior_preplan_hold_same_head_patched_check_requires_rescan_owner(
+    hosted, include_rescan
+):
+    h = hosted
+    gen1_initial_summary = (
+        "Fail-closed review hold: `v6_pre_plan_failed_closed`. "
+        "Missing evidence: pre_plan_execution_failed."
+    )
+    gen2_patched_summary = (
+        "Fail-closed review hold: `v6_runner_failed_closed`. "
+        "Missing evidence: decision adapter requires explicit opt-in configuration."
+    )
+    _seed_qa_sensei_110_topology(
+        h,
+        gen1_is_preplan=True,
+        include_gen2_rescan=include_rescan,
+        gen1_intent_summary=gen1_initial_summary,
+        gen1_live_summary=gen2_patched_summary,
+    )
+    if include_rescan:
+        rc, result, prepared, calls = _run(h, NEW)
+        assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+        assert h.store.generation == 4
+        assert any(r["commit_id"] == NEW for r in h.pr.reviews)
+    else:
+        _assert_blocked(h, head=NEW)
 
 
 @pytest.mark.parametrize(

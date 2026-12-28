@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from review_sensei.bounded_evidence import MAX_PARTS
 from review_sensei.errors import ReviewSenseiError
 
+from ..checks import REVIEW_CHECK_EXTERNAL_ID, REVIEW_CHECK_NAME
 from ..v6_credential_matrix import GitHubEventKind
 from ..v6_pagination import PaginatedRecord
 from ..v6_recovery_ledger import (
@@ -35,8 +36,10 @@ from ..v6_recovery_ledger import (
     record_to_dict,
     verify_app_authored_record,
 )
+from ..v6_recovery_ledger import effect_tag as _effect_tag
 from ..v6_transport import DualCredentialGitHubClient
 from .effects_and_fencing import (
+    _check_create_projection,
     _inline_reply_matches_intent,
     _match_check_run_payload,
     _mention_effect_matches,
@@ -112,6 +115,40 @@ _CHECK_ONLY_HOLD_SUMMARY_PREFIXES = tuple(
     f"Fail-closed review hold: `{code}`."
     for code in sorted(_CHECK_ONLY_HOLD_REASON_CODES)
 )
+
+
+def _matches_historical_check_run_intent(
+    row: Mapping[str, Any],
+    *,
+    intent: WriteIntentRecord,
+    expected_app_id: int | None,
+    allow_same_head_update: bool,
+) -> bool:
+    """Match a historical check run, allowing in-place same-head PATCH updates only when requested."""
+    if _match_check_run_payload(
+        row, intent=intent, expected_app_id=expected_app_id
+    ) == (True, False):
+        return True
+    if not allow_same_head_update:
+        return False
+    app_info = row.get("app")
+    if (
+        type(expected_app_id) is not int
+        or expected_app_id <= 0
+        or not isinstance(app_info, Mapping)
+        or type(app_info.get("id")) is not int
+        or app_info.get("id") != expected_app_id
+        or not intent.operation_id.endswith(f":{intent.pr_head_sha}:check")
+    ):
+        return False
+    projection = _check_create_projection(row)
+    return (
+        projection["head_sha"] == intent.pr_head_sha
+        and projection["name"] == REVIEW_CHECK_NAME
+        and projection["external_id"] == REVIEW_CHECK_EXTERNAL_ID
+        and projection["output"].get("text")
+        == _effect_tag(intent.operation_id, intent.payload_sha256)
+    )
 
 
 def _is_valid_preplan_hold_payload(hold: DurableHoldRecord) -> bool:
@@ -735,23 +772,31 @@ def _published_history(
             if isinstance(charged_output, Mapping)
             else None
         )
+        has_later_same_head_rescan = any(
+            r.pr_head_sha == owner.pr_head_sha and r.generation > owner.generation
+            for r in clean_rescan_owners.values()
+        )
         allowed_charged_prefixes = (
-            f"Fail-closed review hold: `{prior_hold.reason_code}`.",
-            *_CHECK_ONLY_HOLD_SUMMARY_PREFIXES,
-            *(
-                f"Fail-closed review hold: `{code}`."
-                for code in sorted(PREPLAN_HOLD_REASONS)
-            ),
+            (
+                f"Fail-closed review hold: `{prior_hold.reason_code}`.",
+                *_CHECK_ONLY_HOLD_SUMMARY_PREFIXES,
+                *(
+                    f"Fail-closed review hold: `{code}`."
+                    for code in sorted(PREPLAN_HOLD_REASONS)
+                ),
+            )
+            if has_later_same_head_rescan
+            else (f"Fail-closed review hold: `{prior_hold.reason_code}`.",)
         )
         if (
             charged_row is None
             or charged_row["id"] != chk_effect_id
-            or _match_check_run_payload(
+            or not _matches_historical_check_run_intent(
                 charged_row,
                 intent=op_intents[0],
                 expected_app_id=request.expected_app_id,
+                allow_same_head_update=has_later_same_head_rescan,
             )
-            != (True, False)
             or charged_row.get("status") != "completed"
             or charged_row.get("conclusion") != "action_required"
             or not isinstance(charged_output, Mapping)
@@ -861,18 +906,45 @@ def _published_history(
         prior_output = (
             prior_row.get("output") if isinstance(prior_row, Mapping) else None
         )
+        has_later_same_head_rescan = any(
+            r.pr_head_sha == owner.pr_head_sha and r.generation > owner.generation
+            for r in clean_rescan_owners.values()
+        )
+        prior_summary = (
+            prior_output.get("summary") if isinstance(prior_output, Mapping) else None
+        )
+        allowed_prior_prefixes = (
+            prior_expected.summary,
+            *_CHECK_ONLY_HOLD_SUMMARY_PREFIXES,
+            *(
+                f"Fail-closed review hold: `{code}`."
+                for code in sorted(PREPLAN_HOLD_REASONS)
+            ),
+        )
         if (
             prior_row is None
             or prior_row["id"] != chk_effect_id
-            or _match_check_run_payload(
-                prior_row, intent=op_intents[0], expected_app_id=request.expected_app_id
+            or not _matches_historical_check_run_intent(
+                prior_row,
+                intent=op_intents[0],
+                expected_app_id=request.expected_app_id,
+                allow_same_head_update=has_later_same_head_rescan,
             )
-            != (True, False)
             or prior_row.get("status") != "completed"
             or prior_row.get("conclusion") != "action_required"
             or not isinstance(prior_output, Mapping)
-            or prior_output.get("title") != prior_expected.title
-            or prior_output.get("summary") != prior_expected.summary
+            or (
+                prior_output.get("title")
+                not in {prior_expected.title, _CHECK_ONLY_HOLD_TITLE}
+                if has_later_same_head_rescan
+                else prior_output.get("title") != prior_expected.title
+            )
+            or not isinstance(prior_summary, str)
+            or (
+                not prior_summary.startswith(allowed_prior_prefixes)
+                if has_later_same_head_rescan
+                else prior_summary != prior_expected.summary
+            )
         ):
             return None
         historical_check_runs.append(
@@ -995,19 +1067,36 @@ def _published_history(
             return None
         output = row.get("output") if isinstance(row, Mapping) else None
         summary_text = output.get("summary") if isinstance(output, Mapping) else None
+        has_later_same_head_rescan = any(
+            r.pr_head_sha == owner.pr_head_sha and r.generation > owner.generation
+            for r in clean_rescan_owners.values()
+        )
+        allowed_check_only_prefixes = (
+            (
+                *_CHECK_ONLY_HOLD_SUMMARY_PREFIXES,
+                *(
+                    f"Fail-closed review hold: `{code}`."
+                    for code in sorted(PREPLAN_HOLD_REASONS)
+                ),
+            )
+            if has_later_same_head_rescan
+            else _CHECK_ONLY_HOLD_SUMMARY_PREFIXES
+        )
         if (
             row is None
             or row["id"] != chk_effect_id
-            or _match_check_run_payload(
-                row, intent=op_intents[0], expected_app_id=request.expected_app_id
+            or not _matches_historical_check_run_intent(
+                row,
+                intent=op_intents[0],
+                expected_app_id=request.expected_app_id,
+                allow_same_head_update=has_later_same_head_rescan,
             )
-            != (True, False)
             or row.get("status") != "completed"
             or row.get("conclusion") != "action_required"
             or not isinstance(output, Mapping)
             or output.get("title") != _CHECK_ONLY_HOLD_TITLE
             or not isinstance(summary_text, str)
-            or not summary_text.startswith(_CHECK_ONLY_HOLD_SUMMARY_PREFIXES)
+            or not summary_text.startswith(allowed_check_only_prefixes)
         ):
             return None
         historical_check_runs.append(
