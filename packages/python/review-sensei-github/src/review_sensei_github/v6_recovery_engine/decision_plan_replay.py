@@ -440,7 +440,15 @@ def decision_plan_replay(
 
     resolved_by_key: dict[tuple[str, str, str, str], PriorFinding] = {}
     resolved_threads_seen: Counter[str] = Counter()
+    live_by_key: dict[tuple[str, str, str, str], PriorFinding] = {}
     if has_fixed_rows:
+        for p in context.prior_findings:
+            if not p.thread_id:
+                return None
+            key = (p.prior_head_sha, p.thread_id, p.instance, p.fingerprint)
+            if key in live_by_key:
+                return None
+            live_by_key[key] = p
         for p in context.resolved_prior_findings:
             if not p.thread_id:
                 return None
@@ -485,12 +493,23 @@ def decision_plan_replay(
             p = found
         else:
             exact_row = exact_fixes.get(thread_id)
-            found = resolved_by_key.get(key)
+            if key in live_by_key:
+                # A fixed row still open in live context (e.g., partial thread
+                # resolution sweep) is reconstructed from the authenticated live
+                # row and remains open in context.prior_findings.
+                found = (
+                    live_by_key[key] if resolved_threads_seen[thread_id] == 0 else None
+                )
+            else:
+                found = (
+                    resolved_by_key.get(key)
+                    if resolved_threads_seen[thread_id] == 1
+                    else None
+                )
             if (
                 exact_row is None
                 or thread_id in consumed_fixed_threads
                 or found is None
-                or resolved_threads_seen[thread_id] != 1
                 or exact_row.get("head_sha") != context.head_sha
                 or exact_row.get("status") != "fixed"
                 or exact_row.get("new_finding_id") is not None

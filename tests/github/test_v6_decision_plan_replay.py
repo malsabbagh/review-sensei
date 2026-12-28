@@ -1453,6 +1453,42 @@ class TestDecisionPlanReplay(unittest.TestCase):
         )
         self.measure.assert_called_once_with(priors, self.context.planned_batches)
 
+    def test_partial_resolution_sweep_keeps_still_open_fixed_row_live(self):
+        # RS-1024AD: Run 1 verified fixes for both thread-0 and thread-1,
+        # resolved thread-0, and stopped before resolving thread-1.
+        # thread-1 remains in context.prior_findings and must be reconstructed
+        # from the authenticated live row while staying open in replay.context.
+        priors = self._blocking_priors(2)
+        env, _ = self._build_mixed_prior_fixture(
+            priors=priors,
+            fixed_indices=(0, 1),
+            live_indices=(1,),
+            resolved_indices=(0,),
+            disposed_indices=(),
+        )
+        self.assertEqual(
+            [row["status"] for row in env["prior_finding_dispositions"]],
+            ["fixed", "fixed"],
+        )
+        replay = self.recover()
+        self.assertIsNotNone(replay)
+        self.assertEqual(replay.context.prior_findings, (priors[1],))
+        self.assertEqual(
+            replay.context.planned_batches[0].to_plan_dict(),
+            self.ledger.batch_plans[0].batches[0],
+        )
+        self.measure.assert_called_once_with(priors, self.context.planned_batches)
+
+        # Fail closed if a fixed thread appears in both live and resolved inputs.
+        self.assertIsNone(
+            self.recover(
+                context=replace(
+                    self.context,
+                    resolved_prior_findings=(priors[0], priors[1]),
+                )
+            )
+        )
+
     def test_mixed_fixed_replay_fails_closed_on_missing_or_tampered_proof(self):
         # 1. status == "fixed" missing from verified_prior_thread_fixes
         priors = self._blocking_priors(2)
