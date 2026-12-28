@@ -458,14 +458,19 @@ class HostedChatRouteTest(unittest.TestCase):
             with self.subTest(trailing_dot=name.endswith(".")):
                 policy = _GATEWAY.replace("gateway.example.invalid", name)
                 config = parse_configuration_text(policy)
+                planning = ObservedEnvironment(**_planning_environment())
                 with self.assertRaises(ReviewInputError) as preview:
                     plan_hosted_execution(config, environ=self.environment)
+                with self.assertRaises(ReviewInputError) as planner:
+                    bind_routes(config, stages=(), environ=planning)
                 with self.assertRaises(ReviewInputError) as workflow:
                     self.resolve(policy)
                 self.assertEqual(preview.exception.diagnostic, diagnostic)
+                self.assertEqual(planner.exception.diagnostic, diagnostic)
                 self.assertEqual(
                     workflow.exception.diagnostic, preview.exception.diagnostic
                 )
+                self.assertEqual(planning.lookups, [])
                 self.assertEqual(self.environment.lookups, [])
 
     def test_host_preview_and_workflow_reject_unsupported_gateway_keys_before_lookup(
@@ -477,16 +482,18 @@ class HostedChatRouteTest(unittest.TestCase):
                 _GATEWAY.replace("OPENAI_COMPATIBLE_API_KEY", key)
             )
             with self.subTest(key=key):
+                planning = ObservedEnvironment(**_planning_environment())
                 with self.assertRaises(ReviewInputError) as preview:
                     plan_hosted_execution(config, environ=self.environment)
                 with self.assertRaises(ReviewInputError) as workflow:
-                    bind_routes(config, stages=(), environ=_planning_environment())
+                    bind_routes(config, stages=(), environ=planning)
                 self.assertEqual(
                     preview.exception.diagnostic, "v6_undeclared_provider_credential"
                 )
                 self.assertEqual(
                     workflow.exception.diagnostic, preview.exception.diagnostic
                 )
+                self.assertEqual(planning.lookups, [])
                 self.assertEqual(self.environment.lookups, [])
 
     def test_missing_gateway_key_never_falls_back_to_first_party(self):

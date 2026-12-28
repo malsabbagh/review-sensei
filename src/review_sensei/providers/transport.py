@@ -19,6 +19,7 @@ from urllib.error import URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPHandler, HTTPSHandler, Request
 
+from .._cancellation import defer_interrupt
 from ..errors import ProviderError
 
 _TRANSIENT_NETWORK_ERRNOS = frozenset(
@@ -218,7 +219,11 @@ class _CancellationSafeHTTPResponse(http.client.HTTPResponse):
     fp = None  # type: ignore[assignment]
 
     def __init__(self, sock: socket.socket, *args: Any, **kwargs: Any) -> None:
-        super().__init__(sock, *args, **kwargs)
+        # CPython runs the CLI handler on the main thread even if a worker
+        # receives the signal. Finish sock.makefile() before unwinding so a
+        # partially initialized SocketIO never reaches its finalizer.
+        with defer_interrupt():
+            super().__init__(sock, *args, **kwargs)
         deadline = _RESPONSE_DEADLINE.get()
         if deadline is not None:
             self.fp = _ResponseBuffer(_DeadlineReader(self.fp, sock, deadline))

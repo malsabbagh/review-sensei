@@ -151,6 +151,8 @@ def _require_isolated_provider_bindings(workflow, call, review_env, names):
     def check(node, *, condition=False):
         if isinstance(node, dict):
             for key, value in node.items():
+                # WorkflowLoader.compose_node rejects aliases before creating
+                # any mapping, so this object occurs only at the verified step.
                 if node is review_env and key in names:
                     continue  # Already verified byte-for-byte against the plan.
                 if key.casefold() == "secrets" and node is not call:

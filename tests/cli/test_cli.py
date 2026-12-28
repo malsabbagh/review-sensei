@@ -78,6 +78,36 @@ class FakeRegistry:
 
 
 class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
+    def test_cli_defers_cancellation_only_until_response_construction_finishes(self):
+        import signal
+
+        from review_sensei._cancellation import defer_interrupt
+        from review_sensei.cli import _sigterm_as_keyboard_interrupt
+
+        original_int = signal.getsignal(signal.SIGINT)
+        original_term = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGINT, original_int)
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        with _sigterm_as_keyboard_interrupt():
+            for name in (signal.SIGINT, signal.SIGTERM):
+                handler = signal.getsignal(name)
+                completed = []
+                with self.subTest(name=name), self.assertRaises(KeyboardInterrupt):
+                    with defer_interrupt():
+                        with defer_interrupt():
+                            handler(name, None)
+                        completed.append(True)
+                self.assertEqual(completed, [True])
+                with self.assertRaises(KeyboardInterrupt):
+                    handler(name, None)
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+        self.assertIs(signal.getsignal(signal.SIGTERM), original_term)
+        for custom in (signal.SIG_IGN, lambda *_: None):
+            signal.signal(signal.SIGINT, custom)
+            with _sigterm_as_keyboard_interrupt():
+                self.assertIs(signal.getsignal(signal.SIGINT), custom)
+            self.assertIs(signal.getsignal(signal.SIGINT), custom)
+
     @unittest.skipUnless(
         os.name == "posix",
         "SIGTERM delivery to a Python handler is POSIX; Windows job "

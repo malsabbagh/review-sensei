@@ -210,12 +210,14 @@ def resolve_hosted_execution(
         resolved.backend == "openai-compatible"
         and not supports_first_party_chat_endpoint(resolved.base_url)
     ):
-        host = validate_openai_compatible_endpoint(
+        # The validator returns the case-folded IDNA ASCII name. Ignore
+        # the DNS root dot as well before selecting a gateway credential.
+        ascii_host = validate_openai_compatible_endpoint(
             resolved.base_url, allow_custom_endpoint=resolved.allow_custom_endpoint
         )
         if (
             not resolved.allow_custom_endpoint
-            or host.rstrip(".") == ALLOWLISTED_OPENAI_HOSTNAME
+            or ascii_host.rstrip(".") == ALLOWLISTED_OPENAI_HOSTNAME
         ):
             raise ConfigurationError(
                 "Hosted gateways require a distinct, explicitly trusted HTTPS endpoint",
