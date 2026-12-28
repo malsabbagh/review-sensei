@@ -4,9 +4,10 @@ import errno
 import http.client
 import math
 import re
+import signal
 import socket
 import ssl
-from threading import TIMEOUT_MAX
+from threading import TIMEOUT_MAX, current_thread, main_thread
 from typing import Any
 from urllib.error import URLError
 from urllib.parse import urlsplit
@@ -121,6 +122,24 @@ class _CancellationSafeHTTPResponse(http.client.HTTPResponse):
     # initialization and cleanup continue to own the instance's file object.
     # typeshed omits the None state that HTTPResponse itself uses after close.
     fp = None  # type: ignore[assignment]
+
+    def __init__(self, sock: socket.socket, *args: Any, **kwargs: Any) -> None:
+        if (
+            not hasattr(signal, "pthread_sigmask")
+            or current_thread() is not main_thread()
+        ):
+            super().__init__(sock, *args, **kwargs)
+            return
+        # On Python 3.13 an interrupt inside sock.makefile() can finalize a
+        # SocketIO before it owns its socket. Defer POSIX cancellation only
+        # while constructing the wrapper, never while reading the response.
+        previous = signal.pthread_sigmask(
+            signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM}
+        )
+        try:
+            super().__init__(sock, *args, **kwargs)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
 class _CancellationSafeHTTPConnection(http.client.HTTPConnection):

@@ -639,21 +639,26 @@ ResourceBudgetTracker.admit_transport_retry = observe
     @unittest.skipUnless(os.name == "posix", "POSIX signal delivery")
     def test_fresh_cli_cancels_cleanly_at_response_initialization_boundaries(self):
         for signum in (signal.SIGINT, signal.SIGTERM):
-            for initialized in (False, True):
+            for target, initialized in (
+                ("http.client.HTTPResponse", False),
+                ("http.client.HTTPResponse", True),
+                ("socket.SocketIO", False),
+            ):
                 # Deliver a real signal at the otherwise nondeterministic
-                # HTTPResponse construction window, in the fresh CLI only.
+                # response and inner socket construction boundaries.
                 initialize = "    original(self, *args, **kwargs)\n"
                 bootstrap_prefix = (
-                    "import http.client,os,signal\n"
-                    "original=http.client.HTTPResponse.__init__\n"
+                    "import http.client,os,signal,socket\n"
+                    f"original={target}.__init__\n"
                     "def interrupt(self,*args,**kwargs):\n"
+                    f"    {target}.__init__=original\n"
                     + (initialize if initialized else "")
                     + f"    os.kill(os.getpid(), {int(signum)})\n"
                     + ("" if initialized else initialize)
-                    + "http.client.HTTPResponse.__init__=interrupt\n"
+                    + f"{target}.__init__=interrupt\n"
                 )
                 with (
-                    self.subTest(signal=signum, initialized=initialized),
+                    self.subTest(signal=signum, target=target, initialized=initialized),
                     tempfile.TemporaryDirectory() as directory,
                     self.blocked_transport() as (endpoint, entered),
                 ):
