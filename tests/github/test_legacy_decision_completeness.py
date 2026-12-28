@@ -1382,6 +1382,83 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
             merged_with_discarded_assessed.decision_pass,
         )
 
+        # RS-2FC485: Batch 1 retains assessed copies of A and B; batch 2 reports
+        # A and B as unprocessed with a valid mixed histogram and no row-level
+        # provenance; batch 3 retains unprocessed C with budget_exhausted.
+        # Because none of batch 2's unprocessed rows contribute to the retained
+        # unprocessed output, skip provenance reconstruction for batch 2 so the
+        # merged receipt keeps {"budget_exhausted": 1} and primary_complete.
+        from review_sensei.human_assessment import finding_instance_fingerprint
+
+        ab_a = decision_engine.ReviewComment(
+            path="src/ab_a.py",
+            line=1,
+            side="RIGHT",
+            body="Assessed-first finding A",
+            blocking=True,
+        )
+        ab_b = decision_engine.ReviewComment(
+            path="src/ab_b.py",
+            line=2,
+            side="RIGHT",
+            body="Assessed-first finding B",
+            blocking=True,
+        )
+        c_only = decision_engine.ReviewComment(
+            path="src/c_only.py",
+            line=3,
+            side="RIGHT",
+            body="Retained unprocessed finding C",
+            blocking=True,
+        )
+        b1_assessed_ab = ReviewResult(
+            "Batch 1 assessed A/B",
+            (ab_a, ab_b),
+            "cloud-ollama",
+            model="test-model",
+            review_status="complete",
+            decision_pass=with_legacy_completeness(
+                deferred_fixture._make_sample_dp(
+                    (ab_a, ab_b),
+                    status="complete",
+                    calls=1,
+                    input_bytes=12_000,
+                    output_bytes=128,
+                    output_reserved=512,
+                ),
+                head_sha=HEAD,
+                primary_complete=True,
+                claims=tuple(finding_instance_fingerprint(c) for c in (ab_a, ab_b)),
+            ),
+        )
+        b2_shadowed_mixed_ab = self._build_legacy_unprocessed_result(
+            (ab_a, ab_b),
+            reasons_by_idx={0: "budget_exhausted", 1: "transport_timeout"},
+            with_origin_provenance=False,
+        )
+        b3_unprocessed_c = self._build_legacy_unprocessed_result(
+            (c_only,),
+            reasons_by_idx={0: "budget_exhausted"},
+        )
+        merged_shadowed_batch = _merge_batch_results(
+            (b1_assessed_ab, b2_shadowed_mixed_ab, b3_unprocessed_c),
+            provider_name="cloud-ollama",
+            model_name="test-model",
+            has_unsupported=False,
+        )
+        self.assertEqual(len(merged_shadowed_batch.comments), 3)
+        self.assertEqual(merged_shadowed_batch.review_status, "partial")
+        self.assertEqual(merged_shadowed_batch.decision_pass["schema_version"], "1.2")
+        self.assertIs(merged_shadowed_batch.decision_pass["primary_complete"], True)
+        self.assertEqual(
+            merged_shadowed_batch.decision_pass["unprocessed_reasons"],
+            {"budget_exhausted": 1},
+        )
+        self.assertEqual(
+            canonical_decision_receipt(merged_shadowed_batch.decision_pass),
+            merged_shadowed_batch.decision_pass,
+        )
+
     def test_multi_batch_200_plus_67_drop_retains_resumable_primary_complete_receipt(
         self,
     ):

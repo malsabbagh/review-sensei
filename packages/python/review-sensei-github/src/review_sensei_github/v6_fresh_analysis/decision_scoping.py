@@ -805,6 +805,11 @@ def _merge_decision_passes(
                     dedup_counts[key] += count
                 covered_unprocessed_keys.update(batch_unproc_keys)
                 continue
+            # If none of this batch's unprocessed rows survived into the merged
+            # unprocessed inventory (e.g., all were shadowed by earlier assessed
+            # copies or dropped by bounding), skip row-level reason resolution.
+            if not any(k in retained_unprocessed_keys for k in batch_unproc_keys):
+                continue
             row_reasons: dict[int, str] | None
             if len(raw_reasons) == 1 and batch.decision_origin_provenance is None:
                 only_reason = next(iter(raw_reasons))
