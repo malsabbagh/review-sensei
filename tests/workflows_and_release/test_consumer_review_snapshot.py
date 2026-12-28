@@ -752,6 +752,43 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
             self.assertEqual(len(checks), last)
             self.assertEqual(self.checks["check_runs"][0]["conclusion"], "success")
 
+    def test_a_marker_added_during_a_later_review_lookup_invalidates_the_snapshot(self):
+        self.provider_failure()
+        for verify, padding in product((False, True), (0, 100)):
+            earlier = dict(
+                self.approval_effect,
+                id=2400,
+                submitted_at="2026-12-15T00:04:50Z",
+                body="Ordinary discussion",
+            )
+            self.other_publications = [
+                earlier,
+                *(
+                    dict(self.approval, id=1200 + i, commit_id=TAG)
+                    for i in range(padding)
+                ),
+                dict(earlier, id=2401),
+            ]
+            observed = []
+
+            def edit(path, **kwargs):
+                result = deepcopy(self.read(path, **kwargs))
+                if path == "pulls/7/reviews/2400":
+                    observed.append(2400)
+                if path == "pulls/7/reviews/2401" and 2400 in observed:
+                    observed.append(2401)
+                    earlier["body"] = effect_tag("later", "c" * 64)
+                return result
+
+            with (
+                self.subTest(verify=verify, padding=padding),
+                patch.object(policy, "api", edit),
+                self.assertRaisesRegex(policy.Ineligible, "App publication changed"),
+            ):
+                self.probe(verify=verify)
+            self.assertEqual(observed[:2], [2400, 2401])
+            self.assertEqual(self.checks["check_runs"][0]["conclusion"], "success")
+
     def test_earlier_page_dismissal_during_closing_live_reads(self):
         self.provider_failure()
         self.other_publications = [

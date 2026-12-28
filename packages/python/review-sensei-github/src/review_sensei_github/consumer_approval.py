@@ -1765,13 +1765,22 @@ def probe(
         f"actions/runs/{run_id}/attempts/1/jobs?per_page=100", repository=slug
     )
     jobs = attempt_jobs(run_id, head, data, attempt=1)
+    # A job or step name only has meaning in the authenticated caller and
+    # signed first-attempt workflow. This includes ordinary human retries.
+    source = confirm_workflow(original, head, target[2], ctx=ctx)
     if (
         human
         and original["conclusion"] in {"cancelled", "timed_out"}
-        and len(jobs) == 1
+        and len(jobs) <= 1
     ):
-        # The interruption can occur during planning or before the next job
-        # is scheduled. This permits ordinary review, never approval recovery.
+        # A complete empty inventory means no job was scheduled. Either
+        # interruption permits ordinary review only, never approval recovery.
+        require(
+            current["referenced_workflows"] == original["referenced_workflows"],
+            "Interrupted workflow changed.",
+        )
+        if not jobs:
+            return ordinary_review()
         plan = jobs[0]
         require(
             plan["name"] == "review / plan"
@@ -1784,11 +1793,9 @@ def probe(
                 and step["name"]
                 and step["name"] != REVIEW
                 for step in plan["steps"]
-            )
-            and current["referenced_workflows"] == original["referenced_workflows"],
+            ),
             "Unconfirmed plan-only interruption.",
         )
-        confirm_workflow(original, head, target[2], ctx=ctx)
         return ordinary_review()
     actual = original_review_job(jobs)
     # Cancellation during artifact upload can mask an earlier provider hold.
@@ -1803,7 +1810,6 @@ def probe(
         return ordinary_review()
     require(original["conclusion"] == "failure", "Original run did not fail.")
     job = review_job(run_id, head, data)
-    source = confirm_workflow(original, head, target[2], ctx=ctx)
     expected = attestation(rid, pr, head, target[2], run_id)
     try:
         result = requests.outcome(ctx.repository, job)
@@ -1996,10 +2002,14 @@ def probe(
     if reads.tail and all(row.review_id != approved for row in reads.tail[1]):
         confirm_witness(approved)
     confirm_inventory()
-    # An ordinary App comment can acquire a marker without adding a row.
-    # Recheck all App reviews for this commit, on every page, under the same
-    # request and time limits. Confirm the end separately for new submissions.
-    for review_id in sorted(approval.identities):
+    # Bracket one common observation with matching identities. A previously
+    # unmarked comment can change while a later ID is in flight, without
+    # adding a row. The turning point is read once. Neither pass resets
+    # the request or time limits, and no discrepancy is retried.
+    ordered = sorted(approval.identities)
+    for review_id in ordered:
+        confirm_witness(review_id)
+    for review_id in reversed(ordered[:-1]):
         confirm_witness(review_id)
     reads.confirm_end(ctx.repository, pr)
     return {

@@ -333,6 +333,64 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
                     self.probe(verify=True)
         self.log.assert_not_called()
 
+    def test_interrupted_before_scheduling_requires_verified_empty_history(self):
+        self.jobs = {"total_count": 0, "jobs": []}
+        for conclusion in ("cancelled", "timed_out"):
+            with (
+                self.subTest(conclusion=conclusion),
+                patch.dict(self.original, conclusion=conclusion),
+            ):
+                self.assertEqual(self.probe(verify=True), "review")
+                with self.assertRaises(policy.Ineligible):
+                    self.probe(inspect=True)
+                with (
+                    patch.dict(self.current, triggering_actor=BOT),
+                    patch.dict(os.environ, TRIGGERING_ACTOR=BOT["login"]),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=True)
+                for row, changes in (
+                    (self.jobs, {"total_count": 1}),
+                    (self.jobs, {"total_count": False}),
+                    (self.current, {"referenced_workflows": []}),
+                    (self.tag, {"verification": {"verified": False}}),
+                    (self.file, {"content": "bm90LXRoZS1jYWxsZXI="}),
+                    (self.original, {"conclusion": "failure"}),
+                ):
+                    with (
+                        self.subTest(changes=changes),
+                        patch.dict(row, changes),
+                        self.assertRaises(policy.Ineligible),
+                    ):
+                        self.probe(verify=True)
+        self.log.assert_not_called()
+
+    def test_ordinary_step_outcomes_require_the_signed_workflow(self):
+        for outcome in ("success", "skipped", "skipped job"):
+            changes = (
+                {"conclusion": "skipped", "steps": []}
+                if outcome == "skipped job"
+                else {}
+            )
+            with (
+                self.subTest(outcome=outcome),
+                patch.dict(self.job["steps"][6], conclusion=outcome),
+                patch.dict(self.job, changes),
+            ):
+                self.assertEqual(self.probe(verify=True), "review")
+                for row, invalid in (
+                    (self.file, {"content": "bm90LXRoZS1jYWxsZXI="}),
+                    (self.tag, {"verification": {"verified": False}}),
+                    (self.original, {"referenced_workflows": []}),
+                ):
+                    with (
+                        self.subTest(invalid=invalid),
+                        patch.dict(row, invalid),
+                        self.assertRaises(policy.Ineligible),
+                    ):
+                        self.probe(verify=True)
+        self.log.assert_not_called()
+
     def test_interrupted_attempt_needs_an_unambiguous_review_step(self):
         self.provider_failure()
         steps = self.job["steps"]
@@ -591,7 +649,9 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
         # the actual first attempt before entering ordinary review.
         review = WorkflowOperation(HEAD, "review", MagicMock(), base_sha=BASE)
         config = self.t / ".reviewsensei.yml"
-        limit = 16
+        # Retain four transport reads after authenticating both caller
+        # revisions and the recorded signed workflow on this ordinary path.
+        limit = 16 + 3
         config.write_text(f"schema: 1\napi_request_limit: {limit}\n")
         reads = []
 
@@ -618,7 +678,14 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
         ):
             self.cli("pull_request", review)
         review.verify.assert_called_once_with()
-        self.assertGreaterEqual(len(reads), 2)
+        for revision in (HEAD, BASE):
+            self.assertEqual(
+                self.reads.count((f"contents/{policy.CALLER}?ref={revision}", SLUG)), 1
+            )
+        self.assertEqual(self.reads.count(("git/tags/" + self.tag["sha"], REPO)), 1)
+        self.assertEqual(
+            [urlsplit(url).path for url in reads], ["/user", "/installation"] * 2
+        )
         self.assertEqual(
             len(reads) + len(self.reads) + 2 * runner.EVENT_READ_ATTEMPTS, limit
         )

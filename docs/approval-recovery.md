@@ -695,10 +695,12 @@ holds before review.
   the workflow reports `skipped` or `success`. The retry checks that history
   again. Any competing execution or incomplete listing stops approval
   recovery. An ordinary human retry of a different failure checks its own
-  selected run first and retains its normal behavior.
+  selected run first. The verifier authenticates the caller on both revisions
+  and the signed workflow used by the first attempt before it trusts even a
+  successful or skipped review step.
 - If cancellation or timeout interrupted the first attempt, an authenticated
-  human may restart ordinary review when the complete job list contains
-  only a finished `review / plan` job. Its conclusion must be `success`,
+  human may restart ordinary review when the complete job list is empty
+  or contains only a finished `review / plan` job. If present, its conclusion must be `success`,
   `cancelled` or `timed_out`. The caller and signed workflow must match
   and the plan must contain no review step. This retry can use inference.
   It grants no approval and is unavailable to the inspector and bot.
@@ -808,8 +810,10 @@ holds before review.
   must still have the same attempt number and triggering actor. After the
   closing workflow inventory, PR and App check, the verifier confirms every
   App review on this commit by ID, including ordinary comments that could
-  gain a publication marker. It then checks that the first position beyond
-  the observed review history is still empty.
+  gain a publication marker. After reading the last ID it compares the preceding
+  identities again in reverse order. A change during the first pass stops
+  recovery. Both passes share the original limits. It then checks that the first
+  position beyond the observed review history is still empty.
   A full final page requires another read to confirm the end of history.
   Exhausted limits, overlapping pages or a missing verdict stop recovery.
   Downstream recovery only accepts PRs targeting the repository's default
