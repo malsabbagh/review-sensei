@@ -1976,6 +1976,27 @@ def _receipted_review_proof(
         for r in records
         if isinstance(r, BatchPlanRecord) and r.operation_id == receipt.operation_id
     ]
+    envelope = record.findings_payload[0]
+    env_inventory = envelope.get("inventory_sha256")
+    inventory_tags = {
+        tag.split(":", 2)[2]
+        for tag in record.required_evidence_digests
+        if tag.startswith(("v6:inventory_sha256:", "v6:inventory:"))
+    }
+    merge_bases = {
+        tag.split(":", 2)[2]
+        for tag in record.required_evidence_digests
+        if tag.startswith(("v6:merge_base_sha:", "v6:merge_base:"))
+    }
+
+    def _plan_matches_result(plan: BatchPlanRecord) -> bool:
+        if plan.pr_head_sha != head:
+            return False
+        if isinstance(env_inventory, str) and plan.inventory_sha256 != env_inventory:
+            return False
+        if inventory_tags and inventory_tags != {plan.inventory_sha256}:
+            return False
+        return not (merge_bases and merge_bases != {plan.merge_base_sha})
 
     def _binding_value(name: str, alias: str, size: int) -> str | None:
         values = {
@@ -1983,11 +2004,18 @@ def _receipted_review_proof(
             for tag in record.required_evidence_digests
             if tag.startswith((f"v6:{name}:", f"v6:{alias}:"))
         }
-        values.update(getattr(plan, name) for plan in plans)
+        # Never backfill missing policy/config tags from a BatchPlanRecord.
         if len(values) != 1:
             return None
         value = next(iter(values))
-        return value if re.fullmatch(rf"[0-9a-f]{{{size}}}", value) else None
+        if re.fullmatch(rf"[0-9a-f]{{{size}}}", value) is None:
+            return None
+        if any(
+            not _plan_matches_result(plan) or getattr(plan, name) != value
+            for plan in plans
+        ):
+            return None
+        return value
 
     bases = {
         digest.split(":", 2)[2]

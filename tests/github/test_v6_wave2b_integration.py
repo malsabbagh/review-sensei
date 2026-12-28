@@ -1644,6 +1644,89 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         # Confirm the unmutated baseline still passes.
         self.assertEqual(self._successor_history(head).prior_findings, ())
 
+        # Missing configuration_digest must never be backfilled from a
+        # same-operation BatchPlanRecord (whether on another head or the same head).
+        missing_config = tuple(
+            d for d in original_digests if not d.startswith("v6:configuration_digest:")
+        )
+        _, current_config = self._trusted_digests()
+        for plan_label, plan_head in (("other_head", "e" * 40), ("same_head", HEAD_A)):
+            borrowed_plan = BatchPlanRecord(
+                record_id=f"plan:{origin_rec.operation_id}:{plan_label}",
+                operation_id=origin_rec.operation_id,
+                base_sha=base_sha,
+                merge_base_sha=base_sha,
+                pr_head_sha=plan_head,
+                inventory_sha256="c" * 64,
+                policy_digest=policy,
+                configuration_digest=current_config,
+                max_provider_calls=2,
+                batches=(),
+                non_text_changes=(),
+            )
+            with (
+                self.subTest(backfill=plan_label),
+                patch.dict(
+                    origin_entry,
+                    body=format_v6_record_marker(
+                        replace(origin_rec, required_evidence_digests=missing_config)
+                    ),
+                ),
+                patch.object(
+                    self.pr,
+                    "comments",
+                    [
+                        *self.pr.comments,
+                        {
+                            "id": 999998,
+                            "user": dict(original["user"]),
+                            "performed_via_github_app": {"id": APP_ID},
+                            "body": format_v6_record_marker(borrowed_plan),
+                        },
+                    ],
+                ),
+            ):
+                assert_open()
+                history = self._successor_history(head)
+                rc, out = self._review_successor(
+                    head, replace(history, prior_findings=())
+                )
+                self.assertNotEqual(rc, 0)
+                self.assertIn(
+                    "approval_blocking_thread_open", out["post_delivery_diagnostics"]
+                )
+                self.assertNotIn("approval_review_id", out)
+
+        # A same-operation BatchPlanRecord on another head also fails even when
+        # all tags are present on the result record.
+        mismatched_head_plan = BatchPlanRecord(
+            record_id=f"plan:{origin_rec.operation_id}:wrong-head",
+            operation_id=origin_rec.operation_id,
+            base_sha=base_sha,
+            merge_base_sha=base_sha,
+            pr_head_sha="e" * 40,
+            inventory_sha256="c" * 64,
+            policy_digest=policy,
+            configuration_digest=current_config,
+            max_provider_calls=2,
+            batches=(),
+            non_text_changes=(),
+        )
+        with patch.object(
+            self.pr,
+            "comments",
+            [
+                *self.pr.comments,
+                {
+                    "id": 999997,
+                    "user": dict(original["user"]),
+                    "performed_via_github_app": {"id": APP_ID},
+                    "body": format_v6_record_marker(mismatched_head_plan),
+                },
+            ],
+        ):
+            assert_open()
+
         # A conflicting BatchPlanRecord for the rescan also withholds reuse.
         scan_op = next(
             record.operation_id
