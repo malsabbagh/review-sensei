@@ -344,8 +344,19 @@ class OpenAIConfigurationTests(IsolatedWorkingDirectoryMixin, unittest.TestCase)
         self.assertIn("did not contain review text", error)
         self.assertTrue(self.requests)
 
+    def test_host_plan_rejects_a_local_only_gateway_reference(self):
+        self.write_config(configuration(credential="GATEWAY_KEY"))
+        self.environment = {"GATEWAY_KEY": KEY}
+        status, output, error = self.invoke(["host-plan", "--json"])
+        self.assertEqual(status, 2, error)
+        self.assertFalse(output)
+        self.assertNotIn("GATEWAY_KEY", error)
+        self.assertEqual(self.requests, [])
+        self.assertEqual(self.adapters, [])
+
     def test_read_only_commands_report_permission_and_validate_same_endpoint(self):
-        self.write_config()
+        self.write_config(configuration(credential="OPENAI_COMPATIBLE_API_KEY"))
+        self.environment = {"OPENAI_COMPATIBLE_API_KEY": KEY}
         for command in ("doctor", "plan", "host-plan"):
             with self.subTest(command=command):
                 status, output, error = self.invoke([command, "--json"])

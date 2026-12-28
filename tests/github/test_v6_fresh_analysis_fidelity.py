@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import io
 import json
 import os
 import random
@@ -155,6 +154,7 @@ from tests.github.test_v6_post_delivery import (
     _FakeGitHub,
     _receipt,
 )
+from tests.support.framed_response import framed_response
 from tests.support.provider_common_flow_contract import assert_transport_admission
 
 OWNER = "octo-org"
@@ -385,14 +385,22 @@ def _sample_decision_pass(
 
 def _reviewed_response(request, **_transport):
     assert_transport_admission(request)
-    return io.BytesIO(
+    return framed_response(
         json.dumps(
             {
                 "model": "gpt-4o-mini",
+                "usage": {
+                    "prompt_tokens": 20,
+                    "completion_tokens": 8,
+                    "total_tokens": 28,
+                },
                 "choices": [
                     {
                         "finish_reason": "stop",
-                        "message": {"content": '{"summary":"Reviewed","comments":[]}'},
+                        "message": {
+                            "role": "assistant",
+                            "content": '{"summary":"Reviewed","comments":[]}',
+                        },
                     }
                 ],
             }
@@ -449,9 +457,7 @@ class V6FragmentDiscoveryTests(unittest.TestCase):
 
         self.send = mock.Mock(side_effect=_reviewed_response)
         self.enterContext(
-            mock.patch.object(
-                self.ctx.service.provider, "_opener", SimpleNamespace(open=self.send)
-            )
+            mock.patch.object(self.ctx.service.provider._safe_opener, "open", self.send)
         )
 
     def test_authenticated_sections_retain_exact_hunks_in_one_call(self) -> None:
@@ -2636,9 +2642,7 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
             )
 
             send = mock.Mock(side_effect=_reviewed_response)
-            with mock.patch.object(
-                ctx.service.provider, "_opener", SimpleNamespace(open=send)
-            ):
+            with mock.patch.object(ctx.service.provider._safe_opener, "open", send):
                 execute_v6_batch(
                     ctx, ctx.planned_batches[0], remaining_provider_calls=1
                 )

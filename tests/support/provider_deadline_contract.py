@@ -626,8 +626,8 @@ ResourceBudgetTracker.admit_transport_retry = observe
             self.assertEqual(outcome["provider_calls"], 1)
             self.assertEqual(outcome["retry_attempts"], 0)
             self.assertEqual(outcome["response_bytes"], 0)
-            if expect_early or "output_budget" in result["summary"]:
-                self.assertIn("output_budget", result["summary"])
+            if expect_early or "provider_failed" in result["summary"]:
+                self.assertIn("provider_failed", result["summary"])
                 self.assertNotIn("deadline_exceeded", result["summary"])
                 remaining, reserved = json.loads((root / "retry.json").read_text())
                 self.assertGreater(remaining, 0)

@@ -54,6 +54,7 @@ from tests.github.test_v6_wave2b_integration import (
     REPO_ID,
     _Wave2BHarness,
 )
+from tests.support.framed_response import fixture_chat_adapter, framed_response
 
 HEAD_B = "e" * 40
 
@@ -243,17 +244,30 @@ class _MatrixHarnessMixin(unittest.TestCase):
                     if request.full_url.endswith("/api/generate")
                     else {
                         "model": body["model"],
+                        "usage": {
+                            "prompt_tokens": 20,
+                            "completion_tokens": 8,
+                            "total_tokens": 28,
+                        },
                         "choices": [
-                            {"finish_reason": "stop", "message": {"content": encoded}}
+                            {
+                                "finish_reason": "stop",
+                                "message": {"role": "assistant", "content": encoded},
+                            }
                         ],
                     }
                 )
-                return io.BytesIO(json.dumps(envelope).encode("utf-8"))
+                return framed_response(json.dumps(envelope).encode("utf-8"))
 
+            h.sandbox.enter_context(
+                patch(
+                    "review_sensei.providers.registry.OpenAICompatibleProvider",
+                    partial(fixture_chat_adapter, OpenAICompatibleProvider, respond),
+                )
+            )
             for cls, seam in (
                 (OllamaProvider, "opener"),
                 (OpenRouterProvider, "_test_opener"),
-                (OpenAICompatibleProvider, "opener"),
             ):
                 h.sandbox.enter_context(
                     patch(

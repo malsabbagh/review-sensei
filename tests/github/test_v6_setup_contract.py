@@ -283,7 +283,7 @@ class V6SetupContractTests(unittest.TestCase):
                 (
                     "true" if is_mention else "false",
                     "hosted",
-                    "OPENAI_API_KEY",
+                    "OPENAI_COMPATIBLE_API_KEY",
                     "diagnostics",
                 ),
             )
@@ -298,7 +298,7 @@ class V6SetupContractTests(unittest.TestCase):
                             "hosted",
                             "https://gateway.example.invalid/v1",
                             True,
-                            "OPENAI_API_KEY",
+                            "OPENAI_COMPATIBLE_API_KEY",
                             None,
                         ],
                         separators=(",", ":"),
@@ -352,7 +352,9 @@ class V6SetupContractTests(unittest.TestCase):
                     self.assertIn("trusted inference plan changed", err.getvalue())
                     self.assertFalse(outcome.exists())
                 policy.write_bytes(
-                    original.replace(b"OPENAI_API_KEY", b"UNDECLARED_GATEWAY_KEY")
+                    original.replace(
+                        b"OPENAI_COMPATIBLE_API_KEY", b"UNDECLARED_GATEWAY_KEY"
+                    )
                 )
                 planner_before = output.read_bytes()
                 with self.assertRaises(ReviewInputError) as undeclared:
@@ -710,6 +712,76 @@ class V6SetupContractTests(unittest.TestCase):
         migrated, _diff = migrate_caller_preserving_customizations(v5_with_comment)
         self.assertTrue(inspect_installed_caller_drift(migrated).is_current)
 
+    def test_both_release_paths_require_the_managed_three_key_caller(self):
+        source = (ROOT / CALLER).read_text()
+        original = "      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}\n"
+        gateway = "      OPENAI_COMPATIBLE_API_KEY: ${{ secrets.OPENAI_COMPATIBLE_API_KEY }}\n"
+        self.assertEqual(source.count(original), 1)
+        for case, replacement in (
+            ("gateway", original + gateway),
+            ("missing", ""),
+            ("remapped", original.replace("secrets.OPENAI", "secrets.OLLAMA")),
+        ):
+            with self.subTest(case=case):
+                self.caller.write_text(source.replace(original, replacement))
+                caller = surface.workflow_data(self.caller.read_text())
+                with self.assertRaisesRegex(ValueError, "forward each named provider"):
+                    surface._validate_v6_surface(self.repo, caller)
+                with self.assertRaisesRegex(ValueError, "forward each named provider"):
+                    surface.validate_v6_source_surface(self.repo)
+
+    def test_shared_review_environment_is_rejected_during_yaml_loading(self):
+        self.caller.write_bytes((ROOT / CALLER).read_bytes())
+        source = self.callee.read_text()
+        prefix, review = source.split("      - name: Run ReviewSensei v6 review\n")
+        self.assertIn("        env:\n", review)
+        self.callee.write_text(
+            prefix
+            + "      - name: Run ReviewSensei v6 review\n"
+            + review.replace("        env:\n", "        env: &review_env\n", 1)
+            + "\n      - name: Synthetic second consumer\n"
+            + "        env: *review_env\n"
+            + "        run: echo fixture\n"
+        )
+        caller = surface.workflow_data(self.caller.read_text())
+        with self.assertRaisesRegex(ValueError, "workflow aliases are unsupported"):
+            surface._validate_v6_surface(self.repo, caller)
+        with self.assertRaisesRegex(ValueError, "workflow aliases are unsupported"):
+            surface.validate_v6_source_surface(self.repo)
+
+    def test_previous_three_key_workflow_is_still_a_valid_rollback_target(self):
+        self.caller.write_bytes((ROOT / CALLER).read_bytes())
+        caller = surface.workflow_data(self.caller.read_text())
+        self.assertTrue(surface._validate_v6_surface(self.repo, caller))
+        source = self.callee.read_text()
+        declaration = "      OPENAI_COMPATIBLE_API_KEY:\n        required: false\n"
+        binding = "          OPENAI_COMPATIBLE_API_KEY: ${{ needs.plan.outputs.credential == 'OPENAI_COMPATIBLE_API_KEY' && secrets.OPENAI_COMPATIBLE_API_KEY || '' }}\n"
+        self.assertIn(declaration, source)
+        self.assertIn(binding, source)
+        for part in (declaration, binding):
+            self.callee.write_text(source.replace(part, ""))
+            with self.assertRaises(ValueError):
+                surface.validate_v6_source_surface(self.repo)
+            with self.assertRaises(ValueError):
+                surface._validate_v6_surface(self.repo, caller)
+        rollback = source.replace(declaration, "").replace(binding, "")
+        self.callee.write_text(rollback)
+        self.assertTrue(surface._validate_v6_surface(self.repo, caller))
+        self.assertEqual(
+            surface.validate_v6_source_surface(self.repo)["status"], "PASS"
+        )
+        review = rollback.index("      - name: Run ReviewSensei v6 review\n")
+        pos = rollback.index("        env:\n", review) + len("        env:\n")
+        self.callee.write_text(
+            rollback[:pos] + "          BASH_ENV: fixture\n" + rollback[pos:]
+        )
+        for mode in (False, True):
+            with (
+                self.subTest(workflow_source=mode),
+                self.assertRaisesRegex(ValueError, "approved.*environment"),
+            ):
+                surface._validate_v6_surface(self.repo, caller, workflow_source=mode)
+
     def test_rejects_changes_to_actual_v6_binding_type_default_or_secret(self):
         self.caller.write_bytes((ROOT / CALLER).read_bytes())
         for path, old, new in (
@@ -718,6 +790,21 @@ class V6SetupContractTests(unittest.TestCase):
             (self.caller, "secrets.OPENAI_API_KEY", "secrets.OLLAMA_API_KEY"),
             (self.caller, "      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}\n", ""),
             (self.callee, "type: string", "type: number"),
+            (
+                self.callee,
+                "secrets.OPENAI_COMPATIBLE_API_KEY",
+                "secrets.OPENAI_API_KEY",
+            ),
+            (
+                self.callee,
+                "      OPENAI_COMPATIBLE_API_KEY:\n        required: false",
+                "      OPENAI_COMPATIBLE_API_KEY:\n        required: true",
+            ),
+            (
+                self.caller,
+                "    secrets:\n",
+                "    secrets:\n      OPENAI_COMPATIBLE_API_KEY: ${{ secrets.OPENAI_COMPATIBLE_API_KEY }}\n",
+            ),
             (self.callee, "default: pr_review_publish", "default: issue_reply"),
             (
                 self.callee,

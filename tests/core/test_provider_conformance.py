@@ -428,7 +428,7 @@ class ProviderConformanceTests(unittest.TestCase):
                 self.assertTrue(raised.exception.transient)
                 self.assertNotIn(secret, str(raised.exception))
 
-    def test_rate_limit_and_server_failures_are_transient(self) -> None:
+    def test_retryability_depends_on_the_adapter_and_response(self) -> None:
         for factory in (_ollama, _openai, _openrouter):
             for code in (429, 503):
                 with self.subTest(adapter=factory.__name__, code=code):
@@ -439,7 +439,10 @@ class ProviderConformanceTests(unittest.TestCase):
                     )
                     with self.assertRaises(ProviderError) as raised:
                         provider.complete(ProviderRequest(prompt="private"))
-                    self.assertTrue(raised.exception.transient)
+                    self.assertEqual(
+                        raised.exception.transient,
+                        factory is not _openai or code == 429,
+                    )
                     self.assertIn(str(code), str(raised.exception))
 
     def test_direct_http_rejection_has_no_output_charge_but_retries_meter_input(self):
@@ -447,6 +450,9 @@ class ProviderConformanceTests(unittest.TestCase):
         for factory in (_ollama, _openai, _openrouter):
             with self.subTest(adapter=factory.__name__):
                 calls = 0
+                # OpenAI server errors may follow generation. Use two
+                # proven rejections here to exercise metered retries.
+                rejections = (429, 429) if factory is _openai else (429, 503)
                 response = (
                     b'{"response":"ok"}'
                     if factory is _ollama
@@ -464,7 +470,7 @@ class ProviderConformanceTests(unittest.TestCase):
                     nonlocal calls
                     calls += 1
                     if calls < 3:
-                        code = 429 if calls == 1 else 503
+                        code = rejections[calls - 1]
                         raise HTTPError(
                             request.full_url,
                             code,
@@ -486,7 +492,7 @@ class ProviderConformanceTests(unittest.TestCase):
                         provider, request, tracker, max_total_output_bytes=maximum
                     )
 
-                for code in (429, 503):
+                for code in rejections:
                     with self.assertRaisesRegex(ProviderHTTPRejected, f"HTTP {code}"):
                         dispatch()
                     self.assertEqual(
@@ -554,14 +560,52 @@ class ProviderConformanceTests(unittest.TestCase):
                     dispatch()
                 self.assertEqual((calls, tracker.provider_calls), (1, 1))
 
-    def test_openai_http_error_subclass_is_classified_via_urlerror_path(self) -> None:
+    def test_openai_server_failure_after_rate_limit_keeps_the_second_charge(
+        self,
+    ) -> None:
+        attempts = []
+
+        def opener(request, timeout, context):
+            status = 429 if not attempts else 503
+            attempts.append(status)
+            raise HTTPError(
+                request.full_url, status, "fixture", {"Retry-After": "0"}, None
+            )
+
+        adapter = _openai(opener)
+        request = ProviderRequest("review", max_response_bytes=256)
+        tracker = ResourceBudgetTracker(ResourceBudget.create(max_provider_calls=4))
+
+        def submit():
+            return dispatch_primary(
+                adapter, request, tracker, max_total_output_bytes=256
+            )
+
+        with self.assertRaises(ProviderHTTPRejected):
+            submit()
+        self.assertEqual(tracker.response_bytes_reserved, 0)
+        with self.assertRaisesRegex(ProviderError, "503") as failure:
+            submit()
+        self.assertNotIsInstance(failure.exception, ProviderHTTPRejected)
+        self.assertFalse(failure.exception.transient)
+        self.assertIsNone(failure.exception.retry_after_seconds)
+        self.assertEqual(tracker.response_bytes_reserved, 256)
+        self.assertEqual(
+            tracker.charged_input_bytes, 2 * len(adapter.encode_request(request).body)
+        )
+        with self.assertRaisesRegex(RequestHeld, "output_budget"):
+            submit()
+        self.assertEqual(attempts, [429, 503])
+
+    def test_openai_http_error_subclass_cannot_authorize_a_503_retry(self) -> None:
         error = HTTPError("https://example.test", 503, "err", {}, None)
         provider = _openai(
             lambda request, timeout, context: (_ for _ in ()).throw(error)
         )
         with self.assertRaises(ProviderError) as raised:
             provider.complete(ProviderRequest(prompt="private"))
-        self.assertTrue(raised.exception.transient)
+        self.assertFalse(raised.exception.transient)
+        self.assertNotIsInstance(raised.exception, ProviderHTTPRejected)
         self.assertIn("503", str(raised.exception))
 
     def test_network_failure_does_not_echo_secret(self) -> None:

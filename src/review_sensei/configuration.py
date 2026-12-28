@@ -56,7 +56,9 @@ from .providers.gemini import (
     valid_gemini_model,
 )
 from .providers.openai_compatible import (
+    OPENAI_CHAT_BACKENDS,
     is_allowlisted_openai_compatible_endpoint,
+    require_openai_chat_endpoint,
     supports_first_party_chat_endpoint,
     validate_openai_compatible_endpoint,
 )
@@ -352,6 +354,16 @@ class BackendDefaults:
     internal: bool = False
 
 
+_OPENAI_CHAT_DEFAULTS = BackendDefaults(
+    backend="openai",
+    base_url=DEFAULT_OPENAI_BASE_URL,
+    credential_env="OPENAI_API_KEY",
+    credential_required=True,
+    runner_kind="hosted",
+    timeout_seconds=900.0,
+)
+
+
 BACKEND_DEFAULTS: Mapping[str, BackendDefaults] = {
     "local-ollama": BackendDefaults(
         backend="local-ollama",
@@ -378,14 +390,8 @@ BACKEND_DEFAULTS: Mapping[str, BackendDefaults] = {
         timeout_seconds=120.0,
         upstream_provider=DEFAULT_OPENROUTER_UPSTREAM,
     ),
-    "openai-compatible": BackendDefaults(
-        backend="openai-compatible",
-        base_url=DEFAULT_OPENAI_BASE_URL,
-        credential_env="OPENAI_API_KEY",
-        credential_required=True,
-        runner_kind="hosted",
-        timeout_seconds=900.0,
-    ),
+    "openai": _OPENAI_CHAT_DEFAULTS,
+    "openai-compatible": replace(_OPENAI_CHAT_DEFAULTS, backend="openai-compatible"),
     "gemini": BackendDefaults(
         backend="gemini",
         base_url=GEMINI_BASE_URL,
@@ -2462,13 +2468,15 @@ def resolve_inference(
                 discarded.append(
                     Provenance(layer.reasoning.source, layer.reasoning.detail)
                 )
-        if not have_native_options and backend in layer.provider_options:
-            if options_apply_to_route(layers, index, backend=backend, model=model):
+        if not have_native_options and layer.provider_options:
+            # Report the source even when only the old provider has an option map.
+            if not options_apply_to_route(layers, index, backend=backend, model=model):
+                if layer.options_source is not None:
+                    discarded.append(Provenance(*layer.options_source))
+            elif backend in layer.provider_options:
                 option_values = layer.provider_options[backend]
                 option_source = layer.options_source
                 have_native_options = True
-            elif layer.options_source is not None:
-                discarded.append(Provenance(*layer.options_source))
     if reasoning_value is not None:
         provenance["reasoning"] = Provenance(
             reasoning_value.source, reasoning_value.detail
@@ -2479,7 +2487,7 @@ def resolve_inference(
         effective_reasoning = openai_chat_reasoning_effort(
             model=model,
             first_party=(
-                backend == "openai-compatible"
+                backend in OPENAI_CHAT_BACKENDS
                 and supports_first_party_chat_endpoint(base_url)
             ),
             reasoning=reasoning_value.value if reasoning_value else None,
@@ -2603,7 +2611,6 @@ def _normalize_backend(
         "cloud": "cloud-ollama",
         "cloud_ollama": "cloud-ollama",
         "ollama-cloud": "cloud-ollama",
-        "openai": "openai-compatible",
     }
     from_file = provenance.source == "configuration file"
     field_path = "inference.backend" if from_file else None
@@ -2674,6 +2681,7 @@ _MODEL_REQUIREMENTS: Mapping[str, str] = {
         "openrouter models use a 'vendor/model' slug and must not use the "
         "':cloud' suffix"
     ),
+    "openai": "openai requires an explicit model identifier",
     "openai-compatible": (
         "openai-compatible models are non-empty identifiers such as 'gpt-4o-mini'"
     ),
@@ -2793,6 +2801,30 @@ def _resolve_endpoint(
     defaults: BackendDefaults,
 ) -> tuple[str, Provenance]:
     endpoint = configuration.advanced.endpoint
+    if backend == "openai":
+        try:
+            require_openai_chat_endpoint(
+                defaults.base_url if endpoint.base_url is None else endpoint.base_url,
+                allow_custom_endpoint=endpoint.allow_custom_endpoint,
+            )
+        except LLMRouteError as exc:
+            field = (
+                "advanced.endpoint.allow_custom_endpoint"
+                if endpoint.allow_custom_endpoint
+                else "advanced.endpoint.base_url"
+            )
+            raise ConfigurationError(
+                str(exc),
+                diagnostic=exc.diagnostic,
+                field=field,
+                source=configuration.source,
+                line=configuration.line_of(field),
+            ) from exc
+        if endpoint.base_url is not None:
+            return endpoint.base_url, Provenance(
+                "configuration file",
+                f"{configuration.source} advanced.endpoint.base_url",
+            )
     if backend == "gemini":
         if endpoint.allow_custom_endpoint:
             raise _located(

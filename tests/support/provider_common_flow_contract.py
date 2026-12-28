@@ -238,10 +238,10 @@ ADAPTER_CASES = (
         ),
         "OpenAICompatibleProvider",
         cli_backend="openai-compatible",
-        credential_env="CUSTOM_OPENAI_KEY",
-        cli_advanced_yaml="  endpoint:\n    base_url: https://gateway.example.test/v1\n    allow_custom_endpoint: true\n    credential_env: CUSTOM_OPENAI_KEY\n",
+        credential_env="OPENAI_COMPATIBLE_API_KEY",
+        cli_advanced_yaml="  endpoint:\n    base_url: https://gateway.example.test/v1\n    allow_custom_endpoint: true\n    credential_env: OPENAI_COMPATIBLE_API_KEY\n",
         cli_negative_overrides=(
-            "  endpoint:\n    base_url: https://gateway.example.test/v1\n    allow_custom_endpoint: false\n    credential_env: CUSTOM_OPENAI_KEY\n",
+            "  endpoint:\n    base_url: https://gateway.example.test/v1\n    allow_custom_endpoint: false\n    credential_env: OPENAI_COMPATIBLE_API_KEY\n",
         ),
     ),
     AdapterCase(
@@ -433,6 +433,11 @@ class _CommonFlows:
                     self.assertEqual(plan["backend"], self.case.cli_backend)
                     self.assertEqual(plan["model"], self.case.settings.model)
                     self.assertEqual(plan["base_url"], self.case.settings.base_url)
+                    if self.case.settings.allow_custom_endpoint:
+                        self.assertEqual(
+                            plan["credential_env"], self.case.credential_env
+                        )
+                        self.assertTrue(plan["credential_present"])
                     for name, value in environment.items():
                         if name.endswith("_KEY"):
                             self.assertNotIn(

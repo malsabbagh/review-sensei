@@ -52,6 +52,46 @@ those settings. Neither YAML file nor model-selection variables should contain
 keys. A named provider profile still has a fixed permitted destination and
 model; choose the model explicitly from one of the supported sources.
 
+## OpenAI and compatible services in the local CLI
+
+Use `openai` for first-party Chat Completions. The CLI uses
+`https://api.openai.com/v1/chat/completions` and looks for `OPENAI_API_KEY`
+by default. It rejects custom endpoints and the custom endpoint opt-in.
+Preview a primary route without sending a request by running
+
+```sh
+SENSEI_REVIEW_PRIMARY_PROVIDER=openai \
+SENSEI_REVIEW_PRIMARY_MODEL="${REVIEW_MODEL:?set an explicit model}" \
+review-sensei config show --explain
+```
+
+Use `openai-compatible` for an approved gateway that implements the Chat
+Completions format. A gateway can report an HTTP error after forwarding a
+request. The CLI keeps the output reservation and does not retry automatically,
+including for HTTP 429. Set its HTTPS base URL, opt in to that endpoint, and
+name the gateway's credential variable in native configuration. For example,
+an existing gateway profile in `.reviewsensei.yml` can use
+
+```yaml
+schema: 1
+routing:
+  review:
+    profile: openai-compatible
+    model: gateway-model
+advanced:
+  endpoint:
+    base_url: https://gateway.example.test/v1
+    allow_custom_endpoint: true
+    credential_env: GATEWAY_API_KEY
+```
+
+Existing `openai-compatible` routes without a custom host keep their
+first-party endpoint and request format. The selectors have distinct names
+in route records and `provider_options`. If you switch to `openai`, update
+or unset `REVIEWSENSEI_PROVIDER` when setting the canonical variable, and
+use `provider_options.openai` for any native effort. A local Review route
+does not grant hosted access or enable Decision.
+
 ## Local coverage and limits
 
 | Operation | Route stage | Notes |
@@ -91,6 +131,110 @@ and the JSON registrations under `.reviewsensei/{stages,stage-overlays,categorie
 The pull request head, event text and working directory cannot supply routes.
 Only native policy can enable a feature, authorize remote Decision or change
 an endpoint. The planner selects a symbolic credential without reading its value.
+
+### Choosing a Chat endpoint
+
+| Primary selector | Destination | Hosted credential |
+| --- | --- | --- |
+| `openai` | `https://api.openai.com/v1/chat/completions` | `OPENAI_API_KEY` |
+| `openai-compatible` without a custom endpoint | Same first-party endpoint as before | `OPENAI_API_KEY` |
+| `openai-compatible` with a trusted HTTPS gateway | The gateway declared in native policy | `OPENAI_COMPATIBLE_API_KEY` |
+
+For the first-party route, set `SENSEI_REVIEW_PRIMARY_PROVIDER=openai`
+and explicitly select the model with `SENSEI_REVIEW_PRIMARY_MODEL`. Remove
+or update a conflicting `REVIEWSENSEI_PROVIDER`. The two selector names
+remain distinct in plans, provider options and replay even at the same URL.
+An enabled first-party Decision continues to use its own model and
+`/v1/decisions` protocol under the existing same-origin grant.
+
+For a gateway, the trusted `.reviewsensei.yml` must select
+`openai-compatible` and include an endpoint block such as
+
+```yaml
+advanced:
+  endpoint:
+    base_url: https://gateway.example.test/v1
+    allow_custom_endpoint: true
+    credential_env: OPENAI_COMPATIBLE_API_KEY
+```
+
+The managed caller does not forward a gateway key. After reviewing the
+destination, an operator can add the following mapping under the calling
+job's `secrets` in a separately managed caller using the matching workflow.
+
+```yaml
+OPENAI_COMPATIBLE_API_KEY: ${{ secrets.OPENAI_COMPATIBLE_API_KEY }}
+```
+
+Use a credential issued for that gateway. The workflow selects only the
+planned reference. A missing gateway key, runtime endpoint change or request
+for first-party Decision on a gateway stops before inference. Keep custom
+callers under operator control. Managed migration and approval recovery that
+require canonical caller bytes cannot attest a customized caller.
+
+`host-plan` and the workflow reject other gateway credential names before
+checking key availability. For hosted Chat, only a first-party HTTP 429
+with a complete, well-formed status line and header block releases the
+output reservation and permits the normal retry allowance. All other HTTP
+errors and redirects keep the reservation without automatic resubmission.
+This includes a gateway 429. The adapter does not read the error body.
+Both local and hosted callers keep the full output reservation after a
+first-party HTTP 5xx response, regardless of which Chat selector they use.
+A server error cannot prove that generation never started.
+
+Both Chat selectors expect one choice. If supplied, its `index` must be
+the integer zero. A local opener may omit HTTP status. An explicit status
+must be 200 even when a partial response contains parseable review text.
+Local readers may omit framing metadata. If they supply a `Content-Length`,
+it must match the bytes received. Chunked HTTP requires a complete final
+chunk and trailer terminator. Mixed or duplicate framing stops the review.
+When present, a single `Content-Type` must declare `application/json` with
+an optional UTF-8 charset. An event stream cannot establish completion,
+even when its body happens to be a complete JSON object.
+Both hosted Chat selectors require HTTP 200, a complete body, an explicit
+`assistant` message, `finish_reason: stop`, a model matching the requested identifier
+exactly, and positive integer `prompt_tokens`, `completion_tokens` and `total_tokens`
+that add up. An explicit `object` must be `chat.completion`. A streaming
+response or a choice with `delta` cannot supply a review, even if a full
+message is also present. Non-null `incomplete_details` on the response,
+choice or assistant message stops the review even with a normal finish.
+A filtering flag on the prompt or completion
+stops approval even when the finish reason is `stop`. An explicit
+`filtered` flag on the reply, prompt, choice or assistant message must
+be boolean false, even when the nested categories are clear. A recognized filter
+category must be an object with a boolean `filtered` field. The
+`prompt_filter_results` list is optional. This adapter sends one prompt,
+so it accepts at most one result with a `content_filter_results` object.
+If present, `prompt_index` must be the integer zero. Reported input
+token counts must fit the prompt total. Cache counts can overlap text,
+image and audio counts. Generated text requires a positive completion count within the
+request's output limit. At least one completion token must remain for text
+after deducting reported reasoning, rejected prediction and audio tokens.
+Accepted prediction tokens count toward the text. The HTTP response must have
+one exact `Content-Length` or a complete chunked transfer, including the
+empty line after the trailers. The reader validates hexadecimal sizes and
+each chunk delimiter before accepting the response. Trailers cannot
+redeclare `Content-Type`, `Content-Length` or `Transfer-Encoding`. It allows up to 64 KiB
+of chunk headers and delimiters in total and 16 KiB of trailers including
+the final empty line. Connection close alone cannot prove delivery.
+Hosted Chat uses the built-in HTTPS transport. It rejects custom openers,
+responses without the current request's deadline, header parsing defects
+and invalid JSON numbers such as `NaN`. Each connection attempt, proxy tunnel,
+TLS handshake, upload and read uses the remaining request budget. The
+caller stops waiting for DNS at the same deadline. Up to four system
+lookups per process can remain in flight. Late results cannot start a
+connection. A slow or incomplete response retains its reservation and
+cannot approve a review.
+If an alias returns a different identifier, choose a supported model that
+the service echoes exactly. A missing or inconsistent
+receipt withholds approval even when the text contains a valid empty review.
+Local gateways may omit these fields. Missing counters stay unknown.
+The difference between total and prompt counts still has to fit the
+transmitted output limit when the completion count is absent.
+If reported counts contradict one another or the nonempty prompt and
+reply, the local adapter returns the text without usage metadata.
+
+### Stage settings
 
 For a built-in role, set a non-secret repository variable such as
 `SENSEI_REVIEW_REPLY_MODEL` or `SENSEI_REVIEW_PRIMARY_REASONING`. The two jobs
@@ -132,6 +276,30 @@ retained **Verify** reuses the existing evidence with no model call. Autofix
 keeps its separate CodeSensei entry point. [Proposed ADR 0157](adr/0157-hosted-decision-role-isolation.md)
 describes offline inspection only. Independently credentialed or mixed-origin
 hosted Decisions remain unavailable.
+
+### Diagnosing a held Chat review
+
+Look for `provider_diagnostic` in the job log. The warning reports a fixed
+failure category and, when available, HTTP status, a recognized finish reason,
+a recognized provider error code and bounded provider-reported token counts.
+HTTP rejections leave the error body unread. A 429 alone cannot identify a
+quota problem. Missing counts stay unknown.
+
+If a transient failure leaves too little local output space for a retry,
+`transport_retry_stopped` records the call count, decoded output bytes and
+reserved bytes. A lost response can leave zero decoded bytes and the full
+allowance reserved. When the reservation alone prevents a retry, the
+terminal result remains `v6_batch_unverified:provider_failed` and the log
+records `stopped_by=output_budget`. If the decoded bytes alone leave too
+little room for the minimum response, the terminal result is
+`v6_batch_unverified:output_budget`. Neither result establishes that the
+provider reached a completion token limit. Keep the reservation until the
+original operation is accounted for.
+
+A completion marked `length`, filtered, refused or incomplete cannot produce
+an approval even if its text contains valid JSON with zero findings. A
+completed answer with zero findings still passes through the ordinary
+coverage and publication checks. No new retry or output allowance is granted.
 
 ## Reasoning and provider-native options
 

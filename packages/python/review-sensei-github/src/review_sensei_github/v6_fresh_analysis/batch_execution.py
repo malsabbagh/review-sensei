@@ -390,6 +390,7 @@ def prepare_v6_fresh_analysis_context(
         return registry.create(plan.settings_for(role, settings))
 
     prior_provider = review_role("prior-verification")
+    # Inheriting a scoped allowance cannot enable a Decision-only verifier.
     evidence_provider = (
         review_role("evidence-verification") if real_decision.enabled else None
     )
@@ -455,7 +456,10 @@ def prepare_v6_fresh_analysis_context(
         provider_name=settings.name,
         model_name=settings.model,
         base_url=settings.base_url,
-        allow_custom_endpoint=settings.allow_custom_endpoint,
+        # Historical plans fingerprinted the invocation flag even at the
+        # packaged endpoint. It is identity data here, never a transport grant.
+        allow_custom_endpoint=bool(allow_custom_endpoint)
+        or settings.allow_custom_endpoint,
         upstream_provider=plan.upstream_provider,
         timeout_seconds=settings.timeout_seconds,
         policy_root=policy_root,

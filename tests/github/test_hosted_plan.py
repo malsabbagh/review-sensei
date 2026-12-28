@@ -188,23 +188,23 @@ class HostedPlanResolutionTests(unittest.TestCase):
             with self.subTest(backend=name):
                 self.assertIn(defaults.runner_kind, RUNNER_KINDS)
 
-    def test_custom_credential_reference_is_resolved_for_openai_compatible(self):
+    def test_declared_gateway_credential_is_resolved_for_openai_compatible(self):
         document = (
             "schema: 1\n\ninference:\n  backend: openai-compatible\n"
             "  model: gpt-4o-mini\n\nadvanced:\n  endpoint:\n"
             "    base_url: https://gateway.example.com/v1\n"
             "    allow_custom_endpoint: true\n"
-            "    credential_env: GATEWAY_API_KEY\n"
+            "    credential_env: OPENAI_COMPATIBLE_API_KEY\n"
         )
         plan = plan_hosted_execution(
-            configuration(document), environ={"GATEWAY_API_KEY": "present"}
+            configuration(document), environ={"OPENAI_COMPATIBLE_API_KEY": "present"}
         )
         self.assertTrue(plan.allow_custom_endpoint)
         self.assertEqual(
             dict(hosted_plan_outputs(plan))["allow_custom_endpoint"], "true"
         )
         self.assertTrue(plan.to_dict()["allow_custom_endpoint"])
-        self.assertEqual(plan.credential_env, "GATEWAY_API_KEY")
+        self.assertEqual(plan.credential_env, "OPENAI_COMPATIBLE_API_KEY")
         self.assertTrue(plan.credential_present)
         self.assertEqual(plan.runner_kind, "hosted")
 

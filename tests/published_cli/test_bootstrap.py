@@ -583,6 +583,7 @@ class BootstrapContracts(unittest.TestCase):
         self.assertIn("tests/published_cli/operation_state.py", state)
         self.assertIn(replies, state)
         for shared in (
+            "tests/support/framed_response.py",
             "tests/published_cli/v6_operations.py",
             "tests/published_cli/v6_workflow_smoke.py",
             "tests/published_cli/lifecycle.py",
@@ -674,9 +675,19 @@ class BootstrapContracts(unittest.TestCase):
     def test_current_operation_receipts_require_the_declared_inventory(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "results.json"
-            for name, count in (("operations", 60), ("operation_state", 130)):
+            for name, count in (("operations", 62), ("operation_state", 130)):
                 ids = operation_inventory(name)
                 self.assertEqual(len(ids), count)
+                if name == "operations":
+                    for method in (
+                        "test_first_party_empty_findings_require_a_complete_generation",
+                        "test_gateway_truncated_empty_review_charges_attempt_without_verdict",
+                    ):
+                        self.assertIn(
+                            "tests.github.test_v6_operation_provider_routes."
+                            "InstalledOperationProviderRoutesTest." + method,
+                            ids,
+                        )
                 if name == "operation_state":
                     expected = {
                         "tests.github.test_v6_wave2b_integration.V6Wave2BIntegrationTests."

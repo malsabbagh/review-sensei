@@ -28,6 +28,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .configuration import (
+    BACKEND_DEFAULTS,
     ConfigurationError,
     ProductConfiguration,
     Provenance,
@@ -37,7 +38,13 @@ from .configuration import (
     resolve_inference,
 )
 from .decision_configuration import REMOTE_DECISION_ROUTES, DecisionConfiguration
+from .providers.openai_compatible import (
+    ALLOWLISTED_OPENAI_HOSTNAME,
+    supports_first_party_chat_endpoint,
+    validate_openai_compatible_endpoint,
+)
 
+HOSTED_GATEWAY_KEY = "OPENAI_COMPATIBLE_API_KEY"
 RUNNER_KINDS = ("hosted", "local")
 _OUTPUT_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
 
@@ -180,7 +187,7 @@ def resolve_hosted_execution(
             "backend 'fixture' is a local test backend and cannot be selected "
             f"for hosted execution; set inference.backend in "
             f"{configuration.source or '.reviewsensei.yml'} to one of "
-            "local-ollama, cloud-ollama, openrouter, or openai-compatible",
+            "local-ollama, cloud-ollama, openrouter, openai, or openai-compatible",
             source=configuration.source,
         )
     policy = _hosted_policy(configuration)
@@ -197,6 +204,31 @@ def resolve_hosted_execution(
             credential_env=resolved.credential_env,
         )
     key = resolved.credential_env if resolved.credential_required else None
+    # Preview and workflow execution must agree before either probes a key.
+    expected_key = BACKEND_DEFAULTS[resolved.backend].credential_env
+    if (
+        resolved.backend == "openai-compatible"
+        and not supports_first_party_chat_endpoint(resolved.base_url)
+    ):
+        # The validator returns the case-folded IDNA ASCII name. Ignore
+        # the DNS root dot as well before selecting a gateway credential.
+        ascii_host = validate_openai_compatible_endpoint(
+            resolved.base_url, allow_custom_endpoint=resolved.allow_custom_endpoint
+        )
+        if (
+            not resolved.allow_custom_endpoint
+            or ascii_host.rstrip(".") == ALLOWLISTED_OPENAI_HOSTNAME
+        ):
+            raise ConfigurationError(
+                "Hosted gateways require a distinct, explicitly trusted HTTPS endpoint",
+                diagnostic="v6_invalid_provider_endpoint",
+            )
+        expected_key = HOSTED_GATEWAY_KEY
+    if resolved.credential_required and key != expected_key:
+        raise ConfigurationError(
+            "Hosted credentials must match the selected endpoint's declared key",
+            diagnostic="v6_undeclared_provider_credential",
+        )
     configuration.validate_role_credentials(resolved.base_url, key)
     plan = _plan_from(resolved, policy, source=configuration.source)
     return replace(plan, decision=decision), resolved
@@ -216,7 +248,10 @@ def validate_hosted_decision_credential(
     try:
         origin = urlsplit(base_url)
         valid = (
-            backend == route.review_backend
+            (
+                backend == route.review_backend
+                or (decision.provider == "openai" and backend == "openai")
+            )
             and decision.api_key_env == credential_env
             and origin.scheme == "https"
             and origin.hostname == route.hostname
