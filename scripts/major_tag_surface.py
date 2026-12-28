@@ -226,7 +226,7 @@ def _validate_v6_surface(
     ):
         raise ValueError("v6 review must bind only the planned provider secret")
     _require_isolated_provider_bindings(v6_workflow, call, review_envs[0], secrets)
-    _require_v6_source_entry(v6_workflow)
+    _require_v6_source_entry(v6_workflow, provider_secrets=set(secrets))
     return _validate_caller_jobs(
         caller,
         workflow_fragment="/.github/workflows/review-sensei-v6.yml@",
@@ -241,15 +241,20 @@ def _validate_v6_surface(
     )
 
 
-# Review the complete execution sequence before changing this digest.
-# Earlier steps can persist runner environment or path changes. Pin the
-# parsed steps through review, including both installer paths, env and shell.
-_V6_REVIEW_STEPS_SHA256 = (
-    "8b8c5ebcb8320c7a197a1e6272f766f99693508baca36c1b72ec8aa2d06a5d4e"
+# Review the parsed jobs together before updating either digest. Both
+# runs-on expressions and the plan outputs that select the runner matter
+# before a review step can enforce its own provider policy.
+_V6_REVIEW_JOBS_SHA256 = (
+    "feb2c96e98390b654341157052523e0d9d48f0fbddb464e7f03f32043cc5cbfc"
+)
+# The signed three-key release (9edf136) is an approved rollback target.
+# Its exact jobs omit the gateway binding. Never strip fields to match it.
+_V6_ROLLBACK_JOBS_SHA256 = (
+    "963f48e0a40e366e85047fa92d42a55fcb2125da7a95f60b6abf10e32ebb3c97"
 )
 
 
-def _require_v6_source_entry(workflow):
+def _require_v6_source_entry(workflow, *, provider_secrets):
     jobs = workflow["jobs"]
     plan_steps = jobs["plan"]["steps"]
     source_checkouts = [
@@ -309,16 +314,21 @@ def _require_v6_source_entry(workflow):
         raise ValueError("v6 review requires the approved execution environment")
     index = steps.index(entry)
     try:
-        sequence = json.dumps(
-            steps[: index + 1], sort_keys=True, separators=(",", ":"), allow_nan=False
+        execution = json.dumps(
+            jobs, sort_keys=True, separators=(",", ":"), allow_nan=False
         ).encode("utf-8")
     except (TypeError, ValueError) as exc:
         raise ValueError(
             "v6 requires the approved installer and review environment"
         ) from exc
+    expected = (
+        _V6_REVIEW_JOBS_SHA256
+        if provider_secrets == _V6_PROVIDER_INPUTS
+        else _V6_ROLLBACK_JOBS_SHA256
+    )
     if (
         steps.index(install[0]) + 1 != index
-        or hashlib.sha256(sequence).hexdigest() != _V6_REVIEW_STEPS_SHA256
+        or hashlib.sha256(execution).hexdigest() != expected
     ):
         raise ValueError("v6 requires the approved installer and review environment")
 

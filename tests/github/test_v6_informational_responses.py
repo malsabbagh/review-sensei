@@ -62,8 +62,12 @@ class InformationalResponseTest(unittest.TestCase):
         }
         if metadata == "model mismatch":
             response["model"] = "another-model"
+        elif metadata == "missing model":
+            del response["model"]
         elif metadata == "missing usage":
             del response["usage"]
+        elif metadata == "inconsistent usage":
+            response["usage"]["total_tokens"] += 1
         body = json.dumps(response).encode()
         ok = f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
         rate_limit = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n"
@@ -154,54 +158,88 @@ class InformationalResponseTest(unittest.TestCase):
                     )
 
     def test_hosted_empty_review_needs_the_requested_model_and_complete_usage(self):
-        for metadata in ("model mismatch", "missing usage"):
+        self._run(b"", limited=False, valid=True)
+        for metadata in (
+            "missing model",
+            "model mismatch",
+            "missing usage",
+            "inconsistent usage",
+        ):
             with self.subTest(metadata=metadata):
                 self._run(b"", limited=False, valid=False, metadata=metadata)
 
     def test_local_server_error_keeps_one_charge_across_restart(self):
         # This is the non-hosted, injected-opener contract. A server error
         # is still uncertain even when it carries a zero retry delay.
-        harness = pilot.PrimaryCallBudgetTests()
-        self.addCleanup(harness.doCleanups)
-        config, _, decision = harness._prepare([0], cap=2)
-        context = config.fresh_analysis_context_loader()
-        calls = []
-
         def unavailable(request, *, timeout, context):
-            calls.append(request.full_url)
             raise HTTPError(
                 request.full_url, 503, "unavailable", {"Retry-After": "0"}, io.BytesIO()
             )
 
-        adapter = OpenAICompatibleProvider(
-            model="gpt-4o-mini", api_key="fixture", opener=unavailable
+        def attempt(number, opener, remote=None):
+            harness = pilot.PrimaryCallBudgetTests()
+            self.addCleanup(harness.doCleanups)
+            config, _, decision = harness._prepare([0], cap=2)
+            if remote is not None:
+                harness.fixture.pr, harness.fixture.store = remote
+            context = config.fresh_analysis_context_loader()
+            adapter = OpenAICompatibleProvider(
+                model="gpt-4o-mini", api_key="fixture", opener=opener
+            )
+            context.service.provider = adapter
+            context = replace(
+                context,
+                provider_name=adapter.name,
+                model_name=adapter.model,
+                provider_call_reserve=1,
+                review_deadline_seconds=20,
+            )
+            config = replace(
+                config,
+                run_attempt=number,
+                capabilities=(*config.capabilities, "check_publish"),
+                fresh_analysis_context_loader=lambda: context,
+            )
+            with (
+                patch(
+                    "socket.getaddrinfo", side_effect=AssertionError("unexpected DNS")
+                ),
+                patch.object(adapter, "_send", wraps=adapter._send) as send,
+            ):
+                out = harness.fixture.run_pilot(config)
+            if remote is not None:
+                send.assert_not_called()
+                self.assertEqual(out.diagnostic, "unresolved_durable_hold")
+            else:
+                send.assert_called_once()
+            self.assertEqual(out.status, "hold")
+            self.assertEqual(out.model_calls_started, 1 if number == 1 else 0)
+            self.assertEqual(out.operation_model_calls_total, 1)
+            self.assertFalse(harness.fixture.pr.reviews)
+            self.assertFalse(decision.requests)
+            ((record, _),) = harness.fixture.checkpoints(BatchAttemptRecord)
+            return (harness.fixture.pr, harness.fixture.store), record
+
+        first = Mock(spec=unavailable, side_effect=unavailable)
+        remote, record = attempt(1, first)
+        first.assert_called_once()
+        self.assertEqual(
+            first.call_args.args[0].full_url,
+            "https://api.openai.com/v1/chat/completions",
         )
-        context.service.provider = adapter
-        context = replace(
-            context,
-            provider_name=adapter.name,
-            model_name=adapter.model,
-            provider_call_reserve=1,
-            review_deadline_seconds=20,
-        )
-        config = replace(
-            config,
-            capabilities=(*config.capabilities, "check_publish"),
-            fresh_analysis_context_loader=lambda: context,
-        )
-        with patch("socket.getaddrinfo", side_effect=AssertionError("unexpected DNS")):
-            for attempt in (1, 2):
-                out = harness.fixture.run_pilot(replace(config, run_attempt=attempt))
-                self.assertEqual(out.status, "hold")
-                self.assertEqual(out.model_calls_started, 1 if attempt == 1 else 0)
-                self.assertEqual(out.operation_model_calls_total, 1)
-                self.assertEqual(calls, ["https://api.openai.com/v1/chat/completions"])
-                self.assertFalse(harness.fixture.pr.reviews)
-                self.assertFalse(decision.requests)
-        ((record, _),) = harness.fixture.checkpoints(BatchAttemptRecord)
         usage = record.accounting.usage
         self.assertEqual((usage.metered_calls, usage.transport_retries), (1, 0))
         self.assertGreater(usage.output_reserved, 0)
+        (original_check,) = remote[0].check_runs
+        self.assertEqual(original_check["conclusion"], "action_required")
+        before = dict(original_check)
+        retry = Mock(
+            spec=unavailable, side_effect=AssertionError("duplicate submission")
+        )
+        _, retained = attempt(2, retry, remote)
+        retry.assert_not_called()
+        self.assertEqual(retained, record)
+        self.assertEqual(remote[0].check_runs, [before])
 
     def test_continue_does_not_admit_body_framing(self):
         valid = b"HTTP/1.1 100 Continue\r\nX-Info: accepted\r\n\r\n"

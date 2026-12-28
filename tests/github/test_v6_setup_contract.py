@@ -764,11 +764,23 @@ class V6SetupContractTests(unittest.TestCase):
                 surface.validate_v6_source_surface(self.repo)
             with self.assertRaises(ValueError):
                 surface._validate_v6_surface(self.repo, caller)
-        self.callee.write_text(source.replace(declaration, "").replace(binding, ""))
+        rollback = source.replace(declaration, "").replace(binding, "")
+        self.callee.write_text(rollback)
         self.assertTrue(surface._validate_v6_surface(self.repo, caller))
         self.assertEqual(
             surface.validate_v6_source_surface(self.repo)["status"], "PASS"
         )
+        review = rollback.index("      - name: Run ReviewSensei v6 review\n")
+        pos = rollback.index("        env:\n", review) + len("        env:\n")
+        self.callee.write_text(
+            rollback[:pos] + "          BASH_ENV: fixture\n" + rollback[pos:]
+        )
+        for mode in (False, True):
+            with (
+                self.subTest(workflow_source=mode),
+                self.assertRaisesRegex(ValueError, "approved.*environment"),
+            ):
+                surface._validate_v6_surface(self.repo, caller, workflow_source=mode)
 
     def test_rejects_changes_to_actual_v6_binding_type_default_or_secret(self):
         self.caller.write_bytes((ROOT / CALLER).read_bytes())

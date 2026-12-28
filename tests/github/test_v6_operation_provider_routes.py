@@ -96,6 +96,22 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                 return old_read(call)
 
             h.pr.handle_wf = workflow_read
+            # The remote simulator defaults an omitted commit_id to its
+            # current head. Capture the actual request before that default.
+            h.approval_targets = []
+            handle_app = h.pr.handle_app
+
+            def record_approval(call):
+                body = call.get("body") or {}
+                if (
+                    call["method"] == "POST"
+                    and call["path"].endswith(f"/pulls/{PR_NUMBER}/reviews")
+                    and body.get("event") == "APPROVE"
+                ):
+                    h.approval_targets.append(body.get("commit_id"))
+                return handle_app(call)
+
+            h.pr.handle_app = record_approval
             h.sandbox.enter_context(
                 patch(
                     "socket.socket.connect",
@@ -676,11 +692,13 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                 }:
                     self.assertEqual(rc, 0, outcome)
                     self.assertEqual(states, ["COMMENTED", "APPROVED"])
+                    self.assertEqual(h.approval_targets, [HEAD_A])
                     self.assertEqual(outcome["check_conclusion"], "success")
                     self.assertIsInstance(batches[0], BatchOutputRecord)
                 else:
                     self.assertNotEqual(rc, 0, outcome)
                     self.assertEqual(states, [], case)
+                    self.assertEqual(h.approval_targets, [])
                     self.assertEqual(check["conclusion"], "action_required")
                     self.assertEqual(outcome["model_calls_started"], 1)
                     self.assertIsInstance(batches[0], BatchAttemptRecord)
@@ -725,6 +743,7 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
             self.assertEqual(attempt.provider_calls, 1)
             if finish == "stop":
                 self.assertEqual(rc, 0, outcome)
+                self.assertEqual(h.approval_targets, [HEAD_A])
                 self.assertEqual(check["conclusion"], "success")
                 self.assertIsInstance(attempt, BatchOutputRecord)
                 self.assertEqual(
@@ -735,6 +754,7 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                 self.assertEqual(check["conclusion"], "action_required")
                 self.assertIsInstance(attempt, BatchAttemptRecord)
                 self.assertEqual(h.pr.reviews, [])
+                self.assertEqual(h.approval_targets, [])
 
     def test_reviews_and_mentions_use_only_the_selected_route(self):
         for route in ROUTES:
