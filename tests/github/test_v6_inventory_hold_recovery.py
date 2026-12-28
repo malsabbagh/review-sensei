@@ -3872,6 +3872,58 @@ def test_durable_hold_then_check_only_then_review_allows_next_head(hosted):
     assert any(r["commit_id"] == head_d for r in h.pr.reviews)
 
 
+def test_two_consecutive_durable_holds_then_review_allows_next_head(hosted):
+    """RS-D26685: A (hold) -> B (hold) -> C (published review) -> D (new head)."""
+    h = hosted
+    head_d = "8" * 40
+    _held(h, ("v6_pre_plan_failed_closed", "pre_plan_execution_failed"))
+    rc_b, res_b, prep_b, calls_b = _run(
+        h, NEW, failure=("v6_pre_plan_failed_closed", "pre_plan_execution_failed")
+    )
+    assert (rc_b, res_b["status"], res_b["diagnostic"], prep_b, calls_b) == (
+        1,
+        "hold",
+        "v6_pre_plan_failed_closed",
+        1,
+        0,
+    ), res_b
+    assert h.store.generation == 2
+    h.store.calls.clear()
+
+    rc_c, res_c, prep_c, calls_c = _run(h, LATER)
+    assert (rc_c, res_c["status"], prep_c, calls_c) == (0, "completed", 1, 1), res_c
+    assert h.store.generation == 3
+
+    rc_d, res_d, prep_d, calls_d = _run(h, head_d)
+    assert (rc_d, res_d["status"], prep_d, calls_d) == (0, "completed", 1, 1), res_d
+    assert h.store.generation == 4
+    assert any(r["commit_id"] == head_d for r in h.pr.reviews)
+
+
+def test_delivery_rejects_individually_valid_historical_check_change(hosted):
+    """RS-E8A8B9: changing a historical check summary between takeover and delivery mismatches witness."""
+    h = hosted
+    _seed_qa_sensei_110_topology(h)
+    original = V6RecoveryEngine.recover_and_publish
+
+    def mutate_historical_check(engine, request, **kw):
+        gen1_check = next(c for c in h.pr.check_runs if c["head_sha"] == "a" * 40)
+        # Still a valid allowed prefix, but different from the admitted witness.
+        gen1_check["output"]["summary"] = (
+            "Fail-closed review hold: `v6_pre_plan_failed_closed`. "
+            "Missing evidence: pre_plan_execution_failed."
+        )
+        return original(engine, request, **kw)
+
+    with patch.object(
+        V6RecoveryEngine, "recover_and_publish", new=mutate_historical_check
+    ):
+        rc, result, prepared, calls = _run(h, NEW)
+    assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+    assert result["diagnostic"] == "unresolved_durable_hold"
+    assert not h.pr.reviews
+
+
 def test_preplan_hold_recovers_with_prior_preplan_hold_and_clean_rescan(hosted):
     h = hosted
     _seed_qa_sensei_110_topology(h, gen1_is_preplan=True)

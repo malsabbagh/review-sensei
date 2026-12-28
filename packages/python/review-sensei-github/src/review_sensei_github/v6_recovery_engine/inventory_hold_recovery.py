@@ -80,6 +80,7 @@ class _VerifiedHistory:
     prior_reply_ops: frozenset[str]
     prior_interaction_check_keys: frozenset[tuple[int, int, str]]
     prior_interaction_check_receipt_effects: Mapping[tuple[int, str], int]
+    historical_check_runs: tuple[Mapping[str, Any], ...] = ()
 
 
 def _is_app_record(
@@ -644,6 +645,7 @@ def _published_history(
             or (upper_bound_cid is not None and not owner_cid < upper_bound_cid)
         ):
             return None
+    historical_check_runs: list[Mapping[str, Any]] = []
     for op, (owner, prior_hold) in accounted_hold_owners.items():
         if (
             owner.pr_head_sha == request.ownership_proof.pr_head_sha
@@ -758,6 +760,18 @@ def _published_history(
             or not charged_summary.startswith(allowed_charged_prefixes)
         ):
             return None
+        historical_check_runs.append(
+            {
+                "kind": "accounted_hold",
+                "operation_id": op,
+                "generation": owner.generation,
+                "id": charged_row["id"],
+                "status": charged_row.get("status"),
+                "conclusion": charged_row.get("conclusion"),
+                "title": charged_output.get("title"),
+                "summary": charged_summary,
+            }
+        )
     for op, (owner, prior_hold) in prior_preplan_hold_owners.items():
         if (
             owner.pr_head_sha == request.ownership_proof.pr_head_sha
@@ -861,6 +875,18 @@ def _published_history(
             or prior_output.get("summary") != prior_expected.summary
         ):
             return None
+        historical_check_runs.append(
+            {
+                "kind": "prior_preplan_hold",
+                "operation_id": op,
+                "generation": owner.generation,
+                "id": prior_row["id"],
+                "status": prior_row.get("status"),
+                "conclusion": prior_row.get("conclusion"),
+                "title": prior_output.get("title"),
+                "summary": prior_output.get("summary"),
+            }
+        )
     marker_ids = tuple(item.payload.get("id") for item in ledger.app_marker_comments)
     for op, owner in historical_check_only_owners.items():
         if (
@@ -984,6 +1010,18 @@ def _published_history(
             or not summary_text.startswith(_CHECK_ONLY_HOLD_SUMMARY_PREFIXES)
         ):
             return None
+        historical_check_runs.append(
+            {
+                "kind": "historical_check_only",
+                "operation_id": op,
+                "generation": owner.generation,
+                "id": row["id"],
+                "status": row.get("status"),
+                "conclusion": row.get("conclusion"),
+                "title": output.get("title"),
+                "summary": summary_text,
+            }
+        )
     prior_interaction_check_keys: set[tuple[int, int, str]] = set()
     prior_interaction_check_receipt_effects: dict[tuple[int, str], int] = {}
     prior_reply_ops: set[str] = set()
@@ -1283,6 +1321,12 @@ def _published_history(
         prior_reply_ops=frozenset(prior_reply_ops),
         prior_interaction_check_keys=frozenset(prior_interaction_check_keys),
         prior_interaction_check_receipt_effects=prior_interaction_check_receipt_effects,
+        historical_check_runs=tuple(
+            sorted(
+                historical_check_runs,
+                key=lambda item: (item["generation"], item["operation_id"]),
+            )
+        ),
     )
 
 
@@ -1767,6 +1811,11 @@ def prove_inventory_hold(
                 (r.payload.get("id"), r.payload.get("body"))
                 for r in ledger.app_marker_comments[:start]
             ],
+            "suffix": [
+                (r.payload.get("id"), r.payload.get("body"))
+                for r in ledger.app_marker_comments[start + len(records) :]
+            ],
+            "historical_check_runs": history.historical_check_runs,
             "operation": request.operation_id,
             "head": proof.pr_head_sha,
         }
@@ -2016,6 +2065,11 @@ def prove_check_only_preplan_hold(
                 (r.payload.get("id"), r.payload.get("body"))
                 for r in ledger.app_marker_comments[:start]
             ],
+            "suffix": [
+                (r.payload.get("id"), r.payload.get("body"))
+                for r in ledger.app_marker_comments[start + len(records) :]
+            ],
+            "historical_check_runs": history.historical_check_runs,
             "operation": request.operation_id,
             "head": proof.pr_head_sha,
             "check_run": {

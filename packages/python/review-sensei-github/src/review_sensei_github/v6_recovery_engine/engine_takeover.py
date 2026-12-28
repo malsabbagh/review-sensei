@@ -2927,10 +2927,6 @@ class _V6TakeoverBase:
             and any(h.reason_code in PREPLAN_HOLD_REASONS for h in holds)
         ):
             inventory_slot = refresh_drained_slot(inventory_slot, read_drained_slot)
-        has_current_preplan_hold = any(
-            h.generation == effective_old_gen and h.reason_code in PREPLAN_HOLD_REASONS
-            for h in holds
-        )
         has_check_only_preplan_candidate = (
             len(same_gen_owners) == 1
             and not any(h.generation == effective_old_gen for h in holds)
@@ -2947,11 +2943,17 @@ class _V6TakeoverBase:
                 for p in collected.batch_plan_manifests
             )
         )
+        preplan_holds = [h for h in holds if h.reason_code in PREPLAN_HOLD_REASONS]
+        newest_preplan_hold = (
+            max(preplan_holds, key=lambda h: h.generation) if preplan_holds else None
+        )
+        proved_newest_preplan = False
         earlier_preplan_holds: list[DurableHoldRecord] = []
         for hold in holds:
             if hold.reason_code in PREPLAN_HOLD_REASONS:
-                if hold.generation < effective_old_gen and (
-                    has_current_preplan_hold or has_check_only_preplan_candidate
+                if newest_preplan_hold is not None and (
+                    hold.generation < newest_preplan_hold.generation
+                    or has_check_only_preplan_candidate
                 ):
                     earlier_preplan_holds.append(hold)
                     continue
@@ -2990,11 +2992,13 @@ class _V6TakeoverBase:
                     )
                 if witness is None:
                     unresolved_holds.append(hold)
-                elif hold.generation == effective_old_gen:
-                    recovered_inventory_hold = witness
-                    prior_analysis_hold_cid = collected.comment_ids_by_record_id[
-                        hold.record_id
-                    ]
+                else:
+                    proved_newest_preplan = True
+                    if hold.generation == effective_old_gen:
+                        recovered_inventory_hold = witness
+                        prior_analysis_hold_cid = collected.comment_ids_by_record_id[
+                            hold.record_id
+                        ]
                 continue
             if hold.resolved_by_record_id is not None:
                 continue
@@ -3390,7 +3394,11 @@ class _V6TakeoverBase:
                 if check_only_witness is not None:
                     recovered_inventory_hold = check_only_witness
                     missing_inventory_hold = False
-        if earlier_preplan_holds and recovered_inventory_hold is None:
+        if (
+            earlier_preplan_holds
+            and recovered_inventory_hold is None
+            and not proved_newest_preplan
+        ):
             unresolved_holds.extend(earlier_preplan_holds)
         if (
             missing_inventory_hold
