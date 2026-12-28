@@ -2790,20 +2790,21 @@ def _evaluate_open_app_blocking_threads(
                     origin_roots = evidence.count_thread_roots(nodes)
                 anchor = evidence._thread_anchor(node, root)
                 if anchor is not None and origin_roots[anchor] == 1:
+                    if confirmed_rescan_id is None:
+                        continue
+                    latest = evidence._latest_complete_same_head_review
+                    origin_proof = evidence._proof_for_review(finding.review_id)
                     if (
-                        superseded_roots is not None
-                        and confirmed_rescan_id is not None
-                        and not finding.needs_human
+                        latest is not None
+                        and latest[0] == confirmed_rescan_id
+                        and origin_proof.binding is not None
+                        and origin_proof.binding == latest[1].binding
                     ):
-                        latest = evidence._latest_complete_same_head_review
-                        origin_proof = evidence._proof_for_review(finding.review_id)
                         thread_id = node.get("id")
                         if (
-                            latest is not None
-                            and latest[0] == confirmed_rescan_id
+                            superseded_roots is not None
+                            and not finding.needs_human
                             and origin_proof.review_status == "partial"
-                            and origin_proof.binding is not None
-                            and origin_proof.binding == latest[1].binding
                             and isinstance(thread_id, str)
                             and thread_id.strip()
                         ):
@@ -2812,7 +2813,7 @@ def _evaluate_open_app_blocking_threads(
                                     finding.review_id, finding.instance, thread_id
                                 )
                             )
-                    continue
+                        continue
             if finding.instance is not None and finding.instance in disposed_instances:
                 continue
             if finding.blocking:

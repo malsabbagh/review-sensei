@@ -1605,11 +1605,14 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             configuration_digest=configuration_digest,
         )
         fresh = self._rescan_above_original_thread()
-        self.assertEqual(fresh["approval_review_id"], self.pr.reviews[-1]["id"])
-        self._stamp_review_order()
-        _, intent = self._rescan_approval_intent()
-        self.assertNotIn(":supersedes:", intent.record_id)
-        self._assert_original_still_blocks_successor()
+        self.assertIn(
+            "approval_blocking_thread_open", fresh["post_delivery_diagnostics"]
+        )
+        self.assertNotIn("approval_review_id", fresh)
+        self.assertEqual(
+            [r["state"] for r in self.pr.reviews], ["COMMENTED", "COMMENTED"]
+        )
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
 
     def test_rescan_proof_requires_matching_policy_and_config_binding(self) -> None:
         other_policy = "1" * 64
@@ -1972,8 +1975,17 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
     def test_same_head_rescan_on_another_base_cannot_retire_the_original(self) -> None:
         other_base = "c" * 40
         self.assertNotEqual(self.pull["base"]["sha"], other_base)
-        self._approved_rescan_over_partial(rescan_base=other_base)
-        self._assert_original_still_blocks_successor()
+        self._seed_original_finding(blocking=True)
+        self.pull["base"]["sha"] = self.pr.base_sha = other_base
+        fresh = self._rescan_above_original_thread()
+        self.assertIn(
+            "approval_blocking_thread_open", fresh["post_delivery_diagnostics"]
+        )
+        self.assertNotIn("approval_review_id", fresh)
+        self.assertEqual(
+            [r["state"] for r in self.pr.reviews], ["COMMENTED", "COMMENTED"]
+        )
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
 
     def test_ordinary_approval_cannot_retire_a_reopened_partial_finding(self) -> None:
         self._seed_original_finding()
