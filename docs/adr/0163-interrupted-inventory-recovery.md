@@ -25,8 +25,8 @@ Require two independent confirmations before an ordinary review can proceed
 on a different head.
 
 1. The runner reads the authenticated PR ledger, review history and original
-   check. Only the precise interrupted blob fetch in the scope below is
-   eligible. Confirm that the original owner and the cleared coordinator slot
+   check. Only the two pre-plan failures below are eligible.
+   Confirm that the original owner and the cleared coordinator slot
    agree. Following a confirmed drain, read the slot again and require the
    same writer, generation and epoch. Submit only the original check intent
    and matching receipt through the existing reconciliation protocol.
@@ -44,8 +44,14 @@ An owner marker by itself proves no completed review.
 ## Scope
 
 The first transition requires an authenticated `pull_request` review with a
-different head and operation. Recognize only `v6_diff_inventory_incomplete`
-caused by a `RemoteDisconnected` blob read. Require a single unresolved hold
+different head and operation. Recognize either an interrupted blob read
+(`v6_diff_inventory_incomplete` caused by `RemoteDisconnected`) or a rejected
+review service constructor (`v6_service_setup_rejected` with the single
+`review_service_configuration` witness). Service construction must explicitly
+report zero calls. Charged or unknown work remains on hold. An older check
+without an authenticated hold cannot establish which failure occurred.
+
+Require a single unresolved hold
 written before the original owner, followed by a single check intent and
 receipt in the same generation. Verify the native check's App, identity,
 head, content, receipt and `action_required` conclusion. Require zero known
@@ -90,7 +96,8 @@ the new head's review.
 
 ## Validation
 
-Exercise the CLI with simulated GitHub and coordinator transports. Check
+Exercise both failures through the CLI with simulated GitHub and coordinator
+transports. Check
 the four-generation history, original check identity, historical charges,
 owner attestation refusal, drain and lease changes, incomplete evidence,
 the previously claimed successor and a lost response. On refusal, assert

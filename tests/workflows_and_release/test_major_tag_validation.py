@@ -954,6 +954,31 @@ class SurfaceTests(unittest.TestCase):
                 surface.workflow_data(text)
         self.assertIn("on", surface.workflow_data("on:\n  workflow_call: {}\n"))
 
+    def test_shared_env_mapping_in_other_step_is_rejected_by_location(self):
+        shared_env = {
+            "OPENAI_API_KEY": "${{ needs.plan.outputs.credential == 'OPENAI_API_KEY' && secrets.OPENAI_API_KEY || '' }}"
+        }
+        workflow = {
+            "on": {"workflow_call": {"secrets": {"OPENAI_API_KEY": {}}}},
+            "jobs": {
+                "v6": {
+                    "steps": [
+                        {"name": "Other step", "env": shared_env},
+                        {"name": "Run ReviewSensei v6 review", "env": shared_env},
+                    ]
+                }
+            },
+        }
+        with self.assertRaisesRegex(ValueError, "outside the planned binding"):
+            surface._require_isolated_provider_bindings(
+                workflow, ("jobs", "v6", "steps", 1, "env"), {"OPENAI_API_KEY"}
+            )
+        # Valid when the approved binding appears only at the validated step.
+        workflow["jobs"]["v6"]["steps"][0]["env"] = {}
+        surface._require_isolated_provider_bindings(
+            workflow, ("jobs", "v6", "steps", 1, "env"), {"OPENAI_API_KEY"}
+        )
+
     def test_incompatible_install_secret_permission_and_metadata_paths_fail(self):
         caller = (ROOT / ".github/workflows/review-sensei-review.yml").read_text()
         v6_workflow = (ROOT / ".github/workflows/review-sensei-v6.yml").read_text()

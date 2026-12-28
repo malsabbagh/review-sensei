@@ -31,6 +31,7 @@ from .request_packing import (
     complete_primary,
     pack_primary,
 )
+from .scope import ScopeDenialDetail, ScopeRequestDenied
 from .stage_limits import provider_stage_limits
 from .validation import validate_bounded_text
 
@@ -265,6 +266,7 @@ def emit_invalid_provider_output_diagnostic(
     retrying: bool,
     repairable: bool,
     response_bytes: int | None,
+    scope_denial: ScopeDenialDetail | None = None,
 ) -> None:
     """Emit one sanitized structured warning with only fixed-vocabulary codes."""
     safe_stage = (
@@ -283,6 +285,8 @@ def emit_invalid_provider_output_diagnostic(
         "retrying": bool(retrying),
         "stage": safe_stage,
     }
+    if isinstance(scope_denial, ScopeDenialDetail):
+        payload["scope_denial"] = scope_denial
     _LOGGER.warning(
         "review-sensei: invalid_provider_output %s",
         json.dumps(payload, sort_keys=True, separators=(",", ":")),
@@ -569,6 +573,7 @@ def execute_call(
         else tracker.budget.max_retry_attempts
     )
     validation_reasons: list[str] = []
+    scope_denials: list[ScopeDenialDetail | None] = []
 
     def stopped(diagnostic: str, *, stopped_by: str | None = None) -> CallResult[T]:
         if allow_mixed_scope_json_repair and validation_reasons:
@@ -580,6 +585,11 @@ def execute_call(
                 json.dumps(
                     {
                         "validation_reasons": validation_reasons,
+                        **(
+                            {"scope_denials": scope_denials}
+                            if any(scope_denials)
+                            else {}
+                        ),
                         "stopped_by": cause
                         if cause in _TARGETED_REPAIR_STOPS
                         else "unknown_stop",
@@ -881,6 +891,15 @@ def execute_call(
                     correction_unfit = True
             retry_eligible = stop_reason is None
             validation_reasons.append(reason)
+            # Scope details are log-only. The base reason drives repair classification.
+            scope_denial = None
+            if (
+                reason == "scope_request_out_of_scope"
+                and isinstance(exc, ScopeRequestDenied)
+                and isinstance(exc.detail, ScopeDenialDetail)
+            ):
+                scope_denial = exc.detail
+            scope_denials.append(scope_denial)
             response_bytes = (
                 len(response.text.encode("utf-8", errors="replace"))
                 if isinstance(response.text, str)
@@ -893,6 +912,7 @@ def execute_call(
                 retrying=retry_eligible,
                 repairable=repairable,
                 response_bytes=response_bytes,
+                scope_denial=scope_denial,
             )
             if not retry_eligible:
                 return stopped(

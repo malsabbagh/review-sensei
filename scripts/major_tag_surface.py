@@ -147,23 +147,24 @@ def _validate_managed_v6_invocation(caller, inputs):
             )
 
 
-def _require_isolated_provider_bindings(workflow, call, review_env, names):
+def _require_isolated_provider_bindings(workflow, review_env_path, names):
     """The reviewed bindings are the only consumers of the secrets context."""
 
-    def check(node, *, condition=False):
+    def check(node, path=(), *, condition=False):
         if isinstance(node, dict):
             for key, value in node.items():
-                # WorkflowLoader.compose_node rejects aliases before creating
-                # any mapping, so this object occurs only at the verified step.
-                if node is review_env and key in names:
+                # Scope exemptions to the exact workflow location, not object
+                # identity, so a shared mapping in another step cannot bypass checks.
+                if path == review_env_path and key in names:
                     continue  # Already verified byte-for-byte against the plan.
-                if key.casefold() == "secrets" and node is not call:
+                if key.casefold() == "secrets" and path != ("on", "workflow_call"):
                     raise ValueError("secrets forwarded outside the planned binding")
-                check(key)
-                check(value, condition=key.casefold() == "if")
+                entry_path = (*path, key)
+                check(key, entry_path)
+                check(value, entry_path, condition=key.casefold() == "if")
         elif isinstance(node, list):
-            for item in node:
-                check(item)
+            for index, item in enumerate(node):
+                check(item, (*path, index))
         elif isinstance(node, str) and (condition or "${{" in node):
             # Includes bracket access, mixed case and the whole context.
             if re.search(r"\bsecrets\b", node, re.IGNORECASE):
@@ -210,22 +211,27 @@ def _validate_v6_surface(
     # Both release paths can select the v6 workflow. Its declared inputs
     # and the conditional review-step bindings must agree in either path.
     review_envs = [
-        step.get("env", {})
-        for step in v6_workflow.get("jobs", {}).get("v6", {}).get("steps", [])
+        (index, step.get("env", {}))
+        for index, step in enumerate(
+            v6_workflow.get("jobs", {}).get("v6", {}).get("steps", [])
+        )
         if step.get("name") == "Run ReviewSensei v6 review"
     ]
     if (
         len(review_envs) != 1
-        or not isinstance(review_envs[0], dict)
-        or _V6_PROVIDER_INPUTS.intersection(review_envs[0]) != set(secrets)
+        or not isinstance(review_envs[0][1], dict)
+        or _V6_PROVIDER_INPUTS.intersection(review_envs[0][1]) != set(secrets)
         or any(
-            review_envs[0].get(name)
+            review_envs[0][1].get(name)
             != f"${{{{ needs.plan.outputs.credential == '{name}' && secrets.{name} || '' }}}}"
             for name in secrets
         )
     ):
         raise ValueError("v6 review must bind only the planned provider secret")
-    _require_isolated_provider_bindings(v6_workflow, call, review_envs[0], secrets)
+    review_step_index = review_envs[0][0]
+    _require_isolated_provider_bindings(
+        v6_workflow, ("jobs", "v6", "steps", review_step_index, "env"), secrets
+    )
     _require_v6_source_entry(v6_workflow, provider_secrets=set(secrets))
     return _validate_caller_jobs(
         caller,

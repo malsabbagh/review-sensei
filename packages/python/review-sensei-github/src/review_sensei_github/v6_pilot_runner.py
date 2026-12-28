@@ -97,6 +97,7 @@ from .v6_recovery_engine import (
     write_v6_step_summary,
 )
 from .v6_recovery_ledger import (
+    PREPLAN_HOLD_REASONS,
     CompletionReceiptRecord,
     GitHubThrottleCheckpoint,
     MaintainerStateRecord,
@@ -2588,13 +2589,13 @@ class V6PilotRunner:
                 )
                 else None
             )
-            # A failed inventory proof (including a refused Gate 2) is never a
+            # A failed pre-plan proof (including a refused Gate 2) is never a
             # fresh budget, a read-only claim, or an instruction to retry.
             inventory_recovery = takeover_recon.recovered_inventory_hold is not None
             inventory_blocked = (
                 "inventory_hold_witness" in takeover_recon.missing_evidence
                 or any(
-                    h.reason_code == "v6_diff_inventory_incomplete"
+                    h.reason_code in PREPLAN_HOLD_REASONS
                     for h in takeover_recon.unresolved_holds
                 )
             )

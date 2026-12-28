@@ -508,6 +508,22 @@ token, clears a hold, resolves a thread, or approves a PR. The coordinator
 deduplicates a rescan by head and source comment. Posting another comment
 can consume more calls. Reconcile the original run before any further action.
 
+### Review service setup rejected
+
+If review service construction rejects its inputs before dispatch, look for
+`v6_service_setup_rejected` and `review_service_configuration` in the durable
+hold. Construction starts no model calls. Preserve any earlier accounting,
+the owner record and the check receipt. The check still requires action.
+
+Correcting configuration does not settle a writer or authorize a retry.
+The proposed [ADR 0163](adr/0163-interrupted-inventory-recovery.md) also
+covers this exact rejection before a review plan exists. Only an independently
+authorized review on a different head can proceed after both the original
+check and the cleared writer have been verified. The coordinator must accept
+the original receipt, grant a new lease and pass the second evidence check.
+An older check without a matching durable hold remains unresolved. Never
+infer a missing record from the check, a zero call count or lease expiry.
+
 ### Interrupted blob fetch before review planning (proposed)
 
 A `v6_diff_inventory_incomplete` hold can coexist with a finished
