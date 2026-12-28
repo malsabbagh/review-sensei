@@ -49,11 +49,11 @@ from .ledger_window import (
 )
 from .models import (
     _ACCOUNTED_UNVERIFIED_BATCH_HOLD_REASONS,
+    _ALLOWED_PREPLAN_DIAGNOSTIC_EVIDENCE,
     _COMMAND_OWNER_OPERATION_RE,
     _INTERRUPTED_FETCH,
     _MENTION_EFFECT,
     _RESCAN_OWNER_OPERATION_RE,
-    _SAFE_PREPLAN_DIAGNOSTIC_RE,
     RecoveryHold,
     RecoveryRequest,
 )
@@ -127,9 +127,7 @@ def _is_valid_preplan_hold_payload(hold: DurableHoldRecord) -> bool:
         or (
             len(hold.missing_evidence) == 2
             and hold.missing_evidence[0] == PREPLAN_FAILURE_EVIDENCE
-            and _SAFE_PREPLAN_DIAGNOSTIC_RE.fullmatch(hold.missing_evidence[1])
-            is not None
-            and hold.missing_evidence[1] not in PREPLAN_HOLD_REASONS
+            and hold.missing_evidence[1] in _ALLOWED_PREPLAN_DIAGNOSTIC_EVIDENCE
         )
     )
     return interrupted or rejected or preplan_failed
@@ -460,8 +458,7 @@ def _published_history(
                     continue
             review_owners[op] = owner
         elif (
-            owner.generation < target_generation
-            and op == f"{prefix}{owner.pr_head_sha[:12]}:pr_review_publish"
+            op == f"{prefix}{owner.pr_head_sha[:12]}:pr_review_publish"
             and not holds_by_gen.get(owner.generation)
             and not any(p.operation_id == op for p in ledger.batch_plans)
             and not any(p.operation_id == op for p in ledger.batch_plan_manifests)
@@ -722,6 +719,43 @@ def _published_history(
             or chk_effect_id is None
             or chk_intent_cid is None
             or not hold_cid < chk_intent_cid
+        ):
+            return None
+        try:
+            charged_row = check_for_gen.scan()
+        except (ReviewSenseiError, OSError, ValueError, TypeError):
+            return None
+        charged_output = (
+            charged_row.get("output") if isinstance(charged_row, Mapping) else None
+        )
+        charged_summary = (
+            charged_output.get("summary")
+            if isinstance(charged_output, Mapping)
+            else None
+        )
+        allowed_charged_prefixes = (
+            f"Fail-closed review hold: `{prior_hold.reason_code}`.",
+            *_CHECK_ONLY_HOLD_SUMMARY_PREFIXES,
+            *(
+                f"Fail-closed review hold: `{code}`."
+                for code in sorted(PREPLAN_HOLD_REASONS)
+            ),
+        )
+        if (
+            charged_row is None
+            or charged_row["id"] != chk_effect_id
+            or _match_check_run_payload(
+                charged_row,
+                intent=op_intents[0],
+                expected_app_id=request.expected_app_id,
+            )
+            != (True, False)
+            or charged_row.get("status") != "completed"
+            or charged_row.get("conclusion") != "action_required"
+            or not isinstance(charged_output, Mapping)
+            or charged_output.get("title") != _CHECK_ONLY_HOLD_TITLE
+            or not isinstance(charged_summary, str)
+            or not charged_summary.startswith(allowed_charged_prefixes)
         ):
             return None
     for op, (owner, prior_hold) in prior_preplan_hold_owners.items():

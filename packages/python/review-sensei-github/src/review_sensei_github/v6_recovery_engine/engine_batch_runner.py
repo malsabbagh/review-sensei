@@ -69,7 +69,6 @@ from ..v6_recovery_ledger import (
     MAX_MARKER_ENCODED_BYTES,
     PREPLAN_FAILURE,
     PREPLAN_FAILURE_EVIDENCE,
-    PREPLAN_HOLD_REASONS,
     SERVICE_SETUP_EVIDENCE,
     SERVICE_SETUP_FAILURE,
     VALID_BATCH_ATTEMPT_STATUSES,
@@ -141,9 +140,9 @@ from .ledger_window import (
     _sanitize_attempt_diagnostic,
 )
 from .models import (
+    _ALLOWED_PREPLAN_DIAGNOSTIC_EVIDENCE,
     _INTERRUPTED_FETCH,
     _LOGGER,
-    _SAFE_PREPLAN_DIAGNOSTIC_RE,
     REVIEW_REMAINING_RERUN_COMMAND,
     MutationSanityBoundError,
     RecoveryHold,
@@ -909,8 +908,7 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                     missing_evidence: tuple[str, ...] = (raw_message,)
                 elif (
                     isinstance(raw_diag, str)
-                    and raw_diag not in PREPLAN_HOLD_REASONS
-                    and _SAFE_PREPLAN_DIAGNOSTIC_RE.fullmatch(raw_diag) is not None
+                    and raw_diag in _ALLOWED_PREPLAN_DIAGNOSTIC_EVIDENCE
                 ):
                     blocker = PREPLAN_FAILURE
                     missing_evidence = (PREPLAN_FAILURE_EVIDENCE, raw_diag)

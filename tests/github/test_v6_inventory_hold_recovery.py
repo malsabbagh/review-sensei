@@ -3815,6 +3815,62 @@ def test_generic_preplan_failure_never_leaks_exception_message_sentinel(hosted):
     assert hold_res.missing_evidence == ("pre_plan_execution_failed",)
     assert sentinel not in str(hold_res)
 
+    # A regex-matching sentinel in `diagnostic` (not allowlisted) must also be dropped.
+    regex_sentinel = "v6_secret_sentinel_9f8e7d"
+    hold_diag_res = engine._run_restartable_batch_analysis_impl(
+        request=replace(
+            req,
+            fresh_analysis_context_loader=MagicMock(
+                side_effect=ReviewInputError("msg", diagnostic=regex_sentinel)
+            ),
+        ),
+        guard=NoProgressGuard(operation_id=req.operation_id),
+        prior_hint=None,
+        collected=engine._collect_full_ledger(
+            (),
+            expected_app_id=None,
+            expected_bot_login=None,
+            expected_bot_user_id=None,
+        ),
+        owners=(),
+        owner_cid=None,
+        unresolved_results=(),
+        result_parts=(),
+        result_manifests=(),
+        comment_ids_by_record_id={},
+        pause_accounting={"op_calls_total": 0, "op_calls_unknown": False},
+    )[-1]
+    assert hold_diag_res is not None
+    assert hold_diag_res.missing_evidence == ("pre_plan_execution_failed",)
+    assert regex_sentinel not in str(hold_diag_res)
+
+
+def test_accounted_charged_hold_rejects_tampered_native_check(hosted):
+    """RS-3FD821: tampering with an older charged hold's native check blocks recovery."""
+    h = hosted
+    _seed_qa_sensei_110_topology(h)
+    gen1_check = next(c for c in h.pr.check_runs if c["head_sha"] == "a" * 40)
+    gen1_check["conclusion"] = "success"
+    _assert_blocked(h, head=NEW)
+
+
+def test_durable_hold_then_check_only_then_review_allows_next_head(hosted):
+    """RS-AD9016: durable hold A -> legacy check-only B -> review C -> next head D."""
+    h = hosted
+    head_d = "8" * 40
+    _seed_qa_sensei_110_topology(h, gen1_is_preplan=True, include_gen2_rescan=False)
+
+    # C: recover gen 2 check-only hold and publish review on NEW.
+    rc_c, res_c, prep_c, calls_c = _run(h, NEW)
+    assert (rc_c, res_c["status"], prep_c, calls_c) == (0, "completed", 1, 1), res_c
+    assert h.store.generation == 3
+
+    # D: next head falls back to proving durable hold A, with check-only B *after* A.
+    rc_d, res_d, prep_d, calls_d = _run(h, head_d)
+    assert (rc_d, res_d["status"], prep_d, calls_d) == (0, "completed", 1, 1), res_d
+    assert h.store.generation == 4
+    assert any(r["commit_id"] == head_d for r in h.pr.reviews)
+
 
 def test_preplan_hold_recovers_with_prior_preplan_hold_and_clean_rescan(hosted):
     h = hosted

@@ -431,7 +431,7 @@ _COMMAND_OWNER_OPERATION_RE = re.compile(
 _RESCAN_OWNER_OPERATION_RE = re.compile(
     r"^(v6:[1-9][0-9]*:[1-9][0-9]*):rescan:[1-9][0-9]*$"
 )
-_SAFE_PREPLAN_DIAGNOSTIC_RE = re.compile(r"^v6_[a-z0-9_]{1,96}$")
+_ALLOWED_PREPLAN_DIAGNOSTIC_EVIDENCE = frozenset({"v6_missing_provider_credential"})
 _INTERRUPTED_FETCH = re.compile(
     r"failed to fetch git blob [a-f0-9]{40}: GitHub HTTP request failed \(RemoteDisconnected\)"
 )
