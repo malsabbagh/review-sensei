@@ -1,0 +1,227 @@
+"""Independent usage oracle and bounded ledger annotation tests."""
+
+from dataclasses import replace
+from decimal import Decimal
+
+from review_sensei_github.v6_provider_pricing import RATE_SCHEMA, ProviderRateTable
+from review_sensei_github.v6_provider_usage import (
+    ROWS_PER_PART,
+    UsageJournal,
+    UsageSource,
+    UsageSubject,
+    source_digest,
+    summarize_usage,
+)
+from review_sensei_github.v6_recovery_ledger import (
+    MAX_MARKER_ENCODED_BYTES,
+    BatchAttemptRecord,
+    extract_v6_record_markers,
+    format_v6_record_marker,
+)
+
+from review_sensei.provider_usage import (
+    ProviderCharge,
+    ProviderUsageObservation,
+    normalize_usage,
+)
+
+HEAD = "a" * 40
+OP = "v6:101:12:aaaaaaaaaaaa:pr_review_publish"
+
+
+def rates(*models):
+    return ProviderRateTable.from_dict(
+        {
+            "schema": RATE_SCHEMA,
+            "version": "2026-12-test",
+            "rates": [
+                {
+                    "provider": "observed",
+                    "model": model,
+                    "currency": currency,
+                    "effective_at_ms": at,
+                    "uncached_input_per_million": ordinary,
+                    "cached_input_per_million": cache,
+                    "output_per_million": output,
+                }
+                for model, currency, at, ordinary, cache, output in models
+            ],
+        }
+    )
+
+
+def row(number, stage, **kwargs):
+    return ProviderUsageObservation(
+        number,
+        stage,
+        kwargs.pop("retry", "initial"),
+        "response_received",
+        "provider",
+        "alias",
+        100,
+        "observed",
+        kwargs.pop("model", "m1"),
+        **kwargs,
+    )
+
+
+def test_mixed_source_attempt_oracle_prices_cache_and_inclusive_output():
+    subject = UsageSubject(101, 12, HEAD)
+    journal = UsageJournal(subject, OP, scanned=True)
+    primary, decision, verify = "1" * 64, "2" * 64, "3" * 64
+    previously_unknown = replace(
+        row(1, "primary"),
+        state="outcome_unknown",
+        observed_provider=None,
+        observed_model=None,
+    )
+    fixtures = {
+        primary: (
+            previously_unknown,
+            row(
+                2,
+                "primary",
+                retry="transport",
+                tokens=normalize_usage(
+                    prompt=40,
+                    cached=15,
+                    output=10,
+                    total=50,
+                    reasoning=6,
+                    reasoning_in_completion=True,
+                ),
+                charge=ProviderCharge(Decimal("0.000123"), "USD"),
+            ),
+        ),
+        decision: (
+            row(
+                1,
+                "decision",
+                model="choice",
+                tokens=normalize_usage(prompt=21, cached=4, output=0),
+            ),
+        ),
+        verify: (
+            row(
+                1,
+                "verification",
+                model="verify",
+                tokens=normalize_usage(
+                    prompt=11,
+                    cached=3,
+                    output=5,
+                    reasoning=2,
+                    reasoning_in_completion=False,
+                ),
+            ),
+        ),
+    }
+    sources = {
+        digest: UsageSource(OP, ("fixture", digest), len(calls))
+        for digest, calls in fixtures.items()
+    }
+    for digest, calls in fixtures.items():
+        for marker in subject.parts(digest, calls):
+            journal.read_body(marker + "\n" + marker)
+    table = rates(
+        ("choice", "EUR", 1, "7", "1", "9"),
+        ("choice", "EUR", 100, "4", "1", "9"),
+        ("choice", "EUR", 101, "99", "99", "99"),
+        ("verify", "USD", 0, "2", "1", "5"),
+    )
+    doc = summarize_usage(journal, sources, {OP: (4, False)}, rates=table)
+    assert doc["dispatch_inventory_complete"]
+    assert doc["dispatched_attempts"] == 4
+    assert doc["unknown_response_attempts"] == 1
+    assert doc["tokens"]["prompt_tokens"] == {
+        "known_subtotal": 72,
+        "complete_total": None,
+        "measured_attempts": 3,
+    }
+    assert doc["tokens"]["uncached_prompt_tokens"]["known_subtotal"] == 50
+    assert doc["tokens"]["total_tokens"]["known_subtotal"] == 50
+    assert doc["tokens"]["inclusive_output_tokens"]["known_subtotal"] == 17
+    assert doc["by_retry"]["transport"]["dispatched_attempts"] == 1
+    assert doc["by_stage"]["primary"]["unknown_response_attempts"] == 1
+    assert (
+        doc["by_stage"]["decision"]["tokens"]["completion_tokens"]["complete_total"]
+        == 0
+    )
+    assert (
+        doc["by_stage"]["verification"]["tokens"]["inclusive_output_tokens"][
+            "complete_total"
+        ]
+        == 7
+    )
+    assert doc["cost"]["unpriced_observed_attempts"] == 1
+    assert doc["cost"]["actual_known_subtotals"] == {"USD": "0.000123"}
+    assert doc["cost"]["estimated_known_subtotals"] == {
+        "EUR": "0.000072",  # 17 * 4 + 4 * 1
+        "USD": "0.000054",  # 8 * 2 + 3 * 1 + (5 + 2) * 5
+    }
+    assert doc["cost"]["actual_complete_totals"] is None
+    assert doc["cost"]["estimated_complete_totals"] is None
+    assert doc["applied_rates"][0]["effective_at_ms"] == 100
+
+
+def test_full_and_partial_annotations_preserve_legacy_marker_at_size_boundary():
+    subject = UsageSubject(101, 12, HEAD)
+    journal = UsageJournal(subject, OP, scanned=True)
+    record = BatchAttemptRecord(
+        "a", OP, "b", 1, "b" * 64, "failed", ROWS_PER_PART + 1, "stop"
+    )
+    canonical = format_v6_record_marker(record)
+    almost_full = (
+        canonical + "\n" + "x" * (MAX_MARKER_ENCODED_BYTES - len(canonical) - 2)
+    )
+    rows = tuple(
+        row(i, "primary", tokens=normalize_usage(prompt=2, output=1))
+        for i in range(1, ROWS_PER_PART + 2)
+    )
+    body, parts = journal.decorate(almost_full, record, rows)
+    assert len(body.encode()) <= MAX_MARKER_ENCODED_BYTES
+    assert extract_v6_record_markers(body, strict=True) == (record,)
+    assert len(parts) == 2
+    assert all(len(p.encode()) <= MAX_MARKER_ENCODED_BYTES for p in parts)
+    sources = {source_digest(record): UsageSource(OP, ("fixture", "a"), len(rows))}
+    expected = {OP: (len(rows), False)}
+    assert (
+        summarize_usage(journal, sources, expected)["tokens"]["prompt_tokens"][
+            "known_subtotal"
+        ]
+        is None
+    )
+    journal.read_body(parts[1])
+    partial = summarize_usage(journal, sources, expected)
+    assert not partial["dispatch_inventory_complete"]
+    assert partial["tokens"]["prompt_tokens"]["known_subtotal"] == 2
+    assert partial["tokens"]["prompt_tokens"]["complete_total"] is None
+    journal.read_body(parts[0])
+    complete = summarize_usage(journal, sources, expected)
+    assert complete["dispatch_inventory_complete"]
+    assert complete["tokens"]["prompt_tokens"]["complete_total"] == 2 * len(rows)
+    assert not complete["cost"]["all_attempts_priced"]
+    foreign = UsageJournal(replace(subject, head="e" * 40), OP, scanned=True)
+    for part in parts:
+        foreign.read_body(part)
+    assert not summarize_usage(foreign, sources, expected)[
+        "dispatch_inventory_complete"
+    ]
+
+
+def test_conflicting_receipt_or_orphan_cannot_inflate_known_subtotals():
+    subject = UsageSubject(101, 12, HEAD)
+    journal = UsageJournal(subject, OP, scanned=True)
+    digest = "1" * 64
+    sources = {digest: UsageSource(OP, ("batch", 1), 1)}
+    for count in (1, 2):
+        journal.read_body(
+            subject.parts(
+                digest, (row(1, "primary", tokens=normalize_usage(prompt=count)),)
+            )[0]
+        )
+    journal.read_body(subject.parts("2" * 64, (row(1, "primary"),))[0])
+    result = summarize_usage(journal, sources, {OP: (1, False)})
+    assert not result["dispatch_inventory_complete"]
+    assert result["orphan_usage"]
+    assert result["tokens"]["prompt_tokens"]["known_subtotal"] is None

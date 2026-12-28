@@ -8,6 +8,7 @@ import unicodedata
 from collections.abc import Callable
 from typing import Any
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import (
     HTTPRedirectHandler,
     Request,
@@ -19,6 +20,11 @@ import certifi
 
 from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
 from ..models import ProviderRequest, ProviderResponse
+from ..provider_usage import (
+    mark_provider_sent,
+    ollama_token_usage,
+    report_provider_usage,
+)
 from ..request_packing import EncodedRequest, consume_transport, primary_adapter
 from ..stage_limits import StageLimits, valid_tokens
 from ..validation import validate_bounded_text
@@ -261,6 +267,15 @@ class OllamaProvider:
             output_tokens,
         )
 
+    @property
+    def usage_provider(self) -> str:
+        if self.base_url in {
+            "https://ollama.com/api",
+            "https://ollama.com/api/generate",
+        }:
+            return "cloud-ollama"
+        return self.name
+
     @primary_adapter
     def complete(self, request: ProviderRequest) -> ProviderResponse:
         self._require_completion_binding()
@@ -284,6 +299,7 @@ class OllamaProvider:
 
         opened = False
         try:
+            mark_provider_sent()
             if self._opener is urlopen:
                 assert self._safe_opener is not None
                 response_ctx = self._safe_opener.open(http_request, timeout=timeout)
@@ -339,6 +355,26 @@ class OllamaProvider:
         except (TypeError, json.JSONDecodeError) as exc:
             raise ProviderError("Ollama returned invalid JSON") from exc
 
+        tokens = ollama_token_usage(data)
+        if isinstance(data, dict) and "error" not in data:
+            try:
+                host = urlsplit(encoded.endpoint).hostname
+            except ValueError:
+                host = None
+            observed_provider = (
+                self.usage_provider
+                if (
+                    self.usage_provider == "cloud-ollama"
+                    or host in {"localhost", "127.0.0.1", "::1"}
+                )
+                else None
+            )
+            report_provider_usage(
+                model=data.get("model"),
+                provider=observed_provider,
+                tokens=tokens,
+            )
+
         _validate_completion(
             data,
             model=model,
@@ -385,5 +421,6 @@ class OllamaProvider:
             model=model,
             limits=request.limits,
             revision=revision,
+            token_usage=tokens,
             finish_reason="stop" if data.get("done_reason") == "stop" else None,
         )

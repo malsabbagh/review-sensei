@@ -1,0 +1,290 @@
+"""Bind reporting annotations to the authenticated recovery records for one head."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Mapping
+from dataclasses import replace
+from typing import Any
+
+from ..v6_deferred_decision import deferred_decision_prefix
+from ..v6_provider_pricing import ProviderRateTable
+from ..v6_provider_usage import (
+    UsageJournal,
+    UsageSource,
+    source_digest,
+    summarize_usage,
+)
+from ..v6_reassessment_parts import PartJournal
+from ..v6_recovery_ledger import (
+    BatchAttemptRecord,
+    BatchDispatchRecord,
+    BatchOutputRecord,
+    BatchPlanManifestRecord,
+    BatchPlanPartRecord,
+    BatchPlanRecord,
+    DurableHoldRecord,
+    ReassessmentPartRecord,
+    ResultManifestRecord,
+    UnresolvedResultRecord,
+    canonical_sha256,
+    record_to_dict,
+)
+from .ledger_window import _CollectedLedger, _summarize_operation_provider_calls
+from .models import _MENTION_EFFECT
+
+_RECORD_FIELDS = {
+    BatchPlanRecord: "batch_plans",
+    BatchPlanManifestRecord: "batch_plan_manifests",
+    BatchPlanPartRecord: "batch_plan_parts",
+    BatchDispatchRecord: "batch_dispatches",
+    BatchAttemptRecord: "batch_attempts",
+    BatchOutputRecord: "batch_outputs",
+    ReassessmentPartRecord: "assessment_parts",
+    UnresolvedResultRecord: "unresolved_results",
+    ResultManifestRecord: "result_manifests",
+    DurableHoldRecord: "holds",
+}
+
+
+def recovery_usage_summary(
+    journal: UsageJournal,
+    collected: _CollectedLedger | None,
+    rates: ProviderRateTable | None,
+    *,
+    operation: str,
+    reported_total: int | None = None,
+    reported_unknown: bool = False,
+) -> dict[str, Any]:
+    try:
+        return _read_usage_summary(
+            journal,
+            collected,
+            rates,
+            operation=operation,
+            reported_total=reported_total,
+            reported_unknown=reported_unknown,
+        )
+    except Exception:
+        # Reporting cannot interrupt the authoritative recovery or delivery.
+        empty = UsageJournal(journal.subject, journal.operation)
+        return summarize_usage(empty, {}, {operation: (None, True)})
+
+
+def _read_usage_summary(
+    journal: UsageJournal,
+    collected: _CollectedLedger | None,
+    rates: ProviderRateTable | None,
+    *,
+    operation: str,
+    reported_total: int | None = None,
+    reported_unknown: bool = False,
+) -> dict[str, Any]:
+    if collected is None:
+        return summarize_usage(
+            journal, {}, {journal.operation: (None, True)}, rates=rates
+        )
+
+    for body in collected.usage_comment_bodies:
+        journal.read_body(body)
+    additions: dict[str, list[Any]] = defaultdict(list)
+    for record in journal.records:
+        field = _RECORD_FIELDS.get(type(record))
+        if field is not None:
+            additions[field].append(record)
+    changes: dict[str, Any] = {
+        field: (*getattr(collected, field), *records)
+        for field, records in additions.items()
+    }
+    collected = replace(collected, **changes)
+    head = journal.subject.head
+    explicit_fields = (
+        "owners",
+        "holds",
+        "batch_plans",
+        "batch_plan_manifests",
+        "assessment_parts",
+        "unresolved_results",
+        "result_manifests",
+    )
+    exact: dict[str, Any] = {
+        field: tuple(
+            record for record in getattr(collected, field) if record.pr_head_sha == head
+        )
+        for field in explicit_fields
+    }
+    operations = {
+        operation,
+        *(record.operation_id for records in exact.values() for record in records),
+    }
+    verified_plans = {
+        op: plan
+        for op in operations
+        if (
+            plan := collected.verified_plan_and_prompts(
+                operation_id=op, pr_head_sha=head
+            )
+        )
+        is not None
+    }
+    conflicted = {
+        record.operation_id
+        for field in ("batch_plans", "batch_plan_manifests")
+        for record in exact[field]
+        if record.operation_id not in verified_plans
+    }
+
+    def batch_key(
+        record: BatchDispatchRecord | BatchOutputRecord | BatchAttemptRecord,
+    ) -> tuple[str, str, str, int]:
+        return (
+            record.operation_id,
+            record.plan_sha256,
+            record.batch_id,
+            record.attempt,
+        )
+
+    dispatches: dict[tuple[str, str, str, int], BatchDispatchRecord] = {}
+    conflicting_dispatches: set[tuple[str, str, str, int]] = set()
+    for dispatch in collected.batch_dispatches:
+        plan = verified_plans.get(dispatch.operation_id)
+        if plan is None:
+            if dispatch.operation_id in operations:
+                conflicted.add(dispatch.operation_id)
+            continue
+        if dispatch.plan_sha256 != plan[1]:
+            continue
+        key = batch_key(dispatch)
+        if plan[2].get(dispatch.batch_id) != dispatch.prompt_sha256 or (
+            key in dispatches and dispatches[key] != dispatch
+        ):
+            conflicted.add(dispatch.operation_id)
+            conflicting_dispatches.add(key)
+        dispatches[key] = dispatch
+    for key in conflicting_dispatches:
+        dispatches.pop(key)
+    exact["batch_dispatches"] = tuple(dispatches.values())
+    sources: dict[str, UsageSource] = {}
+    canonical_outputs: dict[str, BatchOutputRecord] = {}
+    for field in ("batch_attempts", "batch_outputs"):
+        records = []
+        for record in getattr(collected, field):
+            key = batch_key(record)
+            if key not in dispatches:
+                if (
+                    record.operation_id in verified_plans
+                    and record.plan_sha256 == verified_plans[record.operation_id][1]
+                ):
+                    conflicted.add(record.operation_id)
+                continue
+            records.append(record)
+            digest = source_digest(record)
+            sources[digest] = UsageSource(
+                record.operation_id, ("batch", *key[1:]), record.provider_calls
+            )
+            if isinstance(record, BatchOutputRecord):
+                canonical_outputs[record.record_id] = record
+        exact[field] = tuple(records)
+
+    # Conflicting canonical identities cannot establish which physical attempt
+    # owns the observation. Exact copies of the same marker still count once.
+    source_keys: dict[UsageSource, list[str]] = defaultdict(list)
+    for digest, source in sources.items():
+        source_keys[source].append(digest)
+    for source, digests in source_keys.items():
+        if len(digests) > 1:
+            conflicted.add(source.operation)
+            for digest in digests:
+                sources.pop(digest)
+
+    def unique_records(field: str) -> dict[str, Any]:
+        records: dict[str, Any] = {}
+        conflicts = set()
+        for record in exact[field]:
+            if record.record_id in records and records[record.record_id] != record:
+                conflicts.add(record.record_id)
+                conflicted.add(record.operation_id)
+            records[record.record_id] = record
+        return {key: record for key, record in records.items() if key not in conflicts}
+
+    parts = unique_records("assessment_parts")
+    for record in parts.values():
+        payload = record.part_payload
+        op = record.operation_id
+        digest = source_digest(record)
+        if (
+            record.record_id.startswith(deferred_decision_prefix(op))
+            and payload.get("kind") == "outcome"
+        ):
+            intent_id = payload.get("intent_record_id")
+            intent = parts.get(intent_id) if isinstance(intent_id, str) else None
+            if (
+                not isinstance(intent, ReassessmentPartRecord)
+                or intent.operation_id != op
+                or intent.binding != record.binding
+            ):
+                conflicted.add(op)
+                continue
+            origin_id = intent.part_payload.get("originating_output_record_id")
+            origin = (
+                canonical_outputs.get(origin_id) if isinstance(origin_id, str) else None
+            )
+            charge = payload.get("actual_charge")
+            calls = charge.get("calls") if isinstance(charge, Mapping) else None
+            if (
+                intent.part_payload.get("kind") != "intent"
+                or origin is None
+                or source_digest(origin) not in sources
+                or (
+                    not origin.summary.startswith("__partitioned__:")
+                    and intent.part_payload.get("originating_output_sha256")
+                    != canonical_sha256(
+                        {
+                            "output_record": record_to_dict(origin),
+                            "decision_pass": dict(origin.decision_pass)
+                            if origin.decision_pass is not None
+                            else {},
+                        }
+                    )
+                )
+                or type(calls) is not int
+                or calls < 0
+            ):
+                conflicted.add(op)
+                continue
+            sources[digest] = UsageSource(op, ("packet", intent.record_id), calls)
+        elif (
+            record.record_id.startswith(PartJournal.prefix(op))
+            and "response_bytes" in payload
+        ):
+            sources[digest] = UsageSource(op, ("mention-part", record.record_id), 1)
+
+    for field in ("unresolved_results", "result_manifests"):
+        for record in unique_records(field).values():
+            sources[source_digest(record)] = UsageSource(
+                record.operation_id,
+                ("result", record.record_id.partition(":")[2]),
+                None,
+            )
+    for record in unique_records("holds").values():
+        if _MENTION_EFFECT.fullmatch(record.operation_id):
+            sources[source_digest(record)] = UsageSource(
+                record.operation_id,
+                ("mention-hold", record.record_id),
+                None,
+            )
+
+    exact_collected = replace(collected, **exact)
+    expected = {}
+    for op in operations:
+        count, unknown, _ = _summarize_operation_provider_calls(
+            exact_collected, operation_id=op
+        )
+        if op == operation and (
+            reported_unknown
+            or (reported_total is not None and reported_total > (count or 0))
+        ):
+            unknown = True
+        expected[op] = count, unknown or op in conflicted
+    journal.scanned = not collected.malformed_app_markers
+    return summarize_usage(journal, sources, expected, rates=rates)

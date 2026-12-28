@@ -6,6 +6,7 @@ from ..decision_configuration import DecisionConfiguration
 from ..decision_execution import DecisionExecution
 from ..decision_provider import canonical
 from ..errors import ReviewInputError
+from ..provider_usage import normalize_usage, report_provider_usage
 from ..request_packing import EncodedRequest, consume_transport, decision_adapter
 from ..review_decision_contract import (
     PROBABILITY_TOLERANCE,
@@ -78,6 +79,17 @@ class GeminiDecisionProvider:
 
         raw = execution.execute(encoded.body.decode("utf-8"), send)
         value = strict_json(raw)
+        if isinstance(value, dict) and "error" not in value:
+            reported = value.get("usage")
+            fields = reported if isinstance(reported, dict) else {}
+            report_provider_usage(
+                provider=self.name,
+                tokens=normalize_usage(
+                    prompt=fields.get("total_input_tokens"),
+                    output=fields.get("total_output_tokens"),
+                    reasoning_in_completion=True,
+                ),
+            )
         if (
             not isinstance(value, dict)
             or "error" in value

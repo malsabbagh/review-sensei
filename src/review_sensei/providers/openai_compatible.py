@@ -35,6 +35,7 @@ import certifi
 from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
 from ..llm_routing import LLMRouteError
 from ..models import ProviderRequest, ProviderResponse
+from ..provider_usage import mark_provider_sent
 from ..request_packing import EncodedRequest, consume_transport, primary_adapter
 from ..stage_limits import (
     GENERATION_POLICY,
@@ -624,6 +625,9 @@ class OpenAICompatibleProvider:
         evidence = ChatEvidence(
             expected_model=model if self._require_completion_metadata else None,
             output_limit=encoded.output_tokens,
+            observed_provider="openai"
+            if supports_first_party_chat_endpoint(self.base_url)
+            else None,
         )
         try:
             return self._send(http_request, request, model, timeout, evidence)
@@ -647,6 +651,7 @@ class OpenAICompatibleProvider:
             ):
                 if self._opener is urlopen:
                     try:
+                        mark_provider_sent()
                         response_ctx = self._safe_opener.open(
                             http_request, timeout=timeout
                         )
@@ -659,6 +664,7 @@ class OpenAICompatibleProvider:
                         "Hosted Chat requires the built-in HTTPS transport"
                     )
                 else:
+                    mark_provider_sent()
                     response_ctx = self._call_custom_opener(
                         http_request, timeout=timeout
                     )

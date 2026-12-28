@@ -18,6 +18,15 @@ from .errors import (
     ReviewFormatError,
     ReviewInputError,
 )
+from .provider_usage import (
+    admit_provider_usage,
+    mark_opaque_provider_call,
+    new_usage_route,
+    normalize_usage,
+    observe_usage_route,
+    report_primary_response,
+    report_provider_usage,
+)
 from .stage_limits import provider_stage_limits
 from .validation import utf8_size
 
@@ -388,16 +397,18 @@ def _complete_primary_sanitized(
 ) -> ProviderResponse:
     if plan.input_bytes > route_input_ceiling(provider, plan.window):
         raise RequestHeld("prompt_budget")
-    return dispatch(
-        plan,
-        remaining_seconds,
-        lambda remaining: provider.complete(
-            replace(
-                request,
-                timeout_seconds=min(remaining, request.timeout_seconds or remaining),
-            )
-        ),
-    )
+
+    def send(remaining: float) -> ProviderResponse:
+        bounded = replace(
+            request,
+            timeout_seconds=min(remaining, request.timeout_seconds or remaining),
+        )
+        mark_opaque_provider_call()
+        response = provider.complete(bounded)
+        report_primary_response(response)
+        return response
+
+    return dispatch(plan, remaining_seconds, send)
 
 
 def complete_primary(
@@ -437,6 +448,7 @@ def primary_adapter(
             lambda _: complete(provider, sanitized),
         )
 
+    setattr(guarded, "observes_provider_transport", True)
     return primary_wire_adapter(guarded)
 
 
@@ -483,12 +495,15 @@ def _serialize_primary_response(
     ):
         raise ReviewInputError("provider response is not cacheable")
     text_bytes = utf8_size(response.text, label="provider response")
-    usage_dict: dict[str, int | None] | None = None
+    usage_dict: dict[str, int | bool | None] | None = None
     if response.token_usage is not None:
         usage_dict = {
             "prompt_tokens": response.token_usage.prompt_tokens,
             "completion_tokens": response.token_usage.completion_tokens,
             "total_tokens": response.token_usage.total_tokens,
+            "cached_prompt_tokens": response.token_usage.cached_prompt_tokens,
+            "reasoning_tokens": response.token_usage.reasoning_tokens,
+            "reasoning_in_completion": response.token_usage.reasoning_in_completion,
         }
     return (
         {
@@ -537,6 +552,9 @@ def _validate_cached_primary_response(
             prompt_tokens=raw_usage.get("prompt_tokens"),
             completion_tokens=raw_usage.get("completion_tokens"),
             total_tokens=raw_usage.get("total_tokens"),
+            cached_prompt_tokens=raw_usage.get("cached_prompt_tokens"),
+            reasoning_tokens=raw_usage.get("reasoning_tokens"),
+            reasoning_in_completion=raw_usage.get("reasoning_in_completion"),
         )
     return _ProviderResponse(
         text=text,
@@ -737,10 +755,22 @@ def dispatch_primary(
             if structural_retry:
                 tracker.structural_retries += 1
             tracker.response_bytes_reserved += sanitized.max_response_bytes
-        try:
-            response = _complete_primary_sanitized(
-                provider, sanitized, plan, tracker.remaining_seconds
+            usage_route = new_usage_route(
+                provider,
+                model_name,
+                retry="structural"
+                if structural_retry
+                else "transport"
+                if transport_retry
+                else "initial",
             )
+            if usage_route is not None:
+                admit_provider_usage(usage_route)
+        try:
+            with observe_usage_route(usage_route):
+                response = _complete_primary_sanitized(
+                    provider, sanitized, plan, tracker.remaining_seconds
+                )
         except RequestHeld:
             raise
         except (ProviderError, ReviewFormatError, ReviewInputError) as exc:
@@ -862,6 +892,7 @@ def dispatch_decision(
     plan: PlannedRequest | None = None,
     require_wire: bool = False,
     allow_cache: bool = False,
+    evidence_followup: bool = False,
 ) -> ReviewDecisionResponse:
     """Require one adapter debit by default. Only reuse-aware callers opt in."""
     from .decision_diagnostics import DecisionReason, DecisionUnavailable
@@ -903,11 +934,32 @@ def dispatch_decision(
             # before the gateway can store the response, including for an
             # extension that has no wire encoder to enforce one admission.
             before = work.calls
-            result = dispatch(
-                plan,
-                work.remaining_seconds,
-                lambda _: provider.evaluate(sanitized, work),
+            route = new_usage_route(
+                provider,
+                sanitized.model,
+                stage="decision-followup" if evidence_followup else "decision",
+                decision=True,
             )
+            with observe_usage_route(route):
+                result = dispatch(
+                    plan,
+                    work.remaining_seconds,
+                    lambda _: provider.evaluate(sanitized, work),
+                )
+                from .review_decision_contract import ReviewDecisionResponse
+
+                if isinstance(result, ReviewDecisionResponse):
+                    report_provider_usage(
+                        model=result.actual_model
+                        if result.actual_model != "unreported"
+                        else None,
+                        provider=result.actual_provider,
+                        tokens=normalize_usage(
+                            prompt=result.input_tokens,
+                            output=result.output_tokens,
+                            reasoning_in_completion=True,
+                        ),
+                    )
             if work.calls != before + 1:
                 raise ReviewInputError(
                     "decision adapter did not use one admitted dispatch"
@@ -966,6 +1018,7 @@ def decision_adapter(
             raise ReviewInputError("decision adapter identity conflicts")
         return dispatch_decision(provider, request, execution)
 
+    setattr(guarded, "observes_provider_transport", True)
     return guarded
 
 
@@ -1035,6 +1088,30 @@ def verify_primary(
             raise ReviewInputError("verification response is not cacheable")
         return text, utf8_size(text, label="provider response")
 
+    def _admit_and_send() -> str:
+        route = new_usage_route(provider, model_name, stage="verification")
+        with observe_usage_route(route):
+            return work.execute_primary(
+                payload,
+                lambda timeout, maximum: (
+                    _complete_primary_sanitized(
+                        provider,
+                        replace(
+                            sanitized,
+                            timeout_seconds=timeout,
+                            max_response_bytes=min(
+                                sanitized.max_response_bytes, maximum
+                            ),
+                        ),
+                        plan,
+                        work.remaining_seconds,
+                    ).text
+                ),
+                stage_limits=provider_stage_limits(provider).for_stage(
+                    "evidence-verification"
+                ),
+            )
+
     return DEFAULT_REQUEST_GATEWAY.execute(
         channel_limits=channel_limits,
         provider=str(provider_name),
@@ -1043,24 +1120,7 @@ def verify_primary(
         payload_sha256=payload_sha,
         input_bytes=plan.input_bytes,
         policy_version=PRIMARY_WIRE_ADMISSION_POLICY,
-        admit_and_send=lambda: work.execute_primary(
-            payload,
-            lambda timeout, maximum: (
-                _complete_primary_sanitized(
-                    provider,
-                    replace(
-                        sanitized,
-                        timeout_seconds=timeout,
-                        max_response_bytes=min(sanitized.max_response_bytes, maximum),
-                    ),
-                    plan,
-                    work.remaining_seconds,
-                ).text
-            ),
-            stage_limits=provider_stage_limits(provider).for_stage(
-                "evidence-verification"
-            ),
-        ),
+        admit_and_send=_admit_and_send,
         # An exhausted reservation must go through the ordinary admission
         # check, even when a zero-byte response is present in the cache.
         allow_cache=allow_cache and max_output > 0,

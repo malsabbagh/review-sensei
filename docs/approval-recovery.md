@@ -1416,3 +1416,60 @@ or an Actions rerun is not a new command and grants no new allowance. Only a
 separately authorized remaining-work event gets its existing base allowance,
 never the old reserve. Adoption alone does not clear a Decision hold or
 authorize approval.
+
+## Provider cost reporting
+
+The V6 publication outcome can include a `provider_usage` summary after an
+authenticated PR ledger read. It covers the exact repository, PR and full
+head, including prior operations on that head. Use `by_operation` to select
+an individual review or rescan. The annotation source digest and ordinal
+identify a dispatch, including a retry or a shared Decision packet.
+
+`dispatch_inventory_complete` describes the physical attempt inventory.
+`unknown_response_attempts` includes sends that can have incurred a charge
+even though the runner lacks a usable response. Each token counter includes a
+known subtotal, the number of measured attempts, and a complete total when
+every dispatch supplied the counter. Missing totals are JSON `null`.
+An explicit reported zero counts as a measurement. Ollama, for example, can
+report separate input and output counts with the total still unknown.
+
+Cached input is a subset of prompt tokens. Uncached input requires both
+counts. Chat completion output already includes its reasoning tokens.
+Gemini reports candidate and thought counts separately, so its inclusive
+output requires both. The summary keeps those provider-reported categories
+visible alongside inclusive output.
+
+For estimates, give `review-sensei-github v6-run --outcome` an optional local
+`--provider-rates` JSON file. This example uses illustrative rates.
+
+```json
+{
+  "schema": "reviewsensei:provider-rates:v1",
+  "version": "example-2026-12",
+  "rates": [
+    {
+      "provider": "example-provider",
+      "model": "example-model-2026-12",
+      "effective_at_ms": 1796083200000,
+      "currency": "USD",
+      "uncached_input_per_million": "2.00",
+      "cached_input_per_million": "0.50",
+      "output_per_million": "8.00"
+    }
+  ]
+}
+```
+
+Use the exact observed route and an effective time in Unix milliseconds UTC.
+The latest effective rate at dispatch is used for the corresponding route.
+Use equal input rates for a route with uniform input pricing. A null cached
+rate leaves positive cached usage unpriced. Distinct rates require a reported
+cache count unless the reported input is zero. The estimate covers the
+specified text-token rates. The summary identifies the rate table by version
+and digest and includes the applied effective times.
+
+OpenRouter Chat Completions can supply an account charge in `usage.cost`.
+Its actual subtotal and any calculated estimates occupy separate currency
+maps. Missing prices leave the corresponding attempts unpriced. See
+[OpenRouter usage accounting](https://openrouter.ai/blog/llm-cost-per-customer/)
+and [Gemini usage metadata](https://ai.google.dev/api/generate-content#UsageMetadata).

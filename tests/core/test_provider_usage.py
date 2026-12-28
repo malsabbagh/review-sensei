@@ -1,0 +1,181 @@
+"""Offline physical dispatch and provider usage fixtures."""
+
+from decimal import Decimal
+
+import pytest
+
+from review_sensei.decision_execution import DecisionExecution
+from review_sensei.errors import ProviderError, ReviewInputError
+from review_sensei.models import ProviderRequest
+from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+from review_sensei.provider_usage import TOKEN_FIELDS, capture_provider_usage
+from review_sensei.providers.decision import OllamaDecisionProvider
+from review_sensei.providers.ollama import OllamaProvider
+from review_sensei.providers.openrouter import (
+    OpenRouterProvider,
+    OpenRouterRoutingPolicy,
+)
+from review_sensei.request_gateway import (
+    BoundedInMemoryRequestCache,
+    with_request_cache,
+)
+from review_sensei.request_packing import (
+    RequestHeld,
+    dispatch_decision,
+    dispatch_primary,
+    verify_primary,
+)
+from tests.core.test_review_decision_adapters import (
+    Wire,
+    request_for,
+    response_for,
+    settings,
+)
+
+
+def tracker(**kwargs):
+    return ResourceBudgetTracker(ResourceBudget.create(**kwargs))
+
+
+def ollama(model, wire):
+    return OllamaProvider(
+        model=model,
+        opener=lambda request, timeout, context: wire(request, timeout=timeout),
+    )
+
+
+def test_openrouter_reported_charge_survives_rejected_output():
+    raw = b"""{
+        "model":"observed/model", "provider":"Fixture Upstream",
+        "usage":{"prompt_tokens":40,"completion_tokens":10,"total_tokens":50,
+          "prompt_tokens_details":{"cached_tokens":15},
+          "completion_tokens_details":{"reasoning_tokens":6},
+          "cost":0.000012345678901234567890,
+          "cost_details":{"upstream_inference_cost":999}},
+        "choices":[{"finish_reason":"length","message":{"content":"discard"}}]
+    }"""
+    wire = Wire(raw=raw)
+    provider = OpenRouterProvider(
+        model="requested/model",
+        api_key="offline",
+        routing_policy=OpenRouterRoutingPolicy("morph"),
+        _test_opener=lambda request, timeout, context: wire(request, timeout=timeout),
+    )
+    with (
+        capture_provider_usage(clock=lambda: 123) as scope,
+        pytest.raises(ProviderError),
+    ):
+        dispatch_primary(provider, ProviderRequest("synthetic"), tracker())
+    (row,) = scope.snapshot()
+    assert len(wire.requests) == 1
+    assert (row.ordinal, row.dispatched_at_ms, row.state) == (
+        1,
+        123_000,
+        "response_received",
+    )
+    assert (row.requested_provider, row.requested_model) == (
+        "openrouter",
+        "requested/model",
+    )
+    assert (row.observed_provider, row.observed_model) == (
+        "Fixture Upstream",
+        "observed/model",
+    )
+    assert row.token_counts() == dict(zip(TOKEN_FIELDS, (40, 10, 50, 15, 6)))
+    assert row.tokens.reasoning_in_completion is True
+    assert row.charge.amount == Decimal("0.000012345678901234567890")
+    assert row.charge.currency == "USD"
+
+
+@pytest.mark.parametrize(
+    ("raw_counts", "expected"),
+    [
+        ({"prompt_eval_count": 0, "eval_count": 0}, (0, 0)),
+        ({"prompt_eval_count": 31}, (31, None)),
+        ({"prompt_eval_count": False, "eval_count": "invalid"}, (None, None)),
+        ({}, (None, None)),
+    ],
+)
+def test_ollama_primary_partial_counts_do_not_derive_totals(raw_counts, expected):
+    wire = Wire({"model": "physical:1", "response": "result", **raw_counts})
+    provider = ollama("requested:1", wire)
+    with capture_provider_usage() as scope:
+        # Omitted optional metadata is supported by the local adapter.
+        try:
+            dispatch_primary(provider, ProviderRequest("synthetic"), tracker())
+        except ProviderError:
+            # Explicit malformed completion counters still fail output validation.
+            assert raw_counts.get("eval_count") == "invalid"
+    (row,) = scope.snapshot()
+    assert row.observed_model == "physical:1"
+    assert row.token_counts() == dict(zip(TOKEN_FIELDS, (*expected, None, None, None)))
+
+
+@pytest.mark.parametrize("abstain", [False, True])
+def test_ollama_decision_and_primary_verifier_are_two_physical_dispatches(abstain):
+    config = settings()
+    document = response_for(config)
+    if abstain:
+        document["response"] = "unparseable"
+    decision_wire = Wire(document)
+    decider = OllamaDecisionProvider(config, opener=decision_wire)
+    verify_wire = Wire(
+        {
+            "model": "verification:1",
+            "response": "proof",
+            "prompt_eval_count": 4,
+            "eval_count": 2,
+        }
+    )
+    verifier = ollama("verification:1", verify_wire)
+    with (
+        capture_provider_usage() as scope,
+        with_request_cache(BoundedInMemoryRequestCache()),
+    ):
+        work = DecisionExecution(tracker(), config, 8)
+        if abstain:
+            with pytest.raises(ReviewInputError):
+                dispatch_decision(decider, request_for(config), work, allow_cache=True)
+        else:
+            response = dispatch_decision(
+                decider, request_for(config), work, allow_cache=True
+            )
+            assert (
+                dispatch_decision(decider, request_for(config), work, allow_cache=True)
+                == response
+            )
+        request = ProviderRequest("check synthetic evidence")
+        assert verify_primary(verifier, request, work, allow_cache=True) == "proof"
+        assert verify_primary(verifier, request, work, allow_cache=True) == "proof"
+    assert len(decision_wire.requests) == len(verify_wire.requests) == 1
+    first, second = scope.snapshot()
+    assert (
+        first.ordinal,
+        first.stage,
+        first.tokens.prompt_tokens,
+        first.tokens.completion_tokens,
+    ) == (1, "decision", 23, 7)
+    assert (
+        second.ordinal,
+        second.stage,
+        second.tokens.prompt_tokens,
+        second.tokens.completion_tokens,
+    ) == (2, "verification", 4, 2)
+
+
+def test_timeout_cancellation_and_preflight_remain_distinct():
+    request = ProviderRequest("synthetic")
+    with capture_provider_usage() as scope:
+        budget = tracker(max_provider_calls=1)
+        timeout = ollama("ollama:1", Wire(error=TimeoutError()))
+        with pytest.raises(ProviderError):
+            dispatch_primary(timeout, request, budget)
+        with pytest.raises(RequestHeld):
+            dispatch_primary(timeout, request, budget)
+        cancelled = ollama("ollama:1", Wire(error=KeyboardInterrupt()))
+        with pytest.raises(KeyboardInterrupt):
+            dispatch_primary(cancelled, request, tracker())
+    assert [(r.ordinal, r.state, r.tokens) for r in scope.snapshot()] == [
+        (1, "outcome_unknown", None),
+        (2, "outcome_unknown", None),
+    ]

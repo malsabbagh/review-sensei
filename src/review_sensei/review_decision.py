@@ -639,7 +639,12 @@ def dispatch_exception_batch(
     try:
         with sanitization_surface("decision"):
             response = dispatch_decision(
-                provider, decision_request, work, plan=plan, allow_cache=False
+                provider,
+                decision_request,
+                work,
+                plan=plan,
+                allow_cache=False,
+                evidence_followup=new_evidence,
             )
         response.validate(decision_request)
     except (DecisionAnswerError, DecisionUnavailable) as exc:

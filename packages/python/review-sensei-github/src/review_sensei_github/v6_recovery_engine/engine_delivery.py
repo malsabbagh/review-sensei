@@ -8,6 +8,7 @@ from dataclasses import replace
 from typing import Any
 
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
+from review_sensei.provider_usage import capture_provider_usage
 
 from ..errors import (
     GitHubHTTPError,
@@ -25,6 +26,11 @@ from ..v6_fresh_analysis import (
 from ..v6_pagination import (
     NoProgressGuard,
     PaginatedRecord,
+)
+from ..v6_provider_usage import (
+    UsageJournal,
+    UsageSubject,
+    usage_journal,
 )
 from ..v6_reassessment_parts import (
     PartJournal,
@@ -75,8 +81,10 @@ from .effects_and_fencing import (
 from .engine_batch_runner import (
     _V6BatchRunnerMixin,
 )
+from .ledger_usage import recovery_usage_summary
 from .ledger_window import (
     _MISSING_MENTION_AFTER_CALLS,
+    _CollectedLedger,
 )
 from .models import (
     _MENTION_EFFECT,
@@ -826,8 +834,114 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
         *,
         progress_guard: NoProgressGuard | None = None,
     ) -> RecoveryOutcome:
-        """Execute v6 recovery & publication with zero fallback model calls."""
+        """Execute v6 recovery and report usage from the authenticated PR ledger."""
+        guard = (
+            progress_guard
+            if progress_guard is not None
+            else NoProgressGuard(operation_id=request.operation_id)
+        )
+        journal = UsageJournal(
+            UsageSubject(
+                request.repository_id,
+                request.pull_request,
+                request.ownership_proof.pr_head_sha,
+            ),
+            request.operation_id,
+        )
+        snapshots: list[_CollectedLedger] = []
+        token = usage_journal.set(journal)
+        try:
+            outcome = self._recover_and_publish(
+                request,
+                guard=guard,
+                on_scan=snapshots.append,
+                restore_progress=progress_guard is None,
+            )
+        finally:
+            usage_journal.reset(token)
 
+        def summary() -> dict[str, Any]:
+            return recovery_usage_summary(
+                journal,
+                snapshots[0] if snapshots else None,
+                request.provider_rates,
+                operation=outcome.operation_id,
+                reported_total=outcome.operation_model_calls_total,
+                reported_unknown=getattr(
+                    outcome, "operation_model_calls_unknown", False
+                ),
+            )
+
+        def flush() -> Mapping[str, Any]:
+            self._flush_usage_overflow(request, guard, journal)
+            return summary()
+
+        if journal.overflow and request.has_active_write_lease:
+            if request.defer_usage_overflow is None:
+                return replace(outcome, provider_usage=flush())
+            request.defer_usage_overflow(outcome.operation_id, flush)
+        return replace(outcome, provider_usage=summary())
+
+    def _flush_usage_overflow(
+        self,
+        request: RecoveryRequest,
+        guard: NoProgressGuard,
+        journal: UsageJournal,
+    ) -> None:
+        """Post bounded ancillary parts after normal recovery writes have settled."""
+        path = f"/repos/{request.owner}/{request.repo}/issues/{request.pull_request}/comments"
+        endpoint = "write_intent_comment"
+        fence = self._make_write_pre_attempt_hook(
+            request=request,
+            guard=guard,
+            prior_durable_hint=None,
+            endpoint_id=endpoint,
+            target_path=path,
+        )
+        for line in dict.fromkeys(journal.overflow):
+            try:
+                fence()
+                self.mutation_bound.consume(endpoint, "provider_usage")
+                response = self.client.execute(
+                    endpoint,
+                    method="POST",
+                    path=path,
+                    event=request.event,
+                    visibility=request.visibility,
+                    granted_scopes=request.granted_scopes,
+                    credential_kind=CredentialKind.APP_BROKER,
+                    body={"body": line},
+                    now_epoch=self.now_fn(),
+                )
+            except Exception:
+                # The canonical result has settled. A reporting write failure
+                # leaves the manifest incomplete and cannot pause recovery.
+                return
+            data = response.body
+            if (
+                response.status != 201
+                or not isinstance(data, Mapping)
+                or type(data.get("id")) is not int
+                or data["id"] < 1
+                or data.get("body") != line
+                or not verify_app_authored_record(
+                    data,
+                    expected_app_id=request.expected_app_id,
+                    expected_bot_login=request.expected_bot_login,
+                    expected_bot_user_id=request.expected_bot_user_id,
+                )
+            ):
+                return
+            journal.read_body(line)
+
+    def _recover_and_publish(
+        self,
+        request: RecoveryRequest,
+        *,
+        guard: NoProgressGuard,
+        on_scan: Callable[[_CollectedLedger], None],
+        restore_progress: bool,
+    ) -> RecoveryOutcome:
         if (request.slot_key is not None or request.owner_marker is not None) and (
             request.generation is None or request.generation < 1
         ):
@@ -836,11 +950,6 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 diagnostic="v6_lease_slot_continuity_unproved",
             )
 
-        guard = (
-            NoProgressGuard(operation_id=request.operation_id)
-            if progress_guard is None
-            else progress_guard
-        )
         guard.ensure_not_stalled()
 
         prior_hint: AdvisoryProgressHint | None = None
@@ -886,6 +995,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 expected_bot_login=request.expected_bot_login,
                 expected_bot_user_id=request.expected_bot_user_id,
             )
+            on_scan(collected)
             if collected.malformed_app_markers:
                 return self._finalize_hold(
                     request=replace(request, emit_durable_hold_on_pr=False),
@@ -925,7 +1035,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
             if matching_hints:
                 persisted_hint = matching_hints[-1]
                 prior_hint = persisted_hint
-                if progress_guard is None:
+                if restore_progress:
                     guard = NoProgressGuard.from_advisory_hint(
                         persisted_hint,
                         max_stall_steps=guard.max_stall_steps,
@@ -1649,20 +1759,27 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                             owners = (*owners, request.owner_marker)
                     journal = None
                     try:
-                        if (
-                            request.targeted_reassessment
-                            and request.part_result_loader is not None
-                        ):
-                            journal = self._mention_part_journal(
-                                request, collected, guard, prior_hint, prior_mention
-                            )
-                            raw_findings, raw_digests = request.part_result_loader(
-                                journal
-                            )
-                            if prior_mention and not journal.cursor_id:
-                                raise refuse_part_recovery()
-                        else:
-                            raw_findings, raw_digests = request.initial_result_loader()
+                        with capture_provider_usage(
+                            "mention"
+                            if _MENTION_EFFECT.fullmatch(request.operation_id)
+                            else "primary",
+                        ) as mention_usage:
+                            if (
+                                request.targeted_reassessment
+                                and request.part_result_loader is not None
+                            ):
+                                journal = self._mention_part_journal(
+                                    request, collected, guard, prior_hint, prior_mention
+                                )
+                                raw_findings, raw_digests = request.part_result_loader(
+                                    journal
+                                )
+                                if prior_mention and not journal.cursor_id:
+                                    raise refuse_part_recovery()
+                            else:
+                                raw_findings, raw_digests = (
+                                    request.initial_result_loader()
+                                )
                     except ReviewSenseiError as exc:
                         if not _MENTION_EFFECT.fullmatch(request.operation_id):
                             raise
@@ -1698,6 +1815,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                             operation_model_calls_total=used,
                             missing_evidence=(missing_result,),
                             operation_model_calls_unknown=used is None,
+                            usage_rows=mention_usage.take(),
                         )
                     model_calls_started = 1
                     if _MENTION_EFFECT.fullmatch(request.operation_id):
@@ -1731,6 +1849,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                             guard=guard,
                             prior_hint=prior_hint,
                             findings_tuple=findings_tuple,
+                            usage_rows=mention_usage.take(),
                             raw_digests=raw_digests,
                             collected=replace(
                                 collected,

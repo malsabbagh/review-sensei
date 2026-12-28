@@ -10,6 +10,7 @@ from .decision_configuration import DecisionConfiguration
 from .decision_diagnostics import DecisionReason, DecisionUnavailable
 from .errors import ReviewInputError
 from .outcomes import ResourceBudgetTracker
+from .provider_usage import admit_provider_usage, mark_opaque_provider_call
 from .request_packing import check_decision_body
 from .stage_limits import StageLimits
 
@@ -111,6 +112,8 @@ class DecisionExecution:
             response_limit = self._reserve(payload, decision_api=decision_api)
             if not decision_api:
                 self.tracker.charge_stage(stage_limits)
+            admit_provider_usage()
+        mark_opaque_provider_call()
         raw = send(self.remaining_seconds(), response_limit)
         with self.tracker.dispatch_lock:
             return self._settle(raw, response_limit)

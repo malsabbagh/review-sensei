@@ -14,6 +14,7 @@ import certifi
 from ..decision_provider import canonical
 from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
 from ..models import ProviderRequest, ProviderResponse, ProviderTokenUsage
+from ..provider_usage import mark_provider_sent, normalize_usage, report_provider_usage
 from ..request_packing import EncodedRequest, consume_transport, primary_adapter
 from ..review_decision_contract import strict_json
 from ..stage_limits import (
@@ -84,6 +85,7 @@ class GeminiAPI:
         )
         opened = False
         try:
+            mark_provider_sent()
             response_ctx = self._opener.open(request, timeout=timeout)
             opened = True
             with response_ctx as response:
@@ -235,8 +237,25 @@ class GeminiProvider:
             value = strict_json(raw)
             if not isinstance(value, dict) or "error" in value:
                 raise ProviderError("Gemini review response is invalid")
-            text = _review_text(value)
             observed = value.get("modelVersion")
+            usage = value.get("usageMetadata")
+            reported = usage if isinstance(usage, dict) else {}
+            prompt_count = reported.get("promptTokenCount")
+            output_count = reported.get("candidatesTokenCount")
+            total_count = reported.get("totalTokenCount")
+            report_provider_usage(
+                model=observed if valid_gemini_model(observed) else None,
+                provider=self.name,
+                tokens=normalize_usage(
+                    prompt=prompt_count,
+                    output=output_count,
+                    total=total_count,
+                    cached=reported.get("cachedContentTokenCount"),
+                    reasoning=reported.get("thoughtsTokenCount"),
+                    reasoning_in_completion=False,
+                ),
+            )
+            text = _review_text(value)
             if observed is not None and (
                 not valid_gemini_model(observed)
                 or (observed != model and not observed.startswith(model + "-"))
@@ -244,16 +263,15 @@ class GeminiProvider:
                 raise ProviderError(
                     "Gemini review model version conflicts with the request"
                 )
-            usage = value.get("usageMetadata")
             if usage is not None and not isinstance(usage, dict):
                 raise ProviderError("Gemini review usage is invalid")
             tokens = (
                 None
                 if usage is None
                 else ProviderTokenUsage(
-                    prompt_tokens=usage.get("promptTokenCount"),
-                    completion_tokens=usage.get("candidatesTokenCount"),
-                    total_tokens=usage.get("totalTokenCount"),
+                    prompt_tokens=prompt_count,
+                    completion_tokens=output_count,
+                    total_tokens=total_count,
                 )
             )
             if (

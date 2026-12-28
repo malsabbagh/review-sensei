@@ -17,9 +17,11 @@ from email.message import Message
 from functools import partial
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.response import addinfourl
 
 from review_sensei_github import v6_pilot_runner
+from review_sensei_github.v6_provider_usage import USAGE_PREFIX
 from review_sensei_github.v6_recovery_ledger import (
     BatchDispatchRecord,
     BatchOutputRecord,
@@ -1113,7 +1115,25 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
             artifacts="none",
             extra_advanced="  review_work:\n    mode: unified\n    batch_prompt_bytes: 23500\n",
         )
-        with self.matrix_fixture(ROUTES[0], policy_text=policy) as (h, requests):
+
+        def usage_response(_request, body, prompt):
+            is_first_file = "src/a.py" in prompt.split("<pull-request-diff>", 1)[-1]
+            return framed_response(
+                json.dumps(
+                    {
+                        "model": body["model"],
+                        "response": '{"summary":"Checked the fixture.","comments":[]}',
+                        "done": True,
+                        "done_reason": "stop",
+                        "prompt_eval_count": 11 if is_first_file else 23,
+                        "eval_count": 2 if is_first_file else 3,
+                    }
+                ).encode()
+            )
+
+        with self.matrix_fixture(
+            ROUTES[0], policy_text=policy, on_provider_prompt=usage_response
+        ) as (h, requests):
             added_lines = 400
             pad_a = "\n".join(f"+    val_{i} = {i}" for i in range(added_lines))
             pad_b = "\n".join(f"+    tok_{i} = {i}" for i in range(added_lines))
@@ -1189,6 +1209,15 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 if isinstance(r, BatchOutputRecord)
             ]
             self.assertEqual(len(batch_outputs_after_crash), 1)
+            [usage_line] = [
+                line
+                for comment in h.pr.comments
+                for line in comment["body"].split("\n")
+                if line.startswith(USAGE_PREFIX)
+            ]
+            # Independently append the same usage part. Its App provenance is
+            # valid but the physical dispatch has already been recorded.
+            h.pr.add_comment(usage_line, is_app=True)
             self.assertTrue(
                 batch_outputs_after_crash[0].batch_id.startswith("batch-000")
             )
@@ -1242,6 +1271,23 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 Counter(pad_a.splitlines() + pad_b.splitlines()),
             )
             self.assertEqual(outcome["model_calls_started"], len(requests))
+            a_calls = 1 + sum(
+                "src/a.py" in r["prompt"].split("<pull-request-diff>", 1)[-1]
+                for r in requests
+            )
+            b_calls = len(requests) + 1 - a_calls
+            usage = outcome["provider_usage"]
+            self.assertTrue(usage["dispatch_inventory_complete"], usage)
+            self.assertEqual(usage["dispatched_attempts"], len(requests) + 1)
+            self.assertEqual(
+                usage["tokens"]["prompt_tokens"]["complete_total"],
+                11 * a_calls + 23 * b_calls,
+            )
+            self.assertEqual(
+                usage["tokens"]["inclusive_output_tokens"]["complete_total"],
+                2 * a_calls + 3 * b_calls,
+            )
+            self.assertIsNone(usage["tokens"]["total_tokens"]["complete_total"])
             self.assertEqual(
                 outcome["operation_model_calls_total"], paid_calls + len(requests)
             )
@@ -1268,6 +1314,209 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 sum(r.provider_calls for r in outputs),
                 outcome["operation_model_calls_total"],
             )
+
+    def test_usage_overflow_follows_publication_and_replays_without_new_spend(self):
+        for retained in (True, False):
+            with (
+                self.subTest(retained=retained),
+                self.matrix_fixture() as (h, requests),
+            ):
+                original = h.pr.handle_app
+                state_on_usage_write = []
+
+                def handle_app(call):
+                    body = str((call.get("body") or {}).get("body", ""))
+                    if call["method"] == "POST" and body.startswith(USAGE_PREFIX):
+                        state_on_usage_write.append([r["state"] for r in h.pr.reviews])
+                        if not retained:
+                            return (
+                                403,
+                                {},
+                                {"message": "fixture reporting write refused"},
+                            )
+                    return original(call)
+
+                h.pr.handle_app = handle_app
+                plan = self.plan_event(h, "pull_request")
+                # Exercise ancillary storage while keeping the canonical GitHub
+                # comment bound and ordinary publication flow intact.
+                with patch(
+                    "review_sensei_github.v6_provider_usage.MAX_MARKER_ENCODED_BYTES",
+                    900,
+                ):
+                    rc, first = self.invoke_v6(
+                        h, "pull_request", run_id=5002, plan_sha=plan["plan_sha"]
+                    )
+                self.assertEqual(rc, 0, first)
+                self.assertEqual(state_on_usage_write, [["COMMENTED", "APPROVED"]])
+                self.assertEqual(len(requests), 1)
+                first_usage = first["provider_usage"]
+                self.assertIs(first_usage["dispatch_inventory_complete"], retained)
+                self.assertEqual(first_usage["dispatched_attempts"], int(retained))
+
+                rc, replay = self.invoke_v6(
+                    h, "pull_request", run_id=5003, plan_sha=plan["plan_sha"]
+                )
+                self.assertEqual(rc, 0, replay)
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(replay["provider_usage"], first_usage)
+                self.assertEqual(len(state_on_usage_write), 1)
+
+    def test_usage_keeps_the_unknown_first_transport_attempt(self):
+        attempts = 0
+
+        def retry_once(request, body, _prompt):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise HTTPError(request.full_url, 503, "fixture", {}, None)
+            return framed_response(
+                json.dumps(
+                    {
+                        "model": body["model"],
+                        "response": '{"summary":"Retried the fixture.","comments":[]}',
+                        "done": True,
+                        "done_reason": "stop",
+                        "prompt_eval_count": 17,
+                        "eval_count": 4,
+                    }
+                ).encode()
+            )
+
+        with self.matrix_fixture(ROUTES[0], on_provider_prompt=retry_once) as (
+            h,
+            requests,
+        ):
+            plan = self.plan_event(h, "pull_request")
+            rc, outcome = self.invoke_v6(
+                h, "pull_request", run_id=5002, plan_sha=plan["plan_sha"]
+            )
+            self.assertEqual(rc, 0, outcome)
+            self.assertEqual(len(requests), 2)
+            usage = outcome["provider_usage"]
+            self.assertTrue(usage["dispatch_inventory_complete"], usage)
+            self.assertEqual(usage["dispatched_attempts"], 2)
+            self.assertEqual(usage["unknown_response_attempts"], 1)
+            self.assertEqual(
+                usage["by_retry"]["transport"]["tokens"]["prompt_tokens"][
+                    "complete_total"
+                ],
+                17,
+            )
+            self.assertEqual(usage["tokens"]["prompt_tokens"]["known_subtotal"], 17)
+            self.assertIsNone(usage["tokens"]["prompt_tokens"]["complete_total"])
+
+    def test_usage_survives_replay_and_distinct_same_head_rescan(self):
+        def response(request, body, _prompt):
+            answer = '{"summary":"Checked usage fixture.","comments":[]}'
+            if request.full_url.endswith("/generate"):
+                doc = {
+                    "model": body["model"],
+                    "response": answer,
+                    "done": True,
+                    "done_reason": "stop",
+                    "prompt_eval_count": 30,
+                    "eval_count": 10,
+                }
+            else:
+                doc = {
+                    "model": body["model"],
+                    "provider": "Morph",
+                    "usage": {
+                        "prompt_tokens": 50,
+                        "completion_tokens": 12,
+                        "total_tokens": 62,
+                        "prompt_tokens_details": {"cached_tokens": 5},
+                        "completion_tokens_details": {"reasoning_tokens": 4},
+                        "cost": 0.003,
+                    },
+                    "choices": [
+                        {"finish_reason": "stop", "message": {"content": answer}}
+                    ],
+                }
+            return framed_response(json.dumps(doc).encode())
+
+        with self.matrix_fixture(ROUTES[0], on_provider_prompt=response) as (
+            h,
+            requests,
+        ):
+            rate_path = h.tmp / "fixture-rates.json"
+            rate_path.write_text(
+                json.dumps(
+                    {
+                        "schema": "reviewsensei:provider-rates:v1",
+                        "version": "offline",
+                        "rates": [
+                            {
+                                "provider": "cloud-ollama",
+                                "model": ROUTES[0].model,
+                                "effective_at_ms": 0,
+                                "currency": "USD",
+                                "uncached_input_per_million": "2",
+                                "cached_input_per_million": "2",
+                                "output_per_million": "5",
+                            }
+                        ],
+                    }
+                )
+            )
+            args = ["--provider-rates", str(rate_path)]
+            plan = self.plan_event(h, "pull_request")
+            rc, first = self.invoke_v6(
+                h,
+                "pull_request",
+                run_id=5002,
+                plan_sha=plan["plan_sha"],
+                extra_args=args,
+            )
+            self.assertEqual(rc, 0, first)
+            self.assertEqual(len(requests), 1)
+            usage = first["provider_usage"]
+            self.assertTrue(usage["dispatch_inventory_complete"], usage)
+            self.assertEqual(
+                usage["cost"]["estimated_complete_totals"], {"USD": "0.000110"}
+            )
+            self.assertEqual(usage["rate_table_version"], "offline")
+
+            rc, replay = self.invoke_v6(
+                h,
+                "pull_request",
+                run_id=5003,
+                plan_sha=plan["plan_sha"],
+                extra_args=args,
+            )
+            self.assertEqual(rc, 0, replay)
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(replay["provider_usage"], usage)
+
+            (h.tmp / ".reviewsensei.yml").write_text(
+                _make_policy(ROUTES[2]), encoding="utf-8"
+            )
+            h.source_comment["body"] = "@reviewsensei rescan"
+            plan = self.plan_event(h, "issue_comment")
+            rc, second = self.invoke_v6(
+                h,
+                "issue_comment",
+                run_id=5004,
+                plan_sha=plan["plan_sha"],
+                extra_args=args,
+            )
+            self.assertEqual(rc, 0, second)
+            self.assertEqual(len(requests), 2)
+            rescan = second["provider_usage"]
+            self.assertTrue(rescan["dispatch_inventory_complete"], rescan)
+            self.assertEqual(rescan["head_sha"], HEAD_A)
+            self.assertEqual(rescan["dispatched_attempts"], 2)
+            self.assertEqual(rescan["tokens"]["prompt_tokens"]["complete_total"], 80)
+            self.assertEqual(
+                rescan["tokens"]["inclusive_output_tokens"]["complete_total"], 22
+            )
+            self.assertEqual(rescan["tokens"]["total_tokens"]["known_subtotal"], 62)
+            self.assertEqual(
+                rescan["cost"]["estimated_known_subtotals"], {"USD": "0.000110"}
+            )
+            self.assertEqual(rescan["cost"]["actual_known_subtotals"], {"USD": "0.003"})
+            self.assertEqual(len(rescan["by_operation"]), 2)
 
     def test_partial_coverage_withholds_approval_and_requires_attention(self):
         policy = _make_policy(ROUTES[0], artifacts="none", reviews="auto-approve")

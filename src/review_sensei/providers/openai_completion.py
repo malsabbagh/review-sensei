@@ -9,6 +9,7 @@ from typing import Any
 
 from ..errors import ProviderError
 from ..models import MAX_PROVIDER_TOKEN_COUNT, ProviderTokenUsage
+from ..provider_usage import normalize_usage, report_provider_usage
 
 _LOGGER = logging.getLogger(__name__)
 _FINISH_REASONS = frozenset(
@@ -195,6 +196,7 @@ class ChatEvidence:
     reasoning_tokens: int | None = None
     expected_model: str | None = None
     output_limit: int | None = None
+    observed_provider: str | None = None
 
     def warn(self) -> None:
         fields: dict[str, object] = {
@@ -219,9 +221,9 @@ class ChatEvidence:
             ),
         )
 
-    def _usage(self, raw: object) -> None:
+    def _usage(self, raw: object) -> ProviderTokenUsage | None:
         if not isinstance(raw, dict):
-            return
+            return None
         counts = ProviderTokenUsage(
             prompt_tokens=_counter(raw.get("prompt_tokens")),
             completion_tokens=_counter(raw.get("completion_tokens")),
@@ -239,6 +241,15 @@ class ChatEvidence:
         details = raw.get("completion_tokens_details")
         if isinstance(details, dict):
             self.reasoning_tokens = _counter(details.get("reasoning_tokens"))
+        inputs = raw.get("prompt_tokens_details")
+        return normalize_usage(
+            prompt=counts.prompt_tokens,
+            output=counts.completion_tokens,
+            total=counts.total_tokens,
+            cached=inputs.get("cached_tokens") if isinstance(inputs, dict) else None,
+            reasoning=self.reasoning_tokens,
+            reasoning_in_completion=True,
+        )
 
     def _usage_matches_text(self, raw: object, *, strict: bool) -> bool:
         """Validate reported counters without filling in missing local counts."""
@@ -309,7 +320,7 @@ class ChatEvidence:
             raise ProviderError(
                 "OpenAI-compatible response did not contain review text"
             )
-        self._usage(data.get("usage"))
+        observed_usage = self._usage(data.get("usage"))
         error = data.get("error")
         if error is not None:
             self.category = "provider_error"
@@ -317,6 +328,11 @@ class ChatEvidence:
             if isinstance(code, str) and code in _ERROR_CODES:
                 self.error_code = code
             raise ProviderError("OpenAI-compatible response reported an error")
+        report_provider_usage(
+            model=data.get("model"),
+            provider=self.observed_provider,
+            tokens=observed_usage,
+        )
         incomplete = _incomplete(data)
         choices = data.get("choices")
         if (

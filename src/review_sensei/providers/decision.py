@@ -22,6 +22,12 @@ from ..decision_diagnostics import (
 from ..decision_execution import DecisionExecution
 from ..decision_provider import canonical
 from ..errors import ProviderError, ReviewInputError
+from ..provider_usage import (
+    mark_provider_sent,
+    normalize_usage,
+    ollama_token_usage,
+    report_provider_usage,
+)
 from ..request_packing import EncodedRequest, consume_transport, decision_adapter
 from ..review_decision_contract import (
     PROBABILITY_TOLERANCE,
@@ -118,16 +124,12 @@ class _DecisionHTTP:
                         ),
                     ).open
             data, timeout = consume_transport(encoded, timeout)
+            request = Request(
+                encoded.endpoint, data=data, headers=headers, method="POST"
+            )
             try:
-                with opener(
-                    Request(
-                        encoded.endpoint,
-                        data=data,
-                        headers=headers,
-                        method="POST",
-                    ),
-                    timeout=timeout,
-                ) as response:
+                mark_provider_sent()
+                with opener(request, timeout=timeout) as response:
                     if getattr(response, "status", 200) != 200:
                         raise DecisionUnavailable(
                             DecisionReason.HTTP_ERROR,
@@ -160,9 +162,27 @@ class _DecisionHTTP:
 
         raw = execution.execute(encoded.body.decode("utf-8"), send)
         try:
-            return strict_json(raw)
+            value = strict_json(raw)
         except ReviewInputError as exc:
             raise DecisionAnswerError(DecisionReason.INVALID_RESPONSE) from exc
+        if isinstance(value, dict) and "error" not in value:
+            usage = value.get("usage")
+            fields = usage if isinstance(usage, dict) else {}
+            report_provider_usage(
+                model=value.get("model"),
+                provider=value.get("provider")
+                if self.name == "openrouter"
+                else self.name,
+                tokens=ollama_token_usage(value)
+                if self.name == "ollama"
+                else normalize_usage(
+                    prompt=fields.get("input_tokens"),
+                    output=fields.get("output_tokens"),
+                    total=fields.get("total_tokens"),
+                    reasoning_in_completion=True,
+                ),
+            )
+        return value
 
     def _bind(self, request: ReviewDecisionRequest) -> None:
         if request.provider != self.name or request.model != self.model:
