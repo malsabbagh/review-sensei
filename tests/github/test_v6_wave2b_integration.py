@@ -2349,6 +2349,57 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         )
         self.assertNotIn("approval_review_id", verified)
 
+    def test_competing_approval_blocks_same_head_rescan_replay(self) -> None:
+        self._approved_rescan_over_partial()
+        original, _, approval = self.pr.reviews
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        self.assertTrue(
+            evidence.has_authenticated_same_head_rescan_root(
+                original["id"], instance, thread_id="THREAD-1"
+            )
+        )
+        for label, stamp in (
+            ("tied", approval["submitted_at"]),
+            ("later", "2026-12-15T00:00:05Z"),
+        ):
+            competing = dict(
+                approval,
+                id=approval["id"] + 1,
+                body="Competing approval",
+                submitted_at=stamp,
+            )
+            with (
+                self.subTest(case=label),
+                patch.object(self.pr, "reviews", [*self.pr.reviews, competing]),
+            ):
+                replayed = _ReviewEvidence(
+                    repository=f"{OWNER}/{REPO}",
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    head_sha=HEAD_A,
+                    app_id=APP_ID,
+                    app_slug="reviewsensei[bot]",
+                    configured_bot_id=original["user"]["id"],
+                    fetch_comments=lambda: self.pr.comments,
+                    fetch_reviews=lambda: self.pr.reviews,
+                )
+                self.assertFalse(
+                    replayed.has_authenticated_same_head_rescan_root(
+                        original["id"], instance, thread_id="THREAD-1"
+                    )
+                )
+
     def test_authenticated_same_head_rescan_root_allows_verify_replay(self) -> None:
         self._approved_rescan_over_partial()
         original = self.pr.reviews[0]

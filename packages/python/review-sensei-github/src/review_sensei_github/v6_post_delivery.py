@@ -2541,6 +2541,8 @@ class _ReviewEvidence:
         origin_proof: _ReceiptedReviewProof,
         scan_id: int,
         scan: _ReceiptedReviewProof,
+        *,
+        approval_id: int | None = None,
     ) -> bool:
         """Use one predicate when recording and re-reading clean rescan supersession."""
         origin_review = self.owned_reviews.get(origin_id)
@@ -2569,7 +2571,7 @@ class _ReviewEvidence:
             if other_at is None:
                 return False
             if other.get("state") == "APPROVED":
-                if other_at < scan_at:
+                if approval_id is None or other_id != approval_id or other_at < scan_at:
                     return False
                 continue
             if other_at >= scan_at:
@@ -2632,9 +2634,6 @@ class _ReviewEvidence:
         if (
             not origin_proof.classified
             or origin_proof.review_status != "partial"
-            or not self._clean_rescan_matches_origin(
-                review_id, origin_proof, latest[0], latest[1]
-            )
             or latest[1].intent is None
             or latest[1].receipt is None
         ):
@@ -2691,6 +2690,13 @@ class _ReviewEvidence:
             native = self.owned_reviews.get(effect[0])
             return (
                 native is not None
+                and self._clean_rescan_matches_origin(
+                    review_id,
+                    origin_proof,
+                    latest[0],
+                    latest[1],
+                    approval_id=effect[0],
+                )
                 and intent.generation == latest[1].intent.generation
                 and intent.writer_epoch == latest[1].intent.writer_epoch
                 and native.get("state") == "APPROVED"
@@ -2719,9 +2725,18 @@ class _ReviewEvidence:
         if len(matching_native) != 1:
             return False
         native = matching_native[0]
+        native_id = native.get("id")
         if (
-            intent.generation != latest[1].intent.generation
+            type(native_id) is not int
+            or intent.generation != latest[1].intent.generation
             or intent.writer_epoch != latest[1].intent.writer_epoch
+            or not self._clean_rescan_matches_origin(
+                review_id,
+                origin_proof,
+                latest[0],
+                latest[1],
+                approval_id=native_id,
+            )
         ):
             return False
         link = _parse_rescan_intent_link(
