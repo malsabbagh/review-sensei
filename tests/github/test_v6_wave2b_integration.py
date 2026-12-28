@@ -59,6 +59,7 @@ from review_sensei_github.v6_post_delivery import (
     V6ApprovalWriter,
     _approval_payload,
     _ReviewEvidence,
+    _superseded_root_digest,
     run_v6_post_delivery,
 )
 from review_sensei_github.v6_recovery_engine import (
@@ -516,6 +517,8 @@ class _Wave2BHarness(unittest.TestCase):
         write_result: Callable[[UnresolvedResultRecord], object] | None = None,
         review_head: str = HEAD_A,
         suffix: str | None = None,
+        policy_digest: str | None = None,
+        configuration_digest: str | None = None,
     ) -> list[str]:
         result = ReviewResult(
             summary="Review complete",
@@ -525,6 +528,10 @@ class _Wave2BHarness(unittest.TestCase):
             review_status=review_status,
         )
         policy, configuration = self._trusted_digests()
+        if policy_digest is not None:
+            policy = policy_digest
+        if configuration_digest is not None:
+            configuration = configuration_digest
         payloads, digests = _review_result_to_unresolved_payload(
             result,
             diff_sha256="d" * 64,
@@ -1373,6 +1380,8 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         needs_human: bool = False,
         review_status: str = "partial",
         blocking: bool = True,
+        policy_digest: str | None = None,
+        configuration_digest: str | None = None,
     ) -> None:
         self._seed_review_envelope_and_thread(
             comments=(
@@ -1389,6 +1398,8 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                 ),
             ),
             review_status=review_status,
+            policy_digest=policy_digest,
+            configuration_digest=configuration_digest,
         )
 
     def _approved_rescan_over_partial(
@@ -1517,13 +1528,164 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             evidence, "_proof_for_review", wraps=evidence._proof_for_review
         ) as proof:
             for _ in range(2):
-                self.assertTrue(evidence.superseded_partial(original["id"], instance))
+                self.assertTrue(
+                    evidence.superseded_partial(
+                        original["id"], instance, thread_id="THREAD-1"
+                    )
+                )
+            self.assertFalse(
+                evidence.superseded_partial(
+                    original["id"], instance, thread_id="THREAD-2"
+                )
+            )
         ids = [call.args[0] for call in proof.call_args_list]
         self.assertEqual(ids.count(rescan["id"]), 1)
         self.assertFalse(set(ids).intersection(row["id"] for row in unrelated))
         # Attribution and ID uniqueness still cover the entire snapshot.
         reviews.append(dict(unrelated[0]))
-        self.assertFalse(snapshot().superseded_partial(original["id"], instance))
+        self.assertFalse(
+            snapshot().superseded_partial(
+                original["id"], instance, thread_id="THREAD-1"
+            )
+        )
+
+    def test_rescan_with_changed_policy_cannot_retire_partial_finding(self) -> None:
+        self._assert_changed_binding_blocks_rescan(policy_digest="1" * 64)
+
+    def test_rescan_with_changed_config_cannot_retire_partial_finding(self) -> None:
+        self._assert_changed_binding_blocks_rescan(configuration_digest="2" * 64)
+
+    def _assert_changed_binding_blocks_rescan(
+        self,
+        *,
+        policy_digest: str | None = None,
+        configuration_digest: str | None = None,
+    ) -> None:
+        self._seed_original_finding(
+            review_status="partial",
+            policy_digest=policy_digest,
+            configuration_digest=configuration_digest,
+        )
+        fresh = self._rescan_above_original_thread()
+        self.assertEqual(fresh["approval_review_id"], self.pr.reviews[-1]["id"])
+        self._stamp_review_order()
+        _, intent = self._rescan_approval_intent()
+        self.assertNotIn(":supersedes:", intent.record_id)
+        self._assert_original_still_blocks_successor()
+
+    def test_rescan_proof_requires_matching_policy_and_config_binding(self) -> None:
+        other_policy = "1" * 64
+        other_config = "2" * 64
+        self._approved_rescan_over_partial()
+        original, scan, _ = self.pr.reviews
+        head = "d" * 40
+        (origin_entry, origin_rec) = [
+            (entry, record)
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, UnresolvedResultRecord)
+            and record.pr_head_sha == HEAD_A
+            and record.operation_id == "op-initial-review"
+        ][0]
+        base_sha = self.pull["base"]["sha"]
+        policy, _ = self._trusted_digests()
+
+        def assert_open() -> None:
+            (old,) = self._successor_history(head).prior_findings
+            self.assertEqual(old.thread_id, "THREAD-1")
+            self.assertTrue(old.blocks_approval)
+
+        original_digests = origin_rec.required_evidence_digests
+        mutations = (
+            (
+                "different_policy",
+                tuple(
+                    f"v6:policy_digest:{other_policy}"
+                    if d.startswith("v6:policy_digest:")
+                    else d
+                    for d in original_digests
+                ),
+            ),
+            (
+                "different_config",
+                tuple(
+                    f"v6:configuration_digest:{other_config}"
+                    if d.startswith("v6:configuration_digest:")
+                    else d
+                    for d in original_digests
+                ),
+            ),
+            (
+                "missing_policy",
+                tuple(
+                    d for d in original_digests if not d.startswith("v6:policy_digest:")
+                ),
+            ),
+            (
+                "missing_config",
+                tuple(
+                    d
+                    for d in original_digests
+                    if not d.startswith("v6:configuration_digest:")
+                ),
+            ),
+            (
+                "conflicting_config",
+                (*original_digests, f"v6:config:{other_config}"),
+            ),
+        )
+        for label, mutated in mutations:
+            new_rec = replace(origin_rec, required_evidence_digests=mutated)
+            with (
+                self.subTest(mutated=label),
+                patch.dict(origin_entry, body=format_v6_record_marker(new_rec)),
+            ):
+                assert_open()
+        # Confirm the unmutated baseline still passes.
+        self.assertEqual(self._successor_history(head).prior_findings, ())
+
+        # A conflicting BatchPlanRecord for the rescan also withholds reuse.
+        scan_op = next(
+            record.operation_id
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.github_effect_id == scan["id"]
+        )
+        conflicting_plan = BatchPlanRecord(
+            record_id=f"plan:{scan_op}:conflict",
+            operation_id=scan_op,
+            base_sha=base_sha,
+            merge_base_sha=base_sha,
+            pr_head_sha=HEAD_A,
+            inventory_sha256="c" * 64,
+            policy_digest=policy,
+            configuration_digest=other_config,
+            max_provider_calls=2,
+            batches=(),
+            non_text_changes=(),
+        )
+        with patch.object(
+            self.pr,
+            "comments",
+            [
+                *self.pr.comments,
+                {
+                    "id": 999999,
+                    "user": dict(original["user"]),
+                    "performed_via_github_app": {"id": APP_ID},
+                    "body": format_v6_record_marker(conflicting_plan),
+                },
+            ],
+        ):
+            assert_open()
+            history = self._successor_history(head)
+            rc, out = self._review_successor(head, replace(history, prior_findings=()))
+            self.assertNotEqual(rc, 0)
+            self.assertIn(
+                "approval_blocking_thread_open", out["post_delivery_diagnostics"]
+            )
+            self.assertNotIn("approval_review_id", out)
 
     def test_same_head_rescan_on_another_base_cannot_retire_the_original(self) -> None:
         other_base = "c" * 40
@@ -1542,6 +1704,13 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertEqual(ordinary["check_conclusion"], "success")
         self.assertEqual(ordinary["approval_review_id"], self.pr.reviews[-1]["id"])
         self._stamp_review_order()
+        self._assert_original_still_blocks_successor()
+
+    def test_approved_rescan_cannot_retire_a_reopened_partial_blocker(self) -> None:
+        self._seed_original_finding(review_status="partial")
+        self._approve_rescan_while_resolved()
+        _, intent = self._rescan_approval_intent()
+        self.assertNotIn(":supersedes:", intent.record_id)
         self._assert_original_still_blocks_successor()
 
     def test_approved_rescan_cannot_retire_an_open_human_decision(self) -> None:
@@ -1606,11 +1775,32 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             and record.github_effect_id == scan["id"]
         ]
         old_id = f"intent:{intent.operation_id}:{intent.writer_epoch}"
+        linked_id = old_id + ":rescan:" + canonical_sha256(record_to_dict(confirmed))
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=head,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        root_digest = _superseded_root_digest(original["id"], instance, "THREAD-1")
         self.assertEqual(
             intent.record_id,
-            old_id + ":rescan:" + canonical_sha256(record_to_dict(confirmed)),
+            f"{linked_id}:supersedes:{root_digest}",
         )
-        for other in (old_id, old_id + ":rescan:" + "0" * 64):
+        for other in (
+            old_id,
+            linked_id,
+            f"{old_id}:rescan:{'0' * 64}:supersedes:{root_digest}",
+            f"{linked_id}:supersedes:{'0' * 64}",
+            f"{linked_id}:supersedes:{root_digest},{root_digest}",
+            f"{linked_id}:supersedes:not-a-digest",
+        ):
             with (
                 self.subTest(link=other),
                 patch.dict(
@@ -1672,10 +1862,25 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             ]
 
         (confirmed,) = receipts_for(scan["id"])
+        original = self.pr.reviews[0]
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha="d" * 40,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        root_digest = _superseded_root_digest(original["id"], instance, "THREAD-1")
         self.assertEqual(
             intent.record_id,
             f"intent:{intent.operation_id}:{intent.writer_epoch}:rescan:"
-            + canonical_sha256(record_to_dict(confirmed)),
+            + canonical_sha256(record_to_dict(confirmed))
+            + f":supersedes:{root_digest}",
         )
         self.assertEqual(receipts_for(approval["id"]), [])
         with patch.object(self.pr, "handle_app", wraps=send) as recovery:
@@ -1724,7 +1929,11 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                 record, record_id=f"intent:{record.operation_id}:{record.writer_epoch}"
             )
         )
-        self.assertEqual(self._successor_history("d" * 40).prior_findings, ())
+        # Legacy intents lack finding-specific supersession evidence even when
+        # timestamps are ordered.
+        (old,) = self._successor_history("d" * 40).prior_findings
+        self.assertEqual(old.thread_id, "THREAD-1")
+        self.assertTrue(old.blocks_approval)
         scan["submitted_at"] = approval["submitted_at"]
         self._assert_original_still_blocks_successor()
 

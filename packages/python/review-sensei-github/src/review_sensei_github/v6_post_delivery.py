@@ -1860,7 +1860,19 @@ class _ReceiptedReviewProof:
     intent: WriteIntentRecord | None = None
     receipt: CompletionReceiptRecord | None = None
     base: str | None = None
+    policy_digest: str | None = None
+    configuration_digest: str | None = None
     full_review: bool = False
+
+    @property
+    def binding(self) -> tuple[str, str, str] | None:
+        if (
+            self.base is None
+            or self.policy_digest is None
+            or self.configuration_digest is None
+        ):
+            return None
+        return (self.base, self.policy_digest, self.configuration_digest)
 
 
 def _receipted_review_proof(
@@ -1959,14 +1971,37 @@ def _receipted_review_proof(
     if len(scopes) > 1:
         return empty
     publication_scope = next(iter(scopes), None)
+    plans = [
+        r
+        for r in records
+        if isinstance(r, BatchPlanRecord) and r.operation_id == receipt.operation_id
+    ]
+
+    def _binding_value(name: str, alias: str, size: int) -> str | None:
+        values = {
+            tag.split(":", 2)[2]
+            for tag in record.required_evidence_digests
+            if tag.startswith((f"v6:{name}:", f"v6:{alias}:"))
+        }
+        values.update(getattr(plan, name) for plan in plans)
+        if len(values) != 1:
+            return None
+        value = next(iter(values))
+        return value if re.fullmatch(rf"[0-9a-f]{{{size}}}", value) else None
+
     bases = {
         digest.split(":", 2)[2]
         for digest in record.required_evidence_digests
         if digest.startswith(("v6:base_sha:", "v6:base:"))
     }
+    base = _binding_value("base_sha", "base", 40)
+    policy_digest = _binding_value("policy_digest", "policy", 64)
+    configuration_digest = _binding_value("configuration_digest", "config", 64)
     if publication_scope is not None:
-        if publication_scope[:3] != (repository_id, pull_request, head) or (
-            bases and bases != {publication_scope[3]}
+        if (
+            publication_scope[:3] != (repository_id, pull_request, head)
+            or (bases and bases != {publication_scope[3]})
+            or (base is not None and publication_scope[3] != base)
         ):
             return empty
     # This earlier review can supply a thread's disposition even when a newer
@@ -2037,7 +2072,9 @@ def _receipted_review_proof(
         operation_id=receipt.operation_id,
         intent=completed[1],
         receipt=receipt,
-        base=next(iter(bases)) if len(bases) == 1 else None,
+        base=base,
+        policy_digest=policy_digest,
+        configuration_digest=configuration_digest,
         full_review="prior_head_sha" in record.findings_payload[0]
         and record.findings_payload[0]["prior_head_sha"] is None,
     )
@@ -2114,9 +2151,9 @@ class _ReviewEvidence:
     by_review_proof: dict[int, _ReceiptedReviewProof] = field(
         default_factory=dict, init=False
     )
-    by_rescan: dict[str, tuple[frozenset[int], str] | None] = field(
-        default_factory=dict, init=False
-    )
+    by_rescan: dict[
+        str, tuple[frozenset[int], tuple[str, str, str], frozenset[str]] | None
+    ] = field(default_factory=dict, init=False)
 
     @cached_property
     def comments(self) -> Sequence[Mapping[str, Any]]:
@@ -2309,8 +2346,10 @@ class _ReviewEvidence:
             if head not in ambiguous and len(rows) >= 3
         }
 
-    def _verified_rescan(self, head: str) -> tuple[frozenset[int], str] | None:
-        """Verify the publication and approval only for a requested origin."""
+    def _verified_rescan(
+        self, head: str
+    ) -> tuple[frozenset[int], tuple[str, str, str], frozenset[str]] | None:
+        """Verify the publication, policy binding and superseded roots for one origin."""
         rows = self._historical_reviews.get(head)
         if rows is None:
             return None
@@ -2341,8 +2380,7 @@ class _ReviewEvidence:
             or scan.review_status != "complete"
             or scan.targets.instances
             or scan.carried_instances
-            or not scan.base
-            or not re.fullmatch("[a-f0-9]{40}", scan.base)
+            or scan.binding is None
             or scan.intent is None
             or scan.receipt is None
             or not scan.intent.generation
@@ -2380,26 +2418,46 @@ class _ReviewEvidence:
             return None
         intent = effect[1]
         linked = _approval_intent_id(operation, intent.writer_epoch, scan.receipt)
-        legacy = _approval_intent_id(operation, intent.writer_epoch, None)
+        supersedes_prefix = linked + ":supersedes:"
+        if not intent.record_id.startswith(supersedes_prefix):
+            return None
+        encoded = intent.record_id[len(supersedes_prefix) :]
+        parts = encoded.split(",")
         if (
-            (intent.record_id == linked or (not tied and intent.record_id == legacy))
-            and effect[0] == approval
+            not parts
+            or any(re.fullmatch(r"[0-9a-f]{64}", part) is None for part in parts)
+            or parts != sorted(set(parts))
+        ):
+            return None
+        if (
+            effect[0] == approval
             and effect[1].generation == scan.intent.generation
             and effect[1].writer_epoch == scan.intent.writer_epoch
             and native.get("body") == payload["body"]
             and _approval_effect_matches(native, effect[1])
         ):
-            return frozenset(rid for _, rid in rows[:-2]), scan.base
+            return (
+                frozenset(rid for _, rid in rows[:-2]),
+                scan.binding,
+                frozenset(parts),
+            )
         return None
 
-    def superseded_partial(self, review_id: int, instance: str) -> bool:
-        """Never transfer a waiver or an approval to the successor commit."""
-        if review_id not in self.owned_reviews:
+    def superseded_partial(
+        self, review_id: int, instance: str, *, thread_id: str
+    ) -> bool:
+        """Never transfer a waiver, policy change or approval to the successor commit."""
+        if (
+            review_id not in self.owned_reviews
+            or not isinstance(thread_id, str)
+            or not thread_id.strip()
+        ):
             return False
         original = self._proof_for_review(review_id)
         if (
             not original.classified
             or original.review_status != "partial"
+            or original.binding is None
             or original.intent is None
         ):
             return False
@@ -2410,8 +2468,9 @@ class _ReviewEvidence:
         return (
             pair is not None
             and review_id in pair[0]
-            and original.base == pair[1]
+            and original.binding == pair[1]
             and instance in original.targets.instances
+            and _superseded_root_digest(review_id, instance, thread_id) in pair[2]
         )
 
     def _thread_anchor(
@@ -2581,6 +2640,8 @@ def _evaluate_open_app_blocking_threads(
     evidence: _ReviewEvidence,
     cleared_fresh_instances: frozenset[str] = frozenset(),
     cleared_fresh_review_id: int | None = None,
+    confirmed_rescan_id: int | None = None,
+    superseded_roots: set[str] | None = None,
 ) -> str | None:
     """Return a bounded reason for an open or unverifiable gate."""
 
@@ -2643,6 +2704,32 @@ def _evaluate_open_app_blocking_threads(
                     finding.review_id, instance=finding.instance
                 )
             ):
+                if (
+                    superseded_roots is not None
+                    and confirmed_rescan_id is not None
+                    and not finding.needs_human
+                ):
+                    latest = evidence._latest_complete_same_head_review
+                    origin_proof = evidence._proof_for_review(finding.review_id)
+                    thread_id = node.get("id")
+                    if (
+                        latest is not None
+                        and latest[0] == confirmed_rescan_id
+                        and origin_proof.review_status == "partial"
+                        and origin_proof.binding is not None
+                        and origin_proof.binding == latest[1].binding
+                        and isinstance(thread_id, str)
+                        and thread_id.strip()
+                    ):
+                        if origin_roots is None:
+                            origin_roots = evidence.count_thread_roots(nodes)
+                        anchor = evidence._thread_anchor(node, root)
+                        if anchor is not None and origin_roots[anchor] == 1:
+                            superseded_roots.add(
+                                _superseded_root_digest(
+                                    finding.review_id, finding.instance, thread_id
+                                )
+                            )
                 continue
             if finding.instance is not None and finding.instance in disposed_instances:
                 continue
@@ -2657,12 +2744,17 @@ def _evaluate_open_app_blocking_threads(
                 return "approval_thread_classification_unverified"
         else:
             if finding.classified:
+                thread_id = node.get("id")
                 if (
                     finding.receipted
                     and not finding.needs_human
                     and finding.review_id is not None
                     and finding.instance is not None
-                    and evidence.superseded_partial(finding.review_id, finding.instance)
+                    and isinstance(thread_id, str)
+                    and thread_id.strip()
+                    and evidence.superseded_partial(
+                        finding.review_id, finding.instance, thread_id=thread_id
+                    )
                 ):
                     if origin_roots is None:
                         origin_roots = evidence.count_thread_roots(nodes)
@@ -2839,6 +2931,7 @@ def _maybe_publish_approval(
             }
             | prepared.carried_instances
         )
+        superseded_roots: set[str] = set()
         thread_diagnostic = _evaluate_open_app_blocking_threads(
             dual_client,
             owner=owner,
@@ -2856,6 +2949,13 @@ def _maybe_publish_approval(
             cleared_human_fps=cleared_human_fps,
             targets=targets,
             evidence=evidence,
+            confirmed_rescan_id=(
+                confirmed_rescan.github_effect_id
+                if confirmed_rescan is not None
+                and type(confirmed_rescan.github_effect_id) is int
+                else None
+            ),
+            superseded_roots=superseded_roots,
         )
     except (GitHubHTTPError, ReviewSenseiError):
         thread_diagnostic = "approval_threads_unverified"
@@ -2915,16 +3015,39 @@ def _maybe_publish_approval(
         writer=writer,
         check_confirmed=check_confirmed,
         confirmed_rescan=confirmed_rescan,
+        superseded_roots=tuple(sorted(superseded_roots))
+        if confirmed_rescan is not None and thread_diagnostic is None
+        else (),
+    )
+
+
+def _superseded_root_digest(review_id: int, instance: str, thread_id: str) -> str:
+    """Identify one exact historical inline root superseded by a rescan."""
+    return canonical_sha256(
+        {
+            "review_id": review_id,
+            "instance": instance,
+            "thread_id": thread_id,
+        }
     )
 
 
 def _approval_intent_id(
-    operation: str, epoch: int, rescan: CompletionReceiptRecord | None
+    operation: str,
+    epoch: int,
+    rescan: CompletionReceiptRecord | None,
+    superseded_roots: Collection[str] = (),
 ) -> str:
-    """Bind a new approval intent to the exact rescan receipt already confirmed."""
+    """Bind a new approval intent to the exact rescan receipt and roots it superseded."""
     key = f"intent:{operation}:{epoch}"
     if rescan is not None:
         key += f":rescan:{canonical_sha256(record_to_dict(rescan))}"
+        roots = sorted(set(superseded_roots))
+        if roots:
+            candidate = f"{key}:supersedes:{','.join(roots)}"
+            # Leave ample room for the JSON wrapper inside the 64 KiB marker limit.
+            if len(candidate.encode("utf-8")) <= 48_000:
+                key = candidate
     return key
 
 
@@ -2987,6 +3110,7 @@ def _publish_eligible_approval(
     writer: V6ApprovalWriter | None,
     check_confirmed: bool,
     confirmed_rescan: CompletionReceiptRecord | None = None,
+    superseded_roots: Collection[str] = (),
 ) -> tuple[int | None, tuple[str, ...]]:
     """Reserve the one per-head native write and reconcile its receipt before release."""
     existing_ids = []
@@ -3125,7 +3249,10 @@ def _publish_eligible_approval(
 
     intent = predecessor or WriteIntentRecord(
         record_id=_approval_intent_id(
-            operation_id, writer.writer_epoch, confirmed_rescan
+            operation_id,
+            writer.writer_epoch,
+            confirmed_rescan,
+            superseded_roots,
         ),
         operation_id=operation_id,
         writer_epoch=writer.writer_epoch,

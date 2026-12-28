@@ -504,12 +504,16 @@ route is already available in core 0.8.11 / hosted 0.3.12.
 
 When a later commit arrives, a clean full rescan can keep an earlier partial
 finding from reappearing. The original inline thread must match one recorded
-finding on the rescanned commit and base. The App's latest review pair on
+finding on the rescanned commit, base, trusted review policy and trusted
+configuration (including stage configuration). The App's latest review pair on
 that commit must still show a complete, finding-free rescan and its approval.
 Both writes need matching receipts and the same recorded coordinator owner.
 A review ID can be assigned before submission. The App's submission times
 must place the original strictly before the rescan. A new rescan approval
-records the digest of its confirmed review receipt in the approval intent ID.
+records the digest of its confirmed review receipt and the exact open
+partial-review thread roots it superseded in the approval intent ID. A thread
+that was resolved during rescan approval and reopened before the next push, or
+whose trusted policy or configuration cannot be verified to match, stays open.
 If GitHub gives the rescan and approval the same timestamp, only that exact
 link can establish the order of those two writes. A legacy pair with tied
 times, a third tied review, a mismatched link or a missing time keeps the

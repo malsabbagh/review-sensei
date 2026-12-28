@@ -494,13 +494,18 @@ def published_prior_findings(
                 continue
             matches = threads.get(instance, [])
             if matches:
+                thread_id = matches[0].get("id")
                 if (
                     len(matches) == 1
+                    and isinstance(thread_id, str)
+                    and thread_id.strip()
                     and evidence is not None
                     and review_id is not None
                     and not pf.needs_human
                     and review.review_status == "partial"
-                    and evidence.superseded_partial(review_id, instance)
+                    and evidence.superseded_partial(
+                        review_id, instance, thread_id=thread_id
+                    )
                 ):
                     continue
                 for node in matches:
