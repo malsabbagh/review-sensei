@@ -73,7 +73,7 @@ _REVIEW_EFFECT_KINDS = frozenset(
 class _VerifiedHistory:
     inline_reply_intents_by_effect_id: dict[int, WriteIntentRecord]
     issue_reply_intents_by_effect_id: dict[int, WriteIntentRecord]
-    published_review_ids: frozenset[int]
+    published_review_heads: Mapping[int, str]
     prior_other_head_command_owners: Mapping[str, tuple[OwnerMarkerRecord, str]]
     prior_mention_ops: frozenset[str]
     prior_interaction_check_keys: frozenset[tuple[int, int, str]]
@@ -375,7 +375,7 @@ def _published_history(
     receipts_by_op_epoch = {
         (r.operation_id, r.writer_epoch): r for r in ledger.receipts
     }
-    published_review_ids: set[int] = set()
+    published_review_heads: dict[int, str] = {}
     for intent in ledger.intents:
         if (
             intent.effect_kind in _REVIEW_EFFECT_KINDS
@@ -388,9 +388,10 @@ def _published_history(
                 review_rec is None
                 or type(review_rec.github_effect_id) is not int
                 or review_rec.github_effect_id <= 0
+                or review_rec.github_effect_id in published_review_heads
             ):
                 return None
-            published_review_ids.add(review_rec.github_effect_id)
+            published_review_heads[review_rec.github_effect_id] = intent.pr_head_sha
     owners_by_gen = {o.generation: o for o in ledger.owners}
     for op, owner in review_owners.items():
         verified = ledger.verified_plan_and_prompts(
@@ -685,7 +686,7 @@ def _published_history(
     return _VerifiedHistory(
         inline_reply_intents_by_effect_id=inline_reply_intents_by_effect_id,
         issue_reply_intents_by_effect_id=issue_reply_intents_by_effect_id,
-        published_review_ids=frozenset(published_review_ids),
+        published_review_heads=published_review_heads,
         prior_other_head_command_owners=prior_other_head_command_owners,
         prior_mention_ops=frozenset(prior_mention_ops),
         prior_interaction_check_keys=frozenset(prior_interaction_check_keys),
@@ -1024,6 +1025,28 @@ def prove_inventory_hold(
         hold_at = datetime.fromisoformat(hold.held_at)
     except (ValueError, TypeError):
         return None
+    verified_published_review_ids: set[int] = set()
+    for item in reviews:
+        payload = item.payload
+        if not _is_app_record(
+            payload,
+            request=request,
+            login=login,
+            bot_user_id=actor["id"],
+        ):
+            continue
+        rid = payload.get("id")
+        if type(rid) is not int:
+            continue
+        expected_head = history.published_review_heads.get(rid)
+        if (
+            expected_head is not None
+            and payload.get("commit_id") == expected_head
+            and expected_head != head
+        ):
+            verified_published_review_ids.add(rid)
+    if verified_published_review_ids != set(history.published_review_heads):
+        return None
     review_comments_by_id: dict[int, Mapping[str, Any]] = {}
     for item in review_comments:
         rc_raw_id = item.payload.get("id")
@@ -1061,7 +1084,7 @@ def prove_inventory_hold(
             if type(rc_review_id) is int and rc_review_id > 0:
                 verified_reply_review_ids.add(rc_review_id)
             continue
-        if type(rc_review_id) is int and rc_review_id in history.published_review_ids:
+        if type(rc_review_id) is int and rc_review_id in verified_published_review_ids:
             continue
         body = payload.get("body")
         if isinstance(body, str):
@@ -1150,11 +1173,7 @@ def prove_inventory_hold(
             continue
         rid = payload.get("id")
         r_commit = payload.get("commit_id")
-        if (
-            type(rid) is int
-            and rid in history.published_review_ids
-            and r_commit != head
-        ):
+        if type(rid) is int and rid in verified_published_review_ids:
             continue
         if (
             payload.get("state") == "COMMENTED"

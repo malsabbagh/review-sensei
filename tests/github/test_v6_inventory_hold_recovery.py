@@ -1701,3 +1701,30 @@ def test_preplan_hold_rejects_mismatched_check_effect_id_on_other_head(
         assert h.store.state == "IDLE" and result["lease_released"]
     else:
         _assert_blocked(h)
+
+
+@pytest.mark.parametrize("case", ["wrong_review_head", "missing_review"])
+def test_preplan_hold_verifies_historical_review_head_and_presence(hosted, case):
+    h = hosted
+    old = "a" * 40
+    assert _run(h, old, blocking=True)[0] == 0
+    rev_id = h.pr.reviews[0]["id"]
+    bot_user = dict(_records(h, OwnerMarkerRecord)[0][0]["user"])
+    app_id = _records(h, OwnerMarkerRecord)[0][0]["performed_via_github_app"]["id"]
+    h.pr.review_comments.append(
+        {
+            "id": 9810,
+            "in_reply_to_id": None,
+            "pull_request_review_id": rev_id,
+            "commit_id": old,
+            "body": "Inline comment on historical published review.",
+            "user": dict(bot_user),
+            "performed_via_github_app": {"id": app_id},
+        }
+    )
+    if case == "wrong_review_head":
+        h.pr.reviews[0]["commit_id"] = "b" * 40
+    elif case == "missing_review":
+        h.pr.reviews.pop(0)
+    _held(h, SETUP)
+    _assert_blocked(h)
