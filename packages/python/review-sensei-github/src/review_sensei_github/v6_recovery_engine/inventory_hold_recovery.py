@@ -356,6 +356,8 @@ def _published_history(
     check: NativeCheck,
 ) -> _VerifiedHistory | None:
     """Exclude unfinished work. Earlier receipted reviews retain their original costs and verdicts."""
+    from ..v6_post_delivery import _hold_check_outcome
+
     summary = reconcile_immutable_records(ledger.intents, ledger.receipts)
     if (
         summary.conflicting_records
@@ -401,13 +403,41 @@ def _published_history(
             command_owners[op] = owner
         elif op.startswith(prefix) and _MENTION_EFFECT.fullmatch(op) is not None:
             mention_owners[op] = owner
-        elif owner.generation < target_generation and _is_clean_rescan_op(
-            op, prefix=prefix
+        elif (
+            owner.generation < target_generation
+            and _is_clean_rescan_op(op, prefix=prefix)
+            and not holds_by_gen.get(owner.generation)
+            and not any(p.operation_id == op for p in ledger.batch_plans)
+            and not any(p.operation_id == op for p in ledger.batch_plan_manifests)
+            and not any(
+                d.operation_id == op or d.generation == owner.generation
+                for d in ledger.batch_dispatches
+            )
+            and not any(a.operation_id == op for a in ledger.batch_attempts)
+            and not any(o.operation_id == op for o in ledger.batch_outputs)
+            and not any(p.operation_id == op for p in ledger.assessment_parts)
+            and not any(r.operation_id == op for r in ledger.unresolved_results)
+            and not any(m.operation_id == op for m in ledger.result_manifests)
+            and not any(p.operation_id == op for p in ledger.result_parts)
+            and not any(s.operation_id == op for s in ledger.maintainer_states)
+            and not any(
+                i.generation == owner.generation
+                or i.writer_epoch == owner.lease_epoch
+                or i.operation_id == op
+                for i in ledger.intents
+            )
+            and not any(
+                r.writer_epoch == owner.lease_epoch or r.operation_id == op
+                for r in ledger.receipts
+            )
         ):
             clean_rescan_owners[op] = owner
         elif (
             owner.generation < target_generation
-            and op == f"{prefix}{owner.pr_head_sha[:12]}:pr_review_publish"
+            and (
+                op == f"{prefix}{owner.pr_head_sha[:12]}:pr_review_publish"
+                or _is_clean_rescan_op(op, prefix=prefix)
+            )
             and len(holds_by_gen.get(owner.generation, ())) == 1
         ):
             gen_hold = holds_by_gen[owner.generation][0]
@@ -772,7 +802,30 @@ def _published_history(
                 < datetime.fromisoformat(owner.expires_at)
             ):
                 return None
-        except (ValueError, TypeError):
+            prior_row = check_for_gen.scan()
+        except (ReviewSenseiError, OSError, ValueError, TypeError):
+            return None
+        prior_expected = _hold_check_outcome(
+            RecoveryHold(op, prior_hold.reason_code, prior_hold.missing_evidence),
+            policy="auto-approve",
+            head_sha=owner.pr_head_sha,
+        )
+        prior_output = (
+            prior_row.get("output") if isinstance(prior_row, Mapping) else None
+        )
+        if (
+            prior_row is None
+            or prior_row["id"] != chk_effect_id
+            or _match_check_run_payload(
+                prior_row, intent=op_intents[0], expected_app_id=request.expected_app_id
+            )
+            != (True, False)
+            or prior_row.get("status") != "completed"
+            or prior_row.get("conclusion") != "action_required"
+            or not isinstance(prior_output, Mapping)
+            or prior_output.get("title") != prior_expected.title
+            or prior_output.get("summary") != prior_expected.summary
+        ):
             return None
     marker_ids = tuple(item.payload.get("id") for item in ledger.app_marker_comments)
     for op, owner in historical_check_only_owners.items():
@@ -1427,12 +1480,13 @@ def prove_inventory_hold(
     proof = request.ownership_proof
     head = hold.pr_head_sha
     prefix = f"v6:{request.repository_id}:{request.pull_request}:"
-    op = f"{prefix}{head[:12]}:pr_review_publish"
+    auto_op = f"{prefix}{head[:12]}:pr_review_publish"
+    op = hold.operation_id
     historical = len(owners) > hold.generation
     if (
         not _is_valid_preplan_hold_payload(hold)
         or hold.resolved_by_record_id is not None
-        or hold.operation_id != op
+        or (op != auto_op and not _is_clean_rescan_op(op, prefix=prefix))
         or hold.slot_key != request.slot_key
         or hold.record_id != f"hold:{op}:{hold.generation}:{hold.lease_epoch}"
         or parse_v6_slot_key(hold.slot_key)[1] != request.expected_app_id

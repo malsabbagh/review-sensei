@@ -3130,7 +3130,12 @@ def _seed_qa_sensei_110_topology(
         "conclusion": "action_required",
         "output": {
             "title": "Review held — action required",
-            "summary": check_only_summary,
+            "summary": (
+                "Fail-closed review hold: `v6_pre_plan_failed_closed`. "
+                "Missing evidence: pre_plan_execution_failed."
+                if gen1_is_preplan
+                else check_only_summary
+            ),
             "text": check1_tag,
         },
     }
@@ -3909,9 +3914,79 @@ def test_preplan_hold_recovers_with_prior_preplan_hold_and_clean_rescan(hosted):
     h.store.token_cleared = True
     h.store.calls.clear()
 
+    # Negative check (RS-6DA4CA): tampering only with gen 1's older check run keeps gen 4 blocked.
+    gen1_check = next(c for c in h.pr.check_runs if c["head_sha"] == "a" * 40)
+    orig_gen1_summary = gen1_check["output"]["summary"]
+    gen1_check["output"]["summary"] = "Fail-closed review hold: `tampered`."
+    _assert_blocked(h, head=NEW)
+    gen1_check["output"]["summary"] = orig_gen1_summary
+
     rc, result, prepared, calls = _run(h, NEW)
     assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
     assert h.store.generation == 4
+
+
+def test_rescan_preplan_hold_recovers_on_next_head(hosted):
+    """RS-C2DBF7: an explicit rescan that persists a pre-plan hold is recoverable on a later head."""
+    from review_sensei.errors import ReviewInputError
+
+    h = hosted
+    _held(h, ("v6_pre_plan_failed_closed", "pre_plan_execution_failed"))
+    rc_r, res_r, prep_r, calls_r = _run_rescan(
+        h,
+        NEW,
+        comment_id=910055,
+        failure_exc=ReviewInputError("rescan pre-plan failure"),
+    )
+    assert (rc_r, res_r["status"], res_r["diagnostic"], prep_r, calls_r) == (
+        1,
+        "hold",
+        "v6_pre_plan_failed_closed",
+        1,
+        0,
+    ), res_r
+    assert h.store.generation == 2
+    holds = [rec for _, rec in _records(h, DurableHoldRecord)]
+    assert len(holds) == 2
+    assert ":rescan:910055" in holds[1].operation_id
+    h.store.calls.clear()
+
+    rc3, res3, prep3, calls3 = _run(h, LATER)
+    assert (rc3, res3["status"], prep3, calls3) == (0, "completed", 1, 1), res3
+    assert h.store.generation == 3
+    assert any(r["commit_id"] == LATER for r in h.pr.reviews)
+
+
+def test_completed_rescan_before_newer_preplan_hold_recovers(hosted):
+    """RS-8E80D9: A (hold) -> B (published rescan) -> C (new pre-plan hold) -> D (new head)."""
+    h = hosted
+    head_d = "8" * 40
+    _held(h, ("v6_pre_plan_failed_closed", "pre_plan_execution_failed"))
+
+    # B: explicit rescan publishes cleanly on NEW.
+    rc_b, res_b, prep_b, calls_b = _run_rescan(h, NEW, comment_id=910066)
+    assert (rc_b, res_b["status"], prep_b, calls_b) == (0, "completed", 1, 1), res_b
+    assert h.store.generation == 2
+
+    # C: automatic pull_request hits a new pre-plan hold on LATER.
+    rc_c, res_c, prep_c, calls_c = _run(
+        h, LATER, failure=("v6_pre_plan_failed_closed", "pre_plan_execution_failed")
+    )
+    assert (rc_c, res_c["status"], res_c["diagnostic"], prep_c, calls_c) == (
+        1,
+        "hold",
+        "v6_pre_plan_failed_closed",
+        1,
+        0,
+    ), res_c
+    assert h.store.generation == 3
+    h.store.calls.clear()
+
+    # D: new head recovers cleanly verifying B's published rescan.
+    rc_d, res_d, prep_d, calls_d = _run(h, head_d)
+    assert (rc_d, res_d["status"], prep_d, calls_d) == (0, "completed", 1, 1), res_d
+    assert h.store.generation == 4
+    assert any(r["commit_id"] == head_d for r in h.pr.reviews)
 
 
 @pytest.mark.parametrize("trigger", ["pull_request", "full_rescan"])
