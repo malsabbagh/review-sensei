@@ -1398,3 +1398,156 @@ def test_preplan_hold_rejects_invalid_command_or_inline_reply_history(hosted, ca
         )
     _held(h, SETUP)
     _assert_blocked(h)
+
+
+def _seed_issue_reply(
+    h,
+    head,
+    *,
+    reply_source_id,
+    effect_id,
+    provider_calls=1,
+    include_comment=True,
+    tamper_body=False,
+    wrong_app_id=False,
+):
+    gen = h.store.generation + 1
+    epoch = h.store.lease_epoch + 1
+    reply_op = (
+        f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:issue_reply:{reply_source_id}"
+    )
+    _append_owner_and_sync(h, op_id=reply_op, head=head, gen=gen, epoch=epoch)
+    bot_user = dict(_records(h, OwnerMarkerRecord)[0][0]["user"])
+    app_id = _records(h, OwnerMarkerRecord)[0][0]["performed_via_github_app"]["id"]
+    payload = (
+        {
+            "schema": "reviewsensei:v6:mention-reply:v1",
+            "kind": "issue_reply",
+            "source_id": reply_source_id,
+            "body": "Verified issue reply against current head.",
+            "provider_calls": provider_calls,
+        },
+    )
+    digest = canonical_sha256(payload)
+    result_rec = UnresolvedResultRecord(
+        record_id=f"result:{reply_op}:{head[:12]}:{'d' * 12}",
+        operation_id=reply_op,
+        pr_head_sha=head,
+        payload_sha256=digest,
+        findings_payload=payload,
+        required_evidence_digests=(f"v6:base:{h.pr.base_sha}",),
+    )
+    h.pr.add_comment(format_v6_record_comment(result_rec))
+    target = f"/repos/{h.slug}/issues/{workflow.PR_NUMBER}/comments"
+    reply_body = (
+        "Verified issue reply against current head.\n\n"
+        f"<!-- reviewsensei:v6:effect op={reply_op} sha256={digest} -->"
+    )
+    intent_rec = WriteIntentRecord(
+        record_id=f"intent:{reply_op}:{epoch}",
+        operation_id=reply_op,
+        pr_head_sha=head,
+        effect_kind="issue_reply",
+        target_location=target,
+        target_digest=canonical_sha256({"body": reply_body}),
+        payload_sha256=digest,
+        writer_epoch=epoch,
+        generation=gen,
+    )
+    h.pr.add_comment(format_v6_record_comment(intent_rec))
+    receipt_rec = CompletionReceiptRecord(
+        record_id=f"receipt:{reply_op}:{epoch}",
+        operation_id=reply_op,
+        payload_sha256=digest,
+        github_effect_id=effect_id,
+        writer_epoch=epoch,
+        completed_at="2025-11-29T01:33:20Z",
+    )
+    h.pr.add_comment(format_v6_record_comment(receipt_rec))
+    if include_comment:
+        h.pr.comments.append(
+            {
+                "id": effect_id,
+                "body": ("Tampered reply body." if tamper_body else reply_body),
+                "html_url": f"https://github.com/{h.slug}/pull/{workflow.PR_NUMBER}#issuecomment-{effect_id}",
+                "user": dict(bot_user),
+                "performed_via_github_app": {
+                    "id": app_id + 1 if wrong_app_id else app_id
+                },
+            }
+        )
+    return reply_op
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["valid", "missing_comment", "tampered_body", "wrong_app_id"],
+)
+def test_preplan_hold_issue_reply_native_readback(hosted, case):
+    h = hosted
+    assert _run(h, "a" * 40, blocking=True)[0] == 0
+    _seed_issue_reply(
+        h,
+        HELD,
+        reply_source_id=501,
+        effect_id=7501,
+        include_comment=case != "missing_comment",
+        tamper_body=case == "tampered_body",
+        wrong_app_id=case == "wrong_app_id",
+    )
+    _held(h, SETUP)
+    if case == "valid":
+        rc, result, prepared, calls = _run(h, NEW)
+        assert (rc, result["status"], prepared, calls) == (
+            0,
+            "completed",
+            1,
+            1,
+        ), result
+        assert result["generation"] == 4
+        assert h.store.state == "IDLE" and result["lease_released"]
+    else:
+        _assert_blocked(h)
+
+
+@pytest.mark.parametrize("reply_kind", ["inline_reply", "issue_reply"])
+def test_preplan_hold_rejects_duplicate_reply_effect_ids(hosted, reply_kind):
+    h = hosted
+    assert _run(h, "a" * 40, blocking=True)[0] == 0
+    shared_effect_id = 7601
+    if reply_kind == "inline_reply":
+        _seed_command_and_inline_reply(
+            h,
+            HELD,
+            command_id=601,
+            reply_source_id=602,
+            wrapper_review_id=9601,
+            reply_comment_id=shared_effect_id,
+            include_inline_comment=False,
+            include_wrapper_review=False,
+        )
+        _seed_command_and_inline_reply(
+            h,
+            HELD,
+            command_id=603,
+            reply_source_id=604,
+            wrapper_review_id=9602,
+            reply_comment_id=shared_effect_id,
+        )
+    else:
+        _seed_issue_reply(
+            h,
+            HELD,
+            reply_source_id=601,
+            effect_id=shared_effect_id,
+            include_comment=False,
+        )
+        _seed_issue_reply(
+            h,
+            HELD,
+            reply_source_id=602,
+            effect_id=shared_effect_id,
+            include_comment=True,
+        )
+    _held(h, SETUP)
+    _assert_blocked(h)

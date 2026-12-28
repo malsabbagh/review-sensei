@@ -33,7 +33,11 @@ from ..v6_recovery_ledger import (
     verify_app_authored_record,
 )
 from ..v6_transport import DualCredentialGitHubClient
-from .effects_and_fencing import _inline_reply_matches_intent, _match_check_run_payload
+from .effects_and_fencing import (
+    _inline_reply_matches_intent,
+    _match_check_run_payload,
+    _mention_effect_matches,
+)
 from .ledger_window import (
     _CARRIED_FINDING_PREFIX,
     _POST_BATCH_CALLS,
@@ -60,6 +64,7 @@ _INTERRUPTED_FETCH = re.compile(
 @dataclass(frozen=True)
 class _VerifiedHistory:
     inline_reply_intents_by_effect_id: dict[int, WriteIntentRecord]
+    issue_reply_intents_by_effect_id: dict[int, WriteIntentRecord]
     prior_mention_ops: frozenset[str]
     prior_interaction_check_keys: frozenset[tuple[int, int, str]]
     prior_interaction_check_receipt_effects: Mapping[tuple[int, str], int]
@@ -398,6 +403,7 @@ def _published_history(
             )
     prior_mention_ops: set[str] = set()
     inline_reply_intents_by_effect_id: dict[int, WriteIntentRecord] = {}
+    issue_reply_intents_by_effect_id: dict[int, WriteIntentRecord] = {}
     for op, owner in mention_owners.items():
         match = _MENTION_EFFECT.fullmatch(op)
         if match is None:
@@ -509,12 +515,16 @@ def _published_history(
                 or not owner_cid < state_cid
             ):
                 return None
+        if reply_kind == "inline_reply":
+            if receipt.github_effect_id in inline_reply_intents_by_effect_id:
+                return None
+            inline_reply_intents_by_effect_id[receipt.github_effect_id] = primary_intent
+        else:
+            if receipt.github_effect_id in issue_reply_intents_by_effect_id:
+                return None
+            issue_reply_intents_by_effect_id[receipt.github_effect_id] = primary_intent
         if owner.generation < hold.generation:
             prior_mention_ops.add(op)
-            if reply_kind == "inline_reply":
-                inline_reply_intents_by_effect_id[receipt.github_effect_id] = (
-                    primary_intent
-                )
             if chk_effect_id is not None:
                 prior_interaction_check_keys.add(
                     (owner.generation, owner.lease_epoch, check_op)
@@ -544,6 +554,7 @@ def _published_history(
         return None
     return _VerifiedHistory(
         inline_reply_intents_by_effect_id=inline_reply_intents_by_effect_id,
+        issue_reply_intents_by_effect_id=issue_reply_intents_by_effect_id,
         prior_mention_ops=frozenset(prior_mention_ops),
         prior_interaction_check_keys=frozenset(prior_interaction_check_keys),
         prior_interaction_check_receipt_effects=prior_interaction_check_receipt_effects,
@@ -882,9 +893,20 @@ def prove_inventory_hold(
     for item in review_comments:
         payload = item.payload
         rc_review_id = payload.get("pull_request_review_id")
-        is_app_comment = verify_app_authored_record(
-            payload, expected_app_id=request.expected_app_id
-        ) or verify_app_authored_record(payload, expected_bot_login=login)
+        is_app_comment = (
+            verify_app_authored_record(
+                payload,
+                expected_bot_login=login,
+                expected_bot_user_id=actor["id"],
+            )
+            if payload.get("performed_via_github_app") is None
+            else verify_app_authored_record(
+                payload,
+                expected_app_id=request.expected_app_id,
+                expected_bot_login=login,
+                expected_bot_user_id=actor["id"],
+            )
+        )
         verified_reply = False
         if is_app_comment:
             rc_id = payload.get("id")
@@ -908,6 +930,27 @@ def prove_inventory_hold(
             if is_app_comment and payload.get("commit_id") == head:
                 return None
     if seen_inline_reply_effect_ids != set(history.inline_reply_intents_by_effect_id):
+        return None
+    seen_issue_reply_effect_ids: set[int] = set()
+    if history.issue_reply_intents_by_effect_id:
+        for item in comments:
+            payload = item.payload
+            cid = payload.get("id")
+            if type(cid) is not int:
+                continue
+            intent_for_issue_reply = history.issue_reply_intents_by_effect_id.get(cid)
+            if (
+                intent_for_issue_reply is not None
+                and verify_app_authored_record(
+                    payload,
+                    expected_app_id=request.expected_app_id,
+                    expected_bot_login=login,
+                    expected_bot_user_id=actor["id"],
+                )
+                and _mention_effect_matches(payload, intent_for_issue_reply)
+            ):
+                seen_issue_reply_effect_ids.add(cid)
+    if seen_issue_reply_effect_ids != set(history.issue_reply_intents_by_effect_id):
         return None
     allowed_wrapper_review_ids = verified_reply_review_ids - unaccounted_review_ids
     if any(
