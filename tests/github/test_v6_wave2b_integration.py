@@ -1367,7 +1367,11 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         return fresh
 
     def _seed_original_finding(
-        self, *, needs_human: bool = False, review_status: str = "partial"
+        self,
+        *,
+        needs_human: bool = False,
+        review_status: str = "partial",
+        blocking: bool = True,
     ) -> None:
         self._seed_review_envelope_and_thread(
             comments=(
@@ -1375,19 +1379,21 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                     path="src/a.py",
                     line=1,
                     side="RIGHT",
-                    severity="high",
+                    severity="high" if blocking else "low",
                     category="correctness",
                     body="Keep the original value.",
-                    blocking=True,
-                    effective_blocking=True,
+                    blocking=blocking,
+                    effective_blocking=blocking,
                     needs_human=needs_human,
                 ),
             ),
             review_status=review_status,
         )
 
-    def _approved_rescan_over_partial(self, *, rescan_base: str | None = None) -> None:
-        self._seed_original_finding()
+    def _approved_rescan_over_partial(
+        self, *, rescan_base: str | None = None, blocking: bool = True
+    ) -> None:
+        self._seed_original_finding(blocking=blocking)
         if rescan_base is not None:
             # Retarget the live PR before constructing the second review.
             # Each publication keeps its own valid base and receipts.
@@ -1751,8 +1757,10 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         )
         self.assertFalse(self.pr.review_threads[0]["isResolved"])
 
-    def test_ambiguous_origin_threads_cannot_share_a_rescan_proof(self) -> None:
-        self._approved_rescan_over_partial()
+    def _duplicate_origin_delivery(
+        self, *, blocking: bool
+    ) -> tuple[int, dict[str, Any]]:
+        self._approved_rescan_over_partial(blocking=blocking)
         duplicate = copy.deepcopy(self.pr.review_threads[0])
         duplicate["id"] = "THREAD-2"
         self.pr.review_threads.append(duplicate)
@@ -1762,14 +1770,24 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             [finding.thread_id for finding in history.prior_findings],
             ["THREAD-1", "THREAD-2"],
         )
-        # Do not rely on history preparation to reject ambiguous live roots.
+        # Exercise the independent live check even without a carried blocker.
         rc, out = self._review_successor(head, replace(history, prior_findings=()))
-        self.assertNotEqual(rc, 0)
-        self.assertIn(
-            "approval_thread_classification_unverified",
-            out["post_delivery_diagnostics"],
+        self.assertEqual(
+            [thread["isResolved"] for thread in self.pr.review_threads], [False, False]
         )
+        return rc, out
+
+    def test_ambiguous_origin_threads_cannot_share_a_rescan_proof(self) -> None:
+        rc, out = self._duplicate_origin_delivery(blocking=True)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("approval_blocking_thread_open", out["post_delivery_diagnostics"])
         self.assertNotIn("approval_review_id", out)
+
+    def test_duplicate_classified_advisories_stay_open_without_blocking(self) -> None:
+        rc, out = self._duplicate_origin_delivery(blocking=False)
+        self.assertEqual((rc, out["check_conclusion"]), (0, "success"), out)
+        self.assertEqual(out["approval_review_id"], self.pr.reviews[-1]["id"])
+        self.assertEqual(self.pr.reviews[-1]["commit_id"], "d" * 40)
 
     def test_dismissed_rescan_approval_does_not_satisfy_next_head(self) -> None:
         self._approved_rescan_over_partial()

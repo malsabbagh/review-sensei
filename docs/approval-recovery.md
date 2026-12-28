@@ -435,6 +435,11 @@ and keeps the thread open. An authorized finding disposition for the current
 head can clear the matching thread. A human reassessment clears only the
 identified human decision.
 
+If multiple open threads match one original finding, none can inherit a clean
+rescan's proof by that match alone. Each keeps its own classification. A
+verified advisory can stay open during approval. A required fix still blocks
+unless an applicable disposition clears it.
+
 A conversational inline reply is not a finding disposition, even if its text
 agrees with the maintainer. The v6 runner can verify an inline reply when GitHub
 omits App attribution by matching the exact reply and thread to the durable

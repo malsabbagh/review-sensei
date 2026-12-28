@@ -2660,9 +2660,10 @@ def _evaluate_open_app_blocking_threads(
                     if origin_roots is None:
                         origin_roots = evidence.count_thread_roots(nodes)
                     anchor = evidence._thread_anchor(node, root)
-                    if anchor is None or origin_roots[anchor] != 1:
-                        return "approval_thread_classification_unverified"
-                    continue
+                    # Ambiguous roots cannot inherit the rescan proof. Each
+                    # keeps its own verified classification and disposition.
+                    if anchor is not None and origin_roots[anchor] == 1:
+                        continue
                 # A verified historical root can use an exact, head-local
                 # disposition even when the newest review omits that finding.
                 # Do not infer historical identity from a concern alias alone.
