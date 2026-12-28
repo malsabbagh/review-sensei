@@ -1581,6 +1581,34 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                         assert_open()
         self.assertEqual(len(examined), 5)
 
+        # History preparation and delivery are separate reads. Lose the
+        # approval receipt between them while the native pair stays intact.
+        history = self._successor_history(head)
+        self.assertEqual(history.prior_findings, ())
+        before = copy.deepcopy(self.pr.reviews)
+        (approval_receipt,) = [
+            entry
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.operation_id.endswith(":approval")
+            and record.github_effect_id == approval["id"]
+        ]
+        self.pr.comments.remove(approval_receipt)
+        self.assertEqual(self.pr.reviews, before)
+        rc, out = self._review_successor(head, history)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("approval_blocking_thread_open", out["post_delivery_diagnostics"])
+        self.assertNotIn("approval_review_id", out)
+        self.assertEqual(self.pr.reviews[: len(before)], before)
+        self.assertFalse(
+            any(
+                review.get("state") == "APPROVED" and review.get("commit_id") == head
+                for review in self.pr.reviews
+            )
+        )
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+
     def test_ambiguous_origin_threads_cannot_share_a_rescan_proof(self) -> None:
         self._approved_rescan_over_partial()
         duplicate = copy.deepcopy(self.pr.review_threads[0])
