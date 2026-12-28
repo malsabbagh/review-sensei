@@ -2538,9 +2538,11 @@ class _ReviewEvidence:
     def count_thread_roots(
         self, nodes: Sequence[Mapping[str, Any]]
     ) -> Counter[tuple[int, _InlineAnchor]]:
-        """A rescan cannot decide which of two identical roots it superseded."""
+        """A rescan cannot decide which of two identical open roots it superseded."""
         counts: Counter[tuple[int, _InlineAnchor]] = Counter()
         for node in nodes:
+            if node.get("isResolved") is not False:
+                continue
             comments = node.get("comments")
             roots = comments.get("nodes") if isinstance(comments, Mapping) else None
             if isinstance(roots, list) and roots and isinstance(roots[0], Mapping):

@@ -2215,6 +2215,61 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             [thread["isResolved"] for thread in self.pr.review_threads], [False, False]
         )
 
+    def test_resolved_duplicate_does_not_block_superseding_the_remaining_open_root(
+        self,
+    ) -> None:
+        self._seed_original_finding(blocking=True)
+        resolved_dup = copy.deepcopy(self.pr.review_threads[0])
+        resolved_dup["id"] = "THREAD-2"
+        resolved_dup["isResolved"] = True
+        self.pr.review_threads.append(resolved_dup)
+        fresh = self._rescan_above_original_thread()
+        self.assertEqual(fresh["approval_review_id"], self.pr.reviews[-1]["id"])
+        self._stamp_review_order()
+        original = self.pr.reviews[0]
+        _, intent = self._rescan_approval_intent()
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha="d" * 40,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        open_digest = _superseded_root_digest(original["id"], instance, "THREAD-1")
+        resolved_digest = _superseded_root_digest(original["id"], instance, "THREAD-2")
+        self.assertIn(f":supersedes:{open_digest}", intent.record_id)
+        self.assertNotIn(resolved_digest, intent.record_id)
+        head = "d" * 40
+        history = self._successor_history(head)
+        self.assertEqual(history.prior_findings, ())
+        # Reopening the resolved duplicate restores ambiguity on both gates.
+        with patch.dict(resolved_dup, isResolved=False):
+            reopened = self._successor_history(head)
+            self.assertCountEqual(
+                [finding.thread_id for finding in reopened.prior_findings],
+                ["THREAD-1", "THREAD-2"],
+            )
+            rc_blocked, out_blocked = self._review_successor(
+                head, replace(reopened, prior_findings=())
+            )
+            self.assertNotEqual(rc_blocked, 0)
+            self.assertIn(
+                "approval_blocking_thread_open",
+                out_blocked["post_delivery_diagnostics"],
+            )
+            self.assertNotIn("approval_review_id", out_blocked)
+        rc, out = self._review_successor(head, history)
+        self.assertEqual((rc, out["check_conclusion"]), (0, "success"), out)
+        self.assertEqual(out["approval_review_id"], self.pr.reviews[-1]["id"])
+        self.assertEqual(
+            [thread["isResolved"] for thread in self.pr.review_threads], [False, True]
+        )
+
     def test_ambiguous_origin_threads_cannot_share_a_rescan_proof(self) -> None:
         rc, out = self._duplicate_origin_delivery(blocking=True)
         self.assertNotEqual(rc, 0)

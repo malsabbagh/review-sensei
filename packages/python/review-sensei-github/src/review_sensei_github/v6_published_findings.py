@@ -494,9 +494,14 @@ def published_prior_findings(
                 continue
             matches = threads.get(instance, [])
             if matches:
-                thread_id = matches[0].get("id")
+                open_matches = [
+                    node for node in matches if node.get("isResolved") is False
+                ]
+                thread_id = (
+                    open_matches[0].get("id") if len(open_matches) == 1 else None
+                )
                 if (
-                    len(matches) == 1
+                    len(open_matches) == 1
                     and isinstance(thread_id, str)
                     and thread_id.strip()
                     and evidence is not None
