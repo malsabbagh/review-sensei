@@ -222,23 +222,26 @@ def _batch_has_complete_coverage(result: ReviewResult) -> bool:
     return False
 
 
+def originating_output_digest(
+    output: BatchOutputRecord, decision_pass: Mapping[str, Any] | None
+) -> str:
+    return canonical_sha256(
+        {
+            "output_record": record_to_dict(output),
+            "decision_pass": dict(decision_pass) if decision_pass is not None else {},
+        }
+    )
+
+
 def _originating_output_proof(
     batch_id: str,
     res: ReviewResult,
     outputs_by_id: Mapping[str, BatchOutputRecord] | None,
 ) -> tuple[str, str]:
     out_rec = outputs_by_id.get(batch_id) if outputs_by_id else None
-    dp = dict(res.decision_pass) if res.decision_pass is not None else {}
     if out_rec is not None:
-        return (
-            out_rec.record_id,
-            canonical_sha256(
-                {
-                    "output_record": record_to_dict(out_rec),
-                    "decision_pass": dp,
-                }
-            ),
-        )
+        return out_rec.record_id, originating_output_digest(out_rec, res.decision_pass)
+    dp = dict(res.decision_pass) if res.decision_pass is not None else {}
     return (
         f"local-output:{batch_id}",
         canonical_sha256({"batch_id": batch_id, "decision_pass": dp}),

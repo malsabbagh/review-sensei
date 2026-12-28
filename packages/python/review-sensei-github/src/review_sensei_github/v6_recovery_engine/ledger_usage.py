@@ -7,7 +7,10 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
-from ..v6_deferred_decision import deferred_decision_prefix
+from review_sensei.errors import ReviewInputError
+from review_sensei.review_decision_receipt import canonical_decision_receipt
+
+from ..v6_deferred_decision import deferred_decision_prefix, originating_output_digest
 from ..v6_provider_pricing import ProviderRateTable
 from ..v6_provider_usage import (
     UsageJournal,
@@ -26,10 +29,10 @@ from ..v6_recovery_ledger import (
     DurableHoldRecord,
     ReassessmentPartRecord,
     ResultManifestRecord,
+    ResultPartRecord,
     UnresolvedResultRecord,
-    canonical_sha256,
-    record_to_dict,
 )
+from .batch_planning import _read_partitioned_batch_output_for_plan
 from .ledger_window import _CollectedLedger, _summarize_operation_provider_calls
 from .models import _MENTION_EFFECT
 
@@ -41,6 +44,7 @@ _RECORD_FIELDS = {
     BatchAttemptRecord: "batch_attempts",
     BatchOutputRecord: "batch_outputs",
     ReassessmentPartRecord: "assessment_parts",
+    ResultPartRecord: "result_parts",
     UnresolvedResultRecord: "unresolved_results",
     ResultManifestRecord: "result_manifests",
     DurableHoldRecord: "holds",
@@ -53,6 +57,8 @@ def recovery_usage_summary(
     rates: ProviderRateTable | None,
     *,
     operation: str,
+    repository: str,
+    expected_app_id: int | None,
     reported_total: int | None = None,
     reported_unknown: bool = False,
 ) -> dict[str, Any]:
@@ -62,6 +68,8 @@ def recovery_usage_summary(
             collected,
             rates,
             operation=operation,
+            repository=repository,
+            expected_app_id=expected_app_id,
             reported_total=reported_total,
             reported_unknown=reported_unknown,
         )
@@ -77,6 +85,8 @@ def _read_usage_summary(
     rates: ProviderRateTable | None,
     *,
     operation: str,
+    repository: str,
+    expected_app_id: int | None,
     reported_total: int | None = None,
     reported_unknown: bool = False,
 ) -> dict[str, Any]:
@@ -207,6 +217,51 @@ def _read_usage_summary(
             records[record.record_id] = record
         return {key: record for key, record in records.items() if key not in conflicts}
 
+    partitioned_origins: dict[str, str | None] = {}
+
+    def verify_origin(output: BatchOutputRecord) -> str | None:
+        if not output.summary.startswith("__partitioned__:"):
+            return originating_output_digest(output, output.decision_pass)
+        if output.findings or output.decision_pass is not None:
+            return None
+        if output.record_id not in partitioned_origins:
+            commitment = None
+            try:
+                result_parts = tuple(
+                    {
+                        source_digest(part): part
+                        for part in collected.result_parts
+                        if part.operation_id == output.operation_id
+                        and part.pr_head_sha == head
+                    }.values()
+                )
+                restored = _read_partitioned_batch_output_for_plan(
+                    output,
+                    result_parts,
+                    verified_plans[output.operation_id][0],
+                    repository=repository,
+                    repository_id=journal.subject.repository_id,
+                    pull_request=journal.subject.pull_request,
+                    expected_app_id=expected_app_id,
+                )
+                raw_receipt = restored.get("decision_pass")
+                receipt = (
+                    canonical_decision_receipt(raw_receipt)
+                    if raw_receipt is not None
+                    else None
+                )
+                if (
+                    receipt is None
+                    or receipt["status"] != "incomplete"
+                    or output.review_status != "complete"
+                ):
+                    commitment = originating_output_digest(output, receipt)
+            except (ReviewInputError, TypeError, ValueError, KeyError, IndexError):
+                # A failed proof excludes this packet and leaves other sources intact.
+                pass
+            partitioned_origins[output.record_id] = commitment
+        return partitioned_origins[output.record_id]
+
     parts = unique_records("assessment_parts")
     for record in parts.values():
         payload = record.part_payload
@@ -231,24 +286,15 @@ def _read_usage_summary(
             )
             charge = payload.get("actual_charge")
             calls = charge.get("calls") if isinstance(charge, Mapping) else None
+            origin_sha = intent.part_payload.get("originating_output_sha256")
             if (
                 intent.part_payload.get("kind") != "intent"
                 or origin is None
                 or source_digest(origin) not in sources
-                or (
-                    not origin.summary.startswith("__partitioned__:")
-                    and intent.part_payload.get("originating_output_sha256")
-                    != canonical_sha256(
-                        {
-                            "output_record": record_to_dict(origin),
-                            "decision_pass": dict(origin.decision_pass)
-                            if origin.decision_pass is not None
-                            else {},
-                        }
-                    )
-                )
+                or not isinstance(origin_sha, str)
                 or type(calls) is not int
                 or calls < 0
+                or origin_sha != verify_origin(origin)
             ):
                 conflicted.add(op)
                 continue

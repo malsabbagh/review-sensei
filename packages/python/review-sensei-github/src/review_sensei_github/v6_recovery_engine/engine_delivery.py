@@ -866,6 +866,8 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 snapshots[0] if snapshots else None,
                 request.provider_rates,
                 operation=outcome.operation_id,
+                repository=f"{request.owner}/{request.repo}",
+                expected_app_id=request.expected_app_id,
                 reported_total=outcome.operation_model_calls_total,
                 reported_unknown=getattr(
                     outcome, "operation_model_calls_unknown", False

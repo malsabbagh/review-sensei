@@ -2817,6 +2817,8 @@ class _V6TakeoverBase:
                 collected,
                 provider_rates,
                 operation=operation_id,
+                repository=f"{owner}/{repo}",
+                expected_app_id=expected_app_id,
                 reported_total=op_calls_total,
                 reported_unknown=op_calls_unknown,
             )

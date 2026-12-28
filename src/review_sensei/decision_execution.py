@@ -113,7 +113,10 @@ class DecisionExecution:
             if not decision_api:
                 self.tracker.charge_stage(stage_limits)
             admit_provider_usage()
-        mark_opaque_provider_call()
+        if decision_api:
+            # An opaque Decision adapter supplies its send boundary. A primary
+            # verifier still runs gateway preflight before invoking its provider.
+            mark_opaque_provider_call()
         raw = send(self.remaining_seconds(), response_limit)
         with self.tracker.dispatch_lock:
             return self._settle(raw, response_limit)

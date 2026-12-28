@@ -1,11 +1,14 @@
 """Offline physical dispatch and provider usage fixtures."""
 
+from contextlib import nullcontext
 from decimal import Decimal
 
 import pytest
 
+from review_sensei.budgets import ReviewWorkBudgets
 from review_sensei.decision_execution import DecisionExecution
 from review_sensei.errors import ProviderError, ReviewInputError
+from review_sensei.execution import execute_call
 from review_sensei.models import ProviderRequest
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.provider_usage import (
@@ -45,6 +48,60 @@ def ollama(model, wire):
     return OllamaProvider(
         model=model,
         opener=lambda request, timeout, context: wire(request, timeout=timeout),
+    )
+
+
+@pytest.mark.parametrize("capture_enabled", [False, True])
+def test_execute_call_reaches_provider_with_or_without_usage_capture(capture_enabled):
+    wire = Wire({"model": "fixture:1", "response": "review"})
+    request = ProviderRequest("synthetic")
+    budget = tracker()
+    with capture_provider_usage() if capture_enabled else nullcontext() as scope:
+        result = execute_call(
+            request,
+            provider=ollama("fixture:1", wire),
+            validate=lambda response: response.text,
+            tracker=budget,
+            budgets=ReviewWorkBudgets(mode="unified").effective(
+                limits=request.limits, resource=budget.budget, mode="discovery"
+            ),
+        )
+    assert result.value == "review"
+    assert budget.provider_calls == len(wire.requests) == 1
+    if scope is not None:
+        (row,) = scope.snapshot()
+        assert (row.ordinal, row.state) == (1, "response_received")
+
+
+def test_verification_that_refuses_after_reservation_is_not_a_send(monkeypatch):
+    class OpaqueVerifier:
+        name = model = "fixture"
+        max_wire_input_bytes = 1024
+
+        def complete(self, request):
+            pytest.fail("local refusal must happen before the provider is invoked")
+
+    provider = OpaqueVerifier()
+    work = DecisionExecution(tracker(), settings(), 8)
+    original_reserve = work._reserve
+
+    def reserve(payload, *, decision_api):
+        limit = original_reserve(payload, decision_api=decision_api)
+        provider.max_wire_input_bytes = 1
+        return limit
+
+    monkeypatch.setattr(work, "_reserve", reserve)
+    with (
+        capture_provider_usage() as scope,
+        pytest.raises(RequestHeld, match="prompt_budget"),
+    ):
+        verify_primary(provider, ProviderRequest("synthetic evidence"), work)
+    assert work.calls == 1
+    (row,) = scope.snapshot()
+    assert (row.stage, row.state, row.dispatched_at_ms) == (
+        "verification",
+        "not_dispatched",
+        None,
     )
 
 

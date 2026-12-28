@@ -107,8 +107,16 @@ def _request_has_explicit_inputs(request: RecoveryRequest) -> bool:
 
 
 def _request_input_digest(request: RecoveryRequest, *, pr_head_sha: str) -> str:
+    return _bound_input_digest(
+        pr_head_sha, _effective_binding_inputs(request, pr_head_sha=pr_head_sha)
+    )
+
+
+def _bound_input_digest(
+    pr_head_sha: str, inputs: tuple[str, str, str, str, str]
+) -> str:
     base_sha, merge_base_sha, inventory_sha256, policy_digest, configuration_digest = (
-        _effective_binding_inputs(request, pr_head_sha=pr_head_sha)
+        inputs
     )
     return canonical_sha256(
         {
@@ -207,18 +215,41 @@ def _result_matches_request_inputs(
 def _evidence_binding_for_request(
     request: RecoveryRequest, *, pr_head_sha: str
 ) -> dict[str, Any]:
-    producer = (
-        f"github-bot:{request.expected_app_id}"
-        if type(request.expected_app_id) is int and request.expected_app_id > 0
-        else "local-ledger"
-    )
     base_sha, _, _, policy_digest, configuration_digest = _effective_binding_inputs(
         request, pr_head_sha=pr_head_sha
     )
+    return _evidence_binding(
+        repository=f"{request.owner}/{request.repo}",
+        repository_id=request.repository_id,
+        pull_request=request.pull_request,
+        pr_head_sha=pr_head_sha,
+        base_sha=base_sha,
+        policy_digest=policy_digest,
+        configuration_digest=configuration_digest,
+        expected_app_id=request.expected_app_id,
+    )
+
+
+def _evidence_binding(
+    *,
+    repository: str,
+    repository_id: int,
+    pull_request: int,
+    pr_head_sha: str,
+    base_sha: str,
+    policy_digest: str,
+    configuration_digest: str,
+    expected_app_id: int | None,
+) -> dict[str, Any]:
+    producer = (
+        f"github-bot:{expected_app_id}"
+        if type(expected_app_id) is int and expected_app_id > 0
+        else "local-ledger"
+    )
     return {
-        "repository": f"{request.owner}/{request.repo}",
-        "repository_id": request.repository_id,
-        "pull_request": request.pull_request,
+        "repository": repository,
+        "repository_id": repository_id,
+        "pull_request": pull_request,
         "base_sha": base_sha,
         "head_sha": pr_head_sha,
         "policy_digest": policy_digest,
@@ -244,9 +275,65 @@ def _read_partitioned_batch_output(
     original_window: tuple[Mapping[str, int], int, int] | None = None,
 ) -> Mapping[str, Any]:
     """Verify the authenticated batch parts against their plan, manifest and output."""
+    return _read_bound_partitioned_batch_output(
+        output,
+        parts,
+        input_digest,
+        binding=_evidence_binding_for_request(
+            request, pr_head_sha=request.ownership_proof.pr_head_sha
+        ),
+        original_window=original_window,
+    )
+
+
+def _read_partitioned_batch_output_for_plan(
+    output: BatchOutputRecord,
+    parts: Sequence[ResultPartRecord],
+    plan: BatchPlanRecord,
+    *,
+    repository: str,
+    repository_id: int,
+    pull_request: int,
+    expected_app_id: int | None,
+) -> Mapping[str, Any]:
+    """Read reporting evidence with the original verified plan's bindings."""
+    return _read_bound_partitioned_batch_output(
+        output,
+        parts,
+        _bound_input_digest(
+            plan.pr_head_sha,
+            (
+                plan.base_sha,
+                plan.merge_base_sha,
+                plan.inventory_sha256,
+                plan.policy_digest,
+                plan.configuration_digest,
+            ),
+        ),
+        binding=_evidence_binding(
+            repository=repository,
+            repository_id=repository_id,
+            pull_request=pull_request,
+            pr_head_sha=plan.pr_head_sha,
+            base_sha=plan.base_sha,
+            policy_digest=plan.policy_digest,
+            configuration_digest=plan.configuration_digest,
+            expected_app_id=expected_app_id,
+        ),
+    )
+
+
+def _read_bound_partitioned_batch_output(
+    output: BatchOutputRecord,
+    parts: Sequence[ResultPartRecord],
+    input_digest: str,
+    *,
+    binding: Mapping[str, Any],
+    original_window: tuple[Mapping[str, int], int, int] | None = None,
+) -> Mapping[str, Any]:
     _, expected_sha, count = output.summary.split(":", 2)
     expected_count = int(count)
-    head = request.ownership_proof.pr_head_sha
+    head = str(binding["head_sha"])
     prefix = f"batch-part:{output.operation_id}:{head[:12]}:{input_digest}:{output.batch_id}:"
     ordered = sorted(
         (
@@ -273,7 +360,6 @@ def _read_partitioned_batch_output(
             )
     if not ordered or len(ordered) != expected_count:
         raise ReviewInputError("missing batch output part(s)")
-    binding = _evidence_binding_for_request(request, pr_head_sha=head)
     documents: dict[str, AuthenticatedPart] = {}
     for index, part in enumerate(ordered):
         if (

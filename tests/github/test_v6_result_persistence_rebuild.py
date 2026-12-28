@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 from review_sensei_github.v6_batch_usage import BatchAccounting, BatchUsage
+from review_sensei_github.v6_deferred_decision import deferred_decision_prefix
 from review_sensei_github.v6_fresh_analysis import (
     V6FreshAnalysisContext,
     finalize_v6_fresh_analysis_result,
@@ -13,6 +14,11 @@ from review_sensei_github.v6_fresh_analysis import (
 )
 from review_sensei_github.v6_fresh_analysis.models import V6PlannedBatch
 from review_sensei_github.v6_pagination import PaginatedRecord
+from review_sensei_github.v6_provider_usage import (
+    UsageJournal,
+    UsageSubject,
+    source_digest,
+)
 from review_sensei_github.v6_recovery_engine import V6RecoveryEngine
 from review_sensei_github.v6_recovery_engine.batch_planning import (
     _evidence_binding_for_request,
@@ -20,6 +26,7 @@ from review_sensei_github.v6_recovery_engine.batch_planning import (
     _partition_storage_id,
     _request_input_digest,
 )
+from review_sensei_github.v6_recovery_engine.ledger_usage import recovery_usage_summary
 from review_sensei_github.v6_recovery_engine.ledger_window import (
     _POST_BATCH_CALLS,
     _POST_BATCH_PRIMARY_CALLS,
@@ -30,6 +37,7 @@ from review_sensei_github.v6_recovery_engine.result_persistence_rebuild import (
 )
 from review_sensei_github.v6_recovery_ledger import (
     BatchOutputRecord,
+    ReassessmentPartRecord,
     ResultPartRecord,
     canonical_sha256,
     format_v6_record_marker,
@@ -38,6 +46,8 @@ from review_sensei_github.v6_recovery_ledger import (
 
 from review_sensei.bounded_evidence import evidence_manifest, partition_evidence
 from review_sensei.models import ReviewComment, ReviewResult
+from review_sensei.provider_usage import ProviderUsageObservation, normalize_usage
+from tests.github.test_v6_decision_partial_and_rescan import _sample_decision_pass
 from tests.github.test_v6_one_writer_runner import HEAD_A, _SimulatedPRSurface
 from tests.github.test_v6_result_persistence_recovery import scenario  # noqa: F401
 
@@ -360,14 +370,14 @@ def test_primary_accounting_cannot_be_reconstructed_from_calls_alone(scenario): 
     assert _rebuild(s, records=(*s.records[:-1], invalid)) is None
 
 
-def test_partitioned_batch_output_must_be_complete_and_authenticated(scenario):  # noqa: F811
-    s = _source(scenario, packed=True, with_finding=True)
-    dispatch, output, *remaining = s.records
+def _partition_batch_output(s, output):
     binding = _evidence_binding_for_request(s.request, pr_head_sha=HEAD_A)
     batch_value = {
         "summary": output.summary,
         "findings": [dict(f) for f in output.findings],
     }
+    if output.decision_pass is not None:
+        batch_value["decision_pass"] = dict(output.decision_pass)
     digest = canonical_sha256(batch_value)
     partitions = partition_evidence(
         batch_value, binding=binding, item_count=len(output.findings)
@@ -397,8 +407,18 @@ def test_partitioned_batch_output_must_be_complete_and_authenticated(scenario): 
             )
         )
     packed = replace(
-        output, findings=(), summary=f"__partitioned__:{digest}:{len(ids)}"
+        output,
+        findings=(),
+        decision_pass=None,
+        summary=f"__partitioned__:{digest}:{len(ids)}",
     )
+    return packed, records
+
+
+def test_partitioned_batch_output_must_be_complete_and_authenticated(scenario):  # noqa: F811
+    s = _source(scenario, packed=True, with_finding=True)
+    dispatch, output, *remaining = s.records
+    packed, records = _partition_batch_output(s, output)
     assert _rebuild(s, records=(dispatch, *records, packed, *remaining)) is not None
     assert _rebuild(s, records=(dispatch, packed, *remaining)) is None
     assert (
@@ -406,6 +426,96 @@ def test_partitioned_batch_output_must_be_complete_and_authenticated(scenario): 
             s, records=(dispatch, *records, packed, *remaining), outsider=records[0]
         )
         is None
+    )
+
+
+@pytest.mark.parametrize(
+    "case", ["complete", "same-run", "missing-part", "wrong-receipt"]
+)
+def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  # noqa: F811
+    s = _source(scenario, packed=True)
+    dispatch, output, *_ = s.records
+    output = replace(
+        output,
+        review_status="partial",
+        decision_pass=_sample_decision_pass(comments=(), summary=output.summary),
+    )
+    packed, parts = _partition_batch_output(s, output)
+    op = output.operation_id
+    prefix = deferred_decision_prefix(op)
+    subject = UsageSubject(s.request.repository_id, s.request.pull_request, HEAD_A)
+    journal = UsageJournal(subject, op)
+    request_key = {
+        "originating_batch_id": packed.batch_id,
+        "request_seq": 1,
+        "request_digest": "e" * 64,
+    }
+    receipt = {} if case == "wrong-receipt" else dict(output.decision_pass)
+    intent = ReassessmentPartRecord(
+        record_id=f"{prefix}intent:{packed.batch_id}:001:eeeeeeeeeeee",
+        operation_id=op,
+        pr_head_sha=HEAD_A,
+        binding="f" * 64,
+        part_payload={
+            **request_key,
+            "kind": "intent",
+            "originating_output_record_id": packed.record_id,
+            "originating_output_sha256": canonical_sha256(
+                {"output_record": record_to_dict(packed), "decision_pass": receipt}
+            ),
+        },
+    )
+    outcome = ReassessmentPartRecord(
+        record_id=f"{prefix}outcome:{packed.batch_id}:001:eeeeeeeeeeee",
+        operation_id=op,
+        pr_head_sha=HEAD_A,
+        binding=intent.binding,
+        part_payload={
+            **request_key,
+            "kind": "outcome",
+            "intent_record_id": intent.record_id,
+            "actual_charge": {"calls": 1},
+        },
+    )
+    pr = _SimulatedPRSurface(head_sha=HEAD_A)
+    for record in (s.plan, dispatch, *parts, packed, intent, outcome):
+        body = format_v6_record_marker(record)
+        if record in (packed, outcome):
+            row = ProviderUsageObservation(
+                1,
+                "primary" if record is packed else "decision",
+                "initial",
+                "response_received",
+                "fixture",
+                "m1",
+                100,
+                tokens=normalize_usage(prompt=7 if record is packed else 11),
+            )
+            body += "\n" + "\n".join(subject.parts(source_digest(record), (row,)))
+        if record in parts and case == "same-run":
+            journal.confirm(record, body)
+        elif record not in parts or case != "missing-part":
+            pr.add_comment(body, is_app=True)
+    collected = V6RecoveryEngine._collect_full_ledger(
+        SimpleNamespace(throttle_ledger=None),
+        [PaginatedRecord(c["id"], canonical_sha256(c), c) for c in pr.comments],
+        expected_app_id=s.request.expected_app_id,
+        expected_bot_login=s.request.expected_bot_login,
+        expected_bot_user_id=s.request.expected_bot_user_id,
+    )
+    result = recovery_usage_summary(
+        journal,
+        collected,
+        None,
+        operation=op,
+        repository=f"{s.request.owner}/{s.request.repo}",
+        expected_app_id=s.request.expected_app_id,
+    )
+    complete = case in ("complete", "same-run")
+    assert result["dispatch_inventory_complete"] is complete
+    assert result["dispatched_attempts"] == (2 if complete else 1)
+    assert result["tokens"]["prompt_tokens"]["known_subtotal"] == (
+        18 if complete else 7
     )
 
 
