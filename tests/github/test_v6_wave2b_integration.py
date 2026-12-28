@@ -3554,6 +3554,264 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                     engine._post_publication_record.assert_not_called()
                     engine._persist_completion_receipt.assert_not_called()
 
+    def test_command_reply_holds_on_pending_intent_with_legacy_ack(self) -> None:
+        from review_sensei_github.v6_pilot_runner import V6PilotRunner
+        from review_sensei_github.v6_recovery_engine import RecoveryRequest
+
+        for event, effect_kind, is_inline in (
+            (GitHubEventKind.ISSUE_COMMENT, "issue_reply", False),
+            (GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT, "inline_reply", True),
+        ):
+            with self.subTest(effect_kind=effect_kind):
+                pr = _SimulatedPRSurface(
+                    head_sha=HEAD_A, enable_v6_post_delivery_graphql=True
+                )
+                cid = 895 if not is_inline else 896
+                op_id = f"v6:{REPO_ID}:{PR_NUMBER}:command:{cid}"
+                target = (
+                    f"/repos/{self.slug}/pulls/{PR_NUMBER}/comments/17/replies"
+                    if is_inline
+                    else f"/repos/{self.slug}/issues/{PR_NUMBER}/comments"
+                )
+                # Seed a pending intent (epoch 1) AND a legacy-only ack (no v6 effect tag).
+                digest = canonical_sha256({"body": "pending-plus-legacy"})
+                intent = WriteIntentRecord(
+                    record_id=f"intent:{op_id}:1",
+                    operation_id=op_id,
+                    writer_epoch=1,
+                    pr_head_sha=HEAD_A,
+                    effect_kind=effect_kind,
+                    payload_sha256=digest,
+                    target_digest=digest,
+                    generation=1,
+                    target_location=target,
+                )
+                pr.add_comment(format_v6_record_comment(intent), is_app=True)
+                if is_inline:
+                    # Omit performed_via_github_app to mirror GitHub's pulls/{pr}/comments surface.
+                    pr.review_comments.append(
+                        {
+                            "id": 9896,
+                            "in_reply_to_id": 17,
+                            "pull_request_review_id": 1001,
+                            "commit_id": HEAD_A,
+                            "pull_request_url": f"https://api.github.com/repos/{self.slug}/pulls/{PR_NUMBER}",
+                            "body": f"Recorded.\n\n<!-- reviewsensei:command-reply op={op_id} -->",
+                            "user": dict(pr.comments[0]["user"]),
+                        }
+                    )
+                else:
+                    pr.add_comment(
+                        f"Recorded.\n\n<!-- reviewsensei:command-reply op={op_id} -->",
+                        is_app=True,
+                    )
+                mutations: list[tuple[str, str]] = []
+                orig_app = pr.handle_app
+
+                def track_app(
+                    call: dict[str, Any], _orig=orig_app, _mutations=mutations
+                ):
+                    if call["method"] == "POST":
+                        _mutations.append((call["method"], call["path"]))
+                    return _orig(call)
+
+                op_obj = WorkflowOperation(
+                    head_sha=HEAD_A,
+                    operation="command",
+                    verify=lambda: None,
+                    source_id=cid,
+                    root_id=17 if is_inline else None,
+                    command_kind="inline" if is_inline else "issue",
+                    command_body="@reviewsensei review status",
+                    command_actor="maintainer",
+                    command_actor_association="OWNER",
+                    command_actor_user_type="User",
+                )
+                cfg = V6PilotRunConfig(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    head_sha=HEAD_A,
+                    operation_id=op_id,
+                    event=event,
+                    capabilities=(effect_kind,),
+                    effect_kind="command",
+                    effect_endpoint_id="command",
+                    run_id=5102,
+                    workflow_operation=op_obj,
+                    policy_root=self.tmp,
+                    expected_app_id=APP_ID,
+                )
+                ownership = SimpleNamespace(
+                    writer_epoch=1,
+                    pr_head_sha=HEAD_A,
+                    operation_id=op_id,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                )
+                engine = Mock()
+                # v6 effect scan finds nothing because the ack has no v6 effect tag.
+                engine._reconcile_effect_surface.return_value = (True, False, None, 1)
+                res = V6PilotRunner(
+                    coordinator=Mock(),
+                    workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                    clock=lambda: self.now,
+                )._execute_maintainer_command(
+                    config=cfg,
+                    grant=SimpleNamespace(
+                        generation=1,
+                        lease_epoch=1,
+                        to_ownership_proof=Mock(return_value=ownership),
+                    ),
+                    dual_client=DualCredentialGitHubClient(
+                        workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                        broker_app_transport=_ScriptedTransport(track_app),
+                    ),
+                    engine=engine,
+                    request=RecoveryRequest(
+                        owner=OWNER,
+                        repo=REPO,
+                        repository_id=REPO_ID,
+                        pull_request=PR_NUMBER,
+                        operation_id=op_id,
+                        ownership_proof=ownership,
+                        event=event,
+                        visibility=cfg.visibility,
+                        granted_scopes=cfg.granted_scopes,
+                    ),
+                    expected_app_id=APP_ID,
+                    current_binding=Mock(),
+                    configuration=_load_trusted_configuration(self.tmp),
+                    owner_comment_id=99,
+                )
+                self.assertEqual(res[1], "hold", res)
+                self.assertEqual(res[2], "ambiguous_write_outcome")
+                self.assertFalse(res[5])
+                self.assertEqual(mutations, [])
+                engine._post_publication_record.assert_not_called()
+                engine._persist_completion_receipt.assert_not_called()
+
+    def test_command_reply_recovers_or_holds_on_missing_comment_ids(self) -> None:
+        from review_sensei_github.v6_pilot_runner import V6PilotRunner
+        from review_sensei_github.v6_recovery_engine import RecoveryRequest
+
+        def run_case(*, include_intent_on_pr: bool):
+            pr = _SimulatedPRSurface(
+                head_sha=HEAD_A, enable_v6_post_delivery_graphql=True
+            )
+            cid = 897 if include_intent_on_pr else 898
+            op_id = f"v6:{REPO_ID}:{PR_NUMBER}:command:{cid}"
+            op_obj = WorkflowOperation(
+                head_sha=HEAD_A,
+                operation="command",
+                verify=lambda: None,
+                source_id=cid,
+                command_kind="issue",
+                command_body="@reviewsensei review status",
+                command_actor="maintainer",
+                command_actor_association="OWNER",
+                command_actor_user_type="User",
+            )
+            cfg = V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id=op_id,
+                event=GitHubEventKind.ISSUE_COMMENT,
+                capabilities=("issue_reply",),
+                effect_kind="command",
+                effect_endpoint_id="command",
+                run_id=5103,
+                workflow_operation=op_obj,
+                policy_root=self.tmp,
+                expected_app_id=APP_ID,
+            )
+            ownership = SimpleNamespace(
+                writer_epoch=1,
+                pr_head_sha=HEAD_A,
+                operation_id=op_id,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+            )
+            engine = Mock()
+
+            def post_intent(_req, _guard, _hint, record, _label):
+                if include_intent_on_pr:
+                    # Persist on PR, but omit id from the returned payload to force readback recovery.
+                    row = pr.add_comment(format_v6_record_comment(record), is_app=True)
+                    return {k: v for k, v in row.items() if k != "id"}
+                # Return no id and do NOT persist on PR -> authenticated readback cannot recover it.
+                return {}
+
+            engine._post_publication_record.side_effect = post_intent
+            engine._persist_completion_receipt.side_effect = lambda **kw: (
+                CompletionReceiptRecord(
+                    record_id=f"receipt:{kw['operation_id']}:{kw['effect_writer_epoch']}",
+                    operation_id=kw["operation_id"],
+                    writer_epoch=kw["effect_writer_epoch"],
+                    github_effect_id=kw["github_effect_id"],
+                    payload_sha256=kw["payload_sha256"],
+                    completed_at="2026-11-29T00:00:00Z",
+                ),
+                0,
+                9050,
+            )
+            res = V6PilotRunner(
+                coordinator=Mock(),
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                clock=lambda: self.now,
+            )._execute_maintainer_command(
+                config=cfg,
+                grant=SimpleNamespace(
+                    generation=1,
+                    lease_epoch=1,
+                    to_ownership_proof=Mock(return_value=ownership),
+                ),
+                dual_client=DualCredentialGitHubClient(
+                    workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                    broker_app_transport=_ScriptedTransport(pr.handle_app),
+                ),
+                engine=engine,
+                request=RecoveryRequest(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    operation_id=op_id,
+                    ownership_proof=ownership,
+                    event=GitHubEventKind.ISSUE_COMMENT,
+                    visibility=cfg.visibility,
+                    granted_scopes=cfg.granted_scopes,
+                ),
+                expected_app_id=APP_ID,
+                current_binding=Mock(),
+                configuration=_load_trusted_configuration(self.tmp),
+                owner_comment_id=99,
+            )
+            return pr, op_id, res
+
+        pr_ok, op_ok, res_ok = run_case(include_intent_on_pr=True)
+        self.assertEqual(res_ok[1], "completed", res_ok)
+        self.assertTrue(res_ok[5])
+        self.assertEqual(len(res_ok[4]), 1)
+        self.assertEqual(res_ok[4][0]["resolution"], "receipt_present")
+        self.assertEqual(res_ok[4][0]["operation_id"], op_ok)
+        self.assertGreater(res_ok[4][0]["intent_comment_id"], 0)
+        self.assertEqual(res_ok[4][0]["receipt_comment_id"], 9050)
+        self.assertEqual(
+            pr_ok.comments[-2]["id"],
+            res_ok[4][0]["intent_comment_id"],
+        )
+
+        _pr_bad, _op_bad, res_bad = run_case(include_intent_on_pr=False)
+        self.assertEqual(res_bad[1], "hold", res_bad)
+        self.assertEqual(res_bad[2], "v6_ledger_write_unconfirmed")
+        self.assertFalse(res_bad[5])
+        self.assertEqual(res_bad[4], [])
+
     def test_unreadable_pause_state_holds_before_lease_or_analysis(self) -> None:
         sizes = []
         read = self.pr.handle_wf

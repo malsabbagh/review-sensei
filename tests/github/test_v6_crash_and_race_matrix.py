@@ -1401,20 +1401,162 @@ class V6ChildProcessCrashRecoveryTests(unittest.TestCase):
         )
         self.assertEqual((rc_cmd, done_cmd["status"]), (0, "completed"), done_cmd)
         self.assertEqual(len(self._records(MaintainerStateRecord)), 2)
+        cmd_op = f"v6:{REPO_ID}:{PR_NUMBER}:command:{inline_cmd['id']}"
+        self.assertEqual(
+            len(
+                [
+                    r
+                    for r in self._records(MaintainerStateRecord)
+                    if r.operation_id == cmd_op
+                ]
+            ),
+            1,
+        )
+        cmd_replies = [
+            rc
+            for rc in self.cluster.pr.review_comments
+            if f"<!-- reviewsensei:command-reply op={cmd_op} -->"
+            in str(rc.get("body", ""))
+        ]
+        self.assertEqual(len(cmd_replies), 1)
+        cmd_receipts = [
+            r
+            for r in self._records(CompletionReceiptRecord)
+            if r.operation_id == cmd_op
+        ]
+        self.assertEqual(len(cmd_receipts), 1)
+        self.assertEqual(cmd_receipts[0].github_effect_id, cmd_replies[0]["id"])
+        self.assertEqual(done_cmd["check_conclusion"], "success")
+        self.assertIsNotNone(done_cmd.get("approval_review_id"))
+        self.assertEqual(
+            len([r for r in self.cluster.pr.reviews if r["state"] == "APPROVED"]), 1
+        )
+
+        # Sub-case C: SIGKILL after WriteIntentRecord is durable, BEFORE GitHub accepts
+        # POST .../replies (after_accept=False) -> cold takeover must hold fail-closed
+        # with unproved_non_submission_after_intent (never blindly double-posting) and
+        # leave exactly 1 MaintainerStateRecord, 0 replies, and 0 CompletionReceiptRecords.
+        self.tearDown()
+        self.setUp()
+        self._write_policy(high_signal=True)
+        self.cluster.set_head_files(
+            BASE_SHA,
+            {
+                "src/a.py": self.base_src,
+                "src/b.py": "def validate(token):\n    return token\n",
+            },
+        )
+        self.cluster.set_head_files(
+            HEAD_A,
+            {
+                "src/a.py": self.head_src,
+                "src/b.py": "def validate(token):\n    if not token:\n        raise ValueError('missing')\n    return token\n",
+            },
+        )
+        self.cluster.files = [
+            {"filename": "src/a.py", "status": "modified", "patch": self.diff_patch},
+            {"filename": "src/b.py", "status": "modified", "patch": b_patch},
+        ]
+        self.cluster.pr.native_review_diff = (
+            self.cluster.pr.native_review_diff
+            + "diff --git a/src/b.py b/src/b.py\n"
+            + "--- a/src/b.py\n"
+            + "+++ b/src/b.py\n"
+            + b_patch
+        )
+        self.cluster.provider_script = initial_provider
+        rc_pre, done_pre, _ = self._run_to_completion(event_kind="pull_request")
+        self.assertEqual((rc_pre, done_pre["status"]), (0, "completed"), done_pre)
+        (pre_saved_review,) = self._records(UnresolvedResultRecord)
+        pre_cmd_instances = [
+            re.search(r"instance=([0-9a-f]{64})", c["body"]).group(1)  # type: ignore[union-attr]
+            for c in pre_saved_review.findings_payload[0]["comments"]
+        ]
+        pre_inline_cmd = {
+            "id": 9103,
+            "in_reply_to_id": self.cluster.pr.review_comments[1]["id"],
+            "body": f"@reviewsensei dismiss {pre_cmd_instances[1]} --reason validated_manually",
+            "user": {
+                "id": self.cluster.actor_id,
+                "login": self.cluster.actor_login,
+                "type": "User",
+            },
+            "author_association": "MEMBER",
+            "created_at": "2026-11-29T03:05:00Z",
+            "updated_at": "2026-11-29T03:05:00Z",
+            "pull_request_url": f"https://127.0.0.1:{self.cluster.gh_port}/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}",
+        }
+        self.cluster.pr.review_comments.append(pre_inline_cmd)
+        self._run_until_killed(
+            lambda proc: _ProcessKillHook(
+                method="POST",
+                path_suffix="/replies",
+                process=proc,
+                sig=_KILL_SIGNAL,
+                after_accept=False,
+            ),
+            event_kind="pull_request_review_comment",
+            comment=pre_inline_cmd,
+        )
+        pre_cmd_op = f"v6:{REPO_ID}:{PR_NUMBER}:command:{pre_inline_cmd['id']}"
+        self.assertEqual(
+            len(
+                [
+                    r
+                    for r in self._records(MaintainerStateRecord)
+                    if r.operation_id == pre_cmd_op
+                ]
+            ),
+            1,
+        )
+        self.assertEqual(
+            len(
+                [
+                    r
+                    for r in self._records(WriteIntentRecord)
+                    if r.operation_id == pre_cmd_op
+                ]
+            ),
+            1,
+        )
+        rc_hold, held_cmd, _ = self._run_to_completion(
+            event_kind="pull_request_review_comment", comment=pre_inline_cmd
+        )
+        self.assertNotEqual(rc_hold, 0, held_cmd)
+        self.assertEqual(held_cmd["status"], "hold", held_cmd)
+        self.assertEqual(
+            held_cmd["diagnostic"], "unproved_non_submission_after_intent", held_cmd
+        )
+        self.assertEqual(
+            len(
+                [
+                    r
+                    for r in self._records(MaintainerStateRecord)
+                    if r.operation_id == pre_cmd_op
+                ]
+            ),
+            1,
+        )
         self.assertEqual(
             len(
                 [
                     rc
                     for rc in self.cluster.pr.review_comments
-                    if "<!-- reviewsensei:command-reply op=" in str(rc.get("body", ""))
+                    if f"<!-- reviewsensei:command-reply op={pre_cmd_op} -->"
+                    in str(rc.get("body", ""))
                 ]
             ),
-            1,
+            0,
         )
-        self.assertEqual(done_cmd["check_conclusion"], "success")
-        self.assertIsNotNone(done_cmd.get("approval_review_id"))
         self.assertEqual(
-            len([r for r in self.cluster.pr.reviews if r["state"] == "APPROVED"]), 1
+            len(
+                [
+                    r
+                    for r in self._records(CompletionReceiptRecord)
+                    if r.operation_id == pre_cmd_op
+                ]
+            ),
+            0,
         )
 
     def test_sigkill_at_reassessment_part_journal_pending_cursor_and_confirmed_part(
