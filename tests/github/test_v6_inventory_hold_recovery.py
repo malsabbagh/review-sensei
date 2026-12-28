@@ -2224,7 +2224,8 @@ def _serve_check_suites(
         ):
             sid = int(base.split("/")[-2])
             if runs_response_by_id and sid in runs_response_by_id:
-                return runs_response_by_id[sid]
+                resp = runs_response_by_id[sid]
+                return resp(path) if callable(resp) else resp
             runs = list(suite_runs_by_id.get(sid, ()))
             return (
                 200,
@@ -2380,6 +2381,8 @@ def test_missing_inventory_hold_preserved_without_strict_pre_dispatch_abort_proo
         "suite_wrong_app_id",
         "suite_wrong_head_sha",
         "suite_pagination_leaves_scope",
+        "runs_pagination_extra_filter",
+        "runs_pagination_duplicate_param",
     ],
 )
 def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
@@ -2419,6 +2422,7 @@ def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
                             "id": 1,
                             "head_sha": HELD,
                             "app": {"id": app_id},
+                            "check_suite": {"id": 7001},
                             "output": "bad",
                         }
                     ],
@@ -2432,7 +2436,14 @@ def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
                 headers,
                 {
                     "total_count": 1,
-                    "check_runs": [{"id": 1, "head_sha": HELD, "app": {"id": app_id}}],
+                    "check_runs": [
+                        {
+                            "id": 1,
+                            "head_sha": HELD,
+                            "app": {"id": app_id},
+                            "check_suite": {"id": 7001},
+                        }
+                    ],
                 },
             )
         }
@@ -2448,6 +2459,7 @@ def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
                             "id": 1,
                             "head_sha": HELD,
                             "app": {"id": app_id},
+                            "check_suite": {"id": 7001},
                             "output": {"summary": "ok"},
                         }
                     ],
@@ -2466,6 +2478,7 @@ def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
                             "id": 1,
                             "head_sha": HELD,
                             "app": {"id": app_id},
+                            "check_suite": {"id": 7001},
                             "output": {"text": "ok"},
                         }
                     ],
@@ -2610,6 +2623,56 @@ def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
                 "check_suites": [{"id": 7001, "head_sha": HELD, "app": {"id": app_id}}],
             },
         )
+    elif case == "runs_pagination_extra_filter":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (
+                200,
+                {
+                    **headers,
+                    "Link": (
+                        f"<https://api.github.com/repos/{h.slug}/check-suites/7001"
+                        '/check-runs?filter=all&check_name=other&per_page=100&page=2>; rel="next"'
+                    ),
+                },
+                {
+                    "total_count": 2,
+                    "check_runs": [
+                        {
+                            "id": 1,
+                            "head_sha": HELD,
+                            "app": {"id": app_id},
+                            "check_suite": {"id": 7001},
+                            "output": {"text": "other", "summary": "other"},
+                        }
+                    ],
+                },
+            )
+        }
+    elif case == "runs_pagination_duplicate_param":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (
+                200,
+                {
+                    **headers,
+                    "Link": (
+                        f"<https://api.github.com/repos/{h.slug}/check-suites/7001"
+                        '/check-runs?filter=all&filter=latest&per_page=100&page=2>; rel="next"'
+                    ),
+                },
+                {
+                    "total_count": 2,
+                    "check_runs": [
+                        {
+                            "id": 1,
+                            "head_sha": HELD,
+                            "app": {"id": app_id},
+                            "check_suite": {"id": 7001},
+                            "output": {"text": "other", "summary": "other"},
+                        }
+                    ],
+                },
+            )
+        }
 
     before = deepcopy((h.pr.comments, h.pr.check_runs, h.pr.reviews))
     observed = []
@@ -2660,3 +2723,115 @@ def test_missing_inventory_hold_preserved_when_check_runs_not_scanned(hosted):
     assert observed[0].missing_evidence == ("inventory_hold_witness",)
     assert h.store.generation == gen
     assert (h.pr.comments, h.pr.check_runs, h.pr.reviews) == before
+
+
+@pytest.mark.parametrize("match_on_page_2", [False, True])
+def test_multipage_suite_runs_inventory(hosted, match_on_page_2):
+    h = hosted
+    gen, owner_row, intent_row, proof_row, _, app_id, check_op = (
+        _seed_aborted_check_only_gen(h)
+    )
+    headers = {"X-RateLimit-Remaining": "999"}
+    page1_run = {
+        "id": 4001,
+        "name": "OtherCheck",
+        "head_sha": HELD,
+        "status": "completed",
+        "conclusion": "success",
+        "app": {"id": app_id},
+        "check_suite": {"id": 7001},
+        "output": {"title": "Other", "summary": "ok", "text": "unrelated"},
+    }
+    if match_on_page_2:
+        tag = f"<!-- reviewsensei:v6:effect op={check_op} sha256={'c' * 64} -->"
+        page2_run = {
+            "id": 4002,
+            "name": "ReviewSensei",
+            "head_sha": HELD,
+            "status": "completed",
+            "conclusion": "action_required",
+            "app": {"id": app_id},
+            "check_suite": {"id": 7001},
+            "output": {
+                "title": "ReviewSensei",
+                "summary": "pre-dispatch aborted",
+                "text": tag,
+            },
+        }
+    else:
+        page2_run = {
+            "id": 4002,
+            "name": "AnotherCheck",
+            "head_sha": HELD,
+            "status": "completed",
+            "conclusion": "success",
+            "app": {"id": app_id},
+            "check_suite": {"id": 7001},
+            "output": {"title": "Another", "summary": None, "text": None},
+        }
+
+    def handle_suite_runs(path: str):
+        if "page=2" in path:
+            return 200, headers, {"total_count": 2, "check_runs": [page2_run]}
+        return (
+            200,
+            {
+                **headers,
+                "Link": (
+                    f"<https://api.github.com/repos/{h.slug}/check-suites/7001"
+                    '/check-runs?filter=all&per_page=100&page=2>; rel="next"'
+                ),
+            },
+            {"total_count": 2, "check_runs": [page1_run]},
+        )
+
+    observed = []
+    orig = V6RecoveryEngine.reconcile_takeover_read_only
+
+    def record_takeover(self, *args, **kw):
+        res = orig(self, *args, **kw)
+        observed.append(res)
+        return res
+
+    with (
+        _serve_check_suites(
+            h,
+            app_id=app_id,
+            runs_response_by_id={7001: handle_suite_runs},
+            hide_commit_check_runs=True,
+        ),
+        patch.object(
+            V6RecoveryEngine, "reconcile_takeover_read_only", new=record_takeover
+        ),
+    ):
+        rc, result, prepared, calls = _run(h, NEW)
+
+    if match_on_page_2:
+        assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+        assert result["diagnostic"] == "unresolved_durable_hold"
+        assert observed[0].blocker == "unresolved_durable_hold"
+        assert observed[0].missing_evidence == ("inventory_hold_witness",)
+        assert h.store.generation == gen
+    else:
+        assert (rc, result["status"], prepared, calls) == (
+            0,
+            "completed",
+            1,
+            1,
+        ), result
+        assert result["generation"] == gen + 1
+        writes = [(r, b) for r, b in h.store.calls if not r.endswith("/status")]
+        assert writes[0][0].endswith("/complete-reconcile")
+        assert writes[0][1]["reconciliation_outcome"] == "proved_not_submitted"
+        assert writes[0][1]["reconciliation_evidence"] == {
+            "old_generation": gen,
+            "old_owner_comment_id": owner_row["id"],
+            "intent_resolutions": [
+                {
+                    "operation_id": check_op,
+                    "intent_comment_id": intent_row["id"],
+                    "proof_comment_id": proof_row["id"],
+                    "resolution": "proved_not_submitted",
+                }
+            ],
+        }

@@ -232,12 +232,16 @@ class NativeCheck:
     ) -> tuple[Mapping[str, Any], ...]:
         totals: set[int] = set()
         caller = self.client.execute if execute_fn is None else execute_fn
+        allowed_query_keys = set(filters) | {"page", "per_page"}
 
         def page(endpoint: str, **kwargs: Any) -> DualCredentialResponse:
             parts = urlsplit(kwargs["path"])
-            query = parse_qs(parts.query)
-            if parts.path not in {base, alt_base} or any(
-                query.get(k) != [v] for k, v in filters.items()
+            query = parse_qs(parts.query, keep_blank_values=True)
+            if (
+                parts.path not in {base, alt_base}
+                or set(query) - allowed_query_keys
+                or any(len(vals) != 1 for vals in query.values())
+                or any(query.get(k) != [v] for k, v in filters.items())
             ):
                 raise _Unverified(f"{key} pagination left bound scope")
             response = caller(endpoint, **kwargs)
