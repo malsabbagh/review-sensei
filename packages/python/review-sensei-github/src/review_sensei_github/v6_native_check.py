@@ -39,6 +39,23 @@ from .v6_transport import DualCredentialGitHubClient, DualCredentialResponse
 if TYPE_CHECKING:
     from .v6_post_delivery import V6ApprovalWriter
 
+_INCOMPLETE_CHECK_STATUSES = frozenset(
+    {"queued", "in_progress", "waiting", "requested", "pending"}
+)
+_VALID_CHECK_CONCLUSIONS = frozenset(
+    {
+        "success",
+        "failure",
+        "neutral",
+        "cancelled",
+        "skipped",
+        "timed_out",
+        "action_required",
+        "stale",
+        "startup_failure",
+    }
+)
+
 
 class _Unverified(ReviewInputError):
     pass
@@ -320,18 +337,18 @@ class NativeCheck:
                     for k in ("title", "summary", "text")
                 )
             )
+            status_ok = (
+                status == "completed"
+                and isinstance(conclusion, str)
+                and conclusion in _VALID_CHECK_CONCLUSIONS
+            ) or (status in _INCOMPLETE_CHECK_STATUSES and conclusion is None)
             return (
                 type(item.get("id")) is int
                 and item["id"] > 0
                 and isinstance(name, str)
                 and bool(name.strip())
-                and isinstance(status, str)
-                and bool(status.strip())
+                and status_ok
                 and "conclusion" in item
-                and (
-                    conclusion is None
-                    or (isinstance(conclusion, str) and bool(conclusion.strip()))
-                )
                 and "external_id" in item
                 and (external_id is None or isinstance(external_id, str))
                 and isinstance(app, Mapping)
@@ -379,6 +396,18 @@ class NativeCheck:
                 if existing is not None and existing != run:
                     raise _Unverified("conflicting check run across suites")
                 runs_by_id[run_id] = run
+        closing_suites = self._scan_strict_collection(
+            base=f"/repos/{self.repository}/commits/{self.head}/check-suites",
+            alt_base=f"/repositories/{self.repository_id}/commits/{self.head}/check-suites",
+            filters={"app_id": str(app_id)},
+            key="check_suites",
+            phase_name="native_check_suites_readback_close",
+            validate_item=_valid_suite,
+            max_total_count=1000,
+            execute_fn=execute_fn,
+        )
+        if {int(s["id"]) for s in closing_suites} != {int(s["id"]) for s in suites}:
+            raise _Unverified("check suites changed during readback")
         return tuple(runs_by_id.values())
 
     def persist(

@@ -2215,7 +2215,11 @@ def _serve_check_suites(
             and base == f"/repos/{h.slug}/commits/{head}/check-suites"
         ):
             if suites_response is not None:
-                return suites_response
+                return (
+                    suites_response(path)
+                    if callable(suites_response)
+                    else suites_response
+                )
             return (
                 200,
                 {"X-RateLimit-Remaining": "999"},
@@ -2304,6 +2308,7 @@ def test_proven_check_pre_dispatch_abort_bypasses_missing_inventory_hold(
         "non_app_authored",
         "receipt_exists",
         "native_check_exists",
+        "proof_before_intent",
     ],
 )
 def test_missing_inventory_hold_preserved_without_strict_pre_dispatch_abort_proof(
@@ -2336,7 +2341,12 @@ def test_missing_inventory_hold_preserved_without_strict_pre_dispatch_abort_proo
     elif case == "native_check_exists":
         kwargs["include_native_check"] = True
 
-    gen, _, _, _, _, app_id, _ = _seed_aborted_check_only_gen(h, **kwargs)
+    gen, _, intent_row, proof_row, _, app_id, _ = _seed_aborted_check_only_gen(
+        h, **kwargs
+    )
+    if case == "proof_before_intent":
+        assert proof_row is not None
+        intent_row["body"], proof_row["body"] = proof_row["body"], intent_row["body"]
     before = deepcopy((h.pr.comments, h.pr.check_runs, h.pr.reviews))
     observed = []
     orig = V6RecoveryEngine.reconcile_takeover_read_only
@@ -2379,6 +2389,9 @@ def test_missing_inventory_hold_preserved_without_strict_pre_dispatch_abort_proo
         "runs_missing_status",
         "runs_missing_conclusion",
         "runs_missing_external_id",
+        "runs_unknown_status",
+        "runs_completed_null_conclusion",
+        "runs_in_progress_with_conclusion",
         "runs_wrong_app_id",
         "runs_wrong_head_sha",
         "runs_missing_check_suite",
@@ -2495,6 +2508,47 @@ def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
         bad_run = {k: v for k, v in valid_run_stub.items() if k != missing_key}
         serve_kwargs["runs_response_by_id"] = {
             7001: (200, headers, {"total_count": 1, "check_runs": [bad_run]})
+        }
+    elif case == "runs_unknown_status":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (
+                200,
+                headers,
+                {
+                    "total_count": 1,
+                    "check_runs": [{**valid_run_stub, "status": "bogus"}],
+                },
+            )
+        }
+    elif case == "runs_completed_null_conclusion":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (
+                200,
+                headers,
+                {
+                    "total_count": 1,
+                    "check_runs": [
+                        {**valid_run_stub, "status": "completed", "conclusion": None}
+                    ],
+                },
+            )
+        }
+    elif case == "runs_in_progress_with_conclusion":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (
+                200,
+                headers,
+                {
+                    "total_count": 1,
+                    "check_runs": [
+                        {
+                            **valid_run_stub,
+                            "status": "in_progress",
+                            "conclusion": "success",
+                        }
+                    ],
+                },
+            )
         }
     elif case == "runs_wrong_app_id":
         serve_kwargs["runs_response_by_id"] = {
@@ -2795,3 +2849,67 @@ def test_multipage_suite_runs_inventory(hosted, match_on_page_2):
                 }
             ],
         }
+
+
+def test_missing_inventory_hold_preserved_when_suite_appears_during_readback(hosted):
+    h = hosted
+    gen, _, _, _, _, app_id, check_op = _seed_aborted_check_only_gen(h)
+    headers = {"X-RateLimit-Remaining": "999"}
+    suite_reads = 0
+    tag = f"<!-- reviewsensei:v6:effect op={check_op} sha256={'c' * 64} -->"
+
+    def changing_suites(_path: str):
+        nonlocal suite_reads
+        suite_reads += 1
+        suites = [{"id": 7001, "head_sha": HELD, "app": {"id": app_id}}]
+        if suite_reads >= 2:
+            suites.append({"id": 7002, "head_sha": HELD, "app": {"id": app_id}})
+        return 200, headers, {"total_count": len(suites), "check_suites": suites}
+
+    observed = []
+    orig = V6RecoveryEngine.reconcile_takeover_read_only
+
+    def record_takeover(self, *args, **kw):
+        res = orig(self, *args, **kw)
+        observed.append(res)
+        return res
+
+    with (
+        _serve_check_suites(
+            h,
+            app_id=app_id,
+            suites_response=changing_suites,
+            suite_runs_by_id={
+                7001: [],
+                7002: [
+                    {
+                        "id": 5556,
+                        "name": "ReviewSensei",
+                        "external_id": None,
+                        "head_sha": HELD,
+                        "status": "completed",
+                        "conclusion": "action_required",
+                        "app": {"id": app_id},
+                        "check_suite": {"id": 7002},
+                        "output": {
+                            "title": "ReviewSensei",
+                            "summary": "pre-dispatch aborted",
+                            "text": tag,
+                        },
+                    }
+                ],
+            },
+            hide_commit_check_runs=True,
+        ),
+        patch.object(
+            V6RecoveryEngine, "reconcile_takeover_read_only", new=record_takeover
+        ),
+    ):
+        rc, result, prepared, calls = _run(h, NEW)
+    assert suite_reads == 2
+    assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+    assert result["diagnostic"] == "unresolved_durable_hold"
+    assert len(observed) == 1
+    assert observed[0].blocker == "unresolved_durable_hold"
+    assert observed[0].missing_evidence == ("inventory_hold_witness",)
+    assert h.store.generation == gen

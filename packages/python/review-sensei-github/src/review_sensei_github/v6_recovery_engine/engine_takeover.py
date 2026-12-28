@@ -3254,6 +3254,9 @@ class _V6TakeoverBase:
             and recovered_inventory_hold is None
         ):
             check_intent = target_intents[0]
+            check_intent_cid = collected.comment_ids_by_record_id.get(
+                check_intent.record_id
+            )
             has_receipt = any(
                 r.operation_id == check_intent.operation_id for r in receipts
             )
@@ -3262,8 +3265,10 @@ class _V6TakeoverBase:
             )
             if (
                 not has_receipt
+                and check_intent_cid is not None
                 and matched_check_proof is not None
                 and matched_check_proof_cid is not None
+                and matched_check_proof_cid > check_intent_cid
                 and matched_check_proof.proof_kind == "pre_dispatch_terminal_abort"
             ):
                 from ..v6_native_check import NativeCheck
