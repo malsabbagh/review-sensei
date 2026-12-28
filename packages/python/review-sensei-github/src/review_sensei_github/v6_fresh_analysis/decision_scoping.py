@@ -799,6 +799,21 @@ def _merge_decision_passes(
                 all_unprocessed_reasons_valid = False
                 dedup_reconcilable = False
                 continue
+            provenance_row_reasons: dict[int, str] | None = None
+            if batch.decision_origin_provenance is not None:
+                if not isinstance(raw_cands, list):
+                    all_unprocessed_reasons_valid = False
+                    dedup_reconcilable = False
+                    continue
+                provenance_row_reasons = _reconstruct_unprocessed_reasons_by_index(
+                    batch.decision_origin_provenance,
+                    raw_candidates=raw_cands,
+                    raw_reasons=raw_reasons,
+                )
+                if provenance_row_reasons is None:
+                    all_unprocessed_reasons_valid = False
+                    dedup_reconcilable = False
+                    continue
             for key, count in raw_reasons.items():
                 summed_reasons[key] = summed_reasons.get(key, 0) + count
             if not dedup_reconcilable:
@@ -827,15 +842,13 @@ def _merge_decision_passes(
                 covered_unprocessed_keys.update(batch_unproc_keys)
                 continue
             row_reasons: dict[int, str] | None
-            if len(raw_reasons) == 1 and batch.decision_origin_provenance is None:
+            if provenance_row_reasons is not None:
+                row_reasons = provenance_row_reasons
+            elif len(raw_reasons) == 1:
                 only_reason = next(iter(raw_reasons))
                 row_reasons = {idx: only_reason for idx, _ in batch_unproc_items}
             else:
-                row_reasons = _reconstruct_unprocessed_reasons_by_index(
-                    batch.decision_origin_provenance,
-                    raw_candidates=raw_cands,
-                    raw_reasons=raw_reasons,
-                )
+                row_reasons = None
             if row_reasons is None:
                 dedup_reconcilable = False
                 continue

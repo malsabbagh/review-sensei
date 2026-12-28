@@ -1534,6 +1534,59 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
             merged_shadowed_v10.decision_pass,
         )
 
+        # RS-C5F282: No-dedup merge where totals match (1 == 1) but origin
+        # provenance contradicts the batch histogram (budget_exhausted vs
+        # transport_timeout) must fail closed to 1.0 without unprocessed_reasons
+        # or primary_complete.
+        c_conflict_a = decision_engine.ReviewComment(
+            path="src/rsc5f_a.py",
+            line=1,
+            side="RIGHT",
+            body="No-dedup conflicting provenance A",
+            blocking=True,
+        )
+        c_conflict_b = decision_engine.ReviewComment(
+            path="src/rsc5f_b.py",
+            line=2,
+            side="RIGHT",
+            body="No-dedup valid finding B",
+            blocking=True,
+        )
+        b_conflicting = self._build_legacy_unprocessed_result(
+            (c_conflict_a,),
+            reasons_by_idx={0: "budget_exhausted"},
+        )
+        conflicting_prov = {
+            **b_conflicting.decision_origin_provenance,
+            "candidates": {
+                "c0000": {"dispatched": False, "reason": "transport_timeout"},
+            },
+        }
+        b_valid_distinct = self._build_legacy_unprocessed_result(
+            (c_conflict_b,),
+            reasons_by_idx={0: "deadline_exceeded"},
+            with_origin_provenance=False,
+        )
+        merged_no_dedup_conflict = _merge_batch_results(
+            (
+                replace(b_conflicting, decision_origin_provenance=conflicting_prov),
+                b_valid_distinct,
+            ),
+            provider_name="cloud-ollama",
+            model_name="test-model",
+            has_unsupported=False,
+        )
+        self.assertEqual(len(merged_no_dedup_conflict.comments), 2)
+        self.assertEqual(
+            merged_no_dedup_conflict.decision_pass["schema_version"], "1.0"
+        )
+        self.assertNotIn("unprocessed_reasons", merged_no_dedup_conflict.decision_pass)
+        self.assertNotIn("primary_complete", merged_no_dedup_conflict.decision_pass)
+        self.assertEqual(
+            canonical_decision_receipt(merged_no_dedup_conflict.decision_pass),
+            merged_no_dedup_conflict.decision_pass,
+        )
+
     def test_multi_batch_200_plus_67_drop_retains_resumable_primary_complete_receipt(
         self,
     ):
