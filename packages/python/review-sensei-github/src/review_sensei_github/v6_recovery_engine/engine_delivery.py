@@ -36,6 +36,7 @@ from ..v6_recovery_ledger import (
     VALID_NON_SUBMISSION_PROOF_KINDS,
     AdvisoryProgressHint,
     CompletionReceiptRecord,
+    DurableHoldRecord,
     GitHubThrottleCheckpoint,
     NonSubmissionProofRecord,
     OwnerMarkerRecord,
@@ -976,7 +977,10 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 )
             )
             summary = reconcile_immutable_records(intents, receipts)
-            from .inventory_hold_recovery import prove_inventory_hold
+            from .inventory_hold_recovery import (
+                prove_check_only_preplan_hold,
+                prove_inventory_hold,
+            )
             from .result_persistence_flow import (
                 PublicationReplay,
                 recover_publication_candidate,
@@ -990,11 +994,34 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 h for h in holds if h.reason_code in PREPLAN_HOLD_REASONS
             ]
             if inventory_holds or request.recovered_inventory_hold is not None:
-                inventory_hold = (
-                    inventory_holds[0] if len(inventory_holds) == 1 else None
+                target_hold_gen = (
+                    request.generation - 1 if request.generation is not None else None
                 )
+                matching_inventory_holds = (
+                    [h for h in inventory_holds if h.generation == target_hold_gen]
+                    if target_hold_gen is not None
+                    else inventory_holds
+                )
+                inventory_hold: DurableHoldRecord | None = None
+                check_only_owner: OwnerMarkerRecord | None = None
+                if len(matching_inventory_holds) == 1:
+                    inventory_hold = matching_inventory_holds[0]
+                elif (
+                    target_hold_gen is not None
+                    and not matching_inventory_holds
+                    and request.recovered_inventory_hold is not None
+                    and validated_owners
+                    and validated_owners[-1].generation == target_hold_gen
+                ):
+                    check_only_owner = validated_owners[-1]
+                elif request.recovered_inventory_hold is None and inventory_holds:
+                    inventory_hold = (
+                        inventory_holds[0]
+                        if len(inventory_holds) == 1
+                        else max(inventory_holds, key=lambda h: h.generation)
+                    )
                 inventory_review_comments: tuple[PaginatedRecord, ...] = ()
-                if inventory_hold is not None:
+                if inventory_hold is not None or check_only_owner is not None:
                     rc_res = self.paginator.scan_rest(
                         endpoint_id="pr_review_comments",
                         path=(
@@ -1012,8 +1039,8 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                         ),
                     )
                     inventory_review_comments = rc_res.records
-                witness = (
-                    prove_inventory_hold(
+                if inventory_hold is not None:
+                    witness = prove_inventory_hold(
                         collected,
                         inventory_hold,
                         request=request,
@@ -1024,9 +1051,20 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                         client=self.client,
                         now=self.now_fn(),
                     )
-                    if inventory_hold is not None
-                    else None
-                )
+                elif check_only_owner is not None:
+                    witness = prove_check_only_preplan_hold(
+                        collected,
+                        check_only_owner,
+                        request=request,
+                        owners=validated_owners,
+                        comments=comment_records,
+                        reviews=review_records,
+                        review_comments=inventory_review_comments,
+                        client=self.client,
+                        now=self.now_fn(),
+                    )
+                else:
+                    witness = None
                 if witness is None or (
                     request.recovered_inventory_hold is not None
                     and witness != request.recovered_inventory_hold

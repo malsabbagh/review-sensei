@@ -65,7 +65,10 @@ from ..v6_pagination import (
     PaginatedRecord,
 )
 from ..v6_recovery_ledger import (
+    INVENTORY_FAILURE,
     MAX_MARKER_ENCODED_BYTES,
+    PREPLAN_FAILURE,
+    PREPLAN_FAILURE_EVIDENCE,
     SERVICE_SETUP_EVIDENCE,
     SERVICE_SETUP_FAILURE,
     VALID_BATCH_ATTEMPT_STATUSES,
@@ -137,12 +140,15 @@ from .ledger_window import (
     _sanitize_attempt_diagnostic,
 )
 from .models import (
+    _ALLOWED_PREPLAN_DIAGNOSTIC_EVIDENCE,
+    _INTERRUPTED_FETCH,
     _LOGGER,
     REVIEW_REMAINING_RERUN_COMMAND,
     MutationSanityBoundError,
     RecoveryHold,
     RecoveryPaused,
     RecoveryRequest,
+    StaleWriterOwnershipError,
     _AmbiguousReceiptOutcomeError,
     _AmbiguousWriteOutcomeError,
     _facade,
@@ -832,6 +838,12 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
         assert context_loader is not None
         try:
             context = context_loader()
+        except (
+            GitHubHTTPRateLimitError,
+            _ThrottlePausedSignal,
+            StaleWriterOwnershipError,
+        ):
+            raise
         except V6FreshAnalysisError as exc:
             evidence = str(exc)
             reported_calls: int | None = calls_started_this_run
@@ -874,6 +886,57 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                     ),
                     missing_evidence=(evidence,),
                     model_calls_started=reported_calls,
+                    operation_model_calls_total=(
+                        None if op_calls_unknown else known_op_calls
+                    ),
+                    operation_model_calls_unknown=op_calls_unknown,
+                ),
+            )
+        except ReviewSenseiError as exc:
+            raw_diag = getattr(exc, "diagnostic", None)
+            raw_message = str(exc)
+            if (
+                calls_started_this_run == 0
+                and known_op_calls == 0
+                and not op_calls_unknown
+            ):
+                if (
+                    raw_diag == INVENTORY_FAILURE
+                    and _INTERRUPTED_FETCH.fullmatch(raw_message) is not None
+                ):
+                    blocker = INVENTORY_FAILURE
+                    missing_evidence: tuple[str, ...] = (raw_message,)
+                elif (
+                    isinstance(raw_diag, str)
+                    and raw_diag in _ALLOWED_PREPLAN_DIAGNOSTIC_EVIDENCE
+                ):
+                    blocker = PREPLAN_FAILURE
+                    missing_evidence = (PREPLAN_FAILURE_EVIDENCE, raw_diag)
+                else:
+                    blocker = PREPLAN_FAILURE
+                    missing_evidence = (PREPLAN_FAILURE_EVIDENCE,)
+            else:
+                blocker = _normalize_hold_blocker(
+                    raw_diag, default="v6_fresh_analysis_failed"
+                )
+                missing_evidence = (PREPLAN_FAILURE_EVIDENCE,)
+            return (
+                request,
+                None,
+                calls_started_this_run,
+                owners,
+                owner_cid,
+                unresolved_results,
+                result_parts,
+                result_manifests,
+                comment_ids_by_record_id,
+                self._finalize_hold(
+                    request=request,
+                    guard=guard,
+                    prior_hint=prior_hint,
+                    blocker=blocker,
+                    missing_evidence=missing_evidence,
+                    model_calls_started=calls_started_this_run,
                     operation_model_calls_total=(
                         None if op_calls_unknown else known_op_calls
                     ),

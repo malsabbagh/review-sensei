@@ -3002,3 +3002,1308 @@ def test_general_reconciliation_rejects_proof_preceding_intent(hosted):
     assert observed[0].reconciliation_outcome == "ambiguous_hold"
     assert observed[0].blocker == "unproved_non_submission_after_intent"
     assert h.store.generation == gen
+
+
+# ---------------------------------------------------------------------------
+# Generic pre-plan hold persistence, multi-gen history, and check-only proof
+# ---------------------------------------------------------------------------
+
+
+def _run_rescan(
+    h,
+    head,
+    *,
+    comment_id=910001,
+    failure=None,
+    failure_exc=None,
+):
+    h.pull["head"]["sha"] = h.pr.head_sha = h.store.live_head_sha = head
+    h.pr.run_id += 1
+    comment = {
+        **h.source_comment,
+        "id": comment_id,
+        "body": f"@reviewsensei rescan commit {head}",
+        "user": dict(h.actor),
+        "author_association": "OWNER",
+        "created_at": "2025-11-29T01:40:00Z",
+        "updated_at": "2025-11-29T01:40:00Z",
+    }
+    h.pr.comments.append(comment)
+    h.source_comment = comment
+    event = h._event("issue_comment")
+    event["comment"] = dict(comment)
+    context = replace(h._fresh_context(), head_sha=head, repository_id=workflow.REPO_ID)
+    error = failure_exc or (V6FreshAnalysisError(*failure) if failure else None)
+    with (
+        patch.dict(os.environ, {"GITHUB_RUN_ID": str(h.pr.run_id)}),
+        patch(PREPARE, return_value=context, side_effect=error) as prepare,
+    ):
+        rc, result = h._invoke_cli(
+            "issue_comment", event, require_published_verdict=True
+        )
+    assert "status" in result, f"rc={rc} result={result}"
+    return rc, result, prepare.call_count, context.service.review.call_count
+
+
+def _seed_qa_sensei_110_topology(
+    h,
+    *,
+    head_a="a" * 40,
+    head_b=HELD,
+    check_only_summary=(
+        "Fail-closed review hold: `v6_runner_failed_closed`. "
+        "Missing evidence: decision adapter requires explicit opt-in configuration."
+    ),
+    check_only_title="Review held — action required",
+    check_only_status="completed",
+    check_only_conclusion="action_required",
+    check_only_app_id=None,
+    check_only_receipt_effect_id=161269695978,
+    include_gen2_rescan=True,
+    gen1_missing_evidence=None,
+    include_gen1_duplicate_hold=False,
+    include_gen1_review=False,
+    include_gen2_plan=False,
+    include_gen2_intent=False,
+    include_gen3_plan=False,
+    include_gen3_dispatch=False,
+    include_gen3_attempt=False,
+    include_gen3_review=False,
+    include_gen3_receipt=True,
+    swap_gen3_intent_receipt=False,
+    extra_marker_after_gen3=False,
+    malformed_marker=False,
+    throttle_marker=False,
+    gen1_reason_code="v6_batch_unverified:provider_failed",
+    gen1_is_preplan=False,
+):
+    slot_key = h.store.slot_key
+    prefix = f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:"
+    op1 = f"{prefix}{head_a[:12]}:pr_review_publish"
+    check1_op = f"{prefix}{head_a}:check"
+
+    owner1 = OwnerMarkerRecord(
+        record_id=f"owner:{op1}:1:1",
+        slot_key=slot_key,
+        operation_id=op1,
+        generation=1,
+        lease_epoch=1,
+        pr_head_sha=head_a,
+        run_id=str(h.pr.run_id + 1),
+        run_attempt=1,
+        workflow_sha=workflow.WORKFLOW_SHA,
+        reservation_id=f"res-{op1}-1",
+        acquired_at="2025-11-29T01:33:20Z",
+        expires_at="2025-11-29T02:33:20Z",
+        coordinator_attestation_mac="a" * 64,
+    )
+    owner1_row = h.pr.add_comment(format_v6_record_comment(owner1))
+    h.store.generation = 1
+    h.store.lease_epoch = 1
+    h.store.owner_run_id = owner1.run_id
+    h.store.owner_run_attempt = 1
+    h.store.owner_head_sha = head_a
+    h.store.owner_workflow_sha = owner1.workflow_sha
+    h.store.reservation_id = owner1.reservation_id
+    h.store.owner_comment_id = owner1_row["id"]
+    h.store.owner_record_sha256 = canonical_sha256(record_to_dict(owner1))
+    bot_user = dict(owner1_row["user"])
+    app_id = owner1_row["performed_via_github_app"]["id"]
+    check1_digest = canonical_sha256(
+        {
+            "resource": {
+                "head_sha": head_a,
+                "name": "ReviewSensei",
+                "external_id": "reviewsensei-review-v1",
+            },
+            "operation_id": check1_op,
+        }
+    )
+    check1_tag = (
+        f"<!-- reviewsensei:v6:effect op={check1_op} sha256={check1_digest} -->"
+    )
+    check1_proj = {
+        "name": "ReviewSensei",
+        "external_id": "reviewsensei-review-v1",
+        "head_sha": head_a,
+        "status": "completed",
+        "conclusion": "action_required",
+        "output": {
+            "title": "Review held — action required",
+            "summary": (
+                "Fail-closed review hold: `v6_pre_plan_failed_closed`. "
+                "Missing evidence: pre_plan_execution_failed."
+                if gen1_is_preplan
+                else check_only_summary
+            ),
+            "text": check1_tag,
+        },
+    }
+
+    if gen1_is_preplan:
+        # Remove owner1 appended above so hold1 precedes owner1 cleanly
+        h.pr.comments.pop()
+        hold1 = DurableHoldRecord(
+            record_id=f"hold:{op1}:1:1",
+            slot_key=slot_key,
+            generation=1,
+            lease_epoch=1,
+            operation_id=op1,
+            pr_head_sha=head_a,
+            reason_code="v6_pre_plan_failed_closed",
+            missing_evidence=("pre_plan_execution_failed",),
+            held_at=owner1.acquired_at,
+            resolved_by_record_id=None,
+        )
+        h.pr.add_comment(format_v6_record_comment(hold1))
+        h.pr.add_comment(format_v6_record_comment(owner1))
+    else:
+        batch_id = "batch-000-291895f125b3"
+        batch_entry = {
+            "batch_id": batch_id,
+            "checkpoint_format": "hunks-v1",
+            "diff_sha256": "2" * 64,
+            "parent_hunk_ids": ["a.py#h1:1,1+1,1:" + "1" * 16],
+            "paths": ["a.py"],
+            "primary_hunk_ids": ["a.py#h1:1,1+1,1:" + "1" * 16],
+            "prompt_bytes": 100,
+        }
+        plan1 = BatchPlanRecord(
+            record_id=f"batch-plan:{op1}:{head_a[:12]}:b88a08c928d0",
+            operation_id=op1,
+            pr_head_sha=head_a,
+            base_sha="0" * 40,
+            merge_base_sha="0" * 40,
+            inventory_sha256="b" * 64,
+            policy_digest="8" * 64,
+            configuration_digest="4" * 64,
+            max_provider_calls=16,
+            batches=(batch_entry,),
+            non_text_changes=(),
+        )
+        plan1_sha = canonical_sha256(record_to_dict(plan1))
+        prompt1_sha = canonical_sha256(batch_entry)
+        h.pr.add_comment(format_v6_record_comment(plan1))
+        h.pr.add_comment(
+            format_v6_record_comment(
+                BatchDispatchRecord(
+                    record_id=f"batch-dispatch:{op1}:{head_a[:12]}:b88a08c928d0:{batch_id}:1",
+                    operation_id=op1,
+                    batch_id=batch_id,
+                    attempt=1,
+                    plan_sha256=plan1_sha,
+                    prompt_sha256=prompt1_sha,
+                    generation=1,
+                )
+            )
+        )
+        h.pr.add_comment(
+            format_v6_record_comment(
+                BatchAttemptRecord(
+                    record_id=f"batch-attempt:{op1}:{head_a[:12]}:b88a08c928d0:{batch_id}:1",
+                    operation_id=op1,
+                    batch_id=batch_id,
+                    attempt=1,
+                    plan_sha256=plan1_sha,
+                    status="partial",
+                    provider_calls=1,
+                    diagnostic=gen1_reason_code,
+                )
+            )
+        )
+        hold1 = DurableHoldRecord(
+            record_id=f"hold:{op1}:1:1",
+            slot_key=slot_key,
+            generation=1,
+            lease_epoch=1,
+            operation_id=op1,
+            pr_head_sha=head_a,
+            reason_code=gen1_reason_code,
+            missing_evidence=gen1_missing_evidence
+            or (f"batch_attempt:{batch_id}:attempt:1:calls:1:status:partial",),
+            held_at=owner1.acquired_at,
+            resolved_by_record_id=None,
+        )
+        h.pr.add_comment(format_v6_record_comment(hold1))
+        if include_gen1_duplicate_hold:
+            dup_hold = replace(hold1, record_id=f"hold:{op1}:1:1:dup")
+            h.pr.add_comment(format_v6_record_comment(dup_hold))
+
+    intent1 = WriteIntentRecord(
+        record_id=f"intent:{check1_op}:1",
+        operation_id=check1_op,
+        generation=1,
+        writer_epoch=1,
+        pr_head_sha=head_a,
+        effect_kind="check_run",
+        payload_sha256=check1_digest,
+        target_digest=canonical_sha256(check1_proj),
+        target_location=f"/repos/{h.slug}/check-runs",
+    )
+    receipt1 = CompletionReceiptRecord(
+        record_id=f"receipt:{check1_op}:1",
+        operation_id=check1_op,
+        writer_epoch=1,
+        github_effect_id=161222534127,
+        payload_sha256=check1_digest,
+        completed_at=owner1.acquired_at,
+    )
+    h.pr.add_comment(format_v6_record_comment(intent1))
+    h.pr.add_comment(format_v6_record_comment(receipt1))
+    h.pr.check_runs.append({**check1_proj, "id": 161222534127, "app": {"id": app_id}})
+    if include_gen1_review:
+        h.pr.reviews.append(
+            {
+                "id": 777001,
+                "commit_id": head_a,
+                "state": "COMMENTED",
+                "body": "unexpected review",
+                "user": bot_user,
+                "performed_via_github_app": {"id": app_id},
+            }
+        )
+
+    next_gen = 2
+    if include_gen2_rescan:
+        rescan_op = f"{prefix}rescan:8126830459"
+        _append_owner_and_sync(h, op_id=rescan_op, head=head_a, gen=2, epoch=2)
+        if include_gen2_plan:
+            h.pr.add_comment(
+                format_v6_record_comment(
+                    BatchPlanRecord(
+                        record_id=f"batch-plan:{rescan_op}:bad",
+                        operation_id=rescan_op,
+                        pr_head_sha=head_a,
+                        base_sha="0" * 40,
+                        merge_base_sha="0" * 40,
+                        inventory_sha256="b" * 64,
+                        policy_digest="8" * 64,
+                        configuration_digest="4" * 64,
+                        max_provider_calls=4,
+                        batches=(),
+                        non_text_changes=(),
+                    )
+                )
+            )
+        if include_gen2_intent:
+            h.pr.add_comment(
+                format_v6_record_comment(
+                    WriteIntentRecord(
+                        record_id=f"intent:{rescan_op}:2",
+                        operation_id=rescan_op,
+                        generation=2,
+                        writer_epoch=2,
+                        pr_head_sha=head_a,
+                        effect_kind="pr_review_publish",
+                        payload_sha256="1" * 64,
+                        target_digest="2" * 64,
+                        target_location=f"/repos/{h.slug}/pulls/{workflow.PR_NUMBER}/reviews",
+                    )
+                )
+            )
+        next_gen = 3
+
+    op3 = f"{prefix}{head_b[:12]}:pr_review_publish"
+    check3_op = f"{prefix}{head_b}:check"
+    owner3 = _append_owner_and_sync(
+        h, op_id=op3, head=head_b, gen=next_gen, epoch=next_gen
+    )
+    if include_gen3_plan:
+        h.pr.add_comment(
+            format_v6_record_comment(
+                BatchPlanRecord(
+                    record_id=f"batch-plan:{op3}:bad",
+                    operation_id=op3,
+                    pr_head_sha=head_b,
+                    base_sha="0" * 40,
+                    merge_base_sha="0" * 40,
+                    inventory_sha256="b" * 64,
+                    policy_digest="8" * 64,
+                    configuration_digest="4" * 64,
+                    max_provider_calls=4,
+                    batches=(),
+                    non_text_changes=(),
+                )
+            )
+        )
+    if include_gen3_dispatch:
+        h.pr.add_comment(
+            format_v6_record_comment(
+                BatchDispatchRecord(
+                    record_id=f"batch-dispatch:{op3}:bad:1",
+                    operation_id=op3,
+                    batch_id="batch-bad",
+                    attempt=1,
+                    plan_sha256="3" * 64,
+                    prompt_sha256="4" * 64,
+                    generation=next_gen,
+                )
+            )
+        )
+    if include_gen3_attempt:
+        h.pr.add_comment(
+            format_v6_record_comment(
+                BatchAttemptRecord(
+                    record_id=f"batch-attempt:{op3}:bad:1",
+                    operation_id=op3,
+                    batch_id="batch-bad",
+                    attempt=1,
+                    plan_sha256="3" * 64,
+                    status="partial",
+                    provider_calls=1,
+                    diagnostic="v6_batch_unverified:provider_failed",
+                )
+            )
+        )
+    check3_digest = canonical_sha256(
+        {
+            "resource": {
+                "head_sha": head_b,
+                "name": "ReviewSensei",
+                "external_id": "reviewsensei-review-v1",
+            },
+            "operation_id": check3_op,
+        }
+    )
+    check3_tag = (
+        f"<!-- reviewsensei:v6:effect op={check3_op} sha256={check3_digest} -->"
+    )
+    check3_proj = {
+        "name": "ReviewSensei",
+        "external_id": "reviewsensei-review-v1",
+        "head_sha": head_b,
+        "status": check_only_status,
+        "conclusion": check_only_conclusion,
+        "output": {
+            "title": check_only_title,
+            "summary": check_only_summary,
+            "text": check3_tag,
+        },
+    }
+    intent3 = WriteIntentRecord(
+        record_id=f"intent:{check3_op}:{next_gen}",
+        operation_id=check3_op,
+        generation=next_gen,
+        writer_epoch=next_gen,
+        pr_head_sha=head_b,
+        effect_kind="check_run",
+        payload_sha256=check3_digest,
+        target_digest=canonical_sha256(check3_proj),
+        target_location=f"/repos/{h.slug}/check-runs",
+    )
+    receipt3 = CompletionReceiptRecord(
+        record_id=f"receipt:{check3_op}:{next_gen}",
+        operation_id=check3_op,
+        writer_epoch=next_gen,
+        github_effect_id=check_only_receipt_effect_id,
+        payload_sha256=check3_digest,
+        completed_at=owner3.acquired_at,
+    )
+    if swap_gen3_intent_receipt:
+        h.pr.add_comment(format_v6_record_comment(receipt3))
+        h.pr.add_comment(format_v6_record_comment(intent3))
+    else:
+        h.pr.add_comment(format_v6_record_comment(intent3))
+        if include_gen3_receipt:
+            h.pr.add_comment(format_v6_record_comment(receipt3))
+    if extra_marker_after_gen3:
+        h.pr.add_comment(
+            format_v6_record_comment(
+                MaintainerStateRecord(
+                    record_id=f"maintainer-state:{op3}:extra",
+                    operation_id=op3,
+                    pr_head_sha=head_b,
+                    paused=False,
+                    updated_at=owner3.acquired_at,
+                )
+            )
+        )
+    if malformed_marker:
+        row = h.pr.add_comment(
+            "<!-- reviewsensei:v6:record sha256=deadbeef payload={} -->"
+        )
+        row["user"] = bot_user
+        row["performed_via_github_app"] = {"id": app_id}
+    if throttle_marker:
+        row = h.pr.add_comment("<!-- reviewsensei:github-throttle retry_after=60 -->")
+        row["user"] = bot_user
+        row["performed_via_github_app"] = {"id": app_id}
+    h.pr.check_runs.append(
+        {
+            **check3_proj,
+            "id": 161269695978,
+            "app": {"id": app_id if check_only_app_id is None else check_only_app_id},
+        }
+    )
+    if include_gen3_review:
+        h.pr.reviews.append(
+            {
+                "id": 777003,
+                "commit_id": head_b,
+                "state": "COMMENTED",
+                "body": "unexpected review on held head",
+                "user": bot_user,
+                "performed_via_github_app": {"id": app_id},
+            }
+        )
+    h.store.state = "RECONCILING"
+    h.store.token_cleared = True
+    h.store.last_reason_code = "v6_lease_hold"
+    h.store.calls.clear()
+    return next_gen, owner3, bot_user, app_id
+
+
+def test_generic_preplan_failure_persists_hold_and_recovers_on_new_head(hosted):
+    from review_sensei.errors import ReviewInputError
+
+    h = hosted
+    h.pull["head"]["sha"] = h.pr.head_sha = h.store.live_head_sha = HELD
+    h.pr.run_id += 1
+    event = h._event("pull_request")
+    event["action"] = "synchronize"
+    with (
+        patch.dict(os.environ, {"GITHUB_RUN_ID": str(h.pr.run_id)}),
+        patch(
+            PREPARE,
+            side_effect=ReviewInputError(
+                "decision adapter requires explicit opt-in configuration"
+            ),
+        ),
+    ):
+        rc, result = h._invoke_cli(
+            "pull_request", event, require_published_verdict=True
+        )
+    assert (rc, result["status"], result["diagnostic"]) == (
+        1,
+        "hold",
+        "v6_pre_plan_failed_closed",
+    ), result
+    holds = [rec for _, rec in _records(h, DurableHoldRecord)]
+    assert len(holds) == 1
+    assert holds[0].reason_code == "v6_pre_plan_failed_closed"
+    assert holds[0].missing_evidence == ("pre_plan_execution_failed",)
+    assert "decision adapter" not in str(holds[0].missing_evidence)
+    assert h.store.state == "RECONCILING" and h.store.token_cleared
+    h.store.calls.clear()
+
+    rc2, result2, prepared2, calls2 = _run(h, NEW)
+    assert (rc2, result2["status"], prepared2, calls2) == (0, "completed", 1, 1), (
+        result2
+    )
+    assert h.store.generation == 2
+
+
+def test_generic_preplan_failure_preserves_known_inventory_diagnostic(hosted):
+    from review_sensei.errors import ReviewInputError
+
+    h = hosted
+    h.pull["head"]["sha"] = h.pr.head_sha = h.store.live_head_sha = HELD
+    h.pr.run_id += 1
+    event = h._event("pull_request")
+    event["action"] = "synchronize"
+    with (
+        patch.dict(os.environ, {"GITHUB_RUN_ID": str(h.pr.run_id)}),
+        patch(
+            PREPARE,
+            side_effect=ReviewInputError(MISSING, diagnostic=FAILURE),
+        ),
+    ):
+        rc, result = h._invoke_cli(
+            "pull_request", event, require_published_verdict=True
+        )
+    assert (rc, result["status"], result["diagnostic"]) == (1, "hold", FAILURE), result
+    holds = [rec for _, rec in _records(h, DurableHoldRecord)]
+    assert len(holds) == 1
+    assert holds[0].reason_code == FAILURE
+    assert holds[0].missing_evidence == (MISSING,)
+    h.store.calls.clear()
+
+    rc2, result2, prepared2, calls2 = _run(h, NEW)
+    assert (rc2, result2["status"], prepared2, calls2) == (0, "completed", 1, 1), (
+        result2
+    )
+
+
+def test_generic_preplan_failure_does_not_forge_service_setup_hold(hosted):
+    from review_sensei.errors import ReviewInputError
+
+    h = hosted
+    h.pull["head"]["sha"] = h.pr.head_sha = h.store.live_head_sha = HELD
+    h.pr.run_id += 1
+    event = h._event("pull_request")
+    event["action"] = "synchronize"
+    with (
+        patch.dict(os.environ, {"GITHUB_RUN_ID": str(h.pr.run_id)}),
+        patch(
+            PREPARE,
+            side_effect=ReviewInputError(
+                "review_service_configuration", diagnostic=SETUP[0]
+            ),
+        ),
+    ):
+        rc, result = h._invoke_cli(
+            "pull_request", event, require_published_verdict=True
+        )
+    assert (rc, result["status"], result["diagnostic"]) == (
+        1,
+        "hold",
+        "v6_pre_plan_failed_closed",
+    ), result
+    holds = [rec for _, rec in _records(h, DurableHoldRecord)]
+    assert len(holds) == 1
+    assert holds[0].reason_code == "v6_pre_plan_failed_closed"
+    assert holds[0].missing_evidence == ("pre_plan_execution_failed",)
+
+
+def test_generic_preplan_failure_preserves_safe_diagnostic_code_and_recovers(hosted):
+    from review_sensei.errors import ReviewInputError
+
+    h = hosted
+    h.pull["head"]["sha"] = h.pr.head_sha = h.store.live_head_sha = HELD
+    h.pr.run_id += 1
+    event = h._event("pull_request")
+    event["action"] = "synchronize"
+    with (
+        patch.dict(os.environ, {"GITHUB_RUN_ID": str(h.pr.run_id)}),
+        patch(
+            PREPARE,
+            side_effect=ReviewInputError(
+                "environment variable OPENAI_API_KEY is unavailable",
+                diagnostic="v6_missing_provider_credential",
+            ),
+        ),
+    ):
+        rc, result = h._invoke_cli(
+            "pull_request", event, require_published_verdict=True
+        )
+    assert (rc, result["status"], result["diagnostic"]) == (
+        1,
+        "hold",
+        "v6_pre_plan_failed_closed",
+    ), result
+    holds = [rec for _, rec in _records(h, DurableHoldRecord)]
+    assert len(holds) == 1
+    assert holds[0].reason_code == "v6_pre_plan_failed_closed"
+    assert holds[0].missing_evidence == (
+        "pre_plan_execution_failed",
+        "v6_missing_provider_credential",
+    )
+    assert "OPENAI_API_KEY" not in str(holds[0].missing_evidence)
+    h.store.calls.clear()
+
+    rc2, result2, prepared2, calls2 = _run(h, NEW)
+    assert (rc2, result2["status"], prepared2, calls2) == (0, "completed", 1, 1), (
+        result2
+    )
+
+
+@pytest.mark.parametrize("kind", ["rate_limit", "throttle", "stale_writer"])
+def test_context_loader_propagates_rate_limit_throttle_and_stale_writer(hosted, kind):
+    from review_sensei_github.errors import GitHubHTTPRateLimitError
+    from review_sensei_github.v6_recovery_engine.models import (
+        RecoveryPaused,
+        StaleWriterOwnershipError,
+        _ThrottlePausedSignal,
+    )
+    from review_sensei_github.v6_recovery_ledger import AdvisoryProgressHint
+
+    h = hosted
+    h.pull["head"]["sha"] = h.pr.head_sha = h.store.live_head_sha = HELD
+    h.pr.run_id += 1
+    event = h._event("pull_request")
+    event["action"] = "synchronize"
+    if kind == "rate_limit":
+        exc = GitHubHTTPRateLimitError("secondary limit", retry_after_seconds=60)
+    elif kind == "throttle":
+        exc = _ThrottlePausedSignal(
+            RecoveryPaused(
+                operation_id="op-throttle",
+                resume_after_epoch=9999999999.0,
+                checkpoint_state=AdvisoryProgressHint(
+                    operation_id="op-throttle",
+                    recovery_phase="context",
+                    cursor_hint=None,
+                    verified_prefix_count=0,
+                    verified_prefix_digest="0" * 64,
+                    last_verified_id=None,
+                    stall_count=0,
+                    last_progress_digest="0" * 64,
+                    transient_error_count=0,
+                ),
+                reason="v6_throttle_wait_pending",
+            )
+        )
+    else:
+        exc = StaleWriterOwnershipError("lease lost", diagnostic="v6_stale_writer")
+
+    with (
+        patch.dict(os.environ, {"GITHUB_RUN_ID": str(h.pr.run_id)}),
+        patch(PREPARE, side_effect=exc),
+    ):
+        rc, result = h._invoke_cli(
+            "pull_request", event, require_published_verdict=True
+        )
+    if kind == "stale_writer":
+        assert result["diagnostic"] == "v6_stale_writer", result
+    elif kind == "throttle":
+        assert result["status"] == "paused", result
+    else:
+        # GitHubHTTPRateLimitError must escape context_loader instead of being
+        # converted into a v6_pre_plan_failed_closed DurableHoldRecord.
+        assert result["diagnostic"] != "v6_pre_plan_failed_closed", result
+    assert _records(h, DurableHoldRecord) == []
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        INTERRUPTED,
+        SETUP,
+        ("v6_pre_plan_failed_closed", "pre_plan_execution_failed"),
+    ],
+    ids=["inventory", "setup", "preplan"],
+)
+def test_preplan_hold_recovers_via_new_head_explicit_full_rescan(hosted, failure):
+    h = hosted
+    _held(h, failure)
+    rc, result, prepared, calls = _run_rescan(h, NEW, comment_id=910010)
+    assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+    assert h.store.generation == 2
+
+    # Next automatic pull_request event must verify the published rescan successor.
+    rc2, result2, prepared2, calls2 = _run(h, LATER)
+    assert (rc2, result2["status"], prepared2, calls2) == (0, "completed", 1, 1), (
+        result2
+    )
+    assert h.store.generation == 3
+
+
+def test_legacy_check_only_recovery_followed_by_preplan_hold_and_new_head(hosted):
+    from review_sensei.errors import ReviewInputError
+
+    h = hosted
+    gen, _, _, _ = _seed_qa_sensei_110_topology(h)
+    assert gen == 3
+    h.pull["head"]["sha"] = h.pr.head_sha = h.store.live_head_sha = NEW
+    h.pr.run_id += 1
+    event = h._event("pull_request")
+    event["action"] = "synchronize"
+    with (
+        patch.dict(os.environ, {"GITHUB_RUN_ID": str(h.pr.run_id)}),
+        patch(
+            PREPARE,
+            side_effect=ReviewInputError("pre-plan failure on head 4"),
+        ),
+    ):
+        rc4, res4 = h._invoke_cli("pull_request", event, require_published_verdict=True)
+    assert (rc4, res4["status"], res4["diagnostic"]) == (
+        1,
+        "hold",
+        "v6_pre_plan_failed_closed",
+    ), res4
+    assert h.store.generation == 4
+    h.store.calls.clear()
+
+    # Negative check: tampering with gen 3's check-only check run keeps gen 5 blocked.
+    gen3_check = next(c for c in h.pr.check_runs if c["head_sha"] == HELD)
+    orig_summary = gen3_check["output"]["summary"]
+    gen3_check["output"]["summary"] = "Fail-closed review hold: `tampered`."
+    _assert_blocked(h, head=LATER)
+    gen3_check["output"]["summary"] = orig_summary
+
+    # Restored check-only history allows gen 5 to recover and publish on LATER.
+    rc5, res5, prepared5, calls5 = _run(h, LATER)
+    assert (rc5, res5["status"], prepared5, calls5) == (0, "completed", 1, 1), res5
+    assert h.store.generation == 5
+    assert any(r["commit_id"] == LATER for r in h.pr.reviews)
+
+
+def test_generic_preplan_failure_never_leaks_exception_message_sentinel(hosted):
+    from unittest.mock import MagicMock
+
+    from review_sensei_github.v6_credential_matrix import (
+        GitHubEventKind,
+        RepositoryVisibility,
+    )
+    from review_sensei_github.v6_pagination import NoProgressGuard
+    from review_sensei_github.v6_recovery_engine.models import RecoveryRequest
+    from review_sensei_github.v6_recovery_ledger import WriterOwnershipProof
+    from review_sensei_github.v6_transport import DualCredentialGitHubClient
+
+    from review_sensei.errors import ReviewInputError
+
+    sentinel = "SENTINEL_SECRET_LEAK_9f8e7d"
+    h = hosted
+    h.pull["head"]["sha"] = h.pr.head_sha = h.store.live_head_sha = HELD
+    h.pr.run_id += 1
+    event = h._event("pull_request")
+    event["action"] = "synchronize"
+    with (
+        patch.dict(os.environ, {"GITHUB_RUN_ID": str(h.pr.run_id)}),
+        patch(
+            PREPARE,
+            side_effect=ReviewInputError(sentinel, diagnostic=FAILURE),
+        ),
+    ):
+        rc, result = h._invoke_cli(
+            "pull_request", event, require_published_verdict=True
+        )
+    assert (rc, result["status"], result["diagnostic"]) == (
+        1,
+        "hold",
+        "v6_pre_plan_failed_closed",
+    ), result
+    holds = [rec for _, rec in _records(h, DurableHoldRecord)]
+    assert len(holds) == 1
+    assert holds[0].missing_evidence == ("pre_plan_execution_failed",)
+    assert sentinel not in str(result)
+    assert all(sentinel not in c["body"] for c in h.pr.comments)
+    assert all(sentinel not in str(cr.get("output", {})) for cr in h.pr.check_runs)
+
+    # Also verify the charged/unknown-call branch never copies raw exception text.
+    dual_client = DualCredentialGitHubClient(
+        workflow_token_transport=workflow._ScriptedTransport(h.pr.handle_wf),
+        broker_app_transport=workflow._ScriptedTransport(h.pr.handle_app),
+    )
+    engine = V6RecoveryEngine(dual_client)
+    new_op = f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:{NEW[:12]}:pr_review_publish"
+    req = RecoveryRequest(
+        owner=workflow.OWNER,
+        repo=workflow.REPO,
+        repository_id=workflow.REPO_ID,
+        pull_request=workflow.PR_NUMBER,
+        operation_id=new_op,
+        ownership_proof=WriterOwnershipProof(
+            repository_id=workflow.REPO_ID,
+            pull_request=workflow.PR_NUMBER,
+            operation_id=new_op,
+            run_id=h.pr.run_id + 1,
+            run_attempt=1,
+            writer_epoch=2,
+            pr_head_sha=NEW,
+            verified_by_broker=False,
+        ),
+        event=GitHubEventKind.PULL_REQUEST,
+        visibility=RepositoryVisibility.PRIVATE,
+        granted_scopes=(),
+        slot_key=h.store.slot_key,
+        has_active_write_lease=False,
+        emit_durable_hold_on_pr=False,
+        fresh_analysis_context_loader=MagicMock(
+            side_effect=ReviewInputError(sentinel, diagnostic="v6_custom_error")
+        ),
+    )
+    hold_res = engine._run_restartable_batch_analysis_impl(
+        request=req,
+        guard=NoProgressGuard(operation_id=req.operation_id),
+        prior_hint=None,
+        collected=engine._collect_full_ledger(
+            (),
+            expected_app_id=None,
+            expected_bot_login=None,
+            expected_bot_user_id=None,
+        ),
+        owners=(),
+        owner_cid=None,
+        unresolved_results=(),
+        result_parts=(),
+        result_manifests=(),
+        comment_ids_by_record_id={},
+        pause_accounting={"op_calls_total": 1, "op_calls_unknown": True},
+    )[-1]
+    assert hold_res is not None
+    assert hold_res.missing_evidence == ("pre_plan_execution_failed",)
+    assert sentinel not in str(hold_res)
+
+    # A regex-matching sentinel in `diagnostic` (not allowlisted) must also be dropped.
+    regex_sentinel = "v6_secret_sentinel_9f8e7d"
+    hold_diag_res = engine._run_restartable_batch_analysis_impl(
+        request=replace(
+            req,
+            fresh_analysis_context_loader=MagicMock(
+                side_effect=ReviewInputError("msg", diagnostic=regex_sentinel)
+            ),
+        ),
+        guard=NoProgressGuard(operation_id=req.operation_id),
+        prior_hint=None,
+        collected=engine._collect_full_ledger(
+            (),
+            expected_app_id=None,
+            expected_bot_login=None,
+            expected_bot_user_id=None,
+        ),
+        owners=(),
+        owner_cid=None,
+        unresolved_results=(),
+        result_parts=(),
+        result_manifests=(),
+        comment_ids_by_record_id={},
+        pause_accounting={"op_calls_total": 0, "op_calls_unknown": False},
+    )[-1]
+    assert hold_diag_res is not None
+    assert hold_diag_res.missing_evidence == ("pre_plan_execution_failed",)
+    assert regex_sentinel not in str(hold_diag_res)
+
+
+def test_accounted_charged_hold_rejects_tampered_native_check(hosted):
+    """RS-3FD821: tampering with an older charged hold's native check blocks recovery."""
+    h = hosted
+    _seed_qa_sensei_110_topology(h)
+    gen1_check = next(c for c in h.pr.check_runs if c["head_sha"] == "a" * 40)
+    gen1_check["conclusion"] = "success"
+    _assert_blocked(h, head=NEW)
+
+
+def test_durable_hold_then_check_only_then_review_allows_next_head(hosted):
+    """RS-AD9016: durable hold A -> legacy check-only B -> review C -> next head D."""
+    h = hosted
+    head_d = "8" * 40
+    _seed_qa_sensei_110_topology(h, gen1_is_preplan=True, include_gen2_rescan=False)
+
+    # C: recover gen 2 check-only hold and publish review on NEW.
+    rc_c, res_c, prep_c, calls_c = _run(h, NEW)
+    assert (rc_c, res_c["status"], prep_c, calls_c) == (0, "completed", 1, 1), res_c
+    assert h.store.generation == 3
+
+    # D: next head falls back to proving durable hold A, with check-only B *after* A.
+    rc_d, res_d, prep_d, calls_d = _run(h, head_d)
+    assert (rc_d, res_d["status"], prep_d, calls_d) == (0, "completed", 1, 1), res_d
+    assert h.store.generation == 4
+    assert any(r["commit_id"] == head_d for r in h.pr.reviews)
+
+
+def test_two_consecutive_durable_holds_then_review_allows_next_head(hosted):
+    """RS-D26685: A (hold) -> B (hold) -> C (published review) -> D (new head)."""
+    h = hosted
+    head_d = "8" * 40
+    _held(h, ("v6_pre_plan_failed_closed", "pre_plan_execution_failed"))
+    rc_b, res_b, prep_b, calls_b = _run(
+        h, NEW, failure=("v6_pre_plan_failed_closed", "pre_plan_execution_failed")
+    )
+    assert (rc_b, res_b["status"], res_b["diagnostic"], prep_b, calls_b) == (
+        1,
+        "hold",
+        "v6_pre_plan_failed_closed",
+        1,
+        0,
+    ), res_b
+    assert h.store.generation == 2
+    h.store.calls.clear()
+
+    rc_c, res_c, prep_c, calls_c = _run(h, LATER)
+    assert (rc_c, res_c["status"], prep_c, calls_c) == (0, "completed", 1, 1), res_c
+    assert h.store.generation == 3
+
+    rc_d, res_d, prep_d, calls_d = _run(h, head_d)
+    assert (rc_d, res_d["status"], prep_d, calls_d) == (0, "completed", 1, 1), res_d
+    assert h.store.generation == 4
+    assert any(r["commit_id"] == head_d for r in h.pr.reviews)
+
+
+def test_delivery_rejects_individually_valid_historical_check_change(hosted):
+    """RS-E8A8B9: changing a historical check summary between takeover and delivery mismatches witness."""
+    h = hosted
+    _seed_qa_sensei_110_topology(h)
+    original = V6RecoveryEngine.recover_and_publish
+
+    def mutate_historical_check(engine, request, **kw):
+        gen1_check = next(c for c in h.pr.check_runs if c["head_sha"] == "a" * 40)
+        # Still a valid allowed prefix, but different from the admitted witness.
+        gen1_check["output"]["summary"] = (
+            "Fail-closed review hold: `v6_pre_plan_failed_closed`. "
+            "Missing evidence: pre_plan_execution_failed."
+        )
+        return original(engine, request, **kw)
+
+    with patch.object(
+        V6RecoveryEngine, "recover_and_publish", new=mutate_historical_check
+    ):
+        rc, result, prepared, calls = _run(h, NEW)
+    assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+    assert result["diagnostic"] == "unresolved_durable_hold"
+    assert not h.pr.reviews
+
+
+def test_preplan_hold_recovers_with_prior_preplan_hold_and_clean_rescan(hosted):
+    h = hosted
+    _seed_qa_sensei_110_topology(h, gen1_is_preplan=True)
+    # Replace gen 3 check-only failure with a full DurableHoldRecord(PREPLAN_FAILURE).
+    h.pr.comments = h.pr.comments[:-3]
+    h.pr.check_runs.pop()
+    op3 = f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:{HELD[:12]}:pr_review_publish"
+    check3_op = f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:{HELD}:check"
+    owner3 = OwnerMarkerRecord(
+        record_id=f"owner:{op3}:3:3",
+        slot_key=h.store.slot_key,
+        operation_id=op3,
+        generation=3,
+        lease_epoch=3,
+        pr_head_sha=HELD,
+        run_id=str(h.pr.run_id + 3),
+        run_attempt=1,
+        workflow_sha=workflow.WORKFLOW_SHA,
+        reservation_id=f"res-{op3}-3",
+        acquired_at="2025-11-29T01:33:20Z",
+        expires_at="2025-11-29T02:33:20Z",
+        coordinator_attestation_mac="a" * 64,
+    )
+    hold3 = DurableHoldRecord(
+        record_id=f"hold:{op3}:3:3",
+        slot_key=h.store.slot_key,
+        generation=3,
+        lease_epoch=3,
+        operation_id=op3,
+        pr_head_sha=HELD,
+        reason_code="v6_pre_plan_failed_closed",
+        missing_evidence=("pre_plan_execution_failed",),
+        held_at=owner3.acquired_at,
+        resolved_by_record_id=None,
+    )
+    digest3 = canonical_sha256(
+        {
+            "resource": {
+                "head_sha": HELD,
+                "name": "ReviewSensei",
+                "external_id": "reviewsensei-review-v1",
+            },
+            "operation_id": check3_op,
+        }
+    )
+    proj3 = {
+        "name": "ReviewSensei",
+        "external_id": "reviewsensei-review-v1",
+        "head_sha": HELD,
+        "status": "completed",
+        "conclusion": "action_required",
+        "output": {
+            "title": "Review held — action required",
+            "summary": (
+                "Fail-closed review hold: `v6_pre_plan_failed_closed`. "
+                "Missing evidence: pre_plan_execution_failed."
+            ),
+            "text": f"<!-- reviewsensei:v6:effect op={check3_op} sha256={digest3} -->",
+        },
+    }
+    intent3 = WriteIntentRecord(
+        record_id=f"intent:{check3_op}:3",
+        operation_id=check3_op,
+        generation=3,
+        writer_epoch=3,
+        pr_head_sha=HELD,
+        effect_kind="check_run",
+        payload_sha256=digest3,
+        target_digest=canonical_sha256(proj3),
+        target_location=f"/repos/{h.slug}/check-runs",
+    )
+    receipt3 = CompletionReceiptRecord(
+        record_id=f"receipt:{check3_op}:3",
+        operation_id=check3_op,
+        writer_epoch=3,
+        github_effect_id=161269695978,
+        payload_sha256=digest3,
+        completed_at=owner3.acquired_at,
+    )
+    h.pr.add_comment(format_v6_record_comment(hold3))
+    owner_row = h.pr.add_comment(format_v6_record_comment(owner3))
+    h.pr.add_comment(format_v6_record_comment(intent3))
+    h.pr.add_comment(format_v6_record_comment(receipt3))
+    app_id = owner_row["performed_via_github_app"]["id"]
+    h.pr.check_runs.append({**proj3, "id": 161269695978, "app": {"id": app_id}})
+    h.store.generation = 3
+    h.store.lease_epoch = 3
+    h.store.owner_run_id = owner3.run_id
+    h.store.owner_run_attempt = 1
+    h.store.owner_head_sha = HELD
+    h.store.owner_workflow_sha = owner3.workflow_sha
+    h.store.reservation_id = owner3.reservation_id
+    h.store.owner_comment_id = owner_row["id"]
+    h.store.owner_record_sha256 = canonical_sha256(record_to_dict(owner3))
+    h.store.state = "RECONCILING"
+    h.store.token_cleared = True
+    h.store.calls.clear()
+
+    # Negative check (RS-6DA4CA): tampering only with gen 1's older check run keeps gen 4 blocked.
+    gen1_check = next(c for c in h.pr.check_runs if c["head_sha"] == "a" * 40)
+    orig_gen1_summary = gen1_check["output"]["summary"]
+    gen1_check["output"]["summary"] = "Fail-closed review hold: `tampered`."
+    _assert_blocked(h, head=NEW)
+    gen1_check["output"]["summary"] = orig_gen1_summary
+
+    rc, result, prepared, calls = _run(h, NEW)
+    assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+    assert h.store.generation == 4
+
+
+def test_rescan_preplan_hold_recovers_on_next_head(hosted):
+    """RS-C2DBF7: an explicit rescan that persists a pre-plan hold is recoverable on a later head."""
+    from review_sensei.errors import ReviewInputError
+
+    h = hosted
+    _held(h, ("v6_pre_plan_failed_closed", "pre_plan_execution_failed"))
+    rc_r, res_r, prep_r, calls_r = _run_rescan(
+        h,
+        NEW,
+        comment_id=910055,
+        failure_exc=ReviewInputError("rescan pre-plan failure"),
+    )
+    assert (rc_r, res_r["status"], res_r["diagnostic"], prep_r, calls_r) == (
+        1,
+        "hold",
+        "v6_pre_plan_failed_closed",
+        1,
+        0,
+    ), res_r
+    assert h.store.generation == 2
+    holds = [rec for _, rec in _records(h, DurableHoldRecord)]
+    assert len(holds) == 2
+    assert ":rescan:910055" in holds[1].operation_id
+    h.store.calls.clear()
+
+    rc3, res3, prep3, calls3 = _run(h, LATER)
+    assert (rc3, res3["status"], prep3, calls3) == (0, "completed", 1, 1), res3
+    assert h.store.generation == 3
+    assert any(r["commit_id"] == LATER for r in h.pr.reviews)
+
+
+def test_completed_rescan_before_newer_preplan_hold_recovers(hosted):
+    """RS-8E80D9: A (hold) -> B (published rescan) -> C (new pre-plan hold) -> D (new head)."""
+    h = hosted
+    head_d = "8" * 40
+    _held(h, ("v6_pre_plan_failed_closed", "pre_plan_execution_failed"))
+
+    # B: explicit rescan publishes cleanly on NEW.
+    rc_b, res_b, prep_b, calls_b = _run_rescan(h, NEW, comment_id=910066)
+    assert (rc_b, res_b["status"], prep_b, calls_b) == (0, "completed", 1, 1), res_b
+    assert h.store.generation == 2
+
+    # C: automatic pull_request hits a new pre-plan hold on LATER.
+    rc_c, res_c, prep_c, calls_c = _run(
+        h, LATER, failure=("v6_pre_plan_failed_closed", "pre_plan_execution_failed")
+    )
+    assert (rc_c, res_c["status"], res_c["diagnostic"], prep_c, calls_c) == (
+        1,
+        "hold",
+        "v6_pre_plan_failed_closed",
+        1,
+        0,
+    ), res_c
+    assert h.store.generation == 3
+    h.store.calls.clear()
+
+    # D: new head recovers cleanly verifying B's published rescan.
+    rc_d, res_d, prep_d, calls_d = _run(h, head_d)
+    assert (rc_d, res_d["status"], prep_d, calls_d) == (0, "completed", 1, 1), res_d
+    assert h.store.generation == 4
+    assert any(r["commit_id"] == head_d for r in h.pr.reviews)
+
+
+@pytest.mark.parametrize("trigger", ["pull_request", "full_rescan"])
+def test_qa_sensei_110_three_gen_check_only_preplan_hold_recovery(hosted, trigger):
+    h = hosted
+    gen, _, _, _ = _seed_qa_sensei_110_topology(h)
+    assert gen == 3
+    if trigger == "pull_request":
+        rc, result, prepared, calls = _run(h, NEW)
+    else:
+        rc, result, prepared, calls = _run_rescan(h, NEW, comment_id=910020)
+    assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+    assert h.store.generation == 4
+    assert any(r["commit_id"] == NEW for r in h.pr.reviews)
+
+
+@pytest.mark.parametrize(
+    "reason_code,allowed",
+    [
+        ("v6_runner_failed_closed", True),
+        ("v6_diff_inventory_incomplete", False),
+        ("v6_service_setup_rejected", False),
+        ("v6_pre_plan_failed_closed", False),
+    ],
+)
+def test_check_only_preplan_hold_only_accepts_legacy_runner_failed_closed(
+    hosted, reason_code, allowed
+):
+    h = hosted
+    _seed_qa_sensei_110_topology(
+        h,
+        check_only_summary=f"Fail-closed review hold: `{reason_code}`. Missing evidence: none.",
+    )
+    if allowed:
+        rc, result, prepared, calls = _run(h, NEW)
+        assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+    else:
+        _assert_blocked(h, head=NEW)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "same_head",
+        "same_head_rescan",
+        "bad_status",
+        "bad_conclusion",
+        "bad_title",
+        "bad_summary",
+        "wrong_app_id",
+        "wrong_receipt_effect",
+        "missing_receipt",
+        "malformed_marker",
+        "throttle_marker",
+        "unaccounted_prior_hold",
+        "duplicate_gen_hold",
+        "check_only_has_plan",
+        "check_only_has_dispatch",
+        "check_only_has_attempt",
+        "check_only_has_review",
+        "wrong_comment_order",
+        "extra_marker_after_gen3",
+        "bad_rescan_has_plan",
+        "bad_rescan_has_intent",
+        "bad_gen1_has_review",
+        "delivery_tamper",
+    ],
+)
+def test_check_only_preplan_hold_negative_cases(hosted, case):
+    h = hosted
+    kwargs = {}
+    if case == "bad_status":
+        kwargs["check_only_status"] = "in_progress"
+        kwargs["check_only_conclusion"] = None
+    elif case == "bad_conclusion":
+        kwargs["check_only_conclusion"] = "success"
+    elif case == "bad_title":
+        kwargs["check_only_title"] = "Review held"
+    elif case == "bad_summary":
+        kwargs["check_only_summary"] = (
+            "Fail-closed review hold: `unlisted_reason`. Missing evidence: none."
+        )
+    elif case == "wrong_app_id":
+        kwargs["check_only_app_id"] = 999999
+    elif case == "wrong_receipt_effect":
+        kwargs["check_only_receipt_effect_id"] = 999888777
+    elif case == "missing_receipt":
+        kwargs["include_gen3_receipt"] = False
+    elif case == "malformed_marker":
+        kwargs["malformed_marker"] = True
+    elif case == "throttle_marker":
+        kwargs["throttle_marker"] = True
+    elif case == "unaccounted_prior_hold":
+        kwargs["gen1_missing_evidence"] = ("wrong_evidence",)
+    elif case == "duplicate_gen_hold":
+        kwargs["include_gen1_duplicate_hold"] = True
+    elif case == "check_only_has_plan":
+        kwargs["include_gen3_plan"] = True
+    elif case == "check_only_has_dispatch":
+        kwargs["include_gen3_dispatch"] = True
+    elif case == "check_only_has_attempt":
+        kwargs["include_gen3_attempt"] = True
+    elif case == "check_only_has_review":
+        kwargs["include_gen3_review"] = True
+    elif case == "wrong_comment_order":
+        kwargs["swap_gen3_intent_receipt"] = True
+    elif case == "extra_marker_after_gen3":
+        kwargs["extra_marker_after_gen3"] = True
+    elif case == "bad_rescan_has_plan":
+        kwargs["include_gen2_plan"] = True
+    elif case == "bad_rescan_has_intent":
+        kwargs["include_gen2_intent"] = True
+    elif case == "bad_gen1_has_review":
+        kwargs["include_gen1_review"] = True
+
+    gen, _, _, app_id = _seed_qa_sensei_110_topology(h, **kwargs)
+    if case == "same_head":
+        _assert_blocked(h, head=HELD)
+        return
+    if case == "same_head_rescan":
+        before = deepcopy((h.pr.check_runs, h.pr.reviews))
+        rc, result, prepared, calls = _run_rescan(h, HELD, comment_id=910099)
+        assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+        assert h.store.generation == gen
+        assert (h.pr.check_runs, h.pr.reviews) == before
+        return
+    if case == "check_only_has_plan":
+        from review_sensei_github.v6_credential_matrix import (
+            GitHubEventKind,
+            RepositoryVisibility,
+        )
+        from review_sensei_github.v6_pagination import PaginatedRecord
+        from review_sensei_github.v6_recovery_engine.inventory_hold_recovery import (
+            prove_check_only_preplan_hold,
+        )
+        from review_sensei_github.v6_recovery_engine.models import RecoveryRequest
+        from review_sensei_github.v6_recovery_ledger import WriterOwnershipProof
+        from review_sensei_github.v6_transport import DualCredentialGitHubClient
+
+        dual_client = DualCredentialGitHubClient(
+            workflow_token_transport=workflow._ScriptedTransport(h.pr.handle_wf),
+            broker_app_transport=workflow._ScriptedTransport(h.pr.handle_app),
+        )
+        entries = tuple(PaginatedRecord.from_payload(c["id"], c) for c in h.pr.comments)
+        engine = V6RecoveryEngine(dual_client)
+        collected = engine._collect_full_ledger(
+            entries,
+            expected_app_id=app_id,
+            expected_bot_login="reviewsensei[bot]",
+            expected_bot_user_id=None,
+        )
+        new_op = (
+            f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:{NEW[:12]}:pr_review_publish"
+        )
+        req = RecoveryRequest(
+            owner=workflow.OWNER,
+            repo=workflow.REPO,
+            repository_id=workflow.REPO_ID,
+            pull_request=workflow.PR_NUMBER,
+            operation_id=new_op,
+            ownership_proof=WriterOwnershipProof(
+                repository_id=workflow.REPO_ID,
+                pull_request=workflow.PR_NUMBER,
+                operation_id=new_op,
+                run_id=h.pr.run_id + 1,
+                run_attempt=1,
+                writer_epoch=gen + 1,
+                pr_head_sha=NEW,
+                verified_by_broker=False,
+            ),
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PRIVATE,
+            granted_scopes=(),
+            slot_key=h.store.slot_key,
+            fresh_pull_request_review=True,
+            expected_app_id=app_id,
+            expected_bot_login="reviewsensei[bot]",
+        )
+        assert (
+            prove_check_only_preplan_hold(
+                collected,
+                collected.owners[-1],
+                request=req,
+                owners=collected.owners,
+                comments=entries,
+                reviews=(),
+                review_comments=(),
+                client=dual_client,
+                now=h.now,
+                slot=h.coordinator.status(
+                    pull_request=workflow.PR_NUMBER, slot_key=h.store.slot_key
+                ),
+            )
+            is None
+        )
+        return
+    if case == "delivery_tamper":
+        original = V6RecoveryEngine.recover_and_publish
+
+        def tamper(engine, request, **kw):
+            h.pr.check_runs[-1]["output"]["summary"] = (
+                "Fail-closed review hold: `tampered`."
+            )
+            return original(engine, request, **kw)
+
+        with patch.object(V6RecoveryEngine, "recover_and_publish", new=tamper):
+            rc, result, prepared, calls = _run(h, NEW)
+        assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+        assert h.store.generation == gen + 1
+        assert not h.pr.reviews
+        return
+    _assert_blocked(h, head=NEW)

@@ -2895,6 +2895,7 @@ class _V6TakeoverBase:
             return items
 
         from .inventory_hold_recovery import (
+            prove_check_only_preplan_hold,
             prove_inventory_hold,
             refresh_drained_slot,
         )
@@ -2926,8 +2927,36 @@ class _V6TakeoverBase:
             and any(h.reason_code in PREPLAN_HOLD_REASONS for h in holds)
         ):
             inventory_slot = refresh_drained_slot(inventory_slot, read_drained_slot)
+        has_check_only_preplan_candidate = (
+            len(same_gen_owners) == 1
+            and not any(h.generation == effective_old_gen for h in holds)
+            and len(target_intents) == 1
+            and target_intents[0].effect_kind == "check_run"
+            and same_gen_owners[0].operation_id
+            == f"v6:{repository_id}:{pull_request}:{same_gen_owners[0].pr_head_sha[:12]}:pr_review_publish"
+            and not any(
+                p.operation_id == same_gen_owners[0].operation_id
+                for p in collected.batch_plans
+            )
+            and not any(
+                p.operation_id == same_gen_owners[0].operation_id
+                for p in collected.batch_plan_manifests
+            )
+        )
+        preplan_holds = [h for h in holds if h.reason_code in PREPLAN_HOLD_REASONS]
+        newest_preplan_hold = (
+            max(preplan_holds, key=lambda h: h.generation) if preplan_holds else None
+        )
+        proved_newest_preplan = False
+        earlier_preplan_holds: list[DurableHoldRecord] = []
         for hold in holds:
             if hold.reason_code in PREPLAN_HOLD_REASONS:
+                if newest_preplan_hold is not None and (
+                    hold.generation < newest_preplan_hold.generation
+                    or has_check_only_preplan_candidate
+                ):
+                    earlier_preplan_holds.append(hold)
+                    continue
                 witness = None
                 if (
                     inventory_slot is not None
@@ -2963,11 +2992,13 @@ class _V6TakeoverBase:
                     )
                 if witness is None:
                     unresolved_holds.append(hold)
-                elif hold.generation == effective_old_gen:
-                    recovered_inventory_hold = witness
-                    prior_analysis_hold_cid = collected.comment_ids_by_record_id[
-                        hold.record_id
-                    ]
+                else:
+                    proved_newest_preplan = True
+                    if hold.generation == effective_old_gen:
+                        recovered_inventory_hold = witness
+                        prior_analysis_hold_cid = collected.comment_ids_by_record_id[
+                            hold.record_id
+                        ]
                 continue
             if hold.resolved_by_record_id is not None:
                 continue
@@ -3315,6 +3346,60 @@ class _V6TakeoverBase:
                     if not matched_check_ids and not contradictory_check:
                         check_runs_by_head[check_intent.pr_head_sha] = check_runs
                         missing_inventory_hold = False
+        if (
+            missing_inventory_hold
+            and not unresolved_holds
+            and not pending_dispatches
+            and not pending_deferred_intents
+            and inventory_slot is not None
+            and token_cleared is True
+            and scan_check_runs
+            and scan_review_comments
+            and lineage_login
+            and old_generation == inventory_slot.generation
+            and old_lease_epoch == inventory_slot.lease_epoch
+            and current_head_sha is not None
+            and _SHA1_40_RE.fullmatch(current_head_sha) is not None
+            and len(same_gen_owners) == 1
+            and recovered_inventory_hold is None
+        ):
+            refreshed_slot = (
+                refresh_drained_slot(inventory_slot, read_drained_slot)
+                if read_drained_slot is not None
+                else inventory_slot
+            )
+            if refreshed_slot is not None:
+                inventory_slot = refreshed_slot
+                check_only_witness = prove_check_only_preplan_hold(
+                    collected,
+                    same_gen_owners[0],
+                    request=replace(
+                        req,
+                        slot_key=slot_key,
+                        ownership_proof=replace(
+                            dummy_proof, pr_head_sha=current_head_sha
+                        ),
+                        fresh_pull_request_review=fresh_pull_request_review,
+                        full_rescan=allow_same_head_rescan,
+                        review_remaining=allow_same_head_review_remaining,
+                    ),
+                    owners=validated_owners,
+                    comments=comment_res.records,
+                    reviews=review_res.records,
+                    review_comments=review_comments,
+                    client=self.client,
+                    now=self.now_fn(),
+                    slot=inventory_slot,
+                )
+                if check_only_witness is not None:
+                    recovered_inventory_hold = check_only_witness
+                    missing_inventory_hold = False
+        if (
+            earlier_preplan_holds
+            and recovered_inventory_hold is None
+            and not proved_newest_preplan
+        ):
+            unresolved_holds.extend(earlier_preplan_holds)
         if (
             missing_inventory_hold
             or unresolved_holds
