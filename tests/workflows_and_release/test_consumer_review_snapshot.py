@@ -327,10 +327,11 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
                     self.probe(verify=verify, inspect=not verify)
                 # The selected approval (83) gets a direct read and a first
                 # pass before the live checks. A new publication can leave
-                # all of them green, reaching the second pass and end probe.
+                # all of them green, reaching the second pass, the post-check
+                # approval re-read, and the end probe.
                 expected = 1
                 if review_id == 83:
-                    expected = 3 if event == "publication" else 2
+                    expected = 4 if event == "publication" else 2
                 self.assertEqual(reads, [review_path] * expected)
                 self.assertEqual(self.approval["state"], "APPROVED")
 
@@ -858,6 +859,41 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
                 self.assertEqual(seen, [1, 1])
                 self.assertEqual(len(self.checks["check_runs"]), 2)
                 self.assertEqual(self.approval["state"], "APPROVED")
+
+    def test_approval_dismissed_during_final_check_lookup_blocks_recovery(self):
+        self.provider_failure()
+        self.other_publications = [
+            dict(self.approval_effect, id=2400 + i, body="Normal discussion")
+            for i in range(4)
+        ]
+        for verify in (False, True):
+            seen = []
+            dismissed = []
+
+            def dismiss_during_final_check(path, **kwargs):
+                row = deepcopy(self.read(path, **kwargs))
+                if path == "pulls/7/reviews/2402":
+                    seen.append(path)
+                elif len(seen) == 2 and path.startswith(
+                    f"commits/{HEAD}/check-runs?app_id="
+                ):
+                    dismissed.append(self.approval["state"])
+                    self.approval["state"] = "DISMISSED"
+                return row
+
+            with (
+                self.subTest(verify=verify),
+                patch.dict(self.approval, {}),
+                patch.object(policy, "api", dismiss_during_final_check),
+            ):
+                with self.assertRaisesRegex(
+                    policy.Ineligible, "App publication changed"
+                ):
+                    self.probe(verify=verify, inspect=not verify)
+                self.assertEqual(dismissed, ["APPROVED"])
+                self.assertEqual(self.approval["state"], "DISMISSED")
+                self.assertEqual(self.checks["total_count"], 1)
+                self.assertEqual(len(self.checks["check_runs"]), 1)
 
     def test_final_check_lookup_cannot_substitute_a_different_success(self):
         self.provider_failure()

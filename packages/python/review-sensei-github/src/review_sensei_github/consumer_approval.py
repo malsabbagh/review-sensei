@@ -2178,6 +2178,10 @@ def probe(
         current_check(target, ctx, closing_read) == approval.check_id,
         "App check changed during the final review reads.",
     )
+    # Dismissal edits an existing review in place without adding a row.
+    # Re-read the selected approval after the check lookup and before
+    # confirming the end of history.
+    confirm_witness(approved)
     reads.confirm_end(ctx.repository, pr)
     method = "rerun-all-after-channel-update" if legacy else "rerun-failed-job"
     # Only the installed caller supplies the trusted request allowance after

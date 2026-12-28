@@ -838,7 +838,9 @@ holds before review.
   bracket the live checks and detect changes across that interval.
   After the reverse pass it re-reads the bounded unique App check listing
   and requires the same check ID, since its conclusion can change or a second
-  check can appear without a new review. It then checks that
+  check can appear without a new review. It then re-reads the selected
+  approval by ID to detect an in-place dismissal while the check request was
+  in flight, and checks that
   the first position beyond the observed review history is still empty.
   These bounded observations cannot lock GitHub against a later change.
   A full final page requires another read to confirm the end of history.

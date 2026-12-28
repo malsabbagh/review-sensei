@@ -214,6 +214,38 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
                 self.assertEqual(receipt["publication_writes"], 0)
                 self.assertEqual(receipt["rescan_run"], 41)
 
+    def test_ambiguous_checks_and_tied_verdicts_are_rejected_by_inspect_and_retry(self):
+        self.provider_failure()
+        check = self.checks["check_runs"][0]
+        with self.subTest(case="two_passing_checks"):
+            with patch.dict(
+                self.checks, total_count=2, check_runs=[check, dict(check, id=72)]
+            ):
+                for verify in (False, True):
+                    with self.assertRaisesRegex(
+                        policy.Ineligible, "Missing or ambiguous App check"
+                    ):
+                        self.probe(verify=verify, inspect=not verify)
+        for state, tied_id in (
+            ("DISMISSED", self.approval["id"] - 1),
+            ("DISMISSED", self.approval["id"] + 1),
+            ("CHANGES_REQUESTED", self.approval["id"] - 1),
+            ("CHANGES_REQUESTED", self.approval["id"] + 1),
+        ):
+            tied = dict(
+                self.approval,
+                id=tied_id,
+                state=state,
+                submitted_at=self.approval["submitted_at"],
+            )
+            with (
+                self.subTest(case="tied_verdict", state=state, tied_id=tied_id),
+                patch.object(self, "other_publications", [tied]),
+            ):
+                for verify in (False, True):
+                    with self.assertRaises(policy.Ineligible):
+                        self.probe(verify=verify, inspect=not verify)
+
     def test_provider_failure_never_falls_back_to_inference_on_incomplete_proof(self):
         self.provider_failure()
         for record, changes in (
