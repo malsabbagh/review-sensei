@@ -655,3 +655,531 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
             ),
             original,
         )
+
+    def _build_legacy_unprocessed_result(
+        self,
+        comments: tuple[decision_engine.ReviewComment, ...],
+        *,
+        reasons_by_idx: dict[int, str],
+        head_sha: str = HEAD,
+        primary_complete: bool = True,
+        with_origin_provenance: bool = True,
+    ) -> ReviewResult:
+        from collections import Counter
+
+        from review_sensei.human_assessment import finding_instance_fingerprint
+
+        unproc_indices = tuple(sorted(reasons_by_idx))
+        raw_dp = deferred_fixture._make_sample_dp(
+            comments,
+            calls=1,
+            input_bytes=12_000,
+            output_bytes=128,
+            output_reserved=512,
+            unprocessed_indices=unproc_indices,
+        )
+        raw_dp["unprocessed_reasons"] = dict(Counter(reasons_by_idx.values()))
+        raw_dp["schema_version"] = "1.1"
+        dp = with_legacy_completeness(
+            raw_dp,
+            head_sha=head_sha,
+            primary_complete=primary_complete,
+            claims=tuple(finding_instance_fingerprint(c) for c in comments),
+        )
+        origin_prov = (
+            deferred_fixture._make_origin_provenance(
+                comments,
+                deadline_ms=1_030_000,
+                unprocessed_reasons={
+                    idx: (False, reason) for idx, reason in reasons_by_idx.items()
+                },
+            )
+            if with_origin_provenance
+            else None
+        )
+        return ReviewResult(
+            "Primary review finished.",
+            comments,
+            "cloud-ollama",
+            model="test-model",
+            review_status="partial",
+            decision_pass=dp,
+            decision_origin_provenance=origin_prov,
+        )
+
+    def test_scope_reconstructs_multi_reason_unprocessed_counts_from_origin_provenance(
+        self,
+    ):
+        from review_sensei.human_assessment import finding_instance_fingerprint
+
+        comments = (
+            decision_engine.ReviewComment(
+                path="src/a.py", line=1, side="RIGHT", body="Assessed A", blocking=True
+            ),
+            decision_engine.ReviewComment(
+                path="src/a.py", line=2, side="RIGHT", body="Budget A1", blocking=True
+            ),
+            decision_engine.ReviewComment(
+                path="src/a.py", line=3, side="RIGHT", body="Budget A2", blocking=True
+            ),
+            decision_engine.ReviewComment(
+                path="src/a.py", line=4, side="RIGHT", body="Timeout A3", blocking=True
+            ),
+            decision_engine.ReviewComment(
+                path="src/b.py",
+                line=1,
+                side="RIGHT",
+                body="Out of batch",
+                blocking=True,
+            ),
+        )
+        result = self._build_legacy_unprocessed_result(
+            comments,
+            reasons_by_idx={
+                1: "budget_exhausted",
+                2: "budget_exhausted",
+                3: "transport_timeout",
+                4: "deadline_exceeded",
+            },
+        )
+        scoped = scope_v6_batch_result_to_paths(result, ("src/a.py",), batch_id="b0")
+        self.assertEqual(scoped.decision_pass["schema_version"], "1.2")
+        self.assertIs(scoped.decision_pass["primary_complete"], True)
+        self.assertEqual(
+            scoped.decision_pass["unprocessed_reasons"],
+            {"budget_exhausted": 2, "transport_timeout": 1},
+        )
+        self.assertEqual(
+            scoped.decision_pass["candidate_claims"],
+            [finding_instance_fingerprint(c) for c in comments[:4]],
+        )
+        self.assertEqual(
+            canonical_decision_receipt(scoped.decision_pass), scoped.decision_pass
+        )
+        self.assertEqual(
+            scoped.decision_origin_provenance["candidates"]["c0001"]["reason"],
+            "budget_exhausted",
+        )
+        self.assertEqual(
+            scoped.decision_origin_provenance["candidates"]["c0003"]["reason"],
+            "transport_timeout",
+        )
+
+        # Missing or invalid provenance fails closed to schema 1.0 without fabricating reasons.
+        bad_provenances: list[tuple[str, dict[str, object] | None]] = [
+            ("none", None),
+            (
+                "wrong_schema",
+                {**result.decision_origin_provenance, "schema_version": "2.0"},
+            ),
+            (
+                "missing_kept_candidate",
+                {
+                    **result.decision_origin_provenance,
+                    "candidates": {
+                        k: v
+                        for k, v in result.decision_origin_provenance[
+                            "candidates"
+                        ].items()
+                        if k != "c0001"
+                    },
+                },
+            ),
+            (
+                "invalid_reason_string",
+                {
+                    **result.decision_origin_provenance,
+                    "candidates": {
+                        **result.decision_origin_provenance["candidates"],
+                        "c0001": {"dispatched": False, "reason": "not_a_reason"},
+                    },
+                },
+            ),
+            (
+                "inconsistent_reason_count_vs_receipt",
+                {
+                    **result.decision_origin_provenance,
+                    "candidates": {
+                        **result.decision_origin_provenance["candidates"],
+                        "c0001": {"dispatched": False, "reason": "transport_timeout"},
+                        "c0002": {"dispatched": False, "reason": "transport_timeout"},
+                    },
+                },
+            ),
+        ]
+        for label, bad_prov in bad_provenances:
+            with self.subTest(label=label):
+                downgraded = scope_v6_batch_result_to_paths(
+                    replace(result, decision_origin_provenance=bad_prov),
+                    ("src/a.py",),
+                    batch_id="b0",
+                )
+                self.assertEqual(downgraded.decision_pass["schema_version"], "1.0")
+                self.assertNotIn("unprocessed_reasons", downgraded.decision_pass)
+                self.assertNotIn("primary_complete", downgraded.decision_pass)
+                self.assertEqual(
+                    canonical_decision_receipt(downgraded.decision_pass),
+                    downgraded.decision_pass,
+                )
+
+    def test_scope_single_reason_respects_origin_provenance_consistency(self):
+        comments = (
+            decision_engine.ReviewComment(
+                path="src/a.py", line=1, side="RIGHT", body="Kept A", blocking=True
+            ),
+            decision_engine.ReviewComment(
+                path="src/b.py", line=1, side="RIGHT", body="Dropped B", blocking=True
+            ),
+        )
+        base = self._build_legacy_unprocessed_result(
+            comments,
+            reasons_by_idx={0: "budget_exhausted", 1: "budget_exhausted"},
+        )
+
+        # Consistent provenance preserves 1.2 + primary_complete + exact count.
+        consistent = scope_v6_batch_result_to_paths(base, ("src/a.py",))
+        self.assertEqual(consistent.decision_pass["schema_version"], "1.2")
+        self.assertIs(consistent.decision_pass["primary_complete"], True)
+        self.assertEqual(
+            consistent.decision_pass["unprocessed_reasons"], {"budget_exhausted": 1}
+        )
+
+        # Absent provenance still narrows a valid single-key reason safely.
+        absent = scope_v6_batch_result_to_paths(
+            replace(base, decision_origin_provenance=None), ("src/a.py",)
+        )
+        self.assertEqual(absent.decision_pass["schema_version"], "1.2")
+        self.assertIs(absent.decision_pass["primary_complete"], True)
+        self.assertEqual(
+            absent.decision_pass["unprocessed_reasons"], {"budget_exhausted": 1}
+        )
+
+        # Present but conflicting or invalid provenance must downgrade to 1.0.
+        for label, bad_entry in (
+            ("conflicting", {"dispatched": False, "reason": "transport_timeout"}),
+            ("invalid", {"dispatched": False, "reason": "bogus"}),
+        ):
+            with self.subTest(label=label):
+                prov = {
+                    **base.decision_origin_provenance,
+                    "candidates": {
+                        **base.decision_origin_provenance["candidates"],
+                        "c0000": bad_entry,
+                    },
+                }
+                downgraded = scope_v6_batch_result_to_paths(
+                    replace(base, decision_origin_provenance=prov), ("src/a.py",)
+                )
+                self.assertEqual(downgraded.decision_pass["schema_version"], "1.0")
+                self.assertNotIn("unprocessed_reasons", downgraded.decision_pass)
+                self.assertNotIn("primary_complete", downgraded.decision_pass)
+
+        # Absent provenance with raw count smaller than kept unprocessed rows must not fabricate.
+        comments_3 = (
+            *comments,
+            decision_engine.ReviewComment(
+                path="src/c.py", line=1, side="RIGHT", body="Dropped C", blocking=True
+            ),
+        )
+        raw_3 = deferred_fixture._make_sample_dp(comments_3, unprocessed_indices=(0, 1))
+        raw_3["schema_version"] = "1.1"
+        raw_3["unprocessed_reasons"] = {"budget_exhausted": 1}
+        undersized_3 = replace(
+            base,
+            comments=comments_3,
+            decision_pass=None,
+            decision_origin_provenance=None,
+        )
+        object.__setattr__(undersized_3, "decision_pass", raw_3)
+        scoped_undersized = scope_v6_batch_result_to_paths(
+            undersized_3, ("src/a.py", "src/b.py")
+        )
+        self.assertEqual(scoped_undersized.decision_pass["schema_version"], "1.0")
+        self.assertNotIn("unprocessed_reasons", scoped_undersized.decision_pass)
+
+    def test_merge_does_not_fabricate_reasons_for_batch_without_unprocessed_reasons(
+        self,
+    ):
+        b0_comment = decision_engine.ReviewComment(
+            path="src/a.py", line=1, side="RIGHT", body="Batch 0 unproc", blocking=True
+        )
+        b1_comment = decision_engine.ReviewComment(
+            path="src/b.py", line=1, side="RIGHT", body="Batch 1 unproc", blocking=True
+        )
+        b0_dp = deferred_fixture._make_sample_dp(
+            (b0_comment,), unprocessed_indices=(0,)
+        )
+        b0_dp.pop("unprocessed_reasons", None)
+        b0_dp["schema_version"] = "1.0"
+        b0 = ReviewResult(
+            "Batch 0",
+            (b0_comment,),
+            "cloud-ollama",
+            model="test-model",
+            review_status="partial",
+            decision_pass=b0_dp,
+        )
+
+        b1_dp = deferred_fixture._make_sample_dp(
+            (b1_comment,),
+            unprocessed_indices=(0,),
+            unprocessed_reason="budget_exhausted",
+        )
+        b1 = ReviewResult(
+            "Batch 1",
+            (b1_comment,),
+            "cloud-ollama",
+            model="test-model",
+            review_status="partial",
+            decision_pass=b1_dp,
+        )
+
+        merged = _merge_decision_passes(
+            (b0, b1),
+            kept_candidates=(b0_dp["candidates"][0], b1_dp["candidates"][0]),
+            merged_comments=(b0_comment, b1_comment),
+            merged_summary="Merged.",
+        )
+        self.assertEqual(merged["schema_version"], "1.0")
+        self.assertNotIn("unprocessed_reasons", merged)
+        self.assertNotIn("primary_complete", merged)
+        self.assertEqual(canonical_decision_receipt(merged), merged)
+
+        # When every batch with unprocessed rows carries valid matching counts, aggregate to 1.1.
+        b0_valid_dp = deferred_fixture._make_sample_dp(
+            (b0_comment,),
+            unprocessed_indices=(0,),
+            unprocessed_reason="transport_timeout",
+        )
+        b0_valid = replace(b0, decision_pass=b0_valid_dp)
+        merged_valid = _merge_decision_passes(
+            (b0_valid, b1),
+            kept_candidates=(b0_valid_dp["candidates"][0], b1_dp["candidates"][0]),
+            merged_comments=(b0_comment, b1_comment),
+            merged_summary="Merged.",
+        )
+        self.assertEqual(merged_valid["schema_version"], "1.1")
+        self.assertEqual(
+            merged_valid["unprocessed_reasons"],
+            {"transport_timeout": 1, "budget_exhausted": 1},
+        )
+        self.assertEqual(canonical_decision_receipt(merged_valid), merged_valid)
+
+        # Mismatched count in one batch also prevents fabricating/emitting aggregate reasons.
+        b0_bad_dp = dict(b0_valid_dp)
+        b0_bad_dp["unprocessed_reasons"] = {"transport_timeout": 2}
+        b0_bad = replace(b0, decision_pass=None)
+        object.__setattr__(b0_bad, "decision_pass", b0_bad_dp)
+        merged_mismatch = _merge_decision_passes(
+            (b0_bad, b1),
+            kept_candidates=(b0_bad_dp["candidates"][0], b1_dp["candidates"][0]),
+            merged_comments=(b0_comment, b1_comment),
+            merged_summary="Merged.",
+        )
+        self.assertEqual(merged_mismatch["schema_version"], "1.0")
+        self.assertNotIn("unprocessed_reasons", merged_mismatch)
+
+    def test_multi_batch_200_plus_67_drop_retains_resumable_primary_complete_receipt(
+        self,
+    ):
+        from review_sensei_github.v6_fresh_analysis import V6PlannedBatch
+        from review_sensei_github.v6_recovery_ledger import (
+            BatchOutputRecord,
+            BatchPlanRecord,
+            CompletionReceiptRecord,
+            UnresolvedResultRecord,
+            canonical_sha256,
+            record_to_dict,
+        )
+        from review_sensei_github.v6_remaining_review import (
+            _receipted_result_has_resumable_decision_incomplete,
+            inspect_retained_batch_coverage,
+        )
+
+        # Model manager-sensei#161: 2-batch 200 + 67 hunk plan where batch-000 drops an
+        # out-of-batch finding while originally carrying >= 2 unprocessed reason keys.
+        hunks_b0 = tuple(f"h{i:03d}" for i in range(200))
+        hunks_b1 = tuple(f"h{i:03d}" for i in range(200, 267))
+        batch_0 = V6PlannedBatch(
+            batch_id="batch-000",
+            diff_text="diff --git a/src/a.py b/src/a.py\n",
+            diff_sha256="1" * 64,
+            prompt_bytes=1000,
+            paths=("src/a.py",),
+            primary_hunk_ids=hunks_b0,
+            parent_hunk_ids=(),
+        )
+        batch_1 = V6PlannedBatch(
+            batch_id="batch-001",
+            diff_text="diff --git a/src/b.py b/src/b.py\n",
+            diff_sha256="2" * 64,
+            prompt_bytes=500,
+            paths=("src/b.py",),
+            primary_hunk_ids=hunks_b1,
+            parent_hunk_ids=(),
+        )
+
+        b0_comments = (
+            decision_engine.ReviewComment(
+                path="src/a.py",
+                line=10,
+                side="RIGHT",
+                body="Batch 0 timeout finding",
+                blocking=True,
+            ),
+            decision_engine.ReviewComment(
+                path="src/a.py",
+                line=20,
+                side="RIGHT",
+                body="Batch 0 budget finding",
+                blocking=True,
+            ),
+            decision_engine.ReviewComment(
+                path="src/b.py",
+                line=5,
+                side="RIGHT",
+                body="Out-of-batch finding on src/b.py",
+                blocking=True,
+            ),
+        )
+        b1_comments = (
+            decision_engine.ReviewComment(
+                path="src/b.py",
+                line=30,
+                side="RIGHT",
+                body="Batch 1 budget finding",
+                blocking=True,
+            ),
+        )
+
+        raw_b0 = self._build_legacy_unprocessed_result(
+            b0_comments,
+            reasons_by_idx={
+                0: "transport_timeout",
+                1: "budget_exhausted",
+                2: "deadline_exceeded",
+            },
+        )
+        raw_b1 = self._build_legacy_unprocessed_result(
+            b1_comments,
+            reasons_by_idx={0: "budget_exhausted"},
+        )
+
+        scoped_b0 = scope_v6_batch_result_to_paths(
+            raw_b0, batch_0.paths, batch_id=batch_0.batch_id
+        )
+        scoped_b1 = scope_v6_batch_result_to_paths(
+            raw_b1, batch_1.paths, batch_id=batch_1.batch_id
+        )
+
+        self.assertEqual(scoped_b0.decision_pass["schema_version"], "1.2")
+        self.assertIs(scoped_b0.decision_pass["primary_complete"], True)
+        self.assertEqual(
+            scoped_b0.decision_pass["unprocessed_reasons"],
+            {"transport_timeout": 1, "budget_exhausted": 1},
+        )
+
+        merged = _merge_batch_results(
+            (scoped_b0, scoped_b1),
+            provider_name="cloud-ollama",
+            model_name="test-model",
+            has_unsupported=False,
+        )
+        self.assertEqual(merged.review_status, "partial")
+        self.assertEqual(merged.decision_pass["schema_version"], "1.2")
+        self.assertIs(merged.decision_pass["primary_complete"], True)
+        self.assertEqual(merged.decision_pass["status"], "incomplete")
+        self.assertEqual(
+            merged.decision_pass["unprocessed_reasons"],
+            {"transport_timeout": 1, "budget_exhausted": 2},
+        )
+        self.assertEqual(
+            canonical_decision_receipt(merged.decision_pass), merged.decision_pass
+        )
+
+        op_id = "v6:1:161:pull_request:1"
+        base_sha = "a" * 40
+        inv_sha = "c" * 64
+        policy_digest = merged.decision_pass["policy_digest"]
+        config_digest = "d" * 64
+        plan_rec = BatchPlanRecord(
+            record_id=f"batch-plan:{op_id}:{HEAD[:12]}:{'e' * 12}",
+            operation_id=op_id,
+            base_sha=base_sha,
+            merge_base_sha=base_sha,
+            pr_head_sha=HEAD,
+            inventory_sha256=inv_sha,
+            policy_digest=policy_digest,
+            configuration_digest=config_digest,
+            max_provider_calls=4,
+            batches=(batch_0.to_plan_dict(), batch_1.to_plan_dict()),
+            non_text_changes=(),
+        )
+        plan_sha = canonical_sha256(record_to_dict(plan_rec))
+        out_0 = BatchOutputRecord(
+            record_id=f"batch-output:{op_id}:{HEAD[:12]}:{'e' * 12}:batch-000:1",
+            operation_id=op_id,
+            batch_id="batch-000",
+            plan_sha256=plan_sha,
+            hunk_ids_reviewed=hunks_b0,
+            findings=tuple(c.to_dict() for c in scoped_b0.comments),
+            summary=scoped_b0.summary,
+            provider=scoped_b0.provider,
+            model=scoped_b0.model,
+            review_status=scoped_b0.review_status,
+            decision_pass=scoped_b0.decision_pass,
+        )
+        out_1 = BatchOutputRecord(
+            record_id=f"batch-output:{op_id}:{HEAD[:12]}:{'e' * 12}:batch-001:1",
+            operation_id=op_id,
+            batch_id="batch-001",
+            plan_sha256=plan_sha,
+            hunk_ids_reviewed=hunks_b1,
+            findings=tuple(c.to_dict() for c in scoped_b1.comments),
+            summary=scoped_b1.summary,
+            provider=scoped_b1.provider,
+            model=scoped_b1.model,
+            review_status=scoped_b1.review_status,
+            decision_pass=scoped_b1.decision_pass,
+        )
+        payload = (merged.to_dict(),)
+        payload_sha = canonical_sha256(payload)
+        unresolved = UnresolvedResultRecord(
+            record_id=f"result:{op_id}:1",
+            operation_id=op_id,
+            pr_head_sha=HEAD,
+            payload_sha256=payload_sha,
+            findings_payload=payload,
+            required_evidence_digests=(),
+        )
+        receipt = CompletionReceiptRecord(
+            record_id=f"receipt:{op_id}:1",
+            operation_id=op_id,
+            writer_epoch=1,
+            github_effect_id=161,
+            payload_sha256=payload_sha,
+            completed_at="2026-12-28T06:00:00Z",
+        )
+
+        self.assertTrue(
+            _receipted_result_has_resumable_decision_incomplete(
+                receipt,
+                unresolved_results=(unresolved,),
+                pr_head_sha=HEAD,
+            )
+        )
+        summary = inspect_retained_batch_coverage(
+            pr_head_sha=HEAD,
+            policy_digest=policy_digest,
+            configuration_digest=config_digest,
+            inventory_sha256=inv_sha,
+            primary_coverage_only=True,
+            batch_plans=(plan_rec,),
+            batch_outputs=(out_0, out_1),
+            completion_receipts=(receipt,),
+            unresolved_results=(unresolved,),
+        )
+        self.assertTrue(summary.has_retained_coverage)
+        self.assertFalse(summary.already_complete)
+        self.assertEqual(summary.completed_batch_ids, ("batch-000", "batch-001"))
+        self.assertEqual(summary.remaining_batch_ids, ())

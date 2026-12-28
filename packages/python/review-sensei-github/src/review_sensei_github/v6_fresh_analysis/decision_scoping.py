@@ -533,6 +533,44 @@ def _verify_merged_exception_receipt(
     return validated
 
 
+_ALLOWED_DECISION_REASONS = frozenset(reason.value for reason in DecisionReason)
+
+
+def _reconstruct_unprocessed_reasons_from_origin(
+    origin_provenance: Mapping[str, Any] | None,
+    *,
+    kept_indices: Sequence[int],
+    kept_candidates: Sequence[Mapping[str, object]],
+    unprocessed_kept: int,
+) -> dict[str, int] | None:
+    """Recompute exact unprocessed reason counts for kept rows from origin provenance."""
+
+    if (
+        not isinstance(origin_provenance, Mapping)
+        or origin_provenance.get("schema_version") != "1.0"
+    ):
+        return None
+    orig_cands = origin_provenance.get("candidates")
+    if not isinstance(orig_cands, Mapping):
+        return None
+    counts: Counter[str] = Counter()
+    for orig_idx, cand in zip(kept_indices, kept_candidates, strict=True):
+        if cand.get("status") != "unprocessed":
+            continue
+        entry = orig_cands.get(f"c{orig_idx:04d}")
+        if not isinstance(entry, Mapping):
+            return None
+        if "dispatched" in entry and type(entry["dispatched"]) is not bool:
+            return None
+        reason = entry.get("reason")
+        if not isinstance(reason, str) or reason not in _ALLOWED_DECISION_REASONS:
+            return None
+        counts[reason] += 1
+    if sum(counts.values()) != unprocessed_kept:
+        return None
+    return dict(counts)
+
+
 def _merge_decision_passes(
     batch_results: Sequence[ReviewResult],
     *,
@@ -620,12 +658,42 @@ def _merge_decision_passes(
         )
     )
     summed_reasons: dict[str, int] = {}
+    all_unprocessed_reasons_valid = True
     for dp in decision_passes:
+        raw_cands = dp.get("candidates")
+        dp_unprocessed = (
+            sum(
+                1
+                for cand in raw_cands
+                if isinstance(cand, Mapping) and cand.get("status") == "unprocessed"
+            )
+            if isinstance(raw_cands, list)
+            else 0
+        )
         raw_reasons = dp.get("unprocessed_reasons")
-        if isinstance(raw_reasons, Mapping):
+        if dp_unprocessed > 0:
+            if not isinstance(raw_reasons, Mapping):
+                all_unprocessed_reasons_valid = False
+                continue
+            dp_reasons_sum = 0
+            dp_reasons_valid = True
             for key, count in raw_reasons.items():
-                if isinstance(key, str) and type(count) is int and count > 0:
-                    summed_reasons[key] = summed_reasons.get(key, 0) + count
+                if (
+                    not isinstance(key, str)
+                    or key not in _ALLOWED_DECISION_REASONS
+                    or type(count) is not int
+                    or count <= 0
+                ):
+                    dp_reasons_valid = False
+                    break
+                dp_reasons_sum += count
+            if not dp_reasons_valid or dp_reasons_sum != dp_unprocessed:
+                all_unprocessed_reasons_valid = False
+                continue
+            for key, count in raw_reasons.items():
+                summed_reasons[key] = summed_reasons.get(key, 0) + count
+        elif isinstance(raw_reasons, Mapping) and raw_reasons:
+            all_unprocessed_reasons_valid = False
 
     merged_dp: dict[str, object] = {
         "schema_version": "1.0",
@@ -652,21 +720,18 @@ def _merge_decision_passes(
         ),
     }
     unprocessed_total = sum(1 for c in candidates if c.get("status") == "unprocessed")
-    if unprocessed_total > 0 and summed_reasons:
-        if (
-            sum(summed_reasons.values()) != unprocessed_total
-            and len(summed_reasons) == 1
-        ):
-            only_key = next(iter(summed_reasons))
-            summed_reasons[only_key] = unprocessed_total
-        if sum(summed_reasons.values()) == unprocessed_total:
-            diag_dp = {
-                **merged_dp,
-                "schema_version": "1.1",
-                "unprocessed_reasons": summed_reasons,
-            }
-            if len(decision_canonical(diag_dp).encode("utf-8")) <= MAX_RECEIPT_BYTES:
-                merged_dp = diag_dp
+    if (
+        all_unprocessed_reasons_valid
+        and unprocessed_total > 0
+        and sum(summed_reasons.values()) == unprocessed_total
+    ):
+        diag_dp = {
+            **merged_dp,
+            "schema_version": "1.1",
+            "unprocessed_reasons": summed_reasons,
+        }
+        if len(decision_canonical(diag_dp).encode("utf-8")) <= MAX_RECEIPT_BYTES:
+            merged_dp = diag_dp
     if any(dp.get("schema_version") == "2.0" for dp in decision_passes):
         if not all(
             dp.get("schema_version") == "2.0"
@@ -993,11 +1058,35 @@ def scope_v6_batch_result_to_paths(
                         sum(v for v in raw_reasons.values() if type(v) is int and v > 0)
                         != unprocessed_kept
                     ):
-                        if len(raw_reasons) == 1:
-                            only_key = next(iter(raw_reasons))
-                            dp_copy["unprocessed_reasons"] = {
-                                only_key: unprocessed_kept
-                            }
+                        reconstructed = _reconstruct_unprocessed_reasons_from_origin(
+                            result.decision_origin_provenance,
+                            kept_indices=kept_indices,
+                            kept_candidates=kept_dp_candidates,
+                            unprocessed_kept=unprocessed_kept,
+                        )
+                        if reconstructed is not None and all(
+                            type(raw_reasons.get(k)) is int and raw_reasons[k] >= count
+                            for k, count in reconstructed.items()
+                        ):
+                            dp_copy["unprocessed_reasons"] = reconstructed
+                            dp_copy["schema_version"] = "1.1"
+                        elif (
+                            len(raw_reasons) == 1
+                            and result.decision_origin_provenance is None
+                        ):
+                            only_key, only_count = next(iter(raw_reasons.items()))
+                            if (
+                                isinstance(only_key, str)
+                                and only_key in _ALLOWED_DECISION_REASONS
+                                and type(only_count) is int
+                                and only_count >= unprocessed_kept
+                            ):
+                                dp_copy["unprocessed_reasons"] = {
+                                    only_key: unprocessed_kept
+                                }
+                            else:
+                                dp_copy.pop("unprocessed_reasons", None)
+                                dp_copy["schema_version"] = "1.0"
                         else:
                             dp_copy.pop("unprocessed_reasons", None)
                             dp_copy["schema_version"] = "1.0"
