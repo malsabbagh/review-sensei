@@ -486,10 +486,14 @@ def _published_history(
             or i.operation_id == op
         ]
         reply_intents = [i for i in op_intents if i.operation_id == op]
+        op_receipts = [r for r in ledger.receipts if r.operation_id == op]
         extra_intents = [i for i in op_intents if i.operation_id != op]
         if len(reply_intents) > 1:
             return None
-        if reply_intents:
+        if not reply_intents:
+            if op_receipts:
+                return None
+        else:
             reply_intent = reply_intents[0]
             if (
                 reply_intent.generation != owner.generation
@@ -508,12 +512,10 @@ def _published_history(
                     return None
             elif inline_target_re.fullmatch(reply_intent.target_location or "") is None:
                 return None
-            op_receipts = [
-                r
-                for r in ledger.receipts
-                if r.operation_id == op and r.writer_epoch == owner.lease_epoch
-            ]
-            if len(op_receipts) != 1:
+            if (
+                len(op_receipts) != 1
+                or op_receipts[0].writer_epoch != owner.lease_epoch
+            ):
                 return None
             reply_receipt = op_receipts[0]
             if (

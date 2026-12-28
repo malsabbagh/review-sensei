@@ -1590,38 +1590,74 @@ class V6PilotRunner:
                 (f"effect_verification:{config.operation_id}",),
             )
 
+        expected_reply_kind = "inline_reply" if inline_command else "issue_reply"
+        expected_reply_target = (
+            f"/repos/{config.owner}/{config.repo}/pulls/"
+            f"{config.pull_request}/comments/{op.root_id}/replies"
+            if inline_command and op.root_id is not None
+            else issue_comments_path
+        )
+
+        def _intent_matches_current_command(intent_rec: WriteIntentRecord) -> bool:
+            return (
+                intent_rec.pr_head_sha == config.head_sha
+                and intent_rec.effect_kind == expected_reply_kind
+                and (not inline_command or op.root_id is not None)
+                and intent_rec.target_location == expected_reply_target
+            )
+
         reply_already_posted = False
         unreconciled_not_landed: (
             tuple[WriteIntentRecord, Mapping[str, Any], int | None, Any] | None
         ) = None
         if reply_summary.matched_receipts and not reply_summary.unreconciled_intents:
             matched_receipt = reply_summary.matched_receipts[0]
+            matched_entry = next(
+                (
+                    entry
+                    for entry in existing_reply_intents
+                    if entry[0].operation_id == matched_receipt.operation_id
+                    and entry[0].writer_epoch == matched_receipt.writer_epoch
+                    and entry[0].payload_sha256 == matched_receipt.payload_sha256
+                ),
+                None,
+            )
+            if matched_entry is None or not _intent_matches_current_command(
+                matched_entry[0]
+            ):
+                missing_key = (
+                    f"effect_verification:{matched_entry[0].operation_id}:{matched_entry[0].payload_sha256}"
+                    if matched_entry is not None
+                    else f"effect_verification:{config.operation_id}"
+                )
+                return _command_reply_hold("ambiguous_write_outcome", (missing_key,))
+            intent_rec, _comment_payload, intent_cid = matched_entry
+            receipt_cid = existing_comment_ids_by_record_id.get(
+                matched_receipt.record_id
+            )
+            if (
+                intent_rec.generation == grant.generation
+                and intent_cid is not None
+                and receipt_cid is not None
+            ):
+                command_resolutions.append(
+                    {
+                        "operation_id": intent_rec.operation_id,
+                        "intent_comment_id": intent_cid,
+                        "resolution": "receipt_present",
+                        "receipt_comment_id": receipt_cid,
+                    }
+                )
             reply_already_posted = True
-            for intent_rec, _comment_payload, intent_cid in existing_reply_intents:
-                if (
-                    intent_rec.operation_id == matched_receipt.operation_id
-                    and intent_rec.writer_epoch == matched_receipt.writer_epoch
-                    and intent_rec.payload_sha256 == matched_receipt.payload_sha256
-                ):
-                    receipt_cid = existing_comment_ids_by_record_id.get(
-                        matched_receipt.record_id
-                    )
-                    if (
-                        intent_rec.generation == grant.generation
-                        and intent_cid is not None
-                        and receipt_cid is not None
-                    ):
-                        command_resolutions.append(
-                            {
-                                "operation_id": intent_rec.operation_id,
-                                "intent_comment_id": intent_cid,
-                                "resolution": "receipt_present",
-                                "receipt_comment_id": receipt_cid,
-                            }
-                        )
-                    break
         elif reply_summary.unreconciled_intents:
             pending_intent = reply_summary.unreconciled_intents[0]
+            if not _intent_matches_current_command(pending_intent):
+                return _command_reply_hold(
+                    "ambiguous_write_outcome",
+                    (
+                        f"effect_verification:{pending_intent.operation_id}:{pending_intent.payload_sha256}",
+                    ),
+                )
             pending_payload, pending_cid = next(
                 (payload, cid)
                 for intent, payload, cid in existing_reply_intents
@@ -1648,7 +1684,7 @@ class V6PilotRunner:
                     prior_hint=None,
                     expected_payload_sha256=pending_intent.payload_sha256,
                     scanned_reviews=(),
-                    expected_head_sha=pending_intent.pr_head_sha,
+                    expected_head_sha=config.head_sha,
                     rescan_before_verify=True,
                     operation_id=pending_intent.operation_id,
                     effect_kind=pending_intent.effect_kind,
@@ -1715,17 +1751,88 @@ class V6PilotRunner:
                     initial_path=f"/repos/{config.owner}/{config.repo}/pulls/{config.pull_request}/comments?per_page=100",
                     config=config,
                 )
-            if any(
-                verify_app_authored_record(
-                    c,
-                    expected_app_id=expected_app_id,
-                    expected_bot_login=config.expected_bot_login,
-                    expected_bot_user_id=config.expected_bot_user_id,
-                )
-                and isinstance(c.get("body"), str)
-                and reply_marker in c["body"]
-                for c in reply_comments
+            trusted_bot_login = config.expected_bot_login
+            trusted_bot_user_id = config.expected_bot_user_id
+            if inline_command and (
+                trusted_bot_login is None or trusted_bot_user_id is None
             ):
+                # Recover the immutable bot actor from an authenticated App-authored
+                # ledger marker comment (e.g. an owner marker) when not explicitly configured.
+                for ledger_comment in issue_comments:
+                    body_text = ledger_comment.get("body")
+                    if (
+                        not isinstance(body_text, str)
+                        or "<!-- reviewsensei:v6:record " not in body_text
+                        or not verify_app_authored_record(
+                            ledger_comment,
+                            expected_app_id=expected_app_id,
+                            expected_bot_login=config.expected_bot_login,
+                            expected_bot_user_id=config.expected_bot_user_id,
+                        )
+                    ):
+                        continue
+                    actor = ledger_comment.get("user")
+                    if isinstance(actor, Mapping) and actor.get("type") == "Bot":
+                        raw_login = actor.get("login")
+                        raw_uid = actor.get("id")
+                        if (
+                            trusted_bot_login is None
+                            and isinstance(raw_login, str)
+                            and raw_login
+                        ):
+                            trusted_bot_login = raw_login
+                        if (
+                            trusted_bot_user_id is None
+                            and type(raw_uid) is int
+                            and raw_uid > 0
+                        ):
+                            trusted_bot_user_id = raw_uid
+                        if (
+                            trusted_bot_login is not None
+                            and trusted_bot_user_id is not None
+                        ):
+                            break
+
+            def _is_legacy_command_reply(comment: Mapping[str, Any]) -> bool:
+                body = comment.get("body")
+                if not isinstance(body, str) or reply_marker not in body:
+                    return False
+                if not inline_command:
+                    return verify_app_authored_record(
+                        comment,
+                        expected_app_id=expected_app_id,
+                        expected_bot_login=config.expected_bot_login,
+                        expected_bot_user_id=config.expected_bot_user_id,
+                    )
+                if op.root_id is None or comment.get("in_reply_to_id") != op.root_id:
+                    return False
+                if comment.get("performed_via_github_app") is not None:
+                    return verify_app_authored_record(
+                        comment,
+                        expected_app_id=expected_app_id,
+                        expected_bot_login=trusted_bot_login,
+                        expected_bot_user_id=trusted_bot_user_id,
+                    )
+                # GitHub's pulls/{pr}/comments REST endpoint can omit performed_via_github_app.
+                # Match the trusted bot actor; if authorship cannot be established for a
+                # plausible marker+parent match, fail closed rather than posting a duplicate.
+                if trusted_bot_login is not None or trusted_bot_user_id is not None:
+                    actor = comment.get("user")
+                    if not isinstance(actor, Mapping):
+                        return True
+                    if actor.get("type") == "User":
+                        return False
+                    return verify_app_authored_record(
+                        comment,
+                        expected_bot_login=trusted_bot_login,
+                        expected_bot_user_id=trusted_bot_user_id,
+                    )
+                actor = comment.get("user")
+                if isinstance(actor, Mapping) and actor.get("type") == "User":
+                    return False
+                return True
+
+            if any(_is_legacy_command_reply(c) for c in reply_comments):
                 return _command_reply_hold(
                     "ambiguous_write_outcome",
                     (f"effect_verification:{config.operation_id}",),

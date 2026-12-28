@@ -2013,3 +2013,60 @@ def test_preplan_hold_rejects_legacy_unreceipted_other_head_command_reply(hosted
     )
     _held(h, SETUP)
     _assert_blocked(h)
+
+
+@pytest.mark.parametrize("case", ["orphan_receipt", "extra_receipt_other_epoch"])
+def test_preplan_hold_rejects_orphan_or_extra_command_receipt(hosted, case):
+    h = hosted
+    assert _run(h, "a" * 40, blocking=True)[0] == 0
+    if case == "orphan_receipt":
+        gen = h.store.generation + 1
+        epoch = h.store.lease_epoch + 1
+        cmd_op = f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:command:830"
+        _append_owner_and_sync(h, op_id=cmd_op, head=HELD, gen=gen, epoch=epoch)
+        bot_user = dict(_records(h, OwnerMarkerRecord)[0][0]["user"])
+        state_rec = MaintainerStateRecord(
+            record_id=f"maintainer-state:{cmd_op}:{'c' * 12}",
+            operation_id=cmd_op,
+            pr_head_sha=HELD,
+            paused=False,
+            dispositions=(),
+            actor=bot_user["login"],
+            updated_at="2025-11-29T01:33:20Z",
+        )
+        h.pr.add_comment(format_v6_record_comment(state_rec))
+        h.pr.add_comment(
+            format_v6_record_comment(
+                CompletionReceiptRecord(
+                    record_id=f"receipt:{cmd_op}:{epoch}",
+                    operation_id=cmd_op,
+                    payload_sha256="d" * 64,
+                    github_effect_id=7830,
+                    writer_epoch=epoch,
+                    completed_at="2025-11-29T01:33:20Z",
+                )
+            )
+        )
+    else:
+        cmd_op, receipt_rec = _seed_command_reply(
+            h,
+            HELD,
+            command_id=831,
+            effect_kind="issue_reply",
+            effect_id=7831,
+        )
+        extra_epoch = receipt_rec.writer_epoch + 99
+        h.pr.add_comment(
+            format_v6_record_comment(
+                CompletionReceiptRecord(
+                    record_id=f"receipt:{cmd_op}:{extra_epoch}",
+                    operation_id=cmd_op,
+                    payload_sha256=receipt_rec.payload_sha256,
+                    github_effect_id=7832,
+                    writer_epoch=extra_epoch,
+                    completed_at="2025-11-29T01:33:21Z",
+                )
+            )
+        )
+    _held(h, SETUP)
+    _assert_blocked(h)
