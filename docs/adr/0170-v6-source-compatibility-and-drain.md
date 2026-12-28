@@ -1,10 +1,14 @@
 # ADR 0170 — Prove compatibility before automatic bare v6 promotion
 
-- Status: Proposed
+- Status: Superseded (2026-12-28)
 - Date: 2026-12-27
 - Reviewers: ReviewSensei maintainers and the Release Marshal.
 - Related issue: [#146](https://github.com/malsabbagh/review-sensei/issues/146) (rollout and writer-drain acceptance).
 - PR: pending
+
+## Superseded
+
+Superseded on 2026-12-28. Bare `v6` is operated as a rolling green-`main` source channel that always auto-promotes on exact green protected-`main` CI when `V6_SOURCE_AUTO_PROMOTION=true` (subject to full CI, installed `v6` entry smoke, candidate workflow/package-pair surface validation, forward-only history, and the signed old-object lease). `v6-stable` carries the vetted PyPI release gate.
 
 ## Context
 

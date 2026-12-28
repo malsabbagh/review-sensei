@@ -604,35 +604,17 @@ A failure or uncertain write never permits a retry with another source or a
 lease reset.
 
 This automatic lane is for forward source updates. An unchanged source is a
-no-op. Ordinary Release Marshal version bumps, including a matching update
-to the GitHub package's exact engine pin, do not hold bare `v6` once full CI
-is green. The gate compares parsed TOML values, permitting formatting-only
-differences without ignoring changes to other fields. The raw candidate files
-and installed entry points are still qualified.
+no-op. Once enabled, every exact green protected-`main` CI pass automatically
+advances bare `v6` — including workflow and manifest updates — as long as full
+CI, the installed `v6` entry smoke step, the candidate workflow/package surface
+check (valid matched Python package pair with exact engine pin), forward-only
+history, and the signed old-`v6` lease pass.
 
-Workflow bytes may differ when both jobs can prove either a prose-only header
-edit (setup and channel markers stay byte-identical) or an appended callable
-input declaration that is optional, empty by default, and unobservable by
-the unchanged execution. The source validator still checks the exact managed
-caller and approved input surface. The read-only job independently checks the
-parsed YAML; the signer repeats the lexical proof without loading a parser or
-running the candidate's workflows. The logs report a proof class per path or
-a structured hold tied to the exact source and CI attempt:
-
-- `workflow-contract-incompatible`: an existing callable contract was removed
-  or changed incompatibly. Qualify the old and new consumer contracts.
-- `workflow-compatibility-unproven`: the diff is outside the automatic proof
-  (such as executable, routing, permission or dependency changes). This is
-  **not** a claim that consumers will break or that a writer is still active.
-- `workflow-contract-analysis-unavailable`: the workflow data could not be
-  interpreted consistently. Correct the data or the checker before retrying.
-
-Other manifest changes, a missing or invalid signed old `v6`, rollbacks and
-workflow holds still use the manual owner procedure. Full CI and compatible
-entry points alone are not a substitute for cross-version qualification or
-writer drainage. An automatic behavioral cutover would need the separately
-authorized affected-cohort drain interface in [ADR 0170](adr/0170-v6-source-compatibility-and-drain.md).
-GitHub job completion alone is not a settled coordinator lease.
+A missing or invalid signed old `v6`, non-forward history, or rollbacks still
+use the manual owner procedure. `v6-stable` remains the separate vetted
+PyPI-published channel. Full CI and compatible entry points alone are not a
+substitute for cross-version qualification or writer drainage on `v6-stable`,
+and GitHub job completion alone is not a settled coordinator lease.
 
 Keep the flag unset until read-only admission has been observed on a green
 main push. Turn it off and let any active promotion finish before a manual

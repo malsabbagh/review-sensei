@@ -12,7 +12,6 @@ import time
 import tomllib
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
-from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -23,7 +22,6 @@ import qualify_v6_candidate
 import release_docs as docs
 import release_docs_bot as bot
 import sign_release as signer
-import v6_workflow_compatibility as compatibility
 from qualify_published_cli import (
     ENGINE,
     HOSTED,
@@ -44,19 +42,14 @@ TAG_REF = "refs/tags/v6"
 ACTIVATE = "V6_SOURCE_AUTO_PROMOTION"
 MAX_EVENT_BYTES = 2 * 1024 * 1024
 CORE_MANIFEST = "pyproject.toml"
-WORKFLOW_SURFACE = frozenset({compatibility.CALLER, compatibility.CALLABLE})
+CALLER = ".github/workflows/review-sensei-review.yml"
+CALLABLE = ".github/workflows/review-sensei-v6.yml"
+WORKFLOW_SURFACE = frozenset({CALLER, CALLABLE})
 SURFACE = WORKFLOW_SURFACE | {CORE_MANIFEST, HOSTED_MANIFEST}
 
 
 class Refused(ValueError):
     """Public fixed failure label, never raw remote metadata or secrets."""
-
-
-class WorkflowHold(Refused):
-    def __init__(self, status: str, paths: list[str]):
-        self.status = status
-        self.paths = paths
-        super().__init__(f"{status}; qualify the manual cutover")
 
 
 @dataclass(frozen=True)
@@ -154,109 +147,35 @@ def surface_files(source: str) -> dict[str, bytes]:
     return {path: gate.source_file(source, path) for path in sorted(SURFACE)}
 
 
-def manifest_without_release_fields(
-    files: dict[str, bytes],
-) -> dict[str, dict[str, Any]]:
-    """Mask only verified release fields; leave all other TOML data in place."""
+def validate_candidate_manifests(files: dict[str, bytes]) -> None:
+    """Require a valid matched Python package pair with an exact engine pin."""
     try:
         manifests = {
-            path: tomllib.loads(files[path].decode("utf-8"), parse_float=Decimal)
+            path: tomllib.loads(files[path].decode("utf-8"))
             for path in (CORE_MANIFEST, HOSTED_MANIFEST)
         }
         core = manifests[CORE_MANIFEST]["project"]
         hosted = manifests[HOSTED_MANIFEST]["project"]
         if (core["name"], hosted["name"]) != (ENGINE, HOSTED):
             raise ValueError("unexpected distribution name")
-        version = exact_version(core.pop("version"))
-        exact_version(hosted.pop("version"))
+        version = exact_version(core["version"])
+        exact_version(hosted["version"])
         dependencies = hosted["dependencies"]
         if not isinstance(dependencies, list) or any(
             not isinstance(dependency, str) for dependency in dependencies
         ):
             raise ValueError("invalid hosted dependencies")
         require_hosted_pin(dependencies, version)
-        # TOML cannot contain None: mask the exact pin without dropping its slot
-        # or overlooking a change to the remaining entries.
-        dependencies[dependencies.index(f"{ENGINE}=={version}")] = None
-        return manifests
     except (argparse.ArgumentTypeError, KeyError, TypeError, ValueError) as exc:
         raise Refused(
             "bare v6 candidate requires a valid matched Python package pair"
         ) from exc
 
 
-def same_manifest_values(prior: Any, current: Any) -> bool:
-    if type(prior) is not type(current):
-        return False
-    if isinstance(prior, dict):
-        return prior.keys() == current.keys() and all(
-            same_manifest_values(value, current[key]) for key, value in prior.items()
-        )
-    if isinstance(prior, list):
-        return len(prior) == len(current) and all(
-            same_manifest_values(old, new)
-            for old, new in zip(prior, current, strict=True)
-        )
-    if isinstance(prior, Decimal):
-        # Compare without floating-point rounding or NaN equality.
-        return prior.as_tuple() == current.as_tuple()
-    # TOML date/time values are not needed for the current manifests. Do not
-    # guess equivalence for unfamiliar scalar types in a changed manifest.
-    return (prior is None or isinstance(prior, (str, bool, int))) and prior == current
-
-
-def require_automatic_surface(
-    previous: str, candidate: str, *, diagnose: bool = False
-) -> tuple[dict[str, str], dict[str, str]]:
+def validate_candidate_surface(candidate: str) -> dict[str, str]:
     current = surface_files(candidate)
-    prior = surface_files(previous)
-    proofs = {}
-    unresolved = []
-    status = "workflow-compatibility-unproven"
-    for path in sorted(WORKFLOW_SURFACE):
-        proof = compatibility.prove(path, prior[path], current[path])
-        if diagnose and proof != "unchanged":
-            # Only the read-only admission job uses the pinned YAML
-            # parser. The signer independently requires the lexical proof.
-            from major_tag_surface import workflow_data, yaml
-
-            try:
-                old, new = (
-                    workflow_data(files[path].decode("utf-8"))
-                    for files in (prior, current)
-                )
-            except (ValueError, yaml.YAMLError):
-                proof = None
-                status = "workflow-contract-analysis-unavailable"
-            else:
-                if proof is not None and not compatibility.parsed_proof_matches(
-                    proof, old, new
-                ):
-                    proof = None
-                    status = "workflow-contract-analysis-unavailable"
-                elif (
-                    proof is None
-                    and path == compatibility.CALLABLE
-                    and compatibility.proven_incompatible(old, new)
-                ):
-                    status = "workflow-contract-incompatible"
-        if proof is None:
-            unresolved.append(path)
-        else:
-            proofs[path] = proof
-    if unresolved:
-        raise WorkflowHold(status, unresolved)
-
-    # The signer does not execute candidate workflows or load build packages.
-    prior_manifests = manifest_without_release_fields(prior)
-    current_manifests = manifest_without_release_fields(current)
-    if any(
-        prior[path] != current[path]
-        and not same_manifest_values(prior_manifests[path], current_manifests[path])
-        for path in prior_manifests
-    ):
-        raise Refused("non-version package manifest change; qualify the manual cutover")
-    return proofs, {path: sha256(raw).hexdigest() for path, raw in current.items()}
+    validate_candidate_manifests(current)
+    return {path: sha256(raw).hexdigest() for path, raw in current.items()}
 
 
 def verify_forward(previous: str, source: str) -> None:
@@ -284,9 +203,7 @@ def admit(selected: SourceRun, output: Path) -> dict[str, Any]:
     if previous == selected.source:
         return {**asdict(selected), "eligible": False, "status": "already-current"}
     verify_forward(previous, selected.source)
-    proofs, expected_hashes = require_automatic_surface(
-        previous, selected.source, diagnose=True
-    )
+    expected_hashes = validate_candidate_surface(selected.source)
     receipt = qualify_v6_candidate.qualify(selected.source, old, output)
     ci = receipt["installed_ci"]
     candidate_hashes = receipt["source_data_sha256"]
@@ -309,7 +226,6 @@ def admit(selected: SourceRun, output: Path) -> dict[str, Any]:
         **asdict(selected),
         "eligible": True,
         "status": "qualified",
-        "workflow_compatibility": proofs,
         "old_object": old,
         "old_source": previous,
     }
@@ -378,7 +294,7 @@ def promote(
     # The preflight job is useful for refusing bad events before key access,
     # but its outputs alone cannot authorize the current promotion.
     qualify_v6_candidate.installed_entry_smoke(run, selected.source)
-    proofs, _ = require_automatic_surface(previous, selected.source)
+    validate_candidate_surface(selected.source)
     protected_main(selected.source)
 
     app_id = environ.get("RELEASE_DOCS_APP_ID", "")
@@ -425,7 +341,6 @@ def promote(
         **asdict(selected),
         "status": "promoted",
         "tag_object": tag_object,
-        "workflow_compatibility": proofs,
     }
 
 
@@ -464,17 +379,6 @@ def main() -> int:
                 env,
                 signing_secrets=signing_secrets,
             )
-    except WorkflowHold as exc:
-        # Public, bounded diagnosis. A hold is still a failed admission and
-        # cannot yield a signer lease or authorize an automatic retry.
-        result = {
-            **asdict(selected),
-            "status": exc.status,
-            "workflow_paths": exc.paths,
-        }
-        print(json.dumps(result, sort_keys=True))
-        print(f"bare v6 promotion held: {exc}", file=sys.stderr)
-        return 1
     except (
         ValueError,
         OSError,
