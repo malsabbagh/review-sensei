@@ -675,7 +675,7 @@ class BootstrapContracts(unittest.TestCase):
     def test_current_operation_receipts_require_the_declared_inventory(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "results.json"
-            for name, count in (("operations", 62), ("operation_state", 130)):
+            for name, count in (("operations", 62), ("operation_state", 133)):
                 ids = operation_inventory(name)
                 self.assertEqual(len(ids), count)
                 if name == "operations":
@@ -726,6 +726,15 @@ class BootstrapContracts(unittest.TestCase):
                             "test_workspace_rebuild_needs_both_native_surfaces_and_a_stable_writer",
                         )
                     }
+                    expected.update(
+                        "tests.github.test_v6_installed_provider_matrix."
+                        "InstalledRestartCoverageAndLedgerReconciliationTests." + method
+                        for method in (
+                            "test_usage_keeps_the_unknown_first_transport_attempt",
+                            "test_usage_overflow_follows_publication_and_replays_without_new_spend",
+                            "test_usage_survives_replay_and_distinct_same_head_rescan",
+                        )
+                    )
                     self.assertFalse(expected.difference(ids))
                 valid = {
                     "version": "1",

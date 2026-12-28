@@ -4,6 +4,7 @@
 - Date: 2026-12-28
 - Reviewers: ReviewSensei maintainers
 - Related issue: [#927](https://github.com/malsabbagh/review-sensei/issues/927)
+- PR: [#928](https://github.com/malsabbagh/review-sensei/pull/928)
 
 ## Context
 
