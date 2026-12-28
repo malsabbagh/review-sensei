@@ -960,7 +960,8 @@ def test_token_clearance_is_required_even_with_valid_records(hosted):
 
 
 @pytest.mark.parametrize(
-    "change", ["receipt", "hold", "native", "calls", "owner", "witness"]
+    "change",
+    ["receipt", "hold", "native", "calls", "owner", "witness", "review_comment"],
 )
 def test_delivery_requires_unchanged_proof_even_after_coordinator_accepts(
     hosted, change
@@ -976,6 +977,22 @@ def test_delivery_requires_unchanged_proof_even_after_coordinator_accepts(
             request = replace(request, recovered_inventory_hold="a" * 64)
         elif change == "owner":
             h.pr.comments[1]["user"]["type"] = "User"
+        elif change == "review_comment":
+            bot_user = dict(_records(h, OwnerMarkerRecord)[0][0]["user"])
+            app_id = _records(h, OwnerMarkerRecord)[0][0]["performed_via_github_app"][
+                "id"
+            ]
+            h.pr.review_comments.append(
+                {
+                    "id": 999111,
+                    "in_reply_to_id": 501,
+                    "pull_request_review_id": 999110,
+                    "commit_id": HELD,
+                    "body": "Late unaccounted app review comment on held head.",
+                    "user": bot_user,
+                    "performed_via_github_app": {"id": app_id},
+                }
+            )
         elif change == "calls":
             h.pr.add_comment(
                 format_v6_record_comment(
@@ -1180,10 +1197,16 @@ def test_later_review_succeeds_after_recovery_and_post_recovery_interactions(hos
     assert h.store.state == "IDLE" and result["lease_released"]
 
 
-@pytest.mark.parametrize("same_effect_id", [True, False])
-def test_preplan_hold_recovers_after_same_head_command_check_write(
-    hosted, same_effect_id
-):
+@pytest.mark.parametrize(
+    "case",
+    [
+        "valid",
+        "different_effect_id",
+        "late_receipt_after_hold",
+        "late_receipt_after_next_owner",
+    ],
+)
+def test_preplan_hold_recovers_after_same_head_command_check_write(hosted, case):
     h = hosted
     assert _run(h, "a" * 40, blocking=True)[0] == 0
     gen = h.store.generation + 1
@@ -1231,13 +1254,32 @@ def test_preplan_hold_recovers_after_same_head_command_check_write(
         record_id=f"receipt:{check_op}:{epoch}",
         operation_id=check_op,
         payload_sha256=hold_digest,
-        github_effect_id=88002 if same_effect_id else 88001,
+        github_effect_id=88001 if case == "different_effect_id" else 88002,
         writer_epoch=epoch,
         completed_at="2025-11-29T01:33:20Z",
     )
-    cmd_chk_receipt_row = h.pr.add_comment(format_v6_record_comment(chk_receipt))
+    cmd_chk_receipt_row = None
+    if case not in {"late_receipt_after_hold", "late_receipt_after_next_owner"}:
+        cmd_chk_receipt_row = h.pr.add_comment(format_v6_record_comment(chk_receipt))
 
-    # Build the settled gen-3 pre-plan hold sharing the same NativeCheck identity
+    if case == "late_receipt_after_next_owner":
+        gen += 1
+        epoch += 1
+        cmd2_op = f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:command:402"
+        _append_owner_and_sync(h, op_id=cmd2_op, head=HELD, gen=gen, epoch=epoch)
+        cmd_chk_receipt_row = h.pr.add_comment(format_v6_record_comment(chk_receipt))
+        state2_rec = MaintainerStateRecord(
+            record_id=f"maintainer-state:{cmd2_op}:{'e' * 12}",
+            operation_id=cmd2_op,
+            pr_head_sha=HELD,
+            paused=False,
+            dispositions=(),
+            actor=bot_user["login"],
+            updated_at="2025-11-29T01:33:20Z",
+        )
+        h.pr.add_comment(format_v6_record_comment(state2_rec))
+
+    # Build the settled pre-plan hold sharing the same NativeCheck identity
     # and effect ID as gen 2's completed command check refresh.
     gen += 1
     epoch += 1
@@ -1255,7 +1297,9 @@ def test_preplan_hold_recovers_after_same_head_command_check_write(
         lease_epoch=epoch,
         held_at="2025-11-29T01:33:20Z",
     )
-    h.pr.add_comment(format_v6_record_comment(hold))
+    hold_row = h.pr.add_comment(format_v6_record_comment(hold))
+    if case == "late_receipt_after_hold":
+        cmd_chk_receipt_row = h.pr.add_comment(format_v6_record_comment(chk_receipt))
     _append_owner_and_sync(h, op_id=hold_op, head=HELD, gen=gen, epoch=epoch)
     expected_check = _hold_check_outcome(
         RecoveryHold(hold_op, SETUP[0], (SETUP[1],)),
@@ -1304,10 +1348,13 @@ def test_preplan_hold_recovers_after_same_head_command_check_write(
     h.store.token_cleared = True
     h.store.last_reason_code = SETUP[0]
     h.store.calls.clear()
+    assert cmd_chk_receipt_row is not None
     assert cmd_chk_intent_row["id"] < cmd_chk_receipt_row["id"] < hold_intent_row["id"]
     assert hold_intent_row["id"] < hold_receipt_row["id"]
+    if case == "late_receipt_after_hold":
+        assert cmd_chk_receipt_row["id"] > hold_row["id"]
 
-    if not same_effect_id:
+    if case != "valid":
         _assert_blocked(h)
         return
     rc, result, prepared, calls = _run(h, NEW)

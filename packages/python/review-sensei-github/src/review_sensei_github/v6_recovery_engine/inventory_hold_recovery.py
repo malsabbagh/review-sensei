@@ -70,6 +70,28 @@ class _VerifiedHistory:
     prior_interaction_check_receipt_effects: Mapping[tuple[int, str], int]
 
 
+def _interaction_upper_bound_cid(
+    ledger: _CollectedLedger,
+    *,
+    request: RecoveryRequest,
+    hold: DurableHoldRecord,
+    owner: OwnerMarkerRecord,
+) -> tuple[bool, int | None]:
+    """Return the ledger comment ID starting the generation immediately after ``owner``."""
+    next_gen = owner.generation + 1
+    if next_gen == hold.generation:
+        hold_cid = _comment_id(ledger, request, hold)
+        hold_owner_cid = ledger.owner_comment_ids_by_generation.get(hold.generation)
+        if hold_cid is None or hold_owner_cid is None or not hold_cid < hold_owner_cid:
+            return False, None
+        return True, hold_cid
+    if next_gen in ledger.owner_comment_ids_by_generation:
+        return True, ledger.owner_comment_ids_by_generation[next_gen]
+    if owner.generation < hold.generation:
+        return False, None
+    return True, None
+
+
 def _verify_interaction_check_write(
     ledger: _CollectedLedger,
     *,
@@ -78,6 +100,7 @@ def _verify_interaction_check_write(
     owner_cid: int,
     check_op: str,
     extra_intents: Sequence[WriteIntentRecord],
+    upper_bound_cid: int | None,
 ) -> tuple[bool, int | None]:
     """Verify at most one receipted ``check_run`` write on an interaction generation."""
     if not extra_intents:
@@ -117,6 +140,7 @@ def _verify_interaction_check_write(
         chk_intent_cid is None
         or chk_receipt_cid is None
         or not 0 < owner_cid < chk_intent_cid < chk_receipt_cid
+        or (upper_bound_cid is not None and not chk_receipt_cid < upper_bound_cid)
     ):
         return False, None
     return True, chk_receipt.github_effect_id
@@ -364,6 +388,11 @@ def _published_history(
         ):
             return None
         owner_cid = _comment_id(ledger, request, owner)
+        bound_ok, upper_bound_cid = _interaction_upper_bound_cid(
+            ledger, request=request, hold=hold, owner=owner
+        )
+        if not bound_ok:
+            return None
         states = [s for s in ledger.maintainer_states if s.operation_id == op]
         if len(states) != 1 or owner_cid is None or owner_cid <= 0:
             return None
@@ -374,6 +403,7 @@ def _published_history(
             or not state.record_id.startswith(f"maintainer-state:{op}:")
             or state_cid is None
             or not 0 < owner_cid < state_cid
+            or (upper_bound_cid is not None and not state_cid < upper_bound_cid)
         ):
             return None
         check_op = f"{prefix}{owner.pr_head_sha}:check"
@@ -391,6 +421,7 @@ def _published_history(
             owner_cid=owner_cid,
             check_op=check_op,
             extra_intents=op_intents,
+            upper_bound_cid=upper_bound_cid,
         )
         if not chk_ok:
             return None
@@ -480,6 +511,11 @@ def _published_history(
             or receipt.github_effect_id <= 0
         ):
             return None
+        bound_ok, upper_bound_cid = _interaction_upper_bound_cid(
+            ledger, request=request, hold=hold, owner=owner
+        )
+        if not bound_ok:
+            return None
         owner_cid = _comment_id(ledger, request, owner)
         result_cid = _comment_id(ledger, request, root)
         intent_cid = _comment_id(ledger, request, primary_intent)
@@ -490,6 +526,7 @@ def _published_history(
             or intent_cid is None
             or receipt_cid is None
             or not 0 < owner_cid < result_cid < intent_cid < receipt_cid
+            or (upper_bound_cid is not None and not receipt_cid < upper_bound_cid)
         ):
             return None
         chk_ok, chk_effect_id = _verify_interaction_check_write(
@@ -499,6 +536,7 @@ def _published_history(
             owner_cid=owner_cid,
             check_op=check_op,
             extra_intents=extra_intents,
+            upper_bound_cid=upper_bound_cid,
         )
         if not chk_ok:
             return None
@@ -513,6 +551,7 @@ def _published_history(
                 or not state.record_id.startswith(f"maintainer-state:{op}:")
                 or state_cid is None
                 or not owner_cid < state_cid
+                or (upper_bound_cid is not None and not state_cid < upper_bound_cid)
             ):
                 return None
         if reply_kind == "inline_reply":

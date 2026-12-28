@@ -78,7 +78,6 @@ from .ledger_window import (
     _MISSING_MENTION_AFTER_CALLS,
 )
 from .models import (
-    _COMMAND_OWNER_OPERATION_RE,
     _MENTION_EFFECT,
     _TARGETED_REASSESSMENT_PLAN_DIAGNOSTICS,
     MutationSanityBoundError,
@@ -995,11 +994,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                     inventory_holds[0] if len(inventory_holds) == 1 else None
                 )
                 inventory_review_comments: tuple[PaginatedRecord, ...] = ()
-                if inventory_hold is not None and any(
-                    _MENTION_EFFECT.fullmatch(o.operation_id)
-                    or _COMMAND_OWNER_OPERATION_RE.fullmatch(o.operation_id)
-                    for o in validated_owners
-                ):
+                if inventory_hold is not None:
                     rc_res = self.paginator.scan_rest(
                         endpoint_id="pr_review_comments",
                         path=(
