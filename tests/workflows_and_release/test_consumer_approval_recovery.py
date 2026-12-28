@@ -53,6 +53,8 @@ class ConsumerWorkflowContractTest(unittest.TestCase):
             Loader=yaml.BaseLoader,
         )
         steps = workflow["jobs"]["v6"]["steps"]
+        self.assertTrue(policy.known_plan(workflow["jobs"]["plan"]["steps"]))
+        self.assertTrue(policy.known_step_layout(steps, policy.DECLARED_STEPS))
         i = next(i for i, s in enumerate(steps) if s.get("name") == policy.REVIEW)
         with TemporaryDirectory() as tmp:
             cli = Path(tmp) / "review-sensei-v6-venv/bin/review-sensei-github"
@@ -691,14 +693,30 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
             self.probe(verify=True)
         self.log.assert_called_with(SLUG, self.job)
 
+    def test_small_archive_requires_a_settled_nonpublishing_ordinary_retry(self):
+        original = self.ordinary_failure()
+        for changes in (
+            {"lease_released": False},
+            {"coordinator_state": "RECONCILING"},
+            {"approval_review_id": 83},
+            {"published_review_verdict": 1},
+            {"diagnostic": "   "},
+            {"status": "paused"},
+            {"receipt_record_id": "receipt:1"},
+            {"github_effect_id": 42},
+            {"missing_evidence": ["publication"]},
+            {"post_delivery_diagnostics": ["write_unconfirmed"]},
+            {"model_calls_started": "unknown"},
+            {"operation_model_calls_total": 1},
+        ):
+            with self.subTest(changes=changes):
+                self.log_bytes = terminal(dict(original, **changes))
+                with self.assertRaises(policy.Ineligible):
+                    self.probe(verify=True)
+        self.assertFalse((self.t / "summary").exists())
+
     def test_ordinary_authorized_retry_of_unrelated_failure_is_not_an_approval(self):
-        self.log_bytes = terminal(
-            dict(
-                self.history,
-                diagnostic="credential_unavailable",
-                consumer_retry_binding=policy.attestation(RID, 7, HEAD, BASE, 21),
-            )
-        )
+        self.log_bytes = terminal(self.ordinary_failure())
         self.assertEqual(self.probe(verify=True), "review")
         self.current["triggering_actor"] = BOT
         with (
@@ -723,15 +741,7 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
                 with patch.object(
                     self,
                     "log_bytes",
-                    terminal(
-                        dict(
-                            self.history,
-                            diagnostic="credential_unavailable",
-                            consumer_retry_binding=policy.attestation(
-                                RID, 7, HEAD, BASE, 21
-                            ),
-                        )
-                    ),
+                    terminal(self.ordinary_failure()),
                 ):
                     self.assertEqual(self.probe(verify=True), "review")
                 self.assertFalse(

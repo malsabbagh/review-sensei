@@ -628,11 +628,7 @@ class ConsumerRecoveryTransportTest(ConsumerApprovalFixture):
         for step in self.job["steps"][:6]:
             step.update(started_at=earlier, completed_at=earlier, status="completed")
         binding = policy.attestation(RID, 7, HEAD, BASE, 21)
-        ordinary = dict(
-            self.history,
-            diagnostic="credential_unavailable",
-            consumer_retry_binding=binding,
-        )
+        ordinary = self.ordinary_failure()
         paths = []
 
         job_exit = 0
@@ -703,6 +699,10 @@ class ConsumerRecoveryTransportTest(ConsumerApprovalFixture):
                 dict(ordinary, blocker="v6_batch_unverified:provider_failed"),
                 dict(ordinary, coordinator_state="RECONCILING", lease_released=False),
                 dict(ordinary, approval_review_id=83),
+                dict(ordinary, github_effect_id=42),
+                dict(ordinary, receipt_record_id="receipt:1"),
+                dict(ordinary, post_delivery_diagnostics=["write_unconfirmed"]),
+                dict(ordinary, operation_model_calls_total=1),
                 dict(ordinary, diagnostic=""),
                 dict(ordinary, consumer_retry_binding=dict(binding, pr=99)),
                 dict(ordinary, consumer_provider_retry_version=1),

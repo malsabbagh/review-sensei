@@ -302,6 +302,57 @@ class ConsumerCommandHistoryTest(ConsumerApprovalFixture):
             ):
                 self.probe(verify=verify)
 
+    def test_step_timing_requires_the_complete_declared_writer_layout(self):
+        self.provider_failure()
+        self.rescans = {
+            "total_count": 2,
+            "workflow_runs": [dict(self.rescan, id=45), self.rescan],
+        }
+        plan, review = self.other_jobs["jobs"]
+        steps = review["steps"]
+        extra = dict(steps[6], name="Publish another result")
+        wrapped = [
+            {"name": "Set up job", "conclusion": "success"},
+            *steps,
+            {"name": "Post Set up Python", "conclusion": "skipped"},
+            {
+                "name": "Post Check out the same trusted policy as the planner",
+                "conclusion": "success",
+            },
+            {"name": "Complete job", "conclusion": "success"},
+        ]
+        for verify, changes in product(
+            (False, True),
+            ({"completed_at": "2026-12-15T00:03:59Z"}, {"conclusion": "skipped"}),
+        ):
+            with patch.dict(steps[6], changes), patch.dict(review, steps=wrapped):
+                self.assertEqual(
+                    self.probe(verify=verify), "approved" if verify else "conditional"
+                )
+                for job, altered in (
+                    (review, [extra, *steps]),
+                    (review, [*steps, extra]),
+                    (review, [*steps[:3], extra, *steps[3:]]),
+                    (review, [*steps, dict(extra, name="Post another action")]),
+                    (review, [*wrapped, wrapped[-1]]),
+                    (review, [*steps[1:]]),
+                    (plan, [extra]),
+                ):
+                    with (
+                        self.subTest(
+                            verify=verify,
+                            changes=changes,
+                            job=job["name"],
+                            steps=[s["name"] for s in altered],
+                        ),
+                        patch.dict(job, steps=altered),
+                        self.assertRaises(policy.Ineligible),
+                    ):
+                        self.probe(verify=verify)
+        self.assertNotIn(
+            45, [call.args[1]["run_id"] for call in self.log.call_args_list]
+        )
+
     def test_older_job_layout_requires_proof_it_could_not_have_approved(self):
         self.provider_failure()
         other = dict(self.rescan, id=45)

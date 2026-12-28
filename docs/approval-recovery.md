@@ -710,11 +710,16 @@ holds before review.
   the declared order. The job lookup must agree with the attempt listing,
   including both timestamps and the steps. A missing step alone proves
   nothing. This path can use inference and cannot grant approval.
+- For a failed review step, the same ordinary retry rule applies to both
+  log sources. The first attempt must show a separate diagnostic bound to
+  this run, an idle coordinator, a released lease and zero calls in the
+  attempt and operation. A publication, receipt, missing evidence or
+  unknown call count stops this path. Provider holds and deferred verdicts
+  have their own recovery rules below.
 - When the first attempt's archive or expanded review step exceeds 16 MiB, only an authenticated
   human retry can use the selected job's streamed log. Its sole failed
   review step must have a time window disjoint from every other executed
-  step. The terminal diagnostic must identify a different failure bound to
-  this exact run, with a released lease and no approval or provider hold.
+  step.
   This can only start an ordinary review, which may use inference. It
   cannot authorize approval-only success. The inspector and bot still
   require the numbered archive member.
@@ -871,9 +876,11 @@ holds before review.
   with no steps never started a reusable workflow. For any other attempt
   that overlaps approval, the verifier authenticates the caller and its
   recorded signed tag before using job names or times. It requires one
-  planning job and at most one review job. A plan cannot contain a
-  review step. An extra or unknown job stops recovery even when the
-  named review job was skipped or finished before approval.
+  planning job and at most one review job. Before excluding an overlapping
+  job by its review step's timing or skipped state, the verifier checks
+  the entire step list against the declared order. It recognizes GitHub's
+  setup, completion and matching post-action steps. Unknown jobs or
+  additional steps stop recovery.
   For an enrolled provider failure, approval may arrive while the
   original job uploads diagnostics. The signed terminal output records
   `consumer_rescan_intent` with the rescan's own scope, full-review flag,

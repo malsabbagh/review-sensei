@@ -291,6 +291,21 @@ class ConsumerApprovalFixture(unittest.TestCase):
         )
         self.runs["total_count"] += 1
 
+    def ordinary_failure(self):
+        # A pre-publication failure has no effect or receipt. Keep the
+        # deferred-verdict fixture separate so its evidence cannot leak in.
+        outcome = runner.V6PilotRunOutcome(
+            status="hold",
+            slot_key=SLOT,
+            coordinator_state="IDLE",
+            generation=1,
+            lease_epoch=1,
+            lease_released=True,
+            diagnostic="credential_unavailable",
+        ).to_dict()
+        outcome["consumer_retry_binding"] = policy.attestation(RID, 7, HEAD, BASE, 21)
+        return outcome
+
     def provider_failure(self, diagnostic="v6_batch_partial:provider_failed"):
         self._configure_rescan_runs()
         self.original_outcome = {

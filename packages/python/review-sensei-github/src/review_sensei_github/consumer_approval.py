@@ -53,6 +53,13 @@ LEGACY_DEFERRED_SOURCES = {
     "64a44a7e185f66177e58b7f0e1f06b06a27c03c2": "99d9e45da7b8d0558bb60c5a79711f1c1b2d70b9",
 }
 # GitHub adds its own setup and teardown steps around the declared v1 steps.
+PLAN_STEPS = (
+    "Resolve hosted runner label",
+    "Check out the reusable workflow source",
+    "Check out trusted default-branch policy",
+    "Set up Python",
+    "Bind the event and choose the configured analysis runner",
+)
 DECLARED_STEPS = (
     "Validate trusted v6 inputs and reject fork head execution",
     "Load the pinned approval-only retry verifier",
@@ -345,6 +352,32 @@ def skipped_caller(jobs):
     )
 
 
+def known_step_layout(steps, declared):
+    """Only the declared steps and GitHub's ordered action wrappers may run."""
+    if type(steps) is not list or not all(type(s) is dict for s in steps):
+        return False
+    names = [s.get("name") for s in steps]
+    if names[:1] == ["Set up job"]:
+        names.pop(0)
+    if names[-1:] == ["Complete job"]:
+        names.pop()
+    # GitHub lists post actions in reverse order. A skipped action may
+    # have no post step. Never accept a generic 'Post ...' prefix.
+    actions = (
+        PLAN_STEPS[1:4]
+        if declared == PLAN_STEPS
+        else (DECLARED_STEPS[1], DECLARED_STEPS[3], DECLARED_STEPS[4])
+    )
+    for action in actions:
+        if names[-1:] == [f"Post {action}"]:
+            names.pop()
+    return tuple(names) == declared
+
+
+def known_plan(steps):
+    return steps == [] or known_step_layout(steps, PLAN_STEPS)
+
+
 def review_job(run_id, head, data, *, success=False):
     """Authenticate the exact first-attempt plan and review steps on either run."""
     conclusion = "success" if success else "failure"
@@ -356,18 +389,16 @@ def review_job(run_id, head, data, *, success=False):
         "Unexpected first-attempt review jobs.",
     )
     job = next(j for j in jobs if j["name"] == "review / v6")
-    names = [step["name"] for step in job["steps"]]
     require(
-        all(names.count(name) == 1 for name in DECLARED_STEPS),
-        "Missing or duplicate approval-only workflow step.",
+        known_step_layout(job["steps"], DECLARED_STEPS),
+        "Unknown approval-only workflow steps.",
     )
-    first = names.index(DECLARED_STEPS[0])
+    names = [step["name"] for step in job["steps"]]
     require(
         (
             job["labels"] == ["ubuntu-latest"]
             or (job["labels"] == ["ubicloud-standard-2"])
         )
-        and tuple(names[first : first + len(DECLARED_STEPS)]) == DECLARED_STEPS
         and [s["conclusion"] for s in job["steps"] if s["name"] == MARKER]
         == ["success"]
         and [
@@ -1032,21 +1063,43 @@ def require_ordinary_failure(repository, job, expected):
         f"actions/jobs/{number(job['id'])}/logs",
         lambda stream: terminal_outcome(job_lines(stream), job, step_scoped=True),
     )
+    require_ordinary_outcome(result, expected)
+
+
+def require_ordinary_outcome(result, expected):
+    """Require a released, pre-publication hold for either log source."""
     diagnostic = result.get("diagnostic")
     require(
         exact_binding(result.get("consumer_retry_binding"), expected)
+        and result.get("protocol") == "v6"
         and result.get("status") == "hold"
         and result.get("coordinator_state") == "IDLE"
         and result.get("lease_released") is True
-        and result.get("published_review_verdict") is None
-        and result.get("approval_review_id") is None
         and isinstance(diagnostic, str)
         and diagnostic.strip()
         and diagnostic != "v6_published_verdict_unverified"
         and diagnostic not in PROVIDER_FAILURES
-        and result.get("blocker") not in PROVIDER_FAILURES
-        and "consumer_provider_retry_version" not in result,
-        "Job log cannot establish an ordinary human retry.",
+        and all(
+            type(result.get(key)) is int and result[key] == 0
+            for key in ("model_calls_started", "operation_model_calls_total")
+        )
+        # Only a bare runner hold. Additional fields can represent a
+        # published effect, outstanding evidence, a pause or an approval.
+        and result.keys()
+        <= {
+            "consumer_retry_binding",
+            "protocol",
+            "status",
+            "diagnostic",
+            "coordinator_state",
+            "lease_released",
+            "slot_key",
+            "generation",
+            "lease_epoch",
+            "model_calls_started",
+            "operation_model_calls_total",
+        },
+        "No settled ordinary human retry.",
     )
 
 
@@ -1188,14 +1241,7 @@ def candidate_review_step(jobs, *, window, approved_at):
     require(
         plan["conclusion"]
         in {"success", "failure", "cancelled", "skipped", "timed_out"}
-        and type(plan["steps"]) is list
-        and all(
-            type(step) is dict
-            and isinstance(step.get("name"), str)
-            and step["name"]
-            and step["name"] != REVIEW
-            for step in plan["steps"]
-        ),
+        and known_plan(plan["steps"]),
         "Invalid rescan plan.",
     )
     # A cancellation can finish planning without scheduling a review.
@@ -1210,9 +1256,11 @@ def candidate_review_step(jobs, *, window, approved_at):
     interval = rescan_interval(review, window)
     if not interval[0] <= approved_at <= interval[1]:
         return None
-    steps = [step for step in review["steps"] if step["name"] == REVIEW]
-    require(len(steps) == 1, "Missing or ambiguous rescan step.")
-    step = steps[0]
+    require(
+        known_step_layout(review["steps"], DECLARED_STEPS),
+        "Unknown rescan step layout.",
+    )
+    step = next(step for step in review["steps"] if step["name"] == REVIEW)
     if step["conclusion"] == "skipped":
         return None
     started, completed = rescan_interval(step, interval)
@@ -1838,18 +1886,13 @@ def probe(
             plan["name"] == "review / plan"
             and number(plan["id"]) > 0
             and plan["conclusion"] in {"success", "cancelled", "timed_out"}
-            and type(plan["steps"]) is list
-            and all(
-                type(step) is dict
-                and isinstance(step.get("name"), str)
-                and step["name"]
-                and step["name"] != REVIEW
-                for step in plan["steps"]
-            ),
+            and known_plan(plan["steps"]),
             "Unconfirmed plan-only interruption.",
         )
         return ordinary_review()
     actual = original_review_job(jobs)
+    plan = next(job for job in jobs if job["name"] == "review / plan")
+    require(known_plan(plan["steps"]), "Unknown original planning steps.")
     # Cancellation during artifact upload can mask an earlier provider hold.
     # Classify the review step before allowing a new ordinary review.
     review_results = [
@@ -1868,6 +1911,10 @@ def probe(
         review_results in (["success"], ["skipped"])
         or (actual["conclusion"] == "skipped" and actual["steps"] == [])
     ):
+        require(
+            not actual["steps"] or known_step_layout(actual["steps"], DECLARED_STEPS),
+            "Unknown original review steps.",
+        )
         return ordinary_review()
     require(original["conclusion"] == "failure", "Original run did not fail.")
     job = review_job(run_id, head, data)
@@ -1925,13 +1972,7 @@ def probe(
             "Unconfirmed original provider hold.",
         )
     elif not deferred(result):
-        # Both completed verdicts (including requested changes) exit zero
-        # in the signed CLI. A failed step still needs its own diagnostic.
-        require(
-            bool(result.get("diagnostic"))
-            and result["diagnostic"] != "v6_published_verdict_unverified",
-            "Original deferred-verdict evidence is incomplete.",
-        )
+        require_ordinary_outcome(result, expected)
         if human:
             return ordinary_review()
         raise Ineligible("First failure was not a deferred verdict.")
