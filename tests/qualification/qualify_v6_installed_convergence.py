@@ -402,6 +402,9 @@ class InstalledConvergence(InstalledPRCase):
                 approval=bool(approves),
             )
             if marker is not None:
+                expected["issue_comment"] += int(
+                    result["outcome"].get("provider_usage") is not None
+                )
                 counts = Counter(
                     e["kind"]
                     for e in result["events"]

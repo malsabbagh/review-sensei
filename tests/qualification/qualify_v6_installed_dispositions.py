@@ -65,6 +65,10 @@ class InstalledPriorFindingNegatives(InstalledPRCase):
             marker_id = assert_packed_publication(
                 self, result, head=head, run_id=run_id, status=status
             )
+            # The oracle binds the extra reporting comment to the exact result.
+            expected["issue_comment"] += int(
+                result["outcome"].get("provider_usage") is not None
+            )
             assert_controls(
                 self,
                 result,
