@@ -207,7 +207,6 @@ def _validate_v6_surface(
             raise ValueError("reusable v6 runner expands repository write permissions")
     if workflow_source:
         _validate_managed_v6_invocation(caller, inputs)
-    _require_v6_source_entry(v6_workflow)
     # Both release paths can select the v6 workflow. Its declared inputs
     # and the conditional review-step bindings must agree in either path.
     review_envs = [
@@ -227,6 +226,7 @@ def _validate_v6_surface(
     ):
         raise ValueError("v6 review must bind only the planned provider secret")
     _require_isolated_provider_bindings(v6_workflow, call, review_envs[0], secrets)
+    _require_v6_source_entry(v6_workflow)
     return _validate_caller_jobs(
         caller,
         workflow_fragment="/.github/workflows/review-sensei-v6.yml@",
@@ -241,16 +241,11 @@ def _validate_v6_surface(
     )
 
 
-# SHA-256 of the parsed review step's run string in review-sensei-v6.yml.
-# Review a change to the entire credential-bearing script before updating
-# this value. A matching command in a comment is not execution evidence.
-_V6_REVIEW_SCRIPT_SHA256 = (
-    "e636c5bc9b81469ce078971dccd80d1eb2ee70bf692397aed3bf474259d0556c"
-)
-# Hash the complete parsed installation step in canonical JSON. This binds
-# its condition, environment, shell selection and both installation paths.
-_V6_INSTALL_STEP_SHA256 = (
-    "aa5ea8bde1d574c491f4f8f4938355b8f535674e177ce822a0369487e26b9bc4"
+# Review the complete execution sequence before changing this digest.
+# Earlier steps can persist runner environment or path changes. Pin the
+# parsed steps through review, including both installer paths, env and shell.
+_V6_REVIEW_STEPS_SHA256 = (
+    "8b8c5ebcb8320c7a197a1e6272f766f99693508baca36c1b72ec8aa2d06a5d4e"
 )
 
 
@@ -305,21 +300,27 @@ def _require_v6_source_entry(workflow):
         set(entry) != {"name", "if", "env", "run"}
         or entry["if"] != "steps.retry.outputs.mode == 'review'"
         or not isinstance(entry["run"], str)
-        or hashlib.sha256(entry["run"].encode("utf-8")).hexdigest()
-        != _V6_REVIEW_SCRIPT_SHA256
-        or any(scope.get("defaults", {}).get("run") for scope in (workflow, runner))
+        or any(
+            key.casefold() in {"env", "defaults", "container"}
+            for scope in (workflow, runner)
+            for key in scope
+        )
     ):
-        raise ValueError("v6 review must execute the approved review entry")
+        raise ValueError("v6 review requires the approved execution environment")
+    index = steps.index(entry)
     try:
-        installer = json.dumps(
-            install[0], sort_keys=True, separators=(",", ":"), allow_nan=False
+        sequence = json.dumps(
+            steps[: index + 1], sort_keys=True, separators=(",", ":"), allow_nan=False
         ).encode("utf-8")
     except (TypeError, ValueError) as exc:
-        raise ValueError("v6 requires the approved installer") from exc
-    if hashlib.sha256(installer).hexdigest() != _V6_INSTALL_STEP_SHA256 or steps.index(
-        install[0]
-    ) + 1 != steps.index(entry):
-        raise ValueError("v6 must run the approved installer immediately before review")
+        raise ValueError(
+            "v6 requires the approved installer and review environment"
+        ) from exc
+    if (
+        steps.index(install[0]) + 1 != index
+        or hashlib.sha256(sequence).hexdigest() != _V6_REVIEW_STEPS_SHA256
+    ):
+        raise ValueError("v6 requires the approved installer and review environment")
 
 
 def validate_v6_source_surface(root: Path):

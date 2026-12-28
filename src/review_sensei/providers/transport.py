@@ -184,16 +184,28 @@ _STATUS_LINE = re.compile(rb"HTTP/1\.[01] ([1-5][0-9]{2}) [\t \x21-\x7e\x80-\xff
 _FIELD_LINE = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+:[\t \x21-\x7e\x80-\xff]*\r\n")
 
 
+_MAX_RESPONSE_HEAD_BYTES = 64 * 1024
+
+
 class _ResponseBuffer(io.BufferedReader):
     """Check each status and header line consumed by http.client, including EOF."""
 
     status: int | None = None
     complete = False
+    remaining_head_bytes = _MAX_RESPONSE_HEAD_BYTES
 
     def readline(self, size: Any = -1, /) -> bytes:
-        line = super().readline(size)
         if self.complete:
-            return line
+            return super().readline(size)
+        # One budget covers all interim statuses, fields, blank lines and
+        # the final head. Do not reset it when http.client skips a 100.
+        bound = self.remaining_head_bytes + 1
+        line = super().readline(bound if size is None or size < 0 else min(size, bound))
+        self.remaining_head_bytes -= len(line)
+        if self.remaining_head_bytes < 0:
+            raise http.client.HTTPException(
+                "HTTP response headers exceed the byte limit"
+            )
         if self.status is None:
             match = _STATUS_LINE.fullmatch(line)
             if not match:

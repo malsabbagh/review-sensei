@@ -36,6 +36,7 @@ class ReserveTransportTests(unittest.TestCase):
         restart=False,
     ):
         harness = pilot.PrimaryCallBudgetTests()
+        self.addCleanup(harness.doCleanups)
         config, _, decision = harness._prepare([0], cap=1)
         context = config.fresh_analysis_context_loader()
         requests, messages = [], []
@@ -371,6 +372,7 @@ class ReserveTransportTests(unittest.TestCase):
             # Only the simulated remote PR and coordinator survive. Rebuild
             # the runner, provider, service and budget from the initial inputs.
             cold = pilot.PrimaryCallBudgetTests()
+            self.addCleanup(cold.doCleanups)
             again, _, cold_decision = cold._prepare([0], cap=1)
             cold.fixture.pr, cold.fixture.store = (
                 harness.fixture.pr,
@@ -407,6 +409,7 @@ class ReserveTransportTests(unittest.TestCase):
             resend.assert_not_called()
             self.assertFalse(cold_decision.requests)
             self.assertEqual(resumed.status, "hold")
+            self.assertEqual(resumed.diagnostic, "unresolved_durable_hold")
             self.assertEqual(resumed.model_calls_started, 0)
             self.assertEqual(resumed.operation_model_calls_total, len(statuses))
             ((retained, _),) = cold.fixture.checkpoints(BatchAttemptRecord)
@@ -525,6 +528,7 @@ class ReserveTransportTests(unittest.TestCase):
 
     def test_actual_opener_retries_a_framed_rate_limit_using_the_reserve(self):
         harness = pilot.PrimaryCallBudgetTests()
+        self.addCleanup(harness.doCleanups)
         config, _, decision = harness._prepare([0], cap=1)
         context = config.fresh_analysis_context_loader()
         body = json.dumps(

@@ -782,6 +782,47 @@ class SurfaceTests(unittest.TestCase):
                                 root, caller, workflow_source=mode
                             )
 
+    def test_review_execution_environment_is_fixed_on_both_release_paths(self):
+        workflows = ROOT / ".github/workflows"
+        source = (workflows / "review-sensei-v6.yml").read_text()
+        caller = surface.workflow_data(
+            (workflows / "review-sensei-review.yml").read_text()
+        )
+        review = source.index("      - name: Run ReviewSensei v6 review\n")
+        review_env = source.index("        env:\n", review) + len("        env:\n")
+        job = source.index("\n  v6:\n") + len("\n  v6:\n")
+        workflow = source.index("\njobs:\n") + 1
+        install = source.index("      - name: Install ReviewSensei v6 runner\n")
+        edits = {
+            "workflow": (workflow, "env:\n  BASH_ENV: fixture\n"),
+            "job": (job, "    env:\n      BASH_ENV: fixture\n"),
+            "step": (review_env, "          BASH_ENV: fixture\n"),
+            "interpreter": (review_env, "          PYTHONHOME: fixture\n"),
+            "preparation": (
+                install,
+                "      - name: Unapproved preparation\n        run: echo fixture\n",
+            ),
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            folder = root / ".github/workflows"
+            folder.mkdir(parents=True)
+            target = folder / "review-sensei-v6.yml"
+            for mode in (False, True):
+                target.write_text(source)
+                self.assertTrue(
+                    surface._validate_v6_surface(root, caller, workflow_source=mode)
+                )
+                for name, (pos, extra) in edits.items():
+                    with self.subTest(workflow_source=mode, scope=name):
+                        target.write_text(source[:pos] + extra + source[pos:])
+                        with self.assertRaisesRegex(
+                            ValueError, "approved.*environment"
+                        ):
+                            surface._validate_v6_surface(
+                                root, caller, workflow_source=mode
+                            )
+
     def test_provider_bindings_are_exclusive_to_the_review_environment(self):
         workflows = ROOT / ".github/workflows"
         source = (workflows / "review-sensei-v6.yml").read_text()

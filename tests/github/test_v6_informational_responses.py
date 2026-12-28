@@ -18,7 +18,16 @@ from tests.github import test_v6_primary_call_budget as pilot
 
 
 class InformationalResponseTest(unittest.TestCase):
-    def _run(self, interim, *, limited, valid, truncated=False):
+    def _run(
+        self,
+        interim,
+        *,
+        limited,
+        valid,
+        truncated=False,
+        head_size=None,
+        metadata="complete",
+    ):
         harness = pilot.PrimaryCallBudgetTests()
         self.addCleanup(harness.doCleanups)
         config, _, decision = harness._prepare([0], cap=1)
@@ -34,29 +43,43 @@ class InformationalResponseTest(unittest.TestCase):
             provider_call_reserve=1,
             review_deadline_seconds=20,
         )
-        body = json.dumps(
-            {
-                "model": provider.model,
-                "usage": {
-                    "prompt_tokens": 20,
-                    "completion_tokens": 8,
-                    "total_tokens": 28,
-                },
-                "choices": [
-                    {
-                        "finish_reason": "stop",
-                        "message": {
-                            "role": "assistant",
-                            "content": '{"summary":"Reviewed","comments":[]}',
-                        },
-                    }
-                ],
-            }
-        ).encode()
+        response = {
+            "model": provider.model,
+            "usage": {
+                "prompt_tokens": 20,
+                "completion_tokens": 8,
+                "total_tokens": 28,
+            },
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": '{"summary":"Reviewed","comments":[]}',
+                    },
+                }
+            ],
+        }
+        if metadata == "model mismatch":
+            response["model"] = "another-model"
+        elif metadata == "missing usage":
+            del response["usage"]
+        body = json.dumps(response).encode()
         ok = f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
         rate_limit = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n"
         # A retry, if permitted, would receive a complete and usable response.
         final = rate_limit if limited else ok
+        if head_size is not None:
+            # Keep each interim block small enough for the standard reader.
+            # The last CRLF on the final response is the boundary byte.
+            first = b"HTTP/1.1 100 Continue\r\nX-Info: "
+            end = b"\r\n\r\n"
+            final_size = final.index(end) + len(end)
+            padding = head_size - final_size - 2 * (len(first) + len(end))
+            interim = b"".join(
+                first + b"a" * n + end for n in (padding // 2, padding - padding // 2)
+            )
+            self.assertEqual(len(interim) + final_size, head_size)
         if truncated:
             # Withhold the header terminator for a 429 or promise one
             # additional byte after the very same valid review JSON.
@@ -121,6 +144,19 @@ class InformationalResponseTest(unittest.TestCase):
                     self._run(
                         b"", limited=limited, valid=not truncated, truncated=truncated
                     )
+
+    def test_interim_and_final_headers_share_one_limit_per_response(self):
+        for limited in (False, True):
+            for extra in (0, 1):
+                with self.subTest(limited=limited, extra=extra):
+                    self._run(
+                        b"", limited=limited, valid=extra == 0, head_size=65536 + extra
+                    )
+
+    def test_hosted_empty_review_needs_the_requested_model_and_complete_usage(self):
+        for metadata in ("model mismatch", "missing usage"):
+            with self.subTest(metadata=metadata):
+                self._run(b"", limited=False, valid=False, metadata=metadata)
 
     def test_local_server_error_keeps_one_charge_across_restart(self):
         # This is the non-hosted, injected-opener contract. A server error
