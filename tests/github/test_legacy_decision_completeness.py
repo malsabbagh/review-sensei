@@ -1217,6 +1217,68 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
         self.assertNotIn("unprocessed_reasons", merged_ambiguous.decision_pass)
         self.assertNotIn("primary_complete", merged_ambiguous.decision_pass)
 
+        # RS-EDCABE: Two batches duplicate the same finding as budget_exhausted
+        # while a third reports a distinct finding as transport_timeout. Each
+        # retained row's reason is unambiguous, so preserve both exact counts
+        # and primary_complete.
+        distinct_comment = decision_engine.ReviewComment(
+            path="src/c.py",
+            line=20,
+            side="RIGHT",
+            body="Distinct unprocessed finding",
+            blocking=True,
+        )
+        b2_distinct = self._build_legacy_unprocessed_result(
+            (distinct_comment,), reasons_by_idx={0: "transport_timeout"}
+        )
+        merged_mixed_dedupe = _merge_batch_results(
+            (b0, b1, b2_distinct),
+            provider_name="cloud-ollama",
+            model_name="test-model",
+            has_unsupported=False,
+        )
+        self.assertEqual(len(merged_mixed_dedupe.comments), 2)
+        self.assertEqual(merged_mixed_dedupe.decision_pass["schema_version"], "1.2")
+        self.assertIs(merged_mixed_dedupe.decision_pass["primary_complete"], True)
+        self.assertEqual(
+            merged_mixed_dedupe.decision_pass["unprocessed_reasons"],
+            {"budget_exhausted": 1, "transport_timeout": 1},
+        )
+        self.assertEqual(
+            canonical_decision_receipt(merged_mixed_dedupe.decision_pass),
+            merged_mixed_dedupe.decision_pass,
+        )
+
+        # Same shape with conflicting reasons on the duplicate copies must fail closed.
+        merged_mixed_conflict = _merge_batch_results(
+            (b0, b1_other, b2_distinct),
+            provider_name="cloud-ollama",
+            model_name="test-model",
+            has_unsupported=False,
+        )
+        self.assertEqual(len(merged_mixed_conflict.comments), 2)
+        self.assertEqual(merged_mixed_conflict.decision_pass["schema_version"], "1.0")
+        self.assertNotIn("unprocessed_reasons", merged_mixed_conflict.decision_pass)
+        self.assertNotIn("primary_complete", merged_mixed_conflict.decision_pass)
+
+        # Also works when origin provenance is absent on valid single-reason batches.
+        merged_mixed_no_prov = _merge_batch_results(
+            (
+                replace(b0, decision_origin_provenance=None),
+                replace(b1, decision_origin_provenance=None),
+                replace(b2_distinct, decision_origin_provenance=None),
+            ),
+            provider_name="cloud-ollama",
+            model_name="test-model",
+            has_unsupported=False,
+        )
+        self.assertEqual(merged_mixed_no_prov.decision_pass["schema_version"], "1.2")
+        self.assertIs(merged_mixed_no_prov.decision_pass["primary_complete"], True)
+        self.assertEqual(
+            merged_mixed_no_prov.decision_pass["unprocessed_reasons"],
+            {"budget_exhausted": 1, "transport_timeout": 1},
+        )
+
     def test_multi_batch_200_plus_67_drop_retains_resumable_primary_complete_receipt(
         self,
     ):
