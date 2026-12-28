@@ -1279,6 +1279,65 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
             {"budget_exhausted": 1, "transport_timeout": 1},
         )
 
+        # RS-F3170E: Batches A & B duplicate the same finding as budget_exhausted;
+        # batch C has two distinct retained findings with a valid mixed histogram
+        # (budget_exhausted: 1, transport_timeout: 1) and NO origin provenance.
+        # Because all of C's unprocessed rows survive uniquely, its validated
+        # histogram transfers directly without row-level provenance.
+        c_comment_1 = decision_engine.ReviewComment(
+            path="src/c1.py",
+            line=11,
+            side="RIGHT",
+            body="Batch C retained finding 1",
+            blocking=True,
+        )
+        c_comment_2 = decision_engine.ReviewComment(
+            path="src/c2.py",
+            line=12,
+            side="RIGHT",
+            body="Batch C retained finding 2",
+            blocking=True,
+        )
+        b2_mixed_no_prov = self._build_legacy_unprocessed_result(
+            (c_comment_1, c_comment_2),
+            reasons_by_idx={0: "budget_exhausted", 1: "transport_timeout"},
+            with_origin_provenance=False,
+        )
+        merged_abc = _merge_batch_results(
+            (b0, b1, b2_mixed_no_prov),
+            provider_name="cloud-ollama",
+            model_name="test-model",
+            has_unsupported=False,
+        )
+        self.assertEqual(len(merged_abc.comments), 3)
+        self.assertEqual(merged_abc.decision_pass["schema_version"], "1.2")
+        self.assertIs(merged_abc.decision_pass["primary_complete"], True)
+        self.assertEqual(
+            merged_abc.decision_pass["unprocessed_reasons"],
+            {"budget_exhausted": 2, "transport_timeout": 1},
+        )
+        self.assertEqual(
+            canonical_decision_receipt(merged_abc.decision_pass),
+            merged_abc.decision_pass,
+        )
+
+        # If batch C's mixed no-provenance rows DO collide, fail closed to 1.0.
+        b2_mixed_colliding = self._build_legacy_unprocessed_result(
+            (dup_comment, c_comment_2),
+            reasons_by_idx={0: "budget_exhausted", 1: "transport_timeout"},
+            with_origin_provenance=False,
+        )
+        merged_abc_colliding = _merge_batch_results(
+            (b0, b2_mixed_colliding),
+            provider_name="cloud-ollama",
+            model_name="test-model",
+            has_unsupported=False,
+        )
+        self.assertEqual(len(merged_abc_colliding.comments), 2)
+        self.assertEqual(merged_abc_colliding.decision_pass["schema_version"], "1.0")
+        self.assertNotIn("unprocessed_reasons", merged_abc_colliding.decision_pass)
+        self.assertNotIn("primary_complete", merged_abc_colliding.decision_pass)
+
     def test_multi_batch_200_plus_67_drop_retains_resumable_primary_complete_receipt(
         self,
     ):

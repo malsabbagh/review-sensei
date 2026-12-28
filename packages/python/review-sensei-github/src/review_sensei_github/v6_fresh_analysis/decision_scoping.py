@@ -700,8 +700,30 @@ def _merge_decision_passes(
     )
     summed_reasons: dict[str, int] = {}
     all_unprocessed_reasons_valid = True
-    per_row_reasons_complete = len(decision_passes) == len(batch_results)
-    reason_by_key: dict[tuple[str, int | None, str, str], str] = {}
+    key_occurrences: Counter[tuple[str, int | None, str, str]] = Counter()
+    for batch in batch_results:
+        for comment in batch.comments:
+            key_occurrences[
+                (comment.path, comment.line, comment.side, comment.body.strip())
+            ] += 1
+    retained_unprocessed_keys = (
+        {
+            (comment.path, comment.line, comment.side, comment.body.strip())
+            for comment, cand in zip(merged_comments, candidates, strict=True)
+            if cand.get("status") == "unprocessed"
+        }
+        if len(merged_comments) == len(candidates)
+        else set()
+    )
+    unprocessed_total = sum(1 for c in candidates if c.get("status") == "unprocessed")
+    dedup_counts: Counter[str] = Counter()
+    dedup_reconcilable = (
+        len(decision_passes) == len(batch_results)
+        and len(merged_comments) == len(candidates)
+        and len(retained_unprocessed_keys) == unprocessed_total
+    )
+    covered_unprocessed_keys: set[tuple[str, int | None, str, str]] = set()
+    colliding_reason_by_key: dict[tuple[str, int | None, str, str], str] = {}
     conflicting_reason_keys: set[tuple[str, int | None, str, str]] = set()
     for batch in batch_results:
         batch_dp = batch.decision_pass
@@ -721,7 +743,7 @@ def _merge_decision_passes(
         if dp_unprocessed > 0:
             if not isinstance(raw_reasons, Mapping):
                 all_unprocessed_reasons_valid = False
-                per_row_reasons_complete = False
+                dedup_reconcilable = False
                 continue
             dp_reasons_sum = 0
             dp_reasons_valid = True
@@ -737,21 +759,48 @@ def _merge_decision_passes(
                 dp_reasons_sum += count
             if not dp_reasons_valid or dp_reasons_sum != dp_unprocessed:
                 all_unprocessed_reasons_valid = False
-                per_row_reasons_complete = False
+                dedup_reconcilable = False
                 continue
             for key, count in raw_reasons.items():
                 summed_reasons[key] = summed_reasons.get(key, 0) + count
+            if not dedup_reconcilable:
+                continue
             if not isinstance(raw_cands, list) or len(raw_cands) != len(batch.comments):
-                per_row_reasons_complete = False
+                dedup_reconcilable = False
+                continue
+            batch_unproc_items = [
+                (
+                    idx,
+                    (
+                        batch.comments[idx].path,
+                        batch.comments[idx].line,
+                        batch.comments[idx].side,
+                        batch.comments[idx].body.strip(),
+                    ),
+                )
+                for idx, cand in enumerate(raw_cands)
+                if isinstance(cand, Mapping) and cand.get("status") == "unprocessed"
+            ]
+            batch_unproc_keys = [k for _, k in batch_unproc_items]
+            # If every unprocessed row from this batch survived uniquely (no
+            # intra- or cross-batch collision and not dropped by bounding), its
+            # validated histogram transfers directly without row-level evidence.
+            if (
+                len(batch_unproc_keys) == dp_unprocessed
+                and len(set(batch_unproc_keys)) == dp_unprocessed
+                and all(
+                    key_occurrences[k] == 1 and k in retained_unprocessed_keys
+                    for k in batch_unproc_keys
+                )
+            ):
+                for key, count in raw_reasons.items():
+                    dedup_counts[key] += count
+                covered_unprocessed_keys.update(batch_unproc_keys)
                 continue
             row_reasons: dict[int, str] | None
             if len(raw_reasons) == 1 and batch.decision_origin_provenance is None:
                 only_reason = next(iter(raw_reasons))
-                row_reasons = {
-                    idx: only_reason
-                    for idx, cand in enumerate(raw_cands)
-                    if isinstance(cand, Mapping) and cand.get("status") == "unprocessed"
-                }
+                row_reasons = {idx: only_reason for idx, _ in batch_unproc_items}
             else:
                 row_reasons = _reconstruct_unprocessed_reasons_by_index(
                     batch.decision_origin_provenance,
@@ -759,24 +808,23 @@ def _merge_decision_passes(
                     raw_reasons=raw_reasons,
                 )
             if row_reasons is None:
-                per_row_reasons_complete = False
+                dedup_reconcilable = False
                 continue
-            for idx, reason in row_reasons.items():
-                comment = batch.comments[idx]
-                dedup_key = (
-                    comment.path,
-                    comment.line,
-                    comment.side,
-                    comment.body.strip(),
-                )
-                existing_reason = reason_by_key.get(dedup_key)
+            for idx, dedup_key in batch_unproc_items:
+                if dedup_key not in retained_unprocessed_keys:
+                    continue
+                reason = row_reasons.get(idx)
+                if reason is None:
+                    dedup_reconcilable = False
+                    break
+                existing_reason = colliding_reason_by_key.get(dedup_key)
                 if existing_reason is not None and existing_reason != reason:
                     conflicting_reason_keys.add(dedup_key)
                 else:
-                    reason_by_key[dedup_key] = reason
+                    colliding_reason_by_key[dedup_key] = reason
         elif isinstance(raw_reasons, Mapping) and raw_reasons:
             all_unprocessed_reasons_valid = False
-            per_row_reasons_complete = False
+            dedup_reconcilable = False
 
     merged_dp: dict[str, object] = {
         "schema_version": "1.0",
@@ -802,35 +850,21 @@ def _merge_decision_passes(
             bool(dp.get("verification_called")) for dp in decision_passes
         ),
     }
-    unprocessed_total = sum(1 for c in candidates if c.get("status") == "unprocessed")
     if all_unprocessed_reasons_valid and unprocessed_total > 0:
         reason_total = sum(summed_reasons.values())
         merged_reasons: dict[str, int] | None = None
         if reason_total == unprocessed_total:
             merged_reasons = summed_reasons
-        elif (
-            reason_total > unprocessed_total
-            and per_row_reasons_complete
-            and len(merged_comments) == len(candidates)
-        ):
-            resolved_counts: Counter[str] = Counter()
+        elif reason_total > unprocessed_total and dedup_reconcilable:
             all_resolved = True
-            for comment, cand in zip(merged_comments, candidates, strict=True):
-                if cand.get("status") != "unprocessed":
-                    continue
-                dedup_key = (
-                    comment.path,
-                    comment.line,
-                    comment.side,
-                    comment.body.strip(),
-                )
-                resolved_reason = reason_by_key.get(dedup_key)
+            for dedup_key in retained_unprocessed_keys - covered_unprocessed_keys:
+                resolved_reason = colliding_reason_by_key.get(dedup_key)
                 if resolved_reason is None or dedup_key in conflicting_reason_keys:
                     all_resolved = False
                     break
-                resolved_counts[resolved_reason] += 1
-            if all_resolved and sum(resolved_counts.values()) == unprocessed_total:
-                merged_reasons = dict(resolved_counts)
+                dedup_counts[resolved_reason] += 1
+            if all_resolved and sum(dedup_counts.values()) == unprocessed_total:
+                merged_reasons = dict(dedup_counts)
         if merged_reasons is not None:
             diag_dp = {
                 **merged_dp,
