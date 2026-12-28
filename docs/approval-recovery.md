@@ -516,6 +516,11 @@ hold. Construction starts no model calls. Preserve any earlier accounting,
 the owner record and the check receipt. The check still requires action.
 
 Correcting configuration does not settle a writer or authorize a retry.
+The proposed [ADR 0163](adr/0163-interrupted-inventory-recovery.md) also
+covers this exact rejection before a review plan exists. Only an independently
+authorized review on a different head can proceed after both the original
+check and the cleared writer have been verified. The coordinator must accept
+the original receipt, grant a new lease and pass the second evidence check.
 An older check without a matching durable hold remains unresolved. Never
 infer a missing record from the check, a zero call count or lease expiry.
 

@@ -38,6 +38,14 @@ INTENT_SCHEMA = "reviewsensei:v6:intent:v1"
 RECEIPT_SCHEMA = "reviewsensei:v6:receipt:v1"
 NON_SUBMISSION_SCHEMA = "reviewsensei:v6:non-submission:v1"
 HOLD_SCHEMA = "reviewsensei:v6:hold:v1"
+
+# These reasons require the complete pre-plan proof. A reason on its own
+# never settles a hold or allows a writer to start.
+INVENTORY_FAILURE = "v6_diff_inventory_incomplete"
+SERVICE_SETUP_FAILURE = "v6_service_setup_rejected"
+SERVICE_SETUP_EVIDENCE = "review_service_configuration"
+PREPLAN_HOLD_REASONS = frozenset({INVENTORY_FAILURE, SERVICE_SETUP_FAILURE})
+
 UNRESOLVED_RESULT_SCHEMA = "reviewsensei:v6:unresolved:v1"
 REASSESSMENT_PART_SCHEMA = "reviewsensei:v6:reassessment-part:v1"
 RESULT_PART_SCHEMA = "reviewsensei:v6:result-part:v1"

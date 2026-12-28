@@ -117,6 +117,8 @@ from ..v6_prior_finding_verification import (
 )
 from ..v6_recovery_ledger import (
     PARTIAL_BATCH_REASONS,
+    SERVICE_SETUP_EVIDENCE,
+    SERVICE_SETUP_FAILURE,
     canonical_sha256,
 )
 from ..v6_transport import DualCredentialGitHubClient, DualCredentialTransport
@@ -423,8 +425,8 @@ def prepare_v6_fresh_analysis_context(
         if type(exc) is not ReviewInputError:
             raise
         raise V6FreshAnalysisError(
-            "v6_service_setup_rejected",
-            "review_service_configuration",
+            SERVICE_SETUP_FAILURE,
+            SERVICE_SETUP_EVIDENCE,
             provider_calls=0,
         ) from None
 
