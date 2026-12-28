@@ -1665,9 +1665,8 @@ def completed_approval_command(ctx, target, job, original, approval):
     return run_id, accounted, command_inventory
 
 
-def original_review_job(data, run_id, head):
+def original_review_job(jobs):
     """Identify the review job without making any claim about its result."""
-    jobs = attempt_jobs(run_id, head, data, attempt=1)
     require(
         len(jobs) == 2
         and {j["name"] for j in jobs} == {"review / plan", "review / v6"}
@@ -1732,6 +1731,7 @@ def probe(
         require(
             live["id"] == run_id
             and run_binding(live, ctx=ctx) == target
+            and live["referenced_workflows"] == current["referenced_workflows"]
             and type(live["run_attempt"]) is int
             and live["run_attempt"] == attempt
             and actor(live["triggering_actor"]) == retry_actor,
@@ -1754,7 +1754,27 @@ def probe(
     data = requests.read(
         f"actions/runs/{run_id}/attempts/1/jobs?per_page=100", repository=slug
     )
-    actual = original_review_job(data, run_id, head)
+    jobs = attempt_jobs(run_id, head, data, attempt=1)
+    if (
+        human
+        and original["conclusion"] in {"cancelled", "timed_out"}
+        and len(jobs) == 1
+    ):
+        # A completed plan can be the only job if the workflow was interrupted
+        # before the runner was scheduled. No approval can come from this path.
+        plan = jobs[0]
+        require(
+            plan["name"] == "review / plan"
+            and number(plan["id"]) > 0
+            and plan["conclusion"] == "success"
+            and type(plan["steps"]) is list
+            and all(step["name"] != REVIEW for step in plan["steps"])
+            and current["referenced_workflows"] == original["referenced_workflows"],
+            "Unconfirmed plan-only interruption.",
+        )
+        confirm_workflow(original, head, target[2], ctx=ctx)
+        return ordinary_review()
+    actual = original_review_job(jobs)
     # Cancellation during artifact upload can mask an earlier provider hold.
     # Classify the review step before allowing a new ordinary review.
     review_results = [
@@ -1915,7 +1935,7 @@ def probe(
     # A new verdict can leave the selected approval visible. Recheck the
     # same workflow inventory, PR, check and review tail around the bounded
     # witness reads, using the original deadlines. No REST read is a lock.
-    def confirm_closing_state(*, final_observation=False):
+    def confirm_inventory():
         if commands is not None:
             _, current = command_listing(
                 ctx, target[2], approval.submitted_at, closing_read
@@ -1924,15 +1944,6 @@ def probe(
         _, final_runs = pr_run_listing(ctx, pr, head, closing_read)
         require(final_runs == inventory, "Original PR history changed.")
         confirm_live_target(target, ctx, approval.check_id, closing_read)
-        if final_observation:
-            # Bracket the final workflow and live-check reads with the same
-            # review IDs. A dismissal on a prior page cannot change the tail.
-            # Reuse the existing second lookups and their original budget.
-            for review_id in sorted(witnesses):
-                confirm_witness(review_id)
-            if reads.tail and all(row.review_id != approved for row in reads.tail[1]):
-                confirm_witness(approved)
-        reads.confirm_tail(ctx.repository)
 
     def confirm_witness(review_id):
         review = reads.read(ctx.repository, f"pulls/{pr}/reviews/{review_id}")
@@ -1942,11 +1953,13 @@ def probe(
         )
 
     reads.confirm_tail(ctx.repository)
-    confirm_closing_state()
+    confirm_inventory()
+    reads.confirm_tail(ctx.repository)
     if witnesses:
         for review_id in sorted(witnesses):
             confirm_witness(review_id)
-        confirm_closing_state()
+        confirm_inventory()
+        reads.confirm_tail(ctx.repository)
     native = reads.read(ctx.repository, f"pulls/{pr}/reviews/{approved}")
     require(
         number(native["id"]) == approved
@@ -1959,7 +1972,21 @@ def probe(
     )
     if retry_actor is not None:
         confirm_retry_identity(closing_read)
-    confirm_closing_state(final_observation=True)
+    # A competing workflow or a red check can appear while reading the
+    # publication witnesses or the last page. Close that interval with the
+    # existing final inventory, using the same request and time allowances.
+    for review_id in sorted(witnesses):
+        confirm_witness(review_id)
+    if reads.tail and all(row.review_id != approved for row in reads.tail[1]):
+        confirm_witness(approved)
+    reads.confirm_tail(ctx.repository)
+    confirm_inventory()
+    # The tail cannot attest to older IDs. Recheck those individually across
+    # the closing inventory, without starting another search or polling.
+    if reads.tail:
+        on_tail = {row.review_id for row in reads.tail[1]}
+        for review_id in sorted((witnesses | {approved}) - on_tail):
+            confirm_witness(review_id)
     return {
         **extra,
         "mode": "approved" if retry else "eligible",

@@ -295,18 +295,17 @@ class ConsumerRecoveryTransportTest(ConsumerApprovalFixture):
             self.assertFalse(self.reads)
 
     def seed_parent_environment(self):
-        self.enterContext(
-            patch.dict(
-                os.environ,
-                OPENAI_API_KEY="fixture-provider",
-                ACTIONS_ID_TOKEN_REQUEST_TOKEN="fixture-oidc",
-                GH_DEBUG="api",
-            )
-        )
+        self.parent_only = {
+            "OPENAI_API_KEY": "fixture-provider",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "fixture-oidc",
+            "GH_DEBUG": "api",
+        }
+        self.enterContext(patch.dict(os.environ, self.parent_only))
 
     def assert_download_environment(self, env):
-        self.assertEqual(os.environ["OPENAI_API_KEY"], "fixture-provider")
-        self.assertEqual(os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"], "fixture-oidc")
+        for name, value in self.parent_only.items():
+            self.assertEqual(os.environ[name], value)
+            self.assertNotIn(name, env)
         self.assertEqual(env["GH_TOKEN"], os.environ["GITHUB_TOKEN"])
         self.assertLessEqual(set(env), {"PATH", "SYSTEMROOT", "GH_TOKEN"})
 

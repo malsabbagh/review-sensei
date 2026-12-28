@@ -593,6 +593,52 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
                     self.probe(verify=verify, inspect=not verify)
                 self.assertEqual(order, [82, 83, 82, 83])
 
+    def test_live_state_must_still_match_after_the_last_review_page(self):
+        self.provider_failure()
+        competitor = dict(self.original, id=99, status="in_progress", conclusion=None)
+        for verify, pages in product((False, True), (1, 2)):
+            self.other_publications = [
+                dict(self.approval, id=1200 + i, commit_id=TAG)
+                for i in range((pages - 1) * 100)
+            ]
+            self.reads.clear()
+            self.assertEqual(
+                self.probe(verify=verify), "approved" if verify else "eligible"
+            )
+            tail = self.review + f"&page={pages}"
+            expected = sum(path == tail for path, _ in self.reads)
+            self.assertGreater(expected, 0)
+            for record, changes in (
+                (self.live, {"state": "closed"}),
+                (self.checks["check_runs"][0], {"conclusion": "failure"}),
+                (
+                    self.runs,
+                    {
+                        "total_count": self.runs["total_count"] + 1,
+                        "workflow_runs": [*self.runs["workflow_runs"], competitor],
+                    },
+                ),
+                (self.rescans, {"total_count": 0, "workflow_runs": []}),
+            ):
+                observed = []
+
+                def change_on_last_page(path, **kwargs):
+                    row = deepcopy(self.read(path, **kwargs))
+                    if path == tail:
+                        observed.append(path)
+                        if len(observed) == expected:
+                            record.update(changes)
+                    return row
+
+                with (
+                    self.subTest(verify=verify, pages=pages, field=next(iter(changes))),
+                    patch.dict(record, {}),
+                    patch.object(policy, "api", change_on_last_page),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=verify)
+                self.assertEqual(len(observed), expected)
+
     def test_earlier_page_dismissal_during_closing_live_reads(self):
         self.provider_failure()
         self.other_publications = [

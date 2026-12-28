@@ -611,8 +611,30 @@ class ConsumerCommandHistoryTest(ConsumerApprovalFixture):
                 event="workflow_dispatch" if i % 2 else "issue_comment",
                 updated_at="2026-12-15T00:02:00Z",
             )
-        with self.assertRaises(policy.Ineligible):
+        self.reads.clear()
+        self.log.reset_mock()
+        with self.assertRaisesRegex(policy.Ineligible, "Incomplete rescan history"):
             self.probe(verify=True)
+        self.assertEqual(
+            [
+                parse_qs(urlsplit(path).query)["event"][0]
+                for path, _ in self.reads
+                if f"runs?head_sha={BASE}" in path
+            ],
+            ["issue_comment", "workflow_dispatch"],
+        )
+        candidates = {str(row["id"]) for row in self.rescans["workflow_runs"]}
+        self.assertFalse(
+            any(
+                path.startswith("actions/jobs/")
+                or (
+                    path.startswith("actions/runs/")
+                    and urlsplit(path).path.split("/")[2] in candidates
+                )
+                for path, _ in self.reads
+            )
+        )
+        self.log.assert_called_once_with(SLUG, self.job)
 
     def test_late_upload_failure_cannot_hide_an_overlapping_publication(self):
         self.provider_failure()

@@ -287,6 +287,45 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
                 with patch.dict(self.job["steps"][6], conclusion="success"):
                     self.assertEqual(self.probe(verify=True), "review")
 
+    def test_only_a_verified_human_can_restart_an_interrupted_plan_only_run(self):
+        plan = self.jobs["jobs"][0]
+        self.jobs = {"total_count": 1, "jobs": [plan]}
+        for conclusion in ("cancelled", "timed_out"):
+            with (
+                self.subTest(conclusion=conclusion),
+                patch.dict(self.original, conclusion=conclusion),
+            ):
+                self.assertEqual(self.probe(verify=True), "review")
+                with self.assertRaises(policy.Ineligible):
+                    self.probe(inspect=True)
+                with (
+                    patch.dict(self.current, triggering_actor=BOT),
+                    patch.dict(os.environ, TRIGGERING_ACTOR=BOT["login"]),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=True)
+        with patch.dict(self.original, conclusion="cancelled"):
+            for row, changes in (
+                (self.jobs, {"total_count": 2}),
+                (plan, {"name": "review / v6"}),
+                (plan, {"name": "unknown"}),
+                (plan, {"head_sha": TAG}),
+                (plan, {"run_id": 45}),
+                (plan, {"run_attempt": 2}),
+                (plan, {"status": "in_progress"}),
+                (plan, {"steps": [{"name": policy.REVIEW}]}),
+                (self.tag, {"verification": {"verified": False}}),
+                (self.file, {"content": "bm90LXRoZS1jYWxsZXI="}),
+                (self.current, {"referenced_workflows": []}),
+            ):
+                with (
+                    self.subTest(changes=changes),
+                    patch.dict(row, changes),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=True)
+        self.log.assert_not_called()
+
     def test_interrupted_attempt_needs_an_unambiguous_review_step(self):
         self.provider_failure()
         steps = self.job["steps"]
