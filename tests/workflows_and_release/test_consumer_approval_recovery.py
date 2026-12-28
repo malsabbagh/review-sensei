@@ -1472,6 +1472,9 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
             if path.startswith(f"commits/{HEAD}/check-runs?app_id={APP_ID}&"):
                 checks = [dict(c, pull_requests=[h.pull]) for c in h.pr.check_runs]
                 return {"total_count": len(checks), "check_runs": checks}
+            for check in h.pr.check_runs:
+                if path == f"check-runs/{check['id']}":
+                    return dict(check, pull_requests=[deepcopy(h.pull)])
             return self.read(path, repository=SLUG, timeout=timeout)
 
         self.enterContext(patch.object(policy, "api", side_effect=read))

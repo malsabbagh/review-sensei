@@ -789,6 +789,52 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
                 self.probe(verify=verify)
             self.assertEqual(changed, [case])
 
+    def test_red_check_during_reverse_review_pass_blocks_recovery(self):
+        self.provider_failure()
+        self.other_publications = [
+            dict(self.approval_effect, id=2400 + i, body="Normal discussion")
+            for i in range(4)
+        ]
+        for verify in (False, True):
+            seen = []
+            check = self.checks["check_runs"][0]
+
+            def turn_red(path, **kwargs):
+                row = deepcopy(self.read(path, **kwargs))
+                if path == "pulls/7/reviews/2402":
+                    seen.append(check["conclusion"])
+                    if len(seen) == 2:
+                        check["conclusion"] = "failure"
+                return row
+
+            with (
+                self.subTest(verify=verify),
+                patch.dict(check, {}),
+                patch.object(policy, "api", turn_red),
+            ):
+                with self.assertRaisesRegex(policy.Ineligible, "App check"):
+                    self.probe(verify=verify, inspect=not verify)
+                self.assertEqual(seen, ["success", "success"])
+                self.assertEqual(check["conclusion"], "failure")
+                self.assertEqual(self.approval["state"], "APPROVED")
+
+    def test_final_check_lookup_cannot_substitute_a_different_success(self):
+        self.provider_failure()
+        for verify in (False, True):
+            lookups = []
+
+            def substitute(path, **kwargs):
+                row = self.read(path, **kwargs)
+                if path == "check-runs/71":
+                    lookups.append(row["id"])
+                    return dict(row, id=72)
+                return row
+
+            with self.subTest(verify=verify), patch.object(policy, "api", substitute):
+                with self.assertRaisesRegex(policy.Ineligible, "App check changed"):
+                    self.probe(verify=verify, inspect=not verify)
+                self.assertEqual(lookups, [71])
+
     def test_a_marker_added_during_a_later_review_lookup_invalidates_the_snapshot(self):
         self.provider_failure()
         for verify, padding in product((False, True), (0, 100)):

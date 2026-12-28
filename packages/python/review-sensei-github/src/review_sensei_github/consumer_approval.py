@@ -507,21 +507,25 @@ class ReviewReads:
         path = f"pulls/{pr}/reviews?per_page=1&page={self.review_count + 1}"
         require(not self.page(repository, path), "A new review was submitted.")
 
-    def reviews(self, repository, pr):
+    def app_identities(self, repository, pr, head):
+        """Keep only comparison fields and marker digests across pages."""
         seen = set()
+        identities = {}
         page = 1
         while True:
             path = f"pulls/{pr}/reviews?per_page=100&page={page}"
-            rows = self.page(repository, path)
+            rows = self.page_identity(self.page(repository, path))
             for review in rows:
-                review_id = number(review["id"])
+                review_id = review.review_id
                 require(review_id not in seen, "Overlapping App review pages.")
                 seen.add(review_id)
-                yield review
+                if review.author == APP and review.commit_id == head:
+                    require(isinstance(review.state, str), "Missing App review state.")
+                    identities[review_id] = review
             if len(rows) < 100:
-                self.tail = path, self.page_identity(rows)
+                self.tail = path, rows
                 self.review_count = len(seen)
-                return
+                return identities
             page += 1
 
 
@@ -536,14 +540,17 @@ def current_check(target, ctx, read):
         and checks["total_count"] == len(checks["check_runs"]) == 1,
         "Missing or ambiguous App check.",
     )
-    check = checks["check_runs"][0]
+    return verified_check_id(checks["check_runs"][0], target, ctx)
+
+
+def verified_check_id(check, target, ctx):
     require(
         type(check.get("id")) is int
         and check["id"] > 0
         and check["app"]["id"] == APP_ID
         and check["name"] == "ReviewSensei"
         and check["external_id"] == "reviewsensei-review-v1"
-        and check["head_sha"] == head
+        and check["head_sha"] == target[1]
         and check["status"] == "completed"
         and check["conclusion"] == "success"
         and len(check["pull_requests"]) == 1
@@ -570,29 +577,26 @@ def confirm_live_target(target, ctx, check_id, read):
 def current_approval(target, failed_at, *, ctx, reads, read, final_snapshot=None):
     pr, head, _ = target
     check_id = current_check(target, ctx, read)
-    app_reviews = [
-        r
-        for r in reads.reviews(ctx.repository, pr)
-        if r["user"] and actor(r["user"]) == APP and r["commit_id"] == head
-    ]
+    identities = reads.app_identities(ctx.repository, pr, head)
+    app_reviews = identities.values()
     verdicts = [
         r
         for r in app_reviews
-        if r["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")
+        if r.state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")
     ]
     latest = max(
-        (r for r in verdicts if r["state"] == "APPROVED"),
-        key=lambda r: timestamp(r["submitted_at"]),
+        (r for r in verdicts if r.state == "APPROVED"),
+        key=lambda r: timestamp(r.submitted_at),
         default=None,
     )
     if latest is None:
         raise Ineligible("No current App approval after the failure.")
-    submitted = timestamp(latest["submitted_at"])
+    submitted = timestamp(latest.submitted_at)
     # Inline approvals need not have an accompanying review effect. Review
     # IDs cannot break a tie between two native approvals in the same second.
     require(
         sum(
-            r["state"] == "APPROVED" and timestamp(r["submitted_at"]) == submitted
+            r.state == "APPROVED" and timestamp(r.submitted_at) == submitted
             for r in verdicts
         )
         == 1,
@@ -603,26 +607,26 @@ def current_approval(target, failed_at, *, ctx, reads, read, final_snapshot=None
     # Ordinary comments carry no such publication marker.
     coincident = set()
     for review in app_reviews:
-        if review["state"] != "COMMENTED" or publication_identity(review) is None:
+        if review.state != "COMMENTED" or review.marker_sha256 is None:
             continue
-        published = timestamp(review["submitted_at"])
+        published = timestamp(review.submitted_at)
         require(published <= submitted, "App publication superseded this approval.")
         if published == submitted:
-            coincident.add(number(review["id"]))
+            coincident.add(review.review_id)
     # GitHub may report several events in the same second. A review ID
     # cannot establish the order of conflicting verdicts or job completion.
     require(submitted > failed_at, "No current App approval after the failure.")
     for verdict in verdicts:
-        at = timestamp(verdict["submitted_at"])
+        at = timestamp(verdict.submitted_at)
         require(
-            at < submitted or (at == submitted and verdict["state"] != "DISMISSED"),
+            at < submitted or (at == submitted and verdict.state != "DISMISSED"),
             "No current App approval after the failure.",
         )
-        if at == submitted and verdict["state"] == "CHANGES_REQUESTED":
+        if at == submitted and verdict.state == "CHANGES_REQUESTED":
             # A tied request can only be cleared by its distinct signed
             # receipt, ordered before the approval by generation and lease.
-            coincident.add(number(verdict["id"]))
-    review_id = number(latest["id"])
+            coincident.add(verdict.review_id)
+    review_id = latest.review_id
     if final_snapshot is not None:
         expected_review_id, inventory = final_snapshot
         require(review_id == expected_review_id, "Another native approval is current.")
@@ -639,22 +643,22 @@ def current_approval(target, failed_at, *, ctx, reads, read, final_snapshot=None
         submitted,
         check_id,
         {
-            number(r["id"]): timestamp(r["submitted_at"])
+            r.review_id: timestamp(r.submitted_at)
             for r in app_reviews
-            if r["state"] == "COMMENTED" and publication_identity(r) is not None
+            if r.state == "COMMENTED" and r.marker_sha256 is not None
         },
         {
-            number(r["id"]): timestamp(r["submitted_at"])
+            r.review_id: timestamp(r.submitted_at)
             for r in app_reviews
-            if r["state"] == "CHANGES_REQUESTED"
+            if r.state == "CHANGES_REQUESTED"
         },
         frozenset(coincident),
         {
-            number(r["id"]): timestamp(r["submitted_at"])
+            r.review_id: timestamp(r.submitted_at)
             for r in app_reviews
-            if r["state"] == "APPROVED"
+            if r.state == "APPROVED"
         },
-        {row.review_id: row for row in reads.page_identity(app_reviews)},
+        identities,
     )
 
 
@@ -2146,6 +2150,14 @@ def probe(
     confirm_inventory()
     for review_id in reversed(ordered):
         confirm_witness(review_id)
+    # The App can update a check in place without publishing a new review.
+    # After the reverse pass, read the exact run from the unique listing
+    # again under the same deadline and shared request allowance.
+    check = closing_read(f"check-runs/{approval.check_id}")
+    require(
+        verified_check_id(check, target, ctx) == approval.check_id,
+        "App check changed during the final review reads.",
+    )
     reads.confirm_end(ctx.repository, pr)
     method = "rerun-all-after-channel-update" if legacy else "rerun-failed-job"
     # Only the installed caller supplies the trusted request allowance after

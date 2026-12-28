@@ -1015,9 +1015,12 @@ class ConsumerCommandHistoryTest(ConsumerApprovalFixture):
             dict(self.approval_effect, id=1200 + i, commit_id=TAG) for i in range(98)
         )
         for verify in (False, True):
+            prior_reads = []
 
             def dismiss_prior(path, **kwargs):
-                row = self.read(path, **kwargs)
+                row = deepcopy(self.read(path, **kwargs))
+                if path == "pulls/7/reviews/81":
+                    prior_reads.append(row)
                 if path == "pulls/7/reviews/83":
                     approved["state"] = "DISMISSED"
                 return row
@@ -1025,6 +1028,8 @@ class ConsumerCommandHistoryTest(ConsumerApprovalFixture):
             with patch.dict(approved, {}), patch.object(policy, "api", dismiss_prior):
                 with self.assertRaises(policy.Ineligible):
                     self.probe(verify=verify, inspect=not verify)
+                self.assertEqual(prior_reads[0]["state"], "APPROVED")
+                self.assertEqual(prior_reads[-1]["state"], "DISMISSED")
                 self.assertEqual(approved["state"], "DISMISSED")
                 self.assertEqual(self.approval["state"], "APPROVED")
 

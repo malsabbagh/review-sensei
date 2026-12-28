@@ -836,8 +836,10 @@ holds before review.
   the same reviews in reverse order, including ordinary comments that could
   gain a publication marker. Both passes share the original limits. They
   bracket the live checks and detect changes across that interval.
-  It then checks that the first
-  position beyond the observed review history is still empty.
+  After the reverse pass it reads the exact App check by ID again, since
+  its conclusion can change without a new review. It then checks that
+  the first position beyond the observed review history is still empty.
+  These bounded observations cannot lock GitHub against a later change.
   A full final page requires another read to confirm the end of history.
   Exhausted limits, overlapping pages or a missing verdict stop recovery.
   Downstream recovery only accepts PRs targeting the repository's default

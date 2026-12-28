@@ -229,7 +229,11 @@ class ConsumerApprovalFixture(unittest.TestCase):
             return deepcopy(rows[size * (page - 1) : size * page])
         for review in (self.approval, self.later, *self.other_publications):
             if review and path == f"pulls/7/reviews/{review['id']}":
-                return review
+                return deepcopy(review)
+        if path.startswith("check-runs/"):
+            for check in self.checks["check_runs"]:
+                if path == f"check-runs/{check['id']}":
+                    return deepcopy(check)
         if path.startswith("actions/jobs/"):
             return dict(self.job, id=32)
         if path == "actions/runs/41/attempts/1/jobs?per_page=100":
