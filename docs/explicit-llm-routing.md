@@ -192,3 +192,75 @@ still applies to Decision is refused before dispatch. ReviewSensei's OpenRouter
 adapter retains its requested endpoint order, no-fallback and required-parameter
 policy. An omitted or malformed observed upstream is unknown, not assumed to
 be the requested family or endpoint variant.
+
+## Operational allowances
+
+A route can specify operational values independently of its provider, model
+and reasoning. These settings alone never enable inference. For each field,
+an explicit CLI option wins, followed by stage, Review and global environment
+settings, then the same scopes in `.sensei.yml`, then native
+`.reviewsensei.yml` under `advanced.resources`. Changing a model or provider
+preserves the other operational choices. An immutable named profile rejects
+a conflicting output or timeout setting.
+
+This example adds budgets to existing explicit routes in `.sensei.yml`.
+
+```yaml
+schema: 1
+llm:
+  default:
+    timeout_seconds: 120
+  tools:
+    review:
+      default:
+        max_retries: 0
+      stages:
+        primary:
+          max_output_tokens: 8192
+          context_output_reserve_tokens: 8192
+          max_calls: 6
+        evidence-verification:
+          max_output_tokens: 4096
+```
+
+| Field | Effect |
+| --- | --- |
+| `max_output_tokens` | A positive exact integer requests a generation ceiling. `provider_default` omits the field on a supporting adapter. The provider may apply its own limit. |
+| `context_output_reserve_tokens` | Planning headroom in a qualified context. Must cover any numeric wire allowance. It never selects a wire limit or declares a model's capacity. |
+| `timeout_seconds` | Configured values accept up to 3,600 seconds. An explicit CLI timeout accepts positive platform-supported durations. The remaining review deadline can shorten either. |
+| `max_calls` | Stage dispatch ceiling from 1 to 64, within the original review allowance. Every actual attempt counts. |
+| `max_retries` | Stage retry allowance from 0 to 2 shared by retries and corrections. Zero disallows a second attempt. The review's existing retry rules still apply. |
+
+For example, `SENSEI_REVIEW_PRIMARY_MAX_OUTPUT_TOKENS` overrides
+`SENSEI_REVIEW_MAX_OUTPUT_TOKENS` and `SENSEI_MAX_OUTPUT_TOKENS`.
+A registered `style-check` stage accepts
+`SENSEI_REVIEW_PRIMARY_STYLE_CHECK_MAX_OUTPUT_TOKENS` locally. Hosted
+custom stages use the existing `SENSEI_STAGE_ROUTES` map. Supply only
+ordinary generation settings there. Native Decision has its own budget and
+protocol and rejects generation-only stage overrides.
+
+Preview the effective policy offline against a configured route.
+
+```sh
+review-sensei config show --explain --max-output-tokens 8192 --max-retries 0
+```
+
+The other flags are `--context-output-reserve-tokens`, `--timeout-seconds`
+and `--max-calls`. Check `wire_output_tokens`, the source labels, effective
+calls, transport retries, output corrections, deadline and byte allowances.
+Ordinary OpenAI-compatible, Gemini and OpenRouter routes request 32,768
+output tokens by default. The [packaged generation policy](../src/review_sensei/schemas/review-provider-profiles-v1.json)
+lists the affected backends and the value shown by `config show --explain`.
+Ordinary Ollama routes leave the field unset. A larger allowance can increase
+cost and does not establish model capacity. Set `max_output_tokens: 2048`
+explicitly to keep the previous ceiling or use `provider_default` to omit
+the field on a supporting adapter. Explicit integers can exceed 32,768.
+Named profiles keep their declared limits. A route that requires a numeric
+ceiling rejects an omitted limit before transport.
+
+A valid completed review can have zero findings. An incomplete response,
+a length stop or absent text cannot clear pending work. A failed call can
+consume the full response-byte reservation until its outcome is known.
+ReviewSensei never increases the wire allowance and replays a paid call
+automatically. See [work planning](shared-review-work.md#planning-and-response-space)
+and [ADR 0171](adr/0171-explicit-stage-budgets.md).

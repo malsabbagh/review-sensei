@@ -26,6 +26,7 @@ from typing import Mapping
 from .broker_diagnostics import outcome_broker_diagnostic
 from .errors import ReviewInputError
 from .schemas import validate_public_document
+from .stage_limits import MAX_STAGE_RETRIES, StageLimits
 from .validation import (
     DEFAULT_REVIEW_LIMITS,
     DEFAULT_TOTAL_WORK_MAX_PROVIDER_CALLS,
@@ -55,7 +56,7 @@ MAX_STAGE_SUMMARY_ENTRIES = 64
 MAX_STAGE_SUMMARY_KEY_LENGTH = 128
 MAX_STAGE_SUMMARY_VALUE_LENGTH = 128
 DEFAULT_RESOURCE_BUDGET_MAX_PROVIDER_CALLS = DEFAULT_TOTAL_WORK_MAX_PROVIDER_CALLS
-DEFAULT_RESOURCE_BUDGET_MAX_RETRY_ATTEMPTS = 2
+DEFAULT_RESOURCE_BUDGET_MAX_RETRY_ATTEMPTS = MAX_STAGE_RETRIES
 MAX_PRIMARY_OUTPUT_RETRIES = 3
 DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS = 600_000
 DEFAULT_RESOURCE_BUDGET_MAX_PROMPT_BYTES = 1_048_576
@@ -906,6 +907,46 @@ class ResourceBudgetTracker:
         if size > self.budget.max_prompt_bytes:
             return "prompt_budget"
         return None
+
+    # Meter actual sends under dispatch_lock. The parent tracker and original
+    # deadline remain authoritative even when a stage requests a larger budget.
+    stage_usage: dict[str, tuple[int, int]] = field(default_factory=dict, init=False)
+
+    _unattributed_stage_calls: int = field(default=0, init=False)
+    _unattributed_stage_retries: int = field(default=0, init=False)
+
+    def retain_unattributed_spend(self) -> None:
+        """Older aggregate receipts cannot grant a fresh per-stage allowance.
+
+        Treat unassigned spend as a possible charge against each stage. Never
+        manufacture attributed receipts or debit the aggregate a second time.
+        """
+        self._unattributed_stage_calls = max(
+            self._unattributed_stage_calls,
+            self.metered_provider_calls
+            - sum(row[0] for row in self.stage_usage.values()),
+        )
+        self._unattributed_stage_retries = max(
+            self._unattributed_stage_retries,
+            self.transport_retries
+            + self.structural_retries
+            - sum(row[1] for row in self.stage_usage.values()),
+        )
+
+    def admit_stage(self, limits: StageLimits, *, retry: bool = False) -> str | None:
+        calls, retries = self.stage_usage.get(limits.scope, (0, 0))
+        calls += self._unattributed_stage_calls
+        retries += self._unattributed_stage_retries
+        if limits.max_calls is not None and calls >= limits.max_calls:
+            return "provider_call_limit"
+        if retry and limits.max_retries is not None and retries >= limits.max_retries:
+            return "transport_retry_exhausted"
+        return None
+
+    def charge_stage(self, limits: StageLimits, *, retry: bool = False) -> None:
+        if limits.metered:
+            calls, retries = self.stage_usage.get(limits.scope, (0, 0))
+            self.stage_usage[limits.scope] = (calls + 1, retries + int(retry))
 
     def record_prompt_attempt(self, prompt: str) -> None:
         self.prompt_bytes += utf8_size(prompt, label="review prompt")

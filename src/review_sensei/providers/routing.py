@@ -13,6 +13,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
 from ..errors import ProviderError
+from ..stage_limits import StageLimits
 from ..stages import Stage
 from .base import ReviewProvider
 from .profiles import canonical_profile_name, get_provider_profile
@@ -136,6 +137,7 @@ def bind_stage_providers(
     stages: Sequence[Stage],
     stage_models: Mapping[str, str] | None = None,
     stage_efforts: Mapping[str, str | None] | None = None,
+    stage_limits: Mapping[str, StageLimits] | None = None,
 ) -> tuple[ReviewProvider, Mapping[str, ReviewProvider]]:
     """Create the run provider and any stage-specific providers.
 
@@ -152,6 +154,11 @@ def bind_stage_providers(
         )
     selected_models = stage_models or {}
     efforts = stage_efforts or {}
+    limits = stage_limits or {}
+    if set(limits) - set(selected_models):
+        raise ProviderError(
+            "llm_route_incompatible: stage limits require an admitted stage"
+        )
     if set(efforts) - set(selected_models):
         raise ProviderError(
             "llm_route_incompatible: stage effort needs an explicit model"
@@ -173,6 +180,19 @@ def bind_stage_providers(
             run_profile=settings.profile, stage_profile=stage.provider_profile
         )
         model = selected_models.get(stage.name)
+        operational = limits.get(stage.name, settings.stage_limits)
+        if (
+            model is None
+            and stage.id is not None
+            and operational.metered
+            and resolved == run_profile_name
+            and not _run_uses_fixture_provider(settings)
+        ):
+            # Inherited per-stage ceilings apply independently to registered
+            # stages even when every model and option is the same.
+            scoped = operational.for_stage(f"primary-{stage.id}")
+            mapping[stage.name] = registry.create(settings.with_limits(scoped))
+            continue
         if resolved is None:
             if model is not None:
                 mapping[stage.name] = registry.create_for_stage(
@@ -181,7 +201,7 @@ def bind_stage_providers(
                         model=model,
                         freeze_model=True,
                         reasoning_effort=efforts.get(stage.name),
-                    )
+                    ).with_limits(operational)
                 )
             continue
         if efforts.get(stage.name) is not None:
@@ -194,7 +214,11 @@ def bind_stage_providers(
             raise ProviderError(
                 "llm_route_unconfigured: profile narrowing requires an explicit stage model"
             )
-        if resolved == run_profile_name and model == settings.model:
+        if (
+            resolved == run_profile_name
+            and model == settings.model
+            and operational == settings.stage_limits
+        ):
             continue
         profile = get_provider_profile(resolved)
         if model not in (profile.model, profile.model_for_stage(stage.name)):
@@ -206,7 +230,7 @@ def bind_stage_providers(
             model=model,
             run_settings=settings,
             run_profile_name=run_profile_name,
-        )
+        ).with_limits(operational)
         if model != profile.model:
             mapping[stage.name] = registry.create_for_stage(stage_settings)
         else:

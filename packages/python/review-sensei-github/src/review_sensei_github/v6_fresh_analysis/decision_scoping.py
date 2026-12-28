@@ -1650,7 +1650,7 @@ def v6_provider_settings(
             if plan.backend == "openrouter" and plan.upstream_provider is not None
             else None
         ),
-    )
+    ).with_limits(plan.route("primary").limits)
     return plan, settings
 
 

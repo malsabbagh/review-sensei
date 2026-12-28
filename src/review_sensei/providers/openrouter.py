@@ -39,6 +39,12 @@ from ..models import (
     _validate_observed_identifier,
 )
 from ..request_packing import EncodedRequest, consume_transport, primary_adapter
+from ..stage_limits import (
+    GENERATION_POLICY,
+    StageLimits,
+    output_limit,
+    valid_tokens,
+)
 from ..validation import validate_bounded_text
 from .transport import (
     MAX_TRANSPORT_TIMEOUT_SECONDS,
@@ -196,7 +202,8 @@ class OpenRouterProvider:
         api_key: str,
         routing_policy: OpenRouterRoutingPolicy,
         timeout_seconds: float = 120,
-        max_output_tokens: int = 2048,
+        max_output_tokens: int | None = GENERATION_POLICY.output_default(name),
+        stage_limits: StageLimits = StageLimits(),
         allow_model_override: bool = True,
         app_referer: str = DEFAULT_APP_REFERER,
         app_title: str = DEFAULT_APP_TITLE,
@@ -246,14 +253,8 @@ class OpenRouterProvider:
             raise ValueError(
                 "OpenRouter timeout_seconds must be a finite positive number within the platform transport range"
             )
-        if isinstance(max_output_tokens, bool) or not isinstance(
-            max_output_tokens, int
-        ):
+        if max_output_tokens is not None and not valid_tokens(max_output_tokens):
             raise ValueError("OpenRouter max_output_tokens must be a positive integer")
-        if max_output_tokens < 1 or max_output_tokens > 16_384:
-            raise ValueError(
-                "OpenRouter max_output_tokens exceeds the configured limit"
-            )
         _validate_openrouter_header_value(app_referer, label="app_referer")
         _validate_openrouter_header_value(app_title, label="app_title")
         if not is_allowlisted_openrouter_endpoint(base_url):
@@ -270,6 +271,7 @@ class OpenRouterProvider:
         self.api_key = api_key
         self.routing_policy = routing_policy
         self.timeout_seconds = timeout_seconds
+        self.stage_limits = stage_limits
         self.max_output_tokens = max_output_tokens
         self.allow_model_override = allow_model_override
         self.app_referer = app_referer
@@ -423,18 +425,15 @@ class OpenRouterProvider:
                 "OpenRouter model exceeds the configured size limit"
             ) from exc
 
-        output_tokens = (
-            min(self.max_output_tokens, request.max_output_tokens)
-            if request.max_output_tokens is not None
-            else self.max_output_tokens
-        )
+        output_tokens = output_limit(self.max_output_tokens, request.max_output_tokens)
         payload: dict[str, object] = {
             "model": model,
             "messages": [{"role": "user", "content": request.prompt}],
             "stream": False,
-            "max_tokens": output_tokens,
             "provider": self.routing_policy.to_request_provider(),
         }
+        if output_tokens is not None:
+            payload["max_tokens"] = output_tokens
         if request.json_mode:
             payload["response_format"] = {"type": "json_object"}
         return EncodedRequest(
@@ -538,6 +537,8 @@ class OpenRouterProvider:
             raise ProviderError("OpenRouter response was truncated")
         if finish_reason == "content_filter":
             raise ProviderError("OpenRouter response was filtered")
+        if finish_reason is not None and finish_reason != "stop":
+            raise ProviderError("OpenRouter response did not complete")
         if not isinstance(text, str) or not text.strip():
             raise ProviderError("OpenRouter response did not contain review text")
         try:
@@ -600,6 +601,7 @@ class OpenRouterProvider:
             observed_upstream=observed_upstream,
             revision_source="provider-system-fingerprint" if revision else None,
             token_usage=token_usage,
+            finish_reason="stop" if finish_reason == "stop" else None,
         )
 
 

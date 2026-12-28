@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from .budgets import MAX_TOTAL_OUTPUT_BYTES
+from .budgets import MAX_TOTAL_OUTPUT_BYTES, provider_output_tokens
 from .context import finding_lifecycle_for_comment
 from .decision_configuration import DecisionConfiguration
 from .decision_diagnostics import (
@@ -61,6 +61,7 @@ from .review_verification import (
     plan_verification_batches,
 )
 from .sanitization import sanitization_surface
+from .stage_limits import output_limit
 from .validation import DEFAULT_REVIEW_LIMITS, utf8_size
 
 if TYPE_CHECKING:
@@ -509,7 +510,7 @@ def verification_request(
     prompt_cap: int,
     max_response_bytes: int,
     request: ReviewRequest | None = None,
-    output_tokens: int = 1024,
+    output_tokens: int | None = None,
 ) -> ProviderRequest:
     return ProviderRequest(
         prompt=prompt,
@@ -518,7 +519,7 @@ def verification_request(
         else provider.model,
         max_prompt_bytes=prompt_cap,
         max_response_bytes=max_response_bytes,
-        max_output_tokens=output_tokens,
+        max_output_tokens=output_limit(provider_output_tokens(provider), output_tokens),
         limits=request.limits if request is not None else DEFAULT_REVIEW_LIMITS,
     )
 
@@ -751,7 +752,6 @@ def _verify_exception_once(
             ),
             max_response_bytes=min(request.limits.max_provider_response_bytes, 8192),
             request=request,
-            output_tokens=512,
         )
         with sanitization_surface("evidence_followup"):
             raw = verify_primary(

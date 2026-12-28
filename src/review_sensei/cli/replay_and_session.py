@@ -221,6 +221,11 @@ def _local_session_replay_context(args: argparse.Namespace) -> str:
         "provider",
         "base_url",
         "model",
+        "max_calls",
+        "timeout_seconds",
+        "max_retries",
+        "max_output_tokens",
+        "context_output_reserve_tokens",
         "review_mode",
         "instructions",
         "learning_root",
@@ -343,7 +348,7 @@ def _transaction_provider_identity(
     model = settings.model
     base_url = settings.base_url or (profile.base_url if profile is not None else None)
     timeout_seconds = settings.timeout_seconds
-    max_output_tokens = settings.max_output_tokens
+    max_output_tokens = settings.wire_output_tokens
     allow_custom_endpoint = settings.allow_custom_endpoint
     routing_policy = settings.openrouter_policy
     if profile is not None:

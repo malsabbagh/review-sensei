@@ -1,5 +1,13 @@
 {
   "schema": "reviewsensei.provider-profiles/1",
+  "generation_policy": {
+    "optional_output_field": ["openai", "openai-compatible", "gemini", "openrouter", "local-ollama", "cloud-ollama"],
+    "bounded_by_default": ["openai", "openai-compatible", "gemini", "openrouter"],
+    "default_output_tokens": 32768,
+    "assessment_planning_tokens": 2304,
+    "assessment_framing_tokens": 256,
+    "assessment_tokens_per_finding": 512
+  },
   "openrouter_hosted_model_upstreams": {
     "deepseek/deepseek-v4.1-flash": "morph",
     "anthropic/claude-3.5-sonnet": "anthropic",

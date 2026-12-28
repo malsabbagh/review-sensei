@@ -76,6 +76,7 @@ from .scope import (
     parse_context_requests,
 )
 from .service import _PROVIDER_OUTPUT_CORRECTION, _location_valid, _ValidatedStageOutput
+from .stage_limits import provider_stage_limits
 from .stages import ReviewCategory, Stage
 from .validation import DEFAULT_TOTAL_WORK_MAX_CHUNKS, TotalWorkBudget
 
@@ -100,14 +101,14 @@ _TARGETED_OUTPUT_CORRECTION = """<review-output-correction>
 Return one valid stage JSON object without Markdown fences or prose.
 Report findings on the assigned diff. For invalid kind or reason, correct only
 those fields (joint or discovery, nonempty reason up to 512 UTF-8 bytes).
+Copy reference from the current diff, without the diff header prefix.
 Keep each approved reference, full diff and exact head range. For denied paths,
-replace each request using an assigned reference and permitted literal paths
-for the same concern. Omit head_ranges unless preserving an approved range.
+replace each request for the same concern. Preserve approved head_ranges only.
 Never guess lines or select a range on the reference. Narrow unavailable ranges
 or use another permitted path, including the assigned diff if sufficient.
 Never widen a range to a full diff. Keep unresolved requests if evidence
 is missing. Do not infer a clean result.
-Permitted literal changed paths (bounded list): {paths}
+Permitted required_paths (bounded list): {paths}
 </review-output-correction>"""
 
 _BRIDGE_OUTPUT_CORRECTION = """<review-output-correction>
@@ -176,12 +177,12 @@ def _initial_frame(
         sorted(targeted_paths), max_bytes=manifest_cap
     )
     return (
-        suffix + "Only request literal sibling paths from permitted changed PR files "
-        "(never unchanged repository files, dot-prefixed paths such as .github/ "
-        "or .agents/, or binary/unsupported files), and never include reference "
-        "itself in head_ranges. Only emit context_requests when a permitted "
-        "sibling changed diff is required to verify a concrete defect in this "
-        "batch; otherwise omit context_requests. "
+        suffix
+        + "Paths listed only for siblings belong in required_paths, never in reference. "
+        "Use literal changed paths only (never unchanged repository files, "
+        "dot-prefixed paths such as .github/ or .agents/, or binary/unsupported "
+        "files) and never include reference itself in head_ranges. Request a sibling "
+        "diff only to verify a concrete defect in this batch; otherwise omit context_requests. "
         'Omit "head_ranges" unless exact inclusive, one-based head line numbers '
         f"(at most {MAX_REQUESTED_HEAD_LINES}) inside a sibling PR hunk are "
         'already shown in this prompt (never emit "head_ranges" as {} or null '
@@ -352,6 +353,9 @@ def measure_discovery_request_bytes(
             mode="discovery",
             capabilities=service.capabilities,
             output_tokens=provider_output_tokens(provider),
+            context_output_reserve_tokens=provider_stage_limits(
+                provider
+            ).context_output_reserve_tokens,
         )
         suffix, correction = _initial_frame(
             targeted.by_path.keys() if targeted is not None else None,
@@ -362,9 +366,6 @@ def measure_discovery_request_bytes(
         )
         if compact_summary:
             suffix += "\nKeep the summary within 512 UTF-8 bytes. Include every required finding."
-            budgets = replace(
-                budgets, max_output_tokens=min(budgets.max_output_tokens or 2048, 2048)
-            )
         try:
             rendered, _ = _render_stage_request(
                 service,
@@ -580,6 +581,16 @@ def context_admission_document(
     return document
 
 
+def stage_batch_allowance(
+    tracker: ResourceBudgetTracker, *, remaining_stages: int
+) -> int:
+    """Spend unused shares while leaving a first pass for each later stage."""
+    available = tracker.discovery_call_limit - tracker.metered_provider_calls
+    if available <= 0:
+        return 0
+    return max(1, available - max(0, remaining_stages - 1))
+
+
 def discover(
     service: ReviewService,
     request: ReviewRequest,
@@ -768,10 +779,6 @@ def discover(
             for category in candidate_stage.categories
         )
     )
-    window_batch_limit = max(
-        1,
-        tracker.discovery_call_limit // max(1, active_stage_count),
-    )
     skipped_applicable_stage = False
     hunk_record_digests = frozenset(request.discovery_hunk_record_digests)
     parent_fragments = dict(request.discovery_hunk_fragments)
@@ -816,6 +823,10 @@ def discover(
                 failed = True
                 actual_failure = True
             continue
+        window_batch_limit = stage_batch_allowance(
+            tracker, remaining_stages=active_stage_count
+        )
+        active_stage_count -= 1
         comment_stage = comment_stage or "comments" in stage.outputs
         unadmitted_stop_reasons: dict[str, str] = {}
         stage_provider = service._provider_for_stage(stage, default=provider)
@@ -832,6 +843,9 @@ def discover(
             mode="discovery",
             capabilities=service.capabilities,
             output_tokens=provider_output_tokens(stage_provider),
+            context_output_reserve_tokens=provider_stage_limits(
+                stage_provider
+            ).context_output_reserve_tokens,
         )
         budgets = replace(
             budgets, primary_wire_admission=has_primary_wire_encoder(stage_provider)
@@ -841,12 +855,8 @@ def discover(
             budgets.batch_prompt_bytes,
         )
         if compact_summary:
-            # Reserve the correction and the shorter output contract during
-            # prompt admission. A truncated or malformed response earns no credit.
+            # Compact visible summaries do not reduce the reasoning or findings allowance.
             suffix += "\nKeep the summary within 512 UTF-8 bytes. Include every required finding."
-            budgets = replace(
-                budgets, max_output_tokens=min(budgets.max_output_tokens or 2048, 2048)
-            )
         admissions: dict[str, PromptContextAdmission] = {}
         bridge_scopes: dict[str, ContextRequest] = {}
         bridge_anchors: dict[str, tuple[EvidenceRecord, ...]] = {}
@@ -1963,6 +1973,9 @@ def discover(
         analysis_accounted=analysis_accounted and coverage.enumeration_complete,
         bounded_stop=(
             status == "partial"
+            # An already exhausted stage can hold a new batch before dispatch.
+            # Its coverage remains pending without a paid-work receipt.
+            and tracker.provider_calls > 0
             and clean_limit_stop
             and not actual_failure
             and comment_stage

@@ -32,6 +32,7 @@ from ..v6_reassessment_parts import (
 from ..v6_reassessment_parts import refused as refuse_part_recovery
 from ..v6_reassessment_progress import is_zero_call_deferral
 from ..v6_recovery_ledger import (
+    PREPLAN_HOLD_REASONS,
     VALID_NON_SUBMISSION_PROOF_KINDS,
     AdvisoryProgressHint,
     CompletionReceiptRecord,
@@ -975,7 +976,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 )
             )
             summary = reconcile_immutable_records(intents, receipts)
-            from .inventory_hold_recovery import INVENTORY_FAILURE, prove_inventory_hold
+            from .inventory_hold_recovery import prove_inventory_hold
             from .result_persistence_flow import (
                 PublicationReplay,
                 recover_publication_candidate,
@@ -985,11 +986,32 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 superseded_unrecoverable_result_persistence_hold,
             )
 
-            inventory_holds = [h for h in holds if h.reason_code == INVENTORY_FAILURE]
+            inventory_holds = [
+                h for h in holds if h.reason_code in PREPLAN_HOLD_REASONS
+            ]
             if inventory_holds or request.recovered_inventory_hold is not None:
                 inventory_hold = (
                     inventory_holds[0] if len(inventory_holds) == 1 else None
                 )
+                inventory_review_comments: tuple[PaginatedRecord, ...] = ()
+                if inventory_hold is not None:
+                    rc_res = self.paginator.scan_rest(
+                        endpoint_id="pr_review_comments",
+                        path=(
+                            f"/repos/{request.owner}/{request.repo}/pulls/"
+                            f"{request.pull_request}/comments?per_page=100"
+                        ),
+                        event=request.event,
+                        visibility=request.visibility,
+                        granted_scopes=request.granted_scopes,
+                        progress_guard=guard,
+                        phase_name="inventory_hold_review_comments",
+                        now_epoch=self.now_fn(),
+                        execute_fn=self._throttled_page_executor(
+                            request=request, guard=guard, prior_hint=prior_hint
+                        ),
+                    )
+                    inventory_review_comments = rc_res.records
                 witness = (
                     prove_inventory_hold(
                         collected,
@@ -998,6 +1020,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                         owners=validated_owners,
                         comments=comment_records,
                         reviews=review_records,
+                        review_comments=inventory_review_comments,
                         client=self.client,
                         now=self.now_fn(),
                     )

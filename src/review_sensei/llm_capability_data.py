@@ -49,6 +49,40 @@ def _read_document(name: str, schema: str) -> Mapping[str, Any]:
     return _read_evidence(name, schema)[0]
 
 
+@dataclass(frozen=True)
+class GenerationPolicy:
+    optional_output_field: frozenset[str]
+    bounded_by_default: frozenset[str]
+    default_output_tokens: int
+    assessment_planning_tokens: int
+    assessment_framing_tokens: int
+    assessment_tokens_per_finding: int
+
+    def output_default(self, backend: str) -> int | None:
+        """Return the packaged wire request, independent of model capacity."""
+        return (
+            self.default_output_tokens if backend in self.bounded_by_default else None
+        )
+
+
+def packaged_generation_policy() -> GenerationPolicy:
+    """Adapter wire capabilities and planning policy, independent of model IDs."""
+    row = _read_document(PROFILE_RESOURCE, PROFILE_SCHEMA).get("generation_policy")
+    if not isinstance(row, dict) or set(row) != set(GenerationPolicy.__annotations__):
+        raise _invalid()
+    fields = dict(row)
+    for name, value in row.items():
+        if name in {"optional_output_field", "bounded_by_default"}:
+            if not isinstance(value, list) or not all(
+                type(item) is str and item for item in value
+            ):
+                raise _invalid()
+            fields[name] = frozenset(value)
+        elif type(value) is not int or not 1 <= value < 2**53:
+            raise _invalid()
+    return GenerationPolicy(**fields)
+
+
 def packaged_profile_rows() -> Mapping[str, dict[str, Any]]:
     rows = _read_document(PROFILE_RESOURCE, PROFILE_SCHEMA).get("profiles")
     if not isinstance(rows, dict) or not all(

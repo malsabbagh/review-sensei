@@ -45,6 +45,8 @@ from ..work_recovery import WorkRecoveryStore
 from .inference_config import (
     _facade,
     _plan_primary_stage_routes,
+    apply_profile_limits,
+    invocation_limits,
     resolve_review_inference,
 )
 from .parsers import (
@@ -68,6 +70,8 @@ def _run_evaluate(args: argparse.Namespace, *, argv: list[str]) -> int:
     )
 
     if args.mode == "fixture":
+        if set(invocation_limits(args)) - {"timeout_seconds"}:
+            raise ReviewInputError("operational stage controls require --mode live")
         if args.reasoning is not None or args.provider_options is not None:
             raise ReviewInputError("reasoning options require --mode live")
         if args.allow_live_model:
@@ -645,7 +649,10 @@ def _run_config_command(arguments: list[str]) -> int:
             cli_model=args.model,
             cli_reasoning=args.reasoning,
             cli_provider_options=options,
+            cli_limits=invocation_limits(args),
         )
+        if profile is not None:
+            resolved = apply_profile_limits(resolved, profile)
         if (
             profile
             and profile.endpoint_scope == "local"
@@ -679,6 +686,8 @@ def _run_config_command(arguments: list[str]) -> int:
             explicit_model=args.model,
             explicit_reasoning=args.reasoning,
             explicit_options=options,
+            explicit_limits=invocation_limits(args),
+            primary_limits=resolved.limits,
             run_profile=args.profile,
             endpoint=resolved.base_url,
         )
@@ -718,7 +727,9 @@ def _run_config_command(arguments: list[str]) -> int:
             print(
                 f"discovery {json.dumps(name)}: {route.backend} / {route.model}{detail}"
             )
-            for line in render_route_options(route, explain=args.explain):
+            for line in render_route_options(
+                route, explain=args.explain, configuration=configuration
+            ):
                 print(line)
         return 0
     except (OSError, ValueError, TypeError, ReviewSenseiError) as exc:

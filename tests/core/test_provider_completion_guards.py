@@ -159,7 +159,7 @@ class OllamaCompletionGuardTests(unittest.TestCase):
         with self.assertRaises(ProviderError):
             instance.complete(ProviderRequest(prompt="synthetic"))
         self.assertEqual(calls, [])
-        for cap in (True, 1.5, 0, -1, 16385):
+        for cap in (True, 1.5, 0, -1, 2**53):
             with self.subTest(cap=cap), self.assertRaises(ValueError):
                 OllamaProvider(model="qwen3.5:4b", max_output_tokens=cap)
 
@@ -174,7 +174,7 @@ class OllamaCompletionGuardTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
     def test_mutated_constructor_output_caps_refuse_before_transport(self):
-        for cap in (-1, 0, True, 1.5, 16385, "128"):
+        for cap in (-1, 0, True, 1.5, 2**53, "128"):
             instance, calls = provider(complete_document(), strict=True)
             instance.max_output_tokens = cap
             with self.subTest(cap=cap), self.assertRaises(ProviderError):

@@ -41,6 +41,7 @@ from ..v6_recovery_ledger import (
     BatchPlanRecord,
     CompletionReceiptRecord,
     DurableHoldRecord,
+    MaintainerStateRecord,
     NonSubmissionProofRecord,
     OwnerMarkerRecord,
     ReassessmentPartRecord,
@@ -164,6 +165,7 @@ class _CollectedLedger:
     batch_dispatches: tuple[BatchDispatchRecord, ...] = ()
     batch_attempts: tuple[BatchAttemptRecord, ...] = ()
     batch_outputs: tuple[BatchOutputRecord, ...] = ()
+    maintainer_states: tuple[MaintainerStateRecord, ...] = ()
     malformed_app_markers: tuple[tuple[int | None, str], ...] = ()
 
     def verified_plan_and_prompts(
@@ -801,6 +803,7 @@ class _CollectedLedger:
         generation: int,
         *,
         allow_check_run_intents: bool = False,
+        allow_command_reply_intents: bool = False,
     ) -> bool:
         """Return True when ``op_id`` / ``generation`` left zero analysis writes or intents."""
 
@@ -809,16 +812,27 @@ class _CollectedLedger:
         if any(
             (i.operation_id == op_id or i.operation_id.startswith(op_prefix))
             and not (allow_check_run_intents and i.effect_kind == "check_run")
+            and not (
+                allow_command_reply_intents
+                and i.operation_id == op_id
+                and i.effect_kind in {"inline_reply", "issue_reply"}
+            )
             for i in self.intents
         ) or any(
             i.generation is not None
             and i.generation == generation
             and not (allow_check_run_intents and i.effect_kind == "check_run")
+            and not (
+                allow_command_reply_intents
+                and i.operation_id == op_id
+                and i.effect_kind in {"inline_reply", "issue_reply"}
+            )
             for i in self.intents
         ):
             return False
         if any(
-            r.operation_id == op_id or r.operation_id.startswith(op_prefix)
+            (r.operation_id == op_id and not allow_command_reply_intents)
+            or r.operation_id.startswith(op_prefix)
             for r in self.receipts
         ) or any(
             ns.operation_id == op_id or ns.operation_id.startswith(op_prefix)
