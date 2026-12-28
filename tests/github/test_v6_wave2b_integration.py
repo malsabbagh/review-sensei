@@ -2183,6 +2183,38 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         )
         return rc, out
 
+    def test_duplicate_open_blocking_threads_block_rescan_approval(self) -> None:
+        self._seed_original_finding(blocking=True)
+        duplicate = copy.deepcopy(self.pr.review_threads[0])
+        duplicate["id"] = "THREAD-2"
+        self.pr.review_threads.append(duplicate)
+        fresh = self._rescan_above_original_thread()
+        self.assertIn(
+            "approval_blocking_thread_open", fresh["post_delivery_diagnostics"]
+        )
+        self.assertNotIn("approval_review_id", fresh)
+        self.assertEqual(
+            [r["state"] for r in self.pr.reviews], ["COMMENTED", "COMMENTED"]
+        )
+        self.assertEqual(
+            [thread["isResolved"] for thread in self.pr.review_threads], [False, False]
+        )
+
+    def test_duplicate_open_advisory_threads_allow_rescan_without_supersedes(
+        self,
+    ) -> None:
+        self._seed_original_finding(blocking=False)
+        duplicate = copy.deepcopy(self.pr.review_threads[0])
+        duplicate["id"] = "THREAD-2"
+        self.pr.review_threads.append(duplicate)
+        fresh = self._rescan_above_original_thread()
+        self.assertEqual(fresh["approval_review_id"], self.pr.reviews[-1]["id"])
+        _, intent = self._rescan_approval_intent()
+        self.assertNotIn(":supersedes:", intent.record_id)
+        self.assertEqual(
+            [thread["isResolved"] for thread in self.pr.review_threads], [False, False]
+        )
+
     def test_ambiguous_origin_threads_cannot_share_a_rescan_proof(self) -> None:
         rc, out = self._duplicate_origin_delivery(blocking=True)
         self.assertNotEqual(rc, 0)
