@@ -1,8 +1,12 @@
 """Keep the selected native approval and publication order current during bounded reads."""
 
 import hashlib
+import io
 import json
+import os
+from contextlib import redirect_stdout
 from copy import deepcopy
+from dataclasses import replace
 from itertools import product
 from unittest.mock import patch
 
@@ -706,6 +710,48 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
                 self.assertGreater(len(observed), last + 1)
                 self.assertEqual(self.checks["check_runs"][0]["conclusion"], "success")
 
+    def test_unmarked_app_comment_that_gains_a_marker_during_final_check_blocks_recovery(
+        self,
+    ):
+        self.provider_failure()
+        for verify, padding in product((False, True), (0, 100)):
+            comment = dict(
+                self.approval_effect,
+                id=2400,
+                submitted_at="2026-12-15T00:04:50Z",
+                body="Ordinary discussion",
+            )
+            self.other_publications = [
+                comment,
+                *(
+                    dict(self.approval, id=1200 + i, commit_id=TAG)
+                    for i in range(padding)
+                ),
+            ]
+            self.reads.clear()
+            self.assertEqual(
+                self.probe(verify=verify), "approved" if verify else "eligible"
+            )
+            last = sum("/check-runs?" in path for path, _ in self.reads)
+            checks = []
+
+            def edit(path, **kwargs):
+                row = deepcopy(self.read(path, **kwargs))
+                if "/check-runs?" in path:
+                    checks.append(path)
+                    if len(checks) == last:
+                        comment["body"] = effect_tag("later", "c" * 64)
+                return row
+
+            with (
+                self.subTest(verify=verify, padding=padding),
+                patch.object(policy, "api", edit),
+                self.assertRaisesRegex(policy.Ineligible, "App publication changed"),
+            ):
+                self.probe(verify=verify)
+            self.assertEqual(len(checks), last)
+            self.assertEqual(self.checks["check_runs"][0]["conclusion"], "success")
+
     def test_earlier_page_dismissal_during_closing_live_reads(self):
         self.provider_failure()
         self.other_publications = [
@@ -939,6 +985,81 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
                     self.probe(verify=verify, inspect=not verify)
                 self.assertEqual(change["state"], "DISMISSED")
                 self.assertEqual(self.approval["state"], "APPROVED")
+
+    def test_only_a_settled_blocking_rescan_can_attest_to_a_prior_command(self):
+        from review_sensei.models import ReviewComment
+        from tests.github.test_v6_wave2b_integration import V6Wave2BIntegrationTests
+
+        # Feed the consumer the terminal JSON emitted by v6-run. A check can
+        # fail in both branches even though only one carries ordering proof.
+        for can_request_changes in (True, False):
+            with self.subTest(can_request_changes=can_request_changes):
+                h = V6Wave2BIntegrationTests()
+                try:
+                    h.setUp()
+                    if not can_request_changes:
+                        h.pull.pop("user")
+                    h.source_comment.update(id=99, body="@reviewsensei rescan")
+                    context = h._fresh_context()
+                    context.service.review.return_value = replace(
+                        context.service.review.return_value,
+                        comments=(
+                            ReviewComment(
+                                "src/a.py",
+                                1,
+                                "Check the input before using the value.",
+                                severity="high",
+                                blocking=True,
+                                effective_blocking=True,
+                            ),
+                        ),
+                    )
+                    output = io.StringIO()
+                    with (
+                        patch.dict(
+                            os.environ,
+                            GITHUB_ACTIONS="true",
+                            GITHUB_RUN_ID=str(h.pr.run_id),
+                            GITHUB_RUN_ATTEMPT="1",
+                        ),
+                        patch(
+                            "tests.github.test_v6_wave2b_integration.redirect_stdout",
+                            return_value=redirect_stdout(output),
+                        ),
+                        patch(
+                            "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+                            return_value=context,
+                        ),
+                    ):
+                        rc, _ = h._invoke_cli(
+                            "issue_comment", require_published_verdict=True
+                        )
+                    result = json.loads(output.getvalue())
+                    self.assertEqual(result["check_conclusion"], "failure")
+                    self.assertTrue(result["lease_released"])
+                    self.assertEqual(result["coordinator_state"], "IDLE")
+                    self.assertEqual(
+                        policy.settled_publication(result), can_request_changes
+                    )
+                    self.assertFalse(policy.settled_rescan(result))
+                    self.assertEqual(len(h.pr.reviews), 1)
+                    if can_request_changes:
+                        self.assertEqual((rc, result["status"]), (0, "completed"))
+                        self.assertEqual(h.pr.reviews[0]["state"], "CHANGES_REQUESTED")
+                        self.assertEqual(result["published_review_verdict"], 1)
+                        self.assertIn("consumer_command_scope", result)
+                        self.assertIn("consumer_marker_sha256", result)
+                    else:
+                        self.assertEqual((rc, result["status"]), (1, "hold"))
+                        self.assertEqual(h.pr.reviews[0]["state"], "COMMENTED")
+                        self.assertEqual(
+                            result["diagnostic"], "v6_published_verdict_unverified"
+                        )
+                        self.assertNotIn("published_review_verdict", result)
+                        self.assertNotIn("consumer_command_scope", result)
+                        self.assertNotIn("consumer_marker_sha256", result)
+                finally:
+                    h.doCleanups()
 
     def test_same_revision_requires_a_distinct_prior_nonapproving_publication(self):
         self.provider_failure()

@@ -1996,9 +1996,10 @@ def probe(
     if reads.tail and all(row.review_id != approved for row in reads.tail[1]):
         confirm_witness(approved)
     confirm_inventory()
-    # The inventory may overlap a dismissal or marker edit on any page.
-    # Recheck every relied-on ID and the first unoccupied review position.
-    for review_id in sorted(witnesses | {approved}):
+    # An ordinary App comment can acquire a marker without adding a row.
+    # Recheck all App reviews for this commit, on every page, under the same
+    # request and time limits. Confirm the end separately for new submissions.
+    for review_id in sorted(approval.identities):
         confirm_witness(review_id)
     reads.confirm_end(ctx.repository, pr)
     return {

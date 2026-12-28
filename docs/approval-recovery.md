@@ -807,8 +807,9 @@ holds before review.
   earlier approvals and tied change requests on previous pages. The retry
   must still have the same attempt number and triggering actor. After the
   closing workflow inventory, PR and App check, the verifier confirms every
-  relied-on review by ID and checks that the first position beyond the
-  observed review history is still empty.
+  App review on this commit by ID, including ordinary comments that could
+  gain a publication marker. It then checks that the first position beyond
+  the observed review history is still empty.
   A full final page requires another read to confirm the end of history.
   Exhausted limits, overlapping pages or a missing verdict stop recovery.
   Downstream recovery only accepts PRs targeting the repository's default
