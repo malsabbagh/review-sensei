@@ -710,6 +710,11 @@ holds before review.
   the declared order. The job lookup must agree with the attempt listing,
   including both timestamps and the steps. A missing step alone proves
   nothing. This path can use inference and cannot grant approval.
+- A successful review step can already have published a verdict, even
+  when diagnostics later fail or the run is cancelled. A human retry
+  requires the original numbered step log to prove a policy skip or
+  analysis without a write and zero calls, bound to that run and those
+  revisions. A published verdict or missing proof stops this retry.
 - For a failed review step, the same ordinary retry rule applies to both
   log sources. The first attempt must show a separate diagnostic bound to
   this run, an idle coordinator, a released lease and zero calls in the

@@ -150,12 +150,24 @@ class ConsumerWorkflowContractTest(unittest.TestCase):
 
 
 class ConsumerApprovalTest(ConsumerApprovalFixture):
+    def nonpublishing_success(self):
+        outcome = runner.V6PilotRunOutcome(
+            status="skipped", slot_key=SLOT, diagnostic="v6_policy_writes_disabled"
+        ).to_dict()
+        outcome["consumer_retry_binding"] = policy.attestation(RID, 7, HEAD, BASE, 21)
+        return outcome
+
     @contextmanager
     def successful_review(self):
         with (
             patch.dict(self.original, conclusion="success"),
             patch.dict(self.job, conclusion="success"),
             patch.dict(self.job["steps"][6], conclusion="success"),
+            patch.object(
+                self,
+                "log_bytes",
+                self.rescan_bytes(self.nonpublishing_success(), at="00:00:00"),
+            ),
         ):
             yield
 
@@ -285,10 +297,43 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
                 )
                 pilot.assert_not_called()
                 lease.assert_not_called()
-                # The same cancellation after a successful review has no failed
-                # review to reconcile and can still take the human retry path.
+                # Success alone cannot replace the actual provider hold.
                 with patch.dict(self.job["steps"][6], conclusion="success"):
+                    with self.assertRaises(policy.Ineligible):
+                        self.probe(verify=True)
+                    self.log_bytes = self.rescan_bytes(
+                        self.nonpublishing_success(), at="00:00:00"
+                    )
                     self.assertEqual(self.probe(verify=True), "review")
+                    self.log_bytes = terminal(self.original_outcome)
+
+    def test_human_success_retry_requires_an_unspent_bound_nonpublication(self):
+        skipped = self.nonpublishing_success()
+        for change in (
+            {"consumer_retry_binding": policy.attestation(RID, 7, HEAD, BASE, 22)},
+            {
+                "status": "analyzed",
+                "diagnostic": None,
+                "model_calls_started": 1,
+                "operation_model_calls_total": 1,
+            },
+            {"receipt_record_id": "receipt:2"},
+            {"operation_model_calls_total": "unknown"},
+            {"generation": 1, "coordinator_state": "RECONCILING"},
+            {"diagnostic": "unknown"},
+        ):
+            with self.subTest(change=change), self.successful_review():
+                self.log_bytes = self.rescan_bytes(
+                    dict(skipped, **change), at="00:00:00"
+                )
+                # A clean record elsewhere in the archive cannot replace it.
+                self.post_step_log = self.rescan_bytes(skipped, at="00:00:00")
+                with self.assertRaises(policy.Ineligible):
+                    self.probe(verify=True)
+        with self.successful_review():
+            self.log_bytes = b""
+            with self.assertRaises(policy.Ineligible):
+                self.probe(verify=True)
 
     def test_only_a_verified_human_can_restart_an_interrupted_plan_only_run(self):
         plan = self.jobs["jobs"][0]
@@ -376,10 +421,20 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
             )
             with (
                 self.subTest(outcome=outcome),
+                patch.object(
+                    self,
+                    "log_bytes",
+                    self.rescan_bytes(self.nonpublishing_success(), at="00:00:00"),
+                ),
                 patch.dict(self.job["steps"][6], conclusion=outcome),
                 patch.dict(self.job, changes),
             ):
                 self.assertEqual(self.probe(verify=True), "review")
+                if outcome == "success":
+                    self.log.assert_called_once_with(
+                        SLUG, self.job, nonpublishing_success=True
+                    )
+                    self.log.reset_mock()
                 for row, invalid in (
                     (self.file, {"content": "bm90LXRoZS1jYWxsZXI="}),
                     (self.tag, {"verification": {"verified": False}}),
@@ -796,9 +851,9 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
         # the actual first attempt before entering ordinary review.
         review = WorkflowOperation(HEAD, "review", MagicMock(), base_sha=BASE)
         config = self.t / ".reviewsensei.yml"
-        # Retain four transport reads after authenticating both caller
-        # revisions and the recorded signed workflow on this ordinary path.
-        limit = 16 + 3
+        # Retain four transport reads after authentication, a job read and
+        # the two requests for the first attempt's numbered step archive.
+        limit = 19 + 1 + 2
         config.write_text(f"schema: 1\napi_request_limit: {limit}\n")
         reads = []
 
@@ -833,8 +888,13 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
         self.assertEqual(
             [urlsplit(url).path for url in reads], ["/user", "/installation"] * 2
         )
+        self.log.assert_called_once_with(SLUG, self.job, nonpublishing_success=True)
         self.assertEqual(
-            len(reads) + len(self.reads) + 2 * runner.EVENT_READ_ATTEMPTS, limit
+            len(reads)
+            + len(self.reads)
+            + 2 * self.log.call_count
+            + 2 * runner.EVENT_READ_ATTEMPTS,
+            limit,
         )
 
     def test_retry_charges_coordinator_and_keeps_one_release_in_budget(self):
@@ -879,7 +939,13 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
 
         def exercise(config, *, coordinator, workflow_token_transport, **_):
             config.workflow_operation.verify()
-            allowance = limit - len(self.reads) - 2 * runner.EVENT_READ_ATTEMPTS
+            self.log.assert_called_once_with(SLUG, self.job, nonpublishing_success=True)
+            allowance = (
+                limit
+                - len(self.reads)
+                - 2 * self.log.call_count
+                - 2 * runner.EVENT_READ_ATTEMPTS
+            )
             self.assertGreater(allowance, available)
             for _ in range(allowance - available):
                 workflow_token_transport.request("GET", "/user")
@@ -908,6 +974,7 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
 
         for available in (1, 3, 4):
             self.reads.clear()
+            self.log.reset_mock()
             calls.clear()
             with (
                 self.subTest(available=available),
@@ -1034,8 +1101,34 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
         self.assertIsNone(published["diagnostic"])
         self.assertEqual(published["published_review_verdict"], 1)
         self.assertEqual(published["check_conclusion"], "failure")
-        with self.successful_review():
-            self.assertEqual(self.probe(verify=True), "review")
+        # The runner returned zero and actually published a blocking verdict.
+        # Interrupted diagnostics must not turn that write into new inference.
+        for conclusion in ("success", "failure", "cancelled", "timed_out"):
+            with (
+                self.subTest(cleanup=conclusion),
+                self.successful_review(),
+                patch.dict(self.original, conclusion=conclusion),
+                patch.dict(self.job, conclusion=conclusion),
+                patch.dict(self.job["steps"][-1], conclusion=conclusion),
+                patch.object(
+                    self, "log_bytes", self.rescan_bytes(published, at="00:00:00")
+                ),
+                patch.object(
+                    runner, "run_v6_pilot", side_effect=AssertionError("inference")
+                ) as pilot,
+                patch.object(
+                    runner, "V6CoordinatorClient", side_effect=AssertionError("lease")
+                ) as lease,
+            ):
+                with self.assertRaises(ReviewInputError) as rejected:
+                    self.cli("pull_request", review)
+                self.assertEqual(
+                    rejected.exception.diagnostic, "v6_retry_approval_unverified"
+                )
+                pilot.assert_not_called()
+                lease.assert_not_called()
+        self.assertEqual(self.reads.count(("actions/jobs/32", SLUG)), 4)
+        command_start = len(self.reads)
         # A reported failure paired with this zero-exit payload is contradictory.
         with patch.object(self, "log_bytes", terminal(published)):
             with self.assertRaises(policy.Ineligible):
@@ -1158,7 +1251,7 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
                 self.assertNotIn("consumer_rescan_binding", incomplete)
         # Both ordinary-command histories above were checked for inspection
         # and retry. Each looked up the original job before opening any logs.
-        self.assertEqual(self.reads.count(("actions/jobs/32", SLUG)), 4)
+        self.assertEqual(self.reads[command_start:].count(("actions/jobs/32", SLUG)), 4)
         start = len(self.reads)
         with (
             patch.dict(self.job, completed_at="2026-12-15T00:06:00Z"),

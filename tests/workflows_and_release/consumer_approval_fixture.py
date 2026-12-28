@@ -139,7 +139,7 @@ class ConsumerApprovalFixture(unittest.TestCase):
             )
         )
 
-    def recorded_outcome(self, repo, job):
+    def recorded_outcome(self, repo, job, *, nonpublishing_success=False):
         self.assertEqual(repo, getattr(self, "log_repository", SLUG))
         if job["run_id"] == 21:
             raw = self.log_bytes
@@ -149,7 +149,9 @@ class ConsumerApprovalFixture(unittest.TestCase):
             self.assertEqual(job["run_id"], 45)
             raw = self.rescan_bytes(self.other_result, at="00:04:00")
         archive = self.attempt_archive(raw, getattr(self, "post_step_log", b""))
-        return policy.review_step_outcome(archive, job)
+        return policy.review_step_outcome(
+            archive, job, nonpublishing_success=nonpublishing_success
+        )
 
     def probe(self, verify=False, inspect=False, *, attempt=2, **options):
         # The live run is still on attempt one at inspection time. The

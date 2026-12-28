@@ -762,7 +762,7 @@ class ApprovalLogTooLarge(Ineligible):
     """The compressed archive or selected step exceeds its approval limit."""
 
 
-def read_job_outcome(repository, job):
+def read_job_outcome(repository, job, *, nonpublishing_success=False):
     # Job logs concatenate steps with second-precision timestamps. GitHub's
     # attempt archive keeps their streams separate, even in the same second.
     require(
@@ -773,7 +773,11 @@ def read_job_outcome(repository, job):
     return read_log(
         repository,
         path,
-        lambda stream: review_step_outcome(stream.read(MAX_ATTEMPT_ARCHIVE + 1), job),
+        lambda stream: review_step_outcome(
+            stream.read(MAX_ATTEMPT_ARCHIVE + 1),
+            job,
+            nonpublishing_success=nonpublishing_success,
+        ),
     )
 
 
@@ -906,18 +910,21 @@ def _read_child(command, env, decode, timeout, label):
         return result
 
 
-def review_step_outcome(data, job):
+def review_step_outcome(data, job, *, nonpublishing_success=False):
     """Read only GitHub's numbered review-step member. Never extract files."""
     if len(data) > MAX_ATTEMPT_ARCHIVE:
         raise ApprovalLogTooLarge("Attempt log archive exceeds the size limit.")
     require(data, "Empty attempt log archive.")
     reviews = [step for step in job["steps"] if step["name"] == REVIEW]
+    # Only the ordinary human path can examine a completed success
+    # followed by a failed or interrupted cleanup. It cannot grant approval.
+    conclusion = "success" if nonpublishing_success else job["conclusion"]
     require(
         job["name"] == "review / v6"
-        and job["conclusion"] in ("failure", "success")
+        and conclusion in ("failure", "success")
         and len(reviews) == 1
         and reviews[0].get("status") == "completed"
-        and reviews[0].get("conclusion") == job["conclusion"],
+        and reviews[0].get("conclusion") == conclusion,
         "Missing or inconsistent completed review step.",
     )
     index = reviews[0].get("number")
@@ -951,10 +958,10 @@ def review_step_outcome(data, job):
 
 def terminal_outcome(lines, job, *, step_scoped=False):
     # Only a verified successful review step can omit GitHub's exit-1 marker.
-    success = job.get("conclusion") == "success"
     reviews = [s for s in job["steps"] if s["name"] == REVIEW]
     require(len(reviews) == 1, "Original review step is missing or ambiguous.")
     step = reviews[0]
+    success = step.get("conclusion") == "success"
     start = timestamp(step["started_at"]).replace(microsecond=0)
     end = timestamp(step["completed_at"]).replace(microsecond=0)
     require(step_scoped, "A review receipt requires an isolated step log.")
@@ -1907,8 +1914,35 @@ def probe(
         )
         confirm_original_job(actual, lambda path: requests.read(path, repository=slug))
         return ordinary_review()
+    if human and review_results == ["success"]:
+        # A zero exit can also mean a published verdict. Verify the review
+        # step itself, even if a later diagnostics upload failed or timed out.
+        require(
+            current["referenced_workflows"] == original["referenced_workflows"]
+            and original["conclusion"]
+            in ("success", "failure", "cancelled", "timed_out")
+            and actual["conclusion"] in ("success", "failure", "cancelled", "timed_out")
+            and plan["conclusion"] == "success"
+            and actual["labels"] in (["ubuntu-latest"], ["ubicloud-standard-2"])
+            and known_step_layout(actual["steps"], DECLARED_STEPS)
+            and [s["conclusion"] for s in actual["steps"] if s["name"] == MARKER]
+            == ["success"],
+            "Unconfirmed successful review step.",
+        )
+        confirm_original_job(actual, lambda path: requests.read(path, repository=slug))
+        requests.reserve(2)  # Attempt archive and its signed download.
+        result = read_job_outcome(ctx.repository, actual, nonpublishing_success=True)
+        binding = result.get("consumer_retry_binding")
+        payload = {k: v for k, v in result.items() if k != "consumer_retry_binding"}
+        require(
+            exact_binding(binding, attestation(rid, pr, head, target[2], run_id))
+            and confirmed_nonpublication(payload)
+            and payload["model_calls_started"] == 0,
+            "A completed review cannot be repeated without proof of nonpublication.",
+        )
+        return ordinary_review()
     if human and (
-        review_results in (["success"], ["skipped"])
+        review_results == ["skipped"]
         or (actual["conclusion"] == "skipped" and actual["steps"] == [])
     ):
         require(
