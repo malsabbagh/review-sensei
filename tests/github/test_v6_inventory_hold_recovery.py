@@ -20,6 +20,7 @@ from review_sensei_github.v6_recovery_ledger import (
     CompletionReceiptRecord,
     DurableHoldRecord,
     MaintainerStateRecord,
+    NonSubmissionProofRecord,
     OwnerMarkerRecord,
     ReassessmentPartRecord,
     ResultManifestRecord,
@@ -2070,3 +2071,223 @@ def test_preplan_hold_rejects_orphan_or_extra_command_receipt(hosted, case):
         )
     _held(h, SETUP)
     _assert_blocked(h)
+
+
+def _seed_aborted_check_only_gen(
+    h,
+    *,
+    head=HELD,
+    include_proof=True,
+    proof_kind="pre_dispatch_terminal_abort",
+    proof_payload_sha256=None,
+    proof_generation=None,
+    proof_head_sha=None,
+    proof_operation_id=None,
+    proof_slot_key=None,
+    non_app_proof=False,
+    include_receipt=False,
+    include_native_check=False,
+):
+    assert _run(h, "a" * 40)[0] == 0
+    gen = h.store.generation + 1
+    epoch = h.store.lease_epoch + 1
+    slot_key = h.store.slot_key
+    owner_op = (
+        f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:{head[:12]}:pr_review_publish"
+    )
+    check_op = f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:{head}:check"
+    _append_owner_and_sync(h, op_id=owner_op, head=head, gen=gen, epoch=epoch)
+    owner_row = _records(h, OwnerMarkerRecord)[-1][0]
+    bot_user = dict(owner_row["user"])
+    app_id = owner_row["performed_via_github_app"]["id"]
+    payload_sha = "c" * 64
+    tag = f"<!-- reviewsensei:v6:effect op={check_op} sha256={payload_sha} -->"
+    check_projection = {
+        "name": "ReviewSensei",
+        "head_sha": head,
+        "status": "completed",
+        "conclusion": "action_required",
+        "output": {
+            "title": "ReviewSensei",
+            "summary": "pre-dispatch aborted",
+            "text": tag,
+        },
+    }
+    intent_rec = WriteIntentRecord(
+        record_id=f"intent:{check_op}:{epoch}",
+        operation_id=check_op,
+        pr_head_sha=head,
+        effect_kind="check_run",
+        target_location=f"/repos/{h.slug}/check-runs",
+        target_digest=canonical_sha256(check_projection),
+        payload_sha256=payload_sha,
+        writer_epoch=epoch,
+        generation=gen,
+    )
+    intent_row = h.pr.add_comment(format_v6_record_comment(intent_rec))
+    proof_row = None
+    if include_proof:
+        proof_rec = NonSubmissionProofRecord(
+            record_id=f"non-submission:{check_op}:{gen}:{epoch}",
+            slot_key=proof_slot_key or slot_key,
+            generation=gen if proof_generation is None else proof_generation,
+            operation_id=proof_operation_id or check_op,
+            pr_head_sha=proof_head_sha or head,
+            proof_kind=proof_kind,
+            payload_sha256=proof_payload_sha256 or payload_sha,
+            recorded_at="2025-11-29T01:33:21Z",
+            http_status=None if proof_kind == "pre_dispatch_terminal_abort" else 422,
+            diagnostic="check_pre_dispatch_aborted",
+        )
+        proof_row = h.pr.add_comment(format_v6_record_comment(proof_rec))
+        if non_app_proof:
+            proof_row["user"] = {"login": "external-user", "id": 999999, "type": "User"}
+            proof_row.pop("performed_via_github_app", None)
+    if include_receipt:
+        h.pr.add_comment(
+            format_v6_record_comment(
+                CompletionReceiptRecord(
+                    record_id=f"receipt:{check_op}:{epoch}",
+                    operation_id=check_op,
+                    writer_epoch=epoch,
+                    github_effect_id=5555,
+                    payload_sha256=payload_sha,
+                    completed_at="2025-11-29T01:33:22Z",
+                )
+            )
+        )
+    if include_native_check:
+        h.pr.check_runs.append(
+            {
+                **check_projection,
+                "id": 5555,
+                "app": {"id": app_id},
+            }
+        )
+    h.store.state = "RECONCILING"
+    h.store.token_cleared = True
+    h.store.last_reason_code = "v6_lease_hold"
+    h.store.calls.clear()
+    return gen, owner_row, intent_row, proof_row, bot_user, app_id, check_op
+
+
+def test_proven_check_pre_dispatch_abort_bypasses_missing_inventory_hold(hosted):
+    h = hosted
+    gen, owner_row, intent_row, proof_row, _, _, check_op = (
+        _seed_aborted_check_only_gen(h)
+    )
+    old_ledger = deepcopy(h.pr.comments)
+    rc, result, prepared, calls = _run(h, NEW)
+    assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+    assert result["generation"] == gen + 1
+    assert h.pr.comments[: len(old_ledger)] == old_ledger
+    writes = [(r, b) for r, b in h.store.calls if not r.endswith("/status")]
+    assert writes[0][0].endswith("/complete-reconcile")
+    assert writes[0][1]["reconciliation_outcome"] == "proved_not_submitted"
+    assert writes[0][1]["reconciliation_evidence"] == {
+        "old_generation": gen,
+        "old_owner_comment_id": owner_row["id"],
+        "intent_resolutions": [
+            {
+                "operation_id": check_op,
+                "intent_comment_id": intent_row["id"],
+                "proof_comment_id": proof_row["id"],
+                "resolution": "proved_not_submitted",
+            }
+        ],
+    }
+    assert writes[1][0].endswith("/acquire") and writes[1][1]["head_sha"] == NEW
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing_proof",
+        "wrong_proof_kind",
+        "payload_sha256_mismatch",
+        "generation_mismatch",
+        "pr_head_sha_mismatch",
+        "operation_id_mismatch",
+        "slot_key_mismatch",
+        "non_app_authored",
+        "receipt_exists",
+        "native_check_exists",
+    ],
+)
+def test_missing_inventory_hold_preserved_without_strict_pre_dispatch_abort_proof(
+    hosted, case
+):
+    h = hosted
+    kwargs = {}
+    if case == "missing_proof":
+        kwargs["include_proof"] = False
+    elif case == "wrong_proof_kind":
+        kwargs["proof_kind"] = "definitive_github_rejection"
+    elif case == "payload_sha256_mismatch":
+        kwargs["proof_payload_sha256"] = "0" * 64
+    elif case == "generation_mismatch":
+        kwargs["proof_generation"] = 1
+    elif case == "pr_head_sha_mismatch":
+        kwargs["proof_head_sha"] = "1" * 40
+    elif case == "operation_id_mismatch":
+        kwargs["proof_operation_id"] = (
+            f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:{HELD}:other"
+        )
+    elif case == "slot_key_mismatch":
+        kwargs["proof_slot_key"] = (
+            f"v6-pr:github.com:1:2:{workflow.REPO_ID}:{workflow.PR_NUMBER + 1}"
+        )
+    elif case == "non_app_authored":
+        kwargs["non_app_proof"] = True
+    elif case == "receipt_exists":
+        kwargs["include_receipt"] = True
+    elif case == "native_check_exists":
+        kwargs["include_native_check"] = True
+
+    gen, *_ = _seed_aborted_check_only_gen(h, **kwargs)
+    before = deepcopy((h.pr.comments, h.pr.check_runs, h.pr.reviews))
+    observed = []
+    orig = V6RecoveryEngine.reconcile_takeover_read_only
+
+    def record_takeover(self, *args, **kw):
+        res = orig(self, *args, **kw)
+        observed.append(res)
+        return res
+
+    with patch.object(
+        V6RecoveryEngine, "reconcile_takeover_read_only", new=record_takeover
+    ):
+        rc, result, prepared, calls = _run(h, NEW)
+    assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+    assert result["diagnostic"] == "unresolved_durable_hold"
+    assert len(observed) == 1
+    assert observed[0].blocker == "unresolved_durable_hold"
+    assert observed[0].missing_evidence == ("inventory_hold_witness",)
+    assert h.store.generation == gen
+    assert (h.pr.comments, h.pr.check_runs, h.pr.reviews) == before
+
+
+def test_missing_inventory_hold_preserved_when_check_runs_not_scanned(hosted):
+    h = hosted
+    gen, *_ = _seed_aborted_check_only_gen(h)
+    before = deepcopy((h.pr.comments, h.pr.check_runs, h.pr.reviews))
+    observed = []
+    orig = V6RecoveryEngine.reconcile_takeover_read_only
+
+    def without_check_scan(self, *args, **kwargs):
+        kwargs["scan_check_runs"] = False
+        res = orig(self, *args, **kwargs)
+        observed.append(res)
+        return res
+
+    with patch.object(
+        V6RecoveryEngine, "reconcile_takeover_read_only", new=without_check_scan
+    ):
+        rc, result, prepared, calls = _run(h, NEW)
+    assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+    assert result["diagnostic"] == "unresolved_durable_hold"
+    assert len(observed) == 1
+    assert observed[0].blocker == "unresolved_durable_hold"
+    assert observed[0].missing_evidence == ("inventory_hold_witness",)
+    assert h.store.generation == gen
+    assert (h.pr.comments, h.pr.check_runs, h.pr.reviews) == before

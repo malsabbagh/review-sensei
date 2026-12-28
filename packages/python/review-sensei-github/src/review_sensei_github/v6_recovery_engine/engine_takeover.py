@@ -3195,6 +3195,61 @@ class _V6TakeoverBase:
                 collected.assessment_parts, prior_op
             )
             pending_deferred_intents.extend(unconfirmed_ids)
+
+        def _match_non_submission_proof(
+            intent: WriteIntentRecord,
+        ) -> tuple[NonSubmissionProofRecord | None, int | None]:
+            intent_gen = (
+                intent.generation
+                if intent.generation is not None
+                else effective_old_gen
+            )
+            for proof in non_submissions:
+                if (
+                    proof.operation_id == intent.operation_id
+                    and proof.generation == intent_gen
+                    and proof.payload_sha256 == intent.payload_sha256
+                    and proof.pr_head_sha == intent.pr_head_sha
+                    and proof.slot_key == slot_key
+                    and proof.proof_kind in VALID_NON_SUBMISSION_PROOF_KINDS
+                ):
+                    pcid = collected.comment_ids_by_record_id.get(proof.record_id)
+                    if pcid is not None:
+                        return proof, pcid
+            return None, None
+
+        check_runs_by_head: dict[str, tuple[PaginatedRecord, ...]] = {}
+
+        def _scan_check_runs_for_head(head_sha: str) -> tuple[PaginatedRecord, ...]:
+            if head_sha not in check_runs_by_head:
+                cr_res = self.paginator.scan_rest(
+                    endpoint_id="check_runs_and_suites",
+                    path=(
+                        f"/repos/{owner}/{repo}/commits/"
+                        f"{head_sha}/check-runs?filter=all&per_page=100"
+                    ),
+                    event=event,
+                    visibility=visibility,
+                    granted_scopes=granted_scopes,
+                    progress_guard=guard,
+                    phase_name=f"takeover_scan_check_runs:{head_sha[:7]}",
+                    now_epoch=self.now_fn(),
+                    execute_fn=exec_fn,
+                    record_extractor=lambda body: tuple(
+                        PaginatedRecord.from_payload(
+                            item.get("id", item.get("node_id")), item
+                        )
+                        for item in (
+                            body.get("check_runs", ())
+                            if isinstance(body, Mapping)
+                            else body
+                        )
+                        if isinstance(item, Mapping)
+                    ),
+                )
+                check_runs_by_head[head_sha] = cr_res.records
+            return check_runs_by_head[head_sha]
+
         # Losing the hold itself must not convert a check-only automatic
         # writer into an ordinary completed review.
         missing_inventory_hold = (
@@ -3214,6 +3269,48 @@ class _V6TakeoverBase:
                 for p in collected.batch_plan_manifests
             )
         )
+        # Allow a sole check_run intent proved aborted before dispatch with zero
+        # receipts and zero matching native check runs to flow through normal
+        # non-submission reconciliation instead of wedging as a missing hold.
+        if (
+            missing_inventory_hold
+            and not unresolved_holds
+            and not pending_dispatches
+            and not pending_deferred_intents
+            and expected_app_id is not None
+            and scan_check_runs
+            and recovered_inventory_hold is None
+        ):
+            check_intent = target_intents[0]
+            has_receipt = any(
+                r.operation_id == check_intent.operation_id for r in receipts
+            )
+            matched_check_proof, matched_check_proof_cid = _match_non_submission_proof(
+                check_intent
+            )
+            if (
+                not has_receipt
+                and matched_check_proof is not None
+                and matched_check_proof_cid is not None
+                and matched_check_proof.proof_kind == "pre_dispatch_terminal_abort"
+            ):
+                check_runs = _scan_check_runs_for_head(check_intent.pr_head_sha)
+                matched_check_ids, contradictory_check = (
+                    _match_native_effects_for_intent(
+                        check_intent,
+                        review_writer=collected.review_writers.get(check_intent),
+                        expected_app_id=expected_app_id,
+                        expected_bot_login=expected_bot_login,
+                        expected_bot_user_id=expected_bot_user_id,
+                        reviews=review_res.records,
+                        issue_comments=comment_res.records,
+                        review_comments=review_comments,
+                        check_runs=check_runs,
+                        review_threads=review_threads,
+                    )
+                )
+                if not matched_check_ids and not contradictory_check:
+                    missing_inventory_hold = False
         if (
             missing_inventory_hold
             or unresolved_holds
@@ -3338,7 +3435,6 @@ class _V6TakeoverBase:
                 operation_model_calls_unknown=op_calls_unknown,
             )
 
-        check_runs_by_head: dict[str, tuple[PaginatedRecord, ...]] = {}
         # The sole confirmed check for an inventory witness has already had
         # the stricter bound NativeCheck.scan() readback above.
         if scan_check_runs and recovered_inventory_hold is None:
@@ -3348,33 +3444,8 @@ class _V6TakeoverBase:
                     "pr_check_run",
                     "check_run_write",
                     "check_publish",
-                } and (intent.pr_head_sha not in check_runs_by_head):
-                    cr_res = self.paginator.scan_rest(
-                        endpoint_id="check_runs_and_suites",
-                        path=(
-                            f"/repos/{owner}/{repo}/commits/"
-                            f"{intent.pr_head_sha}/check-runs?filter=all&per_page=100"
-                        ),
-                        event=event,
-                        visibility=visibility,
-                        granted_scopes=granted_scopes,
-                        progress_guard=guard,
-                        phase_name=f"takeover_scan_check_runs:{intent.pr_head_sha[:7]}",
-                        now_epoch=self.now_fn(),
-                        execute_fn=exec_fn,
-                        record_extractor=lambda body: tuple(
-                            PaginatedRecord.from_payload(
-                                item.get("id", item.get("node_id")), item
-                            )
-                            for item in (
-                                body.get("check_runs", ())
-                                if isinstance(body, Mapping)
-                                else body
-                            )
-                            if isinstance(item, Mapping)
-                        ),
-                    )
-                    check_runs_by_head[intent.pr_head_sha] = cr_res.records
+                }:
+                    _scan_check_runs_for_head(intent.pr_head_sha)
 
         receipt_by_op_payload: dict[tuple[str, str], CompletionReceiptRecord] = {
             (r.operation_id, r.payload_sha256): r for r in summary.matched_receipts
@@ -3506,27 +3577,7 @@ class _V6TakeoverBase:
                 )
                 continue
 
-            intent_gen = (
-                intent.generation
-                if intent.generation is not None
-                else effective_old_gen
-            )
-            matched_proof: NonSubmissionProofRecord | None = None
-            matched_proof_cid: int | None = None
-            for proof in non_submissions:
-                if (
-                    proof.operation_id == intent.operation_id
-                    and proof.generation == intent_gen
-                    and proof.payload_sha256 == intent.payload_sha256
-                    and proof.pr_head_sha == intent.pr_head_sha
-                    and proof.slot_key == slot_key
-                    and proof.proof_kind in VALID_NON_SUBMISSION_PROOF_KINDS
-                ):
-                    pcid = collected.comment_ids_by_record_id.get(proof.record_id)
-                    if pcid is not None:
-                        matched_proof = proof
-                        matched_proof_cid = pcid
-                        break
+            matched_proof, matched_proof_cid = _match_non_submission_proof(intent)
 
             if matched_proof is not None and matched_proof_cid is not None:
                 unsubmitted.append(intent)
