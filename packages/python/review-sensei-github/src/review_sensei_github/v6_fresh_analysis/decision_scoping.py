@@ -539,11 +539,16 @@ _ALLOWED_DECISION_REASONS = frozenset(reason.value for reason in DecisionReason)
 def _reconstruct_unprocessed_reasons_from_origin(
     origin_provenance: Mapping[str, Any] | None,
     *,
+    raw_candidates: Sequence[Mapping[str, Any]],
+    raw_reasons: Mapping[Any, Any],
     kept_indices: Sequence[int],
-    kept_candidates: Sequence[Mapping[str, object]],
     unprocessed_kept: int,
 ) -> dict[str, int] | None:
-    """Recompute exact unprocessed reason counts for kept rows from origin provenance."""
+    """Recompute exact unprocessed reason counts for kept rows from origin provenance.
+
+    Requires the provenance histogram across all original unprocessed rows to match
+    ``raw_reasons`` exactly before deriving the scoped counts.
+    """
 
     if (
         not isinstance(origin_provenance, Mapping)
@@ -553,8 +558,20 @@ def _reconstruct_unprocessed_reasons_from_origin(
     orig_cands = origin_provenance.get("candidates")
     if not isinstance(orig_cands, Mapping):
         return None
-    counts: Counter[str] = Counter()
-    for orig_idx, cand in zip(kept_indices, kept_candidates, strict=True):
+    expected_raw_reasons: dict[str, int] = {}
+    for key, count in raw_reasons.items():
+        if (
+            not isinstance(key, str)
+            or key not in _ALLOWED_DECISION_REASONS
+            or type(count) is not int
+            or count <= 0
+        ):
+            return None
+        expected_raw_reasons[key] = count
+    kept_set = set(kept_indices)
+    full_counts: Counter[str] = Counter()
+    kept_counts: Counter[str] = Counter()
+    for orig_idx, cand in enumerate(raw_candidates):
         if cand.get("status") != "unprocessed":
             continue
         entry = orig_cands.get(f"c{orig_idx:04d}")
@@ -565,10 +582,14 @@ def _reconstruct_unprocessed_reasons_from_origin(
         reason = entry.get("reason")
         if not isinstance(reason, str) or reason not in _ALLOWED_DECISION_REASONS:
             return None
-        counts[reason] += 1
-    if sum(counts.values()) != unprocessed_kept:
+        full_counts[reason] += 1
+        if orig_idx in kept_set:
+            kept_counts[reason] += 1
+    if dict(full_counts) != expected_raw_reasons:
         return None
-    return dict(counts)
+    if sum(kept_counts.values()) != unprocessed_kept:
+        return None
+    return dict(kept_counts)
 
 
 def _merge_decision_passes(
@@ -1060,14 +1081,12 @@ def scope_v6_batch_result_to_paths(
                     ):
                         reconstructed = _reconstruct_unprocessed_reasons_from_origin(
                             result.decision_origin_provenance,
+                            raw_candidates=raw_candidates,
+                            raw_reasons=raw_reasons,
                             kept_indices=kept_indices,
-                            kept_candidates=kept_dp_candidates,
                             unprocessed_kept=unprocessed_kept,
                         )
-                        if reconstructed is not None and all(
-                            type(raw_reasons.get(k)) is int and raw_reasons[k] >= count
-                            for k, count in reconstructed.items()
-                        ):
+                        if reconstructed is not None:
                             dp_copy["unprocessed_reasons"] = reconstructed
                             dp_copy["schema_version"] = "1.1"
                         elif (

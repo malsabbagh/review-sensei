@@ -822,6 +822,70 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
                     downgraded.decision_pass,
                 )
 
+    def test_scope_rejects_provenance_conflict_exposed_only_by_dropped_row(self):
+        # RS-320A30: Receipt reports 2 budget_exhausted + 1 transport_timeout,
+        # while provenance assigns timeout to the kept row (fitting within the
+        # receipt totals on its own) and timeout to the dropped row (exposing
+        # the full-histogram mismatch).
+        comments = (
+            decision_engine.ReviewComment(
+                path="src/a.py", line=1, side="RIGHT", body="Kept A1", blocking=True
+            ),
+            decision_engine.ReviewComment(
+                path="src/a.py", line=2, side="RIGHT", body="Kept A2", blocking=True
+            ),
+            decision_engine.ReviewComment(
+                path="src/b.py", line=1, side="RIGHT", body="Dropped B", blocking=True
+            ),
+        )
+        base = self._build_legacy_unprocessed_result(
+            comments,
+            reasons_by_idx={
+                0: "budget_exhausted",
+                1: "budget_exhausted",
+                2: "transport_timeout",
+            },
+        )
+        for label, bad_cands in (
+            (
+                "dropped_row_histogram_conflict",
+                {
+                    "c0000": {"dispatched": False, "reason": "transport_timeout"},
+                    "c0001": {"dispatched": False, "reason": "budget_exhausted"},
+                    "c0002": {"dispatched": False, "reason": "transport_timeout"},
+                },
+            ),
+            (
+                "dropped_row_missing_provenance",
+                {
+                    "c0000": {"dispatched": False, "reason": "budget_exhausted"},
+                    "c0001": {"dispatched": False, "reason": "budget_exhausted"},
+                },
+            ),
+            (
+                "dropped_row_invalid_reason",
+                {
+                    "c0000": {"dispatched": False, "reason": "budget_exhausted"},
+                    "c0001": {"dispatched": False, "reason": "budget_exhausted"},
+                    "c0002": {"dispatched": False, "reason": "not_a_reason"},
+                },
+            ),
+        ):
+            with self.subTest(label=label):
+                prov = {**base.decision_origin_provenance, "candidates": bad_cands}
+                downgraded = scope_v6_batch_result_to_paths(
+                    replace(base, decision_origin_provenance=prov),
+                    ("src/a.py",),
+                    batch_id="b0",
+                )
+                self.assertEqual(downgraded.decision_pass["schema_version"], "1.0")
+                self.assertNotIn("unprocessed_reasons", downgraded.decision_pass)
+                self.assertNotIn("primary_complete", downgraded.decision_pass)
+                self.assertEqual(
+                    canonical_decision_receipt(downgraded.decision_pass),
+                    downgraded.decision_pass,
+                )
+
     def test_scope_single_reason_respects_origin_provenance_consistency(self):
         comments = (
             decision_engine.ReviewComment(
