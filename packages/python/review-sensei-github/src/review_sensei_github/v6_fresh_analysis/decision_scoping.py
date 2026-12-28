@@ -700,12 +700,19 @@ def _merge_decision_passes(
     )
     summed_reasons: dict[str, int] = {}
     all_unprocessed_reasons_valid = True
-    key_occurrences: Counter[tuple[str, int | None, str, str]] = Counter()
+    unprocessed_key_occurrences: Counter[tuple[str, int | None, str, str]] = Counter()
     for batch in batch_results:
-        for comment in batch.comments:
-            key_occurrences[
-                (comment.path, comment.line, comment.side, comment.body.strip())
-            ] += 1
+        batch_dp = batch.decision_pass
+        if batch_dp is None:
+            continue
+        raw_cands = batch_dp.get("candidates")
+        if not isinstance(raw_cands, list) or len(raw_cands) != len(batch.comments):
+            continue
+        for comment, cand in zip(batch.comments, raw_cands, strict=True):
+            if isinstance(cand, Mapping) and cand.get("status") == "unprocessed":
+                unprocessed_key_occurrences[
+                    (comment.path, comment.line, comment.side, comment.body.strip())
+                ] += 1
     retained_unprocessed_keys = (
         {
             (comment.path, comment.line, comment.side, comment.body.strip())
@@ -789,7 +796,8 @@ def _merge_decision_passes(
                 len(batch_unproc_keys) == dp_unprocessed
                 and len(set(batch_unproc_keys)) == dp_unprocessed
                 and all(
-                    key_occurrences[k] == 1 and k in retained_unprocessed_keys
+                    unprocessed_key_occurrences[k] == 1
+                    and k in retained_unprocessed_keys
                     for k in batch_unproc_keys
                 )
             ):

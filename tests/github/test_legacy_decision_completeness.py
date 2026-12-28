@@ -1338,6 +1338,50 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
         self.assertNotIn("unprocessed_reasons", merged_abc_colliding.decision_pass)
         self.assertNotIn("primary_complete", merged_abc_colliding.decision_pass)
 
+        # RS-54C395: A discarded assessed copy of one of batch C's retained
+        # unprocessed findings must not disqualify C from transferring its
+        # validated mixed histogram without row-level provenance.
+        b3_discarded_assessed = ReviewResult(
+            "Batch D",
+            (c_comment_1,),
+            "cloud-ollama",
+            model="test-model",
+            review_status="complete",
+            decision_pass=with_legacy_completeness(
+                deferred_fixture._make_sample_dp(
+                    (c_comment_1,),
+                    status="complete",
+                    calls=1,
+                    input_bytes=12_000,
+                    output_bytes=128,
+                    output_reserved=512,
+                ),
+                head_sha=HEAD,
+                primary_complete=True,
+            ),
+        )
+        merged_with_discarded_assessed = _merge_batch_results(
+            (b0, b1, b2_mixed_no_prov, b3_discarded_assessed),
+            provider_name="cloud-ollama",
+            model_name="test-model",
+            has_unsupported=False,
+        )
+        self.assertEqual(len(merged_with_discarded_assessed.comments), 3)
+        self.assertEqual(
+            merged_with_discarded_assessed.decision_pass["schema_version"], "1.2"
+        )
+        self.assertIs(
+            merged_with_discarded_assessed.decision_pass["primary_complete"], True
+        )
+        self.assertEqual(
+            merged_with_discarded_assessed.decision_pass["unprocessed_reasons"],
+            {"budget_exhausted": 2, "transport_timeout": 1},
+        )
+        self.assertEqual(
+            canonical_decision_receipt(merged_with_discarded_assessed.decision_pass),
+            merged_with_discarded_assessed.decision_pass,
+        )
+
     def test_multi_batch_200_plus_67_drop_retains_resumable_primary_complete_receipt(
         self,
     ):
