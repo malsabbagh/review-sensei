@@ -63,6 +63,7 @@ from ..v6_recovery_ledger import (
     CompletionReceiptRecord,
     DurableHoldRecord,
     GitHubThrottleCheckpoint,
+    MaintainerStateRecord,
     NonSubmissionProofRecord,
     OwnerMarkerRecord,
     ReassessmentPartRecord,
@@ -974,6 +975,7 @@ class _V6TakeoverBase:
         batch_dispatches: list[BatchDispatchRecord] = []
         batch_attempts: list[BatchAttemptRecord] = []
         batch_outputs: list[BatchOutputRecord] = []
+        maintainer_states: list[MaintainerStateRecord] = []
         hints: list[AdvisoryProgressHint] = []
         app_marker_comments: list[PaginatedRecord] = []
         anchor_comment_id: int | None = None
@@ -1082,6 +1084,8 @@ class _V6TakeoverBase:
                     batch_attempts.append(rec)
                 elif isinstance(rec, BatchOutputRecord):
                     batch_outputs.append(rec)
+                elif isinstance(rec, MaintainerStateRecord):
+                    maintainer_states.append(rec)
                 elif isinstance(rec, AdvisoryProgressHint):
                     hints.append(rec)
         if (
@@ -1113,6 +1117,7 @@ class _V6TakeoverBase:
             batch_dispatches=tuple(batch_dispatches),
             batch_attempts=tuple(batch_attempts),
             batch_outputs=tuple(batch_outputs),
+            maintainer_states=tuple(maintainer_states),
             malformed_app_markers=tuple(malformed_app_markers),
         )
 
@@ -2944,7 +2949,8 @@ class _V6TakeoverBase:
                         ),
                         owners=validated_owners,
                         comments=comment_res.records,
-                        reviews=(*review_res.records, *review_comments),
+                        reviews=review_res.records,
+                        review_comments=review_comments,
                         client=self.client,
                         now=self.now_fn(),
                         slot=inventory_slot,

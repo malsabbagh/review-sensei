@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING
 
@@ -25,6 +25,7 @@ from ..v6_recovery_ledger import (
     OwnerMarkerRecord,
     ResultManifestRecord,
     UnresolvedResultRecord,
+    WriteIntentRecord,
     canonical_sha256,
     parse_v6_slot_key,
     reconcile_immutable_records,
@@ -32,14 +33,19 @@ from ..v6_recovery_ledger import (
     verify_app_authored_record,
 )
 from ..v6_transport import DualCredentialGitHubClient
-from .effects_and_fencing import _match_check_run_payload
+from .effects_and_fencing import _inline_reply_matches_intent, _match_check_run_payload
 from .ledger_window import (
     _CARRIED_FINDING_PREFIX,
     _POST_BATCH_CALLS,
     _CollectedLedger,
     _summarize_operation_provider_calls,
 )
-from .models import RecoveryHold, RecoveryRequest
+from .models import (
+    _COMMAND_OWNER_OPERATION_RE,
+    _MENTION_EFFECT,
+    RecoveryHold,
+    RecoveryRequest,
+)
 from .result_persistence_recovery import _comment_id, _verified_aggregate
 
 if TYPE_CHECKING:
@@ -49,6 +55,20 @@ if TYPE_CHECKING:
 _INTERRUPTED_FETCH = re.compile(
     r"failed to fetch git blob [a-f0-9]{40}: GitHub HTTP request failed \(RemoteDisconnected\)"
 )
+
+
+@dataclass(frozen=True)
+class _VerifiedHistory:
+    inline_reply_intents_by_effect_id: dict[int, WriteIntentRecord]
+    prior_mention_ops: frozenset[str]
+    prior_command_ops: frozenset[str]
+
+
+def _is_interaction_op(operation_id: str, *, prefix: str) -> bool:
+    return operation_id.startswith(prefix) and (
+        _COMMAND_OWNER_OPERATION_RE.fullmatch(operation_id) is not None
+        or _MENTION_EFFECT.fullmatch(operation_id) is not None
+    )
 
 
 def _published_partition(
@@ -138,7 +158,7 @@ def _published_history(
     request: RecoveryRequest,
     hold: DurableHoldRecord,
     check: NativeCheck,
-) -> bool:
+) -> _VerifiedHistory | None:
     """Exclude unfinished work. Earlier receipted reviews retain their original costs and verdicts."""
     summary = reconcile_immutable_records(ledger.intents, ledger.receipts)
     if (
@@ -157,15 +177,31 @@ def _published_history(
         or ledger.batch_plan_parts
         or ledger.batch_plan_manifests
     ):
-        return False
+        return None
     # Each operation has exactly one result in one physical representation.
     # The original records stay intact for call and dispatch accounting.
+    prefix = f"v6:{request.repository_id}:{request.pull_request}:"
     by_op = {o.operation_id: o for o in owners}
+    command_owners: dict[str, OwnerMarkerRecord] = {}
+    mention_owners: dict[str, OwnerMarkerRecord] = {}
+    review_owners: dict[str, OwnerMarkerRecord] = {}
+    for op, owner in by_op.items():
+        if (
+            op.startswith(f"{prefix}command:")
+            and _COMMAND_OWNER_OPERATION_RE.fullmatch(op) is not None
+        ):
+            command_owners[op] = owner
+        elif op.startswith(prefix) and _MENTION_EFFECT.fullmatch(op) is not None:
+            mention_owners[op] = owner
+        else:
+            review_owners[op] = owner
     roots: tuple[UnresolvedResultRecord | ResultManifestRecord, ...] = (
         *ledger.unresolved_results,
         *ledger.result_manifests,
     )
     results_by_op = {r.operation_id: r for r in roots}
+    expected_result_ops = set(review_owners) | set(mention_owners)
+    interaction_ops = set(command_owners) | set(mention_owners)
     writers = {(o.generation, o.lease_epoch, o.pr_head_sha) for o in ledger.owners}
     if (
         any(
@@ -173,26 +209,27 @@ def _published_history(
             for i in ledger.intents
         )
         or len(by_op) != len(owners)
-        or len(ledger.batch_plans) != len(owners)
-        or len(roots) != len(owners)
-        or results_by_op.keys() != by_op.keys()
+        or len(ledger.batch_plans) != len(review_owners)
+        or len(roots) != len(expected_result_ops)
+        or results_by_op.keys() != expected_result_ops
         or len(ledger.intents) != len(summary.matched_receipts)
         or len(ledger.receipts) != len(summary.matched_receipts)
         or {(i.operation_id, i.writer_epoch) for i in ledger.intents}
         != {(r.operation_id, r.writer_epoch) for r in ledger.receipts}
+        or any(s.operation_id not in interaction_ops for s in ledger.maintainer_states)
     ):
-        return False
-    for op, owner in by_op.items():
+        return None
+    for op, owner in review_owners.items():
         verified = ledger.verified_plan_and_prompts(
             operation_id=op, pr_head_sha=owner.pr_head_sha
         )
         if verified is None:
-            return False
+            return None
         plan, digest, prompts = verified
         root = results_by_op[op]
         if isinstance(root, ResultManifestRecord):
             if owner.generation <= hold.generation:
-                return False
+                return None
             result = _published_partition(
                 ledger,
                 request=request,
@@ -218,10 +255,10 @@ def _published_history(
             )
             or _summarize_operation_provider_calls(ledger, operation_id=op)[1]
         ):
-            return False
+            return None
         claims = [p for p in ledger.assessment_parts if p.operation_id == op]
         if len(claims) > 1:
-            return False
+            return None
         if claims:
             part = claims[0]
             # A persisted carried-finding intent precludes the legacy assumption
@@ -240,11 +277,11 @@ def _published_history(
                 or part.binding != canonical_sha256(part.part_payload)
                 or part.part_payload.get("plan_sha256") != digest
             ):
-                return False
+                return None
         if {
             d.batch_id for d in ledger.batch_dispatches if d.operation_id == op
         } != prompts.keys():
-            return False
+            return None
         if any(
             d.operation_id == op
             and (
@@ -254,11 +291,162 @@ def _published_history(
             )
             for d in ledger.batch_dispatches
         ):
-            return False
-    if any(x.operation_id not in by_op for x in ledger.batch_dispatches) or any(
-        x.operation_id not in by_op for x in ledger.assessment_parts
+            return None
+    prior_command_ops: set[str] = set()
+    for op, owner in command_owners.items():
+        if not ledger._has_no_operation_analysis_writes(
+            op, owner.generation, allow_check_run_intents=True
+        ):
+            return None
+        owner_cid = _comment_id(ledger, request, owner)
+        states = [s for s in ledger.maintainer_states if s.operation_id == op]
+        if len(states) != 1 or owner_cid is None or owner_cid <= 0:
+            return None
+        state = states[0]
+        state_cid = _comment_id(ledger, request, state)
+        if (
+            state.pr_head_sha != owner.pr_head_sha
+            or not state.record_id.startswith(f"maintainer-state:{op}:")
+            or state_cid is None
+            or not 0 < owner_cid < state_cid
+        ):
+            return None
+        check_op = f"{prefix}{owner.pr_head_sha}:check"
+        op_intents = [
+            i
+            for i in ledger.intents
+            if i.generation == owner.generation
+            or i.writer_epoch == owner.lease_epoch
+            or i.operation_id == op
+        ]
+        if any(
+            i.effect_kind != "check_run" or i.operation_id != check_op
+            for i in op_intents
+        ):
+            return None
+        if owner.generation < hold.generation:
+            prior_command_ops.add(op)
+    prior_mention_ops: set[str] = set()
+    inline_reply_intents_by_effect_id: dict[int, WriteIntentRecord] = {}
+    for op, owner in mention_owners.items():
+        match = _MENTION_EFFECT.fullmatch(op)
+        if match is None:
+            return None
+        reply_kind = match.group(1)
+        root = results_by_op[op]
+        if not isinstance(root, UnresolvedResultRecord):
+            return None
+        if (
+            root.pr_head_sha != owner.pr_head_sha
+            or canonical_sha256(root.findings_payload) != root.payload_sha256
+            or len(root.findings_payload) != 1
+        ):
+            return None
+        entry = root.findings_payload[0]
+        if (
+            not isinstance(entry, Mapping)
+            or entry.get("schema") != "reviewsensei:v6:mention-reply:v1"
+            or entry.get("kind") != reply_kind
+        ):
+            return None
+        calls, unknown, _ = _summarize_operation_provider_calls(ledger, operation_id=op)
+        if unknown or calls is None:
+            return None
+        if reply_kind == "issue_reply":
+            expected_target = (
+                f"/repos/{request.owner}/{request.repo}/issues/"
+                f"{request.pull_request}/comments"
+            )
+        else:
+            root_id = entry.get("root_id")
+            if type(root_id) is not int or root_id <= 0:
+                return None
+            expected_target = (
+                f"/repos/{request.owner}/{request.repo}/pulls/"
+                f"{request.pull_request}/comments/{root_id}/replies"
+            )
+        check_op = f"{prefix}{owner.pr_head_sha}:check"
+        op_intents = [
+            i
+            for i in ledger.intents
+            if i.generation == owner.generation
+            or i.writer_epoch == owner.lease_epoch
+            or i.operation_id == op
+        ]
+        primary_intents = [
+            i
+            for i in op_intents
+            if i.operation_id == op
+            and i.generation == owner.generation
+            and i.writer_epoch == owner.lease_epoch
+            and i.pr_head_sha == owner.pr_head_sha
+            and i.effect_kind == reply_kind
+            and i.payload_sha256 == root.payload_sha256
+            and i.record_id == f"intent:{op}:{owner.lease_epoch}"
+            and i.target_location == expected_target
+        ]
+        if len(primary_intents) != 1:
+            return None
+        primary_intent = primary_intents[0]
+        if any(
+            i != primary_intent
+            and (i.effect_kind != "check_run" or i.operation_id != check_op)
+            for i in op_intents
+        ):
+            return None
+        op_receipts = [
+            r
+            for r in ledger.receipts
+            if r.operation_id == op and r.writer_epoch == owner.lease_epoch
+        ]
+        if len(op_receipts) != 1:
+            return None
+        receipt = op_receipts[0]
+        if (
+            receipt.payload_sha256 != root.payload_sha256
+            or receipt.record_id != f"receipt:{op}:{owner.lease_epoch}"
+            or type(receipt.github_effect_id) is not int
+            or receipt.github_effect_id <= 0
+        ):
+            return None
+        owner_cid = _comment_id(ledger, request, owner)
+        result_cid = _comment_id(ledger, request, root)
+        intent_cid = _comment_id(ledger, request, primary_intent)
+        receipt_cid = _comment_id(ledger, request, receipt)
+        if (
+            owner_cid is None
+            or result_cid is None
+            or intent_cid is None
+            or receipt_cid is None
+            or not 0 < owner_cid < result_cid < intent_cid < receipt_cid
+        ):
+            return None
+        states = [s for s in ledger.maintainer_states if s.operation_id == op]
+        if len(states) > 1:
+            return None
+        if states:
+            state = states[0]
+            state_cid = _comment_id(ledger, request, state)
+            if (
+                state.pr_head_sha != owner.pr_head_sha
+                or not state.record_id.startswith(f"maintainer-state:{op}:")
+                or state_cid is None
+                or not owner_cid < state_cid
+            ):
+                return None
+        if owner.generation < hold.generation:
+            prior_mention_ops.add(op)
+            if reply_kind == "inline_reply":
+                inline_reply_intents_by_effect_id[receipt.github_effect_id] = (
+                    primary_intent
+                )
+    if (
+        any(x.operation_id not in review_owners for x in ledger.batch_dispatches)
+        or any(x.operation_id not in review_owners for x in ledger.batch_attempts)
+        or any(x.operation_id not in review_owners for x in ledger.batch_outputs)
+        or any(x.operation_id not in review_owners for x in ledger.assessment_parts)
     ):
-        return False
+        return None
     dispatches = [
         (d.operation_id, d.batch_id, d.attempt, d.plan_sha256)
         for d in ledger.batch_dispatches
@@ -268,8 +456,14 @@ def _published_history(
         *ledger.batch_outputs,
     )
     outcomes = [(o.operation_id, o.batch_id, o.attempt, o.plan_sha256) for o in charges]
-    return len(set(dispatches)) == len(dispatches) and sorted(dispatches) == sorted(
+    if len(set(dispatches)) != len(dispatches) or sorted(dispatches) != sorted(
         outcomes
+    ):
+        return None
+    return _VerifiedHistory(
+        inline_reply_intents_by_effect_id=inline_reply_intents_by_effect_id,
+        prior_mention_ops=frozenset(prior_mention_ops),
+        prior_command_ops=frozenset(prior_command_ops),
     )
 
 
@@ -347,6 +541,7 @@ def prove_inventory_hold(
     owners: Sequence[OwnerMarkerRecord],
     comments: Sequence[PaginatedRecord],
     reviews: Sequence[PaginatedRecord],
+    review_comments: Sequence[PaginatedRecord] = (),
     client: DualCredentialGitHubClient,
     now: float,
     slot: V6SlotStatus | None = None,
@@ -413,8 +608,12 @@ def prove_inventory_hold(
         or owner.operation_id != op
         or owner.record_id != f"owner:{op}:{hold.generation}:{hold.lease_epoch}"
         or any(
-            o.pr_head_sha in (head, proof.pr_head_sha)
+            o.pr_head_sha == proof.pr_head_sha
             or o.operation_id in (op, request.operation_id)
+            or (
+                o.pr_head_sha == head
+                and not _is_interaction_op(o.operation_id, prefix=prefix)
+            )
             for o in owners[: hold.generation - 1]
         )
     ):
@@ -472,21 +671,30 @@ def prove_inventory_hold(
         ledger=lambda: (),
         writer=None,
     )
-    if not _published_history(
+    history = _published_history(
         ledger,
         [o for o in owners if o != owner],
         request=request,
         hold=hold,
         check=check,
-    ):
+    )
+    if history is None:
         return None
     intents = [
         i
         for i in ledger.intents
         if i.generation == owner.generation
         or i.writer_epoch == owner.lease_epoch
-        or i.pr_head_sha == head
         or i.operation_id in (op, check.op)
+        or (
+            i.pr_head_sha == head
+            and not (
+                i.generation is not None
+                and i.generation < owner.generation
+                and i.operation_id in history.prior_mention_ops
+                and i.effect_kind in {"inline_reply", "issue_reply"}
+            )
+        )
     ]
     receipts = [
         r
@@ -561,16 +769,62 @@ def prove_inventory_hold(
             )
             for item in comments
         )
-        or any(
-            item.payload.get("commit_id") == head
-            and (
-                verify_app_authored_record(
-                    item.payload, expected_app_id=request.expected_app_id
-                )
-                or verify_app_authored_record(item.payload, expected_bot_login=login)
+    ):
+        return None
+    verified_reply_review_ids: set[int] = set()
+    unaccounted_review_ids: set[int] = set()
+    for item in review_comments:
+        payload = item.payload
+        rc_review_id = payload.get("pull_request_review_id")
+        is_app_comment = verify_app_authored_record(
+            payload, expected_app_id=request.expected_app_id
+        ) or verify_app_authored_record(payload, expected_bot_login=login)
+        verified_reply = False
+        if is_app_comment:
+            rc_id = payload.get("id")
+            intent_for_reply = (
+                history.inline_reply_intents_by_effect_id.get(rc_id)
+                if type(rc_id) is int
+                else None
             )
-            for item in reviews
+            if intent_for_reply is not None and _inline_reply_matches_intent(
+                payload, intent_for_reply
+            ):
+                verified_reply = True
+            elif (
+                type(payload.get("in_reply_to_id")) is int
+                and payload["in_reply_to_id"] > 0
+                and any(
+                    f"<!-- reviewsensei:command-reply op={cmd_op} -->"
+                    in str(payload.get("body") or "")
+                    for cmd_op in history.prior_command_ops
+                )
+            ):
+                verified_reply = True
+        if verified_reply:
+            if type(rc_review_id) is int and rc_review_id > 0:
+                verified_reply_review_ids.add(rc_review_id)
+        else:
+            if type(rc_review_id) is int and rc_review_id > 0:
+                unaccounted_review_ids.add(rc_review_id)
+            if is_app_comment and payload.get("commit_id") == head:
+                return None
+    allowed_wrapper_review_ids = verified_reply_review_ids - unaccounted_review_ids
+    if any(
+        item.payload.get("commit_id") == head
+        and (
+            verify_app_authored_record(
+                item.payload, expected_app_id=request.expected_app_id
+            )
+            or verify_app_authored_record(item.payload, expected_bot_login=login)
         )
+        and not (
+            item.payload.get("state") == "COMMENTED"
+            and not str(item.payload.get("body") or "").strip()
+            and type(item.payload.get("id")) is int
+            and item.payload["id"] in allowed_wrapper_review_ids
+        )
+        for item in reviews
     ):
         return None
     try:

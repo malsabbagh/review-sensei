@@ -390,7 +390,9 @@ def prepare_v6_fresh_analysis_context(
         return registry.create(plan.settings_for(role, settings))
 
     prior_provider = review_role("prior-verification")
-    evidence_provider = review_role("evidence-verification")
+    evidence_provider = (
+        review_role("evidence-verification") if real_decision.enabled else None
+    )
     max_provider_calls = (
         configuration.advanced.resources.max_provider_calls
         or DEFAULT_TOTAL_WORK_MAX_PROVIDER_CALLS

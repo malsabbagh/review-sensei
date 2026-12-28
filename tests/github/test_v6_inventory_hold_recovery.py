@@ -19,6 +19,7 @@ from review_sensei_github.v6_recovery_ledger import (
     BatchPlanRecord,
     CompletionReceiptRecord,
     DurableHoldRecord,
+    MaintainerStateRecord,
     OwnerMarkerRecord,
     ReassessmentPartRecord,
     ResultManifestRecord,
@@ -1000,3 +1001,238 @@ def test_delivery_requires_unchanged_proof_even_after_coordinator_accepts(
     assert h.store.generation == 2
     assert len(h.pr.check_runs) == 1 and not h.pr.reviews
     assert len(_records(h, OwnerMarkerRecord)) == 1
+
+
+def _append_owner_and_sync(h, *, op_id, head, gen, epoch):
+    slot_key = h.store.slot_key
+    run_id = str(h.pr.run_id + gen)
+    owner = OwnerMarkerRecord(
+        record_id=f"owner:{op_id}:{gen}:{epoch}",
+        slot_key=slot_key,
+        operation_id=op_id,
+        pr_head_sha=head,
+        generation=gen,
+        lease_epoch=epoch,
+        run_id=run_id,
+        run_attempt=1,
+        workflow_sha=workflow.WORKFLOW_SHA,
+        reservation_id=f"res-{gen}-{epoch}",
+        acquired_at="2025-11-29T01:33:20Z",
+        expires_at="2025-11-29T02:33:20Z",
+        coordinator_attestation_mac=_records(h, OwnerMarkerRecord)[-1][
+            1
+        ].coordinator_attestation_mac,
+    )
+    row = h.pr.add_comment(format_v6_record_comment(owner))
+    h.store.generation = gen
+    h.store.lease_epoch = epoch
+    h.store.owner_comment_id = row["id"]
+    h.store.owner_record_sha256 = canonical_sha256(record_to_dict(owner))
+    h.store.owner_run_id = run_id
+    h.store.owner_run_attempt = 1
+    h.store.owner_head_sha = head
+    h.store.owner_workflow_sha = workflow.WORKFLOW_SHA
+    h.store.reservation_id = f"res-{gen}-{epoch}"
+    return owner
+
+
+def _seed_command_and_inline_reply(
+    h,
+    head,
+    *,
+    command_id,
+    reply_source_id,
+    root_id=501,
+    wrapper_review_id=9001,
+    reply_comment_id=None,
+    provider_calls=1,
+    include_state=True,
+    include_receipt=True,
+    include_wrapper_review=True,
+    include_inline_comment=True,
+):
+    gen = h.store.generation + 1
+    epoch = h.store.lease_epoch + 1
+    cmd_op = f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:command:{command_id}"
+    _append_owner_and_sync(h, op_id=cmd_op, head=head, gen=gen, epoch=epoch)
+    bot_user = dict(_records(h, OwnerMarkerRecord)[0][0]["user"])
+    app_id = _records(h, OwnerMarkerRecord)[0][0]["performed_via_github_app"]["id"]
+    if include_state:
+        state_rec = MaintainerStateRecord(
+            record_id=f"maintainer-state:{cmd_op}:{'a' * 12}",
+            operation_id=cmd_op,
+            pr_head_sha=head,
+            paused=False,
+            dispositions=(),
+            actor=bot_user["login"],
+            updated_at="2025-11-29T01:33:20Z",
+        )
+        h.pr.add_comment(format_v6_record_comment(state_rec))
+
+    gen += 1
+    epoch += 1
+    reply_op = (
+        f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:inline_reply:{reply_source_id}"
+    )
+    _append_owner_and_sync(h, op_id=reply_op, head=head, gen=gen, epoch=epoch)
+    payload = (
+        {
+            "schema": "reviewsensei:v6:mention-reply:v1",
+            "kind": "inline_reply",
+            "root_id": root_id,
+            "source_id": reply_source_id,
+            "body": "Verified fix against current head.",
+            "provider_calls": provider_calls,
+        },
+    )
+    digest = canonical_sha256(payload)
+    result_rec = UnresolvedResultRecord(
+        record_id=f"result:{reply_op}:{head[:12]}:{'b' * 12}",
+        operation_id=reply_op,
+        pr_head_sha=head,
+        payload_sha256=digest,
+        findings_payload=payload,
+        required_evidence_digests=(f"v6:base:{h.pr.base_sha}",),
+    )
+    h.pr.add_comment(format_v6_record_comment(result_rec))
+    target = f"/repos/{h.slug}/pulls/{workflow.PR_NUMBER}/comments/{root_id}/replies"
+    reply_body = (
+        "Verified fix against current head.\n\n"
+        f"<!-- reviewsensei:v6:effect op={reply_op} sha256={digest} -->"
+    )
+    intent_rec = WriteIntentRecord(
+        record_id=f"intent:{reply_op}:{epoch}",
+        operation_id=reply_op,
+        pr_head_sha=head,
+        effect_kind="inline_reply",
+        target_location=target,
+        target_digest=canonical_sha256({"body": reply_body}),
+        payload_sha256=digest,
+        writer_epoch=epoch,
+        generation=gen,
+    )
+    h.pr.add_comment(format_v6_record_comment(intent_rec))
+    eff_id = reply_comment_id or (7000 + reply_source_id)
+    if include_receipt:
+        receipt_rec = CompletionReceiptRecord(
+            record_id=f"receipt:{reply_op}:{epoch}",
+            operation_id=reply_op,
+            payload_sha256=digest,
+            github_effect_id=eff_id,
+            writer_epoch=epoch,
+            completed_at="2025-11-29T01:33:20Z",
+        )
+        h.pr.add_comment(format_v6_record_comment(receipt_rec))
+    if include_inline_comment:
+        h.pr.review_comments.append(
+            {
+                "id": eff_id,
+                "in_reply_to_id": root_id,
+                "pull_request_review_id": wrapper_review_id,
+                "commit_id": head,
+                "pull_request_url": f"https://api.github.com/repos/{h.slug}/pulls/{workflow.PR_NUMBER}",
+                "body": reply_body,
+                "user": dict(bot_user),
+                "performed_via_github_app": {"id": app_id},
+            }
+        )
+    if include_wrapper_review:
+        h.pr.reviews.append(
+            {
+                "id": wrapper_review_id,
+                "commit_id": head,
+                "state": "COMMENTED",
+                "body": "",
+                "user": dict(bot_user),
+                "performed_via_github_app": {"id": app_id},
+            }
+        )
+    return cmd_op, reply_op, eff_id
+
+
+def test_preplan_hold_recovers_after_completed_command_and_inline_reply(hosted):
+    h = hosted
+    assert _run(h, "a" * 40, blocking=True)[0] == 0
+    _seed_command_and_inline_reply(h, HELD, command_id=101, reply_source_id=102)
+    hold = _held(h, SETUP)
+    assert hold.generation == 4
+    rc, result, prepared, calls = _run(h, NEW)
+    assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+    assert result["generation"] == 5
+    assert h.store.state == "IDLE" and result["lease_released"]
+
+
+def test_later_review_succeeds_after_recovery_and_post_recovery_interactions(hosted):
+    h = hosted
+    assert _run(h, "a" * 40, blocking=True)[0] == 0
+    _seed_command_and_inline_reply(
+        h, HELD, command_id=201, reply_source_id=202, wrapper_review_id=9101
+    )
+    _held(h, SETUP)
+    rc, result, prepared, calls = _run(h, NEW)
+    assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+    _seed_command_and_inline_reply(
+        h, NEW, command_id=203, reply_source_id=204, wrapper_review_id=9102
+    )
+    rc, result, prepared, calls = _run(h, LATER)
+    assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+    assert result["generation"] == 8
+    assert h.store.state == "IDLE" and result["lease_released"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing_command_state",
+        "missing_reply_receipt",
+        "unknown_reply_calls",
+        "wrapper_review_body",
+        "wrapper_review_orphan",
+        "wrapper_review_extra_comment",
+        "stray_review_comment",
+    ],
+)
+def test_preplan_hold_rejects_invalid_command_or_inline_reply_history(hosted, case):
+    h = hosted
+    assert _run(h, "a" * 40, blocking=True)[0] == 0
+    _seed_command_and_inline_reply(
+        h,
+        HELD,
+        command_id=301,
+        reply_source_id=302,
+        wrapper_review_id=9201,
+        provider_calls=0 if case == "unknown_reply_calls" else 1,
+        include_state=case != "missing_command_state",
+        include_receipt=case != "missing_reply_receipt",
+        include_inline_comment=case != "wrapper_review_orphan",
+    )
+    bot_user = dict(_records(h, OwnerMarkerRecord)[0][0]["user"])
+    app_id = _records(h, OwnerMarkerRecord)[0][0]["performed_via_github_app"]["id"]
+    if case == "wrapper_review_body":
+        h.pr.reviews[-1]["body"] = "Competing review text."
+    elif case == "wrapper_review_extra_comment":
+        h.pr.review_comments.append(
+            {
+                "id": 999001,
+                "in_reply_to_id": 501,
+                "pull_request_review_id": 9201,
+                "commit_id": HELD,
+                "body": "Unaccounted comment sharing wrapper review id.",
+                "user": dict(bot_user),
+                "performed_via_github_app": {"id": app_id},
+            }
+        )
+    elif case == "stray_review_comment":
+        h.pr.review_comments.append(
+            {
+                "id": 999002,
+                "in_reply_to_id": 501,
+                "pull_request_review_id": 9299,
+                "commit_id": HELD,
+                "body": "Stray app comment on held head.",
+                "user": dict(bot_user),
+                "performed_via_github_app": {"id": app_id},
+            }
+        )
+    _held(h, SETUP)
+    _assert_blocked(h)
