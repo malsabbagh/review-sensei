@@ -20,6 +20,7 @@ from review_sensei_github.v6_recovery_ledger import (
     CompletionReceiptRecord,
     DurableHoldRecord,
     MaintainerStateRecord,
+    NonSubmissionProofRecord,
     OwnerMarkerRecord,
     ReassessmentPartRecord,
     ResultManifestRecord,
@@ -2070,3 +2071,934 @@ def test_preplan_hold_rejects_orphan_or_extra_command_receipt(hosted, case):
         )
     _held(h, SETUP)
     _assert_blocked(h)
+
+
+def _seed_aborted_check_only_gen(
+    h,
+    *,
+    head=HELD,
+    include_proof=True,
+    proof_kind="pre_dispatch_terminal_abort",
+    proof_payload_sha256=None,
+    proof_generation=None,
+    proof_head_sha=None,
+    proof_operation_id=None,
+    proof_slot_key=None,
+    non_app_proof=False,
+    include_receipt=False,
+    include_native_check=False,
+):
+    assert _run(h, "a" * 40)[0] == 0
+    gen = h.store.generation + 1
+    epoch = h.store.lease_epoch + 1
+    slot_key = h.store.slot_key
+    owner_op = (
+        f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:{head[:12]}:pr_review_publish"
+    )
+    check_op = f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:{head}:check"
+    _append_owner_and_sync(h, op_id=owner_op, head=head, gen=gen, epoch=epoch)
+    owner_row = _records(h, OwnerMarkerRecord)[-1][0]
+    bot_user = dict(owner_row["user"])
+    app_id = owner_row["performed_via_github_app"]["id"]
+    payload_sha = "c" * 64
+    tag = f"<!-- reviewsensei:v6:effect op={check_op} sha256={payload_sha} -->"
+    check_projection = {
+        "name": "ReviewSensei",
+        "head_sha": head,
+        "status": "completed",
+        "conclusion": "action_required",
+        "output": {
+            "title": "ReviewSensei",
+            "summary": "pre-dispatch aborted",
+            "text": tag,
+        },
+    }
+    intent_rec = WriteIntentRecord(
+        record_id=f"intent:{check_op}:{epoch}",
+        operation_id=check_op,
+        pr_head_sha=head,
+        effect_kind="check_run",
+        target_location=f"/repos/{h.slug}/check-runs",
+        target_digest=canonical_sha256(check_projection),
+        payload_sha256=payload_sha,
+        writer_epoch=epoch,
+        generation=gen,
+    )
+    intent_row = h.pr.add_comment(format_v6_record_comment(intent_rec))
+    proof_row = None
+    if include_proof:
+        proof_rec = NonSubmissionProofRecord(
+            record_id=f"non-submission:{check_op}:{gen}:{epoch}",
+            slot_key=proof_slot_key or slot_key,
+            generation=gen if proof_generation is None else proof_generation,
+            operation_id=proof_operation_id or check_op,
+            pr_head_sha=proof_head_sha or head,
+            proof_kind=proof_kind,
+            payload_sha256=proof_payload_sha256 or payload_sha,
+            recorded_at="2025-11-29T01:33:21Z",
+            http_status=None if proof_kind == "pre_dispatch_terminal_abort" else 422,
+            diagnostic="check_pre_dispatch_aborted",
+        )
+        proof_row = h.pr.add_comment(format_v6_record_comment(proof_rec))
+        if non_app_proof:
+            proof_row["user"] = {"login": "external-user", "id": 999999, "type": "User"}
+            proof_row.pop("performed_via_github_app", None)
+    if include_receipt:
+        h.pr.add_comment(
+            format_v6_record_comment(
+                CompletionReceiptRecord(
+                    record_id=f"receipt:{check_op}:{epoch}",
+                    operation_id=check_op,
+                    writer_epoch=epoch,
+                    github_effect_id=5555,
+                    payload_sha256=payload_sha,
+                    completed_at="2025-11-29T01:33:22Z",
+                )
+            )
+        )
+    if include_native_check:
+        h.pr.check_runs.append(
+            {
+                **check_projection,
+                "id": 5555,
+                "app": {"id": app_id},
+            }
+        )
+    h.store.state = "RECONCILING"
+    h.store.token_cleared = True
+    h.store.last_reason_code = "v6_lease_hold"
+    h.store.calls.clear()
+    return gen, owner_row, intent_row, proof_row, bot_user, app_id, check_op
+
+
+@contextmanager
+def _serve_check_suites(
+    h,
+    *,
+    head=HELD,
+    app_id,
+    suites=None,
+    suite_runs_by_id=None,
+    suites_response=None,
+    runs_response_by_id=None,
+    hide_commit_check_runs=False,
+):
+    send = h.pr.handle_wf
+    requested_paths: list[str] = []
+    if suites is None:
+        suites = [
+            {
+                "id": 7001,
+                "head_sha": head,
+                "app": {"id": app_id},
+            }
+        ]
+    if suite_runs_by_id is None:
+        suite_runs_by_id = {
+            7001: [
+                {
+                    **dict(cr),
+                    "external_id": cr.get("external_id"),
+                    "check_suite": {"id": 7001},
+                }
+                for cr in h.pr.check_runs
+                if cr.get("head_sha") == head
+            ]
+        }
+
+    def handle(call):
+        path = call["path"]
+        requested_paths.append(path)
+        base = path.split("?", 1)[0]
+        if (
+            call["method"] == "GET"
+            and base == f"/repos/{h.slug}/commits/{head}/check-suites"
+        ):
+            if suites_response is not None:
+                return (
+                    suites_response(path)
+                    if callable(suites_response)
+                    else suites_response
+                )
+            return (
+                200,
+                {"X-RateLimit-Remaining": "999"},
+                {"total_count": len(suites), "check_suites": suites},
+            )
+        if (
+            call["method"] == "GET"
+            and base.startswith(f"/repos/{h.slug}/check-suites/")
+            and base.endswith("/check-runs")
+        ):
+            sid = int(base.split("/")[-2])
+            if runs_response_by_id and sid in runs_response_by_id:
+                resp = runs_response_by_id[sid]
+                return resp(path) if callable(resp) else resp
+            runs = list(suite_runs_by_id.get(sid, ()))
+            return (
+                200,
+                {"X-RateLimit-Remaining": "999"},
+                {"total_count": len(runs), "check_runs": runs},
+            )
+        if (
+            hide_commit_check_runs
+            and call["method"] == "GET"
+            and base == f"/repos/{h.slug}/commits/{head}/check-runs"
+        ):
+            return (
+                200,
+                {"X-RateLimit-Remaining": "999"},
+                {"total_count": 0, "check_runs": []},
+            )
+        return send(call)
+
+    with patch.object(h.pr, "handle_wf", side_effect=handle):
+        yield requested_paths
+
+
+@pytest.mark.parametrize("suite_count", [0, 1])
+def test_proven_check_pre_dispatch_abort_bypasses_missing_inventory_hold(
+    hosted, suite_count
+):
+    h = hosted
+    gen, owner_row, intent_row, proof_row, _, app_id, check_op = (
+        _seed_aborted_check_only_gen(h)
+    )
+    old_ledger = deepcopy(h.pr.comments)
+    suites = (
+        []
+        if suite_count == 0
+        else [{"id": 7001, "head_sha": HELD, "app": {"id": app_id}}]
+    )
+    with _serve_check_suites(h, app_id=app_id, suites=suites) as paths:
+        rc, result, prepared, calls = _run(h, NEW)
+    assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+    assert result["generation"] == gen + 1
+    assert h.pr.comments[: len(old_ledger)] == old_ledger
+    assert any(f"/commits/{HELD}/check-suites?app_id={app_id}" in p for p in paths)
+    assert not any(f"/commits/{HELD}/check-runs" in p for p in paths)
+    writes = [(r, b) for r, b in h.store.calls if not r.endswith("/status")]
+    assert writes[0][0].endswith("/complete-reconcile")
+    assert writes[0][1]["reconciliation_outcome"] == "proved_not_submitted"
+    assert writes[0][1]["reconciliation_evidence"] == {
+        "old_generation": gen,
+        "old_owner_comment_id": owner_row["id"],
+        "intent_resolutions": [
+            {
+                "operation_id": check_op,
+                "intent_comment_id": intent_row["id"],
+                "proof_comment_id": proof_row["id"],
+                "resolution": "proved_not_submitted",
+            }
+        ],
+    }
+    assert writes[1][0].endswith("/acquire") and writes[1][1]["head_sha"] == NEW
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing_proof",
+        "wrong_proof_kind",
+        "payload_sha256_mismatch",
+        "generation_mismatch",
+        "pr_head_sha_mismatch",
+        "operation_id_mismatch",
+        "slot_key_mismatch",
+        "non_app_authored",
+        "receipt_exists",
+        "native_check_exists",
+        "proof_before_intent",
+    ],
+)
+def test_missing_inventory_hold_preserved_without_strict_pre_dispatch_abort_proof(
+    hosted, case
+):
+    h = hosted
+    kwargs = {}
+    if case == "missing_proof":
+        kwargs["include_proof"] = False
+    elif case == "wrong_proof_kind":
+        kwargs["proof_kind"] = "definitive_github_rejection"
+    elif case == "payload_sha256_mismatch":
+        kwargs["proof_payload_sha256"] = "0" * 64
+    elif case == "generation_mismatch":
+        kwargs["proof_generation"] = 1
+    elif case == "pr_head_sha_mismatch":
+        kwargs["proof_head_sha"] = "1" * 40
+    elif case == "operation_id_mismatch":
+        kwargs["proof_operation_id"] = (
+            f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:{HELD}:other"
+        )
+    elif case == "slot_key_mismatch":
+        kwargs["proof_slot_key"] = (
+            f"v6-pr:github.com:1:2:{workflow.REPO_ID}:{workflow.PR_NUMBER + 1}"
+        )
+    elif case == "non_app_authored":
+        kwargs["non_app_proof"] = True
+    elif case == "receipt_exists":
+        kwargs["include_receipt"] = True
+    elif case == "native_check_exists":
+        kwargs["include_native_check"] = True
+
+    gen, _, intent_row, proof_row, _, app_id, _ = _seed_aborted_check_only_gen(
+        h, **kwargs
+    )
+    if case == "proof_before_intent":
+        assert proof_row is not None
+        intent_row["body"], proof_row["body"] = proof_row["body"], intent_row["body"]
+    before = deepcopy((h.pr.comments, h.pr.check_runs, h.pr.reviews))
+    observed = []
+    orig = V6RecoveryEngine.reconcile_takeover_read_only
+
+    def record_takeover(self, *args, **kw):
+        res = orig(self, *args, **kw)
+        observed.append(res)
+        return res
+
+    with (
+        _serve_check_suites(h, app_id=app_id),
+        patch.object(
+            V6RecoveryEngine, "reconcile_takeover_read_only", new=record_takeover
+        ),
+    ):
+        rc, result, prepared, calls = _run(h, NEW)
+    assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+    assert result["diagnostic"] == "unresolved_durable_hold"
+    assert len(observed) == 1
+    assert observed[0].blocker == "unresolved_durable_hold"
+    assert observed[0].missing_evidence == ("inventory_hold_witness",)
+    assert h.store.generation == gen
+    assert (h.pr.comments, h.pr.check_runs, h.pr.reviews) == before
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "suites_missing_key",
+        "suites_non_object_entry",
+        "runs_missing_key",
+        "runs_non_object_entry",
+        "runs_total_mismatch",
+        "runs_bad_entry_shape",
+        "runs_missing_output",
+        "runs_missing_output_title",
+        "runs_missing_output_text",
+        "runs_missing_output_summary",
+        "runs_missing_name",
+        "runs_missing_status",
+        "runs_missing_conclusion",
+        "runs_missing_external_id",
+        "runs_unknown_status",
+        "runs_completed_null_conclusion",
+        "runs_in_progress_with_conclusion",
+        "runs_wrong_app_id",
+        "runs_wrong_head_sha",
+        "runs_missing_check_suite",
+        "runs_wrong_suite_id",
+        "suites_at_1000_bound",
+        "suites_total_mismatch",
+        "suites_http_error",
+        "suite_contains_matching_run",
+        "suite_wrong_app_id",
+        "suite_wrong_head_sha",
+        "suite_pagination_leaves_scope",
+        "runs_pagination_extra_filter",
+        "runs_pagination_duplicate_param",
+    ],
+)
+def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
+    hosted, case
+):
+    h = hosted
+    gen, _, intent_row, _, _, app_id, check_op = _seed_aborted_check_only_gen(h)
+    headers = {"X-RateLimit-Remaining": "999"}
+    serve_kwargs: dict[str, object] = {"app_id": app_id}
+    valid_run_stub = {
+        "id": 1,
+        "name": "OtherCheck",
+        "external_id": None,
+        "status": "completed",
+        "conclusion": "success",
+        "head_sha": HELD,
+        "app": {"id": app_id},
+        "check_suite": {"id": 7001},
+        "output": {"title": "Other", "summary": "ok", "text": "ok"},
+    }
+    if case == "suites_missing_key":
+        serve_kwargs["suites_response"] = (200, headers, {})
+    elif case == "suites_non_object_entry":
+        serve_kwargs["suites_response"] = (
+            200,
+            headers,
+            {"total_count": 1, "check_suites": ["bad"]},
+        )
+    elif case == "runs_missing_key":
+        serve_kwargs["runs_response_by_id"] = {7001: (200, headers, {"total_count": 0})}
+    elif case == "runs_non_object_entry":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (200, headers, {"total_count": 1, "check_runs": [123]})
+        }
+    elif case == "runs_total_mismatch":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (200, headers, {"total_count": 1, "check_runs": []})
+        }
+    elif case == "runs_bad_entry_shape":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (
+                200,
+                headers,
+                {"total_count": 1, "check_runs": [{**valid_run_stub, "output": "bad"}]},
+            )
+        }
+    elif case == "runs_missing_output":
+        bad_run = {k: v for k, v in valid_run_stub.items() if k != "output"}
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (200, headers, {"total_count": 1, "check_runs": [bad_run]})
+        }
+    elif case == "runs_missing_output_title":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (
+                200,
+                headers,
+                {
+                    "total_count": 1,
+                    "check_runs": [
+                        {**valid_run_stub, "output": {"summary": "ok", "text": "ok"}}
+                    ],
+                },
+            )
+        }
+    elif case == "runs_missing_output_text":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (
+                200,
+                headers,
+                {
+                    "total_count": 1,
+                    "check_runs": [
+                        {
+                            **valid_run_stub,
+                            "output": {"title": "Other", "summary": "ok"},
+                        }
+                    ],
+                },
+            )
+        }
+    elif case == "runs_missing_output_summary":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (
+                200,
+                headers,
+                {
+                    "total_count": 1,
+                    "check_runs": [
+                        {**valid_run_stub, "output": {"title": "Other", "text": "ok"}}
+                    ],
+                },
+            )
+        }
+    elif case in {
+        "runs_missing_name",
+        "runs_missing_status",
+        "runs_missing_conclusion",
+        "runs_missing_external_id",
+    }:
+        missing_key = case.removeprefix("runs_missing_")
+        bad_run = {k: v for k, v in valid_run_stub.items() if k != missing_key}
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (200, headers, {"total_count": 1, "check_runs": [bad_run]})
+        }
+    elif case == "runs_unknown_status":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (
+                200,
+                headers,
+                {
+                    "total_count": 1,
+                    "check_runs": [{**valid_run_stub, "status": "bogus"}],
+                },
+            )
+        }
+    elif case == "runs_completed_null_conclusion":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (
+                200,
+                headers,
+                {
+                    "total_count": 1,
+                    "check_runs": [
+                        {**valid_run_stub, "status": "completed", "conclusion": None}
+                    ],
+                },
+            )
+        }
+    elif case == "runs_in_progress_with_conclusion":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (
+                200,
+                headers,
+                {
+                    "total_count": 1,
+                    "check_runs": [
+                        {
+                            **valid_run_stub,
+                            "status": "in_progress",
+                            "conclusion": "success",
+                        }
+                    ],
+                },
+            )
+        }
+    elif case == "runs_wrong_app_id":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (
+                200,
+                headers,
+                {
+                    "total_count": 1,
+                    "check_runs": [{**valid_run_stub, "app": {"id": app_id + 1}}],
+                },
+            )
+        }
+    elif case == "runs_wrong_head_sha":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (
+                200,
+                headers,
+                {"total_count": 1, "check_runs": [{**valid_run_stub, "head_sha": NEW}]},
+            )
+        }
+    elif case == "runs_missing_check_suite":
+        bad_run = {k: v for k, v in valid_run_stub.items() if k != "check_suite"}
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (200, headers, {"total_count": 1, "check_runs": [bad_run]})
+        }
+    elif case == "runs_wrong_suite_id":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (
+                200,
+                headers,
+                {
+                    "total_count": 1,
+                    "check_runs": [{**valid_run_stub, "check_suite": {"id": 9999}}],
+                },
+            )
+        }
+    elif case == "suites_at_1000_bound":
+        serve_kwargs["suites_response"] = (
+            200,
+            headers,
+            {
+                "total_count": 1000,
+                "check_suites": [{"id": 7001, "head_sha": HELD, "app": {"id": app_id}}],
+            },
+        )
+    elif case == "suites_total_mismatch":
+        serve_kwargs["suites_response"] = (
+            200,
+            headers,
+            {
+                "total_count": 2,
+                "check_suites": [{"id": 7001, "head_sha": HELD, "app": {"id": app_id}}],
+            },
+        )
+    elif case == "suites_http_error":
+        serve_kwargs["suites_response"] = (500, headers, {"message": "boom"})
+    elif case == "suite_contains_matching_run":
+        tag = f"<!-- reviewsensei:v6:effect op={check_op} sha256={'c' * 64} -->"
+        serve_kwargs["hide_commit_check_runs"] = True
+        serve_kwargs["suite_runs_by_id"] = {
+            7001: [
+                {
+                    "id": 5555,
+                    "name": "ReviewSensei",
+                    "external_id": None,
+                    "head_sha": HELD,
+                    "status": "completed",
+                    "conclusion": "action_required",
+                    "app": {"id": app_id},
+                    "check_suite": {"id": 7001},
+                    "output": {
+                        "title": "ReviewSensei",
+                        "summary": "pre-dispatch aborted",
+                        "text": tag,
+                    },
+                }
+            ]
+        }
+        assert intent_row["id"] > 0
+    elif case == "suite_wrong_app_id":
+        serve_kwargs["suites"] = [
+            {"id": 7001, "head_sha": HELD, "app": {"id": app_id + 1}}
+        ]
+    elif case == "suite_wrong_head_sha":
+        serve_kwargs["suites"] = [{"id": 7001, "head_sha": NEW, "app": {"id": app_id}}]
+    elif case == "suite_pagination_leaves_scope":
+        serve_kwargs["suites_response"] = (
+            200,
+            {
+                **headers,
+                "Link": (
+                    f"<https://api.github.com/repos/{h.slug}/commits/{HELD}"
+                    '/check-suites?per_page=100&page=2>; rel="next"'
+                ),
+            },
+            {
+                "total_count": 2,
+                "check_suites": [{"id": 7001, "head_sha": HELD, "app": {"id": app_id}}],
+            },
+        )
+    elif case in {"runs_pagination_extra_filter", "runs_pagination_duplicate_param"}:
+        bad_query = (
+            "filter=all&check_name=other&per_page=100&page=2"
+            if case == "runs_pagination_extra_filter"
+            else "filter=all&filter=latest&per_page=100&page=2"
+        )
+
+        def _bad_continuation_runs(path: str, _q: str = bad_query):
+            if "page=2" in path:
+                return (
+                    200,
+                    headers,
+                    {
+                        "total_count": 2,
+                        "check_runs": [{**valid_run_stub, "id": 2}],
+                    },
+                )
+            return (
+                200,
+                {
+                    **headers,
+                    "Link": (
+                        f"<https://api.github.com/repos/{h.slug}/check-suites/7001"
+                        f'/check-runs?{_q}>; rel="next"'
+                    ),
+                },
+                {
+                    "total_count": 2,
+                    "check_runs": [dict(valid_run_stub)],
+                },
+            )
+
+        serve_kwargs["runs_response_by_id"] = {7001: _bad_continuation_runs}
+
+    before = deepcopy((h.pr.comments, h.pr.check_runs, h.pr.reviews))
+    observed = []
+    orig = V6RecoveryEngine.reconcile_takeover_read_only
+
+    def record_takeover(self, *args, **kw):
+        res = orig(self, *args, **kw)
+        observed.append(res)
+        return res
+
+    with (
+        _serve_check_suites(h, **serve_kwargs) as paths,
+        patch.object(
+            V6RecoveryEngine, "reconcile_takeover_read_only", new=record_takeover
+        ),
+    ):
+        rc, result, prepared, calls = _run(h, NEW)
+    assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+    assert result["diagnostic"] == "unresolved_durable_hold"
+    if case in {"runs_pagination_extra_filter", "runs_pagination_duplicate_param"}:
+        assert not any("page=2" in p for p in paths)
+    assert len(observed) == 1
+    assert observed[0].blocker == "unresolved_durable_hold"
+    assert observed[0].missing_evidence == ("inventory_hold_witness",)
+    assert h.store.generation == gen
+    assert (h.pr.comments, h.pr.check_runs, h.pr.reviews) == before
+
+
+def test_missing_inventory_hold_preserved_when_check_runs_not_scanned(hosted):
+    h = hosted
+    gen, *_ = _seed_aborted_check_only_gen(h)
+    before = deepcopy((h.pr.comments, h.pr.check_runs, h.pr.reviews))
+    observed = []
+    orig = V6RecoveryEngine.reconcile_takeover_read_only
+
+    def without_check_scan(self, *args, **kwargs):
+        kwargs["scan_check_runs"] = False
+        res = orig(self, *args, **kwargs)
+        observed.append(res)
+        return res
+
+    with patch.object(
+        V6RecoveryEngine, "reconcile_takeover_read_only", new=without_check_scan
+    ):
+        rc, result, prepared, calls = _run(h, NEW)
+    assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+    assert result["diagnostic"] == "unresolved_durable_hold"
+    assert len(observed) == 1
+    assert observed[0].blocker == "unresolved_durable_hold"
+    assert observed[0].missing_evidence == ("inventory_hold_witness",)
+    assert h.store.generation == gen
+    assert (h.pr.comments, h.pr.check_runs, h.pr.reviews) == before
+
+
+@pytest.mark.parametrize("match_on_page_2", [False, True])
+def test_multipage_suite_runs_inventory(hosted, match_on_page_2):
+    h = hosted
+    gen, owner_row, intent_row, proof_row, _, app_id, check_op = (
+        _seed_aborted_check_only_gen(h)
+    )
+    headers = {"X-RateLimit-Remaining": "999"}
+    page1_run = {
+        "id": 4001,
+        "name": "OtherCheck",
+        "external_id": None,
+        "head_sha": HELD,
+        "status": "completed",
+        "conclusion": "success",
+        "app": {"id": app_id},
+        "check_suite": {"id": 7001},
+        "output": {"title": "Other", "summary": "ok", "text": "unrelated"},
+    }
+    if match_on_page_2:
+        tag = f"<!-- reviewsensei:v6:effect op={check_op} sha256={'c' * 64} -->"
+        page2_run = {
+            "id": 4002,
+            "name": "ReviewSensei",
+            "external_id": None,
+            "head_sha": HELD,
+            "status": "completed",
+            "conclusion": "action_required",
+            "app": {"id": app_id},
+            "check_suite": {"id": 7001},
+            "output": {
+                "title": "ReviewSensei",
+                "summary": "pre-dispatch aborted",
+                "text": tag,
+            },
+        }
+    else:
+        page2_run = {
+            "id": 4002,
+            "name": "AnotherCheck",
+            "external_id": None,
+            "head_sha": HELD,
+            "status": "completed",
+            "conclusion": "success",
+            "app": {"id": app_id},
+            "check_suite": {"id": 7001},
+            "output": {"title": "Another", "summary": None, "text": None},
+        }
+
+    def handle_suite_runs(path: str):
+        if "page=2" in path:
+            return 200, headers, {"total_count": 2, "check_runs": [page2_run]}
+        return (
+            200,
+            {
+                **headers,
+                "Link": (
+                    f"<https://api.github.com/repos/{h.slug}/check-suites/7001"
+                    '/check-runs?filter=all&per_page=100&page=2>; rel="next"'
+                ),
+            },
+            {"total_count": 2, "check_runs": [page1_run]},
+        )
+
+    observed = []
+    orig = V6RecoveryEngine.reconcile_takeover_read_only
+
+    def record_takeover(self, *args, **kw):
+        res = orig(self, *args, **kw)
+        observed.append(res)
+        return res
+
+    with (
+        _serve_check_suites(
+            h,
+            app_id=app_id,
+            runs_response_by_id={7001: handle_suite_runs},
+            hide_commit_check_runs=True,
+        ),
+        patch.object(
+            V6RecoveryEngine, "reconcile_takeover_read_only", new=record_takeover
+        ),
+    ):
+        rc, result, prepared, calls = _run(h, NEW)
+
+    if match_on_page_2:
+        assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+        assert result["diagnostic"] == "unresolved_durable_hold"
+        assert observed[0].blocker == "unresolved_durable_hold"
+        assert observed[0].missing_evidence == ("inventory_hold_witness",)
+        assert h.store.generation == gen
+    else:
+        assert (rc, result["status"], prepared, calls) == (
+            0,
+            "completed",
+            1,
+            1,
+        ), result
+        assert result["generation"] == gen + 1
+        writes = [(r, b) for r, b in h.store.calls if not r.endswith("/status")]
+        assert writes[0][0].endswith("/complete-reconcile")
+        assert writes[0][1]["reconciliation_outcome"] == "proved_not_submitted"
+        assert writes[0][1]["reconciliation_evidence"] == {
+            "old_generation": gen,
+            "old_owner_comment_id": owner_row["id"],
+            "intent_resolutions": [
+                {
+                    "operation_id": check_op,
+                    "intent_comment_id": intent_row["id"],
+                    "proof_comment_id": proof_row["id"],
+                    "resolution": "proved_not_submitted",
+                }
+            ],
+        }
+
+
+def test_missing_inventory_hold_preserved_when_suite_appears_during_readback(hosted):
+    h = hosted
+    gen, _, _, _, _, app_id, check_op = _seed_aborted_check_only_gen(h)
+    headers = {"X-RateLimit-Remaining": "999"}
+    suite_reads = 0
+    tag = f"<!-- reviewsensei:v6:effect op={check_op} sha256={'c' * 64} -->"
+
+    def changing_suites(_path: str):
+        nonlocal suite_reads
+        suite_reads += 1
+        suites = [{"id": 7001, "head_sha": HELD, "app": {"id": app_id}}]
+        if suite_reads >= 2:
+            suites.append({"id": 7002, "head_sha": HELD, "app": {"id": app_id}})
+        return 200, headers, {"total_count": len(suites), "check_suites": suites}
+
+    observed = []
+    orig = V6RecoveryEngine.reconcile_takeover_read_only
+
+    def record_takeover(self, *args, **kw):
+        res = orig(self, *args, **kw)
+        observed.append(res)
+        return res
+
+    with (
+        _serve_check_suites(
+            h,
+            app_id=app_id,
+            suites_response=changing_suites,
+            suite_runs_by_id={
+                7001: [],
+                7002: [
+                    {
+                        "id": 5556,
+                        "name": "ReviewSensei",
+                        "external_id": None,
+                        "head_sha": HELD,
+                        "status": "completed",
+                        "conclusion": "action_required",
+                        "app": {"id": app_id},
+                        "check_suite": {"id": 7002},
+                        "output": {
+                            "title": "ReviewSensei",
+                            "summary": "pre-dispatch aborted",
+                            "text": tag,
+                        },
+                    }
+                ],
+            },
+            hide_commit_check_runs=True,
+        ),
+        patch.object(
+            V6RecoveryEngine, "reconcile_takeover_read_only", new=record_takeover
+        ),
+    ):
+        rc, result, prepared, calls = _run(h, NEW)
+    assert suite_reads == 2
+    assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+    assert result["diagnostic"] == "unresolved_durable_hold"
+    assert len(observed) == 1
+    assert observed[0].blocker == "unresolved_durable_hold"
+    assert observed[0].missing_evidence == ("inventory_hold_witness",)
+    assert h.store.generation == gen
+
+
+def test_missing_inventory_hold_preserved_when_run_appears_in_existing_suite_on_close(
+    hosted,
+):
+    h = hosted
+    gen, _, _, _, _, app_id, check_op = _seed_aborted_check_only_gen(h)
+    headers = {"X-RateLimit-Remaining": "999"}
+    run_reads = 0
+    tag = f"<!-- reviewsensei:v6:effect op={check_op} sha256={'c' * 64} -->"
+    matching_run = {
+        "id": 5557,
+        "name": "ReviewSensei",
+        "external_id": None,
+        "head_sha": HELD,
+        "status": "completed",
+        "conclusion": "action_required",
+        "app": {"id": app_id},
+        "check_suite": {"id": 7001},
+        "output": {
+            "title": "ReviewSensei",
+            "summary": "pre-dispatch aborted",
+            "text": tag,
+        },
+    }
+
+    def appearing_runs(_path: str):
+        nonlocal run_reads
+        run_reads += 1
+        runs = [] if run_reads == 1 else [matching_run]
+        return 200, headers, {"total_count": len(runs), "check_runs": runs}
+
+    observed = []
+    orig = V6RecoveryEngine.reconcile_takeover_read_only
+
+    def record_takeover(self, *args, **kw):
+        res = orig(self, *args, **kw)
+        observed.append(res)
+        return res
+
+    with (
+        _serve_check_suites(
+            h,
+            app_id=app_id,
+            runs_response_by_id={7001: appearing_runs},
+            hide_commit_check_runs=True,
+        ),
+        patch.object(
+            V6RecoveryEngine, "reconcile_takeover_read_only", new=record_takeover
+        ),
+    ):
+        rc, result, prepared, calls = _run(h, NEW)
+    assert run_reads == 2
+    assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+    assert result["diagnostic"] == "unresolved_durable_hold"
+    assert len(observed) == 1
+    assert observed[0].blocker == "unresolved_durable_hold"
+    assert observed[0].missing_evidence == ("inventory_hold_witness",)
+    assert h.store.generation == gen
+
+
+def test_general_reconciliation_rejects_proof_preceding_intent(hosted):
+    h = hosted
+    gen, _, intent_row, proof_row, _, app_id, _ = _seed_aborted_check_only_gen(h)
+    assert proof_row is not None
+    intent_row["body"], proof_row["body"] = proof_row["body"], intent_row["body"]
+    observed = []
+    orig = V6RecoveryEngine.reconcile_takeover_read_only
+
+    def without_inventory_slot(self, *args, **kw):
+        kw["inventory_slot"] = None
+        # Keep head_sha equal to HELD so stale-head zero-effect cannot mask the order check.
+        kw["current_head_sha"] = HELD
+        res = orig(self, *args, **kw)
+        observed.append(res)
+        return res
+
+    with (
+        _serve_check_suites(h, app_id=app_id),
+        patch.object(
+            V6RecoveryEngine, "reconcile_takeover_read_only", new=without_inventory_slot
+        ),
+    ):
+        rc, result, prepared, calls = _run(h, HELD)
+    assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+    assert len(observed) == 1
+    assert observed[0].reconciliation_outcome == "ambiguous_hold"
+    assert observed[0].blocker == "unproved_non_submission_after_intent"
+    assert h.store.generation == gen

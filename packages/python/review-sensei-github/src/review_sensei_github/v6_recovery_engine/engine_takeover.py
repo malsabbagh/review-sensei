@@ -14,7 +14,7 @@ from review_sensei.bounded_evidence import (
     partition_evidence,
 )
 from review_sensei.diff import DiffFileRecord, analyze_diff
-from review_sensei.errors import ReviewInputError
+from review_sensei.errors import ReviewInputError, ReviewSenseiError
 
 from ..errors import (
     GitHubHTTPError,
@@ -3195,6 +3195,34 @@ class _V6TakeoverBase:
                 collected.assessment_parts, prior_op
             )
             pending_deferred_intents.extend(unconfirmed_ids)
+
+        def _match_non_submission_proof(
+            intent: WriteIntentRecord,
+        ) -> tuple[NonSubmissionProofRecord | None, int | None]:
+            intent_cid = collected.comment_ids_by_record_id.get(intent.record_id)
+            if intent_cid is None:
+                return None, None
+            intent_gen = (
+                intent.generation
+                if intent.generation is not None
+                else effective_old_gen
+            )
+            for proof in non_submissions:
+                if (
+                    proof.operation_id == intent.operation_id
+                    and proof.generation == intent_gen
+                    and proof.payload_sha256 == intent.payload_sha256
+                    and proof.pr_head_sha == intent.pr_head_sha
+                    and proof.slot_key == slot_key
+                    and proof.proof_kind in VALID_NON_SUBMISSION_PROOF_KINDS
+                ):
+                    pcid = collected.comment_ids_by_record_id.get(proof.record_id)
+                    if pcid is not None and pcid > intent_cid:
+                        return proof, pcid
+            return None, None
+
+        check_runs_by_head: dict[str, tuple[PaginatedRecord, ...]] = {}
+
         # Losing the hold itself must not convert a check-only automatic
         # writer into an ordinary completed review.
         missing_inventory_hold = (
@@ -3214,6 +3242,79 @@ class _V6TakeoverBase:
                 for p in collected.batch_plan_manifests
             )
         )
+        # Allow a sole check_run intent proved aborted before dispatch with zero
+        # receipts and a strictly validated, suite-complete zero-match check
+        # inventory to flow through normal non-submission reconciliation instead
+        # of wedging as a missing hold.
+        if (
+            missing_inventory_hold
+            and not unresolved_holds
+            and not pending_dispatches
+            and not pending_deferred_intents
+            and type(expected_app_id) is int
+            and expected_app_id > 0
+            and scan_check_runs
+            and recovered_inventory_hold is None
+        ):
+            check_intent = target_intents[0]
+            has_receipt = any(
+                r.operation_id == check_intent.operation_id for r in receipts
+            )
+            matched_check_proof, matched_check_proof_cid = _match_non_submission_proof(
+                check_intent
+            )
+            if (
+                not has_receipt
+                and matched_check_proof is not None
+                and matched_check_proof_cid is not None
+                and matched_check_proof.proof_kind == "pre_dispatch_terminal_abort"
+            ):
+                from ..v6_native_check import NativeCheck
+
+                native_check = NativeCheck(
+                    client=self.client,
+                    repository=f"{owner}/{repo}",
+                    repository_id=repository_id,
+                    pull_request=pull_request,
+                    head=check_intent.pr_head_sha,
+                    event=event,
+                    visibility=visibility,
+                    scopes=granted_scopes,
+                    now=self.now_fn(),
+                    app_id=expected_app_id,
+                    bot_login=expected_bot_login,
+                    bot_user_id=expected_bot_user_id,
+                    ledger=lambda: (),
+                    writer=None,
+                )
+                try:
+                    raw_suite_runs = native_check.scan_all_via_suites(
+                        execute_fn=exec_fn
+                    )
+                except (ReviewSenseiError, OSError, ValueError, TypeError):
+                    raw_suite_runs = None
+                if raw_suite_runs is not None:
+                    check_runs = tuple(
+                        PaginatedRecord.from_payload(item["id"], item)
+                        for item in raw_suite_runs
+                    )
+                    matched_check_ids, contradictory_check = (
+                        _match_native_effects_for_intent(
+                            check_intent,
+                            review_writer=collected.review_writers.get(check_intent),
+                            expected_app_id=expected_app_id,
+                            expected_bot_login=expected_bot_login,
+                            expected_bot_user_id=expected_bot_user_id,
+                            reviews=review_res.records,
+                            issue_comments=comment_res.records,
+                            review_comments=review_comments,
+                            check_runs=check_runs,
+                            review_threads=review_threads,
+                        )
+                    )
+                    if not matched_check_ids and not contradictory_check:
+                        check_runs_by_head[check_intent.pr_head_sha] = check_runs
+                        missing_inventory_hold = False
         if (
             missing_inventory_hold
             or unresolved_holds
@@ -3338,7 +3439,6 @@ class _V6TakeoverBase:
                 operation_model_calls_unknown=op_calls_unknown,
             )
 
-        check_runs_by_head: dict[str, tuple[PaginatedRecord, ...]] = {}
         # The sole confirmed check for an inventory witness has already had
         # the stricter bound NativeCheck.scan() readback above.
         if scan_check_runs and recovered_inventory_hold is None:
@@ -3506,27 +3606,7 @@ class _V6TakeoverBase:
                 )
                 continue
 
-            intent_gen = (
-                intent.generation
-                if intent.generation is not None
-                else effective_old_gen
-            )
-            matched_proof: NonSubmissionProofRecord | None = None
-            matched_proof_cid: int | None = None
-            for proof in non_submissions:
-                if (
-                    proof.operation_id == intent.operation_id
-                    and proof.generation == intent_gen
-                    and proof.payload_sha256 == intent.payload_sha256
-                    and proof.pr_head_sha == intent.pr_head_sha
-                    and proof.slot_key == slot_key
-                    and proof.proof_kind in VALID_NON_SUBMISSION_PROOF_KINDS
-                ):
-                    pcid = collected.comment_ids_by_record_id.get(proof.record_id)
-                    if pcid is not None:
-                        matched_proof = proof
-                        matched_proof_cid = pcid
-                        break
+            matched_proof, matched_proof_cid = _match_non_submission_proof(intent)
 
             if matched_proof is not None and matched_proof_cid is not None:
                 unsubmitted.append(intent)
