@@ -24,6 +24,7 @@ from .consumer_approval_fixture import (
 from .test_approval_retry import (
     APP,
     BASE,
+    BOT,
     HEAD,
     REPO,
     TAG,
@@ -677,8 +678,9 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
                     for i, path in enumerate(paths)
                     if (path == part if part == "pulls/7" else part in path)
                 ]
-                # The final /check-runs? read runs after the reverse review-ID pass.
-                last = matching[-2] if part == "/check-runs?" else matching[-1]
+                # Target confirm_inventory() before the reverse review-ID pass;
+                # a final confirm_inventory() runs after it.
+                last = matching[-2]
                 if part == "/check-runs?":
                     self.assertEqual(paths[last - 1], "pulls/7")
                 observed = []
@@ -824,6 +826,62 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
                 self.assertEqual(seen, ["success", "success"])
                 self.assertEqual(check["conclusion"], "failure")
                 self.assertEqual(self.approval["state"], "APPROVED")
+
+    def test_competing_run_and_retry_actor_change_during_reverse_pass_block_recovery(
+        self,
+    ):
+        self.provider_failure()
+        self.other_publications = [
+            dict(self.approval_effect, id=2400 + i, body="Normal discussion")
+            for i in range(4)
+        ]
+        competitor = dict(self.original, id=99, status="in_progress", conclusion=None)
+        for verify in (False, True):
+            seen = []
+
+            def add_competitor(path, **kwargs):
+                row = deepcopy(self.read(path, **kwargs))
+                if path == "pulls/7/reviews/2402":
+                    seen.append(path)
+                    if len(seen) == 2:
+                        self.runs.update(
+                            total_count=self.runs["total_count"] + 1,
+                            workflow_runs=[*self.runs["workflow_runs"], competitor],
+                        )
+                return row
+
+            with (
+                self.subTest(case="competitor", verify=verify),
+                patch.dict(
+                    self.runs,
+                    total_count=self.runs["total_count"],
+                    workflow_runs=list(self.runs["workflow_runs"]),
+                ),
+                patch.object(policy, "api", add_competitor),
+                self.assertRaisesRegex(
+                    policy.Ineligible, "Original PR history changed"
+                ),
+            ):
+                self.probe(verify=verify, inspect=not verify)
+            self.assertEqual(len(seen), 2)
+        seen = []
+
+        def swap_actor(path, **kwargs):
+            row = deepcopy(self.read(path, **kwargs))
+            if path == "pulls/7/reviews/2402":
+                seen.append(path)
+                if len(seen) == 2:
+                    self.current["triggering_actor"] = dict(BOT)
+            return row
+
+        with (
+            self.subTest(case="retry_actor", verify=True),
+            patch.dict(self.current, triggering_actor=dict(USER)),
+            patch.object(policy, "api", swap_actor),
+            self.assertRaisesRegex(policy.Ineligible, "Current retry identity changed"),
+        ):
+            self.probe(verify=True)
+        self.assertEqual(len(seen), 2)
 
     def test_second_check_during_reverse_review_pass_blocks_recovery(self):
         self.provider_failure()
@@ -992,8 +1050,9 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
                     return path == part if part == "pulls/7" else part in path
 
                 matching = [i for i, path in enumerate(paths) if matches(path)]
-                # The final /check-runs? read runs after the reverse review-ID pass.
-                last = matching[-2] if part == "/check-runs?" else matching[-1]
+                # Target confirm_inventory() before the reverse review-ID pass;
+                # a final confirm_inventory() runs after it.
+                last = matching[-2]
                 if part == "/check-runs?":
                     self.assertEqual(paths[last - 1], "pulls/7")
                 seen = []

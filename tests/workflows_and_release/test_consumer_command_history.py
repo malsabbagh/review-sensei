@@ -678,12 +678,12 @@ class ConsumerCommandHistoryTest(ConsumerApprovalFixture):
         self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
         self.assertEqual(self.probe(verify=True), "approved")
         listings = [p for p, _ in self.reads if f"runs?head_sha={BASE}" in p]
-        # Inspector and retry each use discovery plus three closing reads
+        # Inspector and retry each use discovery plus four closing reads
         # of the same two bounded command-event listings.
-        self.assertEqual(len(listings), 2 * 4 * 2)
+        self.assertEqual(len(listings), 2 * 5 * 2)
         self.assertEqual(
             [parse_qs(urlsplit(p).query)["event"][0] for p in listings],
-            ["issue_comment", "workflow_dispatch"] * (2 * 4),
+            ["issue_comment", "workflow_dispatch"] * (2 * 5),
         )
         for path in listings:
             query = parse_qs(urlsplit(path).query)
@@ -1127,8 +1127,8 @@ class ConsumerCommandHistoryTest(ConsumerApprovalFixture):
                     events, [("job", 11), ("archive", 11), ("archive", 36)]
                 )
                 # Discovery and the two archive downloads still end at 61.
-                # Three closing inventories each charge the same 11 seconds.
-                self.assertEqual(now[0], 61 + 3 * 11)
+                # Four closing inventories each charge the same 11 seconds.
+                self.assertEqual(now[0], 61 + 4 * 11)
 
     def test_command_scope_excludes_only_a_distinct_settled_publication(self):
         self.provider_failure()

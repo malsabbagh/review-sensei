@@ -836,9 +836,11 @@ holds before review.
   the same reviews in reverse order, including ordinary comments that could
   gain a publication marker. Both passes share the original limits. They
   bracket the live checks and detect changes across that interval.
-  After the reverse pass it re-reads the bounded unique App check listing
-  and requires the same check ID, since its conclusion can change or a second
-  check can appear without a new review. It then re-reads the selected
+  After the reverse pass it rechecks the live retry identity, PR/command
+  workflow inventory, PR binding, and bounded unique App check listing
+  requiring the same check ID, since a competing run can appear, a check
+  conclusion can change, or a second check can appear without a new review.
+  It then re-reads the selected
   approval by ID to detect an in-place dismissal while the check request was
   in flight, and checks that
   the first position beyond the observed review history is still empty.

@@ -1879,6 +1879,10 @@ def probe(
 
     def ordinary_review():
         require(human, "An ordinary retry requires a verified human.")
+        require(
+            attempt == 2,
+            "An ordinary retry from attempt one evidence requires attempt two.",
+        )
         confirm_retry_identity(lambda path: requests.read(path, repository=slug))
         return {"mode": "review", "requests_used": requests.spent}
 
@@ -2171,13 +2175,11 @@ def probe(
     confirm_inventory()
     for review_id in reversed(ordered):
         confirm_witness(review_id)
-    # The App can update a check in place or publish a second check without
-    # adding a review. After the reverse pass, re-read the unique listing
-    # under the same deadline and shared request allowance.
-    require(
-        current_check(target, ctx, closing_read) == approval.check_id,
-        "App check changed during the final review reads.",
-    )
+    # After the reverse pass, recheck retry identity, PR/command history, and
+    # the unique App check listing under the same deadline and allowance.
+    if retry_actor is not None:
+        confirm_retry_identity(closing_read)
+    confirm_inventory()
     # Dismissal edits an existing review in place without adding a row.
     # Re-read the selected approval after the check lookup and before
     # confirming the end of history.

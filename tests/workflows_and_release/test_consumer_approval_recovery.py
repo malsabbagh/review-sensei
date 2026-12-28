@@ -214,6 +214,19 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
                 self.assertEqual(receipt["publication_writes"], 0)
                 self.assertEqual(receipt["rescan_run"], 41)
 
+    def test_approval_must_be_strictly_later_than_the_failure(self):
+        self.provider_failure()
+        self.approval["submitted_at"] = self.job["completed_at"]
+        self.approval_effect["submitted_at"] = self.job["completed_at"]
+        for verify in (False, True):
+            with (
+                self.subTest(verify=verify),
+                self.assertRaisesRegex(
+                    policy.Ineligible, "No current App approval after the failure"
+                ),
+            ):
+                self.probe(verify=verify, inspect=not verify)
+
     def test_ambiguous_checks_and_tied_verdicts_are_rejected_by_inspect_and_retry(self):
         self.provider_failure()
         check = self.checks["check_runs"][0]
@@ -815,6 +828,21 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
             self.current.update(triggering_actor=user, run_attempt=3)
             with (
                 patch.dict(os.environ, TRIGGERING_ACTOR=user["login"]),
+                self.assertRaisesRegex(policy.Ineligible, "attempt two"),
+            ):
+                self.probe(verify=True, attempt=3)
+
+    def test_ordinary_review_from_attempt_one_is_limited_to_attempt_two(self):
+        plan = self.jobs["jobs"][0]
+        self.jobs = {"total_count": 1, "jobs": [plan]}
+        with (
+            patch.dict(self.original, conclusion="cancelled"),
+            patch.dict(plan, conclusion="cancelled", steps=[{"name": "Set up job"}]),
+        ):
+            self.assertEqual(self.probe(verify=True, attempt=2), "review")
+            with (
+                patch.dict(self.current, triggering_actor=USER, run_attempt=3),
+                patch.dict(os.environ, TRIGGERING_ACTOR=USER["login"]),
                 self.assertRaisesRegex(policy.Ineligible, "attempt two"),
             ):
                 self.probe(verify=True, attempt=3)
