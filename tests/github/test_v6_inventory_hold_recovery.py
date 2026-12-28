@@ -2171,16 +2171,99 @@ def _seed_aborted_check_only_gen(
     return gen, owner_row, intent_row, proof_row, bot_user, app_id, check_op
 
 
-def test_proven_check_pre_dispatch_abort_bypasses_missing_inventory_hold(hosted):
+@contextmanager
+def _serve_check_suites(
+    h,
+    *,
+    head=HELD,
+    app_id,
+    suites=None,
+    suite_runs_by_id=None,
+    suites_response=None,
+    runs_response_by_id=None,
+    hide_commit_check_runs=False,
+):
+    send = h.pr.handle_wf
+    requested_paths: list[str] = []
+    if suites is None:
+        suites = [
+            {
+                "id": 7001,
+                "head_sha": head,
+                "app": {"id": app_id},
+            }
+        ]
+    if suite_runs_by_id is None:
+        suite_runs_by_id = {
+            7001: [dict(cr) for cr in h.pr.check_runs if cr.get("head_sha") == head]
+        }
+
+    def handle(call):
+        path = call["path"]
+        requested_paths.append(path)
+        base = path.split("?", 1)[0]
+        if (
+            call["method"] == "GET"
+            and base == f"/repos/{h.slug}/commits/{head}/check-suites"
+        ):
+            if suites_response is not None:
+                return suites_response
+            return (
+                200,
+                {"X-RateLimit-Remaining": "999"},
+                {"total_count": len(suites), "check_suites": suites},
+            )
+        if (
+            call["method"] == "GET"
+            and base.startswith(f"/repos/{h.slug}/check-suites/")
+            and base.endswith("/check-runs")
+        ):
+            sid = int(base.split("/")[-2])
+            if runs_response_by_id and sid in runs_response_by_id:
+                return runs_response_by_id[sid]
+            runs = list(suite_runs_by_id.get(sid, ()))
+            return (
+                200,
+                {"X-RateLimit-Remaining": "999"},
+                {"total_count": len(runs), "check_runs": runs},
+            )
+        if (
+            hide_commit_check_runs
+            and call["method"] == "GET"
+            and base == f"/repos/{h.slug}/commits/{head}/check-runs"
+        ):
+            return (
+                200,
+                {"X-RateLimit-Remaining": "999"},
+                {"total_count": 0, "check_runs": []},
+            )
+        return send(call)
+
+    with patch.object(h.pr, "handle_wf", side_effect=handle):
+        yield requested_paths
+
+
+@pytest.mark.parametrize("suite_count", [0, 1])
+def test_proven_check_pre_dispatch_abort_bypasses_missing_inventory_hold(
+    hosted, suite_count
+):
     h = hosted
-    gen, owner_row, intent_row, proof_row, _, _, check_op = (
+    gen, owner_row, intent_row, proof_row, _, app_id, check_op = (
         _seed_aborted_check_only_gen(h)
     )
     old_ledger = deepcopy(h.pr.comments)
-    rc, result, prepared, calls = _run(h, NEW)
+    suites = (
+        []
+        if suite_count == 0
+        else [{"id": 7001, "head_sha": HELD, "app": {"id": app_id}}]
+    )
+    with _serve_check_suites(h, app_id=app_id, suites=suites) as paths:
+        rc, result, prepared, calls = _run(h, NEW)
     assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
     assert result["generation"] == gen + 1
     assert h.pr.comments[: len(old_ledger)] == old_ledger
+    assert any(f"/commits/{HELD}/check-suites?app_id={app_id}" in p for p in paths)
+    assert not any(f"/commits/{HELD}/check-runs" in p for p in paths)
     writes = [(r, b) for r, b in h.store.calls if not r.endswith("/status")]
     assert writes[0][0].endswith("/complete-reconcile")
     assert writes[0][1]["reconciliation_outcome"] == "proved_not_submitted"
@@ -2244,7 +2327,7 @@ def test_missing_inventory_hold_preserved_without_strict_pre_dispatch_abort_proo
     elif case == "native_check_exists":
         kwargs["include_native_check"] = True
 
-    gen, *_ = _seed_aborted_check_only_gen(h, **kwargs)
+    gen, _, _, _, _, app_id, _ = _seed_aborted_check_only_gen(h, **kwargs)
     before = deepcopy((h.pr.comments, h.pr.check_runs, h.pr.reviews))
     observed = []
     orig = V6RecoveryEngine.reconcile_takeover_read_only
@@ -2254,8 +2337,160 @@ def test_missing_inventory_hold_preserved_without_strict_pre_dispatch_abort_proo
         observed.append(res)
         return res
 
-    with patch.object(
-        V6RecoveryEngine, "reconcile_takeover_read_only", new=record_takeover
+    with (
+        _serve_check_suites(h, app_id=app_id),
+        patch.object(
+            V6RecoveryEngine, "reconcile_takeover_read_only", new=record_takeover
+        ),
+    ):
+        rc, result, prepared, calls = _run(h, NEW)
+    assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result
+    assert result["diagnostic"] == "unresolved_durable_hold"
+    assert len(observed) == 1
+    assert observed[0].blocker == "unresolved_durable_hold"
+    assert observed[0].missing_evidence == ("inventory_hold_witness",)
+    assert h.store.generation == gen
+    assert (h.pr.comments, h.pr.check_runs, h.pr.reviews) == before
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "suites_missing_key",
+        "suites_non_object_entry",
+        "runs_missing_key",
+        "runs_non_object_entry",
+        "runs_total_mismatch",
+        "runs_bad_entry_shape",
+        "suites_at_1000_bound",
+        "suites_total_mismatch",
+        "suites_http_error",
+        "suite_contains_matching_run",
+        "suite_wrong_app_id",
+        "suite_wrong_head_sha",
+        "suite_pagination_leaves_scope",
+    ],
+)
+def test_missing_inventory_hold_preserved_on_malformed_or_incomplete_suite_scan(
+    hosted, case
+):
+    h = hosted
+    gen, _, intent_row, _, _, app_id, check_op = _seed_aborted_check_only_gen(h)
+    headers = {"X-RateLimit-Remaining": "999"}
+    serve_kwargs: dict[str, object] = {"app_id": app_id}
+    if case == "suites_missing_key":
+        serve_kwargs["suites_response"] = (200, headers, {})
+    elif case == "suites_non_object_entry":
+        serve_kwargs["suites_response"] = (
+            200,
+            headers,
+            {"total_count": 1, "check_suites": ["bad"]},
+        )
+    elif case == "runs_missing_key":
+        serve_kwargs["runs_response_by_id"] = {7001: (200, headers, {"total_count": 0})}
+    elif case == "runs_non_object_entry":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (200, headers, {"total_count": 1, "check_runs": [123]})
+        }
+    elif case == "runs_total_mismatch":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (200, headers, {"total_count": 1, "check_runs": []})
+        }
+    elif case == "runs_bad_entry_shape":
+        serve_kwargs["runs_response_by_id"] = {
+            7001: (
+                200,
+                headers,
+                {
+                    "total_count": 1,
+                    "check_runs": [
+                        {
+                            "id": 1,
+                            "head_sha": HELD,
+                            "app": {"id": app_id},
+                            "output": "bad",
+                        }
+                    ],
+                },
+            )
+        }
+    elif case == "suites_at_1000_bound":
+        serve_kwargs["suites_response"] = (
+            200,
+            headers,
+            {
+                "total_count": 1000,
+                "check_suites": [{"id": 7001, "head_sha": HELD, "app": {"id": app_id}}],
+            },
+        )
+    elif case == "suites_total_mismatch":
+        serve_kwargs["suites_response"] = (
+            200,
+            headers,
+            {
+                "total_count": 2,
+                "check_suites": [{"id": 7001, "head_sha": HELD, "app": {"id": app_id}}],
+            },
+        )
+    elif case == "suites_http_error":
+        serve_kwargs["suites_response"] = (500, headers, {"message": "boom"})
+    elif case == "suite_contains_matching_run":
+        tag = f"<!-- reviewsensei:v6:effect op={check_op} sha256={'c' * 64} -->"
+        serve_kwargs["hide_commit_check_runs"] = True
+        serve_kwargs["suite_runs_by_id"] = {
+            7001: [
+                {
+                    "id": 5555,
+                    "name": "ReviewSensei",
+                    "head_sha": HELD,
+                    "status": "completed",
+                    "conclusion": "action_required",
+                    "app": {"id": app_id},
+                    "output": {
+                        "title": "ReviewSensei",
+                        "summary": "pre-dispatch aborted",
+                        "text": tag,
+                    },
+                }
+            ]
+        }
+        assert intent_row["id"] > 0
+    elif case == "suite_wrong_app_id":
+        serve_kwargs["suites"] = [
+            {"id": 7001, "head_sha": HELD, "app": {"id": app_id + 1}}
+        ]
+    elif case == "suite_wrong_head_sha":
+        serve_kwargs["suites"] = [{"id": 7001, "head_sha": NEW, "app": {"id": app_id}}]
+    elif case == "suite_pagination_leaves_scope":
+        serve_kwargs["suites_response"] = (
+            200,
+            {
+                **headers,
+                "Link": (
+                    f"<https://api.github.com/repos/{h.slug}/commits/{HELD}"
+                    '/check-suites?per_page=100&page=2>; rel="next"'
+                ),
+            },
+            {
+                "total_count": 2,
+                "check_suites": [{"id": 7001, "head_sha": HELD, "app": {"id": app_id}}],
+            },
+        )
+
+    before = deepcopy((h.pr.comments, h.pr.check_runs, h.pr.reviews))
+    observed = []
+    orig = V6RecoveryEngine.reconcile_takeover_read_only
+
+    def record_takeover(self, *args, **kw):
+        res = orig(self, *args, **kw)
+        observed.append(res)
+        return res
+
+    with (
+        _serve_check_suites(h, **serve_kwargs),
+        patch.object(
+            V6RecoveryEngine, "reconcile_takeover_read_only", new=record_takeover
+        ),
     ):
         rc, result, prepared, calls = _run(h, NEW)
     assert (rc, result["status"], prepared, calls) == (1, "hold", 0, 0), result

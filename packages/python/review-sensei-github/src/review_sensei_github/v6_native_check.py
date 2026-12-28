@@ -218,6 +218,144 @@ class NativeCheck:
             raise _Unverified("duplicate authenticated check identities")
         return matches[0] if matches else None
 
+    def _scan_strict_collection(
+        self,
+        *,
+        base: str,
+        alt_base: str,
+        filters: Mapping[str, str],
+        key: str,
+        phase_name: str,
+        validate_item: Callable[[Mapping[str, Any]], bool],
+        max_total_count: int | None = None,
+        execute_fn: Callable[..., DualCredentialResponse] | None = None,
+    ) -> tuple[Mapping[str, Any], ...]:
+        totals: set[int] = set()
+        caller = self.client.execute if execute_fn is None else execute_fn
+
+        def page(endpoint: str, **kwargs: Any) -> DualCredentialResponse:
+            parts = urlsplit(kwargs["path"])
+            query = parse_qs(parts.query)
+            if parts.path not in {base, alt_base} or any(
+                query.get(k) != [v] for k, v in filters.items()
+            ):
+                raise _Unverified(f"{key} pagination left bound scope")
+            response = caller(endpoint, **kwargs)
+            body = response.body
+            items = body.get(key) if isinstance(body, Mapping) else None
+            total = body.get("total_count") if isinstance(body, Mapping) else None
+            if (
+                response.status != 200
+                or not isinstance(body, Mapping)
+                or type(total) is not int
+                or total < 0
+                or (max_total_count is not None and total >= max_total_count)
+                or not isinstance(items, list)
+                or not all(
+                    isinstance(item, Mapping) and validate_item(item) for item in items
+                )
+            ):
+                raise _Unverified(f"incomplete or malformed {key} response")
+            totals.add(total)
+            return replace(response, body=items)
+
+        result = StabilityVerifiedPaginator(self.client).scan_rest(
+            endpoint_id="check_runs_and_suites",
+            path=base + "?" + urlencode({**filters, "per_page": 100}),
+            event=self.event,
+            visibility=self.visibility,
+            granted_scopes=self.scopes,
+            progress_guard=NoProgressGuard(operation_id=self.op),
+            phase_name=phase_name,
+            now_epoch=self.now,
+            execute_fn=page,
+        )
+        if totals != {len(result.records)}:
+            raise _Unverified(f"incomplete or changing {key} list")
+        return tuple(record.payload for record in result.records)
+
+    def scan_all_via_suites(
+        self,
+        *,
+        execute_fn: Callable[..., DualCredentialResponse] | None = None,
+    ) -> tuple[Mapping[str, Any], ...]:
+        """Scan all check runs for this App on ``self.head`` via check suites.
+
+        Avoids the 1,000-suite ceiling on ``/commits/{ref}/check-runs`` and
+        fails closed on any malformed payload, changing ``total_count``,
+        or suite count reaching the 1,000-suite bound.
+        """
+        if type(self.app_id) is not int or self.app_id <= 0:
+            raise _Unverified("missing expected check App identity")
+        app_id = self.app_id
+
+        def _valid_suite(item: Mapping[str, Any]) -> bool:
+            app = item.get("app")
+            return (
+                type(item.get("id")) is int
+                and item["id"] > 0
+                and isinstance(app, Mapping)
+                and type(app.get("id")) is int
+                and app["id"] == app_id
+                and item.get("head_sha") == self.head
+            )
+
+        def _valid_run(item: Mapping[str, Any]) -> bool:
+            app = item.get("app")
+            head_sha = item.get("head_sha")
+            output = item.get("output")
+            output_ok = output is None or (
+                isinstance(output, Mapping)
+                and (output.get("text") is None or isinstance(output.get("text"), str))
+                and (
+                    output.get("summary") is None
+                    or isinstance(output.get("summary"), str)
+                )
+            )
+            return (
+                type(item.get("id")) is int
+                and item["id"] > 0
+                and isinstance(app, Mapping)
+                and type(app.get("id")) is int
+                and app["id"] > 0
+                and isinstance(head_sha, str)
+                and bool(head_sha)
+                and output_ok
+            )
+
+        suites = self._scan_strict_collection(
+            base=f"/repos/{self.repository}/commits/{self.head}/check-suites",
+            alt_base=f"/repositories/{self.repository_id}/commits/{self.head}/check-suites",
+            filters={"app_id": str(app_id)},
+            key="check_suites",
+            phase_name="native_check_suites_readback",
+            validate_item=_valid_suite,
+            max_total_count=1000,
+            execute_fn=execute_fn,
+        )
+        runs_by_id: dict[int, Mapping[str, Any]] = {}
+        for suite in suites:
+            suite_id = int(suite["id"])
+            suite_runs = self._scan_strict_collection(
+                base=f"/repos/{self.repository}/check-suites/{suite_id}/check-runs",
+                alt_base=(
+                    f"/repositories/{self.repository_id}"
+                    f"/check-suites/{suite_id}/check-runs"
+                ),
+                filters={"filter": "all"},
+                key="check_runs",
+                phase_name=f"native_check_suite_runs:{suite_id}",
+                validate_item=_valid_run,
+                execute_fn=execute_fn,
+            )
+            for run in suite_runs:
+                run_id = int(run["id"])
+                existing = runs_by_id.get(run_id)
+                if existing is not None and existing != run:
+                    raise _Unverified("conflicting check run across suites")
+                runs_by_id[run_id] = run
+        return tuple(runs_by_id.values())
+
     def persist(
         self,
         endpoint: str,

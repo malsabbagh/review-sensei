@@ -14,7 +14,7 @@ from review_sensei.bounded_evidence import (
     partition_evidence,
 )
 from review_sensei.diff import DiffFileRecord, analyze_diff
-from review_sensei.errors import ReviewInputError
+from review_sensei.errors import ReviewInputError, ReviewSenseiError
 
 from ..errors import (
     GitHubHTTPError,
@@ -3220,36 +3220,6 @@ class _V6TakeoverBase:
 
         check_runs_by_head: dict[str, tuple[PaginatedRecord, ...]] = {}
 
-        def _scan_check_runs_for_head(head_sha: str) -> tuple[PaginatedRecord, ...]:
-            if head_sha not in check_runs_by_head:
-                cr_res = self.paginator.scan_rest(
-                    endpoint_id="check_runs_and_suites",
-                    path=(
-                        f"/repos/{owner}/{repo}/commits/"
-                        f"{head_sha}/check-runs?filter=all&per_page=100"
-                    ),
-                    event=event,
-                    visibility=visibility,
-                    granted_scopes=granted_scopes,
-                    progress_guard=guard,
-                    phase_name=f"takeover_scan_check_runs:{head_sha[:7]}",
-                    now_epoch=self.now_fn(),
-                    execute_fn=exec_fn,
-                    record_extractor=lambda body: tuple(
-                        PaginatedRecord.from_payload(
-                            item.get("id", item.get("node_id")), item
-                        )
-                        for item in (
-                            body.get("check_runs", ())
-                            if isinstance(body, Mapping)
-                            else body
-                        )
-                        if isinstance(item, Mapping)
-                    ),
-                )
-                check_runs_by_head[head_sha] = cr_res.records
-            return check_runs_by_head[head_sha]
-
         # Losing the hold itself must not convert a check-only automatic
         # writer into an ordinary completed review.
         missing_inventory_hold = (
@@ -3270,14 +3240,16 @@ class _V6TakeoverBase:
             )
         )
         # Allow a sole check_run intent proved aborted before dispatch with zero
-        # receipts and zero matching native check runs to flow through normal
-        # non-submission reconciliation instead of wedging as a missing hold.
+        # receipts and a strictly validated, suite-complete zero-match check
+        # inventory to flow through normal non-submission reconciliation instead
+        # of wedging as a missing hold.
         if (
             missing_inventory_hold
             and not unresolved_holds
             and not pending_dispatches
             and not pending_deferred_intents
-            and expected_app_id is not None
+            and type(expected_app_id) is int
+            and expected_app_id > 0
             and scan_check_runs
             and recovered_inventory_hold is None
         ):
@@ -3294,23 +3266,52 @@ class _V6TakeoverBase:
                 and matched_check_proof_cid is not None
                 and matched_check_proof.proof_kind == "pre_dispatch_terminal_abort"
             ):
-                check_runs = _scan_check_runs_for_head(check_intent.pr_head_sha)
-                matched_check_ids, contradictory_check = (
-                    _match_native_effects_for_intent(
-                        check_intent,
-                        review_writer=collected.review_writers.get(check_intent),
-                        expected_app_id=expected_app_id,
-                        expected_bot_login=expected_bot_login,
-                        expected_bot_user_id=expected_bot_user_id,
-                        reviews=review_res.records,
-                        issue_comments=comment_res.records,
-                        review_comments=review_comments,
-                        check_runs=check_runs,
-                        review_threads=review_threads,
-                    )
+                from ..v6_native_check import NativeCheck
+
+                native_check = NativeCheck(
+                    client=self.client,
+                    repository=f"{owner}/{repo}",
+                    repository_id=repository_id,
+                    pull_request=pull_request,
+                    head=check_intent.pr_head_sha,
+                    event=event,
+                    visibility=visibility,
+                    scopes=granted_scopes,
+                    now=self.now_fn(),
+                    app_id=expected_app_id,
+                    bot_login=expected_bot_login,
+                    bot_user_id=expected_bot_user_id,
+                    ledger=lambda: (),
+                    writer=None,
                 )
-                if not matched_check_ids and not contradictory_check:
-                    missing_inventory_hold = False
+                try:
+                    raw_suite_runs = native_check.scan_all_via_suites(
+                        execute_fn=exec_fn
+                    )
+                except (ReviewSenseiError, OSError, ValueError, TypeError):
+                    raw_suite_runs = None
+                if raw_suite_runs is not None:
+                    check_runs = tuple(
+                        PaginatedRecord.from_payload(item["id"], item)
+                        for item in raw_suite_runs
+                    )
+                    matched_check_ids, contradictory_check = (
+                        _match_native_effects_for_intent(
+                            check_intent,
+                            review_writer=collected.review_writers.get(check_intent),
+                            expected_app_id=expected_app_id,
+                            expected_bot_login=expected_bot_login,
+                            expected_bot_user_id=expected_bot_user_id,
+                            reviews=review_res.records,
+                            issue_comments=comment_res.records,
+                            review_comments=review_comments,
+                            check_runs=check_runs,
+                            review_threads=review_threads,
+                        )
+                    )
+                    if not matched_check_ids and not contradictory_check:
+                        check_runs_by_head[check_intent.pr_head_sha] = check_runs
+                        missing_inventory_hold = False
         if (
             missing_inventory_hold
             or unresolved_holds
@@ -3444,8 +3445,33 @@ class _V6TakeoverBase:
                     "pr_check_run",
                     "check_run_write",
                     "check_publish",
-                }:
-                    _scan_check_runs_for_head(intent.pr_head_sha)
+                } and (intent.pr_head_sha not in check_runs_by_head):
+                    cr_res = self.paginator.scan_rest(
+                        endpoint_id="check_runs_and_suites",
+                        path=(
+                            f"/repos/{owner}/{repo}/commits/"
+                            f"{intent.pr_head_sha}/check-runs?filter=all&per_page=100"
+                        ),
+                        event=event,
+                        visibility=visibility,
+                        granted_scopes=granted_scopes,
+                        progress_guard=guard,
+                        phase_name=f"takeover_scan_check_runs:{intent.pr_head_sha[:7]}",
+                        now_epoch=self.now_fn(),
+                        execute_fn=exec_fn,
+                        record_extractor=lambda body: tuple(
+                            PaginatedRecord.from_payload(
+                                item.get("id", item.get("node_id")), item
+                            )
+                            for item in (
+                                body.get("check_runs", ())
+                                if isinstance(body, Mapping)
+                                else body
+                            )
+                            if isinstance(item, Mapping)
+                        ),
+                    )
+                    check_runs_by_head[intent.pr_head_sha] = cr_res.records
 
         receipt_by_op_payload: dict[tuple[str, str], CompletionReceiptRecord] = {
             (r.operation_id, r.payload_sha256): r for r in summary.matched_receipts
