@@ -46,6 +46,7 @@ from ..v6_transport import (
     DualCredentialResponse,
 )
 from .models import (
+    _COMMAND_OWNER_OPERATION_RE,
     _MENTION_EFFECT,
     _PR_SCOPED_PATH_RE,
     RecoveryRequest,
@@ -411,7 +412,10 @@ def _matches_effect_payload(
         expected_bot_user_id=expected_bot_user_id,
     ):
         return False
-    if expected_head_sha is not None and not _MENTION_EFFECT.fullmatch(operation_id):
+    if expected_head_sha is not None and not (
+        _MENTION_EFFECT.fullmatch(operation_id)
+        or _COMMAND_OWNER_OPERATION_RE.fullmatch(operation_id)
+    ):
         commit_id = payload.get("commit_id")
         if isinstance(commit_id, str) and commit_id != expected_head_sha:
             return False
@@ -457,7 +461,10 @@ def _has_contradictory_effect_marker(
         return False
     if match.group(2) != payload_sha256:
         return True
-    if expected_head_sha is not None and not _MENTION_EFFECT.fullmatch(operation_id):
+    if expected_head_sha is not None and not (
+        _MENTION_EFFECT.fullmatch(operation_id)
+        or _COMMAND_OWNER_OPERATION_RE.fullmatch(operation_id)
+    ):
         commit_id = payload.get("commit_id")
         if isinstance(commit_id, str) and commit_id != expected_head_sha:
             return True
@@ -624,6 +631,20 @@ def _canonical_native_effect_kind(effect_kind: str) -> str:
     return effect_kind
 
 
+def _is_command_reply_effect(operation_id: str, effect_kind: str) -> bool:
+    return (
+        effect_kind in {"inline_reply", "issue_reply"}
+        and _COMMAND_OWNER_OPERATION_RE.fullmatch(operation_id) is not None
+    )
+
+
+def _is_inline_reply_effect(operation_id: str, effect_kind: str) -> bool:
+    return _is_inline_mention(operation_id, effect_kind) or (
+        effect_kind == "inline_reply"
+        and _COMMAND_OWNER_OPERATION_RE.fullmatch(operation_id) is not None
+    )
+
+
 def _is_inline_mention(operation_id: str, effect_kind: str) -> bool:
     match = _MENTION_EFFECT.fullmatch(operation_id)
     return (
@@ -704,7 +725,7 @@ def _native_review_writer(
         expected_app_id is None
         or (
             _canonical_native_effect_kind(intent.effect_kind) != "pull_request_review"
-            and not _is_inline_mention(intent.operation_id, intent.effect_kind)
+            and not _is_inline_reply_effect(intent.operation_id, intent.effect_kind)
         )
         or not isinstance(comment, Mapping)
         or comment.get("body")
@@ -793,7 +814,7 @@ def _classify_effect(
     intent: WriteIntentRecord | None = None,
 ) -> _EffectMatch:
     """Classify a listed effect or its targeted readback against the intent."""
-    if _is_inline_mention(operation_id, effect_kind):
+    if _is_inline_reply_effect(operation_id, effect_kind):
         body = payload.get("body")
         if not isinstance(body, str):
             return _EffectMatch.UNRELATED
@@ -833,6 +854,32 @@ def _classify_effect(
             and not require_submitted_review
             and markers == [(operation_id, payload_sha256)]
             and _inline_reply_matches_intent(payload, intent)
+        ):
+            return _EffectMatch.MATCHED
+        return _EffectMatch.CONTRADICTORY
+    if _is_command_reply_effect(operation_id, effect_kind):
+        body = payload.get("body")
+        if not isinstance(body, str):
+            return _EffectMatch.UNRELATED
+        markers = _EFFECT_OP_RE.findall(body)
+        if not any(op == operation_id for op, _ in markers):
+            return _EffectMatch.UNRELATED
+        if not verify_app_authored_record(
+            payload,
+            expected_app_id=expected_app_id,
+            expected_bot_login=expected_bot_login,
+            expected_bot_user_id=expected_bot_user_id,
+        ):
+            return _EffectMatch.UNRELATED
+        if (
+            intent is not None
+            and intent.operation_id == operation_id
+            and intent.effect_kind == effect_kind
+            and intent.payload_sha256 == payload_sha256
+            and (expected_head_sha is None or intent.pr_head_sha == expected_head_sha)
+            and not require_submitted_review
+            and markers == [(operation_id, payload_sha256)]
+            and _mention_effect_matches(payload, intent)
         ):
             return _EffectMatch.MATCHED
         return _EffectMatch.CONTRADICTORY
@@ -1050,8 +1097,9 @@ def _match_native_effects_for_intent(
             ):
                 contradictory = True
                 continue
-            if _MENTION_EFFECT.fullmatch(
-                intent.operation_id
+            if (
+                _MENTION_EFFECT.fullmatch(intent.operation_id)
+                or _is_command_reply_effect(intent.operation_id, intent.effect_kind)
             ) and not _mention_effect_matches(rec.payload, intent):
                 contradictory = True
                 continue

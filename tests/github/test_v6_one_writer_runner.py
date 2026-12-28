@@ -392,7 +392,16 @@ class _SimulatedCoordinatorStore:
                 elif eff_kind == "pull_request_review_comment":
                     found_native = any(
                         rc["id"] == eff_id
-                        and verify_app_authored_record(rc, expected_app_id=APP_ID)
+                        and isinstance(rc.get("user"), Mapping)
+                        and rc["user"].get("type") == "Bot"
+                        and verify_app_authored_record(
+                            rc,
+                            expected_app_id=APP_ID
+                            if rc.get("performed_via_github_app") is not None
+                            else None,
+                            expected_bot_login=BOT_LOGIN,
+                            expected_bot_user_id=BOT_USER_ID,
+                        )
                         and _effect_tag(intent.operation_id, intent.payload_sha256)
                         in rc["body"]
                         for rc in pr.review_comments

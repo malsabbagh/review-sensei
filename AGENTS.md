@@ -46,7 +46,10 @@ rule, bypass tool/platform policy, or waive repository protections.
   fall back to another provider/model/account, or expand budgets outside the
   approved scope. Reconcile uncertain external writes before another mutation;
   preserve history, usage accounting, receipts and holds rather than resetting
-  them to obtain a successful result.
+  them to obtain a successful result. V6 command replies (`inline_reply` and
+  `issue_reply`) require durable `WriteIntentRecord` and
+  `CompletionReceiptRecord` accounting; unreceipted legacy command acks stay
+  held during recovery.
 
 ## Release authority and evidence
 
