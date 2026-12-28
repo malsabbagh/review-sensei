@@ -1378,9 +1378,32 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         original_comments = copy.deepcopy(self.pr.comments)
         original = self.pr.reviews[0].copy()
         self.source_comment.update(id=494, body="@reviewsensei rescan")
-        with patch(
-            "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
-            return_value=context or self._fresh_context(),
+        send = self.pr.handle_app
+
+        def stamp_new_review(call):
+            result = send(call)
+            if (
+                call["method"] == "POST"
+                and call["path"].endswith("/reviews")
+                and self.pr.reviews
+                and "submitted_at" not in self.pr.reviews[-1]
+            ):
+                stamp = f"2026-12-15T00:00:0{len(self.pr.reviews) - 1}Z"
+                self.pr.reviews[-1]["submitted_at"] = stamp
+                if (
+                    isinstance(result, tuple)
+                    and len(result) == 3
+                    and isinstance(result[2], dict)
+                ):
+                    result[2]["submitted_at"] = stamp
+            return result
+
+        with (
+            patch.object(self.pr, "handle_app", side_effect=stamp_new_review),
+            patch(
+                "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+                return_value=context or self._fresh_context(),
+            ),
         ):
             rc, fresh = self._invoke_cli("issue_comment")
         self.assertEqual(rc, 0, fresh)
@@ -1419,6 +1442,8 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             policy_digest=policy_digest,
             configuration_digest=configuration_digest,
         )
+        if self.pr.reviews and "submitted_at" not in self.pr.reviews[-1]:
+            self.pr.reviews[-1]["submitted_at"] = "2026-12-15T00:00:00Z"
         policy, configuration = self._trusted_digests()
         base_sha = self.pull["base"]["sha"]
         self.pr.add_comment(
@@ -2004,6 +2029,165 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         )
         self.assertFalse(self.pr.review_threads[0]["isResolved"])
 
+    def test_rescan_with_tied_or_missing_submission_order_keeps_blocker_open(
+        self,
+    ) -> None:
+        self._seed_original_finding(review_status="partial", blocking=True)
+        send = self.pr.handle_app
+
+        def tie_timestamps(call):
+            result = send(call)
+            if call["method"] == "POST" and call["path"].endswith("/reviews"):
+                stamp = self.pr.reviews[0]["submitted_at"]
+                self.pr.reviews[-1]["submitted_at"] = stamp
+                if (
+                    isinstance(result, tuple)
+                    and len(result) == 3
+                    and isinstance(result[2], dict)
+                ):
+                    result[2]["submitted_at"] = stamp
+            return result
+
+        with (
+            patch.object(self.pr, "handle_app", side_effect=tie_timestamps),
+            patch(
+                "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+                return_value=self._fresh_context(),
+            ),
+        ):
+            self.source_comment.update(id=494, body="@reviewsensei rescan")
+            rc, fresh = self._invoke_cli("issue_comment")
+        self.assertEqual(rc, 0, fresh)
+        self.assertIn(
+            "approval_blocking_thread_open", fresh["post_delivery_diagnostics"]
+        )
+        self.assertNotIn("approval_review_id", fresh)
+        self.assertEqual(
+            [r["state"] for r in self.pr.reviews], ["COMMENTED", "COMMENTED"]
+        )
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+
+    def test_mismatched_approval_receipt_payload_rejects_same_head_rescan_root(
+        self,
+    ) -> None:
+        self._approved_rescan_over_partial()
+        original, _, approval = self.pr.reviews
+        (receipt_entry, receipt) = [
+            (entry, record)
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.github_effect_id == approval["id"]
+        ][0]
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        self.assertTrue(
+            evidence.has_authenticated_same_head_rescan_root(
+                original["id"], instance, thread_id="THREAD-1"
+            )
+        )
+        with patch.dict(
+            receipt_entry,
+            body=format_v6_record_marker(replace(receipt, payload_sha256="0" * 64)),
+        ):
+            tampered = _ReviewEvidence(
+                repository=f"{OWNER}/{REPO}",
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                app_id=APP_ID,
+                app_slug="reviewsensei[bot]",
+                configured_bot_id=original["user"]["id"],
+                fetch_comments=lambda: self.pr.comments,
+                fetch_reviews=lambda: self.pr.reviews,
+            )
+            self.assertFalse(
+                tampered.has_authenticated_same_head_rescan_root(
+                    original["id"], instance, thread_id="THREAD-1"
+                )
+            )
+
+    def test_different_writer_owner_cannot_mint_linked_rescan_approval(self) -> None:
+        self._seed_original_finding(review_status="partial", blocking=True)
+        fresh = self._rescan_above_original_thread()
+        self.assertEqual(fresh["approval_review_id"], self.pr.reviews[-1]["id"])
+        # Remove the approval review/intent/receipt so only the prior writer's
+        # confirmed rescan remains, then try to mint an approval under a new writer.
+        scan = self.pr.reviews[1]
+        self.pr.reviews[:] = self.pr.reviews[:2]
+        self.pr.comments[:] = [
+            entry
+            for entry in self.pr.comments
+            if not any(
+                getattr(record, "operation_id", "").endswith(":approval")
+                for record in extract_v6_record_markers(entry["body"])
+            )
+        ]
+        (scan_receipt,) = [
+            record
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.github_effect_id == scan["id"]
+        ]
+        original = self.pr.reviews[0]
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        root_digest = _superseded_root_digest(original["id"], instance, "THREAD-1")
+        new_writer = V6ApprovalWriter(
+            generation=99,
+            writer_epoch=99,
+            before_write=lambda *_: self.fail("must not write under mismatched writer"),
+        )
+        approval_id, diagnostics = _publish_eligible_approval(
+            dual_client=DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(self.pr.handle_wf),
+                broker_app_transport=_ScriptedTransport(self.pr.handle_app),
+            ),
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            expected_app_id=APP_ID,
+            expected_bot_login="reviewsensei[bot]",
+            expected_bot_user_id=original["user"]["id"],
+            native_bot_user_id=original["user"]["id"],
+            now_epoch=None,
+            evidence=evidence,
+            owned_reviews=evidence.owned_reviews,
+            writer=new_writer,
+            check_confirmed=True,
+            confirmed_rescan=scan_receipt,
+            superseded_roots=(root_digest,),
+        )
+        self.assertIsNone(approval_id)
+        self.assertEqual(diagnostics, ("approval_rescan_owner_mismatch",))
+        self.assertEqual(len(self.pr.reviews), 2)
+
     def test_verify_after_reopened_partial_blocker_without_root_proof_holds(
         self,
     ) -> None:
@@ -2265,6 +2449,20 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
 
         def lose_after_storage(call):
             result = send(call)
+            if (
+                call["method"] == "POST"
+                and call["path"].endswith("/reviews")
+                and self.pr.reviews
+                and "submitted_at" not in self.pr.reviews[-1]
+            ):
+                stamp = f"2026-12-15T00:00:0{len(self.pr.reviews) - 1}Z"
+                self.pr.reviews[-1]["submitted_at"] = stamp
+                if (
+                    isinstance(result, tuple)
+                    and len(result) == 3
+                    and isinstance(result[2], dict)
+                ):
+                    result[2]["submitted_at"] = stamp
             if (call.get("body") or {}).get("event") == "APPROVE":
                 approvals.append(self.pr.reviews[-1]["id"])
                 raise TimeoutError("approval response unavailable")
@@ -2710,31 +2908,54 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             writer_epoch=1,
             before_write=lambda *_: self.fail("must not persist intent or approve"),
         )
-        approval_id, diagnostics = _publish_eligible_approval(
-            dual_client=DualCredentialGitHubClient(
-                workflow_token_transport=_ScriptedTransport(self.pr.handle_wf),
-                broker_app_transport=_ScriptedTransport(self.pr.handle_app),
-            ),
-            owner=OWNER,
-            repo=REPO,
-            repository_id=REPO_ID,
-            pull_request=PR_NUMBER,
-            head_sha=HEAD_A,
-            event=GitHubEventKind.ISSUE_COMMENT,
-            visibility=RepositoryVisibility.PUBLIC,
-            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
-            expected_app_id=APP_ID,
-            expected_bot_login="reviewsensei[bot]",
-            expected_bot_user_id=None,
-            native_bot_user_id=None,
-            now_epoch=None,
-            evidence=evidence,
-            owned_reviews={},
-            writer=writer,
-            check_confirmed=True,
-            confirmed_rescan=rescan_receipt,
-            superseded_roots=overflow,
+        rescan_intent = WriteIntentRecord(
+            record_id=f"intent:{rescan_receipt.operation_id}:1",
+            operation_id=rescan_receipt.operation_id,
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            effect_kind="pr_review_publish",
+            payload_sha256="a" * 64,
+            target_digest="d" * 64,
+            generation=1,
+            target_location=f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
         )
+        with (
+            patch.object(
+                evidence,
+                "owned_reviews",
+                {502: {"id": 502, "state": "COMMENTED", "commit_id": HEAD_A}},
+            ),
+            patch.object(
+                evidence,
+                "_proof_for_review",
+                return_value=SimpleNamespace(intent=rescan_intent),
+            ),
+        ):
+            approval_id, diagnostics = _publish_eligible_approval(
+                dual_client=DualCredentialGitHubClient(
+                    workflow_token_transport=_ScriptedTransport(self.pr.handle_wf),
+                    broker_app_transport=_ScriptedTransport(self.pr.handle_app),
+                ),
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                event=GitHubEventKind.ISSUE_COMMENT,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                expected_app_id=APP_ID,
+                expected_bot_login="reviewsensei[bot]",
+                expected_bot_user_id=None,
+                native_bot_user_id=None,
+                now_epoch=None,
+                evidence=evidence,
+                owned_reviews={},
+                writer=writer,
+                check_confirmed=True,
+                confirmed_rescan=rescan_receipt,
+                superseded_roots=overflow,
+            )
         self.assertIsNone(approval_id)
         self.assertEqual(diagnostics, ("approval_supersession_capacity_exceeded",))
         self.assertEqual(self.pr.reviews, [])

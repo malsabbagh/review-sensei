@@ -1848,6 +1848,26 @@ def _complete_visible_review_details(
     )
 
 
+_REVIEW_SUBMITTED_AT_RE = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z"
+)
+
+
+def _review_submitted_at(review: Mapping[str, Any] | None) -> datetime | None:
+    if review is None:
+        return None
+    submitted = review.get("submitted_at")
+    if (
+        not isinstance(submitted, str)
+        or _REVIEW_SUBMITTED_AT_RE.fullmatch(submitted) is None
+    ):
+        return None
+    try:
+        return datetime.fromisoformat(submitted[:-1] + "+00:00")
+    except ValueError:
+        return None
+
+
 @dataclass(frozen=True)
 class _ReceiptedReviewProof:
     inline_findings: dict[_InlineAnchor, ReviewComment | None]
@@ -2392,16 +2412,8 @@ class _ReviewEvidence:
                 return {}
             if head == self.head_sha:
                 continue
-            submitted = review.get("submitted_at")
-            if not isinstance(submitted, str) or not re.fullmatch(
-                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z",
-                submitted,
-            ):
-                ambiguous.add(head)
-                continue
-            try:
-                when = datetime.fromisoformat(submitted[:-1] + "+00:00")
-            except ValueError:
+            when = _review_submitted_at(review)
+            if when is None:
                 ambiguous.add(head)
                 continue
             groups.setdefault(head, []).append((when, rid))
@@ -2525,17 +2537,23 @@ class _ReviewEvidence:
 
     def _clean_rescan_matches_origin(
         self,
+        origin_id: int,
         origin_proof: _ReceiptedReviewProof,
         scan_id: int,
         scan: _ReceiptedReviewProof,
     ) -> bool:
         """Use one predicate when recording and re-reading clean rescan supersession."""
+        origin_review = self.owned_reviews.get(origin_id)
         reviewed = self.owned_reviews.get(scan_id)
         if reviewed is None or reviewed.get("state") != "COMMENTED":
             return False
+        origin_at = _review_submitted_at(origin_review)
+        scan_at = _review_submitted_at(reviewed)
+        if origin_at is None or scan_at is None or origin_at >= scan_at:
+            return False
         scope = f"v6:{self.repository_id}:{self.pull_request}"
         owner = _RESCAN_OWNER_OPERATION_RE.fullmatch(scan.operation_id or "")
-        return (
+        if not (
             owner is not None
             and owner[1] == scope
             and scan.classified
@@ -2559,6 +2577,19 @@ class _ReviewEvidence:
                     "comments": [],
                 }
             )
+        ):
+            return False
+        owners = [
+            record
+            for record in self.ledger
+            if isinstance(record, OwnerMarkerRecord)
+            and record.operation_id == scan.operation_id
+            and record.generation == scan.intent.generation
+        ]
+        return (
+            len(owners) == 1
+            and owners[0].pr_head_sha == scan.intent.pr_head_sha
+            and owners[0].lease_epoch == scan.intent.writer_epoch
         )
 
     def has_authenticated_same_head_rescan_root(
@@ -2578,13 +2609,16 @@ class _ReviewEvidence:
         if (
             not origin_proof.classified
             or origin_proof.review_status != "partial"
-            or not self._clean_rescan_matches_origin(origin_proof, latest[0], latest[1])
+            or not self._clean_rescan_matches_origin(
+                review_id, origin_proof, latest[0], latest[1]
+            )
             or latest[1].intent is None
             or latest[1].receipt is None
         ):
             return False
         scope = f"v6:{self.repository_id}:{self.pull_request}"
         operation = f"{scope}:{self.head_sha}:approval"
+        path = f"/repos/{self.repository}/pulls/{self.pull_request}/reviews"
         rescan_receipt_sha = canonical_sha256(record_to_dict(latest[1].receipt))
         target_root = _superseded_root_digest(review_id, instance, thread_id)
         receipts = [
@@ -2606,36 +2640,64 @@ class _ReviewEvidence:
             if len(matching_intents) != 1:
                 return False
             intent = matching_intents[0]
-            native_id = receipts[0].github_effect_id
-            native = (
-                self.owned_reviews.get(native_id) if type(native_id) is int else None
+            link = _parse_rescan_intent_link(
+                intent.record_id, operation, intent.writer_epoch
             )
-        else:
-            candidates = [
-                record
-                for record in self.ledger
-                if isinstance(record, WriteIntentRecord)
-                and record.operation_id == operation
-                and record.pr_head_sha == self.head_sha
-                and record.effect_kind == "pr_approval_publish"
-            ]
-            active = [i for i in candidates if not _proved_unsubmitted(self.ledger, i)]
-            if len(active) != 1:
+            if (
+                link is None
+                or link[0] != rescan_receipt_sha
+                or target_root not in link[1]
+            ):
                 return False
-            intent = active[0]
-            matching_native = [
-                rev
-                for rev in self.owned_reviews.values()
-                if rev.get("state") == "APPROVED"
-                and rev.get("commit_id") == self.head_sha
-                and _approval_effect_matches(rev, intent)
-            ]
-            if len(matching_native) != 1:
+            digest, payload = _approval_payload(
+                self.head_sha,
+                operation,
+                supersession_sha256=_rescan_supersession_digest(link[0], link[1]),
+            )
+            effect = _completed_effect(
+                self.ledger,
+                operation,
+                self.head_sha,
+                digest,
+                "pr_approval_publish",
+                path,
+            )
+            if effect is None:
                 return False
-            native = matching_native[0]
+            intent = effect[1]
+            native = self.owned_reviews.get(effect[0])
+            return (
+                native is not None
+                and intent.generation == latest[1].intent.generation
+                and intent.writer_epoch == latest[1].intent.writer_epoch
+                and native.get("state") == "APPROVED"
+                and native.get("body") == payload["body"]
+                and _approval_effect_matches(native, intent)
+            )
+        candidates = [
+            record
+            for record in self.ledger
+            if isinstance(record, WriteIntentRecord)
+            and record.operation_id == operation
+            and record.pr_head_sha == self.head_sha
+            and record.effect_kind == "pr_approval_publish"
+        ]
+        active = [i for i in candidates if not _proved_unsubmitted(self.ledger, i)]
+        if len(active) != 1:
+            return False
+        intent = active[0]
+        matching_native = [
+            rev
+            for rev in self.owned_reviews.values()
+            if rev.get("state") == "APPROVED"
+            and rev.get("commit_id") == self.head_sha
+            and _approval_effect_matches(rev, intent)
+        ]
+        if len(matching_native) != 1:
+            return False
+        native = matching_native[0]
         if (
-            native is None
-            or intent.generation != latest[1].intent.generation
+            intent.generation != latest[1].intent.generation
             or intent.writer_epoch != latest[1].intent.writer_epoch
         ):
             return False
@@ -2943,7 +3005,7 @@ def _evaluate_open_app_blocking_threads(
                         latest is not None
                         and latest[0] == confirmed_rescan_id
                         and evidence._clean_rescan_matches_origin(
-                            origin_proof, latest[0], latest[1]
+                            finding.review_id, origin_proof, latest[0], latest[1]
                         )
                     ):
                         if (
@@ -3159,6 +3221,25 @@ def _maybe_publish_approval(
             }
             | prepared.carried_instances
         )
+        effective_confirmed_rescan_id = (
+            confirmed_rescan.github_effect_id
+            if confirmed_rescan is not None
+            and type(confirmed_rescan.github_effect_id) is int
+            else None
+        )
+        if effective_confirmed_rescan_id is not None and writer is not None:
+            scan_proof = (
+                evidence._proof_for_review(effective_confirmed_rescan_id)
+                if effective_confirmed_rescan_id in evidence.owned_reviews
+                else None
+            )
+            if (
+                scan_proof is None
+                or scan_proof.intent is None
+                or scan_proof.intent.generation != writer.generation
+                or scan_proof.intent.writer_epoch != writer.writer_epoch
+            ):
+                effective_confirmed_rescan_id = None
         superseded_roots: set[str] = set()
         thread_diagnostic = _evaluate_open_app_blocking_threads(
             dual_client,
@@ -3177,12 +3258,7 @@ def _maybe_publish_approval(
             cleared_human_fps=cleared_human_fps,
             targets=targets,
             evidence=evidence,
-            confirmed_rescan_id=(
-                confirmed_rescan.github_effect_id
-                if confirmed_rescan is not None
-                and type(confirmed_rescan.github_effect_id) is int
-                else None
-            ),
+            confirmed_rescan_id=effective_confirmed_rescan_id,
             superseded_roots=superseded_roots,
         )
     except (GitHubHTTPError, ReviewSenseiError):
@@ -3560,6 +3636,25 @@ def _publish_eligible_approval(
     if writer is None:
         return None, ("approval_writer_unavailable",)
 
+    if (
+        predecessor is None
+        and confirmed_rescan is not None
+        and superseded_roots
+        and writer is not None
+    ):
+        scan_effect_id = confirmed_rescan.github_effect_id
+        scan_proof = (
+            evidence._proof_for_review(scan_effect_id)
+            if type(scan_effect_id) is int and scan_effect_id in evidence.owned_reviews
+            else None
+        )
+        if (
+            scan_proof is None
+            or scan_proof.intent is None
+            or scan_proof.intent.generation != writer.generation
+            or scan_proof.intent.writer_epoch != writer.writer_epoch
+        ):
+            return None, ("approval_rescan_owner_mismatch",)
     if predecessor is None:
         try:
             approval_intent_id = _approval_intent_id(

@@ -674,7 +674,7 @@ class BootstrapContracts(unittest.TestCase):
     def test_current_operation_receipts_require_the_declared_inventory(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "results.json"
-            for name, count in (("operations", 60), ("operation_state", 124)):
+            for name, count in (("operations", 60), ("operation_state", 127)):
                 ids = operation_inventory(name)
                 self.assertEqual(len(ids), count)
                 if name == "operation_state":
@@ -686,6 +686,9 @@ class BootstrapContracts(unittest.TestCase):
                             "test_historical_rescan_proofs_are_loaded_only_for_the_requested_head",
                             "test_approved_rescan_cannot_retire_a_reopened_partial_blocker",
                             "test_complete_review_without_confirmed_rescan_keeps_partial_blocker_open",
+                            "test_rescan_with_tied_or_missing_submission_order_keeps_blocker_open",
+                            "test_mismatched_approval_receipt_payload_rejects_same_head_rescan_root",
+                            "test_different_writer_owner_cannot_mint_linked_rescan_approval",
                             "test_verify_after_reopened_partial_blocker_without_root_proof_holds",
                             "test_authenticated_same_head_rescan_root_allows_verify_replay",
                             "test_non_clean_confirmed_rescan_cannot_skip_open_partial_blocker",
