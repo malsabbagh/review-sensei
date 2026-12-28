@@ -51,6 +51,7 @@ from ..v6_reassessment_parts import (
 from ..v6_reassessment_parts import refused as refuse_part_recovery
 from ..v6_recovery_ledger import (
     MAX_MARKER_ENCODED_BYTES,
+    PREPLAN_HOLD_REASONS,
     VALID_NON_SUBMISSION_PROOF_KINDS,
     AdvisoryProgressHint,
     BatchAttemptRecord,
@@ -2883,7 +2884,6 @@ class _V6TakeoverBase:
             return items
 
         from .inventory_hold_recovery import (
-            INVENTORY_FAILURE,
             prove_inventory_hold,
             refresh_drained_slot,
         )
@@ -2912,11 +2912,11 @@ class _V6TakeoverBase:
             inventory_slot is not None
             and read_drained_slot is not None
             and token_cleared is True
-            and any(h.reason_code == INVENTORY_FAILURE for h in holds)
+            and any(h.reason_code in PREPLAN_HOLD_REASONS for h in holds)
         ):
             inventory_slot = refresh_drained_slot(inventory_slot, read_drained_slot)
         for hold in holds:
-            if hold.reason_code == INVENTORY_FAILURE:
+            if hold.reason_code in PREPLAN_HOLD_REASONS:
                 witness = None
                 if (
                     inventory_slot is not None

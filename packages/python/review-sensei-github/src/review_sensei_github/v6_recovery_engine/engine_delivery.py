@@ -32,6 +32,7 @@ from ..v6_reassessment_parts import (
 from ..v6_reassessment_parts import refused as refuse_part_recovery
 from ..v6_reassessment_progress import is_zero_call_deferral
 from ..v6_recovery_ledger import (
+    PREPLAN_HOLD_REASONS,
     VALID_NON_SUBMISSION_PROOF_KINDS,
     AdvisoryProgressHint,
     CompletionReceiptRecord,
@@ -975,7 +976,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 )
             )
             summary = reconcile_immutable_records(intents, receipts)
-            from .inventory_hold_recovery import INVENTORY_FAILURE, prove_inventory_hold
+            from .inventory_hold_recovery import prove_inventory_hold
             from .result_persistence_flow import (
                 PublicationReplay,
                 recover_publication_candidate,
@@ -985,7 +986,9 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 superseded_unrecoverable_result_persistence_hold,
             )
 
-            inventory_holds = [h for h in holds if h.reason_code == INVENTORY_FAILURE]
+            inventory_holds = [
+                h for h in holds if h.reason_code in PREPLAN_HOLD_REASONS
+            ]
             if inventory_holds or request.recovered_inventory_hold is not None:
                 inventory_hold = (
                     inventory_holds[0] if len(inventory_holds) == 1 else None

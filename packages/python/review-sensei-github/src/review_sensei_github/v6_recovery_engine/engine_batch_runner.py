@@ -66,6 +66,8 @@ from ..v6_pagination import (
 )
 from ..v6_recovery_ledger import (
     MAX_MARKER_ENCODED_BYTES,
+    SERVICE_SETUP_EVIDENCE,
+    SERVICE_SETUP_FAILURE,
     VALID_BATCH_ATTEMPT_STATUSES,
     VALID_NON_SUBMISSION_PROOF_KINDS,
     AdvisoryProgressHint,
@@ -831,10 +833,32 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
         try:
             context = context_loader()
         except V6FreshAnalysisError as exc:
+            evidence = str(exc)
+            reported_calls: int | None = calls_started_this_run
+            if exc.diagnostic == SERVICE_SETUP_FAILURE:
+                reported_calls = exc.provider_calls
+                if reported_calls is None or known_op_calls is None:
+                    op_calls_unknown = True
+                else:
+                    known_op_calls += reported_calls
+                pause_accounting.update(
+                    run_calls=reported_calls or 0,
+                    op_calls_total=known_op_calls,
+                    op_calls_unknown=op_calls_unknown,
+                )
+                # The setup witness is reserved for the exact pre-dispatch
+                # rejection. Keep uncertain or charged work on hold.
+                if (
+                    evidence != SERVICE_SETUP_EVIDENCE
+                    or reported_calls != 0
+                    or op_calls_unknown
+                    or known_op_calls != 0
+                ):
+                    evidence = "unverified_service_setup"
             return (
                 request,
                 None,
-                0,
+                reported_calls or 0,
                 owners,
                 owner_cid,
                 unresolved_results,
@@ -848,8 +872,8 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                     blocker=_normalize_hold_blocker(
                         exc.diagnostic, default="v6_fresh_analysis_failed"
                     ),
-                    missing_evidence=(str(exc),),
-                    model_calls_started=calls_started_this_run,
+                    missing_evidence=(evidence,),
+                    model_calls_started=reported_calls,
                     operation_model_calls_total=(
                         None if op_calls_unknown else known_op_calls
                     ),

@@ -1,4 +1,4 @@
-"""Read-only evidence for one interrupted, pre-plan PR inventory fetch."""
+"""Read-only evidence for a single interrupted fetch or rejected service setup."""
 
 from __future__ import annotations
 
@@ -14,6 +14,9 @@ from review_sensei.errors import ReviewSenseiError
 from ..v6_credential_matrix import GitHubEventKind
 from ..v6_pagination import PaginatedRecord
 from ..v6_recovery_ledger import (
+    INVENTORY_FAILURE,
+    SERVICE_SETUP_EVIDENCE,
+    SERVICE_SETUP_FAILURE,
     THROTTLE_MARKER_PREFIX,
     BatchAttemptRecord,
     BatchOutputRecord,
@@ -43,7 +46,6 @@ if TYPE_CHECKING:
     from ..v6_coordinator_client import V6SlotStatus
     from ..v6_native_check import NativeCheck
 
-INVENTORY_FAILURE = "v6_diff_inventory_incomplete"
 _INTERRUPTED_FETCH = re.compile(
     r"failed to fetch git blob [a-f0-9]{40}: GitHub HTTP request failed \(RemoteDisconnected\)"
 )
@@ -358,11 +360,17 @@ def prove_inventory_hold(
     prefix = f"v6:{request.repository_id}:{request.pull_request}:"
     op = f"{prefix}{head[:12]}:pr_review_publish"
     historical = len(owners) > hold.generation
+    interrupted = (
+        hold.reason_code == INVENTORY_FAILURE
+        and len(hold.missing_evidence) == 1
+        and _INTERRUPTED_FETCH.fullmatch(hold.missing_evidence[0]) is not None
+    )
+    rejected = hold.reason_code == SERVICE_SETUP_FAILURE and hold.missing_evidence == (
+        SERVICE_SETUP_EVIDENCE,
+    )
     if (
-        hold.reason_code != INVENTORY_FAILURE
+        not (interrupted or rejected)
         or hold.resolved_by_record_id is not None
-        or len(hold.missing_evidence) != 1
-        or not _INTERRUPTED_FETCH.fullmatch(hold.missing_evidence[0])
         or hold.operation_id != op
         or hold.slot_key != request.slot_key
         or hold.record_id != f"hold:{op}:{hold.generation}:{hold.lease_epoch}"

@@ -1,4 +1,4 @@
-"""A held blob fetch can be reconciled only before an independent new-head review."""
+"""Only an independent new-head review can reconcile a verified pre-plan hold."""
 
 import os
 from contextlib import contextmanager
@@ -43,6 +43,8 @@ SPLIT_AGGREGATE = (
 FAILURE = "v6_diff_inventory_incomplete"
 MISSING = f"failed to fetch git blob {'f' * 40}: GitHub HTTP request failed (RemoteDisconnected)"
 PREPARE = "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context"
+INTERRUPTED = (FAILURE, MISSING)
+SETUP = ("v6_service_setup_rejected", "review_service_configuration")
 
 
 @pytest.fixture
@@ -72,7 +74,8 @@ def _run(
     h,
     head,
     *,
-    fail=False,
+    failure=None,
+    failure_calls=0,
     trigger="pull_request",
     remaining=False,
     blocking=False,
@@ -101,7 +104,11 @@ def _run(
                 ),
             ),
         )
-    error = V6FreshAnalysisError(FAILURE, MISSING, provider_calls=0) if fail else None
+    error = (
+        V6FreshAnalysisError(*failure, provider_calls=failure_calls)
+        if failure
+        else None
+    )
     with (
         patch.dict(os.environ, {"GITHUB_RUN_ID": str(h.pr.run_id)}),
         patch(PREPARE, return_value=context, side_effect=error) as prepare,
@@ -119,12 +126,12 @@ def _records(h, kind):
     ]
 
 
-def _held(h):
-    rc, result, prepared, calls = _run(h, HELD, fail=True)
+def _held(h, failure=INTERRUPTED):
+    rc, result, prepared, calls = _run(h, HELD, failure=failure)
     assert (rc, result["status"], result["diagnostic"], prepared, calls) == (
         1,
         "hold",
-        FAILURE,
+        failure[0],
         1,
         0,
     ), result
@@ -144,6 +151,20 @@ def _assert_blocked(h, *, head=NEW, **kwargs):
     assert h.store.generation == generation
     assert all(route.endswith("/status") for route, _ in h.store.calls)
     assert (h.pr.comments, h.pr.check_runs, h.pr.reviews) == before
+
+
+@pytest.mark.parametrize("calls", [1, None])
+def test_setup_without_zero_call_confirmation_stays_held(hosted, calls):
+    h = hosted
+    rc, result, prepared, reviews = _run(h, HELD, failure=SETUP, failure_calls=calls)
+    assert (rc, result["status"], prepared, reviews) == (1, "hold", 1, 0)
+    expected = "unknown" if calls is None else calls
+    assert result["model_calls_started"] == expected
+    assert result["operation_model_calls_total"] == expected
+    hold = _records(h, DurableHoldRecord)[0][1]
+    assert hold.missing_evidence == ("unverified_service_setup",)
+    h.store.calls.clear()
+    _assert_blocked(h)
 
 
 @contextmanager
@@ -184,13 +205,13 @@ def _carried_work(h, generations):
         yield
 
 
-def _generation_four(h):
+def _generation_four(h, failure=INTERRUPTED):
     # Three settled but blocking reviews. Generations 2/3 carry earlier
     # findings with a retained intent and final aggregate accounting.
     with _carried_work(h, (2, 3)):
         for sha in ("a", "5", "8"):
             assert _run(h, sha * 40, blocking=True)[0] == 0
-    hold = _held(h)
+    hold = _held(h, failure)
     assert hold.generation == 4
     assert len(_records(h, ReassessmentPartRecord)) == 2
     assert len(h.pr.comments) == 33
@@ -233,11 +254,13 @@ def test_earlier_carried_work_needs_a_bound_result_and_contiguous_owner(hosted, 
     _assert_blocked(h)
 
 
+@pytest.mark.parametrize("failure", [INTERRUPTED, SETUP], ids=["inventory", "setup"])
 def test_inventory_failure_reconciles_confirmed_check_only_before_new_head_review(
     hosted,
+    failure,
 ):
     h = hosted
-    hold = _generation_four(h)
+    hold = _generation_four(h, failure)
     # Retain nonzero post-batch costs from the two earlier carried reviews.
     for row, result in _records(h, UnresolvedResultRecord)[1:]:
         tags = tuple(
@@ -594,10 +617,11 @@ def test_incomplete_split_successor_cannot_authorize_a_later_review(hosted, chan
         (HELD[:12] + "1" * 28, "pull_request", False),
     ],
 )
+@pytest.mark.parametrize("failure", [INTERRUPTED, SETUP], ids=["inventory", "setup"])
 def test_same_head_rescan_remaining_and_operation_collision_stay_held(
-    hosted, head, trigger, remaining
+    hosted, head, trigger, remaining, failure
 ):
-    _held(hosted)
+    _held(hosted, failure)
     _assert_blocked(hosted, head=head, trigger=trigger, remaining=remaining)
 
 
@@ -638,11 +662,12 @@ def test_same_head_rescan_remaining_and_operation_collision_stay_held(
         "other_hold",
     ],
 )
+@pytest.mark.parametrize("failure", [INTERRUPTED, SETUP], ids=["inventory", "setup"])
 def test_incomplete_or_inconsistent_inventory_proof_cannot_write_or_infer(
-    hosted, change
+    hosted, change, failure
 ):
     h = hosted
-    hold = _held(h)
+    hold = _held(h, failure)
     row, owner, intent, receipt = h.pr.comments
     check = h.pr.check_runs[0]
     drop = {"hold": row, "owner": owner, "intent": intent, "receipt": receipt}
@@ -838,9 +863,10 @@ def test_drain_does_not_prove_identity_or_release_an_uncertain_writer(hosted, ch
 
 
 @pytest.mark.parametrize("condition", ["lost_reply", "claimed_head"])
-def test_no_fresh_analysis_if_external_confirmation_is_lost(hosted, condition):
+@pytest.mark.parametrize("failure", [INTERRUPTED, SETUP], ids=["inventory", "setup"])
+def test_no_fresh_analysis_if_external_confirmation_is_lost(hosted, condition, failure):
     h = hosted
-    _held(h)
+    _held(h, failure)
     before = deepcopy((h.pr.comments, h.pr.check_runs, h.pr.reviews))
     complete = h.coordinator.complete_reconcile
 
