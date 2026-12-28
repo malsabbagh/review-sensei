@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import re
 from pathlib import Path
 
@@ -246,6 +247,11 @@ def _validate_v6_surface(
 _V6_REVIEW_SCRIPT_SHA256 = (
     "e636c5bc9b81469ce078971dccd80d1eb2ee70bf692397aed3bf474259d0556c"
 )
+# Hash the complete parsed installation step in canonical JSON. This binds
+# its condition, environment, shell selection and both installation paths.
+_V6_INSTALL_STEP_SHA256 = (
+    "aa5ea8bde1d574c491f4f8f4938355b8f535674e177ce822a0369487e26b9bc4"
+)
 
 
 def _require_v6_source_entry(workflow):
@@ -304,22 +310,16 @@ def _require_v6_source_entry(workflow):
         or any(scope.get("defaults", {}).get("run") for scope in (workflow, runner))
     ):
         raise ValueError("v6 review must execute the approved review entry")
-    script = " ".join(install[0]["run"].replace("\\\n", " ").split())
-    if not all(
-        fragment in script
-        for fragment in (
-            'fetch --depth=1 https://github.com/malsabbagh/review-sensei.git "$REVIEW_SENSEI_WORKFLOW_SHA"',
-            'rev-parse "${REVIEW_SENSEI_WORKFLOW_SHA}^{commit}"',
-            'archive "$workflow_commit"',
-            '-m pip wheel --disable-pip-version-check --no-deps --wheel-dir "$wheel_dir" "$src_checkout" "$src_checkout/packages/python/review-sensei-github"',
-            '-m pip install --disable-pip-version-check "$wheel_dir"/*.whl',
-            "review_sensei_v6_workflow_commit=",
-            "review_sensei_v6_wheel_sha256",
-        )
-    ):
-        raise ValueError(
-            "v6 runner must build, identify and execute both called-source wheels"
-        )
+    try:
+        installer = json.dumps(
+            install[0], sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("v6 requires the approved installer") from exc
+    if hashlib.sha256(installer).hexdigest() != _V6_INSTALL_STEP_SHA256 or steps.index(
+        install[0]
+    ) + 1 != steps.index(entry):
+        raise ValueError("v6 must run the approved installer immediately before review")
 
 
 def validate_v6_source_surface(root: Path):

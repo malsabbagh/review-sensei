@@ -3058,7 +3058,9 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
 
         try:
             # Case 1: Real OpenAICompatibleProvider + real ReviewService (default stages):
-            # Only an explicit first-party 429 permits this retry. The 400 then stops it.
+            # This adapter uses a local opener. A first-party 429 permits
+            # one retry, and the 400 then stops it. The distinct one-charge
+            # 503 restart case is in test_v6_informational_responses.py.
             transport_calls_1 = 0
 
             def _opener_429_then_400(

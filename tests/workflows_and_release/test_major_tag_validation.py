@@ -738,6 +738,50 @@ class SurfaceTests(unittest.TestCase):
                                 root, caller, workflow_source=mode
                             )
 
+    def test_review_requires_the_approved_installer_on_both_paths(self):
+        workflows = ROOT / ".github/workflows"
+        caller = surface.workflow_data(
+            (workflows / "review-sensei-review.yml").read_text()
+        )
+        source = (workflows / "review-sensei-v6.yml").read_text()
+        install = '"$python_bin" -m pip install --disable-pip-version-check "$wheel_dir"/*.whl'
+        runner = "      - name: Run ReviewSensei v6 review"
+        for needle in (install, runner, "        id: runner-install"):
+            self.assertEqual(source.count(needle), 1)
+        candidates = {
+            "comment": source.replace(install, "# " + install),
+            "unreachable": source.replace(install, "exit 0\n          " + install),
+            "shell": source.replace(
+                "        id: runner-install",
+                "        id: runner-install\n        shell: sh",
+            ),
+            "between": source.replace(
+                runner,
+                "      - name: Additional preparation\n        run: echo fixture\n"
+                + runner,
+            ),
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            folder = root / ".github/workflows"
+            folder.mkdir(parents=True)
+            workflow = folder / "review-sensei-v6.yml"
+            for mode in (False, True):
+                workflow.write_text(source)
+                self.assertTrue(
+                    surface._validate_v6_surface(root, caller, workflow_source=mode)
+                )
+                for case, changed in candidates.items():
+                    with self.subTest(workflow_source=mode, change=case):
+                        self.assertEqual(
+                            changed.split(runner)[1], source.split(runner)[1]
+                        )
+                        workflow.write_text(changed)
+                        with self.assertRaisesRegex(ValueError, "approved installer"):
+                            surface._validate_v6_surface(
+                                root, caller, workflow_source=mode
+                            )
+
     def test_provider_bindings_are_exclusive_to_the_review_environment(self):
         workflows = ROOT / ".github/workflows"
         source = (workflows / "review-sensei-v6.yml").read_text()

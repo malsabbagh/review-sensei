@@ -1,10 +1,11 @@
-"""Keep interim response framing in the same transaction as the final response."""
+"""Exercise hosted HTTP framing, accounting and delivery through the built-in handler."""
 
 import io
 import json
 import unittest
 from dataclasses import replace
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 from review_sensei_github.v6_recovery_ledger import (
     BatchAttemptRecord,
@@ -17,7 +18,7 @@ from tests.github import test_v6_primary_call_budget as pilot
 
 
 class InformationalResponseTest(unittest.TestCase):
-    def _run(self, interim, *, limited, valid):
+    def _run(self, interim, *, limited, valid, truncated=False):
         harness = pilot.PrimaryCallBudgetTests()
         self.addCleanup(harness.doCleanups)
         config, _, decision = harness._prepare([0], cap=1)
@@ -55,7 +56,19 @@ class InformationalResponseTest(unittest.TestCase):
         ok = f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
         rate_limit = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n"
         # A retry, if permitted, would receive a complete and usable response.
-        wires = [interim + (rate_limit if limited else ok), ok]
+        final = rate_limit if limited else ok
+        if truncated:
+            # Withhold the header terminator for a 429 or promise one
+            # additional byte after the very same valid review JSON.
+            final = (
+                rate_limit[:-2]
+                if limited
+                else ok.replace(
+                    f"Content-Length: {len(body)}".encode(),
+                    f"Content-Length: {len(body) + 1}".encode(),
+                )
+            )
+        wires = [interim + final, ok]
         sockets = []
 
         def connect(connection):
@@ -89,6 +102,8 @@ class InformationalResponseTest(unittest.TestCase):
         self.assertEqual(usage.metered_calls, len(sockets))
         if valid:
             self.assertEqual(usage.output_reserved, 0)
+            self.assertEqual(result.check_conclusion, "success")
+            self.assertTrue(harness.fixture.pr.reviews)
         else:
             self.assertEqual(result.check_conclusion, "action_required")
             (check,) = harness.fixture.pr.check_runs
@@ -98,6 +113,59 @@ class InformationalResponseTest(unittest.TestCase):
             )
             self.assertGreater(usage.output_reserved, 0)
             self.assertFalse(harness.fixture.pr.reviews)
+
+    def test_hosted_final_framing_controls_empty_review_and_retry(self):
+        for limited in (False, True):
+            for truncated in (False, True):
+                with self.subTest(limited=limited, truncated=truncated):
+                    self._run(
+                        b"", limited=limited, valid=not truncated, truncated=truncated
+                    )
+
+    def test_local_server_error_keeps_one_charge_across_restart(self):
+        # This is the non-hosted, injected-opener contract. A server error
+        # is still uncertain even when it carries a zero retry delay.
+        harness = pilot.PrimaryCallBudgetTests()
+        self.addCleanup(harness.doCleanups)
+        config, _, decision = harness._prepare([0], cap=2)
+        context = config.fresh_analysis_context_loader()
+        calls = []
+
+        def unavailable(request, *, timeout, context):
+            calls.append(request.full_url)
+            raise HTTPError(
+                request.full_url, 503, "unavailable", {"Retry-After": "0"}, io.BytesIO()
+            )
+
+        adapter = OpenAICompatibleProvider(
+            model="gpt-4o-mini", api_key="fixture", opener=unavailable
+        )
+        context.service.provider = adapter
+        context = replace(
+            context,
+            provider_name=adapter.name,
+            model_name=adapter.model,
+            provider_call_reserve=1,
+            review_deadline_seconds=20,
+        )
+        config = replace(
+            config,
+            capabilities=(*config.capabilities, "check_publish"),
+            fresh_analysis_context_loader=lambda: context,
+        )
+        with patch("socket.getaddrinfo", side_effect=AssertionError("unexpected DNS")):
+            for attempt in (1, 2):
+                out = harness.fixture.run_pilot(replace(config, run_attempt=attempt))
+                self.assertEqual(out.status, "hold")
+                self.assertEqual(out.model_calls_started, 1 if attempt == 1 else 0)
+                self.assertEqual(out.operation_model_calls_total, 1)
+                self.assertEqual(calls, ["https://api.openai.com/v1/chat/completions"])
+                self.assertFalse(harness.fixture.pr.reviews)
+                self.assertFalse(decision.requests)
+        ((record, _),) = harness.fixture.checkpoints(BatchAttemptRecord)
+        usage = record.accounting.usage
+        self.assertEqual((usage.metered_calls, usage.transport_retries), (1, 0))
+        self.assertGreater(usage.output_reserved, 0)
 
     def test_continue_does_not_admit_body_framing(self):
         valid = b"HTTP/1.1 100 Continue\r\nX-Info: accepted\r\n\r\n"
