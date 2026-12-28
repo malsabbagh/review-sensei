@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
@@ -18,7 +19,12 @@ from review_sensei.review_decision_receipt import (
 
 from ..v6_batch_checkpoint import restore_batch_accounting
 from ..v6_batch_usage import BatchAccounting
-from ..v6_finding_history import parse_carried_forward_findings
+from ..v6_finding_history import (
+    PriorFinding,
+    _is_40_hex,
+    exact_fixed_prior_threads,
+    parse_carried_forward_findings,
+)
 from ..v6_fresh_analysis import (
     V6FreshAnalysisContext,
     V6PlannedBatch,
@@ -227,17 +233,14 @@ def decision_plan_replay(
         return None
     measure = context.measure_retained_priors
     if (
-        not disposed_instances
-        or not measure
+        not measure
         or type(context.request_window_bytes) is not int
         or context.request_window_bytes <= 0
         or any(
             b.input_window_bytes != context.request_window_bytes
             for b in context.planned_batches
         )
-        or not context.prior_findings
         or not context.planned_batches
-        or not context.prior_head_sha
     ):
         return None
     plans: tuple[BatchPlanRecord | BatchPlanManifestRecord, ...] = (
@@ -355,10 +358,17 @@ def decision_plan_replay(
     ):
         return None
     envelope = result.findings_payload[0]
+    expected_prior_head_sha = envelope.get("prior_head_sha")
     if (
         envelope.get("_v6_review_envelope") != "reviewsensei:v6:review_envelope:v1"
         or envelope.get("inventory_sha256") != context.inventory_sha256
-        or envelope.get("prior_head_sha") != context.prior_head_sha
+        or not isinstance(expected_prior_head_sha, str)
+        or not _is_40_hex(expected_prior_head_sha)
+        or expected_prior_head_sha == context.head_sha
+        or (
+            context.prior_head_sha is not None
+            and context.prior_head_sha != expected_prior_head_sha
+        )
     ):
         return None
     primary = envelope.get("coverage")
@@ -391,41 +401,119 @@ def decision_plan_replay(
         or not any(c.get("verification") == "unavailable" for c in candidates)
     ):
         return None
-    raw = envelope.get("carried_forward_findings")
-    if not isinstance(raw, (list, tuple)):
-        return None
-    parsed = parse_carried_forward_findings(raw)
-    if len(parsed) != len(raw) or not parsed:
-        return None
-    historical = tuple(p for p, _ in parsed)
-    if any(
-        not p.thread_id
-        or p.prior_head_sha != context.prior_head_sha
-        or p.to_dict() != row
-        for p, row in parsed
-    ):
-        return None
     # Carried rows alone could omit an original prior that was fixed at the
     # time. The producer emits one ordered disposition for *every* input row.
     original_rows = envelope.get("prior_finding_dispositions")
-    if (
-        not isinstance(original_rows, (list, tuple))
-        or len(original_rows) != len(historical)
-        or any(
+    if not isinstance(original_rows, (list, tuple)) or not original_rows:
+        return None
+    has_carried_key = "carried_forward_findings" in envelope
+    raw_carried = envelope.get("carried_forward_findings")
+    if has_carried_key and not isinstance(raw_carried, (list, tuple)):
+        return None
+    parsed = parse_carried_forward_findings(raw_carried) if raw_carried else ()
+    if raw_carried and len(parsed) != len(raw_carried):
+        return None
+    carried_by_key: dict[tuple[str, str, str, str], PriorFinding] = {}
+    for p, row in parsed:
+        if (
+            not p.thread_id
+            or p.prior_head_sha != expected_prior_head_sha
+            or p.to_dict() != row
+        ):
+            return None
+        key = (p.prior_head_sha, p.thread_id, p.instance, p.fingerprint)
+        if key in carried_by_key:
+            return None
+        carried_by_key[key] = p
+
+    has_fixed_rows = any(
+        isinstance(d, Mapping) and d.get("status") == "fixed" for d in original_rows
+    )
+    has_fixed_proof = "verified_prior_thread_fixes" in envelope
+    if has_fixed_proof and not has_fixed_rows:
+        return None
+    exact_fixes = (
+        exact_fixed_prior_threads(envelope, context.head_sha) if has_fixed_rows else {}
+    )
+    if has_fixed_rows and not exact_fixes:
+        return None
+
+    resolved_by_key: dict[tuple[str, str, str, str], PriorFinding] = {}
+    resolved_threads_seen: Counter[str] = Counter()
+    if has_fixed_rows:
+        for p in context.resolved_prior_findings:
+            if not p.thread_id:
+                return None
+            resolved_threads_seen[p.thread_id] += 1
+            key = (p.prior_head_sha, p.thread_id, p.instance, p.fingerprint)
+            if key in resolved_by_key:
+                return None
+            resolved_by_key[key] = p
+
+    historical_list: list[PriorFinding] = []
+    status_by_thread: dict[str, str] = {}
+    consumed_carried: set[tuple[str, str, str, str]] = set()
+    consumed_fixed_threads: set[str] = set()
+    for d in original_rows:
+        if (
             not isinstance(d, Mapping)
             or d.get("head_sha") != context.head_sha
-            or d.get("status") != "uncertain"
-            or (
-                d.get("prior_head_sha"),
-                d.get("thread_id"),
-                d.get("instance"),
-                d.get("fingerprint"),
-            )
-            != (p.prior_head_sha, p.thread_id, p.instance, p.fingerprint)
-            for d, p in zip(original_rows, historical, strict=True)
-        )
-    ):
+            or d.get("prior_head_sha") != expected_prior_head_sha
+            or d.get("new_finding_id") is not None
+        ):
+            return None
+        status = d.get("status")
+        thread_id = d.get("thread_id")
+        instance = d.get("instance")
+        fingerprint = d.get("fingerprint")
+        if (
+            status not in {"uncertain", "fixed"}
+            or not isinstance(thread_id, str)
+            or not thread_id.strip()
+            or not isinstance(instance, str)
+            or not isinstance(fingerprint, str)
+            or thread_id in status_by_thread
+        ):
+            return None
+        key = (expected_prior_head_sha, thread_id, instance, fingerprint)
+        if status == "uncertain":
+            found = carried_by_key.get(key)
+            if found is None or key in consumed_carried:
+                return None
+            consumed_carried.add(key)
+            p = found
+        else:
+            exact_row = exact_fixes.get(thread_id)
+            found = resolved_by_key.get(key)
+            if (
+                exact_row is None
+                or thread_id in consumed_fixed_threads
+                or found is None
+                or resolved_threads_seen[thread_id] != 1
+                or exact_row.get("head_sha") != context.head_sha
+                or exact_row.get("status") != "fixed"
+                or exact_row.get("new_finding_id") is not None
+                or (
+                    exact_row.get("prior_head_sha"),
+                    exact_row.get("thread_id"),
+                    exact_row.get("instance"),
+                    exact_row.get("fingerprint"),
+                )
+                != key
+                or exact_row.get("prior_path") != found.path
+            ):
+                return None
+            consumed_fixed_threads.add(thread_id)
+            p = found
+        status_by_thread[thread_id] = status
+        historical_list.append(p)
+
+    if len(consumed_carried) != len(carried_by_key):
         return None
+    if has_fixed_rows and consumed_fixed_threads != set(exact_fixes.keys()):
+        return None
+
+    historical = tuple(historical_list)
     by_thread = {p.thread_id: p for p in historical}
     live = {p.thread_id: p for p in context.prior_findings}
     if (
@@ -433,15 +521,33 @@ def decision_plan_replay(
         or len(live) != len(context.prior_findings)
         or len({p.instance for p in historical}) != len(historical)
         or not live.keys() < by_thread.keys()
-        or any(by_thread.get(t) != p for t, p in live.items())
-        or not all(
-            by_thread[t].instance in disposed_instances
-            for t in by_thread.keys() - live.keys()
-        )
+        or any(not t or by_thread.get(t) != p for t, p in live.items())
     ):
         return None
+    missing_threads = by_thread.keys() - live.keys()
+    for thread_id in missing_threads:
+        if thread_id is None:
+            return None
+        if status_by_thread[thread_id] == "fixed":
+            continue
+        if (
+            status_by_thread[thread_id] == "uncertain"
+            and by_thread[thread_id].instance in disposed_instances
+        ):
+            continue
+        return None
+    if not consumed_fixed_threads and not disposed_instances:
+        return None
     try:
-        measured = measure(historical, context.planned_batches)
+        measured = (
+            measure(
+                historical,
+                context.planned_batches,
+                prior_head_sha=expected_prior_head_sha,
+            )
+            if context.prior_head_sha is None
+            else measure(historical, context.planned_batches)
+        )
         coverage = require_retained_coverage(
             pr_head_sha=context.head_sha,
             base_sha=context.base_sha,

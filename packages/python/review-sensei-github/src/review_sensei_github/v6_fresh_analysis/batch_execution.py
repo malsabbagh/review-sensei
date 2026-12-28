@@ -862,14 +862,19 @@ def prepare_v6_fresh_analysis_context(
         cap_bytes: int,
         selected: tuple[PriorFinding, ...],
         partition: tuple[V6PlannedBatch, ...],
+        *,
+        prior_head_sha: str | None = None,
     ) -> tuple[tuple[V6PlannedBatch, ...], int]:
+        effective_prior_head_sha = (
+            prior_history.prior_head_sha if prior_head_sha is None else prior_head_sha
+        )
         updated: list[V6PlannedBatch] = []
         max_excess = 0
         for batch_idx, batch in enumerate(partition):
             batch_instructions = _facade().build_v6_batch_instructions(
                 context_instructions=instructions,
                 prior_findings=selected,
-                prior_head_sha=prior_history.prior_head_sha,
+                prior_head_sha=effective_prior_head_sha,
                 incremental_renames=prior_history.incremental_renames,
                 inventory=file_inventory,
                 planned_batches=partition,
@@ -886,7 +891,7 @@ def prepare_v6_fresh_analysis_context(
                         batch,
                         prior_history.incremental_renames,
                     ),
-                    prior_head_sha=prior_history.prior_head_sha,
+                    prior_head_sha=effective_prior_head_sha,
                 )
             measured_bytes = _measure_fn_with_instructions(
                 batch.diff_text, batch_instructions, metadata=batch_metadata
@@ -922,11 +927,16 @@ def prepare_v6_fresh_analysis_context(
         selected: tuple[PriorFinding, ...],
         partition: tuple[V6PlannedBatch, ...],
         inventory_budget_bytes: int,
+        *,
+        prior_head_sha: str | None = None,
     ) -> tuple[tuple[V6PlannedBatch, ...], int]:
         if not partition:
             return (), inventory_budget_bytes
         finalized_batches, max_excess = _finalize_batch_prompt_bytes(
-            inventory_budget_bytes, selected, partition
+            inventory_budget_bytes,
+            selected,
+            partition,
+            prior_head_sha=prior_head_sha,
         )
         for _ in range(4):
             if max_excess <= 0 or inventory_budget_bytes <= 0:
@@ -943,12 +953,18 @@ def prepare_v6_fresh_analysis_context(
                     inventory_budget_bytes, max_excess
                 )
             finalized_batches, max_excess = _finalize_batch_prompt_bytes(
-                inventory_budget_bytes, selected, partition
+                inventory_budget_bytes,
+                selected,
+                partition,
+                prior_head_sha=prior_head_sha,
             )
         if max_excess > 0 and inventory_budget_bytes > 0:
             inventory_budget_bytes = 0
             finalized_batches, max_excess = _finalize_batch_prompt_bytes(
-                0, selected, partition
+                0,
+                selected,
+                partition,
+                prior_head_sha=prior_head_sha,
             )
         if use_serialized_sizing and max_excess > 0:
             raise V6FreshAnalysisError(
@@ -967,19 +983,29 @@ def prepare_v6_fresh_analysis_context(
     def measure_retained_priors(
         selected: tuple[PriorFinding, ...],
         partition: tuple[V6PlannedBatch, ...],
+        *,
+        prior_head_sha: str | None = None,
     ) -> tuple[V6PlannedBatch, ...]:
         # Remeasure historical inputs with the ordinary local wire encoder.
         # No original size is copied or ignored; do not restore live findings.
+        effective_prior_head_sha = (
+            prior_history.prior_head_sha if prior_head_sha is None else prior_head_sha
+        )
         prior_text = format_prior_findings_instructions(
             selected,
-            prior_head_sha=prior_history.prior_head_sha,
+            prior_head_sha=effective_prior_head_sha,
             base_instructions=instructions,
         )
         metadata = build_prior_findings_metadata(
-            selected, prior_head_sha=prior_history.prior_head_sha
+            selected, prior_head_sha=effective_prior_head_sha
         )
         cap, _ = inventory_limits(selected, prior_text, metadata)
-        return size_partition(selected, partition, cap)[0]
+        return size_partition(
+            selected,
+            partition,
+            cap,
+            prior_head_sha=effective_prior_head_sha,
+        )[0]
 
     inventory_tuple = tuple(dict(entry) for entry in file_inventory)
     inventory_sha256 = canonical_sha256(inventory_tuple)
@@ -1074,6 +1100,7 @@ def prepare_v6_fresh_analysis_context(
         deleted_lines=deleted_lines_map,
         prior_head_sha=prior_history.prior_head_sha,
         prior_findings=prior_history.prior_findings,
+        resolved_prior_findings=prior_history.resolved_prior_findings,
         incremental_changed_paths=prior_history.incremental_changed_paths,
         incremental_changed_lines=prior_history.incremental_changed_lines,
         incremental_deleted_lines=prior_history.incremental_deleted_lines,
@@ -1087,7 +1114,7 @@ def prepare_v6_fresh_analysis_context(
             measure_retained_priors
             if unified_wire
             and event == GitHubEventKind.ISSUE_COMMENT
-            and prior_history.prior_head_sha
+            and (prior_history.prior_head_sha or prior_history.resolved_prior_findings)
             else None
         ),
         legacy_prompt_ceiling_bytes=(

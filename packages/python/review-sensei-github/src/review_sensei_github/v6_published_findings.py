@@ -205,6 +205,7 @@ def published_prior_findings(
     app_id: int | None,
     bot_login: str | None,
     bot_user_id: int | None,
+    resolved_out: list[PriorFinding] | None = None,
 ) -> tuple[str | None, tuple[PriorFinding, ...]]:
     repository = f"{owner}/{repo}"
     root_path = f"/repos/{repository}"
@@ -301,6 +302,7 @@ def published_prior_findings(
     reviews: dict[int, Mapping[str, Any]] | None = None
     nodes: list[Mapping[str, Any]] | None = None
     active: dict[tuple[str, str, str | None], PriorFinding] = {}
+    resolved_threads: dict[tuple[str, str, str], PriorFinding] = {}
     published_threads: dict[tuple[str, str, str], str] = {}
     body_fixes: set[tuple[str, str, str]] = set()
     linked: list[tuple[Mapping[str, Any], str, PriorFinding]] = []
@@ -488,6 +490,10 @@ def published_prior_findings(
                         active[origin, instance, node["id"]] = replace(
                             pf, thread_id=node["id"]
                         )
+                    elif node["isResolved"] is True:
+                        resolved_threads[origin, instance, node["id"]] = replace(
+                            pf, thread_id=node["id"]
+                        )
             elif render_row(comment).rstrip() in sections or _in_overflow(
                 comment,
                 review,
@@ -542,4 +548,8 @@ def published_prior_findings(
         finding = active.get((fixed_head, fixed_instance, None))
         if finding and not finding.needs_human and finding.fingerprint == fingerprint:
             active.pop((fixed_head, fixed_instance, None))
+    if resolved_out is not None:
+        resolved_out.extend(
+            pf for key, pf in resolved_threads.items() if key not in active
+        )
     return latest, tuple(active.values())

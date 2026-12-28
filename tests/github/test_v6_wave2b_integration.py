@@ -4278,6 +4278,75 @@ class V6MixedFragmentDiscoveryTests(_Wave2BHarness):
                 )
             self.assertEqual(send.call_count, 2)
 
+    def test_load_prior_finding_history_retains_resolved_threads_separately(
+        self,
+    ) -> None:
+        old_head = "e" * 40
+        fixed_comment = ReviewComment(
+            "src/a.py", 2, "Require explicit guard check.", effective_blocking=True
+        )
+        open_comment = ReviewComment(
+            "src/a.py", 5, "Preserve timeout bound.", effective_blocking=True
+        )
+        self._seed_review_envelope_and_thread(
+            comments=(fixed_comment, open_comment), review_head=old_head
+        )
+
+        def read(call):
+            if call["path"] == f"/repos/{self.slug}/compare/{old_head}...{HEAD_A}":
+                return (
+                    200,
+                    {},
+                    {
+                        "status": "identical",
+                        "merge_base_commit": {"sha": old_head},
+                        "files": [],
+                    },
+                )
+            return self.pr.handle_wf(call)
+
+        self.pr.review_threads[0]["isResolved"] = True
+        history = load_prior_finding_history(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            current_head_sha=HEAD_A,
+            workflow_token_transport=_ScriptedTransport(read),
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            expected_app_id=APP_ID,
+            expected_bot_user_id=self.pr.reviews[-1]["user"]["id"],
+        )
+        self.assertEqual(history.prior_head_sha, old_head)
+        self.assertEqual(
+            [pf.body for pf in history.prior_findings], [open_comment.body]
+        )
+        self.assertEqual(
+            [(pf.body, pf.thread_id) for pf in history.resolved_prior_findings],
+            [(fixed_comment.body, self.pr.review_threads[0]["id"])],
+        )
+
+        # When every prior thread is resolved (1 -> 0), prior_findings is empty
+        # while prior_head_sha and resolved_prior_findings are preserved.
+        self.pr.review_threads[1]["isResolved"] = True
+        all_resolved = load_prior_finding_history(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            current_head_sha=HEAD_A,
+            workflow_token_transport=_ScriptedTransport(read),
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            expected_app_id=APP_ID,
+            expected_bot_user_id=self.pr.reviews[-1]["user"]["id"],
+        )
+        self.assertEqual(all_resolved.prior_head_sha, old_head)
+        self.assertEqual(all_resolved.prior_findings, ())
+        self.assertEqual(
+            [pf.thread_id for pf in all_resolved.resolved_prior_findings],
+            [t["id"] for t in self.pr.review_threads],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

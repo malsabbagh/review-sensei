@@ -71,6 +71,35 @@ class TestRetainedPriorWireSizing(_Wave2BHarness):
             current.measure_retained_priors(historical, current.planned_batches),
             original.planned_batches,
         )
+        all_resolved = PriorFindingHistory(
+            prior_head_sha=None,
+            prior_findings=(),
+            resolved_prior_findings=historical,
+            source="ledger",
+        )
+        with patch.object(
+            v6_fresh_analysis, "load_prior_finding_history", return_value=all_resolved
+        ):
+            empty_live = prepare_v6_fresh_analysis_context(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                workflow_token_transport=v6_pilot_runner.UrllibGitHubTransport(),
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                event=GitHubEventKind.ISSUE_COMMENT,
+                policy_root=self.tmp,
+                batch_prompt_bytes=49_152,
+            )
+        self.assertEqual(empty_live.resolved_prior_findings, historical)
+        self.assertEqual(
+            empty_live.measure_retained_priors(
+                historical,
+                empty_live.planned_batches,
+                prior_head_sha=BASE_SHA,
+            ),
+            original.planned_batches,
+        )
         [saved] = original.planned_batches
         narrow = prepare(live, 16_384)
         [remaining] = narrow.planned_batches
