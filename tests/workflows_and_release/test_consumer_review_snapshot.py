@@ -420,7 +420,7 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
         for verify in (False, True):
             self.save_rescan()
             self.assertEqual(
-                self.probe(verify=verify), "approved" if verify else "eligible"
+                self.probe(verify=verify), "approved" if verify else "conditional"
             )
             # Accounting for a signed publication is not selection of
             # a provider-failure rescan. Setup alone cannot order writes.
@@ -431,7 +431,7 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
                 patch.dict(job["steps"][6], started_at=TIME),
             ):
                 self.assertEqual(
-                    self.probe(verify=verify), "approved" if verify else "eligible"
+                    self.probe(verify=verify), "approved" if verify else "conditional"
                 )
             for obj, change in (
                 (scope, {"pr": 8}),
@@ -469,7 +469,7 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
         self.other_publications = [comment]
         for verify in (False, True):
             self.assertEqual(
-                self.probe(verify=verify), "approved" if verify else "eligible"
+                self.probe(verify=verify), "approved" if verify else "conditional"
             )
             with (
                 self.subTest(verify=verify),
@@ -505,7 +505,7 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
             ):
                 self.other_publications = [dict(later, **changes)]
                 self.assertEqual(
-                    self.probe(verify=verify), "approved" if verify else "eligible"
+                    self.probe(verify=verify), "approved" if verify else "conditional"
                 )
             for submitted in (when, self.approval["submitted_at"]):
                 self.other_publications = [
@@ -615,7 +615,7 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
             ]
             self.reads.clear()
             self.assertEqual(
-                self.probe(verify=verify), "approved" if verify else "eligible"
+                self.probe(verify=verify), "approved" if verify else "conditional"
             )
             tail = self.review + f"&page={pages}"
             expected = sum(path == tail for path, _ in self.reads)
@@ -659,7 +659,7 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
             ]
             self.reads.clear()
             self.assertEqual(
-                self.probe(verify=verify), "approved" if verify else "eligible"
+                self.probe(verify=verify), "approved" if verify else "conditional"
             )
             paths = [path for path, _ in self.reads]
             for change, part in product(
@@ -732,7 +732,7 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
             ]
             self.reads.clear()
             self.assertEqual(
-                self.probe(verify=verify), "approved" if verify else "eligible"
+                self.probe(verify=verify), "approved" if verify else "conditional"
             )
             last = sum("/check-runs?" in path for path, _ in self.reads)
             checks = []
@@ -841,7 +841,7 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
 
             with patch.object(policy, "api", snapshot):
                 self.assertEqual(
-                    self.probe(verify=verify), "approved" if verify else "eligible"
+                    self.probe(verify=verify), "approved" if verify else "conditional"
                 )
             for target, part in product(
                 (self.approval, self.approval_effect),
@@ -1028,7 +1028,7 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
         ]
         for verify in (False, True):
             self.assertEqual(
-                self.probe(verify=verify), "approved" if verify else "eligible"
+                self.probe(verify=verify), "approved" if verify else "conditional"
             )
             tails = []
 
@@ -1182,7 +1182,8 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
                 # establish event order in either direction.
                 with self.subTest(verify=verify, earlier=True):
                     self.assertEqual(
-                        self.probe(verify=verify), "approved" if verify else "eligible"
+                        self.probe(verify=verify),
+                        "approved" if verify else "conditional",
                     )
                 for obj, edit in (
                     (prior, {"generation": 3}),

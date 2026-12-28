@@ -160,7 +160,7 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
     def test_native_command_then_original_run_verifies_same_head_without_inference(
         self,
     ):
-        self.assertEqual(self.probe(), "eligible")
+        self.assertEqual(self.probe(), "conditional")
         self.assertIn("has not been retried", (self.t / "summary").read_text())
         self.assertEqual(self.probe(verify=True), "approved")
         self.assertIn("No model", (self.t / "summary").read_text())
@@ -188,7 +188,7 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
                 self.log_bytes = terminal(
                     dict(self.original_outcome, diagnostic=diagnosis, blocker=diagnosis)
                 )
-                self.assertEqual(self.probe(), "eligible")
+                self.assertEqual(self.probe(), "conditional")
                 rc, receipt = self.cli(
                     "pull_request",
                     WorkflowOperation(HEAD, "review", lambda: None, base_sha=BASE),
@@ -464,11 +464,13 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
             raw.replace(b"    with:\n", b"    with:\n" + policy.HOSTED_SWITCH, 1)
         ).decode()
         self.job["labels"] = ["ubicloud-standard-2"]
-        self.assertEqual(self.probe(), "eligible")
-        self.assertIn("Re-run all jobs", (self.t / "summary").read_text())
+        self.assertEqual(self.probe(), "conditional")
+        self.assertIn(
+            "conditional on the trusted retry budget", (self.t / "summary").read_text()
+        )
         report = json.loads(self.probe(inspect=True))
         self.assertEqual(
-            (report["method"], report["model_calls"], report["writes"]),
+            (report["candidate_method"], report["model_calls"], report["writes"]),
             ("rerun-all-after-channel-update", 0, 0),
         )
         self.assertEqual(self.probe(verify=True), "approved")
@@ -777,6 +779,29 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
                 self.assertEqual(rc, 1)
                 self.assertEqual(outcome["diagnostic"], "v6_retry_request_limit")
 
+    def test_inspection_cannot_promise_an_unknown_installed_request_budget(self):
+        self.provider_failure()
+        (self.t / ".reviewsensei.yml").write_text("schema: 1\napi_request_limit: 20\n")
+        report = json.loads(self.probe(inspect=True))
+        self.assertEqual(report["mode"], "conditional")
+        self.assertEqual(report["condition"], "trusted-retry-budget-unverified")
+        self.assertNotIn("method", report)
+        self.assertEqual(report["candidate_method"], "rerun-failed-job")
+        self.assertGreater(report["inspection_requests"], 20 - 6)
+        self.assertEqual((report["model_calls"], report["writes"]), (0, 0))
+        self.assertNotIn("Re-run failed jobs", policy.describe(report))
+        with (
+            patch.object(
+                runner, "V6CoordinatorClient", side_effect=AssertionError("lease")
+            ),
+            patch.object(runner, "run_v6_pilot", side_effect=AssertionError("model")),
+            self.assertRaisesRegex(ReviewInputError, "request limit"),
+        ):
+            self.cli(
+                "pull_request",
+                WorkflowOperation(HEAD, "review", lambda: None, base_sha=BASE),
+            )
+
     def test_retry_enforces_the_trusted_request_limit_before_new_effects(self):
         self.provider_failure()
         review = WorkflowOperation(HEAD, "review", lambda: None, base_sha=BASE)
@@ -911,7 +936,8 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
                     self.probe(verify=verify)
                 with patch.object(self, "log_bytes", deferred):
                     self.assertEqual(
-                        self.probe(verify=verify), "approved" if verify else "eligible"
+                        self.probe(verify=verify),
+                        "approved" if verify else "conditional",
                     )
         for command, scoped in (
             (
@@ -1337,7 +1363,9 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
             policy.probe(h.slug, REPO_ID, PR_NUMBER, HEAD)
         with patch.object(self, "current", deepcopy(self.original)):
             evidence = policy.probe(h.slug, REPO_ID, PR_NUMBER, HEAD)
-        self.assertEqual((evidence["mode"], evidence["rescan_run"]), ("eligible", 41))
+        self.assertEqual(
+            (evidence["mode"], evidence["rescan_run"]), ("conditional", 41)
+        )
         with patch.object(
             h.pr, "handle_app", side_effect=AssertionError("unexpected App call")
         ):
@@ -1424,8 +1452,8 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
             status="completed", lease_released=True, approval_review_id=83
         )
         summary = self.t / "summary"
-        self.assertEqual(self.probe(), "eligible")
-        self.assertIn("Re-run failed jobs", summary.read_text())
+        self.assertEqual(self.probe(), "conditional")
+        self.assertIn("conditional on the trusted retry budget", summary.read_text())
         for current in (self.original, self.current):
             summary.write_text("")
             with (

@@ -1699,7 +1699,7 @@ def probe(
     approval_id=None,
     request_limit=MAX_RECOVERY_REQUESTS,
 ):
-    """Return approved/eligible or an ordinary human retry; all network calls are reads."""
+    """Inspect history conditionally or verify an installed retry using reads only."""
     requests = RecoveryRequests(request_limit)
     ctx = consumer_context(slug, rid, requests)
     pr = number(pr)
@@ -2014,16 +2014,29 @@ def probe(
     for review_id in reversed(ordered):
         confirm_witness(review_id)
     reads.confirm_end(ctx.repository, pr)
+    method = "rerun-all-after-channel-update" if legacy else "rerun-failed-job"
+    # Only the installed caller supplies the trusted request allowance after
+    # event-read reservations. Inspection and attempt two read different
+    # inventories, so even a complete inspection cannot promise that it fits.
+    qualification = (
+        {"mode": "approved", "method": method}
+        if retry
+        else {
+            "mode": "conditional",
+            "condition": "trusted-retry-budget-unverified",
+            "candidate_method": method,
+            "inspection_requests": requests.spent,
+        }
+    )
     return {
         **extra,
-        "mode": "approved" if retry else "eligible",
+        **qualification,
         "repository": slug,
         "pr": pr,
         "head": head,
         "native_review": approved,
         "original_run": run_id,
         "original_job": number(job["id"]),
-        "method": "rerun-all-after-channel-update" if legacy else "rerun-failed-job",
         "model_calls": 0,
         "writes": 0,
     }
@@ -2035,15 +2048,12 @@ def describe(evidence):
             f"Native App approval {evidence['native_review']} and passing check verified for "
             f"PR #{evidence['pr']} at {evidence['head']}. No model, publication or status write."
         )
-    action = (
-        "After the signed channel includes this verifier, use **Re-run all jobs**."
-        if evidence["method"] == "rerun-all-after-channel-update"
-        else "Use **Re-run failed jobs**."
-    )
     url = f"https://github.com/{evidence['repository']}/actions/runs/{evidence['original_run']}/job/{evidence['original_job']}"
     return (
-        f"Native App approval {evidence['native_review']} verified for {evidence['head']}; "
-        f"the [original job]({url}) has not been retried. {action}"
+        f"Native App approval {evidence['native_review']} verified for {evidence['head']}. "
+        f"The [original job]({url}) has not been retried. "
+        f"Inspection charged {evidence['inspection_requests']} requests. "
+        "Recovery remains conditional on the trusted retry budget and fresh evidence."
     )
 
 

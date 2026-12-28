@@ -36,7 +36,7 @@ class ConsumerCommandHistoryTest(ConsumerApprovalFixture):
                 self.subTest(conclusion=conclusion),
                 patch.dict(draft, conclusion=conclusion),
             ):
-                self.assertEqual(self.probe(), "eligible")
+                self.assertEqual(self.probe(), "conditional")
                 self.reads.clear()
                 self.assertEqual(self.probe(verify=True), "approved")
                 self.assertIn(
@@ -69,7 +69,7 @@ class ConsumerCommandHistoryTest(ConsumerApprovalFixture):
         self.runs = {"total_count": 2, "workflow_runs": [other, self.original]}
         for verify in (False, True):
             self.assertEqual(
-                self.probe(verify=verify), "approved" if verify else "eligible"
+                self.probe(verify=verify), "approved" if verify else "conditional"
             )
             for changes in (
                 {"id": self.original["id"]},
@@ -98,7 +98,7 @@ class ConsumerCommandHistoryTest(ConsumerApprovalFixture):
         self.runs["total_count"] += 1
         for verify in (False, True):
             self.assertEqual(
-                self.probe(verify=verify), "approved" if verify else "eligible"
+                self.probe(verify=verify), "approved" if verify else "conditional"
             )
             for record, changes in (
                 (neighbor, {"number": 7}),
@@ -286,7 +286,9 @@ class ConsumerCommandHistoryTest(ConsumerApprovalFixture):
         step = self.other_jobs["jobs"][1]["steps"][6]
         step["completed_at"] = "2026-12-15T00:03:59Z"
         evidence = json.loads(self.probe(inspect=True))
-        self.assertEqual((evidence["mode"], evidence["rescan_run"]), ("eligible", 41))
+        self.assertEqual(
+            (evidence["mode"], evidence["rescan_run"]), ("conditional", 41)
+        )
         self.assertEqual(self.probe(verify=True), "approved")
         self.assertEqual(
             [call.args[1]["run_id"] for call in self.log.call_args_list],
@@ -359,7 +361,7 @@ class ConsumerCommandHistoryTest(ConsumerApprovalFixture):
         with patch.dict(step, completed_at="2026-12-15T00:03:59Z"):
             for verify in (False, True):
                 self.assertEqual(
-                    self.probe(verify=verify), "approved" if verify else "eligible"
+                    self.probe(verify=verify), "approved" if verify else "conditional"
                 )
                 for obj, changes in (
                     (other, {"steps": []}),
@@ -447,7 +449,7 @@ class ConsumerCommandHistoryTest(ConsumerApprovalFixture):
         self.other_jobs = {"total_count": 1, "jobs": [plan]}
         for verify in (False, True):
             self.assertEqual(
-                self.probe(verify=verify), "approved" if verify else "eligible"
+                self.probe(verify=verify), "approved" if verify else "conditional"
             )
             self.assertNotIn(45, [c.args[1]["run_id"] for c in self.log.call_args_list])
             for obj, change in (
@@ -475,7 +477,7 @@ class ConsumerCommandHistoryTest(ConsumerApprovalFixture):
         for verify in (False, True):
             with self.subTest(verify=verify):
                 self.assertEqual(
-                    self.probe(verify=verify), "approved" if verify else "eligible"
+                    self.probe(verify=verify), "approved" if verify else "conditional"
                 )
                 self.assertNotIn(
                     45, [call.args[1]["run_id"] for call in self.log.call_args_list]
@@ -533,7 +535,7 @@ class ConsumerCommandHistoryTest(ConsumerApprovalFixture):
                     with patch.dict(self.other_result, unrelated, clear=True):
                         self.assertEqual(
                             self.probe(verify=verify),
-                            "approved" if verify else "eligible",
+                            "approved" if verify else "conditional",
                         )
                     self.assertIn(
                         45, [call.args[1]["run_id"] for call in self.log.call_args_list]
@@ -935,7 +937,7 @@ class ConsumerCommandHistoryTest(ConsumerApprovalFixture):
                 if bound:
                     self.add_intent(prior)
                 self.assertEqual(
-                    self.probe(verify=verify), "approved" if verify else "eligible"
+                    self.probe(verify=verify), "approved" if verify else "conditional"
                 )
                 for record, edit in (
                     (prior, {"approval_review_id": 83}),

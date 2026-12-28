@@ -127,8 +127,14 @@ class _CancellationSafeHTTPResponse(http.client.HTTPResponse):
         # CPython runs the CLI handler on the main thread even if a worker
         # receives the signal. Finish sock.makefile() before unwinding so a
         # partially initialized SocketIO never reaches its finalizer.
-        with defer_interrupt():
-            super().__init__(sock, *args, **kwargs)
+        try:
+            with defer_interrupt():
+                super().__init__(sock, *args, **kwargs)
+        except BaseException:
+            # getresponse() has not taken ownership yet. Even a retained
+            # traceback must not keep the socket file open.
+            self.close()
+            raise
 
 
 class _CancellationSafeHTTPConnection(http.client.HTTPConnection):

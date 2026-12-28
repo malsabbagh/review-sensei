@@ -680,7 +680,7 @@ Once the signed channel includes the updated hosted `v6-run` command,
 its job summary directs maintainers to the read-only inspector after both
 workflows finish. The command makes zero recovery requests after publication.
 It cannot certify its own final job result or spend an unknown remainder of
-the caller's GitHub request budget. Only the inspector identifies an eligible
+the caller's GitHub request budget. The inspector identifies a candidate
 retry on the original `pull_request` run. Do not replay the approving command.
 This requires no new workflow, service or permission. A missing PR base
 holds before review.
@@ -732,8 +732,9 @@ holds before review.
   Missing timing, an incomplete listing or an ambiguous match stops
   recovery. An approval or green App check alone cannot qualify
   the retry. Wait for both workflows to finish and run the inspector.
-  Only an eligible `rerun-failed-job` result permits
-  **Re-run failed jobs** on the original PR run. Attempt two verifies both
+  A `candidate_method` of `rerun-failed-job` identifies the original failed
+  job. Check the trusted retry budget before choosing **Re-run failed jobs**.
+  Attempt two verifies both
   published reviews, the original App check and the settled rescan receipt
   before acquiring a lease. It reports the original job and rescan run with
   zero inference and publication writes.
@@ -744,7 +745,8 @@ holds before review.
 - For the older **unverified-verdict** format only, a failed job uses its
   **old** reusable workflow on a job-specific
   retry. For the supported, signed historical runner only, the read-only
-  preflight can instead qualify **Re-run all jobs**, *after* the moving
+  preflight can instead identify `rerun-all-after-channel-update`. Check
+  the trusted retry budget and choose **Re-run all jobs** only after the moving
   channel points to this verifier. This starts a new attempt of the same
   workflow run; it does not erase attempt one. GitHub documents the
   [difference between retrying a job and rerunning the workflow](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations#behavior-of-reusable-workflows-when-re-running-jobs).
@@ -778,9 +780,14 @@ holds before review.
   One counter covers all recovery reads. It charges each metadata query
   and reserves two requests for each log endpoint and its redirect,
   including the optional whole-job log. The standalone inspector has a
-  ceiling of 512. The installed verifier also applies the trusted
-  `api_request_limit` after reserving up to three attempts each for the
-  initial and final PR reads. An authenticated human retry that continues
+  ceiling of 512. A matching history returns `mode: conditional`,
+  `condition: trusted-retry-budget-unverified` and a `candidate_method`.
+  The inspector cannot read the installed retry's trusted allowance.
+  Its `inspection_requests` counts the inspection only. Attempt two makes
+  different reads and must recheck the live history. The installed verifier
+  uses the smaller of 512 and the trusted `api_request_limit` minus six
+  requests reserved for initial and final PR reads. If the allowance is
+  unknown or insufficient, hold the retry. An authenticated human retry that continues
   to ordinary review shares the remaining allowance across event checks,
   workflow reads, App operations and coordinator exchanges. Each exchange
   reserves one OIDC request and one Worker request before either starts.

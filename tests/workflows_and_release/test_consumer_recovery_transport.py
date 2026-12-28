@@ -135,7 +135,7 @@ class ConsumerRecoveryTransportTest(ConsumerApprovalFixture):
         log = self.rescan_log
         self.rescan_log = log + finish
         self.assertEqual(self.probe(verify=True), "approved")
-        self.assertEqual(self.probe(), "eligible")
+        self.assertEqual(self.probe(), "conditional")
         with self.assertRaises(policy.Ineligible):
             policy.review_step_outcome(
                 self.attempt_archive(finish.lstrip() + b"\n" + log), job
