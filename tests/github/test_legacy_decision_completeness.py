@@ -1166,6 +1166,57 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
         self.assertEqual(merged_mismatch["schema_version"], "1.0")
         self.assertNotIn("unprocessed_reasons", merged_mismatch)
 
+    def test_merge_preserves_single_valid_reason_when_overlapping_findings_dedupe(
+        self,
+    ):
+        # RS-DC789D: Two batches report the same unprocessed finding with valid
+        # matching histograms saying budget_exhausted (input count 2, retained
+        # deduplicated count 1). Preserve {"budget_exhausted": 1} and primary_complete.
+        dup_comment = decision_engine.ReviewComment(
+            path="src/a.py",
+            line=10,
+            side="RIGHT",
+            body="Overlapping unprocessed finding",
+            blocking=True,
+        )
+        b0 = self._build_legacy_unprocessed_result(
+            (dup_comment,), reasons_by_idx={0: "budget_exhausted"}
+        )
+        b1 = self._build_legacy_unprocessed_result(
+            (dup_comment,), reasons_by_idx={0: "budget_exhausted"}
+        )
+        merged = _merge_batch_results(
+            (b0, b1),
+            provider_name="cloud-ollama",
+            model_name="test-model",
+            has_unsupported=False,
+        )
+        self.assertEqual(len(merged.comments), 1)
+        self.assertEqual(merged.review_status, "partial")
+        self.assertEqual(merged.decision_pass["schema_version"], "1.2")
+        self.assertIs(merged.decision_pass["primary_complete"], True)
+        self.assertEqual(
+            merged.decision_pass["unprocessed_reasons"], {"budget_exhausted": 1}
+        )
+        self.assertEqual(
+            canonical_decision_receipt(merged.decision_pass), merged.decision_pass
+        )
+
+        # Distinct reasons across deduplicated batches cannot be narrowed without loss.
+        b1_other = self._build_legacy_unprocessed_result(
+            (dup_comment,), reasons_by_idx={0: "transport_timeout"}
+        )
+        merged_ambiguous = _merge_batch_results(
+            (b0, b1_other),
+            provider_name="cloud-ollama",
+            model_name="test-model",
+            has_unsupported=False,
+        )
+        self.assertEqual(len(merged_ambiguous.comments), 1)
+        self.assertEqual(merged_ambiguous.decision_pass["schema_version"], "1.0")
+        self.assertNotIn("unprocessed_reasons", merged_ambiguous.decision_pass)
+        self.assertNotIn("primary_complete", merged_ambiguous.decision_pass)
+
     def test_multi_batch_200_plus_67_drop_retains_resumable_primary_complete_receipt(
         self,
     ):

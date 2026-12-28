@@ -741,18 +741,22 @@ def _merge_decision_passes(
         ),
     }
     unprocessed_total = sum(1 for c in candidates if c.get("status") == "unprocessed")
-    if (
-        all_unprocessed_reasons_valid
-        and unprocessed_total > 0
-        and sum(summed_reasons.values()) == unprocessed_total
-    ):
-        diag_dp = {
-            **merged_dp,
-            "schema_version": "1.1",
-            "unprocessed_reasons": summed_reasons,
-        }
-        if len(decision_canonical(diag_dp).encode("utf-8")) <= MAX_RECEIPT_BYTES:
-            merged_dp = diag_dp
+    if all_unprocessed_reasons_valid and unprocessed_total > 0:
+        reason_total = sum(summed_reasons.values())
+        merged_reasons: dict[str, int] | None = None
+        if reason_total == unprocessed_total:
+            merged_reasons = summed_reasons
+        elif len(summed_reasons) == 1 and reason_total > unprocessed_total:
+            only_key = next(iter(summed_reasons))
+            merged_reasons = {only_key: unprocessed_total}
+        if merged_reasons is not None:
+            diag_dp = {
+                **merged_dp,
+                "schema_version": "1.1",
+                "unprocessed_reasons": merged_reasons,
+            }
+            if len(decision_canonical(diag_dp).encode("utf-8")) <= MAX_RECEIPT_BYTES:
+                merged_dp = diag_dp
     if any(dp.get("schema_version") == "2.0" for dp in decision_passes):
         if not all(
             dp.get("schema_version") == "2.0"
