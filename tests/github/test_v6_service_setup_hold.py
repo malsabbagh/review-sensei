@@ -126,3 +126,33 @@ def test_typed_analysis_failure_keeps_its_existing_diagnostic():
         assert holds[0].reason_code == result["diagnostic"] == "v6_existing_failure"
         assert holds[0].missing_evidence == ("existing_evidence",)
         assert not requests and not h.pr.reviews
+
+
+def test_disabled_decision_omits_verification_provider_during_service_setup():
+    fixture = routes.InstalledOperationProviderRoutesTest()
+    kind = "pull_request"
+    seen: list[tuple[bool, object]] = []
+    real_service = ReviewService
+
+    def capture_service(provider, **kwargs):
+        seen.append(
+            (
+                kwargs["decision_configuration"].enabled,
+                kwargs["verification_provider"],
+            )
+        )
+        return real_service(provider, **kwargs)
+
+    with fixture.fixture(routes.ROUTES[0], kind) as (h, requests):
+        plan = fixture.plan(h, kind)
+        with (
+            patch.dict(os.environ, {"V6_EXPECTED_PLAN_SHA": plan["plan_sha"]}),
+            patch.object(
+                v6_fresh_analysis, "ReviewService", side_effect=capture_service
+            ),
+        ):
+            rc, result = h._invoke_cli(kind, require_published_verdict=True)
+        assert rc == 0, result
+        assert result["status"] == "completed", result
+        assert seen == [(False, None)]
+        assert requests == [routes.ROUTES[0].endpoint]

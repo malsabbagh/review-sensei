@@ -993,6 +993,25 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 inventory_hold = (
                     inventory_holds[0] if len(inventory_holds) == 1 else None
                 )
+                inventory_review_comments: tuple[PaginatedRecord, ...] = ()
+                if inventory_hold is not None:
+                    rc_res = self.paginator.scan_rest(
+                        endpoint_id="pr_review_comments",
+                        path=(
+                            f"/repos/{request.owner}/{request.repo}/pulls/"
+                            f"{request.pull_request}/comments?per_page=100"
+                        ),
+                        event=request.event,
+                        visibility=request.visibility,
+                        granted_scopes=request.granted_scopes,
+                        progress_guard=guard,
+                        phase_name="inventory_hold_review_comments",
+                        now_epoch=self.now_fn(),
+                        execute_fn=self._throttled_page_executor(
+                            request=request, guard=guard, prior_hint=prior_hint
+                        ),
+                    )
+                    inventory_review_comments = rc_res.records
                 witness = (
                     prove_inventory_hold(
                         collected,
@@ -1001,6 +1020,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                         owners=validated_owners,
                         comments=comment_records,
                         reviews=review_records,
+                        review_comments=inventory_review_comments,
                         client=self.client,
                         now=self.now_fn(),
                     )

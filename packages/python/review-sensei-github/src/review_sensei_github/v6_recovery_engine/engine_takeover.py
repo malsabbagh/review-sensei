@@ -63,6 +63,7 @@ from ..v6_recovery_ledger import (
     CompletionReceiptRecord,
     DurableHoldRecord,
     GitHubThrottleCheckpoint,
+    MaintainerStateRecord,
     NonSubmissionProofRecord,
     OwnerMarkerRecord,
     ReassessmentPartRecord,
@@ -974,6 +975,7 @@ class _V6TakeoverBase:
         batch_dispatches: list[BatchDispatchRecord] = []
         batch_attempts: list[BatchAttemptRecord] = []
         batch_outputs: list[BatchOutputRecord] = []
+        maintainer_states: list[MaintainerStateRecord] = []
         hints: list[AdvisoryProgressHint] = []
         app_marker_comments: list[PaginatedRecord] = []
         anchor_comment_id: int | None = None
@@ -1082,6 +1084,8 @@ class _V6TakeoverBase:
                     batch_attempts.append(rec)
                 elif isinstance(rec, BatchOutputRecord):
                     batch_outputs.append(rec)
+                elif isinstance(rec, MaintainerStateRecord):
+                    maintainer_states.append(rec)
                 elif isinstance(rec, AdvisoryProgressHint):
                     hints.append(rec)
         if (
@@ -1113,6 +1117,7 @@ class _V6TakeoverBase:
             batch_dispatches=tuple(batch_dispatches),
             batch_attempts=tuple(batch_attempts),
             batch_outputs=tuple(batch_outputs),
+            maintainer_states=tuple(maintainer_states),
             malformed_app_markers=tuple(malformed_app_markers),
         )
 
@@ -2944,7 +2949,8 @@ class _V6TakeoverBase:
                         ),
                         owners=validated_owners,
                         comments=comment_res.records,
-                        reviews=(*review_res.records, *review_comments),
+                        reviews=review_res.records,
+                        review_comments=review_comments,
                         client=self.client,
                         now=self.now_fn(),
                         slot=inventory_slot,
@@ -3367,6 +3373,13 @@ class _V6TakeoverBase:
         receipt_by_op_payload: dict[tuple[str, str], CompletionReceiptRecord] = {
             (r.operation_id, r.payload_sha256): r for r in summary.matched_receipts
         }
+        receipt_by_op_epoch_payload: dict[
+            tuple[str, int, str], CompletionReceiptRecord
+        ] = {
+            (r.operation_id, r.writer_epoch, r.payload_sha256): r
+            for r in receipts
+            if (r.operation_id, r.payload_sha256) in receipt_by_op_payload
+        }
         adopted: list[tuple[WriteIntentRecord, str | int]] = []
         unsubmitted: list[WriteIntentRecord] = []
         intent_resolutions: list[dict[str, Any]] = []
@@ -3388,9 +3401,9 @@ class _V6TakeoverBase:
                 hold_op_id = hold_op_id or intent.operation_id
                 continue
 
-            existing_receipt = receipt_by_op_payload.get(
-                (intent.operation_id, intent.payload_sha256)
-            )
+            existing_receipt = receipt_by_op_epoch_payload.get(
+                (intent.operation_id, intent.writer_epoch, intent.payload_sha256)
+            ) or receipt_by_op_payload.get((intent.operation_id, intent.payload_sha256))
             if existing_receipt is not None:
                 if existing_receipt.writer_epoch != intent.writer_epoch:
                     hold_blocker = hold_blocker or "ambiguous_receipt_outcome"

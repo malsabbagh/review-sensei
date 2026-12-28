@@ -41,6 +41,7 @@ from ..v6_recovery_ledger import (
     BatchPlanRecord,
     CompletionReceiptRecord,
     DurableHoldRecord,
+    MaintainerStateRecord,
     NonSubmissionProofRecord,
     OwnerMarkerRecord,
     ReassessmentPartRecord,
@@ -164,6 +165,7 @@ class _CollectedLedger:
     batch_dispatches: tuple[BatchDispatchRecord, ...] = ()
     batch_attempts: tuple[BatchAttemptRecord, ...] = ()
     batch_outputs: tuple[BatchOutputRecord, ...] = ()
+    maintainer_states: tuple[MaintainerStateRecord, ...] = ()
     malformed_app_markers: tuple[tuple[int | None, str], ...] = ()
 
     def verified_plan_and_prompts(
