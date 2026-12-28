@@ -18,6 +18,7 @@ from review_sensei_github.v6_finding_history import (
     exact_fixed_prior_threads,
     exact_prior_thread_key,
     fixed_prior_rows,
+    load_prior_finding_history,
 )
 from review_sensei_github.v6_fresh_analysis import (
     V6FreshAnalysisContext,
@@ -380,6 +381,75 @@ def _deliver(payloads, digests, original, optional, *, negative=None):
 
 
 class PriorThreadTests(unittest.TestCase):
+    def test_prior_evidence_keeps_the_complete_target_after_a_large_docs_patch(self):
+        docs = "docs/changes.md"
+        patch = "@@ -1 +1,401 @@\n Existing text.\n" + ("+" + "é" * 40 + "\n") * 400
+        docs_diff = f"diff --git a/{docs} b/{docs}\n--- a/{docs}\n+++ b/{docs}\n{patch}"
+        for source in ("json", "raw"):
+            with self.subTest(source=source):
+                ctx, result, _, _ = _case(distinct=True)
+                files = [
+                    {"filename": docs, "status": "modified", "patch": patch},
+                    {"filename": PATH, "status": "modified", "patch": DIFF},
+                ]
+                if source == "raw":
+                    del files[0]["patch"]
+                compare = {
+                    "status": "ahead",
+                    "merge_base_commit": {"sha": OLD},
+                    "files": files,
+                }
+                transport = mock.Mock(spec=["request"])
+                transport.request.side_effect = [(200, {}, compare)]
+                if source == "raw":
+                    transport.request.side_effect = [
+                        (200, {}, compare),
+                        (200, {}, docs_diff + DIFF),
+                    ]
+                with mock.patch(
+                    "review_sensei_github.v6_published_findings.published_prior_findings",
+                    return_value=(OLD, ctx.prior_findings),
+                ):
+                    history = load_prior_finding_history(
+                        owner=OWNER,
+                        repo=REPO,
+                        pull_request=PR_NUMBER,
+                        current_head_sha=HEAD_A,
+                        workflow_token_transport=transport,
+                        granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                    )
+                self.assertEqual(set(history.incremental_changed_paths), {docs, PATH})
+                self.assertEqual(history.incremental_diff_covered_paths, (PATH,))
+                self.assertEqual(history.incremental_diff_text, DIFF)
+                for call in transport.request.call_args_list:
+                    self.assertEqual(
+                        call.args[:2],
+                        ("GET", f"/repos/{OWNER}/{REPO}/compare/{OLD}...{HEAD_A}"),
+                    )
+                ctx = replace(
+                    ctx,
+                    incremental_changed_paths=history.incremental_changed_paths,
+                    incremental_diff_text=history.incremental_diff_text,
+                    incremental_diff_covered_paths=history.incremental_diff_covered_paths,
+                )
+                payloads, _, calls, provider_calls = _evaluate(
+                    ctx, result, scenario="distinct"
+                )
+                self.assertEqual((calls, provider_calls), (1, 1))
+                envelope = payloads[0]
+                self.assertEqual(envelope["review_status"], "partial")
+                self.assertEqual(envelope["decision_pass"]["status"], "incomplete")
+                self.assertEqual(
+                    list(exact_fixed_prior_threads(envelope, HEAD_A)), ["THREAD-FIXED"]
+                )
+                self.assertEqual(
+                    [row["thread_id"] for row in envelope["carried_forward_findings"]],
+                    ["THREAD-OPTIONAL"],
+                )
+                self.assertEqual(
+                    envelope["findings"], [serialize_v6_finding(result.comments[0])]
+                )
+
     def test_duplicate_lifecycle_is_not_thread_identity_and_decision_stays_incomplete(
         self,
     ):
@@ -438,6 +508,7 @@ class PriorThreadTests(unittest.TestCase):
             "missing-coverage",
             "unsupported",
             "missing-planned-hunk",
+            "intervening-head",
             "budget",
             "human",
             "same-exact-current",
@@ -448,6 +519,8 @@ class PriorThreadTests(unittest.TestCase):
                     ctx = replace(ctx, has_unsupported=True)
                 elif mode == "missing-planned-hunk":
                     ctx = replace(ctx, all_expected_hunk_ids=("h-1", "h-2"))
+                elif mode == "intervening-head":
+                    ctx = replace(ctx, prior_head_sha="b" * 40)
                 elif mode == "human":
                     ctx = replace(
                         ctx,

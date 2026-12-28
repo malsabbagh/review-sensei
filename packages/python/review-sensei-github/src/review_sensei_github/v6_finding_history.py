@@ -1117,6 +1117,53 @@ def _bound_incremental_diff_text(
     return bounded
 
 
+def _bound_prior_finding_diff(
+    diff_text: str, finding_paths: Collection[str]
+) -> tuple[str, tuple[str, ...]]:
+    """Prefer complete changed files named by carried findings within the existing cap."""
+    prefix, covered = _bound_incremental_diff_with_paths(diff_text)
+    previously_covered = set(covered)
+    missing = set(finding_paths).difference(previously_covered)
+    if not missing or prefix == diff_text:
+        return prefix, covered
+
+    analysis = _parse_bounded_diff_analysis(diff_text)
+    if (
+        analysis is None
+        or not analysis.enumeration_complete
+        or not _is_clean_complete_analysis(diff_text, analysis)
+    ):
+        return prefix, covered
+
+    occurrences = Counter(
+        path for record in analysis.file_records for path in record.coverage_paths
+    )
+    files = [
+        record
+        for record in analysis.file_records
+        if not record.binary
+        and record.hunks
+        and all(occurrences[path] == 1 for path in record.coverage_paths)
+        and (
+            record.new_path in finding_paths
+            or not previously_covered.isdisjoint(record.coverage_paths)
+        )
+    ]
+    files.sort(key=lambda record: record.new_path not in finding_paths)
+    remaining = MAX_PRIOR_VERIFICATION_DIFF_BYTES
+    selected: list[str] = []
+    for record in files:
+        size = len(record.text.encode("utf-8"))
+        if size <= remaining:
+            selected.append(record.text)
+            remaining -= size
+
+    evidence, paths = _bound_incremental_diff_with_paths("".join(selected))
+    if missing.intersection(paths):
+        return evidence, paths
+    return prefix, covered
+
+
 def _format_fallback_unified_diff(path: str, diff_lines: Sequence[str]) -> str:
     """Format ``difflib.unified_diff`` lines as a complete newline-terminated file chunk."""
 
@@ -1138,6 +1185,7 @@ def _fetch_incremental_diff_changes(
     visibility: RepositoryVisibility,
     granted_scopes: Collection[str],
     clock: Callable[[], float],
+    finding_paths: Collection[str] = (),
 ) -> tuple[
     tuple[str, ...],
     Mapping[str, frozenset[int]],
@@ -1231,8 +1279,8 @@ def _fetch_incremental_diff_changes(
                                 removed_paths=removed_paths,
                                 renames=renames,
                             )
-                        bounded_diff, covered_paths = (
-                            _bound_incremental_diff_with_paths(raw_diff_text)
+                        bounded_diff, covered_paths = _bound_prior_finding_diff(
+                            raw_diff_text, finding_paths
                         )
                         return (
                             tuple(changed_paths),
@@ -1270,8 +1318,8 @@ def _fetch_incremental_diff_changes(
                             removed_paths=removed_paths,
                             renames=renames,
                         )
-                        bounded_diff, covered_paths = (
-                            _bound_incremental_diff_with_paths(diff_resp.body)
+                        bounded_diff, covered_paths = _bound_prior_finding_diff(
+                            diff_resp.body, finding_paths
                         )
                         return (
                             tuple(changed_paths),
@@ -1464,8 +1512,8 @@ def _fetch_incremental_diff_changes(
                 renames=renames,
             )
 
-    bounded_diff, covered_paths = _bound_incremental_diff_with_paths(
-        "".join(fallback_diff_chunks)
+    bounded_diff, covered_paths = _bound_prior_finding_diff(
+        "".join(fallback_diff_chunks), finding_paths
     )
     return (
         tuple(changed_paths),
@@ -1685,6 +1733,7 @@ def load_prior_finding_history(
         visibility=visibility,
         granted_scopes=granted_scopes,
         clock=clock,
+        finding_paths={finding.path for finding in prior_findings},
     )
 
     return PriorFindingHistory(
