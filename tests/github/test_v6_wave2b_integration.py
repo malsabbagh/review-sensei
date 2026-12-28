@@ -1995,11 +1995,100 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         # with no confirmed rescan receipt; it must NOT skip the open partial blocker.
         rc, ordinary = self._run_workflow_verdict(self._fresh_context())
         self.assertNotEqual(rc, 0, ordinary)
-        self.assertEqual(ordinary["check_conclusion"], "success")
         self.assertIn(
             "approval_blocking_thread_open", ordinary["post_delivery_diagnostics"]
         )
         self.assertNotIn("approval_review_id", ordinary)
+        self.assertEqual(
+            [r["state"] for r in self.pr.reviews], ["COMMENTED", "COMMENTED"]
+        )
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+
+    def test_verify_after_reopened_partial_blocker_without_root_proof_holds(
+        self,
+    ) -> None:
+        self._seed_original_finding(review_status="partial", blocking=True)
+        self._approve_rescan_while_resolved()
+        original = self.pr.reviews[0]
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        self.assertFalse(
+            evidence.has_authenticated_same_head_rescan_root(
+                original["id"], instance, thread_id="THREAD-1"
+            )
+        )
+        rc, verified = self._verify(495)
+        self.assertEqual(rc, 0, verified)
+        self.assertEqual(verified["model_calls_started"], 0)
+        self.assertIn(
+            "approval_blocking_thread_open", verified["post_delivery_diagnostics"]
+        )
+        self.assertNotIn("approval_review_id", verified)
+
+    def test_authenticated_same_head_rescan_root_allows_verify_replay(self) -> None:
+        self._approved_rescan_over_partial()
+        original = self.pr.reviews[0]
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        self.assertTrue(
+            evidence.has_authenticated_same_head_rescan_root(
+                original["id"], instance, thread_id="THREAD-1"
+            )
+        )
+        self.assertFalse(
+            evidence.has_authenticated_same_head_rescan_root(
+                original["id"], instance, thread_id="THREAD-OTHER"
+            )
+        )
+
+    def test_non_clean_confirmed_rescan_cannot_skip_open_partial_blocker(self) -> None:
+        self._seed_original_finding(review_status="partial", blocking=True)
+        advisory = ReviewComment(
+            path="src/a.py",
+            line=1,
+            side="RIGHT",
+            severity="low",
+            category="maintainability",
+            body="Consider renaming this helper.",
+            blocking=False,
+            effective_blocking=False,
+            needs_human=False,
+        )
+        context = self._fresh_context()
+        context.service.review = Mock(
+            return_value=ReviewResult(
+                summary="Advisory found",
+                comments=(advisory,),
+                provider="fixture",
+                model="fixture",
+                review_status="complete",
+            )
+        )
+        fresh = self._rescan_above_original_thread(context=context)
+        self.assertIn(
+            "approval_blocking_thread_open", fresh["post_delivery_diagnostics"]
+        )
+        self.assertNotIn("approval_review_id", fresh)
         self.assertEqual(
             [r["state"] for r in self.pr.reviews], ["COMMENTED", "COMMENTED"]
         )
