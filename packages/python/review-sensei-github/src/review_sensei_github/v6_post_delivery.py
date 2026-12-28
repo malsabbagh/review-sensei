@@ -3062,6 +3062,9 @@ def _superseded_root_digest(review_id: int, instance: str, thread_id: str) -> st
     )
 
 
+_MAX_APPROVAL_INTENT_ID_BYTES = 48_000
+
+
 def _approval_intent_id(
     operation: str,
     epoch: int,
@@ -3076,8 +3079,9 @@ def _approval_intent_id(
         if roots:
             candidate = f"{key}:supersedes:{','.join(roots)}"
             # Leave ample room for the JSON wrapper inside the 64 KiB marker limit.
-            if len(candidate.encode("utf-8")) <= 48_000:
-                key = candidate
+            if len(candidate.encode("utf-8")) > _MAX_APPROVAL_INTENT_ID_BYTES:
+                raise ValueError("approval_supersession_capacity_exceeded")
+            key = candidate
     return key
 
 
@@ -3277,22 +3281,29 @@ def _publish_eligible_approval(
     if writer is None:
         return None, ("approval_writer_unavailable",)
 
-    intent = predecessor or WriteIntentRecord(
-        record_id=_approval_intent_id(
-            operation_id,
-            writer.writer_epoch,
-            confirmed_rescan,
-            superseded_roots,
-        ),
-        operation_id=operation_id,
-        writer_epoch=writer.writer_epoch,
-        pr_head_sha=head_sha,
-        effect_kind="pr_approval_publish",
-        payload_sha256=digest,
-        target_digest=canonical_sha256(payload),
-        generation=writer.generation,
-        target_location=review_path,
-    )
+    if predecessor is None:
+        try:
+            approval_intent_id = _approval_intent_id(
+                operation_id,
+                writer.writer_epoch,
+                confirmed_rescan,
+                superseded_roots,
+            )
+        except ValueError:
+            return None, ("approval_supersession_capacity_exceeded",)
+        intent = WriteIntentRecord(
+            record_id=approval_intent_id,
+            operation_id=operation_id,
+            writer_epoch=writer.writer_epoch,
+            pr_head_sha=head_sha,
+            effect_kind="pr_approval_publish",
+            payload_sha256=digest,
+            target_digest=canonical_sha256(payload),
+            generation=writer.generation,
+            target_location=review_path,
+        )
+    else:
+        intent = predecessor
 
     bound_bot_id = native_bot_user_id
 

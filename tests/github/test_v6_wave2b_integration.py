@@ -56,8 +56,11 @@ from review_sensei_github.v6_pilot_runner import (
     run_v6_pilot,
 )
 from review_sensei_github.v6_post_delivery import (
+    _MAX_APPROVAL_INTENT_ID_BYTES,
     V6ApprovalWriter,
+    _approval_intent_id,
     _approval_payload,
+    _publish_eligible_approval,
     _ReviewEvidence,
     _superseded_root_digest,
     run_v6_post_delivery,
@@ -2269,6 +2272,93 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertEqual(
             [thread["isResolved"] for thread in self.pr.review_threads], [False, True]
         )
+
+    def test_approval_supersession_capacity_holds_at_intent_boundary(self) -> None:
+        operation_id = f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A}:approval"
+        rescan_receipt = CompletionReceiptRecord(
+            record_id=f"receipt:v6:{REPO_ID}:{PR_NUMBER}:rescan:494:1",
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:rescan:494",
+            writer_epoch=1,
+            github_effect_id=502,
+            payload_sha256="a" * 64,
+            completed_at="2026-12-15T00:00:01Z",
+        )
+        prefix = (
+            f"intent:{operation_id}:1:rescan:"
+            f"{canonical_sha256(record_to_dict(rescan_receipt))}:supersedes:"
+        )
+        remaining = _MAX_APPROVAL_INTENT_ID_BYTES - len(prefix.encode("utf-8"))
+        # Each 64-hex digest takes 65 bytes including its comma separator.
+        fitting_count = (remaining + 1) // 65
+        fitting = [f"{i:064x}" for i in range(fitting_count)]
+        # Pad the exact boundary by adjusting the operation string only for the
+        # pure encoding check, then verify real digests crossing the cap hold.
+        exact_pad_len = _MAX_APPROVAL_INTENT_ID_BYTES - len(
+            (prefix + ",".join(fitting)).encode("utf-8")
+        )
+        self.assertGreaterEqual(exact_pad_len, 0)
+        self.assertLess(exact_pad_len, 65)
+        exact_id = _approval_intent_id(
+            operation_id + ("x" * exact_pad_len), 1, rescan_receipt, fitting
+        )
+        self.assertEqual(len(exact_id.encode("utf-8")), _MAX_APPROVAL_INTENT_ID_BYTES)
+        with self.assertRaisesRegex(
+            ValueError, "approval_supersession_capacity_exceeded"
+        ):
+            _approval_intent_id(
+                operation_id + ("x" * (exact_pad_len + 1)), 1, rescan_receipt, fitting
+            )
+
+        overflow = [*fitting, f"{fitting_count:064x}"]
+        self.assertGreater(
+            len((prefix + ",".join(overflow)).encode("utf-8")),
+            _MAX_APPROVAL_INTENT_ID_BYTES,
+        )
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=None,
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        writer = V6ApprovalWriter(
+            generation=1,
+            writer_epoch=1,
+            before_write=lambda *_: self.fail("must not persist intent or approve"),
+        )
+        approval_id, diagnostics = _publish_eligible_approval(
+            dual_client=DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(self.pr.handle_wf),
+                broker_app_transport=_ScriptedTransport(self.pr.handle_app),
+            ),
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            expected_app_id=APP_ID,
+            expected_bot_login="reviewsensei[bot]",
+            expected_bot_user_id=None,
+            native_bot_user_id=None,
+            now_epoch=None,
+            evidence=evidence,
+            owned_reviews={},
+            writer=writer,
+            check_confirmed=True,
+            confirmed_rescan=rescan_receipt,
+            superseded_roots=overflow,
+        )
+        self.assertIsNone(approval_id)
+        self.assertEqual(diagnostics, ("approval_supersession_capacity_exceeded",))
+        self.assertEqual(self.pr.reviews, [])
+        self.assertEqual(self.pr.comments, [])
 
     def test_ambiguous_origin_threads_cannot_share_a_rescan_proof(self) -> None:
         rc, out = self._duplicate_origin_delivery(blocking=True)
