@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Literal, NoReturn
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener, urlopen
 
 from review_sensei.configuration import ProductConfiguration, default_configuration
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
@@ -110,6 +110,7 @@ from .v6_recovery_ledger import (
     WriteIntentRecord,
     WriterOwnershipProof,
     canonical_sha256,
+    canonical_sha256_bytes,
     effect_tag,
     extract_v6_record_markers,
     reconcile_immutable_records,
@@ -135,7 +136,9 @@ from .v6_transport import (
 )
 from .v6_workflow_event import (
     COMMENT_EVENTS,
+    EVENT_READ_ATTEMPTS,
     WorkflowOperation,
+    _NoRedirect,
     analyze_mention,
     read_event_payload,
     read_workflow_event,
@@ -5358,6 +5361,56 @@ def run_v6_pilot(
     return outcome
 
 
+class _OrdinaryRetryRequests:
+    """Share the caller's remaining requests across GitHub and the coordinator."""
+
+    def __init__(self, remaining: int, api_url: str) -> None:
+        self.remaining = remaining
+        self.api_url = api_url
+        self.opener = build_opener(_NoRedirect())
+        self.release_reserved = False
+
+    def reserve(self, count: int) -> None:
+        if count > self.remaining:
+            raise ReviewInputError(
+                "Retry request limit exhausted.", diagnostic="v6_retry_request_limit"
+            )
+        self.remaining -= count
+
+    def open(self, request: Request, *, timeout: float) -> Any:
+        self.reserve(1)
+        return self.opener.open(request, timeout=timeout)
+
+    def reserve_exchange(self, route: str) -> None:
+        # Each exchange needs one OIDC GET and one Worker POST. Protect a
+        # single release before acquiring a writer, even if review runs out.
+        if route == "/github/v6/lease/release" and self.release_reserved:
+            self.release_reserved = False
+            return
+        acquiring = route == "/github/v6/lease/acquire"
+        try:
+            self.reserve(4 if acquiring else 2)
+        except ReviewInputError as exc:
+            raise V6CoordinatorError(
+                "Retry request limit exhausted.", diagnostic=exc.diagnostic
+            ) from None
+        if acquiring:
+            self.release_reserved = True
+
+    def app_transport(self, grant: V6LeaseGrant) -> DualCredentialTransport:
+        return UrllibGitHubTransport(
+            token=grant.token, api_url=self.api_url, opener=self.open
+        )
+
+    def bind(self, operation: WorkflowOperation) -> WorkflowOperation:
+        def verify() -> None:
+            # The event reader can repeat its live PR read on transient 5xx.
+            self.reserve(EVENT_READ_ATTEMPTS)
+            operation.verify()
+
+        return replace(operation, verify=verify)
+
+
 def run_v6_pilot_cli(argv: Sequence[str]) -> int:
     """CLI handler for ``review-sensei-github v6-pilot-run``."""
 
@@ -5502,6 +5555,14 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         raise ReviewInputError(
             "--require-published-verdict requires a verified workflow event"
         )
+    downstream = bool(
+        options.workflow_event_path is not None
+        and options.require_published_verdict
+        and os.environ.get("GITHUB_ACTIONS") == "true"
+        and os.environ.get("GITHUB_REPOSITORY") != consumer_approval.REPO
+    )
+    retry_limit = 0
+    retry_requests = None
     if options.workflow_event_path is not None:
         if (
             options.policy_root is None
@@ -5512,6 +5573,17 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
             raise ReviewInputError(
                 "installed workflow requires trusted fresh-analysis configuration"
             )
+        retry_policy = None
+        if downstream and options.event == "pull_request" and run_attempt > 1:
+            retry_policy = _load_trusted_configuration(options.policy_root)
+            # Reserve all attempts for the initial live PR read and the
+            # verification just before returning an approval-only result.
+            retry_limit = retry_policy.api_request_limit - 2 * EVENT_READ_ATTEMPTS
+            if retry_limit <= 0:
+                raise ReviewInputError(
+                    "Recovery request limit exhausted.",
+                    diagnostic="v6_retry_approval_unverified",
+                )
         operation = read_workflow_event(
             options.workflow_event_path,
             event=GitHubEventKind(options.event),
@@ -5529,7 +5601,7 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
             "V6_EXPECTED_PLAN_SHA" in os.environ
             or "V6_EXPECTED_POLICY_COMMIT" in os.environ
         ):
-            trusted = _load_trusted_configuration(options.policy_root)
+            trusted = retry_policy or _load_trusted_configuration(options.policy_root)
             current = bind_routes(
                 trusted,
                 stages=_resolve_trusted_v6_stages(
@@ -5587,12 +5659,6 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
     # The canonical consumer already invokes this installed entry point after
     # reading its trusted policy. Do not ask the coordinator for a lease or
     # contact a provider to verify a result the App has already published.
-    downstream = bool(
-        operation is not None
-        and options.require_published_verdict
-        and os.environ.get("GITHUB_ACTIONS") == "true"
-        and os.environ.get("GITHUB_REPOSITORY") != consumer_approval.REPO
-    )
     if downstream:
         if (
             options.repository != os.environ.get("GITHUB_REPOSITORY")
@@ -5631,6 +5697,7 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
                 options.repository_id,
                 options.pull_request,
                 operation.head_sha,
+                request_limit=retry_limit,
                 retry=(
                     run_id,
                     run_attempt,
@@ -5650,6 +5717,9 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
                     "publication_writes": 0,
                     "original_run": verified["original_run"],
                 }
+                if "rescan_run" in verified:
+                    receipt["rescan_run"] = verified["rescan_run"]
+                    receipt["original_job"] = verified["original_job"]
                 rendered = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
                 if options.outcome is not None:
                     options.outcome.write_text(rendered, encoding="utf-8")
@@ -5661,6 +5731,20 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
                 return 0
             if verified["mode"] != "review":
                 raise consumer_approval.Ineligible("Unknown consumer retry mode.")
+            used = verified["requests_used"]
+            if type(used) is not int or not 0 < used <= retry_limit:
+                raise consumer_approval.Ineligible("Invalid retry request accounting.")
+            # The initial PR read is already reserved. Carry the other
+            # reservation into ordinary review for its first event recheck.
+            retry_requests = _OrdinaryRetryRequests(
+                retry_limit - used + EVENT_READ_ATTEMPTS, options.github_api_url
+            )
+            operation = retry_requests.bind(operation)
+            wf_transport = UrllibGitHubTransport(
+                token=gh_token,
+                api_url=options.github_api_url,
+                opener=retry_requests.open,
+            )
         except consumer_approval.READ_ERRORS as error:
             reason = (
                 str(error)
@@ -5671,7 +5755,10 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
                 reason, diagnostic="v6_retry_approval_unverified"
             ) from None
 
-    coordinator = V6CoordinatorClient(base_url=options.coordinator_url)
+    coordinator = V6CoordinatorClient(
+        base_url=options.coordinator_url,
+        reserve_exchange=retry_requests.reserve_exchange if retry_requests else None,
+    )
     writes_enabled = True
     if options.policy_root is not None:
         try:
@@ -5921,10 +6008,55 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         config,
         coordinator=coordinator,
         workflow_token_transport=wf_transport,
+        app_transport_factory=retry_requests.app_transport if retry_requests else None,
         github_api_url=options.github_api_url,
     )
     payload = outcome.to_dict()
     if downstream and operation is not None:
+        # The runner can attest to its own publication, never another job's
+        # result. It has no remaining caller allowance for discovery reads.
+        if (
+            run_attempt == 1
+            and options.event in consumer_approval.RESCAN_EVENTS
+            and operation.base_sha
+        ):
+            command_scope = dict(
+                consumer_approval.attestation(
+                    options.repository_id,
+                    options.pull_request,
+                    operation.head_sha,
+                    operation.base_sha,
+                    run_id,
+                ),
+                event=options.event,
+            )
+            if (
+                consumer_approval.settled_publication(payload)
+                and isinstance(outcome.recovery_outcome, RecoveryCompleted)
+                and outcome.recovery_outcome.receipt.github_effect_id
+                == payload["github_effect_id"]
+            ):
+                publication_receipt = outcome.recovery_outcome.receipt
+                # Derive the expected trailer from the confirmed receipt,
+                # never from a later live review or command-supplied text.
+                payload["consumer_marker_sha256"] = canonical_sha256_bytes(
+                    effect_tag(
+                        publication_receipt.operation_id,
+                        publication_receipt.payload_sha256,
+                    ).encode()
+                )
+                payload["consumer_command_scope"] = command_scope
+                if (
+                    operation.operation == "review"
+                    and operation.full_rescan
+                    and not operation.review_remaining
+                    and consumer_approval.settled_rescan(payload)
+                ):
+                    payload["consumer_rescan_intent"] = consumer_approval.rescan_intent(
+                        command_scope, payload
+                    )
+            elif consumer_approval.confirmed_nonpublication(payload):
+                payload["consumer_nonpublication_scope"] = command_scope
         if options.event == "pull_request" and run_attempt == 1:
             # Printed by the frozen runner itself, not a workflow step in customer YAML.
             payload["consumer_retry_binding"] = consumer_approval.attestation(
@@ -5934,6 +6066,10 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
                 operation.base_sha,
                 run_id,
             )
+            if outcome.diagnostic in consumer_approval.PROVIDER_FAILURES:
+                # Job-specific retries use the original signed runner. Old jobs
+                # must never be advertised as supporting this recovery mode.
+                payload["consumer_provider_retry_version"] = 1
         elif (
             options.event
             in ("issue_comment", "pull_request_review_comment", "workflow_dispatch")
@@ -5942,24 +6078,12 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
             and outcome.lease_released
             and outcome.approval_review_id
         ):
-            # A command's verdict is already durable. Discovery is read-only and a
-            # failed discovery must not undo or misreport that command's own verdict.
-            try:
-                evidence = consumer_approval.probe(
-                    options.repository,
-                    options.repository_id,
-                    options.pull_request,
-                    operation.head_sha,
-                    approval_id=outcome.approval_review_id,
-                )
-                notice = consumer_approval.describe(evidence)
-            except consumer_approval.READ_ERRORS as error:
-                reason = (
-                    str(error)
-                    if isinstance(error, consumer_approval.Ineligible)
-                    else "GitHub evidence unavailable."
-                )
-                notice = f"Original Actions job unchanged. {reason}"
+            # Only the standalone inspector can recommend a retry. Do not
+            # start another GitHub request or read an archive after settlement.
+            notice = (
+                "Original Actions job unchanged. After both workflows finish, "
+                "use inspect-consumer to check eligibility."
+            )
             if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
                 try:
                     with Path(summary).open("a", encoding="utf-8") as sink:

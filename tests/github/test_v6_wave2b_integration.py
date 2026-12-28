@@ -4588,12 +4588,19 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             "body": f"@reviewsensei override {rs_id} acceptable risk",
             "in_reply_to_id": 17,
         }
+        before_inline = len(self.pr.reviews)
         rc_inline_ovr, out_inline_ovr = self._invoke_cli("pull_request_review_comment")
         self.assertEqual(rc_inline_ovr, 0, out_inline_ovr)
         self.assertEqual(out_inline_ovr["status"], "completed")
         self.assertTrue(out_inline_ovr["lease_released"])
         self.assertEqual(out_inline_ovr["check_conclusion"], "success")
         self.assertIsNotNone(out_inline_ovr["approval_review_id"])
+        # An inline disposition reuses the prior review. Its thread reply
+        # does not create a second marked COMMENTED review for recovery.
+        self.assertEqual(
+            [(r["id"], r["state"]) for r in self.pr.reviews[before_inline:]],
+            [(out_inline_ovr["approval_review_id"], "APPROVED")],
+        )
         self.assertEqual(out_inline_ovr["resolved_thread_ids"], ["THREAD-1"])
         self.assertTrue(self.pr.review_threads[0]["isResolved"])
         self.assertTrue(

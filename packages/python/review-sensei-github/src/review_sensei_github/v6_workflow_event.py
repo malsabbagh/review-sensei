@@ -179,6 +179,7 @@ class WorkflowOperation:
 
 _TRANSIENT_RETRY_SLEEP = time.sleep
 _TRANSIENT_EVENT_HTTP_STATUSES = frozenset({500, 502, 503, 504})
+EVENT_READ_ATTEMPTS = 3
 
 
 def _request_with_transient_retry(
@@ -187,7 +188,7 @@ def _request_with_transient_retry(
     path: str,
     *,
     token: str,
-    max_attempts: int = 3,
+    max_attempts: int = EVENT_READ_ATTEMPTS,
 ) -> tuple[int, Any]:
     """Retry bounded transient 5xx responses without masking 403/429 rate-limit pauses."""
 

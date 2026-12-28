@@ -8,6 +8,8 @@ Decision owner: ReviewSensei maintainers
 
 Related issue: Maintainer request following [PR #747](https://github.com/malsabbagh/review-sensei/pull/747)
 
+[PR #909](https://github.com/malsabbagh/review-sensei/pull/909) extends recovery to downstream callers.
+
 ## Context
 
 When a disposition clears the last finding, the App can approve a commit
@@ -94,8 +96,107 @@ expected jobs; ReviewSensei's unique successful native App check; and the
 latest non-dismissed native App approval on that exact open PR, head and
 base. The approval must postdate the original isolated failure. The frozen CLI
 records its repository, PR, head, base, run and attempt in its serialized final
-outcome. Only a released lease and receipted publication with the specific
-unverified-verdict diagnostic qualifies; no passing check is manufactured.
+outcome. For a deferred verdict, require a released lease and receipted
+publication with the specific unverified-verdict diagnostic.
+
+### Downstream provider failures
+
+Ignore a skipped caller only after proving its sole first-attempt job ran
+zero steps on the exact PR and revisions. Repeat this check on retry.
+Treat an enrolled direct, partial or unverified provider failure as
+unresolved until a later full rescan publishes a complete verdict. Preserve the original
+failure and usage records. A settled full rescan records its own signed
+scope, full-rescan flag, check ID and approval ID in its terminal outcome.
+There is no verified remaining caller request allowance after publication.
+The command performs zero recovery reads and gives no retry instruction.
+Only after both workflows finish can the inspector and retry bind the
+intent to a unique original run and independently confirm its job by ID.
+Conflicting records, an ordinary command scope alone or missing job
+identity cannot establish eligibility.
+
+The read-only inspector and attempt two independently require a unique
+successful signed rescan on the trusted base, a newer settled generation
+and lease epoch for the same slot, a matching publication receipt, and
+the current designated App approval and successful original check. Bind
+the repository, PR, head, base, run and job IDs. Read the original failure
+and up to four signed command jobs whose review steps could have produced
+that approval. Read GitHub's first-attempt archives one at a time in
+memory, opening only the review step identified by the job inventory.
+Limit the archive and expanded step to 16 MiB each and the terminal
+record to 16 KiB. Reject missing evidence before any
+new lease, provider call or publication. Older provider failures stay
+ineligible even after a channel update. This adds no automatic restart
+or new permission.
+
+An explicitly chosen human retry authenticates its own run and first
+attempt before classification. Only approval recovery requires a unique
+PR run. Read each candidate's first attempt independently of later reruns.
+A queued command can predate a failure. Order a provider rescan and its
+approval after the original failed review step, even if the original job
+was still uploading diagnostics. Bind only after confirming the completed
+job and its isolated failure. Require a positive live check ID throughout.
+If a change request shares the approval timestamp, require its exact
+publication receipt on that check with a strictly earlier generation
+and lease epoch. A tied dismissal cannot be disambiguated this way.
+An earlier approving command also requires its own live comment and
+distinct approval within its review step. Verify the publication order,
+then reread every relied-on review by ID under the shared review deadline.
+After the selected approval lookup, finish the live workflow, PR and App
+check reads before rechecking the relied-on reviews. Include earlier approvals
+and tied change requests on previous pages. Recheck the selected approval
+by ID regardless of page. Use the last page allowance to check the first
+position beyond the verified history for a new submission. This brackets
+the closing checks without another search or a longer deadline.
+Compare both filtered command listings against their initial identities,
+attempts and intervals at each closing check after the archive downloads.
+Require the authenticated retry attempt in the closing inventory and
+recheck its triggering actor by ID, login and type.
+Recheck the workflow inventory, PR, App check and end of the review
+history after reading the command receipts' review IDs and again after
+the selected approval lookup. Finish the independent original job lookup
+within workflow discovery before reading command archives. Share one
+request counter across all searches, final checks and log downloads,
+including redirects and the whole-job fallback. Cap the inspector at 512.
+On retry, reserve both event reads including transient attempts within
+the trusted request limit before allocating the verifier's share. On
+an ordinary human retry, carry forward the remaining allowance for
+event checks, both GitHub transports and coordinator exchanges. Count
+the OIDC request and Worker request before dispatch and reserve a release
+when acquiring a writer lease. Local inspection requires the same
+bounded transport and stops without an environment credential. The log downloader
+uses a single API request and one credential-free storage request.
+Reject further redirects and failed responses without retrying. Installed
+metadata reads allow a single request with no redirect. Limit each
+metadata response to 16 MiB in the downloader and the receiving pipe.
+Require successful exit before JSON decoding. Compare the complete
+publication marker by digest during review rechecks without storing bodies.
+Compare the live marker with the digest that the signed command derives
+from its delivery receipt. A missing digest or an incorrect marker cannot
+establish a rescan publication, even on the first read.
+Any exhausted allowance stops recovery. Stop if multiple
+native approvals share the latest timestamp. The signed command attests
+only to its own intent. It cannot supply the original job ID as proof.
+Only attempt one can prove publication. Check each later attempt against
+the same approval time and reject a competing or unverifiable writer.
+Exclude a verified empty attempt or a skipped zero-step caller. For an
+overlapping attempt with a reusable job, verify the signed workflow and
+its complete job layout before excluding skipped or nonoverlapping steps.
+Require one matching receipt and a complete listing
+of at most 100 runs created by the approval time on the exact base and
+default branch. Recheck the first attempt's branch independently. A
+settled command from the signed runner can identify another PR even if
+it had no failed job to recover. This scope can only exclude unrelated
+publications. Recovery still requires the original run and job binding
+and the current App approval. Only a different PR may identify its own
+base through its command scope. If both records are present they must agree.
+The signed runner separately identifies policy skips and read-only
+analysis without publication. These can only exclude a candidate. A
+whole-job log cannot prove which step emitted a successful receipt.
+Offline qualification follows one failed provider call and
+one full rescan through the same coordinator and App check, then verifies
+the retry without a new lease or model call.
+
+### Historical deferred verdicts
 
 For a pre-marker job, a single explicitly supported immutable runner version
 can be recognized from its original signed tag, exact steps and final

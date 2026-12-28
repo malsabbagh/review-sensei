@@ -106,7 +106,9 @@ def _commit_files(repo: Path, files: dict[str, str], message: str) -> str:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8", newline="\n")
     _git(repo, "add", *files.keys())
-    _git(repo, "commit", "-m", message)
+    # Keep setup's background maintenance.lock out of the object snapshots.
+    # The verifier still runs with the repository's ordinary Git settings.
+    _git(repo, "-c", "maintenance.auto=false", "commit", "-m", message)
     return _git(repo, "rev-parse", "HEAD")
 
 
