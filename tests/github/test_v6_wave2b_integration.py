@@ -58,6 +58,7 @@ from review_sensei_github.v6_pilot_runner import (
 from review_sensei_github.v6_post_delivery import (
     V6ApprovalWriter,
     _approval_payload,
+    _ReviewEvidence,
     run_v6_post_delivery,
 )
 from review_sensei_github.v6_recovery_engine import (
@@ -1485,6 +1486,44 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertEqual(self.pr.reviews[-1]["commit_id"], head)
         self.assertEqual(self.pr.reviews[: len(previous)], previous)
         self.assertFalse(self.pr.review_threads[0]["isResolved"])
+
+    def test_historical_rescan_proofs_are_loaded_only_for_the_requested_head(
+        self,
+    ) -> None:
+        self._approved_rescan_over_partial()
+        original, rescan, _ = self.pr.reviews
+        unrelated = [
+            {**row, "id": row["id"] + 100_000, "commit_id": "e" * 40}
+            for row in self.pr.reviews
+        ]
+        reviews = [*self.pr.reviews, *unrelated]
+
+        def snapshot() -> _ReviewEvidence:
+            return _ReviewEvidence(
+                repository=f"{OWNER}/{REPO}",
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha="d" * 40,
+                app_id=APP_ID,
+                app_slug="reviewsensei[bot]",
+                configured_bot_id=original["user"]["id"],
+                fetch_comments=lambda: self.pr.comments,
+                fetch_reviews=lambda: reviews,
+            )
+
+        evidence = snapshot()
+        (instance,) = evidence.review_targets(original["id"]).instances
+        with patch.object(
+            evidence, "_proof_for_review", wraps=evidence._proof_for_review
+        ) as proof:
+            for _ in range(2):
+                self.assertTrue(evidence.superseded_partial(original["id"], instance))
+        ids = [call.args[0] for call in proof.call_args_list]
+        self.assertEqual(ids.count(rescan["id"]), 1)
+        self.assertFalse(set(ids).intersection(row["id"] for row in unrelated))
+        # Attribution and ID uniqueness still cover the entire snapshot.
+        reviews.append(dict(unrelated[0]))
+        self.assertFalse(snapshot().superseded_partial(original["id"], instance))
 
     def test_same_head_rescan_on_another_base_cannot_retire_the_original(self) -> None:
         other_base = "c" * 40

@@ -2114,6 +2114,9 @@ class _ReviewEvidence:
     by_review_proof: dict[int, _ReceiptedReviewProof] = field(
         default_factory=dict, init=False
     )
+    by_rescan: dict[str, tuple[frozenset[int], str] | None] = field(
+        default_factory=dict, init=False
+    )
 
     @cached_property
     def comments(self) -> Sequence[Mapping[str, Any]]:
@@ -2271,8 +2274,8 @@ class _ReviewEvidence:
         )
 
     @cached_property
-    def _approved_rescans(self) -> dict[str, tuple[frozenset[int], str]]:
-        """Index clean rescans paired with the App approval they actually produced."""
+    def _historical_reviews(self) -> dict[str, list[tuple[datetime, int]]]:
+        """Check attribution and ordering across the full native snapshot."""
         groups: dict[str, list[tuple[datetime, int]]] = {}
         ambiguous: set[str] = set()
         ids_in_snapshot = [review.get("id") for review in self.reviews or ()]
@@ -2300,93 +2303,94 @@ class _ReviewEvidence:
                 ambiguous.add(head)
                 continue
             groups.setdefault(head, []).append((when, rid))
-        admitted: dict[str, tuple[frozenset[int], str]] = {}
+        return {
+            head: rows
+            for head, rows in groups.items()
+            if head not in ambiguous and len(rows) >= 3
+        }
+
+    def _verified_rescan(self, head: str) -> tuple[frozenset[int], str] | None:
+        """Verify the publication and approval only for a requested origin."""
+        rows = self._historical_reviews.get(head)
+        if rows is None:
+            return None
         scope = f"v6:{self.repository_id}:{self.pull_request}"
         path = f"/repos/{self.repository}/pulls/{self.pull_request}/reviews"
-        for head, rows in groups.items():
-            if head in ambiguous or len(rows) < 3:
-                continue
-            # A pending review can be created before another review but
-            # submitted after it. IDs identify receipts, never chronology.
-            rows.sort(key=lambda row: row[0])
-            (published_at, last), (approved_at, approval) = rows[-2:]
-            if rows[-3][0] >= published_at:
-                continue
-            # For a tied pair only the two distinct native roles select the
-            # candidates. The approval intent must prove their causal order.
-            tied = published_at == approved_at
-            if tied and self.owned_reviews[last].get("state") == "APPROVED":
-                last, approval = approval, last
-            native = self.owned_reviews[approval]
-            reviewed = self.owned_reviews[last]
-            if (
-                native.get("state") != "APPROVED"
-                or reviewed.get("state") != "COMMENTED"
-            ):
-                continue
-            scan = self._proof_for_review(last)
-            owner = _RESCAN_OWNER_OPERATION_RE.fullmatch(scan.operation_id or "")
-            if (
-                owner is None
-                or owner[1] != scope
-                or not scan.classified
-                or not scan.full_review
-                or scan.review_status != "complete"
-                or scan.targets.instances
-                or scan.carried_instances
-                or not scan.base
-                or not re.fullmatch("[a-f0-9]{40}", scan.base)
-                or scan.intent is None
-                or scan.receipt is None
-                or not scan.intent.generation
-                or scan.native_anchors
-                or scan.intent.target_digest
-                != canonical_sha256(
-                    {
-                        "commit_id": head,
-                        "event": "COMMENT",
-                        "body": reviewed.get("body"),
-                        "comments": [],
-                    }
-                )
-            ):
-                continue
-            owners = [
-                record
-                for record in self.ledger
-                if isinstance(record, OwnerMarkerRecord)
-                and record.operation_id == scan.operation_id
-                and record.generation == scan.intent.generation
-            ]
-            if (
-                len(owners) != 1
-                or owners[0].pr_head_sha != head
-                or owners[0].lease_epoch != scan.intent.writer_epoch
-            ):
-                continue
-            operation = f"{scope}:{head}:approval"
-            digest, payload = _approval_payload(head, operation)
-            effect = _completed_effect(
-                self.ledger, operation, head, digest, "pr_approval_publish", path
+        # A pending review can be created before another review but
+        # submitted after it. IDs identify receipts, never chronology.
+        rows.sort(key=lambda row: row[0])
+        (published_at, last), (approved_at, approval) = rows[-2:]
+        if rows[-3][0] >= published_at:
+            return None
+        # For a tied pair only the two distinct native roles select the
+        # candidates. The approval intent must prove their causal order.
+        tied = published_at == approved_at
+        if tied and self.owned_reviews[last].get("state") == "APPROVED":
+            last, approval = approval, last
+        native = self.owned_reviews[approval]
+        reviewed = self.owned_reviews[last]
+        if native.get("state") != "APPROVED" or reviewed.get("state") != "COMMENTED":
+            return None
+        scan = self._proof_for_review(last)
+        owner = _RESCAN_OWNER_OPERATION_RE.fullmatch(scan.operation_id or "")
+        if (
+            owner is None
+            or owner[1] != scope
+            or not scan.classified
+            or not scan.full_review
+            or scan.review_status != "complete"
+            or scan.targets.instances
+            or scan.carried_instances
+            or not scan.base
+            or not re.fullmatch("[a-f0-9]{40}", scan.base)
+            or scan.intent is None
+            or scan.receipt is None
+            or not scan.intent.generation
+            or scan.native_anchors
+            or scan.intent.target_digest
+            != canonical_sha256(
+                {
+                    "commit_id": head,
+                    "event": "COMMENT",
+                    "body": reviewed.get("body"),
+                    "comments": [],
+                }
             )
-            if effect is None:
-                continue
-            intent = effect[1]
-            linked = _approval_intent_id(operation, intent.writer_epoch, scan.receipt)
-            legacy = _approval_intent_id(operation, intent.writer_epoch, None)
-            if (
-                (
-                    intent.record_id == linked
-                    or (not tied and intent.record_id == legacy)
-                )
-                and effect[0] == approval
-                and effect[1].generation == scan.intent.generation
-                and effect[1].writer_epoch == scan.intent.writer_epoch
-                and native.get("body") == payload["body"]
-                and _approval_effect_matches(native, effect[1])
-            ):
-                admitted[head] = frozenset(rid for _, rid in rows[:-2]), scan.base
-        return admitted
+        ):
+            return None
+        owners = [
+            record
+            for record in self.ledger
+            if isinstance(record, OwnerMarkerRecord)
+            and record.operation_id == scan.operation_id
+            and record.generation == scan.intent.generation
+        ]
+        if (
+            len(owners) != 1
+            or owners[0].pr_head_sha != head
+            or owners[0].lease_epoch != scan.intent.writer_epoch
+        ):
+            return None
+        operation = f"{scope}:{head}:approval"
+        digest, payload = _approval_payload(head, operation)
+        effect = _completed_effect(
+            self.ledger, operation, head, digest, "pr_approval_publish", path
+        )
+        if effect is None:
+            return None
+        intent = effect[1]
+        linked = _approval_intent_id(operation, intent.writer_epoch, scan.receipt)
+        legacy = _approval_intent_id(operation, intent.writer_epoch, None)
+        if (
+            (intent.record_id == linked or (not tied and intent.record_id == legacy))
+            and effect[0] == approval
+            and effect[1].generation == scan.intent.generation
+            and effect[1].writer_epoch == scan.intent.writer_epoch
+            and native.get("body") == payload["body"]
+            and _approval_effect_matches(native, effect[1])
+        ):
+            return frozenset(rid for _, rid in rows[:-2]), scan.base
+        return None
 
     def superseded_partial(self, review_id: int, instance: str) -> bool:
         """Never transfer a waiver or an approval to the successor commit."""
@@ -2399,7 +2403,10 @@ class _ReviewEvidence:
             or original.intent is None
         ):
             return False
-        pair = self._approved_rescans.get(original.intent.pr_head_sha)
+        head = original.intent.pr_head_sha
+        if head not in self.by_rescan:
+            self.by_rescan[head] = self._verified_rescan(head)
+        pair = self.by_rescan[head]
         return (
             pair is not None
             and review_id in pair[0]
