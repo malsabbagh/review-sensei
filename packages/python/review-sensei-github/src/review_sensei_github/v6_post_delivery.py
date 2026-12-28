@@ -1974,10 +1974,12 @@ def _receipted_review_proof(
     plans = [
         r
         for r in records
-        if isinstance(r, BatchPlanRecord) and r.operation_id == receipt.operation_id
+        if isinstance(r, (BatchPlanRecord, BatchPlanManifestRecord))
+        and r.operation_id == receipt.operation_id
     ]
     envelope = record.findings_payload[0]
     env_inventory = envelope.get("inventory_sha256")
+    exception_binding = envelope.get("exception_binding")
     inventory_tags = {
         tag.split(":", 2)[2]
         for tag in record.required_evidence_digests
@@ -1989,14 +1991,24 @@ def _receipted_review_proof(
         if tag.startswith(("v6:merge_base_sha:", "v6:merge_base:"))
     }
 
-    def _plan_matches_result(plan: BatchPlanRecord) -> bool:
+    def _plan_matches_result(plan: BatchPlanRecord | BatchPlanManifestRecord) -> bool:
         if plan.pr_head_sha != head:
             return False
         if isinstance(env_inventory, str) and plan.inventory_sha256 != env_inventory:
             return False
         if inventory_tags and inventory_tags != {plan.inventory_sha256}:
             return False
-        return not (merge_bases and merge_bases != {plan.merge_base_sha})
+        if merge_bases and merge_bases != {plan.merge_base_sha}:
+            return False
+        if isinstance(exception_binding, Mapping):
+            plan_sha = (
+                plan.plan_sha256
+                if isinstance(plan, BatchPlanManifestRecord)
+                else canonical_sha256(record_to_dict(plan))
+            )
+            if exception_binding.get("plan_sha256") != plan_sha:
+                return False
+        return True
 
     def _binding_value(name: str, alias: str, size: int) -> str | None:
         values = {
@@ -2004,18 +2016,32 @@ def _receipted_review_proof(
             for tag in record.required_evidence_digests
             if tag.startswith((f"v6:{name}:", f"v6:{alias}:"))
         }
-        # Never backfill missing policy/config tags from a BatchPlanRecord.
+        # Never backfill missing tags from a plan, and never trust unreceipted
+        # tags alone without a matching verified plan or manifest (plus any
+        # receipt-bound exception_binding on the findings payload).
         if len(values) != 1:
             return None
         value = next(iter(values))
         if re.fullmatch(rf"[0-9a-f]{{{size}}}", value) is None:
+            return None
+        if not plans:
             return None
         if any(
             not _plan_matches_result(plan) or getattr(plan, name) != value
             for plan in plans
         ):
             return None
-        return value
+        return (
+            None
+            if (
+                isinstance(exception_binding, Mapping)
+                and (
+                    exception_binding.get("head_sha") != head
+                    or exception_binding.get(name) != value
+                )
+            )
+            else value
+        )
 
     bases = {
         digest.split(":", 2)[2]

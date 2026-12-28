@@ -74,6 +74,7 @@ from review_sensei_github.v6_recovery_engine import (
 from review_sensei_github.v6_recovery_ledger import (
     BatchDispatchRecord,
     BatchOutputRecord,
+    BatchPlanManifestRecord,
     BatchPlanRecord,
     CompletionReceiptRecord,
     MaintainerStateRecord,
@@ -85,7 +86,9 @@ from review_sensei_github.v6_recovery_ledger import (
     WriteIntentRecord,
     canonical_sha256,
     extract_v6_record_markers,
+    format_v6_record_comment,
     format_v6_record_marker,
+    parse_v6_record_marker,
     record_to_dict,
 )
 from review_sensei_github.v6_transport import (
@@ -1404,6 +1407,26 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             policy_digest=policy_digest,
             configuration_digest=configuration_digest,
         )
+        policy, configuration = self._trusted_digests()
+        base_sha = self.pull["base"]["sha"]
+        self.pr.add_comment(
+            format_v6_record_marker(
+                BatchPlanRecord(
+                    record_id="plan:op-initial-review",
+                    operation_id="op-initial-review",
+                    base_sha=base_sha,
+                    merge_base_sha=base_sha,
+                    pr_head_sha=HEAD_A,
+                    inventory_sha256="c" * 64,
+                    policy_digest=policy_digest or policy,
+                    configuration_digest=configuration_digest or configuration,
+                    max_provider_calls=2,
+                    batches=(),
+                    non_text_changes=(),
+                )
+            ),
+            is_app=True,
+        )
 
     def _approved_rescan_over_partial(
         self, *, rescan_base: str | None = None, blocking: bool = True
@@ -1646,6 +1669,101 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                 assert_open()
         # Confirm the unmutated baseline still passes.
         self.assertEqual(self._successor_history(head).prior_findings, ())
+
+        # Removing the origin's BatchPlanRecord must withhold supersession even
+        # when required_evidence_digests tags still match the rescan.
+        origin_plan_entry = next(
+            entry
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, BatchPlanRecord)
+            and record.operation_id == origin_rec.operation_id
+        )
+        without_plan = [row for row in self.pr.comments if row is not origin_plan_entry]
+        with patch.object(self.pr, "comments", without_plan):
+            assert_open()
+            history = self._successor_history(head)
+            rc, out = self._review_successor(head, replace(history, prior_findings=()))
+            self.assertNotEqual(rc, 0)
+            self.assertIn(
+                "approval_blocking_thread_open", out["post_delivery_diagnostics"]
+            )
+            self.assertNotIn("approval_review_id", out)
+
+        # A matching BatchPlanManifestRecord is accepted as plan evidence.
+        _, current_config = self._trusted_digests()
+        origin_manifest = BatchPlanManifestRecord(
+            record_id=f"plan-manifest:{origin_rec.operation_id}",
+            operation_id=origin_rec.operation_id,
+            base_sha=base_sha,
+            merge_base_sha=base_sha,
+            pr_head_sha=HEAD_A,
+            inventory_sha256="c" * 64,
+            policy_digest=policy,
+            configuration_digest=current_config,
+            max_provider_calls=2,
+            plan_sha256="f" * 64,
+            total_parts=1,
+            part_record_ids=("plan-part:0",),
+            part_sha256s=("e" * 64,),
+            batch_count=0,
+        )
+        with patch.object(
+            self.pr,
+            "comments",
+            [
+                *without_plan,
+                {
+                    "id": 999996,
+                    "user": dict(original["user"]),
+                    "performed_via_github_app": {"id": APP_ID},
+                    "body": format_v6_record_marker(origin_manifest),
+                },
+            ],
+        ):
+            self.assertEqual(self._successor_history(head).prior_findings, ())
+
+        # Editing a mismatched policy/config tag to match the rescan without
+        # rewriting the original receipt or plan must stay blocked.
+        mismatched_plan = BatchPlanRecord(
+            record_id="plan:op-initial-review",
+            operation_id=origin_rec.operation_id,
+            base_sha=base_sha,
+            merge_base_sha=base_sha,
+            pr_head_sha=HEAD_A,
+            inventory_sha256="c" * 64,
+            policy_digest=other_policy,
+            configuration_digest=current_config,
+            max_provider_calls=2,
+            batches=(),
+            non_text_changes=(),
+        )
+        (origin_receipt_before,) = [
+            record
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.github_effect_id == original["id"]
+        ]
+        with patch.dict(
+            origin_plan_entry, body=format_v6_record_marker(mismatched_plan)
+        ):
+            assert_open()
+            history = self._successor_history(head)
+            rc, out = self._review_successor(head, replace(history, prior_findings=()))
+            self.assertNotEqual(rc, 0)
+            self.assertIn(
+                "approval_blocking_thread_open", out["post_delivery_diagnostics"]
+            )
+            self.assertNotIn("approval_review_id", out)
+            (origin_receipt_after,) = [
+                record
+                for entry in self.pr.comments
+                for record in extract_v6_record_markers(entry["body"])
+                if isinstance(record, CompletionReceiptRecord)
+                and record.github_effect_id == original["id"]
+            ]
+            self.assertEqual(origin_receipt_after, origin_receipt_before)
 
         # Missing configuration_digest must never be backfilled from a
         # same-operation BatchPlanRecord (whether on another head or the same head).
@@ -2302,6 +2420,33 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             operation_id + ("x" * exact_pad_len), 1, rescan_receipt, fitting
         )
         self.assertEqual(len(exact_id.encode("utf-8")), _MAX_APPROVAL_INTENT_ID_BYTES)
+        rescan_sha = canonical_sha256(record_to_dict(rescan_receipt))
+        fitting_intent = WriteIntentRecord(
+            record_id=exact_id,
+            operation_id=operation_id,
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            effect_kind="pr_approval_publish",
+            payload_sha256="b" * 64,
+            target_digest="c" * 64,
+            generation=1,
+            target_location=f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
+        )
+        comment_body = format_v6_record_comment(fitting_intent)
+        marker_line = next(
+            line
+            for line in comment_body.splitlines()
+            if line.startswith("<!-- reviewsensei:v6:")
+        )
+        self.assertEqual(parse_v6_record_marker(marker_line), fitting_intent)
+        (recovered_intent,) = extract_v6_record_markers(comment_body)
+        self.assertIsInstance(recovered_intent, WriteIntentRecord)
+        self.assertEqual(recovered_intent, fitting_intent)
+        self.assertIn(f":rescan:{rescan_sha}:supersedes:", recovered_intent.record_id)
+        recovered_roots = recovered_intent.record_id.split(":supersedes:", 1)[1].split(
+            ","
+        )
+        self.assertEqual(recovered_roots, fitting)
         with self.assertRaisesRegex(
             ValueError, "approval_supersession_capacity_exceeded"
         ):
