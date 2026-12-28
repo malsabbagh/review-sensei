@@ -14,6 +14,7 @@ from review_sensei_github.v6_credential_matrix import (
     RepositoryVisibility,
 )
 from review_sensei_github.v6_finding_history import (
+    MAX_PRIOR_VERIFICATION_DIFF_BYTES,
     PriorFinding,
     exact_fixed_prior_threads,
     exact_prior_thread_key,
@@ -496,6 +497,70 @@ class PriorThreadTests(unittest.TestCase):
         self.assertEqual(history.incremental_renames, {PATH: renamed})
         self.assertEqual(history.incremental_diff_covered_paths, (PATH, renamed))
         self.assertEqual(history.incremental_diff_text, renamed_diff)
+        transport.request.assert_called_once()
+
+    def test_prior_evidence_shares_the_utf8_cap_across_carried_findings(self):
+        first, second, third = "docs/first.md", "docs/second.md", "docs/third.md"
+
+        def file_diff(path, rows):
+            return (
+                f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+                f"@@ -1 +1,{rows + 1} @@\n Existing text.\n"
+                + ("+" + "é" * 40 + "\n")
+                * rows
+            )
+
+        contents = {
+            "docs/preface.md": file_diff("docs/preface.md", 400),
+            first: file_diff(first, 200),
+            second: file_diff(second, 200),
+            third: file_diff(third, 1),
+        }
+        cap = MAX_PRIOR_VERIFICATION_DIFF_BYTES
+        competing = contents[first] + contents[second]
+        self.assertLessEqual(len(contents[first].encode("utf-8")), cap)
+        self.assertLessEqual(len(contents[second].encode("utf-8")), cap)
+        self.assertLessEqual(len(competing), cap)
+        self.assertGreater(len(competing.encode("utf-8")), cap)
+        priors = tuple(
+            _as_prior(
+                ReviewComment(path=path, line=1, body="Update the example."),
+                f"THREAD-{index}",
+            )
+            for index, path in enumerate((first, second, third))
+        )
+        transport = mock.Mock(spec=["request"])
+        transport.request.return_value = (
+            200,
+            {},
+            {
+                "status": "ahead",
+                "merge_base_commit": {"sha": OLD},
+                "files": [
+                    {"filename": path, "status": "modified", "patch": diff}
+                    for path, diff in contents.items()
+                ],
+            },
+        )
+        with mock.patch(
+            "review_sensei_github.v6_published_findings.published_prior_findings",
+            return_value=(OLD, priors),
+        ):
+            history = load_prior_finding_history(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                current_head_sha=HEAD_A,
+                workflow_token_transport=transport,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            )
+
+        self.assertEqual(history.incremental_changed_paths, tuple(contents))
+        self.assertEqual(history.incremental_diff_covered_paths, (first, third))
+        self.assertEqual(
+            history.incremental_diff_text, contents[first] + contents[third]
+        )
+        self.assertLessEqual(len(history.incremental_diff_text.encode("utf-8")), cap)
         transport.request.assert_called_once()
 
     def test_duplicate_lifecycle_is_not_thread_identity_and_decision_stays_incomplete(
