@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -89,6 +90,7 @@ from .v6_maintainer_commands import (
 )
 from .v6_native_check import NativeCheck
 from .v6_recovery_engine import (
+    _RESCAN_OWNER_OPERATION_RE,
     RecoveryCompleted,
     RecoveryHold,
     RecoveryOutcome,
@@ -1846,6 +1848,26 @@ def _complete_visible_review_details(
     )
 
 
+_REVIEW_SUBMITTED_AT_RE = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z"
+)
+
+
+def _review_submitted_at(review: Mapping[str, Any] | None) -> datetime | None:
+    if review is None:
+        return None
+    submitted = review.get("submitted_at")
+    if (
+        not isinstance(submitted, str)
+        or _REVIEW_SUBMITTED_AT_RE.fullmatch(submitted) is None
+    ):
+        return None
+    try:
+        return datetime.fromisoformat(submitted[:-1] + "+00:00")
+    except ValueError:
+        return None
+
+
 @dataclass(frozen=True)
 class _ReceiptedReviewProof:
     inline_findings: dict[_InlineAnchor, ReviewComment | None]
@@ -1855,6 +1877,22 @@ class _ReceiptedReviewProof:
     review_status: str | None = None
     carried_instances: frozenset[str] = frozenset()
     operation_id: str | None = None
+    intent: WriteIntentRecord | None = None
+    receipt: CompletionReceiptRecord | None = None
+    base: str | None = None
+    policy_digest: str | None = None
+    configuration_digest: str | None = None
+    full_review: bool = False
+
+    @property
+    def binding(self) -> tuple[str, str, str] | None:
+        if (
+            self.base is None
+            or self.policy_digest is None
+            or self.configuration_digest is None
+        ):
+            return None
+        return (self.base, self.policy_digest, self.configuration_digest)
 
 
 def _receipted_review_proof(
@@ -1953,14 +1991,102 @@ def _receipted_review_proof(
     if len(scopes) > 1:
         return empty
     publication_scope = next(iter(scopes), None)
-    if publication_scope is not None:
-        bases = {
-            digest.split(":", 2)[2]
-            for digest in record.required_evidence_digests
-            if digest.startswith(("v6:base_sha:", "v6:base:"))
+    plans = [
+        r
+        for r in records
+        if isinstance(r, (BatchPlanRecord, BatchPlanManifestRecord))
+        and r.operation_id == receipt.operation_id
+    ]
+    envelope = record.findings_payload[0]
+    env_inventory = envelope.get("inventory_sha256")
+    review_binding = envelope.get("review_binding")
+    exception_binding = envelope.get("exception_binding")
+    inventory_tags = {
+        tag.split(":", 2)[2]
+        for tag in record.required_evidence_digests
+        if tag.startswith(("v6:inventory_sha256:", "v6:inventory:"))
+    }
+    merge_bases = {
+        tag.split(":", 2)[2]
+        for tag in record.required_evidence_digests
+        if tag.startswith(("v6:merge_base_sha:", "v6:merge_base:"))
+    }
+
+    def _plan_matches_result(plan: BatchPlanRecord | BatchPlanManifestRecord) -> bool:
+        if plan.pr_head_sha != head:
+            return False
+        if isinstance(env_inventory, str) and plan.inventory_sha256 != env_inventory:
+            return False
+        if inventory_tags and inventory_tags != {plan.inventory_sha256}:
+            return False
+        if merge_bases and merge_bases != {plan.merge_base_sha}:
+            return False
+        if isinstance(exception_binding, Mapping):
+            plan_sha = (
+                plan.plan_sha256
+                if isinstance(plan, BatchPlanManifestRecord)
+                else canonical_sha256(record_to_dict(plan))
+            )
+            if exception_binding.get("plan_sha256") != plan_sha:
+                return False
+        return True
+
+    def _binding_value(name: str, alias: str, size: int) -> str | None:
+        # Only accept policy/config/base values committed inside the receipted
+        # findings_payload (review_binding or exception_binding). Unreceipted
+        # required_evidence_digests tags and replaceable plan comments cannot
+        # establish historical binding on their own.
+        receipted_values: set[str] = set()
+        if isinstance(review_binding, Mapping):
+            rb_val = review_binding.get(name)
+            if not isinstance(rb_val, str):
+                return None
+            receipted_values.add(rb_val)
+            rb_inv = review_binding.get("inventory_sha256")
+            if isinstance(rb_inv, str) and isinstance(env_inventory, str):
+                if rb_inv != env_inventory:
+                    return None
+            rb_mb = review_binding.get("merge_base_sha")
+            if isinstance(rb_mb, str) and merge_bases and merge_bases != {rb_mb}:
+                return None
+        if isinstance(exception_binding, Mapping):
+            eb_val = exception_binding.get(name)
+            if exception_binding.get("head_sha") != head or not isinstance(eb_val, str):
+                return None
+            receipted_values.add(eb_val)
+        if len(receipted_values) != 1:
+            return None
+        value = next(iter(receipted_values))
+        if re.fullmatch(rf"[0-9a-f]{{{size}}}", value) is None:
+            return None
+        # Tags and any plans that are present must agree with the receipted value.
+        values = {
+            tag.split(":", 2)[2]
+            for tag in record.required_evidence_digests
+            if tag.startswith((f"v6:{name}:", f"v6:{alias}:"))
         }
-        if publication_scope[:3] != (repository_id, pull_request, head) or (
-            bases and bases != {publication_scope[3]}
+        if values != {value}:
+            return None
+        if any(
+            not _plan_matches_result(plan) or getattr(plan, name) != value
+            for plan in plans
+        ):
+            return None
+        return value
+
+    bases = {
+        digest.split(":", 2)[2]
+        for digest in record.required_evidence_digests
+        if digest.startswith(("v6:base_sha:", "v6:base:"))
+    }
+    base = _binding_value("base_sha", "base", 40)
+    policy_digest = _binding_value("policy_digest", "policy", 64)
+    configuration_digest = _binding_value("configuration_digest", "config", 64)
+    if publication_scope is not None:
+        if (
+            publication_scope[:3] != (repository_id, pull_request, head)
+            or (bases and bases != {publication_scope[3]})
+            or (base is not None and publication_scope[3] != base)
         ):
             return empty
     # This earlier review can supply a thread's disposition even when a newer
@@ -2029,6 +2155,13 @@ def _receipted_review_proof(
         review_status=result.review_status,
         carried_instances=carried_instances,
         operation_id=receipt.operation_id,
+        intent=completed[1],
+        receipt=receipt,
+        base=base,
+        policy_digest=policy_digest,
+        configuration_digest=configuration_digest,
+        full_review="prior_head_sha" in record.findings_payload[0]
+        and record.findings_payload[0]["prior_head_sha"] is None,
     )
 
 
@@ -2103,6 +2236,9 @@ class _ReviewEvidence:
     by_review_proof: dict[int, _ReceiptedReviewProof] = field(
         default_factory=dict, init=False
     )
+    by_rescan: dict[
+        str, tuple[frozenset[int], tuple[str, str, str], frozenset[str]] | None
+    ] = field(default_factory=dict, init=False)
 
     @cached_property
     def comments(self) -> Sequence[Mapping[str, Any]]:
@@ -2259,6 +2395,397 @@ class _ReviewEvidence:
             and instance not in latest_proof.carried_instances
         )
 
+    @cached_property
+    def _historical_reviews(self) -> dict[str, list[tuple[datetime, int]]]:
+        """Check attribution and ordering across the full native snapshot."""
+        groups: dict[str, list[tuple[datetime, int]]] = {}
+        ambiguous: set[str] = set()
+        ids_in_snapshot = [review.get("id") for review in self.reviews or ()]
+        if any(type(rid) is not int or rid <= 0 for rid in ids_in_snapshot) or len(
+            set(ids_in_snapshot)
+        ) != len(ids_in_snapshot):
+            return {}
+        for rid, review in self.owned_reviews.items():
+            head = review.get("commit_id")
+            # An unattributed verdict could supersede any historical pair.
+            if not isinstance(head, str) or not re.fullmatch("[a-f0-9]{40}", head):
+                return {}
+            if head == self.head_sha:
+                continue
+            when = _review_submitted_at(review)
+            if when is None:
+                ambiguous.add(head)
+                continue
+            groups.setdefault(head, []).append((when, rid))
+        return {
+            head: rows
+            for head, rows in groups.items()
+            if head not in ambiguous and len(rows) >= 3
+        }
+
+    def _verified_rescan(
+        self, head: str
+    ) -> tuple[frozenset[int], tuple[str, str, str], frozenset[str]] | None:
+        """Verify the publication, policy binding and superseded roots for one origin."""
+        rows = self._historical_reviews.get(head)
+        if rows is None:
+            return None
+        scope = f"v6:{self.repository_id}:{self.pull_request}"
+        path = f"/repos/{self.repository}/pulls/{self.pull_request}/reviews"
+        # A pending review can be created before another review but
+        # submitted after it. IDs identify receipts, never chronology.
+        rows.sort(key=lambda row: row[0])
+        (published_at, last), (approved_at, approval) = rows[-2:]
+        if rows[-3][0] >= published_at:
+            return None
+        # For a tied pair only the two distinct native roles select the
+        # candidates. The approval intent must prove their causal order.
+        tied = published_at == approved_at
+        if tied and self.owned_reviews[last].get("state") == "APPROVED":
+            last, approval = approval, last
+        native = self.owned_reviews[approval]
+        reviewed = self.owned_reviews[last]
+        if native.get("state") != "APPROVED" or reviewed.get("state") != "COMMENTED":
+            return None
+        scan = self._proof_for_review(last)
+        owner = _RESCAN_OWNER_OPERATION_RE.fullmatch(scan.operation_id or "")
+        if (
+            owner is None
+            or owner[1] != scope
+            or not scan.classified
+            or not scan.full_review
+            or scan.review_status != "complete"
+            or scan.targets.instances
+            or scan.carried_instances
+            or scan.binding is None
+            or scan.intent is None
+            or scan.receipt is None
+            or not scan.intent.generation
+            or scan.native_anchors
+            or scan.intent.target_digest
+            != canonical_sha256(
+                {
+                    "commit_id": head,
+                    "event": "COMMENT",
+                    "body": reviewed.get("body"),
+                    "comments": [],
+                }
+            )
+        ):
+            return None
+        owners = [
+            record
+            for record in self.ledger
+            if isinstance(record, OwnerMarkerRecord)
+            and record.operation_id == scan.operation_id
+            and record.generation == scan.intent.generation
+        ]
+        if (
+            len(owners) != 1
+            or owners[0].pr_head_sha != head
+            or owners[0].lease_epoch != scan.intent.writer_epoch
+        ):
+            return None
+        operation = f"{scope}:{head}:approval"
+        approval_receipts = [
+            record
+            for record in self.ledger
+            if isinstance(record, CompletionReceiptRecord)
+            and record.operation_id == operation
+        ]
+        if len(approval_receipts) != 1:
+            return None
+        matching_intents = [
+            record
+            for record in self.ledger
+            if isinstance(record, WriteIntentRecord)
+            and record.operation_id == operation
+            and record.writer_epoch == approval_receipts[0].writer_epoch
+        ]
+        if len(matching_intents) != 1:
+            return None
+        link = _parse_rescan_intent_link(
+            matching_intents[0].record_id,
+            operation,
+            matching_intents[0].writer_epoch,
+        )
+        rescan_receipt_sha = canonical_sha256(record_to_dict(scan.receipt))
+        if link is None or link[0] != rescan_receipt_sha:
+            return None
+        supersession_sha256 = _rescan_supersession_digest(link[0], link[1])
+        digest, payload = _approval_payload(
+            head, operation, supersession_sha256=supersession_sha256
+        )
+        effect = _completed_effect(
+            self.ledger, operation, head, digest, "pr_approval_publish", path
+        )
+        if effect is None:
+            return None
+        if (
+            effect[0] == approval
+            and effect[1].generation == scan.intent.generation
+            and effect[1].writer_epoch == scan.intent.writer_epoch
+            and native.get("body") == payload["body"]
+            and _approval_effect_matches(native, effect[1])
+        ):
+            return (
+                frozenset(rid for _, rid in rows[:-2]),
+                scan.binding,
+                frozenset(link[1]),
+            )
+        return None
+
+    def _clean_rescan_matches_origin(
+        self,
+        origin_id: int,
+        origin_proof: _ReceiptedReviewProof,
+        scan_id: int,
+        scan: _ReceiptedReviewProof,
+        *,
+        approval_id: int | None = None,
+    ) -> bool:
+        """Use one predicate when recording and re-reading clean rescan supersession."""
+        origin_review = self.owned_reviews.get(origin_id)
+        reviewed = self.owned_reviews.get(scan_id)
+        if reviewed is None or reviewed.get("state") != "COMMENTED":
+            return False
+        origin_at = _review_submitted_at(origin_review)
+        scan_at = _review_submitted_at(reviewed)
+        if origin_at is None or scan_at is None or origin_at >= scan_at:
+            return False
+        ids_in_snapshot = [review.get("id") for review in self.reviews or ()]
+        if any(type(rid) is not int or rid <= 0 for rid in ids_in_snapshot) or len(
+            set(ids_in_snapshot)
+        ) != len(ids_in_snapshot):
+            return False
+        scan_head = scan.intent.pr_head_sha if scan.intent is not None else None
+        for other_id, other in self.owned_reviews.items():
+            other_head = other.get("commit_id")
+            if not isinstance(other_head, str) or not re.fullmatch(
+                "[a-f0-9]{40}", other_head
+            ):
+                return False
+            if other_head != scan_head or other_id == scan_id:
+                continue
+            other_at = _review_submitted_at(other)
+            if other_at is None:
+                return False
+            if other.get("state") == "APPROVED":
+                if approval_id is None or other_id != approval_id or other_at < scan_at:
+                    return False
+                continue
+            if other_at >= scan_at:
+                return False
+        scope = f"v6:{self.repository_id}:{self.pull_request}"
+        owner = _RESCAN_OWNER_OPERATION_RE.fullmatch(scan.operation_id or "")
+        if not (
+            owner is not None
+            and owner[1] == scope
+            and scan.classified
+            and scan.full_review
+            and scan.review_status == "complete"
+            and not scan.targets.instances
+            and not scan.carried_instances
+            and not scan.native_anchors
+            and scan.intent is not None
+            and scan.receipt is not None
+            and bool(scan.intent.generation)
+            and scan.binding is not None
+            and origin_proof.binding is not None
+            and origin_proof.binding == scan.binding
+            and scan.intent.target_digest
+            == canonical_sha256(
+                {
+                    "commit_id": scan.intent.pr_head_sha,
+                    "event": "COMMENT",
+                    "body": reviewed.get("body"),
+                    "comments": [],
+                }
+            )
+        ):
+            return False
+        owners = [
+            record
+            for record in self.ledger
+            if isinstance(record, OwnerMarkerRecord)
+            and record.operation_id == scan.operation_id
+            and record.generation == scan.intent.generation
+        ]
+        return (
+            len(owners) == 1
+            and owners[0].pr_head_sha == scan.intent.pr_head_sha
+            and owners[0].lease_epoch == scan.intent.writer_epoch
+        )
+
+    def has_authenticated_same_head_rescan_root(
+        self,
+        review_id: int,
+        instance: str,
+        *,
+        thread_id: str,
+    ) -> bool:
+        """Verify an existing or in-flight approval on ``head_sha`` names ``thread_id``."""
+        if not isinstance(thread_id, str) or not thread_id.strip():
+            return False
+        latest = self._latest_complete_same_head_review
+        if latest is None:
+            return False
+        origin_proof = self._proof_for_review(review_id)
+        if (
+            not origin_proof.classified
+            or origin_proof.review_status != "partial"
+            or latest[1].intent is None
+            or latest[1].receipt is None
+        ):
+            return False
+        scope = f"v6:{self.repository_id}:{self.pull_request}"
+        operation = f"{scope}:{self.head_sha}:approval"
+        path = f"/repos/{self.repository}/pulls/{self.pull_request}/reviews"
+        rescan_receipt_sha = canonical_sha256(record_to_dict(latest[1].receipt))
+        target_root = _superseded_root_digest(review_id, instance, thread_id)
+        receipts = [
+            record
+            for record in self.ledger
+            if isinstance(record, CompletionReceiptRecord)
+            and record.operation_id == operation
+        ]
+        if receipts:
+            if len(receipts) != 1:
+                return False
+            matching_intents = [
+                record
+                for record in self.ledger
+                if isinstance(record, WriteIntentRecord)
+                and record.operation_id == operation
+                and record.writer_epoch == receipts[0].writer_epoch
+            ]
+            if len(matching_intents) != 1:
+                return False
+            intent = matching_intents[0]
+            link = _parse_rescan_intent_link(
+                intent.record_id, operation, intent.writer_epoch
+            )
+            if (
+                link is None
+                or link[0] != rescan_receipt_sha
+                or target_root not in link[1]
+            ):
+                return False
+            digest, payload = _approval_payload(
+                self.head_sha,
+                operation,
+                supersession_sha256=_rescan_supersession_digest(link[0], link[1]),
+            )
+            effect = _completed_effect(
+                self.ledger,
+                operation,
+                self.head_sha,
+                digest,
+                "pr_approval_publish",
+                path,
+            )
+            if effect is None:
+                return False
+            intent = effect[1]
+            native = self.owned_reviews.get(effect[0])
+            return (
+                native is not None
+                and self._clean_rescan_matches_origin(
+                    review_id,
+                    origin_proof,
+                    latest[0],
+                    latest[1],
+                    approval_id=effect[0],
+                )
+                and intent.generation == latest[1].intent.generation
+                and intent.writer_epoch == latest[1].intent.writer_epoch
+                and native.get("state") == "APPROVED"
+                and native.get("body") == payload["body"]
+                and _approval_effect_matches(native, intent)
+            )
+        candidates = [
+            record
+            for record in self.ledger
+            if isinstance(record, WriteIntentRecord)
+            and record.operation_id == operation
+            and record.pr_head_sha == self.head_sha
+            and record.effect_kind == "pr_approval_publish"
+        ]
+        active = [i for i in candidates if not _proved_unsubmitted(self.ledger, i)]
+        if len(active) != 1:
+            return False
+        intent = active[0]
+        matching_native = [
+            rev
+            for rev in self.owned_reviews.values()
+            if rev.get("state") == "APPROVED"
+            and rev.get("commit_id") == self.head_sha
+            and _approval_effect_matches(rev, intent)
+        ]
+        if len(matching_native) != 1:
+            return False
+        native = matching_native[0]
+        native_id = native.get("id")
+        if (
+            type(native_id) is not int
+            or intent.generation != latest[1].intent.generation
+            or intent.writer_epoch != latest[1].intent.writer_epoch
+            or not self._clean_rescan_matches_origin(
+                review_id,
+                origin_proof,
+                latest[0],
+                latest[1],
+                approval_id=native_id,
+            )
+        ):
+            return False
+        link = _parse_rescan_intent_link(
+            intent.record_id, operation, intent.writer_epoch
+        )
+        if link is None or link[0] != rescan_receipt_sha or target_root not in link[1]:
+            return False
+        digest, payload = _approval_payload(
+            self.head_sha,
+            operation,
+            supersession_sha256=_rescan_supersession_digest(link[0], link[1]),
+        )
+        return (
+            intent.payload_sha256 == digest
+            and native.get("state") == "APPROVED"
+            and native.get("body") == payload["body"]
+            and _approval_effect_matches(native, intent)
+        )
+
+    def superseded_partial(
+        self, review_id: int, instance: str, *, thread_id: str
+    ) -> bool:
+        """Never transfer a waiver, policy change or approval to the successor commit."""
+        if (
+            review_id not in self.owned_reviews
+            or not isinstance(thread_id, str)
+            or not thread_id.strip()
+        ):
+            return False
+        original = self._proof_for_review(review_id)
+        if (
+            not original.classified
+            or original.review_status != "partial"
+            or original.binding is None
+            or original.intent is None
+        ):
+            return False
+        head = original.intent.pr_head_sha
+        if head not in self.by_rescan:
+            self.by_rescan[head] = self._verified_rescan(head)
+        pair = self.by_rescan[head]
+        return (
+            pair is not None
+            and review_id in pair[0]
+            and original.binding == pair[1]
+            and instance in original.targets.instances
+            and _superseded_root_digest(review_id, instance, thread_id) in pair[2]
+        )
+
     def _thread_anchor(
         self, node: Mapping[str, Any], root: Mapping[str, Any]
     ) -> tuple[int, _InlineAnchor] | None:
@@ -2292,6 +2819,22 @@ class _ReviewEvidence:
         ):
             return None
         return review_id, (path, line, side, body)
+
+    def count_thread_roots(
+        self, nodes: Sequence[Mapping[str, Any]]
+    ) -> Counter[tuple[int, _InlineAnchor]]:
+        """A rescan cannot decide which of two identical open roots it superseded."""
+        counts: Counter[tuple[int, _InlineAnchor]] = Counter()
+        for node in nodes:
+            if node.get("isResolved") is not False:
+                continue
+            comments = node.get("comments")
+            roots = comments.get("nodes") if isinstance(comments, Mapping) else None
+            if isinstance(roots, list) and roots and isinstance(roots[0], Mapping):
+                anchor = self._thread_anchor(node, roots[0])
+                if anchor is not None:
+                    counts[anchor] += 1
+        return counts
 
     def original_finding(
         self, node: Mapping[str, Any], root: Mapping[str, Any]
@@ -2412,6 +2955,8 @@ def _evaluate_open_app_blocking_threads(
     evidence: _ReviewEvidence,
     cleared_fresh_instances: frozenset[str] = frozenset(),
     cleared_fresh_review_id: int | None = None,
+    confirmed_rescan_id: int | None = None,
+    superseded_roots: set[str] | None = None,
 ) -> str | None:
     """Return a bounded reason for an open or unverifiable gate."""
 
@@ -2429,6 +2974,7 @@ def _evaluate_open_app_blocking_threads(
         return "approval_threads_unverified"
     disposed_instances = targets.cleared_instances(disposed_fps)
     cleared_human_instances = targets.cleared_instances(cleared_human_fps)
+    origin_roots = None
     for node in nodes:
         if node.get("isResolved") is not False:
             continue
@@ -2473,7 +3019,46 @@ def _evaluate_open_app_blocking_threads(
                     finding.review_id, instance=finding.instance
                 )
             ):
-                continue
+                if origin_roots is None:
+                    origin_roots = evidence.count_thread_roots(nodes)
+                anchor = evidence._thread_anchor(node, root)
+                if anchor is not None and origin_roots[anchor] == 1:
+                    origin_proof = evidence._proof_for_review(finding.review_id)
+                    latest = evidence._latest_complete_same_head_review
+                    thread_id = node.get("id")
+                    if confirmed_rescan_id is None:
+                        if origin_proof.review_status != "partial":
+                            continue
+                        if (
+                            isinstance(thread_id, str)
+                            and thread_id.strip()
+                            and evidence.has_authenticated_same_head_rescan_root(
+                                finding.review_id,
+                                finding.instance,
+                                thread_id=thread_id,
+                            )
+                        ):
+                            continue
+                    elif (
+                        latest is not None
+                        and latest[0] == confirmed_rescan_id
+                        and evidence._clean_rescan_matches_origin(
+                            finding.review_id, origin_proof, latest[0], latest[1]
+                        )
+                    ):
+                        if (
+                            superseded_roots is not None
+                            and not finding.needs_human
+                            and origin_proof.review_status == "partial"
+                            and isinstance(thread_id, str)
+                            and thread_id.strip()
+                        ):
+                            superseded_roots.add(
+                                _superseded_root_digest(
+                                    finding.review_id, finding.instance, thread_id
+                                )
+                            )
+                        continue
             if finding.instance is not None and finding.instance in disposed_instances:
                 continue
             if finding.blocking:
@@ -2487,6 +3072,25 @@ def _evaluate_open_app_blocking_threads(
                 return "approval_thread_classification_unverified"
         else:
             if finding.classified:
+                thread_id = node.get("id")
+                if (
+                    finding.receipted
+                    and not finding.needs_human
+                    and finding.review_id is not None
+                    and finding.instance is not None
+                    and isinstance(thread_id, str)
+                    and thread_id.strip()
+                    and evidence.superseded_partial(
+                        finding.review_id, finding.instance, thread_id=thread_id
+                    )
+                ):
+                    if origin_roots is None:
+                        origin_roots = evidence.count_thread_roots(nodes)
+                    anchor = evidence._thread_anchor(node, root)
+                    # Ambiguous roots cannot inherit the rescan proof. Each
+                    # keeps its own verified classification and disposition.
+                    if anchor is not None and origin_roots[anchor] == 1:
+                        continue
                 # A verified historical root can use an exact, head-local
                 # disposition even when the newest review omits that finding.
                 # Do not infer historical identity from a concern alias alone.
@@ -2539,6 +3143,7 @@ def _maybe_publish_approval(
     check_confirmed: bool = True,
     current_binding: V6ReviewBinding | None = None,
     evidence: _ReviewEvidence,
+    confirmed_rescan: CompletionReceiptRecord | None = None,
 ) -> tuple[int | None, tuple[str, ...]]:
     if not prepared.has_envelope:
         return None, ("review_incomplete",)
@@ -2654,6 +3259,48 @@ def _maybe_publish_approval(
             }
             | prepared.carried_instances
         )
+        effective_confirmed_rescan_id = (
+            confirmed_rescan.github_effect_id
+            if confirmed_rescan is not None
+            and type(confirmed_rescan.github_effect_id) is int
+            else None
+        )
+        if effective_confirmed_rescan_id is not None and writer is not None:
+            scan_proof = (
+                evidence._proof_for_review(effective_confirmed_rescan_id)
+                if effective_confirmed_rescan_id in evidence.owned_reviews
+                else None
+            )
+            if (
+                scan_proof is None
+                or scan_proof.intent is None
+                or scan_proof.intent.generation != writer.generation
+                or scan_proof.intent.writer_epoch != writer.writer_epoch
+            ):
+                effective_confirmed_rescan_id = None
+        if effective_confirmed_rescan_id is not None:
+            approval_op = f"v6:{repository_id}:{pull_request}:{head_sha}:approval"
+            try:
+                all_ledger = evidence.ledger
+            except (ReviewSenseiError, OSError):
+                effective_confirmed_rescan_id = None
+            else:
+                if any(
+                    (
+                        isinstance(record, CompletionReceiptRecord)
+                        and record.operation_id == approval_op
+                    )
+                    or (
+                        isinstance(record, WriteIntentRecord)
+                        and record.operation_id == approval_op
+                        and not _proved_unsubmitted(all_ledger, record)
+                    )
+                    for record in all_ledger
+                ):
+                    # Reuse the existing approval intent/receipt root set rather
+                    # than collecting newly reopened roots on retry.
+                    effective_confirmed_rescan_id = None
+        superseded_roots: set[str] = set()
         thread_diagnostic = _evaluate_open_app_blocking_threads(
             dual_client,
             owner=owner,
@@ -2671,6 +3318,8 @@ def _maybe_publish_approval(
             cleared_human_fps=cleared_human_fps,
             targets=targets,
             evidence=evidence,
+            confirmed_rescan_id=effective_confirmed_rescan_id,
+            superseded_roots=superseded_roots,
         )
     except (GitHubHTTPError, ReviewSenseiError):
         thread_diagnostic = "approval_threads_unverified"
@@ -2729,11 +3378,94 @@ def _maybe_publish_approval(
         owned_reviews=owned_reviews,
         writer=writer,
         check_confirmed=check_confirmed,
+        confirmed_rescan=confirmed_rescan,
+        superseded_roots=tuple(sorted(superseded_roots))
+        if confirmed_rescan is not None and thread_diagnostic is None
+        else (),
     )
 
 
+def _superseded_root_digest(review_id: int, instance: str, thread_id: str) -> str:
+    """Identify one exact historical inline root superseded by a rescan."""
+    return canonical_sha256(
+        {
+            "review_id": review_id,
+            "instance": instance,
+            "thread_id": thread_id,
+        }
+    )
+
+
+_MAX_APPROVAL_INTENT_ID_BYTES = 48_000
+
+
+def _approval_intent_id(
+    operation: str,
+    epoch: int,
+    rescan: CompletionReceiptRecord | None,
+    superseded_roots: Collection[str] = (),
+) -> str:
+    """Bind a new approval intent to the exact rescan receipt and roots it superseded."""
+    key = f"intent:{operation}:{epoch}"
+    if rescan is not None:
+        key += f":rescan:{canonical_sha256(record_to_dict(rescan))}"
+        roots = sorted(set(superseded_roots))
+        if roots:
+            candidate = f"{key}:supersedes:{','.join(roots)}"
+            # Leave ample room for the JSON wrapper inside the 64 KiB marker limit.
+            if len(candidate.encode("utf-8")) > _MAX_APPROVAL_INTENT_ID_BYTES:
+                raise ValueError("approval_supersession_capacity_exceeded")
+            key = candidate
+    return key
+
+
+_RESCAN_SUPERSESSION_MARKER_RE = re.compile(
+    r"<!-- reviewsensei:v6:rescan-supersession sha256=([0-9a-f]{64}) -->"
+)
+
+
+def _rescan_supersession_digest(
+    rescan_receipt_sha256: str, superseded_roots: Collection[str]
+) -> str:
+    """Authenticate the exact rescan receipt hash and canonical root set."""
+    return canonical_sha256(
+        {
+            "rescan_receipt_sha256": rescan_receipt_sha256,
+            "superseded_roots": sorted(set(superseded_roots)),
+        }
+    )
+
+
+def _parse_rescan_intent_link(
+    record_id: str, operation: str, epoch: int
+) -> tuple[str, tuple[str, ...]] | None:
+    """Extract (rescan_receipt_sha256, sorted_roots) from a superseding approval intent ID."""
+    prefix = f"intent:{operation}:{epoch}:rescan:"
+    if not record_id.startswith(prefix):
+        return None
+    rest = record_id[len(prefix) :]
+    sep = ":supersedes:"
+    if sep not in rest:
+        return None
+    rescan_sha, encoded = rest.split(sep, 1)
+    if re.fullmatch(r"[0-9a-f]{64}", rescan_sha) is None:
+        return None
+    parts = encoded.split(",")
+    if (
+        not parts
+        or any(re.fullmatch(r"[0-9a-f]{64}", part) is None for part in parts)
+        or parts != sorted(set(parts))
+    ):
+        return None
+    return rescan_sha, tuple(parts)
+
+
 def _approval_payload(
-    head_sha: str, operation_id: str, *, legacy: bool = False
+    head_sha: str,
+    operation_id: str,
+    *,
+    legacy: bool = False,
+    supersession_sha256: str | None = None,
 ) -> tuple[str, dict[str, str]]:
     # Approval can follow an explicit acceptance of partial coverage. Only
     # attest to the native approval of this commit in a newly issued review.
@@ -2747,6 +3479,11 @@ def _approval_payload(
         if legacy
         else f"✅ **ReviewSensei approved** commit `{head_sha[:12]}`."
     )
+    if not legacy and supersession_sha256 is not None:
+        text = (
+            f"{text}\n\n"
+            f"<!-- reviewsensei:v6:rescan-supersession sha256={supersession_sha256} -->"
+        )
     payload = {"commit_id": head_sha, "event": "APPROVE", "body": text}
     digest = canonical_sha256(payload)
     return digest, {**payload, "body": f"{text}\n\n{_effect_tag(operation_id, digest)}"}
@@ -2763,6 +3500,14 @@ def _approval_body_head(
         return None
     original_head = match[1]
     operation_id = f"v6:{repository_id}:{pull_request}:{original_head}:approval"
+    marker_matches = _RESCAN_SUPERSESSION_MARKER_RE.findall(body)
+    if len(marker_matches) > 1:
+        return None
+    if marker_matches:
+        _, payload = _approval_payload(
+            original_head, operation_id, supersession_sha256=marker_matches[0]
+        )
+        return original_head if body == payload["body"] else None
     for legacy in (False, True):
         _, payload = _approval_payload(original_head, operation_id, legacy=legacy)
         if body == payload["body"]:
@@ -2790,6 +3535,8 @@ def _publish_eligible_approval(
     owned_reviews: Mapping[int, Mapping[str, Any]],
     writer: V6ApprovalWriter | None,
     check_confirmed: bool,
+    confirmed_rescan: CompletionReceiptRecord | None = None,
+    superseded_roots: Collection[str] = (),
 ) -> tuple[int | None, tuple[str, ...]]:
     """Reserve the one per-head native write and reconcile its receipt before release."""
     existing_ids = []
@@ -2811,8 +3558,17 @@ def _publish_eligible_approval(
         # even if GitHub has retargeted the REST commit to this head.
     if len(existing_ids) > 1:
         return None, ("approval_receipt_ambiguous",)
+    supersession_sha256 = (
+        _rescan_supersession_digest(
+            canonical_sha256(record_to_dict(confirmed_rescan)), superseded_roots
+        )
+        if confirmed_rescan is not None and superseded_roots
+        else None
+    )
     operation_id = f"v6:{repository_id}:{pull_request}:{head_sha}:approval"
-    digest, payload = _approval_payload(head_sha, operation_id)
+    digest, payload = _approval_payload(
+        head_sha, operation_id, supersession_sha256=supersession_sha256
+    )
     review_path = f"/repos/{owner}/{repo}/pulls/{pull_request}/reviews"
     comment_path = f"/repos/{owner}/{repo}/issues/{pull_request}/comments"
     try:
@@ -2830,7 +3586,21 @@ def _publish_eligible_approval(
         # A retry must reproduce the bytes of the originally reserved write.
         # The intent and receipt checks below still require one exact format.
         if intents and intents[0].payload_sha256 != digest:
-            digest, payload = _approval_payload(head_sha, operation_id, legacy=True)
+            link = _parse_rescan_intent_link(
+                intents[0].record_id, operation_id, intents[0].writer_epoch
+            )
+            if link is not None:
+                candidate_digest, candidate_payload = _approval_payload(
+                    head_sha,
+                    operation_id,
+                    supersession_sha256=_rescan_supersession_digest(link[0], link[1]),
+                )
+                if candidate_digest == intents[0].payload_sha256:
+                    digest, payload = candidate_digest, candidate_payload
+            if intents[0].payload_sha256 != digest:
+                digest, payload = _approval_payload(head_sha, operation_id, legacy=True)
+                if intents[0].payload_sha256 != digest:
+                    digest, payload = _approval_payload(head_sha, operation_id)
         receipts = [r for r in prior if isinstance(r, CompletionReceiptRecord)]
         if (
             not intents
@@ -2926,17 +3696,48 @@ def _publish_eligible_approval(
     if writer is None:
         return None, ("approval_writer_unavailable",)
 
-    intent = predecessor or WriteIntentRecord(
-        record_id=f"intent:{operation_id}:{writer.writer_epoch}",
-        operation_id=operation_id,
-        writer_epoch=writer.writer_epoch,
-        pr_head_sha=head_sha,
-        effect_kind="pr_approval_publish",
-        payload_sha256=digest,
-        target_digest=canonical_sha256(payload),
-        generation=writer.generation,
-        target_location=review_path,
-    )
+    if (
+        predecessor is None
+        and confirmed_rescan is not None
+        and superseded_roots
+        and writer is not None
+    ):
+        scan_effect_id = confirmed_rescan.github_effect_id
+        scan_proof = (
+            evidence._proof_for_review(scan_effect_id)
+            if type(scan_effect_id) is int and scan_effect_id in evidence.owned_reviews
+            else None
+        )
+        if (
+            scan_proof is None
+            or scan_proof.intent is None
+            or scan_proof.intent.generation != writer.generation
+            or scan_proof.intent.writer_epoch != writer.writer_epoch
+        ):
+            return None, ("approval_rescan_owner_mismatch",)
+    if predecessor is None:
+        try:
+            approval_intent_id = _approval_intent_id(
+                operation_id,
+                writer.writer_epoch,
+                confirmed_rescan,
+                superseded_roots,
+            )
+        except ValueError:
+            return None, ("approval_supersession_capacity_exceeded",)
+        intent = WriteIntentRecord(
+            record_id=approval_intent_id,
+            operation_id=operation_id,
+            writer_epoch=writer.writer_epoch,
+            pr_head_sha=head_sha,
+            effect_kind="pr_approval_publish",
+            payload_sha256=digest,
+            target_digest=canonical_sha256(payload),
+            generation=writer.generation,
+            target_location=review_path,
+        )
+    else:
+        intent = predecessor
 
     bound_bot_id = native_bot_user_id
 
@@ -4247,6 +5048,7 @@ def run_v6_post_delivery(
     )
     delivery_integrity_verified = False
     confirmed_native_review_id = None
+    confirmed_rescan = None
     exact_prior_base = None
     verified_finding_state = None
     claimed_exception = _has_exception_receipt(effective_review_payloads)
@@ -4338,6 +5140,23 @@ def run_v6_post_delivery(
                 )
                 if require_published_verdict and current_binding is not None:
                     verified_finding_state = verified.native_review_state
+                if (
+                    not reply_effect
+                    and effective_review_outcome is not None
+                    and _RESCAN_OWNER_OPERATION_RE.fullmatch(
+                        effective_review_outcome.operation_id
+                    )
+                    and verified.native_review_id is not None
+                    and verified.native_review_id
+                    == effective_review_outcome.github_effect_id
+                    and verified.native_review_id
+                    == effective_review_outcome.receipt.github_effect_id
+                    and effective_review_outcome.receipt.operation_id
+                    == effective_review_outcome.operation_id
+                    and effective_review_outcome.receipt.payload_sha256
+                    == canonical_sha256(verified.payloads)
+                ):
+                    confirmed_rescan = effective_review_outcome.receipt
                 if current_binding is not None and _has_exception_receipt(
                     verified.payloads
                 ):
@@ -4627,6 +5446,7 @@ def run_v6_post_delivery(
                 writer=approval_writer,
                 current_binding=current_binding,
                 evidence=evidence,
+                confirmed_rescan=confirmed_rescan,
                 check_confirmed=not _has_capability(capabilities, "check_publish")
                 or check_conclusion == "success",
             )

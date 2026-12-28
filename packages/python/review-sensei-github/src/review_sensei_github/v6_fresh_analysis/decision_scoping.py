@@ -533,6 +533,85 @@ def _verify_merged_exception_receipt(
     return validated
 
 
+_ALLOWED_DECISION_REASONS = frozenset(reason.value for reason in DecisionReason)
+
+
+def _reconstruct_unprocessed_reasons_by_index(
+    origin_provenance: Mapping[str, Any] | None,
+    *,
+    raw_candidates: Sequence[Mapping[str, Any]],
+    raw_reasons: Mapping[Any, Any],
+) -> dict[int, str] | None:
+    """Validate origin provenance against ``raw_reasons`` and return per-row reasons."""
+
+    if (
+        not isinstance(origin_provenance, Mapping)
+        or origin_provenance.get("schema_version") != "1.0"
+    ):
+        return None
+    orig_cands = origin_provenance.get("candidates")
+    if not isinstance(orig_cands, Mapping):
+        return None
+    expected_raw_reasons: dict[str, int] = {}
+    for key, count in raw_reasons.items():
+        if (
+            not isinstance(key, str)
+            or key not in _ALLOWED_DECISION_REASONS
+            or type(count) is not int
+            or count <= 0
+        ):
+            return None
+        expected_raw_reasons[key] = count
+    full_counts: Counter[str] = Counter()
+    reasons_by_index: dict[int, str] = {}
+    for orig_idx, cand in enumerate(raw_candidates):
+        if cand.get("status") != "unprocessed":
+            continue
+        entry = orig_cands.get(f"c{orig_idx:04d}")
+        if not isinstance(entry, Mapping):
+            return None
+        if "dispatched" in entry and type(entry["dispatched"]) is not bool:
+            return None
+        reason = entry.get("reason")
+        if not isinstance(reason, str) or reason not in _ALLOWED_DECISION_REASONS:
+            return None
+        full_counts[reason] += 1
+        reasons_by_index[orig_idx] = reason
+    if dict(full_counts) != expected_raw_reasons:
+        return None
+    return reasons_by_index
+
+
+def _reconstruct_unprocessed_reasons_from_origin(
+    origin_provenance: Mapping[str, Any] | None,
+    *,
+    raw_candidates: Sequence[Mapping[str, Any]],
+    raw_reasons: Mapping[Any, Any],
+    kept_indices: Sequence[int],
+    unprocessed_kept: int,
+) -> dict[str, int] | None:
+    """Recompute exact unprocessed reason counts for kept rows from origin provenance.
+
+    Requires the provenance histogram across all original unprocessed rows to match
+    ``raw_reasons`` exactly before deriving the scoped counts.
+    """
+
+    reasons_by_index = _reconstruct_unprocessed_reasons_by_index(
+        origin_provenance,
+        raw_candidates=raw_candidates,
+        raw_reasons=raw_reasons,
+    )
+    if reasons_by_index is None:
+        return None
+    kept_set = set(kept_indices)
+    kept_counts = Counter(
+        reason for orig_idx, reason in reasons_by_index.items() if orig_idx in kept_set
+    )
+    if sum(kept_counts.values()) != unprocessed_kept:
+        return None
+    return dict(kept_counts)
+
+
 def _merge_decision_passes(
     batch_results: Sequence[ReviewResult],
     *,
@@ -620,12 +699,174 @@ def _merge_decision_passes(
         )
     )
     summed_reasons: dict[str, int] = {}
-    for dp in decision_passes:
-        raw_reasons = dp.get("unprocessed_reasons")
-        if isinstance(raw_reasons, Mapping):
+    all_unprocessed_reasons_valid = True
+    unprocessed_key_occurrences: Counter[tuple[str, int | None, str, str]] = Counter()
+    for batch in batch_results:
+        batch_dp = batch.decision_pass
+        if batch_dp is None:
+            continue
+        raw_cands = batch_dp.get("candidates")
+        if not isinstance(raw_cands, list) or len(raw_cands) != len(batch.comments):
+            continue
+        for comment, cand in zip(batch.comments, raw_cands, strict=True):
+            if isinstance(cand, Mapping) and cand.get("status") == "unprocessed":
+                unprocessed_key_occurrences[
+                    (comment.path, comment.line, comment.side, comment.body.strip())
+                ] += 1
+    retained_unprocessed_keys = (
+        {
+            (comment.path, comment.line, comment.side, comment.body.strip())
+            for comment, cand in zip(merged_comments, candidates, strict=True)
+            if cand.get("status") == "unprocessed"
+        }
+        if len(merged_comments) == len(candidates)
+        else set()
+    )
+    unprocessed_total = sum(1 for c in candidates if c.get("status") == "unprocessed")
+    dedup_counts: Counter[str] = Counter()
+    dedup_reconcilable = (
+        len(decision_passes) == len(batch_results)
+        and len(merged_comments) == len(candidates)
+        and len(retained_unprocessed_keys) == unprocessed_total
+    )
+    covered_unprocessed_keys: set[tuple[str, int | None, str, str]] = set()
+    colliding_reason_by_key: dict[tuple[str, int | None, str, str], str] = {}
+    conflicting_reason_keys: set[tuple[str, int | None, str, str]] = set()
+    for batch in batch_results:
+        batch_dp = batch.decision_pass
+        if batch_dp is None:
+            continue
+        raw_cands = batch_dp.get("candidates")
+        dp_unprocessed = (
+            sum(
+                1
+                for cand in raw_cands
+                if isinstance(cand, Mapping) and cand.get("status") == "unprocessed"
+            )
+            if isinstance(raw_cands, list)
+            else 0
+        )
+        raw_reasons = batch_dp.get("unprocessed_reasons")
+        if dp_unprocessed > 0:
+            batch_unproc_items = (
+                [
+                    (
+                        idx,
+                        (
+                            batch.comments[idx].path,
+                            batch.comments[idx].line,
+                            batch.comments[idx].side,
+                            batch.comments[idx].body.strip(),
+                        ),
+                    )
+                    for idx, cand in enumerate(raw_cands)
+                    if isinstance(cand, Mapping) and cand.get("status") == "unprocessed"
+                ]
+                if isinstance(raw_cands, list) and len(raw_cands) == len(batch.comments)
+                else None
+            )
+            batch_unproc_keys = (
+                [k for _, k in batch_unproc_items]
+                if batch_unproc_items is not None
+                else None
+            )
+            # Skip batches whose unprocessed rows are all absent from the
+            # retained unprocessed inventory (e.g., shadowed by earlier assessed
+            # copies or dropped by bounding) before requiring a histogram.
+            if (
+                dedup_reconcilable
+                and batch_unproc_keys is not None
+                and not any(k in retained_unprocessed_keys for k in batch_unproc_keys)
+            ):
+                continue
+            if not isinstance(raw_reasons, Mapping):
+                all_unprocessed_reasons_valid = False
+                dedup_reconcilable = False
+                continue
+            dp_reasons_sum = 0
+            dp_reasons_valid = True
             for key, count in raw_reasons.items():
-                if isinstance(key, str) and type(count) is int and count > 0:
-                    summed_reasons[key] = summed_reasons.get(key, 0) + count
+                if (
+                    not isinstance(key, str)
+                    or key not in _ALLOWED_DECISION_REASONS
+                    or type(count) is not int
+                    or count <= 0
+                ):
+                    dp_reasons_valid = False
+                    break
+                dp_reasons_sum += count
+            if not dp_reasons_valid or dp_reasons_sum != dp_unprocessed:
+                all_unprocessed_reasons_valid = False
+                dedup_reconcilable = False
+                continue
+            provenance_row_reasons: dict[int, str] | None = None
+            if batch.decision_origin_provenance is not None:
+                if not isinstance(raw_cands, list):
+                    all_unprocessed_reasons_valid = False
+                    dedup_reconcilable = False
+                    continue
+                provenance_row_reasons = _reconstruct_unprocessed_reasons_by_index(
+                    batch.decision_origin_provenance,
+                    raw_candidates=raw_cands,
+                    raw_reasons=raw_reasons,
+                )
+                if provenance_row_reasons is None:
+                    all_unprocessed_reasons_valid = False
+                    dedup_reconcilable = False
+                    continue
+            for key, count in raw_reasons.items():
+                summed_reasons[key] = summed_reasons.get(key, 0) + count
+            if not dedup_reconcilable:
+                continue
+            if (
+                not isinstance(raw_cands, list)
+                or batch_unproc_items is None
+                or batch_unproc_keys is None
+            ):
+                dedup_reconcilable = False
+                continue
+            # If every unprocessed row from this batch survived uniquely (no
+            # intra- or cross-batch collision and not dropped by bounding), its
+            # validated histogram transfers directly without row-level evidence.
+            if (
+                len(batch_unproc_keys) == dp_unprocessed
+                and len(set(batch_unproc_keys)) == dp_unprocessed
+                and all(
+                    unprocessed_key_occurrences[k] == 1
+                    and k in retained_unprocessed_keys
+                    for k in batch_unproc_keys
+                )
+            ):
+                for key, count in raw_reasons.items():
+                    dedup_counts[key] += count
+                covered_unprocessed_keys.update(batch_unproc_keys)
+                continue
+            row_reasons: dict[int, str] | None
+            if provenance_row_reasons is not None:
+                row_reasons = provenance_row_reasons
+            elif len(raw_reasons) == 1:
+                only_reason = next(iter(raw_reasons))
+                row_reasons = {idx: only_reason for idx, _ in batch_unproc_items}
+            else:
+                row_reasons = None
+            if row_reasons is None:
+                dedup_reconcilable = False
+                continue
+            for idx, dedup_key in batch_unproc_items:
+                if dedup_key not in retained_unprocessed_keys:
+                    continue
+                reason = row_reasons.get(idx)
+                if reason is None:
+                    dedup_reconcilable = False
+                    break
+                existing_reason = colliding_reason_by_key.get(dedup_key)
+                if existing_reason is not None and existing_reason != reason:
+                    conflicting_reason_keys.add(dedup_key)
+                else:
+                    colliding_reason_by_key[dedup_key] = reason
+        elif isinstance(raw_reasons, Mapping) and raw_reasons:
+            all_unprocessed_reasons_valid = False
+            dedup_reconcilable = False
 
     merged_dp: dict[str, object] = {
         "schema_version": "1.0",
@@ -651,19 +892,26 @@ def _merge_decision_passes(
             bool(dp.get("verification_called")) for dp in decision_passes
         ),
     }
-    unprocessed_total = sum(1 for c in candidates if c.get("status") == "unprocessed")
-    if unprocessed_total > 0 and summed_reasons:
-        if (
-            sum(summed_reasons.values()) != unprocessed_total
-            and len(summed_reasons) == 1
-        ):
-            only_key = next(iter(summed_reasons))
-            summed_reasons[only_key] = unprocessed_total
-        if sum(summed_reasons.values()) == unprocessed_total:
+    if all_unprocessed_reasons_valid and unprocessed_total > 0:
+        reason_total = sum(summed_reasons.values())
+        merged_reasons: dict[str, int] | None = None
+        if reason_total == unprocessed_total:
+            merged_reasons = summed_reasons
+        elif reason_total > unprocessed_total and dedup_reconcilable:
+            all_resolved = True
+            for dedup_key in retained_unprocessed_keys - covered_unprocessed_keys:
+                resolved_reason = colliding_reason_by_key.get(dedup_key)
+                if resolved_reason is None or dedup_key in conflicting_reason_keys:
+                    all_resolved = False
+                    break
+                dedup_counts[resolved_reason] += 1
+            if all_resolved and sum(dedup_counts.values()) == unprocessed_total:
+                merged_reasons = dict(dedup_counts)
+        if merged_reasons is not None:
             diag_dp = {
                 **merged_dp,
                 "schema_version": "1.1",
-                "unprocessed_reasons": summed_reasons,
+                "unprocessed_reasons": merged_reasons,
             }
             if len(decision_canonical(diag_dp).encode("utf-8")) <= MAX_RECEIPT_BYTES:
                 merged_dp = diag_dp
@@ -986,21 +1234,50 @@ def scope_v6_batch_result_to_paths(
                         )
                     )
                 elif isinstance(raw_reasons, Mapping):
+                    orig_unprocessed = sum(
+                        1
+                        for cand in raw_candidates
+                        if cand.get("status") == "unprocessed"
+                    )
+                    valid_raw_reasons = bool(raw_reasons) and all(
+                        isinstance(key, str)
+                        and key in _ALLOWED_DECISION_REASONS
+                        and type(count) is int
+                        and count > 0
+                        for key, count in raw_reasons.items()
+                    )
+                    raw_reasons_sum = (
+                        sum(raw_reasons.values()) if valid_raw_reasons else -1
+                    )
                     if unprocessed_kept == 0:
                         dp_copy.pop("unprocessed_reasons", None)
                         dp_copy["schema_version"] = "1.0"
-                    elif (
-                        sum(v for v in raw_reasons.values() if type(v) is int and v > 0)
-                        != unprocessed_kept
-                    ):
-                        if len(raw_reasons) == 1:
-                            only_key = next(iter(raw_reasons))
-                            dp_copy["unprocessed_reasons"] = {
-                                only_key: unprocessed_kept
-                            }
+                    elif not valid_raw_reasons or raw_reasons_sum != orig_unprocessed:
+                        dp_copy.pop("unprocessed_reasons", None)
+                        dp_copy["schema_version"] = "1.0"
+                    elif result.decision_origin_provenance is not None:
+                        reconstructed = _reconstruct_unprocessed_reasons_from_origin(
+                            result.decision_origin_provenance,
+                            raw_candidates=raw_candidates,
+                            raw_reasons=raw_reasons,
+                            kept_indices=kept_indices,
+                            unprocessed_kept=unprocessed_kept,
+                        )
+                        if reconstructed is not None:
+                            dp_copy["unprocessed_reasons"] = reconstructed
+                            dp_copy["schema_version"] = "1.1"
                         else:
                             dp_copy.pop("unprocessed_reasons", None)
                             dp_copy["schema_version"] = "1.0"
+                    elif raw_reasons_sum == unprocessed_kept:
+                        # No provenance present, and no unprocessed row was dropped.
+                        pass
+                    elif len(raw_reasons) == 1:
+                        only_key = next(iter(raw_reasons))
+                        dp_copy["unprocessed_reasons"] = {only_key: unprocessed_kept}
+                    else:
+                        dp_copy.pop("unprocessed_reasons", None)
+                        dp_copy["schema_version"] = "1.0"
                 if result.decision_pass.get(
                     "schema_version"
                 ) == LEGACY_COMPLETENESS_SCHEMA and isinstance(
@@ -1529,6 +1806,7 @@ def _review_result_to_unresolved_payload(
         envelope["persistence_status"] = result.persistence_status
     digests: list[str] = [f"diff:sha256:{diff_sha256}"]
     if binding_metadata is not None:
+        binding_payload: dict[str, str] = {}
         for key in (
             "base_sha",
             "merge_base_sha",
@@ -1539,8 +1817,17 @@ def _review_result_to_unresolved_payload(
             val = binding_metadata.get(key)
             if isinstance(val, str) and val:
                 digests.append(f"v6:{key}:{val}")
+                binding_payload[key] = val
                 if key == "inventory_sha256":
                     envelope[key] = val
+        if (
+            "base_sha" in binding_payload
+            and "policy_digest" in binding_payload
+            and "configuration_digest" in binding_payload
+        ):
+            # Commit policy/config binding inside findings_payload so publication
+            # receipts and native effect tags authenticate it directly.
+            envelope["review_binding"] = binding_payload
     return (envelope,), tuple(digests)
 
 

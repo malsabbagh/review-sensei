@@ -1221,3 +1221,726 @@ class TestDecisionPlanReplay(unittest.TestCase):
             receipts=(replace(self.ledger.receipts[0], payload_sha256=digest),),
         )
         self.assertIsNone(self.recover(ledger=ret, unresolved_results=(result,)))
+
+    def _build_mixed_prior_fixture(
+        self,
+        *,
+        priors: tuple[PriorFinding, ...],
+        fixed_indices: tuple[int, ...],
+        live_indices: tuple[int, ...],
+        resolved_indices: tuple[int, ...] | None = None,
+        disposed_indices: tuple[int, ...] = (),
+        context_prior_head_sha: str | None = BASE_SHA,
+        count: int = 1,
+    ):
+        from review_sensei_github.v6_finding_history import (
+            PriorFindingResolution,
+            exact_prior_thread_key,
+        )
+
+        self._fixture(count)
+        resolved_idxs = fixed_indices if resolved_indices is None else resolved_indices
+        live_priors = tuple(priors[i] for i in live_indices)
+        resolved_priors = tuple(priors[i] for i in resolved_idxs)
+        self.disposed = frozenset(priors[i].instance for i in disposed_indices)
+
+        def sized(selected, current, *, prior_head_sha=None):
+            effective_sha = (
+                context_prior_head_sha if prior_head_sha is None else prior_head_sha
+            )
+            sha_tag = 0 if effective_sha is None else 1
+            return tuple(
+                replace(
+                    b,
+                    prompt_bytes=100 + len(selected) + sha_tag,
+                    sized_request_bytes=200 + len(selected) + sha_tag,
+                )
+                for b in current
+            )
+
+        self.measure = Mock(side_effect=sized)
+        base_batches = tuple(
+            replace(b, input_window_bytes=4096) for b in self.context.planned_batches
+        )
+        # Compute Run 1 plan using BASE_SHA (via explicit prior_head_sha=BASE_SHA)
+        # and Run 2 current plan with only live_priors.
+        original_batches = sized(priors, base_batches, prior_head_sha=BASE_SHA)
+        current_batches = sized(
+            live_priors,
+            base_batches,
+            prior_head_sha=context_prior_head_sha,
+        )
+        self.context = replace(
+            self.context,
+            planned_batches=current_batches,
+            prior_head_sha=context_prior_head_sha,
+            prior_findings=live_priors,
+            resolved_prior_findings=resolved_priors,
+            measure_retained_priors=self.measure,
+        )
+        plan, _, _ = _make_batch_plan(
+            operation_id=self.op,
+            head_sha=HEAD_A,
+            inv_sha=self.context.inventory_sha256,
+            policy_digest=self.context.policy_digest,
+            config_digest=self.context.configuration_digest,
+            batches=original_batches,
+            max_provider_calls=4,
+        )
+        plan = replace(plan, primary_call_budget=True)
+        digest = canonical_sha256(record_to_dict(plan))
+        sends = tuple(
+            replace(
+                d,
+                plan_sha256=digest,
+                prompt_sha256=canonical_sha256(plan.batches[i]),
+            )
+            for i, d in enumerate(self.ledger.batch_dispatches)
+        )
+        outs = tuple(replace(o, plan_sha256=digest) for o in self.ledger.batch_outputs)
+        per_batch = [
+            ReviewResult(
+                summary=o.summary,
+                comments=(),
+                provider=o.provider,
+                model=o.model,
+                review_status=o.review_status,
+                decision_pass=o.decision_pass,
+            )
+            for o in outs
+        ]
+        # Restore batch comments from outputs so finalize_v6_fresh_analysis_result
+        # produces the exact production aggregate.
+        from review_sensei_github.v6_fresh_analysis import restore_v6_finding
+
+        per_batch = [
+            replace(r, comments=tuple(restore_v6_finding(f) for f in o.findings))
+            for r, o in zip(per_batch, outs, strict=True)
+        ]
+        assessments = {}
+        for idx in fixed_indices:
+            pf = priors[idx]
+            key = exact_prior_thread_key(pf, HEAD_A)
+            self.assertIsNotNone(key)
+            assessments[key] = PriorFindingResolution(
+                fingerprint=pf.fingerprint,
+                head_sha=HEAD_A,
+                status="fixed",
+                reason="Verified exact replacement adds explicit guard check.",
+                evidence_path=pf.path,
+                evidence_excerpt="+    if value is None: return None",
+            )
+        original_context = replace(
+            self.context,
+            planned_batches=original_batches,
+            prior_head_sha=BASE_SHA,
+            prior_findings=priors,
+            resolved_prior_findings=(),
+        )
+        env = finalize_v6_fresh_analysis_result(
+            original_context, per_batch, assessments=assessments
+        )[0][0]
+        self.payload = (env,)
+        payload_sha = canonical_sha256(self.payload)
+        self.result = replace(
+            self.result,
+            findings_payload=self.payload,
+            payload_sha256=payload_sha,
+        )
+        self.ledger = replace(
+            self.ledger,
+            batch_plans=(plan,),
+            batch_dispatches=sends,
+            batch_outputs=outs,
+            unresolved_results=(self.result,),
+            intents=(replace(self.ledger.intents[0], payload_sha256=payload_sha),),
+            receipts=(replace(self.ledger.receipts[0], payload_sha256=payload_sha),),
+        )
+        return env, digest
+
+    def _blocking_priors(self, count: int) -> tuple[PriorFinding, ...]:
+        return tuple(
+            PriorFinding.from_mapping(
+                {
+                    "path": "src/a.py",
+                    "side": "RIGHT",
+                    "line": i + 1,
+                    "body": f"Require bounds check for case {i}.",
+                    "blocking": True,
+                    "effective_blocking": True,
+                    "needs_human": False,
+                    "thread_id": f"thread-{i}",
+                },
+                prior_head_sha=BASE_SHA,
+            )
+            for i in range(count)
+        )
+
+    def test_auto_resolved_single_prior_1_to_0_replays_without_dispositions(self):
+        # Shape of review-sensei#920: 1 prior blocking thread auto-resolved as fixed,
+        # live prior_findings == (), disposed_instances == (), no carried_forward_findings.
+        for context_prior_head in (BASE_SHA, None):
+            with self.subTest(context_prior_head=context_prior_head):
+                priors = self._blocking_priors(1)
+                env, plan_sha = self._build_mixed_prior_fixture(
+                    priors=priors,
+                    fixed_indices=(0,),
+                    live_indices=(),
+                    disposed_indices=(),
+                    context_prior_head_sha=context_prior_head,
+                )
+                self.assertNotIn("carried_forward_findings", env)
+                self.assertIn("verified_prior_thread_fixes", env)
+                self.assertEqual(self.context.prior_findings, ())
+                replay = self.recover()
+                self.assertIsNotNone(replay)
+                self.assertEqual(
+                    replay.context.planned_batches[0].to_plan_dict(),
+                    self.ledger.batch_plans[0].batches[0],
+                )
+                self.assertEqual(replay.coverage.source_operation_id, self.op)
+                self.assertEqual(
+                    canonical_sha256(record_to_dict(self.ledger.batch_plans[0])),
+                    plan_sha,
+                )
+                if context_prior_head is None:
+                    self.measure.assert_called_once_with(
+                        priors,
+                        self.context.planned_batches,
+                        prior_head_sha=BASE_SHA,
+                    )
+                else:
+                    self.measure.assert_called_once_with(
+                        priors, self.context.planned_batches
+                    )
+
+    def test_mixed_fixed_and_uncertain_replays_without_dispositions(self):
+        # Shape of qa-sensei#107: 2 auto-resolved fixed + 2 open uncertain threads.
+        priors = self._blocking_priors(4)
+        env, _ = self._build_mixed_prior_fixture(
+            priors=priors,
+            fixed_indices=(0, 2),
+            live_indices=(1, 3),
+            disposed_indices=(),
+        )
+        self.assertEqual(len(env["carried_forward_findings"]), 2)
+        self.assertEqual(len(env["verified_prior_thread_fixes"]["rows"]), 2)
+        self.assertEqual(
+            [row["status"] for row in env["prior_finding_dispositions"]],
+            ["fixed", "uncertain", "fixed", "uncertain"],
+        )
+        replay = self.recover()
+        self.assertIsNotNone(replay)
+        self.assertEqual(
+            replay.context.planned_batches[0].to_plan_dict(),
+            self.ledger.batch_plans[0].batches[0],
+        )
+        self.measure.assert_called_once_with(priors, self.context.planned_batches)
+
+    def test_mixed_fixed_and_maintainer_disposed_replays(self):
+        priors = self._blocking_priors(3)
+        self._build_mixed_prior_fixture(
+            priors=priors,
+            fixed_indices=(0,),
+            live_indices=(2,),
+            disposed_indices=(1,),
+        )
+        replay = self.recover()
+        self.assertIsNotNone(replay)
+        self.assertEqual(
+            replay.context.planned_batches[0].to_plan_dict(),
+            self.ledger.batch_plans[0].batches[0],
+        )
+        self.measure.assert_called_once_with(priors, self.context.planned_batches)
+
+    def test_partial_resolution_sweep_keeps_still_open_fixed_row_live(self):
+        # RS-1024AD: Run 1 verified fixes for both thread-0 and thread-1,
+        # resolved thread-0, and stopped before resolving thread-1.
+        # thread-1 remains in context.prior_findings and must be reconstructed
+        # from the authenticated live row while staying open in replay.context.
+        priors = self._blocking_priors(2)
+        env, _ = self._build_mixed_prior_fixture(
+            priors=priors,
+            fixed_indices=(0, 1),
+            live_indices=(1,),
+            resolved_indices=(0,),
+            disposed_indices=(),
+        )
+        self.assertEqual(
+            [row["status"] for row in env["prior_finding_dispositions"]],
+            ["fixed", "fixed"],
+        )
+        replay = self.recover()
+        self.assertIsNotNone(replay)
+        self.assertEqual(replay.context.prior_findings, (priors[1],))
+        self.assertEqual(
+            replay.context.planned_batches[0].to_plan_dict(),
+            self.ledger.batch_plans[0].batches[0],
+        )
+        self.measure.assert_called_once_with(priors, self.context.planned_batches)
+
+        # Fail closed if a fixed thread appears in both live and resolved inputs.
+        self.assertIsNone(
+            self.recover(
+                context=replace(
+                    self.context,
+                    resolved_prior_findings=(priors[0], priors[1]),
+                )
+            )
+        )
+
+    def test_mixed_fixed_replay_fails_closed_on_missing_or_tampered_proof(self):
+        # 1. status == "fixed" missing from verified_prior_thread_fixes
+        priors = self._blocking_priors(2)
+        env, _ = self._build_mixed_prior_fixture(
+            priors=priors, fixed_indices=(0,), live_indices=(1,), disposed_indices=()
+        )
+        no_proof = {k: v for k, v in env.items() if k != "verified_prior_thread_fixes"}
+        no_proof_sha = canonical_sha256((no_proof,))
+        res = replace(
+            self.result, findings_payload=(no_proof,), payload_sha256=no_proof_sha
+        )
+        led = replace(
+            self.ledger,
+            unresolved_results=(res,),
+            intents=(replace(self.ledger.intents[0], payload_sha256=no_proof_sha),),
+            receipts=(replace(self.ledger.receipts[0], payload_sha256=no_proof_sha),),
+        )
+        self.assertIsNone(self.recover(ledger=led, unresolved_results=(res,)))
+
+        # 2. status == "uncertain" missing without maintainer disposition
+        self._build_mixed_prior_fixture(
+            priors=priors, fixed_indices=(0,), live_indices=(), disposed_indices=()
+        )
+        self.assertIsNone(self.recover())
+
+        # 3. tampered resolved thread text/fingerprint
+        self._build_mixed_prior_fixture(
+            priors=priors, fixed_indices=(0,), live_indices=(1,), disposed_indices=()
+        )
+        tampered = replace(priors[0], body="Tampered prior finding prose.")
+        self.assertIsNone(
+            self.recover(
+                context=replace(self.context, resolved_prior_findings=(tampered,))
+            )
+        )
+
+        # 4. mismatched prior_head_sha on context
+        self.assertIsNone(
+            self.recover(context=replace(self.context, prior_head_sha="e" * 40))
+        )
+
+        # 5. mismatched prior_head_sha inside prior_finding_dispositions
+        bad_disp_env = dict(env)
+        bad_disp_env["prior_finding_dispositions"] = [
+            dict(row, prior_head_sha="e" * 40) if idx == 0 else row
+            for idx, row in enumerate(env["prior_finding_dispositions"])
+        ]
+        bad_disp_sha = canonical_sha256((bad_disp_env,))
+        res_bad = replace(
+            self.result,
+            findings_payload=(bad_disp_env,),
+            payload_sha256=bad_disp_sha,
+        )
+        led_bad = replace(
+            self.ledger,
+            unresolved_results=(res_bad,),
+            intents=(replace(self.ledger.intents[0], payload_sha256=bad_disp_sha),),
+            receipts=(replace(self.ledger.receipts[0], payload_sha256=bad_disp_sha),),
+        )
+        self.assertIsNone(self.recover(ledger=led_bad, unresolved_results=(res_bad,)))
+
+        # 6. all uncertain with empty disposed_instances
+        self._build_mixed_prior_fixture(
+            priors=priors, fixed_indices=(), live_indices=(1,), disposed_indices=()
+        )
+        self.assertIsNone(self.recover())
+
+        # 7. duplicate resolved prior finding sharing thread_id
+        self._build_mixed_prior_fixture(
+            priors=priors, fixed_indices=(0,), live_indices=(1,), disposed_indices=()
+        )
+        self.assertIsNone(
+            self.recover(
+                context=replace(
+                    self.context,
+                    resolved_prior_findings=(priors[0], priors[0]),
+                )
+            )
+        )
+
+        # 8. verified_prior_thread_fixes present with no fixed disposition row
+        self._build_mixed_prior_fixture(
+            priors=priors, fixed_indices=(0,), live_indices=(1,), disposed_indices=()
+        )
+        inconsistent = dict(env)
+        inconsistent["prior_finding_dispositions"] = [
+            dict(row, status="uncertain") if row["status"] == "fixed" else row
+            for row in env["prior_finding_dispositions"]
+        ]
+        inc_sha = canonical_sha256((inconsistent,))
+        res_inc = replace(
+            self.result,
+            findings_payload=(inconsistent,),
+            payload_sha256=inc_sha,
+        )
+        led_inc = replace(
+            self.ledger,
+            unresolved_results=(res_inc,),
+            intents=(replace(self.ledger.intents[0], payload_sha256=inc_sha),),
+            receipts=(replace(self.ledger.receipts[0], payload_sha256=inc_sha),),
+        )
+        self.assertIsNone(self.recover(ledger=led_inc, unresolved_results=(res_inc,)))
+
+        # 9. malformed/unhashable disposition status values fail closed (RS-F1689F / RS-810FD3):
+        # keep the valid fixed row and its proof intact and mutate the uncertain row
+        # so execution reaches the isinstance(status, str) guard directly.
+        self.assertEqual(env["prior_finding_dispositions"][0]["status"], "fixed")
+        self.assertEqual(env["prior_finding_dispositions"][1]["status"], "uncertain")
+        for bad_status in (["fixed"], {"status": "fixed"}, None, 123):
+            with self.subTest(bad_status=bad_status):
+                malformed = dict(env)
+                malformed["prior_finding_dispositions"] = [
+                    dict(row, status=bad_status) if idx == 1 else row
+                    for idx, row in enumerate(env["prior_finding_dispositions"])
+                ]
+                mal_sha = canonical_sha256((malformed,))
+                res_mal = replace(
+                    self.result,
+                    findings_payload=(malformed,),
+                    payload_sha256=mal_sha,
+                )
+                led_mal = replace(
+                    self.ledger,
+                    unresolved_results=(res_mal,),
+                    intents=(replace(self.ledger.intents[0], payload_sha256=mal_sha),),
+                    receipts=(
+                        replace(self.ledger.receipts[0], payload_sha256=mal_sha),
+                    ),
+                )
+                self.assertIsNone(
+                    self.recover(ledger=led_mal, unresolved_results=(res_mal,))
+                )
+
+    def test_engine_routes_empty_disposed_fixed_priors_to_deferred_decision(self):
+        from unittest.mock import patch
+
+        from review_sensei_github.v6_deferred_decision import (
+            DeferredDecisionPassOutcome,
+        )
+        from review_sensei_github.v6_recovery_engine import RecoveryHold
+
+        priors = self._blocking_priors(1)
+        self._build_mixed_prior_fixture(
+            priors=priors,
+            fixed_indices=(0,),
+            live_indices=(),
+            disposed_indices=(),
+            context_prior_head_sha=BASE_SHA,
+        )
+        engine, request, _ = self._engine_fixture(enabled=False)
+        self.assertEqual(request.remaining_disposed_instances, frozenset())
+
+        def stop_at_decision(**kw):
+            self.assertEqual(kw["context"].prior_findings, ())
+            self.assertTrue(kw["reset_window_allowance"])
+            self.assertEqual(kw["remaining_review_calls"], 4)
+            return DeferredDecisionPassOutcome(
+                tuple(kw["batch_results"]),
+                hold_blocker="v6_deferred_decision_budget_exhausted",
+            )
+
+        with (
+            patch(
+                "review_sensei_github.v6_recovery_engine.execute_v6_batch",
+                side_effect=AssertionError("primary must not run"),
+            ) as primary,
+            patch(
+                "review_sensei_github.v6_recovery_engine.run_deferred_decision_pass",
+                side_effect=stop_at_decision,
+            ) as decision,
+        ):
+            out = engine.recover_and_publish(request)
+        self.assertIsInstance(out, RecoveryHold)
+        self.assertEqual(out.blocker, "v6_deferred_decision_budget_exhausted")
+        self.assertEqual(out.model_calls_started, 0)
+        decision.assert_called_once()
+        primary.assert_not_called()
+
+    def test_cold_replay_via_real_load_prior_finding_history_after_auto_resolve(self):
+        # RS-B5B9BB: start from a real published prior review whose thread is
+        # marked resolved, load history via load_prior_finding_history, and run
+        # review remaining with no maintainer disposition.
+        from unittest.mock import patch
+
+        from review_sensei_github.v6_credential_matrix import (
+            WORKFLOW_READ_ONLY_SCOPES,
+            GitHubEventKind,
+        )
+        from review_sensei_github.v6_deferred_decision import (
+            DeferredDecisionPassOutcome,
+        )
+        from review_sensei_github.v6_finding_history import (
+            PriorFindingResolution,
+            exact_prior_thread_key,
+            load_prior_finding_history,
+        )
+        from review_sensei_github.v6_fresh_analysis import restore_v6_finding
+        from review_sensei_github.v6_recovery_engine import (
+            MutationSanityBound,
+            RecoveryHold,
+            V6RecoveryEngine,
+            _effect_tag,
+        )
+        from review_sensei_github.v6_recovery_ledger import format_v6_record_marker
+        from review_sensei_github.v6_transport import DualCredentialGitHubClient
+
+        from tests.github.test_v6_remaining_review import (
+            REPO_ID,
+            SLOT_REM,
+            _fence_verifier,
+            _make_owner_record,
+            _make_recovery_request,
+            _ScriptedTransport,
+        )
+        from tests.github.test_v6_wave2b_integration import APP_ID, _Wave2BHarness
+
+        harness = _Wave2BHarness("runTest")
+        harness.setUp()
+        # addCleanup runs LIFO: register doCleanups first so tearDown runs before
+        # doCleanups, matching unittest.TestCase.run() and restoring os.environ.
+        self.addCleanup(harness.doCleanups)
+        self.addCleanup(harness.tearDown)
+
+        prior_comment = ReviewComment(
+            path="src/a.py",
+            line=1,
+            side="RIGHT",
+            body="Require bounds check for case 0.",
+            blocking=True,
+            effective_blocking=True,
+            needs_human=False,
+        )
+        harness._seed_review_envelope_and_thread(
+            comments=(prior_comment,), review_head=BASE_SHA
+        )
+        harness.pr.review_threads[0]["isResolved"] = True
+        thread_id = harness.pr.review_threads[0]["id"]
+        bot_user_id = harness.pr.reviews[-1]["user"]["id"]
+
+        def read_wf(call):
+            if call["path"] == f"/repos/{OWNER}/{REPO}/compare/{BASE_SHA}...{HEAD_A}":
+                return (
+                    200,
+                    {},
+                    {
+                        "status": "identical",
+                        "merge_base_commit": {"sha": BASE_SHA},
+                        "files": [],
+                    },
+                )
+            return harness.pr.handle_wf(call)
+
+        # Observe the resolved prior thread through the real history loader.
+        history = load_prior_finding_history(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            current_head_sha=HEAD_A,
+            workflow_token_transport=_ScriptedTransport(read_wf),
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            expected_app_id=APP_ID,
+            expected_bot_user_id=bot_user_id,
+        )
+        self.assertEqual(history.prior_head_sha, BASE_SHA)
+        self.assertEqual(history.prior_findings, ())
+        self.assertEqual(len(history.resolved_prior_findings), 1)
+        resolved_pf = history.resolved_prior_findings[0]
+        self.assertEqual(resolved_pf.thread_id, thread_id)
+
+        # Build Run 1's retained partial result & ledger using resolved_pf as
+        # the prior finding that Run 1 auto-resolved as fixed.
+        self._fixture(1)
+        priors = (resolved_pf,)
+
+        def sized(selected, current, *, prior_head_sha=None):
+            effective_sha = (
+                history.prior_head_sha if prior_head_sha is None else prior_head_sha
+            )
+            sha_tag = 0 if effective_sha is None else 1
+            return tuple(
+                replace(
+                    b,
+                    prompt_bytes=100 + len(selected) + sha_tag,
+                    sized_request_bytes=200 + len(selected) + sha_tag,
+                )
+                for b in current
+            )
+
+        base_batches = tuple(
+            replace(b, input_window_bytes=4096) for b in self.context.planned_batches
+        )
+        original_batches = sized(priors, base_batches, prior_head_sha=BASE_SHA)
+        current_batches = sized(
+            history.prior_findings,
+            base_batches,
+            prior_head_sha=history.prior_head_sha,
+        )
+        context = replace(
+            self.context,
+            planned_batches=current_batches,
+            prior_head_sha=history.prior_head_sha,
+            prior_findings=history.prior_findings,
+            resolved_prior_findings=history.resolved_prior_findings,
+            measure_retained_priors=Mock(side_effect=sized),
+        )
+        plan, _, _ = _make_batch_plan(
+            operation_id=self.op,
+            head_sha=HEAD_A,
+            inv_sha=context.inventory_sha256,
+            policy_digest=context.policy_digest,
+            config_digest=context.configuration_digest,
+            batches=original_batches,
+            max_provider_calls=4,
+        )
+        plan = replace(plan, primary_call_budget=True)
+        plan_digest = canonical_sha256(record_to_dict(plan))
+        sends = tuple(
+            replace(
+                d,
+                plan_sha256=plan_digest,
+                prompt_sha256=canonical_sha256(plan.batches[i]),
+            )
+            for i, d in enumerate(self.ledger.batch_dispatches)
+        )
+        outs = tuple(
+            replace(o, plan_sha256=plan_digest) for o in self.ledger.batch_outputs
+        )
+        per_batch = [
+            ReviewResult(
+                summary=o.summary,
+                comments=tuple(restore_v6_finding(f) for f in o.findings),
+                provider=o.provider,
+                model=o.model,
+                review_status=o.review_status,
+                decision_pass=o.decision_pass,
+            )
+            for o in outs
+        ]
+        key = exact_prior_thread_key(resolved_pf, HEAD_A)
+        self.assertIsNotNone(key)
+        env = finalize_v6_fresh_analysis_result(
+            replace(
+                context,
+                planned_batches=original_batches,
+                prior_head_sha=BASE_SHA,
+                prior_findings=priors,
+                resolved_prior_findings=(),
+            ),
+            per_batch,
+            assessments={
+                key: PriorFindingResolution(
+                    fingerprint=resolved_pf.fingerprint,
+                    head_sha=HEAD_A,
+                    status="fixed",
+                    reason="Verified exact replacement adds explicit guard check.",
+                    evidence_path=resolved_pf.path,
+                    evidence_excerpt="+    if value is None: return None",
+                )
+            },
+        )[0][0]
+        payload = (env,)
+        payload_sha = canonical_sha256(payload)
+        result = replace(
+            self.result, findings_payload=payload, payload_sha256=payload_sha
+        )
+        intent = replace(self.ledger.intents[0], payload_sha256=payload_sha)
+        receipt = replace(self.ledger.receipts[0], payload_sha256=payload_sha)
+
+        harness.pr.base_sha = context.base_sha
+        harness.pr.native_review_diff = "".join(
+            b.diff_text for b in context.planned_batches
+        )
+        source_owner = _make_owner_record(
+            slot_key=SLOT_REM,
+            generation=1,
+            lease_epoch=1,
+            operation_id=self.op,
+            pr_head_sha=HEAD_A,
+        )
+        for marker in (source_owner, plan, *sends, *outs, result, intent, receipt):
+            harness.pr.add_comment(format_v6_record_marker(marker), is_app=True)
+        harness.pr.add_review(
+            f"Partial review\n\n{_effect_tag(self.op, payload_sha)}",
+            commit_id=HEAD_A,
+            is_app=True,
+            state="COMMENTED",
+        )
+
+        op = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:18"
+        request = replace(
+            _make_recovery_request(
+                operation_id=op,
+                event=GitHubEventKind.ISSUE_COMMENT,
+                context_loader=lambda: context,
+                review_remaining=True,
+                generation=2,
+                owner_marker=_make_owner_record(
+                    slot_key=SLOT_REM,
+                    generation=2,
+                    lease_epoch=2,
+                    operation_id=op,
+                    pr_head_sha=HEAD_A,
+                ),
+            ),
+            remaining_disposed_instances=frozenset(),
+        )
+        engine = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(read_wf),
+                broker_app_transport=_ScriptedTransport(harness.pr.handle_app),
+            ),
+            now_fn=lambda: 1700000000.0,
+            sleeper=lambda _: None,
+            broker_fence_verifier=_fence_verifier,
+            mutation_bound=MutationSanityBound(max_writes=64),
+        )
+
+        def stop_at_decision(**kw):
+            self.assertEqual(kw["context"].prior_findings, ())
+            self.assertEqual(kw["context"].prior_head_sha, BASE_SHA)
+            self.assertEqual(
+                kw["context"].planned_batches[0].to_plan_dict(), plan.batches[0]
+            )
+            self.assertTrue(kw["reset_window_allowance"])
+            self.assertEqual(kw["remaining_review_calls"], 4)
+            # Current remaining window performed zero primary calls; Run 1's
+            # original primary-call accounting is preserved on outputs_by_id.
+            self.assertEqual(kw["primary_usage"].provider_calls, 0)
+            output = next(iter(kw["outputs_by_id"].values()))
+            self.assertEqual(output.operation_id, self.op)
+            self.assertEqual(output.accounting.usage.provider_calls, 2)
+            self.assertEqual(output.accounting.usage.decision_api_calls, 1)
+            self.assertEqual(output.accounting.deadline_ms, 42000)
+            return DeferredDecisionPassOutcome(
+                tuple(kw["batch_results"]),
+                hold_blocker="v6_deferred_decision_budget_exhausted",
+            )
+
+        with (
+            patch(
+                "review_sensei_github.v6_recovery_engine.execute_v6_batch",
+                side_effect=AssertionError("primary must not run"),
+            ) as primary,
+            patch(
+                "review_sensei_github.v6_recovery_engine.run_deferred_decision_pass",
+                side_effect=stop_at_decision,
+            ) as decision,
+        ):
+            out = engine.recover_and_publish(request)
+        self.assertIsInstance(out, RecoveryHold)
+        self.assertEqual(out.blocker, "v6_deferred_decision_budget_exhausted")
+        self.assertEqual(out.model_calls_started, 0)
+        decision.assert_called_once()
+        primary.assert_not_called()

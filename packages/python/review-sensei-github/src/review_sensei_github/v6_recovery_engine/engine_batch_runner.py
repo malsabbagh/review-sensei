@@ -1131,10 +1131,7 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                     unresolved_results=tuple(retained_unresolved),
                 )
             except ReviewInputError as exc:
-                if (
-                    exc.diagnostic == "v6_remaining_requires_retained_coverage"
-                    and scoped_request.remaining_disposed_instances
-                ):
+                if exc.diagnostic == "v6_remaining_requires_retained_coverage":
                     historical_replay = decision_plan_replay(
                         context=context,
                         ledger=collected,

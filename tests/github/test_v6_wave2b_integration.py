@@ -32,6 +32,7 @@ from review_sensei_github.v6_credential_matrix import (
 )
 from review_sensei_github.v6_finding_history import (
     PriorFinding,
+    PriorFindingHistory,
     load_prior_finding_history,
 )
 from review_sensei_github.v6_fresh_analysis import (
@@ -55,8 +56,13 @@ from review_sensei_github.v6_pilot_runner import (
     run_v6_pilot,
 )
 from review_sensei_github.v6_post_delivery import (
+    _MAX_APPROVAL_INTENT_ID_BYTES,
     V6ApprovalWriter,
+    _approval_intent_id,
     _approval_payload,
+    _publish_eligible_approval,
+    _ReviewEvidence,
+    _superseded_root_digest,
     run_v6_post_delivery,
 )
 from review_sensei_github.v6_recovery_engine import (
@@ -68,10 +74,12 @@ from review_sensei_github.v6_recovery_engine import (
 from review_sensei_github.v6_recovery_ledger import (
     BatchDispatchRecord,
     BatchOutputRecord,
+    BatchPlanManifestRecord,
     BatchPlanRecord,
     CompletionReceiptRecord,
     MaintainerStateRecord,
     NonSubmissionProofRecord,
+    OwnerMarkerRecord,
     ResultManifestRecord,
     ResultPartRecord,
     UnresolvedResultRecord,
@@ -80,6 +88,7 @@ from review_sensei_github.v6_recovery_ledger import (
     extract_v6_record_markers,
     format_v6_record_comment,
     format_v6_record_marker,
+    parse_v6_record_marker,
     record_to_dict,
 )
 from review_sensei_github.v6_transport import (
@@ -517,6 +526,8 @@ class _Wave2BHarness(unittest.TestCase):
         write_result: Callable[[UnresolvedResultRecord], object] | None = None,
         review_head: str = HEAD_A,
         suffix: str | None = None,
+        policy_digest: str | None = None,
+        configuration_digest: str | None = None,
     ) -> list[str]:
         result = ReviewResult(
             summary="Review complete",
@@ -526,6 +537,10 @@ class _Wave2BHarness(unittest.TestCase):
             review_status=review_status,
         )
         policy, configuration = self._trusted_digests()
+        if policy_digest is not None:
+            policy = policy_digest
+        if configuration_digest is not None:
+            configuration = configuration_digest
         payloads, digests = _review_result_to_unresolved_payload(
             result,
             diff_sha256="d" * 64,
@@ -1363,9 +1378,32 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         original_comments = copy.deepcopy(self.pr.comments)
         original = self.pr.reviews[0].copy()
         self.source_comment.update(id=494, body="@reviewsensei rescan")
-        with patch(
-            "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
-            return_value=context or self._fresh_context(),
+        send = self.pr.handle_app
+
+        def stamp_new_review(call):
+            result = send(call)
+            if (
+                call["method"] == "POST"
+                and call["path"].endswith("/reviews")
+                and self.pr.reviews
+                and "submitted_at" not in self.pr.reviews[-1]
+            ):
+                stamp = f"2026-12-15T00:00:0{len(self.pr.reviews) - 1}Z"
+                self.pr.reviews[-1]["submitted_at"] = stamp
+                if (
+                    isinstance(result, tuple)
+                    and len(result) == 3
+                    and isinstance(result[2], dict)
+                ):
+                    result[2]["submitted_at"] = stamp
+            return result
+
+        with (
+            patch.object(self.pr, "handle_app", side_effect=stamp_new_review),
+            patch(
+                "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+                return_value=context or self._fresh_context(),
+            ),
         ):
             rc, fresh = self._invoke_cli("issue_comment")
         self.assertEqual(rc, 0, fresh)
@@ -1376,6 +1414,1786 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         for saved in original_comments:
             self.assertIn(saved, self.pr.comments)
         return fresh
+
+    def _seed_original_finding(
+        self,
+        *,
+        needs_human: bool = False,
+        review_status: str = "partial",
+        blocking: bool = True,
+        policy_digest: str | None = None,
+        configuration_digest: str | None = None,
+    ) -> None:
+        self._seed_review_envelope_and_thread(
+            comments=(
+                ReviewComment(
+                    path="src/a.py",
+                    line=1,
+                    side="RIGHT",
+                    severity="high" if blocking else "low",
+                    category="correctness",
+                    body="Keep the original value.",
+                    blocking=blocking,
+                    effective_blocking=blocking,
+                    needs_human=needs_human,
+                ),
+            ),
+            review_status=review_status,
+            policy_digest=policy_digest,
+            configuration_digest=configuration_digest,
+        )
+        if self.pr.reviews and "submitted_at" not in self.pr.reviews[-1]:
+            self.pr.reviews[-1]["submitted_at"] = "2026-12-15T00:00:00Z"
+        policy, configuration = self._trusted_digests()
+        base_sha = self.pull["base"]["sha"]
+        self.pr.add_comment(
+            format_v6_record_marker(
+                BatchPlanRecord(
+                    record_id="plan:op-initial-review",
+                    operation_id="op-initial-review",
+                    base_sha=base_sha,
+                    merge_base_sha=base_sha,
+                    pr_head_sha=HEAD_A,
+                    inventory_sha256="c" * 64,
+                    policy_digest=policy_digest or policy,
+                    configuration_digest=configuration_digest or configuration,
+                    max_provider_calls=2,
+                    batches=(),
+                    non_text_changes=(),
+                )
+            ),
+            is_app=True,
+        )
+
+    def _approved_rescan_over_partial(
+        self, *, rescan_base: str | None = None, blocking: bool = True
+    ) -> None:
+        self._seed_original_finding(blocking=blocking)
+        if rescan_base is not None:
+            # Retarget the live PR before constructing the second review.
+            # Each publication keeps its own valid base and receipts.
+            self.pull["base"]["sha"] = self.pr.base_sha = rescan_base
+        fresh = self._rescan_above_original_thread()
+        self.assertEqual(fresh["approval_review_id"], self.pr.reviews[-1]["id"])
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+        self._stamp_review_order()
+
+    def _stamp_review_order(self) -> None:
+        # The synthetic API has no clock. Model the timestamps returned by
+        # GitHub for the original review, subsequent review and approval.
+        self.assertEqual(len(self.pr.reviews), 3)
+        for index, row in enumerate(self.pr.reviews):
+            row["submitted_at"] = f"2026-12-15T00:00:0{index}Z"
+
+    def _successor_history(self, head: str) -> PriorFindingHistory:
+        self.pull["head"]["sha"] = self.pr.head_sha = self.store.live_head_sha = head
+
+        def read(call):
+            if "/compare/" in call["path"]:
+                return (
+                    200,
+                    {},
+                    {
+                        "status": "ahead",
+                        "merge_base_commit": {
+                            "sha": call["path"].split("/compare/")[1].split("...")[0]
+                        },
+                        "files": [
+                            {
+                                "filename": "src/b.py",
+                                "status": "modified",
+                                "patch": "@@ -1 +1 @@\n-old\n+new",
+                            }
+                        ],
+                    },
+                )
+            return self.pr.handle_wf(call)
+
+        return load_prior_finding_history(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            current_head_sha=head,
+            workflow_token_transport=_ScriptedTransport(read),
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            expected_app_id=APP_ID,
+            expected_bot_user_id=self.pr.reviews[-1]["user"]["id"],
+        )
+
+    def _review_successor(
+        self, head: str, history: PriorFindingHistory
+    ) -> tuple[int, dict[str, Any]]:
+        self.pr.run_id += 1
+        event = self._event("pull_request")
+        event["action"] = "synchronize"
+        context = replace(
+            self._fresh_context(),
+            head_sha=head,
+            repository_id=REPO_ID,
+            prior_head_sha=history.prior_head_sha,
+            prior_findings=history.prior_findings,
+        )
+        with (
+            patch.dict(os.environ, {"GITHUB_RUN_ID": str(self.pr.run_id)}),
+            patch(
+                "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+                return_value=context,
+            ),
+        ):
+            return self._invoke_cli(
+                "pull_request", event, require_published_verdict=True
+            )
+
+    def test_approved_rescan_of_partial_review_stays_superseded_on_next_head(
+        self,
+    ) -> None:
+        self._approved_rescan_over_partial()
+        previous = copy.deepcopy(self.pr.reviews)
+        head = "d" * 40
+        history = self._successor_history(head)
+        self.assertEqual(history.prior_head_sha, HEAD_A)
+        self.assertEqual(history.prior_findings, ())
+        rc, out = self._review_successor(head, history)
+        self.assertEqual((rc, out["check_conclusion"]), (0, "success"), out)
+        self.assertEqual(out["approval_review_id"], self.pr.reviews[-1]["id"])
+        self.assertEqual(self.pr.reviews[-1]["commit_id"], head)
+        self.assertEqual(self.pr.reviews[: len(previous)], previous)
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+
+    def test_historical_rescan_proofs_are_loaded_only_for_the_requested_head(
+        self,
+    ) -> None:
+        self._approved_rescan_over_partial()
+        original, rescan, _ = self.pr.reviews
+        unrelated = [
+            {**row, "id": row["id"] + 100_000, "commit_id": "e" * 40}
+            for row in self.pr.reviews
+        ]
+        reviews = [*self.pr.reviews, *unrelated]
+
+        def snapshot() -> _ReviewEvidence:
+            return _ReviewEvidence(
+                repository=f"{OWNER}/{REPO}",
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha="d" * 40,
+                app_id=APP_ID,
+                app_slug="reviewsensei[bot]",
+                configured_bot_id=original["user"]["id"],
+                fetch_comments=lambda: self.pr.comments,
+                fetch_reviews=lambda: reviews,
+            )
+
+        evidence = snapshot()
+        (instance,) = evidence.review_targets(original["id"]).instances
+        with patch.object(
+            evidence, "_proof_for_review", wraps=evidence._proof_for_review
+        ) as proof:
+            for _ in range(2):
+                self.assertTrue(
+                    evidence.superseded_partial(
+                        original["id"], instance, thread_id="THREAD-1"
+                    )
+                )
+            self.assertFalse(
+                evidence.superseded_partial(
+                    original["id"], instance, thread_id="THREAD-2"
+                )
+            )
+        ids = [call.args[0] for call in proof.call_args_list]
+        self.assertEqual(ids.count(rescan["id"]), 1)
+        self.assertFalse(set(ids).intersection(row["id"] for row in unrelated))
+        # Attribution and ID uniqueness still cover the entire snapshot.
+        reviews.append(dict(unrelated[0]))
+        self.assertFalse(
+            snapshot().superseded_partial(
+                original["id"], instance, thread_id="THREAD-1"
+            )
+        )
+
+    def test_rescan_with_changed_policy_cannot_retire_partial_finding(self) -> None:
+        self._assert_changed_binding_blocks_rescan(policy_digest="1" * 64)
+
+    def test_rescan_with_changed_config_cannot_retire_partial_finding(self) -> None:
+        self._assert_changed_binding_blocks_rescan(configuration_digest="2" * 64)
+
+    def _assert_changed_binding_blocks_rescan(
+        self,
+        *,
+        policy_digest: str | None = None,
+        configuration_digest: str | None = None,
+    ) -> None:
+        self._seed_original_finding(
+            review_status="partial",
+            policy_digest=policy_digest,
+            configuration_digest=configuration_digest,
+        )
+        fresh = self._rescan_above_original_thread()
+        self.assertIn(
+            "approval_blocking_thread_open", fresh["post_delivery_diagnostics"]
+        )
+        self.assertNotIn("approval_review_id", fresh)
+        self.assertEqual(
+            [r["state"] for r in self.pr.reviews], ["COMMENTED", "COMMENTED"]
+        )
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+
+    def test_rescan_proof_requires_matching_policy_and_config_binding(self) -> None:
+        other_policy = "1" * 64
+        other_config = "2" * 64
+        self._approved_rescan_over_partial()
+        original, scan, _ = self.pr.reviews
+        head = "d" * 40
+        (origin_entry, origin_rec) = [
+            (entry, record)
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, UnresolvedResultRecord)
+            and record.pr_head_sha == HEAD_A
+            and record.operation_id == "op-initial-review"
+        ][0]
+        base_sha = self.pull["base"]["sha"]
+        policy, _ = self._trusted_digests()
+
+        def assert_open() -> None:
+            (old,) = self._successor_history(head).prior_findings
+            self.assertEqual(old.thread_id, "THREAD-1")
+            self.assertTrue(old.blocks_approval)
+
+        original_digests = origin_rec.required_evidence_digests
+        mutations = (
+            (
+                "different_policy",
+                tuple(
+                    f"v6:policy_digest:{other_policy}"
+                    if d.startswith("v6:policy_digest:")
+                    else d
+                    for d in original_digests
+                ),
+            ),
+            (
+                "different_config",
+                tuple(
+                    f"v6:configuration_digest:{other_config}"
+                    if d.startswith("v6:configuration_digest:")
+                    else d
+                    for d in original_digests
+                ),
+            ),
+            (
+                "missing_policy",
+                tuple(
+                    d for d in original_digests if not d.startswith("v6:policy_digest:")
+                ),
+            ),
+            (
+                "missing_config",
+                tuple(
+                    d
+                    for d in original_digests
+                    if not d.startswith("v6:configuration_digest:")
+                ),
+            ),
+            (
+                "conflicting_config",
+                (*original_digests, f"v6:config:{other_config}"),
+            ),
+        )
+        for label, mutated in mutations:
+            new_rec = replace(origin_rec, required_evidence_digests=mutated)
+            with (
+                self.subTest(mutated=label),
+                patch.dict(origin_entry, body=format_v6_record_marker(new_rec)),
+            ):
+                assert_open()
+        # Confirm the unmutated baseline still passes.
+        self.assertEqual(self._successor_history(head).prior_findings, ())
+
+        # Replacing tags and plan together (or using a partless manifest) must
+        # fail when the receipted review_binding disagrees.
+        origin_plan_entry = next(
+            entry
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, BatchPlanRecord)
+            and record.operation_id == origin_rec.operation_id
+        )
+        without_plan = [row for row in self.pr.comments if row is not origin_plan_entry]
+        _, current_config = self._trusted_digests()
+        replacement_manifest = BatchPlanManifestRecord(
+            record_id=f"plan-manifest:{origin_rec.operation_id}",
+            operation_id=origin_rec.operation_id,
+            base_sha=base_sha,
+            merge_base_sha=base_sha,
+            pr_head_sha=HEAD_A,
+            inventory_sha256="c" * 64,
+            policy_digest=other_policy,
+            configuration_digest=current_config,
+            max_provider_calls=2,
+            plan_sha256="f" * 64,
+            total_parts=1,
+            part_record_ids=("plan-part:0",),
+            part_sha256s=("e" * 64,),
+            batch_count=0,
+        )
+        replaced_digests = tuple(
+            f"v6:policy_digest:{other_policy}"
+            if d.startswith("v6:policy_digest:")
+            else d
+            for d in original_digests
+        )
+        with (
+            patch.dict(
+                origin_entry,
+                body=format_v6_record_marker(
+                    replace(origin_rec, required_evidence_digests=replaced_digests)
+                ),
+            ),
+            patch.object(
+                self.pr,
+                "comments",
+                [
+                    *without_plan,
+                    {
+                        "id": 999996,
+                        "user": dict(original["user"]),
+                        "performed_via_github_app": {"id": APP_ID},
+                        "body": format_v6_record_marker(replacement_manifest),
+                    },
+                ],
+            ),
+        ):
+            assert_open()
+
+        # Removing the origin's BatchPlanRecord while keeping the receipted
+        # review_binding still passes (the receipt authenticates the binding).
+        with patch.object(self.pr, "comments", without_plan):
+            self.assertEqual(self._successor_history(head).prior_findings, ())
+
+        # Stripping review_binding from the envelope (even with matching tags,
+        # plan, and a matching receipt digest) must withhold supersession.
+        unbound_env = {
+            k: v
+            for k, v in origin_rec.findings_payload[0].items()
+            if k != "review_binding"
+        }
+        unbound_payload = (unbound_env,)
+        unbound_sha = canonical_sha256(unbound_payload)
+        unbound_rec = replace(
+            origin_rec,
+            payload_sha256=unbound_sha,
+            findings_payload=unbound_payload,
+        )
+        (origin_intent_entry, origin_intent) = [
+            (entry, record)
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, WriteIntentRecord)
+            and record.operation_id == origin_rec.operation_id
+        ][0]
+        (origin_receipt_entry, origin_receipt) = [
+            (entry, record)
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.github_effect_id == original["id"]
+        ][0]
+        old_tag = _effect_tag(origin_rec.operation_id, origin_rec.payload_sha256)
+        new_tag = _effect_tag(origin_rec.operation_id, unbound_sha)
+        with (
+            patch.dict(origin_entry, body=format_v6_record_marker(unbound_rec)),
+            patch.dict(
+                origin_intent_entry,
+                body=format_v6_record_marker(
+                    replace(origin_intent, payload_sha256=unbound_sha)
+                ),
+            ),
+            patch.dict(
+                origin_receipt_entry,
+                body=format_v6_record_marker(
+                    replace(origin_receipt, payload_sha256=unbound_sha)
+                ),
+            ),
+            patch.dict(
+                original,
+                body=original["body"].replace(old_tag, new_tag),
+            ),
+        ):
+            assert_open()
+            history = self._successor_history(head)
+            rc, out = self._review_successor(head, replace(history, prior_findings=()))
+            self.assertNotEqual(rc, 0)
+            self.assertIn(
+                "approval_blocking_thread_open", out["post_delivery_diagnostics"]
+            )
+            self.assertNotIn("approval_review_id", out)
+
+        # Editing a mismatched policy/config tag to match the rescan without
+        # rewriting the original receipt or plan must stay blocked.
+        mismatched_plan = BatchPlanRecord(
+            record_id="plan:op-initial-review",
+            operation_id=origin_rec.operation_id,
+            base_sha=base_sha,
+            merge_base_sha=base_sha,
+            pr_head_sha=HEAD_A,
+            inventory_sha256="c" * 64,
+            policy_digest=other_policy,
+            configuration_digest=current_config,
+            max_provider_calls=2,
+            batches=(),
+            non_text_changes=(),
+        )
+        (origin_receipt_before,) = [
+            record
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.github_effect_id == original["id"]
+        ]
+        with patch.dict(
+            origin_plan_entry, body=format_v6_record_marker(mismatched_plan)
+        ):
+            assert_open()
+            history = self._successor_history(head)
+            rc, out = self._review_successor(head, replace(history, prior_findings=()))
+            self.assertNotEqual(rc, 0)
+            self.assertIn(
+                "approval_blocking_thread_open", out["post_delivery_diagnostics"]
+            )
+            self.assertNotIn("approval_review_id", out)
+            (origin_receipt_after,) = [
+                record
+                for entry in self.pr.comments
+                for record in extract_v6_record_markers(entry["body"])
+                if isinstance(record, CompletionReceiptRecord)
+                and record.github_effect_id == original["id"]
+            ]
+            self.assertEqual(origin_receipt_after, origin_receipt_before)
+
+        # Missing configuration_digest must never be backfilled from a
+        # same-operation BatchPlanRecord (whether on another head or the same head).
+        missing_config = tuple(
+            d for d in original_digests if not d.startswith("v6:configuration_digest:")
+        )
+        _, current_config = self._trusted_digests()
+        for plan_label, plan_head in (("other_head", "e" * 40), ("same_head", HEAD_A)):
+            borrowed_plan = BatchPlanRecord(
+                record_id=f"plan:{origin_rec.operation_id}:{plan_label}",
+                operation_id=origin_rec.operation_id,
+                base_sha=base_sha,
+                merge_base_sha=base_sha,
+                pr_head_sha=plan_head,
+                inventory_sha256="c" * 64,
+                policy_digest=policy,
+                configuration_digest=current_config,
+                max_provider_calls=2,
+                batches=(),
+                non_text_changes=(),
+            )
+            with (
+                self.subTest(backfill=plan_label),
+                patch.dict(
+                    origin_entry,
+                    body=format_v6_record_marker(
+                        replace(origin_rec, required_evidence_digests=missing_config)
+                    ),
+                ),
+                patch.object(
+                    self.pr,
+                    "comments",
+                    [
+                        *self.pr.comments,
+                        {
+                            "id": 999998,
+                            "user": dict(original["user"]),
+                            "performed_via_github_app": {"id": APP_ID},
+                            "body": format_v6_record_marker(borrowed_plan),
+                        },
+                    ],
+                ),
+            ):
+                assert_open()
+                history = self._successor_history(head)
+                rc, out = self._review_successor(
+                    head, replace(history, prior_findings=())
+                )
+                self.assertNotEqual(rc, 0)
+                self.assertIn(
+                    "approval_blocking_thread_open", out["post_delivery_diagnostics"]
+                )
+                self.assertNotIn("approval_review_id", out)
+
+        # A same-operation BatchPlanRecord on another head also fails even when
+        # all tags are present on the result record.
+        mismatched_head_plan = BatchPlanRecord(
+            record_id=f"plan:{origin_rec.operation_id}:wrong-head",
+            operation_id=origin_rec.operation_id,
+            base_sha=base_sha,
+            merge_base_sha=base_sha,
+            pr_head_sha="e" * 40,
+            inventory_sha256="c" * 64,
+            policy_digest=policy,
+            configuration_digest=current_config,
+            max_provider_calls=2,
+            batches=(),
+            non_text_changes=(),
+        )
+        with patch.object(
+            self.pr,
+            "comments",
+            [
+                *self.pr.comments,
+                {
+                    "id": 999997,
+                    "user": dict(original["user"]),
+                    "performed_via_github_app": {"id": APP_ID},
+                    "body": format_v6_record_marker(mismatched_head_plan),
+                },
+            ],
+        ):
+            assert_open()
+
+        # A conflicting BatchPlanRecord for the rescan also withholds reuse.
+        scan_op = next(
+            record.operation_id
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.github_effect_id == scan["id"]
+        )
+        conflicting_plan = BatchPlanRecord(
+            record_id=f"plan:{scan_op}:conflict",
+            operation_id=scan_op,
+            base_sha=base_sha,
+            merge_base_sha=base_sha,
+            pr_head_sha=HEAD_A,
+            inventory_sha256="c" * 64,
+            policy_digest=policy,
+            configuration_digest=other_config,
+            max_provider_calls=2,
+            batches=(),
+            non_text_changes=(),
+        )
+        with patch.object(
+            self.pr,
+            "comments",
+            [
+                *self.pr.comments,
+                {
+                    "id": 999999,
+                    "user": dict(original["user"]),
+                    "performed_via_github_app": {"id": APP_ID},
+                    "body": format_v6_record_marker(conflicting_plan),
+                },
+            ],
+        ):
+            assert_open()
+            history = self._successor_history(head)
+            rc, out = self._review_successor(head, replace(history, prior_findings=()))
+            self.assertNotEqual(rc, 0)
+            self.assertIn(
+                "approval_blocking_thread_open", out["post_delivery_diagnostics"]
+            )
+            self.assertNotIn("approval_review_id", out)
+
+    def test_same_head_rescan_on_another_base_cannot_retire_the_original(self) -> None:
+        other_base = "c" * 40
+        self.assertNotEqual(self.pull["base"]["sha"], other_base)
+        self._seed_original_finding(blocking=True)
+        self.pull["base"]["sha"] = self.pr.base_sha = other_base
+        fresh = self._rescan_above_original_thread()
+        self.assertIn(
+            "approval_blocking_thread_open", fresh["post_delivery_diagnostics"]
+        )
+        self.assertNotIn("approval_review_id", fresh)
+        self.assertEqual(
+            [r["state"] for r in self.pr.reviews], ["COMMENTED", "COMMENTED"]
+        )
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+
+    def test_complete_review_without_confirmed_rescan_keeps_partial_blocker_open(
+        self,
+    ) -> None:
+        self._seed_original_finding(review_status="partial", blocking=True)
+        # Ordinary pull_request run publishes a complete replacement review
+        # with no confirmed rescan receipt; it must NOT skip the open partial blocker.
+        rc, ordinary = self._run_workflow_verdict(self._fresh_context())
+        self.assertNotEqual(rc, 0, ordinary)
+        self.assertIn(
+            "approval_blocking_thread_open", ordinary["post_delivery_diagnostics"]
+        )
+        self.assertNotIn("approval_review_id", ordinary)
+        self.assertEqual(
+            [r["state"] for r in self.pr.reviews], ["COMMENTED", "COMMENTED"]
+        )
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+
+    def test_third_tied_or_unattributed_review_blocks_live_rescan_supersession(
+        self,
+    ) -> None:
+        self._seed_original_finding(review_status="partial", blocking=True)
+        original = self.pr.reviews[0]
+        # Add a third App review whose commit_id is malformed/missing, then
+        # test a third review on HEAD_A tied with the rescan's submission time.
+        for label, extra in (
+            (
+                "unattributed",
+                dict(
+                    original,
+                    id=original["id"] + 1,
+                    commit_id="not-a-sha",
+                    submitted_at="2026-12-15T00:00:00Z",
+                ),
+            ),
+            (
+                "tied_with_rescan",
+                dict(
+                    original,
+                    id=original["id"] + 1,
+                    commit_id=HEAD_A,
+                    submitted_at="2026-12-15T00:00:02Z",
+                ),
+            ),
+        ):
+            with self.subTest(case=label):
+                self.pr.reviews[:] = [original, extra]
+                fresh = self._rescan_above_original_thread()
+                self.assertIn(
+                    "approval_blocking_thread_open", fresh["post_delivery_diagnostics"]
+                )
+                self.assertNotIn("approval_review_id", fresh)
+                self.assertFalse(
+                    any(r.get("state") == "APPROVED" for r in self.pr.reviews)
+                )
+                self.pr.reviews[:] = [original]
+                self.pr.comments[:] = [
+                    entry
+                    for entry in self.pr.comments
+                    if not any(
+                        ":rescan:" in getattr(record, "operation_id", "")
+                        for record in extract_v6_record_markers(entry["body"])
+                    )
+                ]
+
+    def test_retry_with_existing_approval_rejects_newly_reopened_root(self) -> None:
+        self._seed_original_finding(review_status="partial", blocking=True)
+        self._approve_rescan_while_resolved()
+        # Same writer and confirmed rescan on retry, but THREAD-1 was resolved
+        # when the original approval was reserved and is now open.
+        _, scan, approval = self.pr.reviews
+        (scan_receipt,) = [
+            record
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.github_effect_id == scan["id"]
+        ]
+        _, scan_intent = [
+            (entry, record)
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, WriteIntentRecord)
+            and record.operation_id == scan_receipt.operation_id
+        ][0]
+        original = self.pr.reviews[0]
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        writer = V6ApprovalWriter(
+            generation=scan_intent.generation or 1,
+            writer_epoch=scan_intent.writer_epoch,
+            before_write=lambda *_: self.fail("must not write new intent or approval"),
+        )
+        prepared = SimpleNamespace(
+            has_envelope=True,
+            result=ReviewResult(
+                summary="Clean rescan",
+                comments=(),
+                provider="fixture",
+                model="fixture",
+                review_status="complete",
+            ),
+            targets=evidence.review_targets(scan["id"]),
+            inventory_sha256="c" * 64,
+            carried_instances=frozenset(),
+            cleared_fresh_instances=frozenset(),
+            cleared_fresh_review_id=None,
+            cf_blocking=False,
+            cf_needs_human=False,
+        )
+        from review_sensei_github.v6_post_delivery import _maybe_publish_approval
+
+        approval_id, diagnostics = _maybe_publish_approval(
+            dual_client=DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(self.pr.handle_wf),
+                broker_app_transport=_ScriptedTransport(self.pr.handle_app),
+            ),
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            prepared=prepared,
+            maintainer_state=V6MaintainerState(),
+            expected_app_id=APP_ID,
+            expected_bot_login="reviewsensei[bot]",
+            now_epoch=None,
+            writer=writer,
+            evidence=evidence,
+            confirmed_rescan=scan_receipt,
+        )
+        self.assertIsNone(approval_id)
+        self.assertIn("approval_blocking_thread_open", diagnostics)
+        self.assertEqual(approval["state"], "APPROVED")
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+
+    def test_rescan_with_tied_or_missing_submission_order_keeps_blocker_open(
+        self,
+    ) -> None:
+        self._seed_original_finding(review_status="partial", blocking=True)
+        send = self.pr.handle_app
+
+        def tie_timestamps(call):
+            result = send(call)
+            if call["method"] == "POST" and call["path"].endswith("/reviews"):
+                stamp = self.pr.reviews[0]["submitted_at"]
+                self.pr.reviews[-1]["submitted_at"] = stamp
+                if (
+                    isinstance(result, tuple)
+                    and len(result) == 3
+                    and isinstance(result[2], dict)
+                ):
+                    result[2]["submitted_at"] = stamp
+            return result
+
+        with (
+            patch.object(self.pr, "handle_app", side_effect=tie_timestamps),
+            patch(
+                "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+                return_value=self._fresh_context(),
+            ),
+        ):
+            self.source_comment.update(id=494, body="@reviewsensei rescan")
+            rc, fresh = self._invoke_cli("issue_comment")
+        self.assertEqual(rc, 0, fresh)
+        self.assertIn(
+            "approval_blocking_thread_open", fresh["post_delivery_diagnostics"]
+        )
+        self.assertNotIn("approval_review_id", fresh)
+        self.assertEqual(
+            [r["state"] for r in self.pr.reviews], ["COMMENTED", "COMMENTED"]
+        )
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+
+    def test_mismatched_approval_receipt_payload_rejects_same_head_rescan_root(
+        self,
+    ) -> None:
+        self._approved_rescan_over_partial()
+        original, _, approval = self.pr.reviews
+        (receipt_entry, receipt) = [
+            (entry, record)
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.github_effect_id == approval["id"]
+        ][0]
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        self.assertTrue(
+            evidence.has_authenticated_same_head_rescan_root(
+                original["id"], instance, thread_id="THREAD-1"
+            )
+        )
+        with patch.dict(
+            receipt_entry,
+            body=format_v6_record_marker(replace(receipt, payload_sha256="0" * 64)),
+        ):
+            tampered = _ReviewEvidence(
+                repository=f"{OWNER}/{REPO}",
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                app_id=APP_ID,
+                app_slug="reviewsensei[bot]",
+                configured_bot_id=original["user"]["id"],
+                fetch_comments=lambda: self.pr.comments,
+                fetch_reviews=lambda: self.pr.reviews,
+            )
+            self.assertFalse(
+                tampered.has_authenticated_same_head_rescan_root(
+                    original["id"], instance, thread_id="THREAD-1"
+                )
+            )
+
+    def test_different_writer_owner_cannot_mint_linked_rescan_approval(self) -> None:
+        self._seed_original_finding(review_status="partial", blocking=True)
+        fresh = self._rescan_above_original_thread()
+        self.assertEqual(fresh["approval_review_id"], self.pr.reviews[-1]["id"])
+        # Remove the approval review/intent/receipt so only the prior writer's
+        # confirmed rescan remains, then try to mint an approval under a new writer.
+        scan = self.pr.reviews[1]
+        self.pr.reviews[:] = self.pr.reviews[:2]
+        self.pr.comments[:] = [
+            entry
+            for entry in self.pr.comments
+            if not any(
+                getattr(record, "operation_id", "").endswith(":approval")
+                for record in extract_v6_record_markers(entry["body"])
+            )
+        ]
+        (scan_receipt,) = [
+            record
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.github_effect_id == scan["id"]
+        ]
+        original = self.pr.reviews[0]
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        root_digest = _superseded_root_digest(original["id"], instance, "THREAD-1")
+        new_writer = V6ApprovalWriter(
+            generation=99,
+            writer_epoch=99,
+            before_write=lambda *_: self.fail("must not write under mismatched writer"),
+        )
+        approval_id, diagnostics = _publish_eligible_approval(
+            dual_client=DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(self.pr.handle_wf),
+                broker_app_transport=_ScriptedTransport(self.pr.handle_app),
+            ),
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            expected_app_id=APP_ID,
+            expected_bot_login="reviewsensei[bot]",
+            expected_bot_user_id=original["user"]["id"],
+            native_bot_user_id=original["user"]["id"],
+            now_epoch=None,
+            evidence=evidence,
+            owned_reviews=evidence.owned_reviews,
+            writer=new_writer,
+            check_confirmed=True,
+            confirmed_rescan=scan_receipt,
+            superseded_roots=(root_digest,),
+        )
+        self.assertIsNone(approval_id)
+        self.assertEqual(diagnostics, ("approval_rescan_owner_mismatch",))
+        self.assertEqual(len(self.pr.reviews), 2)
+
+    def test_verify_after_reopened_partial_blocker_without_root_proof_holds(
+        self,
+    ) -> None:
+        self._seed_original_finding(review_status="partial", blocking=True)
+        self._approve_rescan_while_resolved()
+        original = self.pr.reviews[0]
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        self.assertFalse(
+            evidence.has_authenticated_same_head_rescan_root(
+                original["id"], instance, thread_id="THREAD-1"
+            )
+        )
+        rc, verified = self._verify(495)
+        self.assertEqual(rc, 0, verified)
+        self.assertEqual(verified["model_calls_started"], 0)
+        self.assertIn(
+            "approval_blocking_thread_open", verified["post_delivery_diagnostics"]
+        )
+        self.assertNotIn("approval_review_id", verified)
+
+    def test_competing_approval_blocks_same_head_rescan_replay(self) -> None:
+        self._approved_rescan_over_partial()
+        original, _, approval = self.pr.reviews
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        self.assertTrue(
+            evidence.has_authenticated_same_head_rescan_root(
+                original["id"], instance, thread_id="THREAD-1"
+            )
+        )
+        for label, stamp in (
+            ("tied", approval["submitted_at"]),
+            ("later", "2026-12-15T00:00:05Z"),
+        ):
+            competing = dict(
+                approval,
+                id=approval["id"] + 1,
+                body="Competing approval",
+                submitted_at=stamp,
+            )
+            with (
+                self.subTest(case=label),
+                patch.object(self.pr, "reviews", [*self.pr.reviews, competing]),
+            ):
+                replayed = _ReviewEvidence(
+                    repository=f"{OWNER}/{REPO}",
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    head_sha=HEAD_A,
+                    app_id=APP_ID,
+                    app_slug="reviewsensei[bot]",
+                    configured_bot_id=original["user"]["id"],
+                    fetch_comments=lambda: self.pr.comments,
+                    fetch_reviews=lambda: self.pr.reviews,
+                )
+                self.assertFalse(
+                    replayed.has_authenticated_same_head_rescan_root(
+                        original["id"], instance, thread_id="THREAD-1"
+                    )
+                )
+
+    def test_authenticated_same_head_rescan_root_allows_verify_replay(self) -> None:
+        self._approved_rescan_over_partial()
+        original = self.pr.reviews[0]
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        self.assertTrue(
+            evidence.has_authenticated_same_head_rescan_root(
+                original["id"], instance, thread_id="THREAD-1"
+            )
+        )
+        self.assertFalse(
+            evidence.has_authenticated_same_head_rescan_root(
+                original["id"], instance, thread_id="THREAD-OTHER"
+            )
+        )
+
+    def test_non_clean_confirmed_rescan_cannot_skip_open_partial_blocker(self) -> None:
+        self._seed_original_finding(review_status="partial", blocking=True)
+        advisory = ReviewComment(
+            path="src/a.py",
+            line=1,
+            side="RIGHT",
+            severity="low",
+            category="maintainability",
+            body="Consider renaming this helper.",
+            blocking=False,
+            effective_blocking=False,
+            needs_human=False,
+        )
+        context = self._fresh_context()
+        context.service.review = Mock(
+            return_value=ReviewResult(
+                summary="Advisory found",
+                comments=(advisory,),
+                provider="fixture",
+                model="fixture",
+                review_status="complete",
+            )
+        )
+        fresh = self._rescan_above_original_thread(context=context)
+        self.assertIn(
+            "approval_blocking_thread_open", fresh["post_delivery_diagnostics"]
+        )
+        self.assertNotIn("approval_review_id", fresh)
+        self.assertEqual(
+            [r["state"] for r in self.pr.reviews], ["COMMENTED", "COMMENTED"]
+        )
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+
+    def test_ordinary_approval_cannot_retire_a_reopened_partial_finding(self) -> None:
+        self._seed_original_finding()
+        # Temporarily resolve the thread so the ordinary pull_request run
+        # can publish a complete review and approval with genuine receipts.
+        # Reopen it before either successor reader examines the evidence.
+        with patch.dict(self.pr.review_threads[0], isResolved=True):
+            rc, ordinary = self._run_workflow_verdict(self._fresh_context())
+        self.assertEqual(rc, 0, ordinary)
+        self.assertEqual(ordinary["check_conclusion"], "success")
+        self.assertEqual(ordinary["approval_review_id"], self.pr.reviews[-1]["id"])
+        self._stamp_review_order()
+        self._assert_original_still_blocks_successor()
+
+    def test_approved_rescan_cannot_retire_a_reopened_partial_blocker(self) -> None:
+        self._seed_original_finding(review_status="partial")
+        self._approve_rescan_while_resolved()
+        _, intent = self._rescan_approval_intent()
+        self.assertNotIn(":supersedes:", intent.record_id)
+        self._assert_original_still_blocks_successor()
+
+    def test_rewriting_approval_intent_id_cannot_claim_resolved_root_superseded(
+        self,
+    ) -> None:
+        self._seed_original_finding(review_status="partial")
+        self._approve_rescan_while_resolved()
+        original, scan, approval = self.pr.reviews
+        self.assertNotIn("rescan-supersession", approval["body"])
+        intent_entry, intent = self._rescan_approval_intent()
+        (scan_receipt,) = [
+            record
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.github_effect_id == scan["id"]
+        ]
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha="d" * 40,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        root_digest = _superseded_root_digest(original["id"], instance, "THREAD-1")
+        forged_id = (
+            f"intent:{intent.operation_id}:{intent.writer_epoch}:rescan:"
+            f"{canonical_sha256(record_to_dict(scan_receipt))}:supersedes:{root_digest}"
+        )
+        with patch.dict(
+            intent_entry,
+            body=format_v6_record_marker(replace(intent, record_id=forged_id)),
+        ):
+            self._assert_original_still_blocks_successor()
+
+    def test_approved_rescan_cannot_retire_an_open_human_decision(self) -> None:
+        self._seed_original_finding(needs_human=True)
+        self._approve_rescan_while_resolved()
+        self._assert_original_still_blocks_successor(needs_human=True)
+
+    def test_approved_rescan_cannot_retire_a_complete_review_blocker(self) -> None:
+        self._seed_original_finding(review_status="complete")
+        self._approve_rescan_while_resolved()
+        self._assert_original_still_blocks_successor()
+
+    def _approve_rescan_while_resolved(self) -> None:
+        # The original thread was resolved when the full rescan earned
+        # approval, then reopened before the successor head arrived.
+        with patch.dict(self.pr.review_threads[0], isResolved=True):
+            fresh = self._rescan_above_original_thread()
+        self.assertEqual(fresh["approval_review_id"], self.pr.reviews[-1]["id"])
+        self._stamp_review_order()
+
+    def _assert_original_still_blocks_successor(
+        self, *, needs_human: bool = False
+    ) -> None:
+        self.assertEqual(
+            [(r["state"], r["commit_id"]) for r in self.pr.reviews],
+            [("COMMENTED", HEAD_A), ("COMMENTED", HEAD_A), ("APPROVED", HEAD_A)],
+        )
+        head = "d" * 40
+        history = self._successor_history(head)
+        (old,) = history.prior_findings
+        self.assertEqual(old.thread_id, "THREAD-1")
+        self.assertTrue(old.blocks_approval)
+        self.assertEqual(old.needs_human, needs_human)
+        # Independently exercise delivery even if analysis omitted the thread.
+        rc, out = self._review_successor(head, replace(history, prior_findings=()))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("approval_blocking_thread_open", out["post_delivery_diagnostics"])
+        self.assertNotIn("approval_review_id", out)
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+        self.assertFalse(
+            any(
+                review.get("state") == "APPROVED" and review.get("commit_id") == head
+                for review in self.pr.reviews
+            )
+        )
+
+    def test_same_second_approval_requires_the_exact_confirmed_rescan(self) -> None:
+        self._approved_rescan_over_partial()
+        original, scan, approval = self.pr.reviews
+        scan["submitted_at"] = approval["submitted_at"]
+        # Neither API order nor review IDs establish a happens-before edge.
+        self.pr.reviews[:] = [approval, original, scan]
+        head = "d" * 40
+        history = self._successor_history(head)
+        self.assertEqual(history.prior_findings, ())
+        row, intent = self._rescan_approval_intent()
+        (confirmed,) = [
+            record
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.github_effect_id == scan["id"]
+        ]
+        old_id = f"intent:{intent.operation_id}:{intent.writer_epoch}"
+        linked_id = old_id + ":rescan:" + canonical_sha256(record_to_dict(confirmed))
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=head,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        root_digest = _superseded_root_digest(original["id"], instance, "THREAD-1")
+        self.assertEqual(
+            intent.record_id,
+            f"{linked_id}:supersedes:{root_digest}",
+        )
+        for other in (
+            old_id,
+            linked_id,
+            f"{old_id}:rescan:{'0' * 64}:supersedes:{root_digest}",
+            f"{linked_id}:supersedes:{'0' * 64}",
+            f"{linked_id}:supersedes:{root_digest},{root_digest}",
+            f"{linked_id}:supersedes:not-a-digest",
+        ):
+            with (
+                self.subTest(link=other),
+                patch.dict(
+                    row, body=format_v6_record_marker(replace(intent, record_id=other))
+                ),
+            ):
+                (prior,) = self._successor_history(head).prior_findings
+                self.assertTrue(prior.blocks_approval)
+                self.assertEqual(prior.thread_id, "THREAD-1")
+        # A third submission at that timestamp is ambiguous even with the link.
+        with patch.dict(original, submitted_at=approval["submitted_at"]):
+            self.assertTrue(self._successor_history(head).prior_findings)
+        rc, out = self._review_successor(head, history)
+        self.assertEqual((rc, out["check_conclusion"]), (0, "success"), out)
+        self.assertEqual(out["approval_review_id"], self.pr.reviews[-1]["id"])
+        self.assertEqual(self.pr.reviews[-1]["commit_id"], head)
+
+    def test_lost_linked_approval_recovers_without_reposting_at_tied_time(self) -> None:
+        self._seed_original_finding()
+        self.source_comment.update(id=494, body="@reviewsensei rescan")
+        send = self.pr.handle_app
+        approvals = []
+
+        def lose_after_storage(call):
+            result = send(call)
+            if (
+                call["method"] == "POST"
+                and call["path"].endswith("/reviews")
+                and self.pr.reviews
+                and "submitted_at" not in self.pr.reviews[-1]
+            ):
+                stamp = f"2026-12-15T00:00:0{len(self.pr.reviews) - 1}Z"
+                self.pr.reviews[-1]["submitted_at"] = stamp
+                if (
+                    isinstance(result, tuple)
+                    and len(result) == 3
+                    and isinstance(result[2], dict)
+                ):
+                    result[2]["submitted_at"] = stamp
+            if (call.get("body") or {}).get("event") == "APPROVE":
+                approvals.append(self.pr.reviews[-1]["id"])
+                raise TimeoutError("approval response unavailable")
+            if approvals and call["method"] == "GET" and "/reviews/" in call["path"]:
+                raise TimeoutError("initial readback unavailable")
+            return result
+
+        with (
+            patch.object(self.pr, "handle_app", side_effect=lose_after_storage),
+            patch(
+                "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+                return_value=self._fresh_context(),
+            ),
+        ):
+            rc, held = self._invoke_cli("issue_comment")
+        self.assertEqual(rc, 1, held)
+        self.assertFalse(held["lease_released"])
+        self.assertIn(
+            "approval_write_outcome_unverified", held["post_delivery_diagnostics"]
+        )
+        self._stamp_review_order()
+        _, scan, approval = self.pr.reviews
+        scan["submitted_at"] = approval["submitted_at"]
+        self.assertEqual(approvals, [approval["id"]])
+        _, intent = self._rescan_approval_intent()
+
+        def receipts_for(effect_id):
+            return [
+                record
+                for row in self.pr.comments
+                for record in extract_v6_record_markers(row["body"])
+                if isinstance(record, CompletionReceiptRecord)
+                and record.github_effect_id == effect_id
+            ]
+
+        (confirmed,) = receipts_for(scan["id"])
+        original = self.pr.reviews[0]
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha="d" * 40,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        root_digest = _superseded_root_digest(original["id"], instance, "THREAD-1")
+        self.assertEqual(
+            intent.record_id,
+            f"intent:{intent.operation_id}:{intent.writer_epoch}:rescan:"
+            + canonical_sha256(record_to_dict(confirmed))
+            + f":supersedes:{root_digest}",
+        )
+        self.assertEqual(receipts_for(approval["id"]), [])
+        with patch.object(self.pr, "handle_app", wraps=send) as recovery:
+            rc, recovered = self._verify(495)
+        self.assertEqual(rc, 0, recovered)
+        self.assertTrue(recovered["lease_released"])
+        self.assertEqual(recovered["model_calls_started"], 0)
+        self.assertEqual(recovered["approval_review_id"], approval["id"])
+        self.assertFalse(
+            any(
+                (call.args[0].get("body") or {}).get("event") == "APPROVE"
+                for call in recovery.call_args_list
+            )
+        )
+        self.assertEqual(self._rescan_approval_intent()[1], intent)
+        (receipt,) = receipts_for(approval["id"])
+        self.assertEqual(receipt.writer_epoch, intent.writer_epoch)
+        self.assertEqual(receipt.operation_id, intent.operation_id)
+        self.assertEqual(receipt.payload_sha256, intent.payload_sha256)
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+        head = "d" * 40
+        history = self._successor_history(head)
+        self.assertEqual(history.prior_findings, ())
+        rc, out = self._review_successor(head, history)
+        self.assertEqual((rc, out["check_conclusion"]), (0, "success"), out)
+        self.assertEqual(self.pr.reviews[-1]["commit_id"], head)
+
+    def _rescan_approval_intent(self):
+        (pair,) = [
+            (row, record)
+            for row in self.pr.comments
+            for record in extract_v6_record_markers(row["body"])
+            if isinstance(record, WriteIntentRecord)
+            and record.operation_id.endswith(":approval")
+        ]
+        return pair
+
+    def test_legacy_same_second_approval_keeps_both_successor_gates_closed(
+        self,
+    ) -> None:
+        self._approved_rescan_over_partial()
+        _, scan, approval = self.pr.reviews
+        row, record = self._rescan_approval_intent()
+        row["body"] = format_v6_record_marker(
+            replace(
+                record, record_id=f"intent:{record.operation_id}:{record.writer_epoch}"
+            )
+        )
+        # Legacy intents lack finding-specific supersession evidence even when
+        # timestamps are ordered.
+        (old,) = self._successor_history("d" * 40).prior_findings
+        self.assertEqual(old.thread_id, "THREAD-1")
+        self.assertTrue(old.blocks_approval)
+        scan["submitted_at"] = approval["submitted_at"]
+        self._assert_original_still_blocks_successor()
+
+    def test_historical_rescan_requires_unambiguous_submission_order(self) -> None:
+        self._approved_rescan_over_partial()
+        head = "d" * 40
+        original, scan, approval = self.pr.reviews
+        # A pending review can receive its ID before the rescan and be
+        # submitted after approval. Keep all three authenticated receipts.
+        later = dict(
+            original,
+            id=original["id"] - 1,
+            body="Another verdict",
+            state="CHANGES_REQUESTED",
+            submitted_at="2026-12-15T00:00:03Z",
+        )
+
+        def assert_open():
+            (old,) = self._successor_history(head).prior_findings
+            self.assertEqual(old.thread_id, "THREAD-1")
+            self.assertTrue(old.blocks_approval)
+
+        with patch.object(self.pr, "reviews", [later, original, scan, approval]):
+            assert_open()
+            with patch.dict(later, id=approval["id"] + 1):
+                del later["commit_id"]
+                assert_open()
+            for commit in (None, "", "not a SHA", "x" * 40, 123):
+                with (
+                    self.subTest(commit=commit),
+                    patch.dict(later, id=approval["id"] + 1, commit_id=commit),
+                ):
+                    assert_open()
+            with patch.dict(later, commit_id="e" * 40):
+                self.assertEqual(self._successor_history(head).prior_findings, ())
+            # A higher ID submitted before the rescan cannot invalidate the
+            # later pair just because the ID would sort after the approval.
+            with patch.dict(
+                later, id=approval["id"] + 1, submitted_at="2026-12-15T00:00:00.500Z"
+            ):
+                self.assertEqual(self._successor_history(head).prior_findings, ())
+        for row, stamp in (
+            (original, scan["submitted_at"]),
+            (scan, "2026-12-15T00:00:03Z"),
+            (approval, original["submitted_at"]),
+            (original, None),
+            (scan, "2026-02-30T00:00:00Z"),
+            (approval, "2026-12-15T00:00:02"),
+        ):
+            with (
+                self.subTest(review=row["id"], stamp=stamp),
+                patch.dict(row, submitted_at=stamp),
+            ):
+                assert_open()
+        # Delivery must make the same decision even when analysis omitted
+        # the earlier finding. Do not rely on the order of the API rows.
+        self.pr.reviews.insert(0, later)
+        history = self._successor_history(head)
+        rc, out = self._review_successor(head, replace(history, prior_findings=()))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("approval_blocking_thread_open", out["post_delivery_diagnostics"])
+        self.assertNotIn("approval_review_id", out)
+
+    def test_historical_rescan_must_retain_its_publication_and_approval_proof(
+        self,
+    ) -> None:
+        self._approved_rescan_over_partial()
+        head = "d" * 40
+        _, scan, approval = self.pr.reviews
+
+        def assert_open():
+            (old,) = self._successor_history(head).prior_findings
+            self.assertEqual((old.prior_head_sha, old.thread_id), (HEAD_A, "THREAD-1"))
+            self.assertTrue(old.blocks_approval)
+
+        for description, row, change in (
+            ("dismissed", approval, {"state": "DISMISSED"}),
+            ("wrong head", approval, {"commit_id": "e" * 40}),
+            ("edited approval", approval, {"body": "Edited " + approval["body"]}),
+            ("edited rescan", scan, {"body": "Edited " + scan["body"]}),
+            (
+                "different writer",
+                approval,
+                {"user": dict(approval["user"], type="User")},
+            ),
+        ):
+            with self.subTest(reason=description), patch.dict(row, change):
+                assert_open()
+        examined = set()
+        for entry in self.pr.comments:
+            for record in extract_v6_record_markers(entry["body"]):
+                if not isinstance(
+                    record,
+                    (CompletionReceiptRecord, WriteIntentRecord, OwnerMarkerRecord),
+                ):
+                    continue
+                if not record.operation_id.endswith((":approval", ":rescan:494")):
+                    continue
+                name = (type(record).__name__, record.operation_id)
+                examined.add(name)
+                with (
+                    self.subTest(removed=name),
+                    patch.object(
+                        self.pr,
+                        "comments",
+                        [row for row in self.pr.comments if row is not entry],
+                    ),
+                ):
+                    assert_open()
+                if isinstance(record, (WriteIntentRecord, OwnerMarkerRecord)):
+                    changed = replace(record, generation=100)
+                    with (
+                        self.subTest(changed=name),
+                        patch.dict(entry, body=format_v6_record_marker(changed)),
+                    ):
+                        assert_open()
+        self.assertEqual(len(examined), 5)
+
+        # History preparation and delivery are separate reads. Lose the
+        # approval receipt between them while the native pair stays intact.
+        history = self._successor_history(head)
+        self.assertEqual(history.prior_findings, ())
+        before = copy.deepcopy(self.pr.reviews)
+        (approval_receipt,) = [
+            entry
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.operation_id.endswith(":approval")
+            and record.github_effect_id == approval["id"]
+        ]
+        self.pr.comments.remove(approval_receipt)
+        self.assertEqual(self.pr.reviews, before)
+        rc, out = self._review_successor(head, history)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("approval_blocking_thread_open", out["post_delivery_diagnostics"])
+        self.assertNotIn("approval_review_id", out)
+        self.assertEqual(self.pr.reviews[: len(before)], before)
+        self.assertFalse(
+            any(
+                review.get("state") == "APPROVED" and review.get("commit_id") == head
+                for review in self.pr.reviews
+            )
+        )
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+
+    def _duplicate_origin_delivery(
+        self, *, blocking: bool
+    ) -> tuple[int, dict[str, Any]]:
+        self._approved_rescan_over_partial(blocking=blocking)
+        duplicate = copy.deepcopy(self.pr.review_threads[0])
+        duplicate["id"] = "THREAD-2"
+        self.pr.review_threads.append(duplicate)
+        head = "d" * 40
+        history = self._successor_history(head)
+        self.assertCountEqual(
+            [finding.thread_id for finding in history.prior_findings],
+            ["THREAD-1", "THREAD-2"],
+        )
+        # Exercise the independent live check even without a carried blocker.
+        rc, out = self._review_successor(head, replace(history, prior_findings=()))
+        self.assertEqual(
+            [thread["isResolved"] for thread in self.pr.review_threads], [False, False]
+        )
+        return rc, out
+
+    def test_duplicate_open_blocking_threads_block_rescan_approval(self) -> None:
+        self._seed_original_finding(blocking=True)
+        duplicate = copy.deepcopy(self.pr.review_threads[0])
+        duplicate["id"] = "THREAD-2"
+        self.pr.review_threads.append(duplicate)
+        fresh = self._rescan_above_original_thread()
+        self.assertIn(
+            "approval_blocking_thread_open", fresh["post_delivery_diagnostics"]
+        )
+        self.assertNotIn("approval_review_id", fresh)
+        self.assertEqual(
+            [r["state"] for r in self.pr.reviews], ["COMMENTED", "COMMENTED"]
+        )
+        self.assertEqual(
+            [thread["isResolved"] for thread in self.pr.review_threads], [False, False]
+        )
+
+    def test_duplicate_open_advisory_threads_allow_rescan_without_supersedes(
+        self,
+    ) -> None:
+        self._seed_original_finding(blocking=False)
+        duplicate = copy.deepcopy(self.pr.review_threads[0])
+        duplicate["id"] = "THREAD-2"
+        self.pr.review_threads.append(duplicate)
+        fresh = self._rescan_above_original_thread()
+        self.assertEqual(fresh["approval_review_id"], self.pr.reviews[-1]["id"])
+        _, intent = self._rescan_approval_intent()
+        self.assertNotIn(":supersedes:", intent.record_id)
+        self.assertEqual(
+            [thread["isResolved"] for thread in self.pr.review_threads], [False, False]
+        )
+
+    def test_resolved_duplicate_does_not_block_superseding_the_remaining_open_root(
+        self,
+    ) -> None:
+        self._seed_original_finding(blocking=True)
+        resolved_dup = copy.deepcopy(self.pr.review_threads[0])
+        resolved_dup["id"] = "THREAD-2"
+        resolved_dup["isResolved"] = True
+        self.pr.review_threads.append(resolved_dup)
+        fresh = self._rescan_above_original_thread()
+        self.assertEqual(fresh["approval_review_id"], self.pr.reviews[-1]["id"])
+        self._stamp_review_order()
+        original = self.pr.reviews[0]
+        _, intent = self._rescan_approval_intent()
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha="d" * 40,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        open_digest = _superseded_root_digest(original["id"], instance, "THREAD-1")
+        resolved_digest = _superseded_root_digest(original["id"], instance, "THREAD-2")
+        self.assertIn(f":supersedes:{open_digest}", intent.record_id)
+        self.assertNotIn(resolved_digest, intent.record_id)
+        head = "d" * 40
+        history = self._successor_history(head)
+        self.assertEqual(history.prior_findings, ())
+        # Reopening the resolved duplicate restores ambiguity on both gates.
+        with patch.dict(resolved_dup, isResolved=False):
+            reopened = self._successor_history(head)
+            self.assertCountEqual(
+                [finding.thread_id for finding in reopened.prior_findings],
+                ["THREAD-1", "THREAD-2"],
+            )
+            rc_blocked, out_blocked = self._review_successor(
+                head, replace(reopened, prior_findings=())
+            )
+            self.assertNotEqual(rc_blocked, 0)
+            self.assertIn(
+                "approval_blocking_thread_open",
+                out_blocked["post_delivery_diagnostics"],
+            )
+            self.assertNotIn("approval_review_id", out_blocked)
+        rc, out = self._review_successor(head, history)
+        self.assertEqual((rc, out["check_conclusion"]), (0, "success"), out)
+        self.assertEqual(out["approval_review_id"], self.pr.reviews[-1]["id"])
+        self.assertEqual(
+            [thread["isResolved"] for thread in self.pr.review_threads], [False, True]
+        )
+
+    def test_approval_supersession_capacity_holds_at_intent_boundary(self) -> None:
+        operation_id = f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A}:approval"
+        rescan_receipt = CompletionReceiptRecord(
+            record_id=f"receipt:v6:{REPO_ID}:{PR_NUMBER}:rescan:494:1",
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:rescan:494",
+            writer_epoch=1,
+            github_effect_id=502,
+            payload_sha256="a" * 64,
+            completed_at="2026-12-15T00:00:01Z",
+        )
+        prefix = (
+            f"intent:{operation_id}:1:rescan:"
+            f"{canonical_sha256(record_to_dict(rescan_receipt))}:supersedes:"
+        )
+        remaining = _MAX_APPROVAL_INTENT_ID_BYTES - len(prefix.encode("utf-8"))
+        # Each 64-hex digest takes 65 bytes including its comma separator.
+        fitting_count = (remaining + 1) // 65
+        fitting = [f"{i:064x}" for i in range(fitting_count)]
+        # Pad the exact boundary by adjusting the operation string only for the
+        # pure encoding check, then verify real digests crossing the cap hold.
+        exact_pad_len = _MAX_APPROVAL_INTENT_ID_BYTES - len(
+            (prefix + ",".join(fitting)).encode("utf-8")
+        )
+        self.assertGreaterEqual(exact_pad_len, 0)
+        self.assertLess(exact_pad_len, 65)
+        exact_id = _approval_intent_id(
+            operation_id + ("x" * exact_pad_len), 1, rescan_receipt, fitting
+        )
+        self.assertEqual(len(exact_id.encode("utf-8")), _MAX_APPROVAL_INTENT_ID_BYTES)
+        rescan_sha = canonical_sha256(record_to_dict(rescan_receipt))
+        fitting_intent = WriteIntentRecord(
+            record_id=exact_id,
+            operation_id=operation_id,
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            effect_kind="pr_approval_publish",
+            payload_sha256="b" * 64,
+            target_digest="c" * 64,
+            generation=1,
+            target_location=f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
+        )
+        comment_body = format_v6_record_comment(fitting_intent)
+        marker_line = next(
+            line
+            for line in comment_body.splitlines()
+            if line.startswith("<!-- reviewsensei:v6:")
+        )
+        self.assertEqual(parse_v6_record_marker(marker_line), fitting_intent)
+        (recovered_intent,) = extract_v6_record_markers(comment_body)
+        self.assertIsInstance(recovered_intent, WriteIntentRecord)
+        self.assertEqual(recovered_intent, fitting_intent)
+        self.assertIn(f":rescan:{rescan_sha}:supersedes:", recovered_intent.record_id)
+        recovered_roots = recovered_intent.record_id.split(":supersedes:", 1)[1].split(
+            ","
+        )
+        self.assertEqual(recovered_roots, fitting)
+        with self.assertRaisesRegex(
+            ValueError, "approval_supersession_capacity_exceeded"
+        ):
+            _approval_intent_id(
+                operation_id + ("x" * (exact_pad_len + 1)), 1, rescan_receipt, fitting
+            )
+
+        overflow = [*fitting, f"{fitting_count:064x}"]
+        self.assertGreater(
+            len((prefix + ",".join(overflow)).encode("utf-8")),
+            _MAX_APPROVAL_INTENT_ID_BYTES,
+        )
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=None,
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        writer = V6ApprovalWriter(
+            generation=1,
+            writer_epoch=1,
+            before_write=lambda *_: self.fail("must not persist intent or approve"),
+        )
+        rescan_intent = WriteIntentRecord(
+            record_id=f"intent:{rescan_receipt.operation_id}:1",
+            operation_id=rescan_receipt.operation_id,
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            effect_kind="pr_review_publish",
+            payload_sha256="a" * 64,
+            target_digest="d" * 64,
+            generation=1,
+            target_location=f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
+        )
+        with (
+            patch.object(
+                evidence,
+                "owned_reviews",
+                {502: {"id": 502, "state": "COMMENTED", "commit_id": HEAD_A}},
+            ),
+            patch.object(
+                evidence,
+                "_proof_for_review",
+                return_value=SimpleNamespace(intent=rescan_intent),
+            ),
+        ):
+            approval_id, diagnostics = _publish_eligible_approval(
+                dual_client=DualCredentialGitHubClient(
+                    workflow_token_transport=_ScriptedTransport(self.pr.handle_wf),
+                    broker_app_transport=_ScriptedTransport(self.pr.handle_app),
+                ),
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                event=GitHubEventKind.ISSUE_COMMENT,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                expected_app_id=APP_ID,
+                expected_bot_login="reviewsensei[bot]",
+                expected_bot_user_id=None,
+                native_bot_user_id=None,
+                now_epoch=None,
+                evidence=evidence,
+                owned_reviews={},
+                writer=writer,
+                check_confirmed=True,
+                confirmed_rescan=rescan_receipt,
+                superseded_roots=overflow,
+            )
+        self.assertIsNone(approval_id)
+        self.assertEqual(diagnostics, ("approval_supersession_capacity_exceeded",))
+        self.assertEqual(self.pr.reviews, [])
+        self.assertEqual(self.pr.comments, [])
+
+    def test_ambiguous_origin_threads_cannot_share_a_rescan_proof(self) -> None:
+        rc, out = self._duplicate_origin_delivery(blocking=True)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("approval_blocking_thread_open", out["post_delivery_diagnostics"])
+        self.assertNotIn("approval_review_id", out)
+
+    def test_duplicate_classified_advisories_stay_open_without_blocking(self) -> None:
+        rc, out = self._duplicate_origin_delivery(blocking=False)
+        self.assertEqual((rc, out["check_conclusion"]), (0, "success"), out)
+        self.assertEqual(out["approval_review_id"], self.pr.reviews[-1]["id"])
+        self.assertEqual(self.pr.reviews[-1]["commit_id"], "d" * 40)
+
+    def test_dismissed_rescan_approval_does_not_satisfy_next_head(self) -> None:
+        self._approved_rescan_over_partial()
+        self.pr.reviews[-1]["state"] = "DISMISSED"
+        head = "d" * 40
+        history = self._successor_history(head)
+        self.assertEqual(len(history.prior_findings), 1)
+        # Even a clean new analysis cannot skip independent delivery checks.
+        rc, out = self._review_successor(head, replace(history, prior_findings=()))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("approval_blocking_thread_open", out["post_delivery_diagnostics"])
+        self.assertNotIn("approval_review_id", out)
+
+    def test_an_approval_on_the_origin_does_not_retire_a_different_open_thread(
+        self,
+    ) -> None:
+        self._approved_rescan_over_partial()
+        other = "e" * 40
+        self._seed_review_envelope_and_thread(
+            comments=(
+                ReviewComment(
+                    path="src/b.py",
+                    line=1,
+                    body="Check the other path.",
+                    blocking=True,
+                    effective_blocking=True,
+                ),
+            ),
+            review_head=other,
+            review_status="partial",
+        )
+        head = "d" * 40
+        history = self._successor_history(head)
+        self.assertEqual(
+            [(row.prior_head_sha, row.thread_id) for row in history.prior_findings],
+            [(other, "THREAD-2")],
+        )
+        rc, out = self._review_successor(head, replace(history, prior_findings=()))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("approval_blocking_thread_open", out["post_delivery_diagnostics"])
+        self.assertNotIn("approval_review_id", out)
 
     def test_scoped_advisory_from_an_earlier_qualified_review_allows_approval(
         self,
@@ -5260,6 +7078,75 @@ class V6MixedFragmentDiscoveryTests(_Wave2BHarness):
                     remaining_provider_calls=1,
                 )
             self.assertEqual(send.call_count, 2)
+
+    def test_load_prior_finding_history_retains_resolved_threads_separately(
+        self,
+    ) -> None:
+        old_head = "e" * 40
+        fixed_comment = ReviewComment(
+            "src/a.py", 2, "Require explicit guard check.", effective_blocking=True
+        )
+        open_comment = ReviewComment(
+            "src/a.py", 5, "Preserve timeout bound.", effective_blocking=True
+        )
+        self._seed_review_envelope_and_thread(
+            comments=(fixed_comment, open_comment), review_head=old_head
+        )
+
+        def read(call):
+            if call["path"] == f"/repos/{self.slug}/compare/{old_head}...{HEAD_A}":
+                return (
+                    200,
+                    {},
+                    {
+                        "status": "identical",
+                        "merge_base_commit": {"sha": old_head},
+                        "files": [],
+                    },
+                )
+            return self.pr.handle_wf(call)
+
+        self.pr.review_threads[0]["isResolved"] = True
+        history = load_prior_finding_history(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            current_head_sha=HEAD_A,
+            workflow_token_transport=_ScriptedTransport(read),
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            expected_app_id=APP_ID,
+            expected_bot_user_id=self.pr.reviews[-1]["user"]["id"],
+        )
+        self.assertEqual(history.prior_head_sha, old_head)
+        self.assertEqual(
+            [pf.body for pf in history.prior_findings], [open_comment.body]
+        )
+        self.assertEqual(
+            [(pf.body, pf.thread_id) for pf in history.resolved_prior_findings],
+            [(fixed_comment.body, self.pr.review_threads[0]["id"])],
+        )
+
+        # When every prior thread is resolved (1 -> 0), prior_findings is empty
+        # while prior_head_sha and resolved_prior_findings are preserved.
+        self.pr.review_threads[1]["isResolved"] = True
+        all_resolved = load_prior_finding_history(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            current_head_sha=HEAD_A,
+            workflow_token_transport=_ScriptedTransport(read),
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            expected_app_id=APP_ID,
+            expected_bot_user_id=self.pr.reviews[-1]["user"]["id"],
+        )
+        self.assertEqual(all_resolved.prior_head_sha, old_head)
+        self.assertEqual(all_resolved.prior_findings, ())
+        self.assertEqual(
+            [pf.thread_id for pf in all_resolved.resolved_prior_findings],
+            [t["id"] for t in self.pr.review_threads],
+        )
 
 
 if __name__ == "__main__":
