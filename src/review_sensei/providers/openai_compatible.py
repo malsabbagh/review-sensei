@@ -713,8 +713,9 @@ class OpenAICompatibleProvider:
                 uncertain = status != 429
             else:
                 # Either selector can use this same first-party endpoint.
-                # A server error cannot establish that generation never ran.
-                uncertain = 500 <= status < 600
+                # Refusing to follow a redirect does not undo the original
+                # POST. Neither redirects nor 5xx prove non-generation.
+                uncertain = 300 <= status < 400 or 500 <= status < 600
             rejected = not opened and verified_head and status >= 300 and not uncertain
             if uncertain:
                 evidence.category = (

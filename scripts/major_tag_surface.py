@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import re
 from pathlib import Path
 
@@ -205,7 +206,7 @@ def _validate_v6_surface(
             raise ValueError("reusable v6 runner expands repository write permissions")
     if workflow_source:
         _validate_managed_v6_invocation(caller, inputs)
-        _require_v6_source_entry(v6_workflow)
+    _require_v6_source_entry(v6_workflow)
     # Both release paths can select the v6 workflow. Its declared inputs
     # and the conditional review-step bindings must agree in either path.
     review_envs = [
@@ -237,6 +238,14 @@ def _validate_v6_surface(
             name: "${{ secrets." + name + " }}" for name in _MANAGED_PROVIDER_SECRETS
         },
     )
+
+
+# SHA-256 of the parsed review step's run string in review-sensei-v6.yml.
+# Review a change to the entire credential-bearing script before updating
+# this value. A matching command in a comment is not execution evidence.
+_V6_REVIEW_SCRIPT_SHA256 = (
+    "e636c5bc9b81469ce078971dccd80d1eb2ee70bf692397aed3bf474259d0556c"
+)
 
 
 def _require_v6_source_entry(workflow):
@@ -285,6 +294,16 @@ def _require_v6_source_entry(workflow):
         )
     ):
         raise ValueError("v6 runner installation and entry must bind to the callee SHA")
+    entry = run[0]
+    if (
+        set(entry) != {"name", "if", "env", "run"}
+        or entry["if"] != "steps.retry.outputs.mode == 'review'"
+        or not isinstance(entry["run"], str)
+        or hashlib.sha256(entry["run"].encode("utf-8")).hexdigest()
+        != _V6_REVIEW_SCRIPT_SHA256
+        or any(scope.get("defaults", {}).get("run") for scope in (workflow, runner))
+    ):
+        raise ValueError("v6 review must execute the approved review entry")
     script = " ".join(install[0]["run"].replace("\\\n", " ").split())
     if not all(
         fragment in script
@@ -296,13 +315,6 @@ def _require_v6_source_entry(workflow):
             '-m pip install --disable-pip-version-check "$wheel_dir"/*.whl',
             "review_sensei_v6_workflow_commit=",
             "review_sensei_v6_wheel_sha256",
-        )
-    ) or not all(
-        fragment in run[0]["run"]
-        for fragment in (
-            "v6-run",
-            '--workflow-sha "$REVIEW_SENSEI_WORKFLOW_SHA"',
-            '"$RUNNER_TEMP/review-sensei-v6-venv/bin/review-sensei-github" "${args[@]}"',
         )
     ):
         raise ValueError(

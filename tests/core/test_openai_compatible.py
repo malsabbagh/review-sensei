@@ -97,7 +97,9 @@ class ChatCompletionEvidenceTest(unittest.TestCase):
             with self.assertRaises(ProviderError) as held:
                 self.dispatch(reply, status=status, first_party_only=first_party_only)
         self.assertEqual(isinstance(held.exception, ProviderHTTPRejected), rejected)
-        if isinstance(reply, HTTPError) and 500 <= reply.code < 600:
+        if isinstance(reply, HTTPError) and (
+            300 <= reply.code < 400 or 500 <= reply.code < 600
+        ):
             self.assertFalse(held.exception.transient)
             self.assertIsNone(held.exception.retry_after_seconds)
         self.assertEqual(len(self.sent), 1)
@@ -451,9 +453,25 @@ class ChatCompletionEvidenceTest(unittest.TestCase):
                 )
                 self.assertEqual(tracker.transport_retries, 0)
 
-    def test_first_party_server_errors_keep_the_full_output_reservation(self):
+    def test_first_party_redirects_and_server_errors_keep_the_full_output_reservation(
+        self,
+    ):
         for selector in ("openai", "openai-compatible"):
-            for code in (500, 501, 502, 503, 504, 599):
+            for code in (
+                300,
+                301,
+                302,
+                303,
+                307,
+                308,
+                399,
+                500,
+                501,
+                502,
+                503,
+                504,
+                599,
+            ):
                 with self.subTest(code=code, selector=selector):
                     body = Mock()
                     body.read.side_effect = AssertionError("unexpected error body read")

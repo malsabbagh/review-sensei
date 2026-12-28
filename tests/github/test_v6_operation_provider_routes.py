@@ -6,7 +6,7 @@ import os
 import sys
 import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from unittest.mock import patch
@@ -263,9 +263,11 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
         return dict(line.split("=", 1) for line in output.read_text().splitlines())
 
     def test_first_party_empty_findings_require_a_complete_generation(self):
+        # Use the exact snapshot in the installation guide. A response that
+        # silently resolves an alias is not proof of the requested route.
         route = Route(
             "openai",
-            "gpt-5.1",
+            "gpt-5.4-mini-2026-03-17",
             "https://api.openai.com/v1/chat/completions",
             "OPENAI_API_KEY",
         )
@@ -321,7 +323,12 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
             return edit
 
         for case, edit in (
-            ("complete", None),
+            ("complete", lambda r: r.update(model="gpt-5.4-mini-2026-03-17")),
+            ("explicit reasoning", None),
+            (
+                "alias resolved to snapshot",
+                lambda r: r.update(model="gpt-5.1-2025-11-13"),
+            ),
             ("event stream", None),
             ("requested choice", choice(0)),
             ("another choice", choice(1)),
@@ -580,7 +587,13 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                 lambda r: r["choices"][0].update(finish_reason="length"),
             ),
         ):
-            environment = {"SENSEI_REVIEW_PRIMARY_REASONING": "medium"}
+            selected = route
+            if case == "alias resolved to snapshot":
+                selected = replace(route, model="gpt-5.1")
+            elif case == "explicit reasoning":
+                selected = replace(route, model="gpt-6.2-sol")
+            effort = "medium" if selected is not route else None
+            environment = {"SENSEI_REVIEW_PRIMARY_REASONING": effort} if effort else {}
             cap = {
                 "over cap": "2048",
                 "higher cap": "32768",
@@ -592,7 +605,7 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
             with (
                 self.subTest(case=case),
                 self.fixture(
-                    route,
+                    selected,
                     "pull_request",
                     edit_response=edit,
                     http_status={"partial HTTP": 206, "missing HTTP status": None}.get(
@@ -614,7 +627,7 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                 with patch.dict(os.environ, {"V6_EXPECTED_PLAN_SHA": plan["plan_sha"]}):
                     rc, outcome = h._invoke_cli("pull_request")
                 self.assertEqual(requests, [route.endpoint])
-                self.assertEqual(h.wire_efforts, ["medium"])
+                self.assertEqual(h.wire_efforts, [effort])
                 expected = {"max_completion_tokens": default_cap}
                 if cap is not None:
                     expected = (
@@ -643,6 +656,7 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                 self.assertEqual(outcome["operation_model_calls_total"], 1)
                 if case in {
                     "complete",
+                    "explicit reasoning",
                     "requested choice",
                     "completion object",
                     "unfiltered",
@@ -672,6 +686,11 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                     self.assertIsInstance(batches[0], BatchAttemptRecord)
 
     def test_gateway_truncated_empty_review_charges_attempt_without_verdict(self):
+        for finish in ("stop", "length"):
+            with self.subTest(finish=finish):
+                self._check_gateway_completion(finish)
+
+    def _check_gateway_completion(self, finish):
         route = Route(
             "openai-compatible",
             "gateway-model",
@@ -682,23 +701,20 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
             route,
             "pull_request",
             edit_response=lambda reply: reply["choices"][0].update(
-                finish_reason="length"
+                finish_reason=finish
             ),
         ) as (h, requests):
             plan = self.plan(h, "pull_request")
             self.assertEqual(plan["credential"], route.credential)
             with patch.dict(os.environ, {"V6_EXPECTED_PLAN_SHA": plan["plan_sha"]}):
                 rc, outcome = h._invoke_cli("pull_request")
-            self.assertNotEqual(rc, 0, outcome)
             self.assertEqual(requests, [route.endpoint])
-            self.assertEqual(h.pr.reviews, [])
             (check,) = h.pr.check_runs
             self.assertEqual(check["name"], "ReviewSensei")
             self.assertEqual(check["head_sha"], HEAD_A)
             self.assertEqual(check["id"], outcome["check_run_id"])
             self.assertEqual(check["status"], "completed")
-            self.assertEqual(check["conclusion"], "action_required")
-            self.assertEqual(outcome["check_conclusion"], "action_required")
+            self.assertEqual(check["conclusion"], outcome["check_conclusion"])
             self.assertEqual(outcome["operation_model_calls_total"], 1)
             (attempt,) = [
                 record
@@ -706,8 +722,19 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                 for record in extract_v6_record_markers(comment["body"], strict=True)
                 if isinstance(record, (BatchAttemptRecord, BatchOutputRecord))
             ]
-            self.assertIsInstance(attempt, BatchAttemptRecord)
             self.assertEqual(attempt.provider_calls, 1)
+            if finish == "stop":
+                self.assertEqual(rc, 0, outcome)
+                self.assertEqual(check["conclusion"], "success")
+                self.assertIsInstance(attempt, BatchOutputRecord)
+                self.assertEqual(
+                    [r["state"] for r in h.pr.reviews], ["COMMENTED", "APPROVED"]
+                )
+            else:
+                self.assertNotEqual(rc, 0, outcome)
+                self.assertEqual(check["conclusion"], "action_required")
+                self.assertIsInstance(attempt, BatchAttemptRecord)
+                self.assertEqual(h.pr.reviews, [])
 
     def test_reviews_and_mentions_use_only_the_selected_route(self):
         for route in ROUTES:

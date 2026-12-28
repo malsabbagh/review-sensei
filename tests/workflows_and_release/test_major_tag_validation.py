@@ -710,6 +710,34 @@ class SurfaceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "explicitly optional"):
             surface._validate_provider_secrets(dict(call, secrets=wrong), v6=True)
 
+    def test_provider_bindings_require_the_review_executable_on_both_paths(self):
+        workflows = ROOT / ".github/workflows"
+        caller = surface.workflow_data(
+            (workflows / "review-sensei-review.yml").read_text()
+        )
+        source = (workflows / "review-sensei-v6.yml").read_text()
+        command = (
+            '"$RUNNER_TEMP/review-sensei-v6-venv/bin/review-sensei-github" "${args[@]}"'
+        )
+        self.assertEqual(source.count(command), 1)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            folder = root / ".github/workflows"
+            folder.mkdir(parents=True)
+            workflow = folder / "review-sensei-v6.yml"
+            for mode in (False, True):
+                workflow.write_text(source)
+                self.assertTrue(
+                    surface._validate_v6_surface(root, caller, workflow_source=mode)
+                )
+                for replacement in ('echo "fixture"', "# " + command):
+                    with self.subTest(workflow_source=mode, change=replacement):
+                        workflow.write_text(source.replace(command, replacement))
+                        with self.assertRaises(ValueError):
+                            surface._validate_v6_surface(
+                                root, caller, workflow_source=mode
+                            )
+
     def test_provider_bindings_are_exclusive_to_the_review_environment(self):
         workflows = ROOT / ".github/workflows"
         source = (workflows / "review-sensei-v6.yml").read_text()
