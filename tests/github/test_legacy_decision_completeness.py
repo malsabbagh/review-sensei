@@ -985,6 +985,16 @@ class LegacyDecisionCompletenessTests(unittest.TestCase):
         self.assertNotIn("unprocessed_reasons", scoped_mismatched.decision_pass)
         self.assertNotIn("primary_complete", scoped_mismatched.decision_pass)
 
+        # RS-84D8B1: Even when reported count equals unprocessed_kept (2 == 2),
+        # a malformed source histogram against orig_unprocessed (2 != 3) must
+        # fail closed to 1.0 without unprocessed_reasons or primary_complete.
+        scoped_equal_kept = scope_v6_batch_result_to_paths(
+            mismatched_3, ("src/a.py", "src/b.py")
+        )
+        self.assertEqual(scoped_equal_kept.decision_pass["schema_version"], "1.0")
+        self.assertNotIn("unprocessed_reasons", scoped_equal_kept.decision_pass)
+        self.assertNotIn("primary_complete", scoped_equal_kept.decision_pass)
+
     def test_merge_does_not_fabricate_reasons_for_batch_without_unprocessed_reasons(
         self,
     ):

@@ -1072,13 +1072,28 @@ def scope_v6_batch_result_to_paths(
                         )
                     )
                 elif isinstance(raw_reasons, Mapping):
+                    orig_unprocessed = sum(
+                        1
+                        for cand in raw_candidates
+                        if cand.get("status") == "unprocessed"
+                    )
+                    valid_raw_reasons = bool(raw_reasons) and all(
+                        isinstance(key, str)
+                        and key in _ALLOWED_DECISION_REASONS
+                        and type(count) is int
+                        and count > 0
+                        for key, count in raw_reasons.items()
+                    )
+                    raw_reasons_sum = (
+                        sum(raw_reasons.values()) if valid_raw_reasons else -1
+                    )
                     if unprocessed_kept == 0:
                         dp_copy.pop("unprocessed_reasons", None)
                         dp_copy["schema_version"] = "1.0"
-                    elif (
-                        sum(v for v in raw_reasons.values() if type(v) is int and v > 0)
-                        != unprocessed_kept
-                    ):
+                    elif not valid_raw_reasons or raw_reasons_sum != orig_unprocessed:
+                        dp_copy.pop("unprocessed_reasons", None)
+                        dp_copy["schema_version"] = "1.0"
+                    elif result.decision_origin_provenance is not None:
                         reconstructed = _reconstruct_unprocessed_reasons_from_origin(
                             result.decision_origin_provenance,
                             raw_candidates=raw_candidates,
@@ -1089,31 +1104,18 @@ def scope_v6_batch_result_to_paths(
                         if reconstructed is not None:
                             dp_copy["unprocessed_reasons"] = reconstructed
                             dp_copy["schema_version"] = "1.1"
-                        elif (
-                            len(raw_reasons) == 1
-                            and result.decision_origin_provenance is None
-                        ):
-                            only_key, only_count = next(iter(raw_reasons.items()))
-                            orig_unprocessed = sum(
-                                1
-                                for cand in raw_candidates
-                                if cand.get("status") == "unprocessed"
-                            )
-                            if (
-                                isinstance(only_key, str)
-                                and only_key in _ALLOWED_DECISION_REASONS
-                                and type(only_count) is int
-                                and only_count == orig_unprocessed
-                            ):
-                                dp_copy["unprocessed_reasons"] = {
-                                    only_key: unprocessed_kept
-                                }
-                            else:
-                                dp_copy.pop("unprocessed_reasons", None)
-                                dp_copy["schema_version"] = "1.0"
                         else:
                             dp_copy.pop("unprocessed_reasons", None)
                             dp_copy["schema_version"] = "1.0"
+                    elif raw_reasons_sum == unprocessed_kept:
+                        # No provenance present, and no unprocessed row was dropped.
+                        pass
+                    elif len(raw_reasons) == 1:
+                        only_key = next(iter(raw_reasons))
+                        dp_copy["unprocessed_reasons"] = {only_key: unprocessed_kept}
+                    else:
+                        dp_copy.pop("unprocessed_reasons", None)
+                        dp_copy["schema_version"] = "1.0"
                 if result.decision_pass.get(
                     "schema_version"
                 ) == LEGACY_COMPLETENESS_SCHEMA and isinstance(
