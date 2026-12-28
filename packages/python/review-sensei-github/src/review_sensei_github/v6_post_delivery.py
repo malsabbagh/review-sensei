@@ -2790,11 +2790,33 @@ def _evaluate_open_app_blocking_threads(
                     origin_roots = evidence.count_thread_roots(nodes)
                 anchor = evidence._thread_anchor(node, root)
                 if anchor is not None and origin_roots[anchor] == 1:
-                    if confirmed_rescan_id is None:
-                        continue
-                    latest = evidence._latest_complete_same_head_review
                     origin_proof = evidence._proof_for_review(finding.review_id)
-                    if (
+                    latest = evidence._latest_complete_same_head_review
+                    if confirmed_rescan_id is None:
+                        if origin_proof.review_status != "partial":
+                            continue
+                        scope = f"v6:{evidence.repository_id}:{evidence.pull_request}"
+                        rescan_owner = (
+                            _RESCAN_OWNER_OPERATION_RE.fullmatch(
+                                latest[1].operation_id or ""
+                            )
+                            if latest is not None
+                            else None
+                        )
+                        if (
+                            latest is not None
+                            and rescan_owner is not None
+                            and rescan_owner[1] == scope
+                            and latest[1].full_review
+                            and not latest[1].targets.instances
+                            and not latest[1].carried_instances
+                            and latest[1].intent is not None
+                            and latest[1].receipt is not None
+                            and origin_proof.binding is not None
+                            and origin_proof.binding == latest[1].binding
+                        ):
+                            continue
+                    elif (
                         latest is not None
                         and latest[0] == confirmed_rescan_id
                         and origin_proof.binding is not None

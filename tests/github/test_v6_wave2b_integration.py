@@ -1987,6 +1987,24 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         )
         self.assertFalse(self.pr.review_threads[0]["isResolved"])
 
+    def test_complete_review_without_confirmed_rescan_keeps_partial_blocker_open(
+        self,
+    ) -> None:
+        self._seed_original_finding(review_status="partial", blocking=True)
+        # Ordinary pull_request run publishes a complete replacement review
+        # with no confirmed rescan receipt; it must NOT skip the open partial blocker.
+        rc, ordinary = self._run_workflow_verdict(self._fresh_context())
+        self.assertNotEqual(rc, 0, ordinary)
+        self.assertEqual(ordinary["check_conclusion"], "success")
+        self.assertIn(
+            "approval_blocking_thread_open", ordinary["post_delivery_diagnostics"]
+        )
+        self.assertNotIn("approval_review_id", ordinary)
+        self.assertEqual(
+            [r["state"] for r in self.pr.reviews], ["COMMENTED", "COMMENTED"]
+        )
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+
     def test_ordinary_approval_cannot_retire_a_reopened_partial_finding(self) -> None:
         self._seed_original_finding()
         # Temporarily resolve the thread so the ordinary pull_request run
