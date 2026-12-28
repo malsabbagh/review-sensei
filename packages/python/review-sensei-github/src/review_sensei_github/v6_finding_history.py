@@ -1132,7 +1132,8 @@ def _bound_prior_finding_diff(
         or not analysis.enumeration_complete
         or not _is_clean_complete_analysis(diff_text, analysis)
     ):
-        return prefix, covered
+        # The unused portion may contain another record for a carried path.
+        return prefix, tuple(path for path in covered if path not in requested)
 
     occurrences = Counter(
         path for record in analysis.file_records for path in record.coverage_paths

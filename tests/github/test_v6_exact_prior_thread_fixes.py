@@ -580,8 +580,18 @@ class PriorThreadTests(unittest.TestCase):
             }
             for character in ("é", "à")
         )
-        for leading_docs in (False, True):
-            with self.subTest(leading_docs=leading_docs):
+        truncated = {
+            "filename": "docs/truncated.md",
+            "status": "modified",
+            "patch": "@@ -1 +1,2 @@\n Existing text.\n",
+        }
+        cases = {
+            "duplicate_after_cutoff": [first, second],
+            "both_after_cutoff": [prefix, first, second],
+            "malformed_tail": [first, second, truncated],
+        }
+        for label, files in cases.items():
+            with self.subTest(label=label):
                 transport = mock.Mock(spec=["request"])
                 transport.request.return_value = (
                     200,
@@ -589,9 +599,7 @@ class PriorThreadTests(unittest.TestCase):
                     {
                         "status": "ahead",
                         "merge_base_commit": {"sha": OLD},
-                        "files": [prefix, first, second]
-                        if leading_docs
-                        else [first, second],
+                        "files": files,
                     },
                 )
                 with mock.patch(
