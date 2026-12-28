@@ -65,7 +65,11 @@ from ..v6_pagination import (
     PaginatedRecord,
 )
 from ..v6_recovery_ledger import (
+    INVENTORY_FAILURE,
     MAX_MARKER_ENCODED_BYTES,
+    PREPLAN_FAILURE,
+    PREPLAN_FAILURE_EVIDENCE,
+    PREPLAN_HOLD_REASONS,
     SERVICE_SETUP_EVIDENCE,
     SERVICE_SETUP_FAILURE,
     VALID_BATCH_ATTEMPT_STATUSES,
@@ -143,6 +147,7 @@ from .models import (
     RecoveryHold,
     RecoveryPaused,
     RecoveryRequest,
+    StaleWriterOwnershipError,
     _AmbiguousReceiptOutcomeError,
     _AmbiguousWriteOutcomeError,
     _facade,
@@ -832,6 +837,12 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
         assert context_loader is not None
         try:
             context = context_loader()
+        except (
+            GitHubHTTPRateLimitError,
+            _ThrottlePausedSignal,
+            StaleWriterOwnershipError,
+        ):
+            raise
         except V6FreshAnalysisError as exc:
             evidence = str(exc)
             reported_calls: int | None = calls_started_this_run
@@ -874,6 +885,55 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                     ),
                     missing_evidence=(evidence,),
                     model_calls_started=reported_calls,
+                    operation_model_calls_total=(
+                        None if op_calls_unknown else known_op_calls
+                    ),
+                    operation_model_calls_unknown=op_calls_unknown,
+                ),
+            )
+        except ReviewSenseiError as exc:
+            raw_diag = getattr(exc, "diagnostic", None)
+            if (
+                calls_started_this_run == 0
+                and known_op_calls == 0
+                and not op_calls_unknown
+            ):
+                if (
+                    isinstance(raw_diag, str)
+                    and raw_diag in PREPLAN_HOLD_REASONS
+                    and raw_diag != SERVICE_SETUP_FAILURE
+                ):
+                    blocker = raw_diag
+                    evidence = (
+                        (str(exc) or PREPLAN_FAILURE_EVIDENCE)
+                        if raw_diag == INVENTORY_FAILURE
+                        else PREPLAN_FAILURE_EVIDENCE
+                    )
+                else:
+                    blocker = PREPLAN_FAILURE
+                    evidence = PREPLAN_FAILURE_EVIDENCE
+            else:
+                blocker = _normalize_hold_blocker(
+                    raw_diag, default="v6_fresh_analysis_failed"
+                )
+                evidence = str(exc) or PREPLAN_FAILURE_EVIDENCE
+            return (
+                request,
+                None,
+                calls_started_this_run,
+                owners,
+                owner_cid,
+                unresolved_results,
+                result_parts,
+                result_manifests,
+                comment_ids_by_record_id,
+                self._finalize_hold(
+                    request=request,
+                    guard=guard,
+                    prior_hint=prior_hint,
+                    blocker=blocker,
+                    missing_evidence=(evidence,),
+                    model_calls_started=calls_started_this_run,
                     operation_model_calls_total=(
                         None if op_calls_unknown else known_op_calls
                     ),

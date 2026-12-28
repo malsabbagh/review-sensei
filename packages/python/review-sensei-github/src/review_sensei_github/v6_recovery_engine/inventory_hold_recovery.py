@@ -15,6 +15,9 @@ from ..v6_credential_matrix import GitHubEventKind
 from ..v6_pagination import PaginatedRecord
 from ..v6_recovery_ledger import (
     INVENTORY_FAILURE,
+    PREPLAN_FAILURE,
+    PREPLAN_FAILURE_EVIDENCE,
+    PREPLAN_HOLD_REASONS,
     SERVICE_SETUP_EVIDENCE,
     SERVICE_SETUP_FAILURE,
     THROTTLE_MARKER_PREFIX,
@@ -45,8 +48,10 @@ from .ledger_window import (
     _summarize_operation_provider_calls,
 )
 from .models import (
+    _ACCOUNTED_UNVERIFIED_BATCH_HOLD_REASONS,
     _COMMAND_OWNER_OPERATION_RE,
     _MENTION_EFFECT,
+    _RESCAN_OWNER_OPERATION_RE,
     RecoveryHold,
     RecoveryRequest,
 )
@@ -99,24 +104,96 @@ def _is_app_record(
     )
 
 
+_CHECK_ONLY_HOLD_TITLE = "Review held — action required"
+# Only legacy v6_runner_failed_closed lacked a hold:v1 producer. Deleting a
+# hold:v1 written for any PREPLAN_HOLD_REASONS code must remain fail-closed.
+_CHECK_ONLY_HOLD_REASON_CODES = frozenset({"v6_runner_failed_closed"})
+_CHECK_ONLY_HOLD_SUMMARY_PREFIXES = tuple(
+    f"Fail-closed review hold: `{code}`."
+    for code in sorted(_CHECK_ONLY_HOLD_REASON_CODES)
+)
+
+
+def _is_valid_preplan_hold_payload(hold: DurableHoldRecord) -> bool:
+    interrupted = (
+        hold.reason_code == INVENTORY_FAILURE
+        and len(hold.missing_evidence) == 1
+        and _INTERRUPTED_FETCH.fullmatch(hold.missing_evidence[0]) is not None
+    )
+    rejected = hold.reason_code == SERVICE_SETUP_FAILURE and hold.missing_evidence == (
+        SERVICE_SETUP_EVIDENCE,
+    )
+    preplan_failed = hold.reason_code == PREPLAN_FAILURE and hold.missing_evidence == (
+        PREPLAN_FAILURE_EVIDENCE,
+    )
+    return interrupted or rejected or preplan_failed
+
+
+def _is_valid_new_head_request(
+    request: RecoveryRequest, *, prefix: str, old_head: str
+) -> bool:
+    proof = request.ownership_proof
+    if (
+        proof.pr_head_sha == old_head
+        or request.review_remaining
+        or request.targeted_reassessment
+        or request.effect_kind != "pr_review_publish"
+    ):
+        return False
+    is_new_head_pr = (
+        request.event is GitHubEventKind.PULL_REQUEST
+        and request.fresh_pull_request_review
+        and not request.full_rescan
+        and request.operation_id
+        == f"{prefix}{proof.pr_head_sha[:12]}:pr_review_publish"
+    )
+    is_new_head_rescan = (
+        request.event is GitHubEventKind.ISSUE_COMMENT
+        and request.full_rescan
+        and not request.fresh_pull_request_review
+        and _RESCAN_OWNER_OPERATION_RE.fullmatch(request.operation_id) is not None
+        and request.operation_id.startswith(f"{prefix}rescan:")
+    )
+    return is_new_head_pr or is_new_head_rescan
+
+
+def _is_clean_rescan_op(operation_id: str, *, prefix: str) -> bool:
+    return (
+        operation_id.startswith(f"{prefix}rescan:")
+        and _RESCAN_OWNER_OPERATION_RE.fullmatch(operation_id) is not None
+    )
+
+
 def _interaction_upper_bound_cid(
     ledger: _CollectedLedger,
     *,
     request: RecoveryRequest,
-    hold: DurableHoldRecord,
+    target_generation: int,
+    target_hold: DurableHoldRecord | None,
     owner: OwnerMarkerRecord,
 ) -> tuple[bool, int | None]:
     """Return the ledger comment ID starting the generation immediately after ``owner``."""
     next_gen = owner.generation + 1
-    if next_gen == hold.generation:
-        hold_cid = _comment_id(ledger, request, hold)
-        hold_owner_cid = ledger.owner_comment_ids_by_generation.get(hold.generation)
-        if hold_cid is None or hold_owner_cid is None or not hold_cid < hold_owner_cid:
+    if next_gen == target_generation:
+        if target_hold is not None:
+            hold_cid = _comment_id(ledger, request, target_hold)
+            hold_owner_cid = ledger.owner_comment_ids_by_generation.get(
+                target_generation
+            )
+            if (
+                hold_cid is None
+                or hold_owner_cid is None
+                or not hold_cid < hold_owner_cid
+            ):
+                return False, None
+            return True, hold_cid
+        target_owner_cid = ledger.owner_comment_ids_by_generation.get(target_generation)
+        if target_owner_cid is None:
             return False, None
-        return True, hold_cid
+        return True, target_owner_cid
     if next_gen in ledger.owner_comment_ids_by_generation:
         return True, ledger.owner_comment_ids_by_generation[next_gen]
-    if owner.generation < hold.generation:
+    if owner.generation < target_generation:
         return False, None
     return True, None
 
@@ -267,7 +344,9 @@ def _published_history(
     owners: Sequence[OwnerMarkerRecord],
     *,
     request: RecoveryRequest,
-    hold: DurableHoldRecord,
+    target_generation: int,
+    target_head: str,
+    target_hold: DurableHoldRecord | None,
     check: NativeCheck,
 ) -> _VerifiedHistory | None:
     """Exclude unfinished work. Earlier receipted reviews retain their original costs and verdicts."""
@@ -295,7 +374,18 @@ def _published_history(
     by_op = {o.operation_id: o for o in owners}
     command_owners: dict[str, OwnerMarkerRecord] = {}
     mention_owners: dict[str, OwnerMarkerRecord] = {}
+    clean_rescan_owners: dict[str, OwnerMarkerRecord] = {}
+    accounted_hold_owners: dict[str, tuple[OwnerMarkerRecord, DurableHoldRecord]] = {}
+    prior_preplan_hold_owners: dict[
+        str, tuple[OwnerMarkerRecord, DurableHoldRecord]
+    ] = {}
     review_owners: dict[str, OwnerMarkerRecord] = {}
+    holds_by_gen: dict[int, list[DurableHoldRecord]] = {}
+    for h in ledger.holds:
+        holds_by_gen.setdefault(h.generation, []).append(h)
+    expected_holds: list[DurableHoldRecord] = (
+        [target_hold] if target_hold is not None else []
+    )
     for op, owner in by_op.items():
         if (
             op.startswith(f"{prefix}command:")
@@ -304,8 +394,40 @@ def _published_history(
             command_owners[op] = owner
         elif op.startswith(prefix) and _MENTION_EFFECT.fullmatch(op) is not None:
             mention_owners[op] = owner
+        elif owner.generation < target_generation and _is_clean_rescan_op(
+            op, prefix=prefix
+        ):
+            clean_rescan_owners[op] = owner
+        elif (
+            owner.generation < target_generation
+            and op == f"{prefix}{owner.pr_head_sha[:12]}:pr_review_publish"
+            and len(holds_by_gen.get(owner.generation, ())) == 1
+        ):
+            gen_hold = holds_by_gen[owner.generation][0]
+            if (
+                gen_hold.operation_id == op
+                and gen_hold.slot_key == request.slot_key
+                and gen_hold.lease_epoch == owner.lease_epoch
+                and gen_hold.pr_head_sha == owner.pr_head_sha
+                and gen_hold.resolved_by_record_id is None
+                and gen_hold.record_id
+                == f"hold:{op}:{gen_hold.generation}:{gen_hold.lease_epoch}"
+            ):
+                if gen_hold.reason_code in _ACCOUNTED_UNVERIFIED_BATCH_HOLD_REASONS:
+                    accounted_hold_owners[op] = (owner, gen_hold)
+                    expected_holds.append(gen_hold)
+                    continue
+                if gen_hold.reason_code in PREPLAN_HOLD_REASONS:
+                    prior_preplan_hold_owners[op] = (owner, gen_hold)
+                    expected_holds.append(gen_hold)
+                    continue
+            review_owners[op] = owner
         else:
             review_owners[op] = owner
+    if {h.record_id for h in ledger.holds} != {
+        h.record_id for h in expected_holds
+    } or len(ledger.holds) != len(expected_holds):
+        return None
     roots: tuple[UnresolvedResultRecord | ResultManifestRecord, ...] = (
         *ledger.unresolved_results,
         *ledger.result_manifests,
@@ -313,6 +435,7 @@ def _published_history(
     results_by_op = {r.operation_id: r for r in roots}
     expected_result_ops = set(review_owners) | set(mention_owners)
     interaction_ops = set(command_owners) | set(mention_owners)
+    batch_owners = set(review_owners) | set(accounted_hold_owners)
     writers = {(o.generation, o.lease_epoch, o.pr_head_sha) for o in ledger.owners}
     if (
         any(
@@ -320,7 +443,7 @@ def _published_history(
             for i in ledger.intents
         )
         or len(by_op) != len(owners)
-        or len(ledger.batch_plans) != len(review_owners)
+        or len(ledger.batch_plans) != len(batch_owners)
         or len(roots) != len(expected_result_ops)
         or results_by_op.keys() != expected_result_ops
         or len({(i.operation_id, i.writer_epoch) for i in ledger.intents})
@@ -352,7 +475,7 @@ def _published_history(
     for intent in ledger.intents:
         if (
             intent.effect_kind in _REVIEW_EFFECT_KINDS
-            and intent.pr_head_sha != hold.pr_head_sha
+            and intent.pr_head_sha != target_head
         ):
             review_rec = receipts_by_op_epoch.get(
                 (intent.operation_id, intent.writer_epoch)
@@ -374,7 +497,7 @@ def _published_history(
         plan, digest, prompts = verified
         root = results_by_op[op]
         if isinstance(root, ResultManifestRecord):
-            if owner.generation <= hold.generation:
+            if owner.generation <= target_generation:
                 return None
             result = _published_partition(
                 ledger,
@@ -438,6 +561,202 @@ def _published_history(
             for d in ledger.batch_dispatches
         ):
             return None
+    for op, owner in clean_rescan_owners.items():
+        if (
+            owner.pr_head_sha == request.ownership_proof.pr_head_sha
+            or not ledger._has_no_operation_analysis_writes(
+                op, owner.generation, allow_check_run_intents=False
+            )
+            or _summarize_operation_provider_calls(ledger, operation_id=op)
+            != (0, False, 0)
+            or any(
+                i.generation == owner.generation
+                or i.writer_epoch == owner.lease_epoch
+                or i.operation_id == op
+                for i in ledger.intents
+            )
+            or any(
+                r.writer_epoch == owner.lease_epoch or r.operation_id == op
+                for r in ledger.receipts
+            )
+            or any(
+                h.generation == owner.generation or h.operation_id == op
+                for h in ledger.holds
+            )
+        ):
+            return None
+        bound_ok, upper_bound_cid = _interaction_upper_bound_cid(
+            ledger,
+            request=request,
+            target_generation=target_generation,
+            target_hold=target_hold,
+            owner=owner,
+        )
+        owner_cid = _comment_id(ledger, request, owner)
+        if (
+            not bound_ok
+            or owner_cid is None
+            or owner_cid <= 0
+            or (upper_bound_cid is not None and not owner_cid < upper_bound_cid)
+        ):
+            return None
+    for op, (owner, prior_hold) in accounted_hold_owners.items():
+        if (
+            owner.pr_head_sha == request.ownership_proof.pr_head_sha
+            or owner.pr_head_sha == target_head
+            or not ledger._accounted_unverified_batch_hold(prior_hold)
+            or _summarize_operation_provider_calls(ledger, operation_id=op)[1]
+        ):
+            return None
+        verified = ledger.verified_plan_and_prompts(
+            operation_id=op, pr_head_sha=owner.pr_head_sha
+        )
+        if verified is None:
+            return None
+        plan, digest, _prompts = verified
+        owner_cid = _comment_id(ledger, request, owner)
+        plan_cid = _comment_id(ledger, request, plan)
+        hold_cid = _comment_id(ledger, request, prior_hold)
+        bound_ok, upper_bound_cid = _interaction_upper_bound_cid(
+            ledger,
+            request=request,
+            target_generation=target_generation,
+            target_hold=target_hold,
+            owner=owner,
+        )
+        if (
+            not bound_ok
+            or owner_cid is None
+            or plan_cid is None
+            or hold_cid is None
+            or not 0 < owner_cid < plan_cid < hold_cid
+            or (upper_bound_cid is not None and not hold_cid < upper_bound_cid)
+        ):
+            return None
+        if any(
+            d.operation_id == op
+            and (d.generation != owner.generation or d.plan_sha256 != digest)
+            for d in ledger.batch_dispatches
+        ):
+            return None
+        op_intents = [
+            i
+            for i in ledger.intents
+            if i.generation == owner.generation
+            or i.writer_epoch == owner.lease_epoch
+            or i.operation_id == op
+        ]
+        check_for_gen = replace(check, head=owner.pr_head_sha)
+        if (
+            len(op_intents) != 1
+            or op_intents[0].payload_sha256 != check_for_gen.digest
+            or any(
+                r.operation_id == op
+                or (
+                    r.writer_epoch == owner.lease_epoch
+                    and r.operation_id != check_for_gen.op
+                )
+                for r in ledger.receipts
+            )
+        ):
+            return None
+        chk_ok, chk_effect_id = _verify_interaction_check_write(
+            ledger,
+            request=request,
+            owner=owner,
+            owner_cid=owner_cid,
+            check_op=check_for_gen.op,
+            extra_intents=op_intents,
+            upper_bound_cid=upper_bound_cid,
+        )
+        chk_intent_cid = _comment_id(ledger, request, op_intents[0])
+        if (
+            not chk_ok
+            or chk_effect_id is None
+            or chk_intent_cid is None
+            or not hold_cid < chk_intent_cid
+        ):
+            return None
+    for op, (owner, prior_hold) in prior_preplan_hold_owners.items():
+        if (
+            owner.pr_head_sha == request.ownership_proof.pr_head_sha
+            or owner.pr_head_sha == target_head
+            or not _is_valid_preplan_hold_payload(prior_hold)
+            or not ledger._has_no_operation_analysis_writes(
+                op, owner.generation, allow_check_run_intents=True
+            )
+            or _summarize_operation_provider_calls(ledger, operation_id=op)
+            != (0, False, 0)
+        ):
+            return None
+        owner_cid = _comment_id(ledger, request, owner)
+        hold_cid = _comment_id(ledger, request, prior_hold)
+        bound_ok, upper_bound_cid = _interaction_upper_bound_cid(
+            ledger,
+            request=request,
+            target_generation=target_generation,
+            target_hold=target_hold,
+            owner=owner,
+        )
+        if (
+            not bound_ok
+            or owner_cid is None
+            or hold_cid is None
+            or not 0 < hold_cid < owner_cid
+            or (upper_bound_cid is not None and not owner_cid < upper_bound_cid)
+        ):
+            return None
+        op_intents = [
+            i
+            for i in ledger.intents
+            if i.generation == owner.generation
+            or i.writer_epoch == owner.lease_epoch
+            or i.operation_id == op
+        ]
+        check_for_gen = replace(check, head=owner.pr_head_sha)
+        if (
+            len(op_intents) != 1
+            or op_intents[0].payload_sha256 != check_for_gen.digest
+            or any(
+                r.operation_id == op
+                or (
+                    r.writer_epoch == owner.lease_epoch
+                    and r.operation_id != check_for_gen.op
+                )
+                for r in ledger.receipts
+            )
+        ):
+            return None
+        chk_ok, chk_effect_id = _verify_interaction_check_write(
+            ledger,
+            request=request,
+            owner=owner,
+            owner_cid=owner_cid,
+            check_op=check_for_gen.op,
+            extra_intents=op_intents,
+            upper_bound_cid=upper_bound_cid,
+        )
+        chk_receipt = next(
+            (
+                r
+                for r in ledger.receipts
+                if r.operation_id == check_for_gen.op
+                and r.writer_epoch == owner.lease_epoch
+            ),
+            None,
+        )
+        if not chk_ok or chk_effect_id is None or chk_receipt is None:
+            return None
+        try:
+            if not (
+                datetime.fromisoformat(owner.acquired_at)
+                <= datetime.fromisoformat(prior_hold.held_at)
+                <= datetime.fromisoformat(chk_receipt.completed_at)
+                < datetime.fromisoformat(owner.expires_at)
+            ):
+                return None
+        except (ValueError, TypeError):
+            return None
     prior_interaction_check_keys: set[tuple[int, int, str]] = set()
     prior_interaction_check_receipt_effects: dict[tuple[int, str], int] = {}
     prior_reply_ops: set[str] = set()
@@ -460,7 +779,11 @@ def _published_history(
             return None
         owner_cid = _comment_id(ledger, request, owner)
         bound_ok, upper_bound_cid = _interaction_upper_bound_cid(
-            ledger, request=request, hold=hold, owner=owner
+            ledger,
+            request=request,
+            target_generation=target_generation,
+            target_hold=target_hold,
+            owner=owner,
         )
         if not bound_ok:
             return None
@@ -546,7 +869,7 @@ def _published_history(
                 issue_reply_intents_by_effect_id[reply_receipt.github_effect_id] = (
                     reply_intent
                 )
-            if owner.generation < hold.generation:
+            if owner.generation < target_generation:
                 prior_reply_ops.add(op)
         chk_ok, chk_effect_id = _verify_interaction_check_write(
             ledger,
@@ -559,7 +882,7 @@ def _published_history(
         )
         if not chk_ok:
             return None
-        if chk_effect_id is not None and owner.generation < hold.generation:
+        if chk_effect_id is not None and owner.generation < target_generation:
             prior_interaction_check_keys.add(
                 (owner.generation, owner.lease_epoch, check_op)
             )
@@ -643,7 +966,11 @@ def _published_history(
         ):
             return None
         bound_ok, upper_bound_cid = _interaction_upper_bound_cid(
-            ledger, request=request, hold=hold, owner=owner
+            ledger,
+            request=request,
+            target_generation=target_generation,
+            target_hold=target_hold,
+            owner=owner,
         )
         if not bound_ok:
             return None
@@ -693,7 +1020,7 @@ def _published_history(
             if receipt.github_effect_id in issue_reply_intents_by_effect_id:
                 return None
             issue_reply_intents_by_effect_id[receipt.github_effect_id] = primary_intent
-        if owner.generation < hold.generation:
+        if owner.generation < target_generation:
             prior_reply_ops.add(op)
             if chk_effect_id is not None:
                 prior_interaction_check_keys.add(
@@ -703,9 +1030,9 @@ def _published_history(
                     (owner.lease_epoch, check_op)
                 ] = chk_effect_id
     if (
-        any(x.operation_id not in review_owners for x in ledger.batch_dispatches)
-        or any(x.operation_id not in review_owners for x in ledger.batch_attempts)
-        or any(x.operation_id not in review_owners for x in ledger.batch_outputs)
+        any(x.operation_id not in batch_owners for x in ledger.batch_dispatches)
+        or any(x.operation_id not in batch_owners for x in ledger.batch_attempts)
+        or any(x.operation_id not in batch_owners for x in ledger.batch_outputs)
         or any(x.operation_id not in review_owners for x in ledger.assessment_parts)
     ):
         return None
@@ -798,6 +1125,148 @@ def _slot_matches(
     )
 
 
+def _verify_actor_and_native_effects(
+    ledger: _CollectedLedger,
+    *,
+    request: RecoveryRequest,
+    head: str,
+    actor: Any,
+    comments: Sequence[PaginatedRecord],
+    reviews: Sequence[PaginatedRecord],
+    review_comments: Sequence[PaginatedRecord],
+    history: _VerifiedHistory,
+) -> tuple[str, int] | None:
+    login = actor.get("login") if isinstance(actor, Mapping) else None
+    if (
+        not isinstance(login, str)
+        or not login
+        or not isinstance(actor, Mapping)
+        or actor.get("type") != "Bot"
+        or type(actor.get("id")) is not int
+        or actor["id"] <= 0
+        or any(
+            not verify_app_authored_record(
+                item.payload,
+                expected_app_id=request.expected_app_id,
+                expected_bot_login=login,
+                expected_bot_user_id=actor["id"],
+            )
+            or str(item.payload.get("body", "")).count("<!-- reviewsensei:v6:record ")
+            != 1
+            for item in ledger.app_marker_comments
+        )
+        or any(
+            THROTTLE_MARKER_PREFIX in str(item.payload.get("body", ""))
+            and verify_app_authored_record(
+                item.payload, expected_app_id=request.expected_app_id
+            )
+            for item in comments
+        )
+    ):
+        return None
+    bot_user_id = actor["id"]
+    verified_published_review_ids: set[int] = set()
+    for item in reviews:
+        payload = item.payload
+        if not _is_app_record(
+            payload,
+            request=request,
+            login=login,
+            bot_user_id=bot_user_id,
+        ):
+            continue
+        rid = payload.get("id")
+        if type(rid) is not int:
+            continue
+        expected_head = history.published_review_heads.get(rid)
+        if (
+            expected_head is not None
+            and payload.get("commit_id") == expected_head
+            and expected_head != head
+        ):
+            verified_published_review_ids.add(rid)
+    if verified_published_review_ids != set(history.published_review_heads):
+        return None
+    verified_reply_review_ids: set[int] = set()
+    unaccounted_review_ids: set[int] = set()
+    seen_inline_reply_effect_ids: set[int] = set()
+    for item in review_comments:
+        payload = item.payload
+        rc_review_id = payload.get("pull_request_review_id")
+        is_app_comment = _is_app_record(
+            payload,
+            request=request,
+            login=login,
+            bot_user_id=bot_user_id,
+        )
+        if not is_app_comment:
+            if type(rc_review_id) is int and rc_review_id > 0:
+                unaccounted_review_ids.add(rc_review_id)
+            continue
+        rc_id = payload.get("id")
+        intent_for_reply = (
+            history.inline_reply_intents_by_effect_id.get(rc_id)
+            if type(rc_id) is int
+            else None
+        )
+        if intent_for_reply is not None and _inline_reply_matches_intent(
+            payload, intent_for_reply
+        ):
+            if type(rc_id) is int:
+                seen_inline_reply_effect_ids.add(rc_id)
+            if type(rc_review_id) is int and rc_review_id > 0:
+                verified_reply_review_ids.add(rc_review_id)
+            continue
+        if type(rc_review_id) is int and rc_review_id in verified_published_review_ids:
+            continue
+        return None
+    if seen_inline_reply_effect_ids != set(history.inline_reply_intents_by_effect_id):
+        return None
+    seen_issue_reply_effect_ids: set[int] = set()
+    if history.issue_reply_intents_by_effect_id:
+        for item in comments:
+            payload = item.payload
+            cid = payload.get("id")
+            if type(cid) is not int:
+                continue
+            intent_for_issue_reply = history.issue_reply_intents_by_effect_id.get(cid)
+            if (
+                intent_for_issue_reply is not None
+                and verify_app_authored_record(
+                    payload,
+                    expected_app_id=request.expected_app_id,
+                    expected_bot_login=login,
+                    expected_bot_user_id=bot_user_id,
+                )
+                and _mention_effect_matches(payload, intent_for_issue_reply)
+            ):
+                seen_issue_reply_effect_ids.add(cid)
+    if seen_issue_reply_effect_ids != set(history.issue_reply_intents_by_effect_id):
+        return None
+    allowed_wrapper_review_ids = verified_reply_review_ids - unaccounted_review_ids
+    for item in reviews:
+        payload = item.payload
+        if not _is_app_record(
+            payload,
+            request=request,
+            login=login,
+            bot_user_id=bot_user_id,
+        ):
+            continue
+        rid = payload.get("id")
+        if type(rid) is int and rid in verified_published_review_ids:
+            continue
+        if (
+            payload.get("state") == "COMMENTED"
+            and not str(payload.get("body") or "").strip()
+            and type(rid) is int
+            and rid in allowed_wrapper_review_ids
+        ):
+            continue
+        return None
+    return login, bot_user_id
+
+
 def prove_inventory_hold(
     ledger: _CollectedLedger,
     hold: DurableHoldRecord,
@@ -820,16 +1289,8 @@ def prove_inventory_hold(
     prefix = f"v6:{request.repository_id}:{request.pull_request}:"
     op = f"{prefix}{head[:12]}:pr_review_publish"
     historical = len(owners) > hold.generation
-    interrupted = (
-        hold.reason_code == INVENTORY_FAILURE
-        and len(hold.missing_evidence) == 1
-        and _INTERRUPTED_FETCH.fullmatch(hold.missing_evidence[0]) is not None
-    )
-    rejected = hold.reason_code == SERVICE_SETUP_FAILURE and hold.missing_evidence == (
-        SERVICE_SETUP_EVIDENCE,
-    )
     if (
-        not (interrupted or rejected)
+        not _is_valid_preplan_hold_payload(hold)
         or hold.resolved_by_record_id is not None
         or hold.operation_id != op
         or hold.slot_key != request.slot_key
@@ -843,22 +1304,14 @@ def prove_inventory_hold(
         or request.known_records
         or (
             not historical
-            and (
-                request.event is not GitHubEventKind.PULL_REQUEST
-                or not request.fresh_pull_request_review
-                or request.review_remaining
-                or request.full_rescan
-                or request.targeted_reassessment
-                or request.effect_kind != "pr_review_publish"
-                or request.operation_id
-                != f"{prefix}{proof.pr_head_sha[:12]}:pr_review_publish"
-            )
+            and not _is_valid_new_head_request(request, prefix=prefix, old_head=head)
         )
         or ledger.malformed_app_markers
         or not ledger._has_no_operation_analysis_writes(
             op, hold.generation, allow_check_run_intents=True
         )
-        or ledger.holds != (hold,)
+        or [h for h in ledger.holds if h.generation == hold.generation] != [hold]
+        or any(h.generation > hold.generation for h in ledger.holds if h != hold)
         or tuple(owners) != ledger.owners
         or len(owners) < hold.generation
         or _summarize_operation_provider_calls(ledger, operation_id=op) != (0, False, 0)
@@ -940,7 +1393,9 @@ def prove_inventory_hold(
         ledger,
         [o for o in owners if o != owner],
         request=request,
-        hold=hold,
+        target_generation=hold.generation,
+        target_head=head,
+        target_hold=hold,
         check=check,
     )
     if history is None:
@@ -1030,133 +1485,19 @@ def prove_inventory_hold(
     ):
         return None
     actor = ledger.app_marker_comments[start + 1].payload.get("user")
-    login = actor.get("login") if isinstance(actor, Mapping) else None
-    if (
-        not isinstance(login, str)
-        or not login
-        or not isinstance(actor, Mapping)
-        or actor.get("type") != "Bot"
-        or type(actor.get("id")) is not int
-        or actor["id"] <= 0
-        or any(
-            not verify_app_authored_record(
-                item.payload,
-                expected_app_id=request.expected_app_id,
-                expected_bot_login=login,
-                expected_bot_user_id=actor["id"],
-            )
-            or str(item.payload.get("body", "")).count("<!-- reviewsensei:v6:record ")
-            != 1
-            for item in ledger.app_marker_comments
-        )
-        or any(
-            THROTTLE_MARKER_PREFIX in str(item.payload.get("body", ""))
-            and verify_app_authored_record(
-                item.payload, expected_app_id=request.expected_app_id
-            )
-            for item in comments
-        )
-    ):
+    verified_actor = _verify_actor_and_native_effects(
+        ledger,
+        request=request,
+        head=head,
+        actor=actor,
+        comments=comments,
+        reviews=reviews,
+        review_comments=review_comments,
+        history=history,
+    )
+    if verified_actor is None:
         return None
-    verified_published_review_ids: set[int] = set()
-    for item in reviews:
-        payload = item.payload
-        if not _is_app_record(
-            payload,
-            request=request,
-            login=login,
-            bot_user_id=actor["id"],
-        ):
-            continue
-        rid = payload.get("id")
-        if type(rid) is not int:
-            continue
-        expected_head = history.published_review_heads.get(rid)
-        if (
-            expected_head is not None
-            and payload.get("commit_id") == expected_head
-            and expected_head != head
-        ):
-            verified_published_review_ids.add(rid)
-    if verified_published_review_ids != set(history.published_review_heads):
-        return None
-    verified_reply_review_ids: set[int] = set()
-    unaccounted_review_ids: set[int] = set()
-    seen_inline_reply_effect_ids: set[int] = set()
-    for item in review_comments:
-        payload = item.payload
-        rc_review_id = payload.get("pull_request_review_id")
-        is_app_comment = _is_app_record(
-            payload,
-            request=request,
-            login=login,
-            bot_user_id=actor["id"],
-        )
-        if not is_app_comment:
-            if type(rc_review_id) is int and rc_review_id > 0:
-                unaccounted_review_ids.add(rc_review_id)
-            continue
-        rc_id = payload.get("id")
-        intent_for_reply = (
-            history.inline_reply_intents_by_effect_id.get(rc_id)
-            if type(rc_id) is int
-            else None
-        )
-        if intent_for_reply is not None and _inline_reply_matches_intent(
-            payload, intent_for_reply
-        ):
-            if type(rc_id) is int:
-                seen_inline_reply_effect_ids.add(rc_id)
-            if type(rc_review_id) is int and rc_review_id > 0:
-                verified_reply_review_ids.add(rc_review_id)
-            continue
-        if type(rc_review_id) is int and rc_review_id in verified_published_review_ids:
-            continue
-        return None
-    if seen_inline_reply_effect_ids != set(history.inline_reply_intents_by_effect_id):
-        return None
-    seen_issue_reply_effect_ids: set[int] = set()
-    if history.issue_reply_intents_by_effect_id:
-        for item in comments:
-            payload = item.payload
-            cid = payload.get("id")
-            if type(cid) is not int:
-                continue
-            intent_for_issue_reply = history.issue_reply_intents_by_effect_id.get(cid)
-            if (
-                intent_for_issue_reply is not None
-                and verify_app_authored_record(
-                    payload,
-                    expected_app_id=request.expected_app_id,
-                    expected_bot_login=login,
-                    expected_bot_user_id=actor["id"],
-                )
-                and _mention_effect_matches(payload, intent_for_issue_reply)
-            ):
-                seen_issue_reply_effect_ids.add(cid)
-    if seen_issue_reply_effect_ids != set(history.issue_reply_intents_by_effect_id):
-        return None
-    allowed_wrapper_review_ids = verified_reply_review_ids - unaccounted_review_ids
-    for item in reviews:
-        payload = item.payload
-        if not _is_app_record(
-            payload,
-            request=request,
-            login=login,
-            bot_user_id=actor["id"],
-        ):
-            continue
-        rid = payload.get("id")
-        if type(rid) is int and rid in verified_published_review_ids:
-            continue
-        if (
-            payload.get("state") == "COMMENTED"
-            and not str(payload.get("body") or "").strip()
-            and type(rid) is int
-            and rid in allowed_wrapper_review_ids
-        ):
-            continue
-        return None
+    login, bot_user_id = verified_actor
     try:
         if (
             not datetime.fromisoformat(owner.acquired_at)
@@ -1188,7 +1529,7 @@ def prove_inventory_hold(
         return None
     return canonical_sha256(
         {
-            "actor": [actor["id"], login, request.expected_app_id],
+            "actor": [bot_user_id, login, request.expected_app_id],
             "ids": ids,
             "records": [record_to_dict(r) for r in records],
             "prefix": [
@@ -1197,5 +1538,261 @@ def prove_inventory_hold(
             ],
             "operation": request.operation_id,
             "head": proof.pr_head_sha,
+        }
+    )
+
+
+def prove_check_only_preplan_hold(
+    ledger: _CollectedLedger,
+    old_owner: OwnerMarkerRecord,
+    *,
+    request: RecoveryRequest,
+    owners: Sequence[OwnerMarkerRecord],
+    comments: Sequence[PaginatedRecord],
+    reviews: Sequence[PaginatedRecord],
+    review_comments: Sequence[PaginatedRecord] = (),
+    client: DualCredentialGitHubClient,
+    now: float,
+    slot: V6SlotStatus | None = None,
+) -> str | None:
+    """Prove a check-only pre-plan hold with zero hold:v1, plan, dispatch, or review."""
+    from ..v6_native_check import NativeCheck
+
+    proof = request.ownership_proof
+    head = old_owner.pr_head_sha
+    prefix = f"v6:{request.repository_id}:{request.pull_request}:"
+    op = f"{prefix}{head[:12]}:pr_review_publish"
+    if (
+        old_owner.slot_key != request.slot_key
+        or old_owner.operation_id != op
+        or old_owner.record_id
+        != f"owner:{op}:{old_owner.generation}:{old_owner.lease_epoch}"
+        or parse_v6_slot_key(old_owner.slot_key)[1] != request.expected_app_id
+        or proof.repository_id != request.repository_id
+        or proof.pull_request != request.pull_request
+        or request.operation_id == op
+        or request.graphql_query
+        or request.known_records
+        or not _is_valid_new_head_request(request, prefix=prefix, old_head=head)
+        or ledger.malformed_app_markers
+        or any(h.generation >= old_owner.generation for h in ledger.holds)
+        or tuple(owners) != ledger.owners
+        or len(owners) != old_owner.generation
+        or owners[-1] != old_owner
+        or not ledger._has_no_operation_analysis_writes(
+            op, old_owner.generation, allow_check_run_intents=True
+        )
+        or any(p.operation_id == op for p in ledger.batch_plans)
+        or any(p.operation_id == op for p in ledger.batch_plan_manifests)
+        or any(
+            d.operation_id == op or d.generation == old_owner.generation
+            for d in ledger.batch_dispatches
+        )
+        or any(a.operation_id == op for a in ledger.batch_attempts)
+        or any(o.operation_id == op for o in ledger.batch_outputs)
+        or any(p.operation_id == op for p in ledger.assessment_parts)
+        or any(r.operation_id == op for r in ledger.unresolved_results)
+        or any(m.operation_id == op for m in ledger.result_manifests)
+        or any(p.operation_id == op for p in ledger.result_parts)
+        or any(s.operation_id == op for s in ledger.maintainer_states)
+        or _summarize_operation_provider_calls(ledger, operation_id=op) != (0, False, 0)
+        or any(
+            o.pr_head_sha == proof.pr_head_sha
+            or o.operation_id in (op, request.operation_id)
+            or (
+                o.pr_head_sha == head
+                and not _is_interaction_op(o.operation_id, prefix=prefix)
+            )
+            for o in owners[: old_owner.generation - 1]
+        )
+    ):
+        return None
+    if slot is not None:
+        if request.has_active_write_lease or not _slot_matches(slot, old_owner, ledger):
+            return None
+    else:
+        current = request.owner_marker
+        if (
+            current is None
+            or current.slot_key != request.slot_key
+            or current.generation != request.generation
+            or current.lease_epoch != proof.writer_epoch
+            or current.run_id != str(proof.run_id)
+            or current.run_attempt != proof.run_attempt
+            or current.operation_id != request.operation_id
+            or current.pr_head_sha != proof.pr_head_sha
+            or not request.has_active_write_lease
+            or not proof.verified_by_broker
+            or request.generation != old_owner.generation + 1
+            or proof.writer_epoch <= old_owner.lease_epoch
+            or proof.operation_id != request.operation_id
+            or request.recovered_inventory_hold is None
+        ):
+            return None
+
+    check = NativeCheck(
+        client=client,
+        repository=f"{request.owner}/{request.repo}",
+        repository_id=request.repository_id,
+        pull_request=request.pull_request,
+        head=head,
+        event=request.event,
+        visibility=request.visibility,
+        scopes=request.granted_scopes,
+        now=now,
+        app_id=request.expected_app_id,
+        bot_login=request.expected_bot_login,
+        bot_user_id=request.expected_bot_user_id,
+        ledger=lambda: (),
+        writer=None,
+    )
+    history = _published_history(
+        ledger,
+        [o for o in owners if o != old_owner],
+        request=request,
+        target_generation=old_owner.generation,
+        target_head=head,
+        target_hold=None,
+        check=check,
+    )
+    if history is None:
+        return None
+    intents = [
+        i
+        for i in ledger.intents
+        if i.generation == old_owner.generation
+        or i.writer_epoch == old_owner.lease_epoch
+        or i.operation_id == op
+        or (
+            i.operation_id == check.op
+            and (i.generation, i.writer_epoch, i.operation_id)
+            not in history.prior_interaction_check_keys
+        )
+        or (
+            i.pr_head_sha == head
+            and not (
+                i.generation is not None
+                and i.generation < old_owner.generation
+                and i.operation_id in history.prior_reply_ops
+                and i.effect_kind in {"inline_reply", "issue_reply"}
+            )
+            and (i.generation, i.writer_epoch, i.operation_id)
+            not in history.prior_interaction_check_keys
+        )
+    ]
+    receipts = [
+        r
+        for r in ledger.receipts
+        if r.writer_epoch == old_owner.lease_epoch
+        or r.operation_id == op
+        or (
+            r.operation_id == check.op
+            and (r.writer_epoch, r.operation_id)
+            not in history.prior_interaction_check_receipt_effects
+        )
+    ]
+    if len(intents) != 1 or len(receipts) != 1:
+        return None
+    intent, receipt = intents[0], receipts[0]
+    if any(
+        effect_id != receipt.github_effect_id
+        for (
+            _epoch,
+            op_id,
+        ), effect_id in history.prior_interaction_check_receipt_effects.items()
+        if op_id == check.op
+    ):
+        return None
+    if (
+        intent.effect_kind != "check_run"
+        or intent.target_location != check.path
+        or intent.operation_id != check.op
+        or intent.generation != old_owner.generation
+        or intent.writer_epoch != old_owner.lease_epoch
+        or intent.pr_head_sha != head
+        or intent.record_id != f"intent:{check.op}:{old_owner.lease_epoch}"
+        or intent.payload_sha256 != check.digest
+        or receipt.payload_sha256 != check.digest
+        or receipt.operation_id != check.op
+        or receipt.writer_epoch != old_owner.lease_epoch
+        or receipt.record_id != f"receipt:{check.op}:{old_owner.lease_epoch}"
+        or type(receipt.github_effect_id) is not int
+        or receipt.github_effect_id <= 0
+    ):
+        return None
+
+    records = (old_owner, intent, receipt)
+    ids = tuple(_comment_id(ledger, request, r) for r in records)
+    marker_ids = tuple(item.payload.get("id") for item in ledger.app_marker_comments)
+    if (
+        None in ids
+        or ids[0] not in marker_ids
+        or len(set(ids)) != 3
+        or list(ids) != sorted(x for x in ids if x is not None)
+    ):
+        return None
+    start = marker_ids.index(ids[0])
+    if marker_ids[start : start + 3] != ids or start + 3 != len(marker_ids):
+        return None
+    actor = ledger.app_marker_comments[start].payload.get("user")
+    verified_actor = _verify_actor_and_native_effects(
+        ledger,
+        request=request,
+        head=head,
+        actor=actor,
+        comments=comments,
+        reviews=reviews,
+        review_comments=review_comments,
+        history=history,
+    )
+    if verified_actor is None:
+        return None
+    login, bot_user_id = verified_actor
+    try:
+        if not (
+            datetime.fromisoformat(old_owner.acquired_at)
+            <= datetime.fromisoformat(receipt.completed_at)
+            < datetime.fromisoformat(old_owner.expires_at)
+        ):
+            return None
+        row = check.scan()
+    except (ReviewSenseiError, OSError, ValueError, TypeError):
+        return None
+    output = row.get("output") if isinstance(row, Mapping) else None
+    summary = output.get("summary") if isinstance(output, Mapping) else None
+    if (
+        row is None
+        or row["id"] != receipt.github_effect_id
+        or _match_check_run_payload(
+            row, intent=intent, expected_app_id=request.expected_app_id
+        )
+        != (True, False)
+        or row.get("status") != "completed"
+        or row.get("conclusion") != "action_required"
+        or not isinstance(output, Mapping)
+        or output.get("title") != _CHECK_ONLY_HOLD_TITLE
+        or not isinstance(summary, str)
+        or not summary.startswith(_CHECK_ONLY_HOLD_SUMMARY_PREFIXES)
+    ):
+        return None
+    return canonical_sha256(
+        {
+            "kind": "check_only_preplan_hold",
+            "actor": [bot_user_id, login, request.expected_app_id],
+            "ids": ids,
+            "records": [record_to_dict(r) for r in records],
+            "prefix": [
+                (r.payload.get("id"), r.payload.get("body"))
+                for r in ledger.app_marker_comments[:start]
+            ],
+            "operation": request.operation_id,
+            "head": proof.pr_head_sha,
+            "check_run": {
+                "id": row["id"],
+                "status": row.get("status"),
+                "conclusion": row.get("conclusion"),
+                "title": output.get("title"),
+                "summary": summary,
+            },
         }
     )

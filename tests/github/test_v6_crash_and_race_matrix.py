@@ -2362,6 +2362,51 @@ class V6OriginalRunThrottleRecoveryTests(_Wave2BHarness):
         )
         self.assertFalse((self.tmp / ".reviewsensei").exists())
 
+    def test_context_loader_generic_error_persists_preplan_hold_and_recovers(
+        self,
+    ) -> None:
+        from dataclasses import replace
+
+        from review_sensei_github.v6_recovery_ledger import DurableHoldRecord
+
+        from review_sensei.errors import ReviewInputError
+
+        with (
+            patch(
+                "review_sensei_github.v6_recovery_engine.engine_takeover._utc_now_iso",
+                return_value="2025-11-29T01:33:20Z",
+            ),
+            patch(
+                "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+                side_effect=ReviewInputError(
+                    "decision adapter requires explicit opt-in configuration"
+                ),
+            ),
+        ):
+            rc, held = self._invoke_cli("pull_request")
+        self.assertEqual((rc, held["status"]), (1, "hold"), held)
+        self.assertEqual(held["diagnostic"], "v6_pre_plan_failed_closed")
+        self.assertEqual(held["model_calls_started"], 0)
+        holds = self._records(DurableHoldRecord)
+        self.assertEqual(len(holds), 1)
+        self.assertEqual(holds[0].reason_code, "v6_pre_plan_failed_closed")
+        self.assertEqual(holds[0].missing_evidence, ("pre_plan_execution_failed",))
+        self.assertEqual(self.store.state, "RECONCILING")
+        self.assertTrue(self.store.token_cleared)
+
+        # New head recovers cleanly through standard pull_request flow.
+        self.pull["head"]["sha"] = self.pr.head_sha = self.store.live_head_sha = HEAD_B
+        self.pr.run_id += 1
+        with (
+            patch.dict(os.environ, {"GITHUB_RUN_ID": str(self.pr.run_id)}),
+            patch(
+                "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+                return_value=replace(self.context, head_sha=HEAD_B),
+            ),
+        ):
+            rc2, ok = self._invoke_cli("pull_request")
+        self.assertEqual((rc2, ok["status"]), (0, "completed"), ok)
+
 
 if __name__ == "__main__":
     unittest.main()

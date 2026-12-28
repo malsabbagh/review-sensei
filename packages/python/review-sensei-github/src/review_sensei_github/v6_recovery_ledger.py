@@ -44,7 +44,11 @@ HOLD_SCHEMA = "reviewsensei:v6:hold:v1"
 INVENTORY_FAILURE = "v6_diff_inventory_incomplete"
 SERVICE_SETUP_FAILURE = "v6_service_setup_rejected"
 SERVICE_SETUP_EVIDENCE = "review_service_configuration"
-PREPLAN_HOLD_REASONS = frozenset({INVENTORY_FAILURE, SERVICE_SETUP_FAILURE})
+PREPLAN_FAILURE = "v6_pre_plan_failed_closed"
+PREPLAN_FAILURE_EVIDENCE = "pre_plan_execution_failed"
+PREPLAN_HOLD_REASONS = frozenset(
+    {INVENTORY_FAILURE, SERVICE_SETUP_FAILURE, PREPLAN_FAILURE}
+)
 
 UNRESOLVED_RESULT_SCHEMA = "reviewsensei:v6:unresolved:v1"
 REASSESSMENT_PART_SCHEMA = "reviewsensei:v6:reassessment-part:v1"

@@ -28,18 +28,43 @@ from .result_persistence_recovery import (
 )
 
 
+def _has_check_only_preplan_candidate(ledger: _CollectedLedger) -> bool:
+    if not ledger.owners:
+        return False
+    tail = max(ledger.owners, key=lambda o: o.generation)
+    if not tail.operation_id.endswith(":pr_review_publish"):
+        return False
+    if any(h.generation >= tail.generation for h in ledger.holds):
+        return False
+    if any(p.operation_id == tail.operation_id for p in ledger.batch_plans) or any(
+        p.operation_id == tail.operation_id for p in ledger.batch_plan_manifests
+    ):
+        return False
+    tail_intents = [
+        i
+        for i in ledger.intents
+        if i.generation == tail.generation
+        or i.writer_epoch == tail.lease_epoch
+        or i.operation_id == tail.operation_id
+    ]
+    return len(tail_intents) == 1 and tail_intents[0].effect_kind == "check_run"
+
+
 def publication_owner_login(
     ledger: _CollectedLedger, expected_app_id: int | None
 ) -> str | None:
     """Find the single bot login on owner comments already authenticated to this App ID."""
-    if expected_app_id is None or not any(
-        h.reason_code in PREPLAN_HOLD_REASONS
-        or (
-            h.reason_code == "ambiguous_write_outcome"
-            and h.missing_evidence[:1]
-            == (f"result_persistence:{h.operation_id}:{h.pr_head_sha}",)
+    if expected_app_id is None or (
+        not any(
+            h.reason_code in PREPLAN_HOLD_REASONS
+            or (
+                h.reason_code == "ambiguous_write_outcome"
+                and h.missing_evidence[:1]
+                == (f"result_persistence:{h.operation_id}:{h.pr_head_sha}",)
+            )
+            for h in ledger.holds
         )
-        for h in ledger.holds
+        and not _has_check_only_preplan_candidate(ledger)
     ):
         return None
     ids = set(ledger.owner_comment_ids_by_generation.values())
