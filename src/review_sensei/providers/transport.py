@@ -207,6 +207,13 @@ class _ResponseBuffer(io.BufferedReader):
         elif not _FIELD_LINE.fullmatch(line):
             # http.client accepts EOF in place of the final blank line.
             raise http.client.HTTPException("Incomplete or malformed HTTP headers")
+        elif self.status < 200 and line.partition(b":")[0].lower() in {
+            b"content-length",
+            b"transfer-encoding",
+        }:
+            # RFC 9110 §8.6 and RFC 9112 §6.1 forbid framing fields on 1xx.
+            # http.client discards 100 headers before exposing the final response.
+            raise http.client.HTTPException("Framing field on informational response")
         return line
 
 
@@ -222,11 +229,17 @@ class _CancellationSafeHTTPResponse(http.client.HTTPResponse):
         # CPython runs the CLI handler on the main thread even if a worker
         # receives the signal. Finish sock.makefile() before unwinding so a
         # partially initialized SocketIO never reaches its finalizer.
-        with defer_interrupt():
-            super().__init__(sock, *args, **kwargs)
-        deadline = _RESPONSE_DEADLINE.get()
-        if deadline is not None:
-            self.fp = _ResponseBuffer(_DeadlineReader(self.fp, sock, deadline))
+        try:
+            with defer_interrupt():
+                super().__init__(sock, *args, **kwargs)
+                deadline = _RESPONSE_DEADLINE.get()
+                if deadline is not None:
+                    self.fp = _ResponseBuffer(_DeadlineReader(self.fp, sock, deadline))
+        except BaseException:
+            # getresponse() has not taken ownership yet. Even a retained
+            # traceback must not keep the socket file open.
+            self.close()
+            raise
 
 
 class _CancellationSafeHTTPConnection(http.client.HTTPConnection):

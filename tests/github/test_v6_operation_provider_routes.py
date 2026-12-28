@@ -69,6 +69,7 @@ KEYS = {
     for route in ROUTES
     if route.credential
 }
+KEYS["OPENAI_COMPATIBLE_API_KEY"] = "fixture-only-gateway-sentinel"
 
 
 class InstalledOperationProviderRoutesTest(unittest.TestCase):
@@ -128,6 +129,12 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
             )
             if route.backend == "openrouter":
                 policy += "  routing:\n    upstream_provider: morph\n"
+            if route.credential == "OPENAI_COMPATIBLE_API_KEY":
+                policy += (
+                    "  endpoint:\n    base_url: https://gateway.example.invalid/v1\n"
+                    "    allow_custom_endpoint: true\n"
+                    "    credential_env: OPENAI_COMPATIBLE_API_KEY\n"
+                )
             (h.tmp / ".reviewsensei.yml").write_text(policy, encoding="utf-8")
             requests = []
             h.wire_efforts = []
@@ -663,6 +670,44 @@ class InstalledOperationProviderRoutesTest(unittest.TestCase):
                     self.assertEqual(check["conclusion"], "action_required")
                     self.assertEqual(outcome["model_calls_started"], 1)
                     self.assertIsInstance(batches[0], BatchAttemptRecord)
+
+    def test_gateway_truncated_empty_review_charges_attempt_without_verdict(self):
+        route = Route(
+            "openai-compatible",
+            "gateway-model",
+            "https://gateway.example.invalid/v1/chat/completions",
+            "OPENAI_COMPATIBLE_API_KEY",
+        )
+        with self.fixture(
+            route,
+            "pull_request",
+            edit_response=lambda reply: reply["choices"][0].update(
+                finish_reason="length"
+            ),
+        ) as (h, requests):
+            plan = self.plan(h, "pull_request")
+            self.assertEqual(plan["credential"], route.credential)
+            with patch.dict(os.environ, {"V6_EXPECTED_PLAN_SHA": plan["plan_sha"]}):
+                rc, outcome = h._invoke_cli("pull_request")
+            self.assertNotEqual(rc, 0, outcome)
+            self.assertEqual(requests, [route.endpoint])
+            self.assertEqual(h.pr.reviews, [])
+            (check,) = h.pr.check_runs
+            self.assertEqual(check["name"], "ReviewSensei")
+            self.assertEqual(check["head_sha"], HEAD_A)
+            self.assertEqual(check["id"], outcome["check_run_id"])
+            self.assertEqual(check["status"], "completed")
+            self.assertEqual(check["conclusion"], "action_required")
+            self.assertEqual(outcome["check_conclusion"], "action_required")
+            self.assertEqual(outcome["operation_model_calls_total"], 1)
+            (attempt,) = [
+                record
+                for comment in h.pr.comments
+                for record in extract_v6_record_markers(comment["body"], strict=True)
+                if isinstance(record, (BatchAttemptRecord, BatchOutputRecord))
+            ]
+            self.assertIsInstance(attempt, BatchAttemptRecord)
+            self.assertEqual(attempt.provider_calls, 1)
 
     def test_reviews_and_mentions_use_only_the_selected_route(self):
         for route in ROUTES:

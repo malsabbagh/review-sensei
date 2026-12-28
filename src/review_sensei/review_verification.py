@@ -96,7 +96,7 @@ def build_verification_prompt_context(context: Mapping[str, Any]) -> dict[str, A
         **context,
         "instructions": (
             "Verify only these candidate IDs against supplied evidence. Return exactly "
-            "an object keyed by candidate ID, each with outcome (supported, contradicted, "
+            "a JSON object keyed by candidate ID, each with outcome (supported, contradicted, "
             "insufficient_evidence) and evidence_sha256 (array of supplied hunk hashes). "
             f"Use at most {_MAX_EVIDENCE_HASHES} evidence hashes per answer, each from that "
             "candidate's evidence only. No new findings, commands, dispositions or prose. "

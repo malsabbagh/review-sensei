@@ -78,6 +78,28 @@ class FakeRegistry:
 
 
 class CliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
+    def test_interrupted_response_closes_file_before_exception_is_released(self):
+        from review_sensei._cancellation import request_interrupt
+        from review_sensei.providers.transport import _CancellationSafeHTTPResponse
+
+        stream = io.BytesIO()
+        self.addCleanup(stream.close)
+
+        class InterruptedSocket:
+            def makefile(self, mode):
+                request_interrupt()
+                return stream
+
+        try:
+            _CancellationSafeHTTPResponse(InterruptedSocket())
+        except KeyboardInterrupt as exc:
+            # The traceback still owns the unfinished response. Finalization
+            # cannot be responsible for releasing the socket file.
+            self.assertIsNotNone(exc.__traceback__)
+            self.assertTrue(stream.closed)
+        else:
+            self.fail("the deferred interrupt was lost")
+
     def test_cli_defers_cancellation_only_until_response_construction_finishes(self):
         import signal
 
