@@ -1671,6 +1671,9 @@ class TestDecisionPlanReplay(unittest.TestCase):
 
         harness = _Wave2BHarness("runTest")
         harness.setUp()
+        # addCleanup runs LIFO: register doCleanups first so tearDown runs before
+        # doCleanups, matching unittest.TestCase.run() and restoring os.environ.
+        self.addCleanup(harness.doCleanups)
         self.addCleanup(harness.tearDown)
 
         prior_comment = ReviewComment(
