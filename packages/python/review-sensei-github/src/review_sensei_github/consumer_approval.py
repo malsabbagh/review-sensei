@@ -1504,7 +1504,10 @@ def command_listing(ctx, base, approved_at, read):
         for run in runs:
             run_id = number(run["id"])
             require(
-                run["event"] == event and run_id not in inventory,
+                run["event"] == event
+                and run.get("head_branch") == ctx.default_branch
+                and run.get("head_sha") == base
+                and run_id not in inventory,
                 "Ambiguous command history.",
             )
             inventory[run_id] = json.dumps(
@@ -1992,24 +1995,23 @@ def probe(
         and timestamp(native["submitted_at"]) == approval.submitted_at,
         "Selected App approval changed during recovery verification.",
     )
-    if retry_actor is not None:
-        confirm_retry_identity(closing_read)
-    # A competing workflow or a red check can appear while reading the
-    # publication witnesses or the last page. Close that interval with the
-    # existing final inventory, using the same request and time allowances.
+    # Confirm the individual receipt witnesses before checking all App
+    # identities. The final inventory below covers the whole first pass.
     for review_id in sorted(witnesses):
         confirm_witness(review_id)
     if reads.tail and all(row.review_id != approved for row in reads.tail[1]):
         confirm_witness(approved)
-    confirm_inventory()
-    # Bracket one common observation with matching identities. A previously
-    # unmarked comment can change while a later ID is in flight, without
-    # adding a row. The turning point is read once. Neither pass resets
-    # the request or time limits, and no discrepancy is retried.
+    # Bracket the live check with two matching sets of review identities.
+    # An unmarked comment can change while another ID is in flight. A red
+    # check need not change any review. Verify both at a common boundary
+    # under the original limits, without retrying a mismatch.
     ordered = sorted(approval.identities)
     for review_id in ordered:
         confirm_witness(review_id)
-    for review_id in reversed(ordered[:-1]):
+    if retry_actor is not None:
+        confirm_retry_identity(closing_read)
+    confirm_inventory()
+    for review_id in reversed(ordered):
         confirm_witness(review_id)
     reads.confirm_end(ctx.repository, pr)
     return {

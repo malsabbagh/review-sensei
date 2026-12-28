@@ -598,6 +598,26 @@ class ConsumerCommandHistoryTest(ConsumerApprovalFixture):
                     with self.assertRaises(policy.Ineligible):
                         self.probe(verify=verify)
 
+    def test_filters_apply_before_the_command_history_page_limit(self):
+        self.provider_failure()
+        later = [
+            dict(self.rescan, id=1000 + i, created_at="2026-12-15T00:04:01Z")
+            for i in range(101)
+        ]
+        elsewhere = [
+            dict(self.rescan, id=2000 + i, head_branch="unrelated") for i in range(101)
+        ]
+        rows = [*later, *elsewhere, self.rescan]
+        self.rescans = {"total_count": len(rows), "workflow_runs": rows}
+        self.assertEqual(json.loads(self.probe(inspect=True))["rescan_run"], 41)
+        self.assertEqual(self.probe(verify=True), "approved")
+        # The cutoff is inclusive. A hundred other commands at exactly
+        # that second exceed the shared allowance with the eligible run.
+        for row in later[:100]:
+            row["created_at"] = self.approval["submitted_at"]
+        with self.assertRaisesRegex(policy.Ineligible, "Incomplete rescan history"):
+            self.probe(verify=True)
+
     def test_command_discovery_shares_one_budget_across_event_types(self):
         self.provider_failure()
         unrelated = [
@@ -825,12 +845,26 @@ class ConsumerCommandHistoryTest(ConsumerApprovalFixture):
             (self.other_result, {"diagnostic": "unconfirmed"}),
             (self.other_result, {"receipt_record_id": ""}),
             (self.other_result, {"lease_released": False}),
-            (other, {"head_branch": "different"}),
         ):
             with self.subTest(changes=changes), patch.dict(obj, changes):
                 for verify in (False, True):
                     with self.assertRaises(policy.Ineligible):
                         self.probe(verify=verify)
+
+        # Even a filtered response must be checked independently. Model
+        # an inconsistent server response after applying its branch filter.
+        def wrong_branch(path, **kwargs):
+            result = deepcopy(self.read(path, **kwargs))
+            if "event=issue_comment" in path:
+                for row in result["workflow_runs"]:
+                    if row["id"] == other["id"]:
+                        row["head_branch"] = "different"
+            return result
+
+        with patch.object(policy, "api", wrong_branch):
+            for verify in (False, True):
+                with self.assertRaises(policy.Ineligible):
+                    self.probe(verify=verify)
 
     def test_previous_head_only_excludes_a_settled_distinct_publication(self):
         self.provider_failure()

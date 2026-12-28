@@ -325,10 +325,12 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
             ):
                 with self.assertRaises(policy.Ineligible):
                     self.probe(verify=verify, inspect=not verify)
-                # A publication concurrent with the selected approval (83)
-                # leaves its identity unchanged. The closing check reads that
-                # ID once more, then rejects the newly occupied position.
-                expected = 2 if review_id == 83 and event == "publication" else 1
+                # The selected approval (83) gets a direct read and a first
+                # pass before the live checks. A new publication can leave
+                # all of them green, reaching the second pass and end probe.
+                expected = 1
+                if review_id == 83:
+                    expected = 3 if event == "publication" else 2
                 self.assertEqual(reads, [review_path] * expected)
                 self.assertEqual(self.approval["state"], "APPROVED")
 
@@ -752,6 +754,41 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
             self.assertEqual(len(checks), last)
             self.assertEqual(self.checks["check_runs"][0]["conclusion"], "success")
 
+    def test_changed_live_check_or_competitor_during_identity_sweep_stops_retry(self):
+        self.provider_failure()
+        self.other_publications = [
+            dict(self.approval_effect, id=2400 + i, body="Normal discussion")
+            for i in range(4)
+        ]
+        competitor = dict(self.original, id=99, status="in_progress", conclusion=None)
+        for verify, case in product((False, True), ("check", "competitor")):
+            changed = []
+
+            def mutate(path, **kwargs):
+                result = deepcopy(self.read(path, **kwargs))
+                if path == "pulls/7/reviews/2402" and not changed:
+                    changed.append(case)
+                    if case == "check":
+                        self.checks["check_runs"][0]["conclusion"] = "failure"
+                    else:
+                        self.runs["workflow_runs"].append(competitor)
+                        self.runs["total_count"] += 1
+                return result
+
+            with (
+                self.subTest(verify=verify, case=case),
+                patch.dict(self.checks["check_runs"][0], {}),
+                patch.object(
+                    self,
+                    "runs",
+                    dict(self.runs, workflow_runs=self.runs["workflow_runs"].copy()),
+                ),
+                patch.object(policy, "api", mutate),
+                self.assertRaises(policy.Ineligible),
+            ):
+                self.probe(verify=verify)
+            self.assertEqual(changed, [case])
+
     def test_a_marker_added_during_a_later_review_lookup_invalidates_the_snapshot(self):
         self.provider_failure()
         for verify, padding in product((False, True), (0, 100)):
@@ -938,7 +975,7 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
                         "run_attempt"
                     ] = 3
                     injected.append(change)
-                if path == "pulls/7/reviews/83":
+                if path == "pulls/7/reviews/83" and not selected:
                     selected = True
                     if change == "current_attempt":
                         self.current["run_attempt"] = 3
@@ -1027,8 +1064,10 @@ class ConsumerReviewSnapshotTest(ConsumerApprovalFixture):
         from review_sensei.models import ReviewComment
         from tests.github.test_v6_wave2b_integration import V6Wave2BIntegrationTests
 
-        # Feed the consumer the terminal JSON emitted by v6-run. A check can
-        # fail in both branches even though only one carries ordering proof.
+        # ADR 0057, Decision and review-event selection, supersedes the
+        # always-comment rule for auto-approve. Both checks fail. Only the
+        # verified change request carries verdict 1 in the actual v6-run
+        # terminal JSON. A comment receipt alone proves delivery.
         for can_request_changes in (True, False):
             with self.subTest(can_request_changes=can_request_changes):
                 h = V6Wave2BIntegrationTests()

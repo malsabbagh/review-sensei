@@ -808,11 +808,12 @@ holds before review.
   It rechecks those IDs after looking up the selected approval, including
   earlier approvals and tied change requests on previous pages. The retry
   must still have the same attempt number and triggering actor. After the
-  closing workflow inventory, PR and App check, the verifier confirms every
-  App review on this commit by ID, including ordinary comments that could
-  gain a publication marker. After reading the last ID it compares the preceding
-  identities again in reverse order. A change during the first pass stops
-  recovery. Both passes share the original limits. It then checks that the first
+  first pass over the App reviews on this commit, the verifier checks the
+  live retry identity, workflow inventory, PR and App check. It confirms
+  the same reviews in reverse order, including ordinary comments that could
+  gain a publication marker. Both passes share the original limits. They
+  bracket the live checks and detect changes across that interval.
+  It then checks that the first
   position beyond the observed review history is still empty.
   A full final page requires another read to confirm the end of history.
   Exhausted limits, overlapping pages or a missing verdict stop recovery.
@@ -834,7 +835,9 @@ holds before review.
   stand in for the selected rescan.
   For a settled blocking verdict (`published_review_verdict=1`), the
   verifier in `v6_post_delivery.py` requires a failed check and a matching
-  native change request. The [App review policy](github-app-auth.md)
+  native change request. The [Decision in ADR 0057](adr/0057-one-check-run-as-the-single-merge-authority.md#decision)
+  explicitly selects `REQUEST_CHANGES` for `auto-approve` with required fixes.
+  The [App review policy](github-app-auth.md)
   distinguishes auto-approval from comment-only policies. A check can
   block a merge on its own. A comment paired with a failed check can
   leave the runner on hold without a verified verdict, even with a

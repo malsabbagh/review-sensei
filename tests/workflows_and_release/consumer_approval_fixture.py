@@ -8,6 +8,7 @@ import unittest
 import zipfile
 from contextlib import redirect_stdout
 from copy import deepcopy
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -188,9 +189,25 @@ class ConsumerApprovalFixture(unittest.TestCase):
             return self.tag
         self.assertEqual(repository, SLUG)
         if path.startswith(f"actions/workflows/{WORKFLOW}/runs?head_sha={BASE}&"):
-            event = parse_qs(urlsplit(path).query)["event"][0]
+            query = parse_qs(urlsplit(path).query, strict_parsing=True)
+            self.assertEqual(query["per_page"], ["100"])
+            (event,) = query["event"]
+            (branch,) = query["branch"]
+            (created,) = query["created"]
+            self.assertIn(event, {"issue_comment", "workflow_dispatch"})
+            self.assertTrue(branch)
+            self.assertTrue(created.startswith("<="))
+            until = datetime.fromisoformat(created[2:])
+            self.assertIsNotNone(until.tzinfo)
             all_runs = self.rescans["workflow_runs"]
-            runs = [r for r in all_runs if r["event"] == event]
+            runs = [
+                r
+                for r in all_runs
+                if r["event"] == event
+                and r["head_branch"] == branch
+                and datetime.fromisoformat(r["created_at"].replace("Z", "+00:00"))
+                <= until
+            ]
             return {
                 "total_count": len(runs) + self.rescans["total_count"] - len(all_runs),
                 "workflow_runs": runs[:100],
