@@ -1366,7 +1366,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             self.assertIn(saved, self.pr.comments)
         return fresh
 
-    def _approved_rescan_over_partial(self) -> None:
+    def _approved_rescan_over_partial(self, *, rescan_base: str | None = None) -> None:
         self._seed_review_envelope_and_thread(
             comments=(
                 ReviewComment(
@@ -1382,6 +1382,10 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             ),
             review_status="partial",
         )
+        if rescan_base is not None:
+            # Retarget the live PR before constructing the second review.
+            # Each publication keeps its own valid base and receipts.
+            self.pull["base"]["sha"] = self.pr.base_sha = rescan_base
         fresh = self._rescan_above_original_thread()
         self.assertEqual(fresh["approval_review_id"], self.pr.reviews[-1]["id"])
         self.assertFalse(self.pr.review_threads[0]["isResolved"])
@@ -1465,6 +1469,31 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertEqual(self.pr.reviews[-1]["commit_id"], head)
         self.assertEqual(self.pr.reviews[: len(previous)], previous)
         self.assertFalse(self.pr.review_threads[0]["isResolved"])
+
+    def test_same_head_rescan_on_another_base_cannot_retire_the_original(self) -> None:
+        other_base = "c" * 40
+        self.assertNotEqual(self.pull["base"]["sha"], other_base)
+        self._approved_rescan_over_partial(rescan_base=other_base)
+        self.assertEqual(
+            [(r["state"], r["commit_id"]) for r in self.pr.reviews],
+            [("COMMENTED", HEAD_A), ("COMMENTED", HEAD_A), ("APPROVED", HEAD_A)],
+        )
+        head = "d" * 40
+        history = self._successor_history(head)
+        (old,) = history.prior_findings
+        self.assertEqual(old.thread_id, "THREAD-1")
+        # Independently exercise delivery even if analysis omitted the thread.
+        rc, out = self._review_successor(head, replace(history, prior_findings=()))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("approval_blocking_thread_open", out["post_delivery_diagnostics"])
+        self.assertNotIn("approval_review_id", out)
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+        self.assertFalse(
+            any(
+                review.get("state") == "APPROVED" and review.get("commit_id") == head
+                for review in self.pr.reviews
+            )
+        )
 
     def test_historical_rescan_requires_unambiguous_submission_order(self) -> None:
         self._approved_rescan_over_partial()
