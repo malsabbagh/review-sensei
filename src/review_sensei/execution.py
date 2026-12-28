@@ -736,6 +736,7 @@ def execute_call(
             retry_stop = None
             with tracker.dispatch_lock:
                 reason, _ = admit_attempt(plan, window)
+                terminal_diagnostic = reason
                 if reason == "output_budget":
                     # This is a local retry decision. Do not infer a provider
                     # finish reason or expose the exception, request or body.
@@ -745,13 +746,21 @@ def execute_call(
                         "output_bytes": tracker.response_bytes,
                         "output_reserved": tracker.response_bytes_reserved,
                     }
+                    # A reservation can block a retry while the observed
+                    # output still leaves room for the minimum response.
+                    if (
+                        tracker.response_bytes_reserved > 0
+                        and tracker.response_bytes + request.minimum_response_bytes
+                        <= budgets.max_total_output_bytes
+                    ):
+                        terminal_diagnostic = "provider_failed"
             if retry_stop is not None:
                 _LOGGER.warning(
                     "review-sensei: transport_retry_stopped %s",
                     json.dumps(retry_stop, sort_keys=True, separators=(",", ":")),
                 )
-            if reason:
-                return stopped(reason)
+            if terminal_diagnostic:
+                return stopped(terminal_diagnostic, stopped_by=reason)
             tracker.sleep_transport_retry(exc.retry_after_seconds)
             if after_accounting is not None:
                 after_accounting()

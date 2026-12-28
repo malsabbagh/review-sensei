@@ -727,7 +727,7 @@ class ReserveTransportTests(unittest.TestCase):
     def test_lost_response_retains_unknown_output_even_with_full_reserve(self):
         with self.assertLogs("review_sensei", level="WARNING") as captured:
             result, usage = self._run([None], reserve=32, restart=True)
-        self.assertEqual(result.diagnostic, "v6_batch_unverified:output_budget")
+        self.assertEqual(result.diagnostic, "v6_batch_unverified:provider_failed")
         self.assertEqual(usage.output_reserved, 1024 * 1024)
         self.assertEqual(usage.output_bytes, 0)
         self.assertEqual(usage.transport_retries, 0)
