@@ -656,11 +656,24 @@ class ReserveTransportTests(unittest.TestCase):
     def test_hosted_5xx_never_retries_an_uncertain_generation(self):
         for gateway in (False, True):
             for status in (500, 501, 502, 503, 504, 599):
-                with self.subTest(status=status, gateway=gateway):
+                # A full reservation can stop an attempted retry. Check
+                # admission itself so that cannot mask a transient 5xx.
+                with (
+                    self.subTest(status=status, gateway=gateway),
+                    patch.object(
+                        ResourceBudgetTracker,
+                        "admit_transport_retry",
+                        side_effect=AssertionError("5xx requested retry admission"),
+                    ) as retry,
+                ):
                     result, usage = self._run(
                         [status], reserve=1, gateway=gateway, restart=status == 503
                     )
+                    retry.assert_not_called()
                     self.assertEqual(result.status, "hold")
+                    self.assertEqual(
+                        result.diagnostic, "v6_batch_unverified:provider_failed"
+                    )
                     self.assertEqual(usage.metered_calls, 1)
                     self.assertGreater(usage.output_reserved, 0)
                     self.assertEqual(usage.transport_retries, 0)

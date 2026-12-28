@@ -286,11 +286,15 @@ HTTP rejections leave the error body unread. A 429 alone cannot identify a
 quota problem. Missing counts stay unknown.
 
 If a transient failure leaves too little local output space for a retry,
-the log also records `transport_retry_stopped` with the call count, decoded
-output bytes and reserved bytes. For example, a lost response can leave
-zero decoded bytes and the full response allowance reserved. The resulting
-`v6_batch_unverified:output_budget` says why another call could not start.
-It does not establish that the provider hit a completion token limit.
+`transport_retry_stopped` records the call count, decoded output bytes and
+reserved bytes. A lost response can leave zero decoded bytes and the full
+allowance reserved. When the reservation alone prevents a retry, the
+terminal result remains `v6_batch_unverified:provider_failed` and the log
+records `stopped_by=output_budget`. If the decoded bytes alone leave too
+little room for the minimum response, the terminal result is
+`v6_batch_unverified:output_budget`. Neither result establishes that the
+provider reached a completion token limit. Keep the reservation until the
+original operation is accounted for.
 
 A completion marked `length`, filtered, refused or incomplete cannot produce
 an approval even if its text contains valid JSON with zero findings. A
