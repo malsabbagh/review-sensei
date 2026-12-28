@@ -1123,7 +1123,8 @@ def _bound_prior_finding_diff(
     """Prefer complete changed files named by carried findings within the existing cap."""
     prefix, covered = _bound_incremental_diff_with_paths(diff_text)
     previously_covered = set(covered)
-    missing = set(finding_paths).difference(previously_covered)
+    requested = set(finding_paths)
+    missing = requested - previously_covered
     if not missing or prefix == diff_text:
         return prefix, covered
 
@@ -1145,11 +1146,18 @@ def _bound_prior_finding_diff(
         and record.hunks
         and all(occurrences[path] == 1 for path in record.coverage_paths)
         and (
-            record.new_path in finding_paths
+            (
+                record.new_path is not None
+                and not requested.isdisjoint(record.coverage_paths)
+            )
             or not previously_covered.isdisjoint(record.coverage_paths)
         )
     ]
-    files.sort(key=lambda record: record.new_path not in finding_paths)
+    files.sort(
+        key=lambda record: (
+            record.new_path is None or requested.isdisjoint(record.coverage_paths)
+        )
+    )
     remaining = MAX_PRIOR_VERIFICATION_DIFF_BYTES
     selected: list[str] = []
     for record in files:

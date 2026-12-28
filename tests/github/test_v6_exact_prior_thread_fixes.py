@@ -450,6 +450,54 @@ class PriorThreadTests(unittest.TestCase):
                     envelope["findings"], [serialize_v6_finding(result.comments[0])]
                 )
 
+    def test_prior_evidence_uses_the_old_path_of_a_renamed_file(self):
+        ctx, _, _, _ = _case()
+        renamed = "docs/setup-guide.md"
+        renamed_diff = DIFF.replace(f"b/{PATH}", f"b/{renamed}").replace(
+            "index 1234567..1234568 100644\n",
+            f"similarity index 66%\nrename from {PATH}\nrename to {renamed}\n",
+        )
+        transport = mock.Mock(spec=["request"])
+        transport.request.return_value = (
+            200,
+            {},
+            {
+                "status": "ahead",
+                "merge_base_commit": {"sha": OLD},
+                "files": [
+                    {
+                        "filename": "docs/changes.md",
+                        "status": "modified",
+                        "patch": "@@ -1 +1,401 @@\n Existing text.\n"
+                        + ("+" + "é" * 40 + "\n") * 400,
+                    },
+                    {
+                        "filename": renamed,
+                        "previous_filename": PATH,
+                        "status": "renamed",
+                        "patch": renamed_diff,
+                    },
+                ],
+            },
+        )
+        with mock.patch(
+            "review_sensei_github.v6_published_findings.published_prior_findings",
+            return_value=(OLD, ctx.prior_findings),
+        ):
+            history = load_prior_finding_history(
+                owner=OWNER,
+                repo=REPO,
+                pull_request=PR_NUMBER,
+                current_head_sha=HEAD_A,
+                workflow_token_transport=transport,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            )
+
+        self.assertEqual(history.incremental_renames, {PATH: renamed})
+        self.assertEqual(history.incremental_diff_covered_paths, (PATH, renamed))
+        self.assertEqual(history.incremental_diff_text, renamed_diff)
+        transport.request.assert_called_once()
+
     def test_duplicate_lifecycle_is_not_thread_identity_and_decision_stays_incomplete(
         self,
     ):
