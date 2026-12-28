@@ -1562,6 +1562,33 @@ def overlapping_command(ctx, target, candidate, approved_at, read, attempt):
     return run, review_job(run_id, base, jobs, success=True), step
 
 
+def confirm_original_job(job, read):
+    """Require the by-ID read to agree with the complete first attempt."""
+    job_id = number(job["id"])
+    actual = read(f"actions/jobs/{job_id}")
+    require(
+        type(actual) is dict
+        and type(actual.get("id")) is int
+        and actual["id"] == job_id
+        and type(actual.get("run_attempt")) is int
+        and actual["run_attempt"] == 1
+        and all(
+            actual.get(key) == job[key]
+            for key in (
+                "run_id",
+                "head_sha",
+                "name",
+                "status",
+                "conclusion",
+                "started_at",
+                "completed_at",
+                "steps",
+            )
+        ),
+        "Original review job changed.",
+    )
+
+
 def completed_approval_command(ctx, target, job, original, approval):
     """Only attempt one can supply a receipt. Every attempt can compete."""
     _, head, base = target
@@ -1594,28 +1621,7 @@ def completed_approval_command(ctx, target, job, original, approval):
 
     # The command cannot attest to its original job. Finish that independent
     # lookup under the discovery deadline, before the per-archive deadlines.
-    job_id = number(job["id"])
-    actual = read(f"actions/jobs/{job_id}")
-    require(
-        type(actual) is dict
-        and type(actual.get("id")) is int
-        and actual["id"] == job_id
-        and type(actual.get("run_attempt")) is int
-        and actual["run_attempt"] == 1
-        and all(
-            actual.get(key) == job[key]
-            for key in (
-                "run_id",
-                "head_sha",
-                "name",
-                "status",
-                "conclusion",
-                "completed_at",
-                "steps",
-            )
-        ),
-        "Original review job changed.",
-    )
+    confirm_original_job(job, read)
 
     matches = []
     prior = []
@@ -1687,6 +1693,49 @@ def original_review_job(jobs):
         "Unconfirmed original job identity.",
     )
     return next(j for j in jobs if j["name"] == "review / v6")
+
+
+def failed_during_setup(job):
+    """Only a completed setup prefix can explain an absent review step."""
+    steps = job["steps"]
+    if (
+        job["conclusion"] != "failure"
+        or job["labels"] not in (["ubuntu-latest"], ["ubicloud-standard-2"])
+        or not steps
+        or any(step.get("status") != "completed" for step in steps)
+    ):
+        return False
+    if steps[0]["name"] == "Set up job":
+        if steps[0]["conclusion"] != "success":
+            return False
+        steps = steps[1:]
+    # GitHub can append cleanup even when no review step was recorded.
+    if (
+        steps
+        and steps[-1]["name"] == "Complete job"
+        and steps[-1]["conclusion"] == "success"
+    ):
+        steps = steps[:-1]
+    setup = DECLARED_STEPS[: DECLARED_STEPS.index(REVIEW)]
+    # A checkout or setup action that ran may also own a post step.
+    for action in ("Check out the same trusted policy as the planner", "Set up Python"):
+        if steps and steps[-1]["name"] == f"Post {action}":
+            if steps[-1]["conclusion"] != "success" or not any(
+                s["name"] == action and s["conclusion"] == "success" for s in steps[:-1]
+            ):
+                return False
+            steps = steps[:-1]
+    if tuple(step["name"] for step in steps) != setup[: len(steps)]:
+        return False
+    failures = [i for i, step in enumerate(steps) if step["conclusion"] == "failure"]
+    if len(failures) != 1:
+        return False
+    failed = failures[0]
+    return all(
+        step["conclusion"] == "success"
+        or (step["name"] == setup[1] and step["conclusion"] == "skipped")
+        for step in steps[:failed]
+    ) and all(step["conclusion"] == "skipped" for step in steps[failed + 1 :])
 
 
 def probe(
@@ -1806,6 +1855,15 @@ def probe(
     review_results = [
         step["conclusion"] for step in actual["steps"] if step["name"] == REVIEW
     ]
+    if human and not review_results and failed_during_setup(actual):
+        require(
+            original["conclusion"] == "failure"
+            and current["referenced_workflows"] == original["referenced_workflows"]
+            and all(j["conclusion"] == "success" for j in jobs if j is not actual),
+            "Setup failure is not bound to the original workflow.",
+        )
+        confirm_original_job(actual, lambda path: requests.read(path, repository=slug))
+        return ordinary_review()
     if human and (
         review_results in (["success"], ["skipped"])
         or (actual["conclusion"] == "skipped" and actual["steps"] == [])

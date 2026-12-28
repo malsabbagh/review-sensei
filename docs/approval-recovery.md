@@ -704,6 +704,12 @@ holds before review.
   `cancelled` or `timed_out`. The caller and signed workflow must match
   and the plan must contain no review step. This retry can use inference.
   It grants no approval and is unavailable to the inspector and bot.
+- If the review step is absent after a setup failure, a verified human can
+  restart ordinary review only when the signed workflow is unchanged and
+  its completed jobs show a successful plan and one failed setup step in
+  the declared order. The job lookup must agree with the attempt listing,
+  including both timestamps and the steps. A missing step alone proves
+  nothing. This path can use inference and cannot grant approval.
 - When the first attempt's archive or expanded review step exceeds 16 MiB, only an authenticated
   human retry can use the selected job's streamed log. Its sole failed
   review step must have a time window disjoint from every other executed

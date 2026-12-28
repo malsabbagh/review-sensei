@@ -391,6 +391,141 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
                         self.probe(verify=True)
         self.log.assert_not_called()
 
+    def test_only_confirmed_pre_review_setup_failure_can_restart_without_a_review_step(
+        self,
+    ):
+        setup = [
+            dict(s, status="completed", number=i)
+            for i, s in enumerate(self.job["steps"][:6], start=2)
+        ]
+        setup[-1]["conclusion"] = "failure"
+        setup[1]["conclusion"] = "skipped"
+        start = dict(
+            name="Set up job", status="completed", number=1, conclusion="success"
+        )
+        finish = dict(
+            name="Complete job", status="completed", number=8, conclusion="success"
+        )
+        with patch.dict(self.job, steps=[start, *setup, finish]):
+            self.assertEqual(self.probe(verify=True), "review")
+            self.assertIn(("actions/jobs/32", SLUG), self.reads)
+            with patch.dict(
+                self.job,
+                steps=[
+                    start,
+                    *setup,
+                    dict(finish, name=f"Post {setup[4]['name']}"),
+                    dict(finish, number=9, name=f"Post {setup[3]['name']}"),
+                    dict(finish, number=10),
+                ],
+            ):
+                self.assertEqual(self.probe(verify=True), "review")
+            with patch.dict(
+                self.job,
+                steps=[
+                    *setup[:4],
+                    dict(setup[4], conclusion="failure"),
+                    dict(setup[5], conclusion="skipped"),
+                ],
+            ):
+                self.assertEqual(self.probe(verify=True), "review")
+            with (
+                patch.dict(self.jobs["jobs"][0], conclusion="failure"),
+                self.assertRaises(policy.Ineligible),
+            ):
+                self.probe(verify=True)
+
+            def conflicting_job(path, **kwargs):
+                row = self.read(path, **kwargs)
+                if path == "actions/jobs/32":
+                    return dict(
+                        row,
+                        steps=[
+                            *row["steps"],
+                            dict(finish, name=policy.REVIEW, conclusion="failure"),
+                        ],
+                    )
+                return row
+
+            with (
+                patch.object(policy, "api", conflicting_job),
+                self.assertRaisesRegex(
+                    policy.Ineligible, "Original review job changed"
+                ),
+            ):
+                self.probe(verify=True)
+            with self.assertRaises(policy.Ineligible):
+                self.probe(inspect=True)
+            with (
+                patch.dict(self.current, triggering_actor=BOT),
+                self.assertRaises(policy.Ineligible),
+            ):
+                self.probe(verify=True)
+            with (
+                patch.dict(self.tag, verification={"verified": False}),
+                self.assertRaises(policy.Ineligible),
+            ):
+                self.probe(verify=True)
+            for name, invalid in (
+                ("no failure", [start, *setup[:-1]]),
+                (
+                    "incomplete",
+                    [start, *setup[:-1], dict(setup[-1], status="in_progress")],
+                ),
+                (
+                    "unrecognized failure",
+                    [start, *setup[:-1], dict(setup[-1], name="unknown")],
+                ),
+                ("missing step", [start, *setup[1:]]),
+                ("duplicate failure", [start, *setup, setup[-1]]),
+                (
+                    "two failures",
+                    [start, *setup[:4], dict(setup[4], conclusion="failure"), setup[5]],
+                ),
+                (
+                    "missing validation",
+                    [start, dict(setup[0], conclusion="skipped"), *setup[1:]],
+                ),
+                (
+                    "later execution",
+                    [start, *setup, dict(finish, name=policy.DECLARED_STEPS[-1])],
+                ),
+                (
+                    "failed review",
+                    [
+                        start,
+                        *setup,
+                        dict(finish, name=policy.REVIEW, conclusion="failure"),
+                    ],
+                ),
+            ):
+                with (
+                    self.subTest(case=name),
+                    patch.dict(self.job, steps=invalid),
+                    self.assertRaises(policy.Ineligible),
+                ):
+                    self.probe(verify=True)
+        self.log.assert_not_called()
+
+    def test_job_start_must_match_the_inventory_before_accepting_a_rescan(self):
+        self.provider_failure()
+
+        def conflicting_job(path, **kwargs):
+            row = self.read(path, **kwargs)
+            if path == "actions/jobs/32":
+                return dict(row, started_at="2026-12-15T00:00:01Z")
+            return row
+
+        with patch.object(policy, "api", conflicting_job):
+            for verify in (False, True):
+                with (
+                    self.subTest(verify=verify),
+                    self.assertRaisesRegex(
+                        policy.Ineligible, "Original review job changed"
+                    ),
+                ):
+                    self.probe(verify=verify, inspect=not verify)
+
     def test_interrupted_attempt_needs_an_unambiguous_review_step(self):
         self.provider_failure()
         steps = self.job["steps"]
