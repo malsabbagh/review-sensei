@@ -28,9 +28,10 @@ The optional `reviewsensei:usage:v1` comment marker binds each part to the
 digest of its canonical V6 source record and to the repository ID, PR number
 and full head SHA. The source record supplies the operation and batch attempt,
 deferred packet, or mention identity. Part indexes, row counts and digests
-support lossless partitioning and exact duplicate readback. An oversized
-annotation can use ancillary App comments after normal delivery writes.
-The summary can retain verified portions of a missing manifest. Its complete
+support lossless partitioning and exact duplicate readback. Oversized
+annotations and annotations for whole-body-verified result roots use
+ancillary App comments after normal delivery writes. The summary can
+retain verified portions of a missing manifest. Its complete
 totals require the whole inventory. Canonical V6 records and resource
 accounting still govern recovery, allowance and approval.
 

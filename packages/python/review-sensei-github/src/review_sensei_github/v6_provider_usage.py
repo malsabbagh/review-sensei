@@ -27,6 +27,8 @@ from review_sensei.review_decision_contract import strict_json
 from .v6_provider_pricing import MONEY_PRECISION, ProviderRateTable
 from .v6_recovery_ledger import (
     MAX_MARKER_ENCODED_BYTES,
+    ResultManifestRecord,
+    UnresolvedResultRecord,
     V6LedgerRecord,
     canonical_sha256,
     iter_v6_ledger_lines,
@@ -339,8 +341,13 @@ class UsageJournal:
         record: V6LedgerRecord,
         rows: Sequence[ProviderUsageObservation],
     ) -> tuple[str, tuple[str, ...]]:
+        parts = self.subject.parts(source_digest(record), rows)
+        # The historical finding reader qualifies the entire result comment
+        # byte-for-byte. Keep usage on a separate App comment for these roots.
+        if isinstance(record, (UnresolvedResultRecord, ResultManifestRecord)):
+            return body, parts
         overflow = []
-        for line in self.subject.parts(source_digest(record), rows):
+        for line in parts:
             candidate = body + "\n" + line
             if len(candidate.encode("utf-8")) <= MAX_MARKER_ENCODED_BYTES:
                 body = candidate

@@ -457,6 +457,10 @@ class BodyFindingOverrideTests(_PriorDispositionHarness):
         self.assertFalse(env.get("carried_forward_findings"))
         self.assertEqual(out["check_conclusion"], "success")
         self.assertIn("approval_review_id", out)
+        usage = out["provider_usage"]
+        self.assertEqual(
+            usage["by_stage"]["carried-verification"]["dispatched_attempts"], 1
+        )
         self.assertEqual(self._next_push_findings(), ())
 
 
