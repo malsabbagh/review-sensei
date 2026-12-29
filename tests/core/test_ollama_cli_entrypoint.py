@@ -311,7 +311,9 @@ def test_registered_discovery_stage_uses_its_configured_ollama_model(
     assert calls() == [("primary", stage_model)]
 
 
-@pytest.mark.parametrize(("exit_semantics", "expected_exit"), [("review", 2), ("operational", 1)])
+@pytest.mark.parametrize(
+    ("exit_semantics", "expected_exit"), [("review", 2), ("operational", 1)]
+)
 def test_standalone_ollama_admits_native_think_option(
     ollama_fixture, capsys, exit_semantics, expected_exit
 ):
@@ -343,7 +345,11 @@ def test_standalone_ollama_admits_native_think_option(
 
 @pytest.mark.parametrize(
     "artifact_option",
-    ["--recovery-artifact", "--configuration-context-output", "--admission-context-output"],
+    [
+        "--recovery-artifact",
+        "--configuration-context-output",
+        "--admission-context-output",
+    ],
 )
 def test_standalone_ollama_refuses_publication_artifacts_before_dispatch(
     ollama_fixture, tmp_path, capsys, artifact_option
@@ -351,19 +357,22 @@ def test_standalone_ollama_refuses_publication_artifacts_before_dispatch(
     configure, calls = ollama_fixture
     config = configure("clean")
     artifact = tmp_path / "publication.json"
-    assert cli.main(
-        [
-            "--config",
-            str(config),
-            "--diff",
-            str(CLEAN),
-            "--local-session",
-            "--session-ledger",
-            str(tmp_path / "ledger"),
-            artifact_option,
-            str(artifact),
-        ]
-    ) == 2
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(config),
+                "--diff",
+                str(CLEAN),
+                "--local-session",
+                "--session-ledger",
+                str(tmp_path / "ledger"),
+                artifact_option,
+                str(artifact),
+            ]
+        )
+        == 2
+    )
     assert "cannot produce publication artifacts" in capsys.readouterr().err
     assert not artifact.exists()
     assert calls() == []

@@ -271,7 +271,9 @@ def _canonical_recovery_result(result: Mapping[str, object]) -> str:
         raise ReviewInputError("recovery artifact result must be an object")
     document = dict(result)
     if document.get("provider_completion") == "unqualified":
-        raise ReviewInputError("recovery artifact requires qualified provider completion")
+        raise ReviewInputError(
+            "recovery artifact requires qualified provider completion"
+        )
     _json_value_depth(document)
     try:
         canonical = json.dumps(

@@ -454,11 +454,21 @@ class OllamaCLIAdapterTests(unittest.TestCase):
         }
         for selected_model, inventory_model, returned_model in (
             ("decision-example:27b-cloud", "decision-example:27b", "decision-example"),
-            ("decision-example:27b-cloud", "decision-example:27b", "decision-example:47b"),
-            ("decision-example:27b-cloud", "decision-example:27b", "decision-example:27b"),
+            (
+                "decision-example:27b-cloud",
+                "decision-example:27b",
+                "decision-example:47b",
+            ),
+            (
+                "decision-example:27b-cloud",
+                "decision-example:27b",
+                "decision-example:27b",
+            ),
             ("clef:cloud", "clef:27b", "clef"),
         ):
-            with self.subTest(selected_model=selected_model, returned_model=returned_model):
+            with self.subTest(
+                selected_model=selected_model, returned_model=returned_model
+            ):
                 reply["model"] = returned_model
                 self.fake_cli(
                     model=selected_model,
