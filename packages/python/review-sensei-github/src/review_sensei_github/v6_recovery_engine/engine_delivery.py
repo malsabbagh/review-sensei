@@ -1021,6 +1021,11 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 if intent_id is None:
                     return
                 journal.read_body(intent, comment_id=intent_id)
+                comment_count = (
+                    scanned_comments + self.mutation_bound.writes_attempted + 1
+                )
+                if not self._usage_scan_can_fit(comment_count):
+                    return
                 part_id = append(line)
                 if part_id is None:
                     return

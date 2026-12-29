@@ -496,10 +496,15 @@ class ChatCompletionEvidenceTest(unittest.TestCase):
         error = HTTPError(
             "https://example.invalid/private-url", 429, "private-error", {}, body
         )
-        self.assertEqual(
-            self.failure(error, rejected=True),
-            {"category": "http_rejected", "http_status": 429},
-        )
+        with capture_provider_usage() as rejection_scope:
+            self.assertEqual(
+                self.failure(error, rejected=True),
+                {"category": "http_rejected", "http_status": 429},
+            )
+        (rejected_attempt,) = rejection_scope.snapshot()
+        self.assertEqual(rejected_attempt.state, "response_received")
+        self.assertIsNone(rejected_attempt.tokens)
+        self.assertIsNone(rejected_attempt.charge)
         body.read.assert_not_called()
         body.close.assert_called_once()
         with capture_provider_usage() as scope:

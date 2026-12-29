@@ -1349,6 +1349,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
             "lost_response_readback_unavailable",
             "usage_not_committed",
             "lost_intent_response",
+            "lost_intent_exhausted_read_budget",
             "intent_not_committed",
             "unbound_part",
             "capacity_exhausted",
@@ -1404,6 +1405,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 usage_attempts = []
                 usage_readbacks = []
                 readback_unavailable = False
+                readback_budget_drained = False
                 unavailable_reads = []
                 replay_small_pages = False
                 replay_page_sizes = set()
@@ -1453,17 +1455,25 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                                 "X-RateLimit-Limit": read_limit,
                                 "X-RateLimit-Remaining": read_limit,
                             }
+                        if readback_budget_drained:
+                            headers = {**headers, "X-RateLimit-Remaining": "3"}
                     return status, headers, payload
 
                 def handle_app(call):
-                    nonlocal readback_unavailable
+                    nonlocal readback_unavailable, readback_budget_drained
                     body = str((call.get("body") or {}).get("body", ""))
                     if call["method"] == "POST" and body.startswith(
                         USAGE_APPEND_PREFIX
                     ):
                         intent_attempts.append(body)
-                        if mode == "lost_intent_response":
+                        if mode in (
+                            "lost_intent_response",
+                            "lost_intent_exhausted_read_budget",
+                        ):
                             original(call)
+                            readback_budget_drained = (
+                                mode == "lost_intent_exhausted_read_budget"
+                            )
                             raise TimeoutError("fixture lost intent response")
                         if mode == "intent_not_committed":
                             raise TimeoutError(
@@ -1531,7 +1541,11 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                     "capacity_exhausted",
                     "adaptive_read_budget_exhausted",
                 )
-                expected_posts = int(admitted and mode != "intent_not_committed")
+                expected_posts = int(
+                    admitted
+                    and mode
+                    not in ("intent_not_committed", "lost_intent_exhausted_read_budget")
+                )
                 expected_intents = int(admitted)
                 self.assertEqual(
                     [r["state"] for r in h.pr.reviews], ["COMMENTED", "APPROVED"]
@@ -1543,6 +1557,9 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 if mode == "intent_not_committed":
                     self.assertTrue(intent_readbacks)
                     self.assertFalse(any(intent_readbacks))
+                if mode == "lost_intent_exhausted_read_budget":
+                    self.assertTrue(any(intent_readbacks))
+                    self.assertEqual(usage_attempts, [])
                 if mode in ("lost_response", "usage_not_committed"):
                     self.assertTrue(usage_readbacks)
                     self.assertIs(any(usage_readbacks), mode == "lost_response")
@@ -1590,6 +1607,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                     )
                     readback_unavailable = False
                 replay_small_pages = read_limit is not None
+                readback_budget_drained = False
                 rc, replay = self.invoke_v6(
                     h, "pull_request", run_id=5003, plan_sha=plan["plan_sha"]
                 )

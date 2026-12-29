@@ -453,6 +453,8 @@ def test_partitioned_batch_output_must_be_complete_and_authenticated(scenario): 
         "late-origin-parts",
         "valid-split-plan-adoption",
         "late-plan-parts",
+        "valid-split-destination",
+        "late-destination-plan-part",
         "unrelated-operation",
     ],
 )
@@ -474,6 +476,8 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         "valid-split-plan-adoption",
         "late-plan-parts",
         "plan-part-after-dispatch",
+        "valid-split-destination",
+        "late-destination-plan-part",
     )
     if case in (*adoption_cases, "unproven-adoption-window", "unrelated-operation"):
         op = op.removesuffix(":7001") + ":7002"
@@ -544,10 +548,21 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         },
     )
     pr = _SimulatedPRSurface(head_sha=HEAD_A)
+    late_destination_parts = ()
     if case == "valid-partitioned-adoption":
         primary = (plans[0], dispatch, *parts, packed, plans[1])
     elif case == "late-origin-parts":
         primary = (plans[0], dispatch, packed, plans[1], *parts)
+    elif case in ("valid-split-destination", "late-destination-plan-part"):
+        _, destination_parts, destination_manifest = _split_batch_plan_into_parts(
+            plans[1], input_digest="a" * 64
+        )
+        primary = (plans[0], dispatch, *parts, packed)
+        if case == "valid-split-destination":
+            primary = (*primary, *destination_parts, destination_manifest)
+        else:
+            primary = (*primary, destination_manifest)
+            late_destination_parts = destination_parts
     elif case in (
         "valid-split-plan-adoption",
         "late-plan-parts",
@@ -578,7 +593,7 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         packet = (intent, *windows, outcome)
         windows = ()
     after_scan = set()
-    for record in (*primary, *windows, *packet):
+    for record in (*primary, *windows, *packet, *late_destination_parts):
         body = format_v6_record_marker(record)
         if record in (packed, outcome):
             row = ProviderUsageObservation(
@@ -629,6 +644,7 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         "same-run",
         "valid-partitioned-adoption",
         "valid-split-plan-adoption",
+        "valid-split-destination",
     )
     assert result["dispatch_inventory_complete"] is complete
     if case in ("dispatch-after-source", "late-plan-parts", "plan-part-after-dispatch"):

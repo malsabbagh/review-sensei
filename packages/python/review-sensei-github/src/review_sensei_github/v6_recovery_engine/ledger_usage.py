@@ -337,9 +337,12 @@ def _read_usage_summary(
         window_position: int,
     ) -> bool:
         start = plan_positions.get(op, 0)
-        destination = verified_plans.get(op)
+        destination = collected.verified_plan_and_prompts(
+            operation_id=op, pr_head_sha=head, before_comment_id=window_position
+        )
         if (
             destination is None
+            or destination != verified_plans.get(op)
             or not 0 < positions.get(origin.record_id, 0) < start < window_position
             or any(
                 dispatch.operation_id == op and dispatch.batch_id == origin.batch_id
