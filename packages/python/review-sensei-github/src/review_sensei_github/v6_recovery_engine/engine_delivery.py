@@ -961,7 +961,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
             if intent is None:
                 continue
             try:
-                if intent in journal.lines or not append(intent):
+                if intent in journal.standalone or not append(intent):
                     return
                 journal.read_body(intent)
                 if not append(line):

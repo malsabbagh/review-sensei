@@ -81,6 +81,13 @@ def row(number, stage, **kwargs):
     )
 
 
+def read_detached(journal, marker):
+    intent = journal.subject.append_intent(marker)
+    assert intent is not None
+    journal.read_body(intent)
+    journal.read_body(marker)
+
+
 def test_mixed_source_attempt_oracle_prices_cache_and_inclusive_output():
     subject = UsageSubject(101, 12, HEAD)
     journal = UsageJournal(subject, OP, scanned=True)
@@ -138,7 +145,8 @@ def test_mixed_source_attempt_oracle_prices_cache_and_inclusive_output():
     }
     for digest, calls in fixtures.items():
         for marker in subject.parts(digest, calls):
-            journal.read_body(marker + "\n" + marker)
+            read_detached(journal, marker)
+            journal.read_body(marker)
     table = rates(
         ("choice", "EUR", 1, "7", "1", "9"),
         ("choice", "EUR", 100, "4", "1", "9"),
@@ -207,12 +215,12 @@ def test_full_and_partial_annotations_preserve_legacy_marker_at_size_boundary():
         ]
         is None
     )
-    journal.read_body(parts[1])
+    read_detached(journal, parts[1])
     partial = summarize_usage(journal, sources, expected)
     assert not partial["dispatch_inventory_complete"]
     assert partial["tokens"]["prompt_tokens"]["known_subtotal"] == 2
     assert partial["tokens"]["prompt_tokens"]["complete_total"] is None
-    journal.read_body(parts[0])
+    read_detached(journal, parts[0])
     complete = summarize_usage(journal, sources, expected)
     assert complete["dispatch_inventory_complete"]
     assert complete["tokens"]["prompt_tokens"]["complete_total"] == 2 * len(rows)
@@ -231,12 +239,13 @@ def test_conflicting_receipt_or_orphan_cannot_inflate_known_subtotals():
     digest = "1" * 64
     sources = {digest: UsageSource(OP, ("batch", 1), 1)}
     for count in (1, 2):
-        journal.read_body(
+        read_detached(
+            journal,
             subject.parts(
                 digest, (row(1, "primary", tokens=normalize_usage(prompt=count)),)
-            )[0]
+            )[0],
         )
-    journal.read_body(subject.parts("2" * 64, (row(1, "primary"),))[0])
+    read_detached(journal, subject.parts("2" * 64, (row(1, "primary"),))[0])
     result = summarize_usage(journal, sources, {OP: (1, False)})
     assert not result["dispatch_inventory_complete"]
     assert result["orphan_usage"]
@@ -258,7 +267,7 @@ def test_unobservable_dispatch_is_preserved_without_inflating_physical_count():
         row(2, "decision", tokens=normalize_usage(prompt=7)), dispatched_at_ms=None
     )
     (marker,) = subject.parts(source, (unobserved, response))
-    journal.read_body(marker)
+    read_detached(journal, marker)
     result = summarize_usage(
         journal, {source: UsageSource(OP, ("packet", 1), 2)}, {OP: (2, False)}
     )
@@ -267,3 +276,35 @@ def test_unobservable_dispatch_is_preserved_without_inflating_physical_count():
     assert result["unknown_response_attempts"] == 0
     assert result["dispatched_attempts"] == 1
     assert result["tokens"]["prompt_tokens"]["known_subtotal"] == 7
+
+
+def test_usage_requires_exact_standalone_intent_or_inline_source():
+    subject = UsageSubject(101, 12, HEAD)
+    origin = BatchAttemptRecord("a", OP, "b", 1, "b" * 64, "failed", 1, "stop")
+    digest = source_digest(origin)
+    sources = {digest: UsageSource(OP, ("batch", 1), 1)}
+    (correct,) = subject.parts(
+        digest, (row(1, "primary", tokens=normalize_usage(prompt=7)),)
+    )
+    (substitute,) = subject.parts(
+        digest, (row(1, "primary", tokens=normalize_usage(prompt=99)),)
+    )
+    intent = subject.append_intent(correct)
+    assert intent is not None
+    inline = format_v6_record_marker(origin) + "\n" + correct
+    foreign = (
+        format_v6_record_marker(replace(origin, record_id="other")) + "\n" + correct
+    )
+    for bodies, expected in (
+        ((correct,), None),
+        ((intent, substitute), None),
+        ((foreign,), None),
+        ((intent, correct), 7),
+        ((inline,), 7),
+    ):
+        journal = UsageJournal(subject, OP, scanned=True)
+        for body in bodies:
+            journal.read_body(body)
+        result = summarize_usage(journal, sources, {OP: (1, False)})
+        assert result["dispatch_inventory_complete"] is (expected is not None)
+        assert result["tokens"]["prompt_tokens"]["known_subtotal"] == expected

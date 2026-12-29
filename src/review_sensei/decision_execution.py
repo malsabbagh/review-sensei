@@ -10,7 +10,11 @@ from .decision_configuration import DecisionConfiguration
 from .decision_diagnostics import DecisionReason, DecisionUnavailable
 from .errors import ReviewInputError
 from .outcomes import ResourceBudgetTracker
-from .provider_usage import admit_provider_usage, mark_opaque_dispatch
+from .provider_usage import (
+    admit_provider_usage,
+    mark_opaque_dispatch,
+    mark_opaque_response_received,
+)
 from .request_packing import RequestHeld, check_decision_body
 from .stage_limits import StageLimits
 
@@ -122,6 +126,8 @@ class DecisionExecution:
             if decision_api:
                 mark_opaque_dispatch(preflight_refused=True)
             raise
+        if decision_api and isinstance(raw, str):
+            mark_opaque_response_received()
         with self.tracker.dispatch_lock:
             return self._settle(raw, response_limit)
 

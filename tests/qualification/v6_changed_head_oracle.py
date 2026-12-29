@@ -32,6 +32,23 @@ from tests.support.v6_fixture_identity import (
     REPO_ID,
 )
 
+_USAGE_PREFIX = "<!-- reviewsensei:usage:v1 sha256="
+
+
+def _usage_part(case, line, head):
+    digest, separator, payload = line.removeprefix(_USAGE_PREFIX).partition(" payload=")
+    case.assertTrue(separator and payload.endswith(" -->"))
+    doc = json.loads(payload.removesuffix(" -->"))
+    case.assertEqual(canonical_sha256(doc), digest)
+    case.assertEqual(
+        (doc["repository_id"], doc["pull_request"], doc["head"]),
+        (REPO_ID, PR_NUMBER, head),
+    )
+    case.assertEqual((doc["part"], doc["parts"]), (0, 1))
+    case.assertEqual(doc["digest"], canonical_sha256(doc["rows"]))
+    case.assertEqual(doc["count"], len(doc["rows"]))
+    return doc
+
 
 def assert_packed_publication(case, result, *, head, run_id, status):
     """Two negative fixtures share one independently seeded prior finding."""
@@ -91,19 +108,8 @@ def assert_packed_head(
         if body.startswith("<!-- reviewsensei:usage-append:v1 "):
             usage_intents.append((e, body))
             continue
-        usage_prefix = "<!-- reviewsensei:usage:v1 sha256="
-        if body.startswith(usage_prefix):
-            digest, separator, payload = body.removeprefix(usage_prefix).partition(
-                " payload="
-            )
-            case.assertTrue(separator and payload.endswith(" -->"))
-            doc = json.loads(payload.removesuffix(" -->"))
-            case.assertEqual(canonical_sha256(doc), digest)
-            case.assertEqual(
-                (doc["repository_id"], doc["pull_request"], doc["head"]),
-                (REPO_ID, PR_NUMBER, head),
-            )
-            detached_usage.append((e, doc))
+        if body.startswith(_USAGE_PREFIX):
+            detached_usage.append((e, _usage_part(case, body, head)))
             continue
         markers = extract_v6_record_markers(body)
         case.assertEqual(
@@ -139,17 +145,23 @@ def assert_packed_head(
     if case.expect_provider_usage:
         case.assertIsInstance(usage, dict)
         case.assertEqual(usage["head_sha"], head)
-        case.assertGreater(usage["dispatched_attempts"], 0)
+        inline = [
+            line
+            for line in fresh[3]["body"].splitlines()
+            if line.startswith(_USAGE_PREFIX)
+        ]
+        case.assertEqual(len(inline), 1)
+        primary = _usage_part(case, inline[0], head)
+        case.assertEqual(primary["source"], canonical_sha256(record_to_dict(output)))
+        rows = list(primary["rows"])
         case.assertEqual(len(detached_usage), int(bool(dispositions)))
         case.assertEqual(len(usage_intents), len(detached_usage))
         if dispositions:
             [(event, doc)] = detached_usage
             [(intent_event, intent_body)] = usage_intents
             case.assertEqual(doc["source"], canonical_sha256(record_to_dict(saved)))
-            case.assertEqual((doc["part"], doc["parts"]), (0, 1))
-            case.assertEqual(doc["digest"], canonical_sha256(doc["rows"]))
-            case.assertEqual(doc["count"], len(doc["rows"]))
             case.assertIn("carried-verification", {row["stage"] for row in doc["rows"]})
+            rows.extend(doc["rows"])
             case.assertEqual(fresh[saved_at]["body"], format_v6_record_comment(saved))
             case.assertEqual(posted[-2], intent_event)
             case.assertEqual(posted[-1], event)
@@ -158,6 +170,34 @@ def assert_packed_head(
                 f"<!-- reviewsensei:usage-append:v1 repo={REPO_ID} pr={PR_NUMBER} head={head} "
                 f"source={doc['source']} part=0/1 sha256={canonical_sha256(fresh[-1]['body'])} -->",
             )
+        dispatched = [
+            row
+            for row in rows
+            if row["state"] in ("outcome_unknown", "response_received")
+        ]
+        calls = sum(
+            e["kind"] in ("infer_review", "infer_decision", "infer_verify")
+            for e in events
+        )
+        case.assertEqual(len(dispatched), calls)
+        case.assertEqual(usage["dispatched_attempts"], calls)
+        for token in (
+            "prompt_tokens",
+            "completion_tokens",
+            "total_tokens",
+            "cached_prompt_tokens",
+            "reasoning_tokens",
+        ):
+            counts = [
+                row["tokens"][token]
+                for row in dispatched
+                if row["tokens"] is not None and row["tokens"][token] is not None
+            ]
+            case.assertEqual(
+                usage["tokens"][token]["known_subtotal"],
+                sum(counts) if counts else None,
+            )
+            case.assertEqual(usage["tokens"][token]["measured_attempts"], len(counts))
     else:
         case.assertIsNone(usage)
         case.assertEqual(detached_usage, [])

@@ -35,6 +35,8 @@ annotations and annotations for whole-body-verified result roots use
 ancillary App comments after normal delivery writes. A reporting-only intent
 commits to the exact source and part. An authenticated readback can settle an
 append after a lost response. An unsettled append leaves the inventory incomplete.
+The reader accepts a part beside its canonical source or through an intent
+that commits to the exact bytes of a standalone part.
 The summary can retain verified portions of a missing manifest. Its complete
 totals require the whole inventory. Canonical V6 records and resource
 accounting still govern recovery, allowance and approval.

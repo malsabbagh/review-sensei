@@ -128,14 +128,17 @@ def test_opaque_primary_local_refusal_does_not_establish_dispatch():
 
 
 @pytest.mark.parametrize(
-    ("failure", "state"),
+    ("failure", "reject_response", "state"),
     [
-        (RequestHeld("request_encoding_unavailable"), "not_dispatched"),
-        (ProviderError("offline transport"), "dispatch_unobserved"),
-        (None, "response_received"),
+        (RequestHeld("request_encoding_unavailable"), False, "not_dispatched"),
+        (ProviderError("offline transport"), False, "dispatch_unobserved"),
+        (None, True, "response_received"),
+        (None, False, "response_received"),
     ],
 )
-def test_opaque_decision_requires_evidence_to_establish_dispatch(failure, state):
+def test_opaque_decision_requires_evidence_to_establish_dispatch(
+    failure, reject_response, state
+):
     config = settings()
 
     class OpaqueDecision:
@@ -152,6 +155,8 @@ def test_opaque_decision_requires_evidence_to_establish_dispatch(failure, state)
                 return "fixture response"
 
             execution.execute(request.state, send)
+            if reject_response:
+                raise ReviewInputError("fixture rejected raw response")
             return ReviewDecisionResponse(
                 request.digest(),
                 self.name,
@@ -163,14 +168,17 @@ def test_opaque_decision_requires_evidence_to_establish_dispatch(failure, state)
 
     work = DecisionExecution(tracker(), config, 8)
     with capture_provider_usage() as scope:
-        if failure is None:
+        if failure is None and not reject_response:
             dispatch_decision(OpaqueDecision(), request_for(config), work)
         else:
-            with pytest.raises(ProviderError):
+            with pytest.raises((ProviderError, ReviewInputError)):
                 dispatch_decision(OpaqueDecision(), request_for(config), work)
     assert work.calls == 1
     (row,) = scope.snapshot()
     assert (row.state, row.dispatched_at_ms) == (state, None)
+    assert row.token_counts()["prompt_tokens"] == (
+        1 if failure is None and not reject_response else None
+    )
 
 
 def test_openrouter_reported_charge_survives_rejected_output():

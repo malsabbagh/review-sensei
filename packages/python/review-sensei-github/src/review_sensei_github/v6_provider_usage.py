@@ -29,6 +29,7 @@ from .v6_recovery_ledger import (
     MAX_MARKER_ENCODED_BYTES,
     V6LedgerRecord,
     canonical_sha256,
+    extract_v6_record_markers,
     iter_v6_ledger_lines,
     record_to_dict,
     redact_secrets,
@@ -362,15 +363,29 @@ class UsageJournal:
     operation: str
     records: list[V6LedgerRecord] = field(default_factory=list)
     lines: set[str] = field(default_factory=set)
+    standalone: set[str] = field(default_factory=set)
+    inline_sources: dict[str, set[str]] = field(default_factory=dict)
     overflow: list[str] = field(default_factory=list)
     scanned: bool = False
 
     def read_body(self, body: str) -> None:
-        self.lines.update(
+        lines = tuple(
             line
             for line in iter_v6_ledger_lines(body)
             if line.startswith((USAGE_PREFIX, USAGE_APPEND_PREFIX))
         )
+        if not lines:
+            return
+        self.lines.update(lines)
+        if lines == (body,):
+            self.standalone.add(body)
+            return
+        records = extract_v6_record_markers(body, strict=False)
+        if len(records) == 1:
+            origin = source_digest(records[0])
+            for line in lines:
+                if line.startswith(USAGE_PREFIX):
+                    self.inline_sources.setdefault(line, set()).add(origin)
 
     def decorate(
         self,
@@ -405,21 +420,28 @@ class UsageJournal:
         sources: Mapping[str, UsageSource],
     ) -> tuple[dict[UsageSource, tuple[ProviderUsageObservation, ...]], set[str], bool]:
         by_source: dict[str, set[_Part]] = defaultdict(set)
-        intended: set[tuple[str, int, int, str]] = set()
+        intended = {
+            append
+            for line in self.standalone
+            if (append := self.subject.parse_append_intent(line)) is not None
+        }
         observed: set[tuple[str, int, int, str]] = set()
+        unbound: set[str] = set()
         for line in self.lines:
             part = self.subject.parse(line)
             if part is not None:
-                by_source[part.source].add(part)
-                observed.add(
-                    (part.source, part.index, part.parts, canonical_sha256(line))
-                )
-            elif (append := self.subject.parse_append_intent(line)) is not None:
-                intended.add(append)
+                identity = (part.source, part.index, part.parts, canonical_sha256(line))
+                if part.source in self.inline_sources.get(line, ()) or (
+                    line in self.standalone and identity in intended
+                ):
+                    by_source[part.source].add(part)
+                    observed.add(identity)
+                else:
+                    unbound.add(part.source)
         grouped: dict[UsageSource, tuple[ProviderUsageObservation, ...]] = {}
         incomplete: set[str] = set()
         conflicted: set[UsageSource] = set()
-        pending_sources = {source for source, *_ in intended - observed}
+        pending_sources = unbound | {source for source, *_ in intended - observed}
         orphan = any(
             source not in sources for source in set(by_source) | pending_sources
         )

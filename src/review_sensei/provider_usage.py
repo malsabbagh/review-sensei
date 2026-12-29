@@ -62,11 +62,8 @@ def normalize_usage(
         c = None
     if reasoning_in_completion and r is not None and o is not None and r > o:
         r = None
-    if t is not None and (
-        (p is not None and t < p)
-        or (o is not None and t < o)
-        or (p is not None and o is not None and t < p + o)
-    ):
+    disjoint_counts = (p, o, r if reasoning_in_completion is False else None)
+    if t is not None and t < sum(n for n in disjoint_counts if n is not None):
         t = None
     if all(n is None for n in (p, o, t, c, r)):
         return None
@@ -318,6 +315,13 @@ def mark_opaque_dispatch(*, preflight_refused: bool = False) -> None:
                 route.attempt.state = after
 
 
+def mark_opaque_response_received() -> None:
+    route = _route.get()
+    if route is not None and route.attempt is not None and not route.observes_transport:
+        with route.capture._lock:
+            route.attempt.state = "response_received"
+
+
 def mark_provider_sent() -> None:
     route = _route.get()
     if route is not None and route.attempt is not None:
@@ -340,15 +344,15 @@ def report_provider_usage(
         return
     attempt = route.attempt
     with route.capture._lock:
-        if attempt.state == "response_received":
-            return
         if attempt.state == "not_dispatched":
             attempt.dispatched_at_ms = int(route.capture.clock() * 1000)
         attempt.state = "response_received"
-        attempt.observed_model = usage_identifier(model)
-        attempt.observed_provider = usage_identifier(provider, 128)
-        attempt.tokens = tokens
-        attempt.charge = charge
+        attempt.observed_model = attempt.observed_model or usage_identifier(model)
+        attempt.observed_provider = attempt.observed_provider or usage_identifier(
+            provider, 128
+        )
+        attempt.tokens = attempt.tokens or tokens
+        attempt.charge = attempt.charge or charge
 
 
 def report_primary_response(response: object) -> None:

@@ -366,6 +366,40 @@ class GeminiAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(ReviewInputError, "fixed HTTPS endpoint"):
             resolve_inference(cfg, environ={})
 
+    def test_review_total_must_include_separately_reported_thoughts(self):
+        provider = GeminiProvider(model="gemini-3.8-flash", api_key="synthetic")
+        for reported, expected in ((15, None), (19, 19)):
+            value = {
+                "candidates": [
+                    {"finishReason": "STOP", "content": {"parts": [{"text": "review"}]}}
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 10,
+                    "candidatesTokenCount": 5,
+                    "thoughtsTokenCount": 4,
+                    "totalTokenCount": reported,
+                },
+            }
+            with (
+                self.subTest(reported=reported),
+                capture_provider_usage() as scope,
+                patch(
+                    "review_sensei.providers.gemini.GeminiAPI.post",
+                    return_value=json.dumps(value),
+                ),
+            ):
+                dispatch_primary(
+                    provider,
+                    ProviderRequest("input"),
+                    ResourceBudgetTracker(ResourceBudget.create()),
+                )
+                (attempt,) = scope.snapshot()
+                usage = attempt.tokens
+                self.assertEqual(
+                    (usage.completion_tokens, usage.reasoning_tokens), (5, 4)
+                )
+                self.assertEqual(usage.total_tokens, expected)
+
     def test_review_reads_visible_text_only_and_honors_per_call_limits(self):
         provider = GeminiProvider(
             model="gemini-3.8-flash",
