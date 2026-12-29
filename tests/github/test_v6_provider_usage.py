@@ -308,3 +308,24 @@ def test_usage_requires_exact_standalone_intent_or_inline_source():
         result = summarize_usage(journal, sources, {OP: (1, False)})
         assert result["dispatch_inventory_complete"] is (expected is not None)
         assert result["tokens"]["prompt_tokens"]["known_subtotal"] == expected
+
+
+def test_unreported_reasoning_basis_leaves_inclusive_output_and_estimate_unknown():
+    subject = UsageSubject(101, 12, HEAD)
+    digest = "1" * 64
+    journal = UsageJournal(subject, OP, scanned=True)
+    tokens = normalize_usage(prompt=10, cached=0, output=5, reasoning=4)
+    (marker,) = subject.parts(digest, (row(1, "primary", tokens=tokens),))
+    read_detached(journal, marker)
+    result = summarize_usage(
+        journal,
+        {digest: UsageSource(OP, ("batch", 1), 1)},
+        {OP: (1, False)},
+        rates=rates(("m1", "USD", 0, "1", "1", "1")),
+    )
+    assert result["dispatch_inventory_complete"]
+    assert result["tokens"]["completion_tokens"]["complete_total"] == 5
+    assert result["tokens"]["reasoning_tokens"]["complete_total"] == 4
+    assert result["tokens"]["inclusive_output_tokens"]["complete_total"] is None
+    assert result["cost"]["estimated_known_subtotals"] == {}
+    assert not result["cost"]["all_attempts_priced"]

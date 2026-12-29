@@ -39,6 +39,7 @@ from ..models import (
 from ..provider_usage import (
     ProviderCharge,
     chat_token_usage,
+    mark_provider_response_received,
     mark_provider_sent,
     report_provider_usage,
     usage_identifier,
@@ -484,6 +485,7 @@ class OpenRouterProvider:
                     request.max_response_bytes,
                     label="OpenRouter response",
                 )
+                mark_provider_response_received()
         except ProviderError:
             raise
         except HTTPError as exc:

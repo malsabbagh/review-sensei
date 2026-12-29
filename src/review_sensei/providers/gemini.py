@@ -14,7 +14,12 @@ import certifi
 from ..decision_provider import canonical
 from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
 from ..models import ProviderRequest, ProviderResponse, ProviderTokenUsage
-from ..provider_usage import mark_provider_sent, normalize_usage, report_provider_usage
+from ..provider_usage import (
+    mark_provider_response_received,
+    mark_provider_sent,
+    normalize_usage,
+    report_provider_usage,
+)
 from ..request_packing import EncodedRequest, consume_transport, primary_adapter
 from ..review_decision_contract import strict_json
 from ..stage_limits import (
@@ -94,6 +99,7 @@ class GeminiAPI:
                 raw = read_bounded_body(response, maximum, label="Gemini response")
                 if isinstance(response, HTTPResponse) and response.length:
                     raise ProviderError("Gemini HTTP response was truncated")
+                mark_provider_response_received()
                 return raw.decode("utf-8", errors="strict")
         except HTTPError as exc:
             exc.close()

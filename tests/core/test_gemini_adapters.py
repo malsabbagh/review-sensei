@@ -425,6 +425,29 @@ class GeminiAdapterTests(unittest.TestCase):
                 )
                 self.assertEqual(usage.total_tokens, expected)
 
+    def test_review_receipt_survives_json_and_utf8_decode_failures(self):
+        provider = GeminiProvider(model="gemini-3.8-flash", api_key="synthetic")
+        for raw in (b"{invalid", b"\xff"):
+            response = io.BytesIO(raw)
+            response.status = 200
+            opener = SimpleNamespace(open=lambda *_args, **_kwargs: response)
+            with (
+                self.subTest(raw=raw),
+                patch.object(provider._api, "_opener", opener),
+                capture_provider_usage(clock=lambda: 123) as scope,
+                self.assertRaises(ProviderError),
+            ):
+                dispatch_primary(
+                    provider,
+                    ProviderRequest("input"),
+                    ResourceBudgetTracker(ResourceBudget.create()),
+                )
+            (row,) = scope.snapshot()
+            self.assertEqual(
+                (row.state, row.dispatched_at_ms), ("response_received", 123_000)
+            )
+            self.assertIsNone(row.tokens)
+
     def test_review_reads_visible_text_only_and_honors_per_call_limits(self):
         provider = GeminiProvider(
             model="gemini-3.8-flash",

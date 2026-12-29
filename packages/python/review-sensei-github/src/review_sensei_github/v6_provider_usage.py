@@ -19,6 +19,7 @@ from review_sensei.provider_usage import (
     ProviderCharge,
     ProviderUsageObservation,
     RetryKind,
+    inclusive_completion_tokens,
     normalize_usage,
     usage_identifier,
 )
@@ -575,13 +576,7 @@ class _Totals:
 
 def _rollup_counts(row: ProviderUsageObservation) -> dict[str, int | None]:
     counts = row.token_counts()
-    output = counts["completion_tokens"]
-    if row.tokens is not None and row.tokens.reasoning_in_completion is False:
-        reasoning = counts["reasoning_tokens"]
-        output = (
-            output + reasoning if output is not None and reasoning is not None else None
-        )
-    counts["inclusive_output_tokens"] = output
+    counts["inclusive_output_tokens"] = inclusive_completion_tokens(row.tokens)
     prompt, cached = counts["prompt_tokens"], counts["cached_prompt_tokens"]
     counts["uncached_prompt_tokens"] = (
         prompt - cached if prompt is not None and cached is not None else None

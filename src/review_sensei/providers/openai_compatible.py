@@ -35,7 +35,7 @@ import certifi
 from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
 from ..llm_routing import LLMRouteError
 from ..models import ProviderRequest, ProviderResponse
-from ..provider_usage import mark_provider_sent
+from ..provider_usage import mark_provider_response_received, mark_provider_sent
 from ..request_packing import EncodedRequest, consume_transport, primary_adapter
 from ..stage_limits import (
     GENERATION_POLICY,
@@ -703,6 +703,7 @@ class OpenAICompatibleProvider:
                         request.max_response_bytes,
                         hosted=self._require_completion_metadata,
                     )
+                    mark_provider_response_received()
         except ProviderError:
             raise
         except HTTPError as exc:

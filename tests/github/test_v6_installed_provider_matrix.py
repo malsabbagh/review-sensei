@@ -1320,6 +1320,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
             "retained",
             "refused",
             "lost_response",
+            "usage_not_committed",
             "lost_intent_response",
             "intent_not_committed",
         ):
@@ -1332,28 +1333,27 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 state_on_usage_write = []
                 intent_attempts = []
                 intent_readbacks = []
+                usage_attempts = []
+                usage_readbacks = []
 
                 def handle_read(call):
                     status, headers, payload = original_read(call)
                     if (
-                        intent_attempts
-                        and not state_on_usage_write
-                        and call["method"] == "GET"
+                        call["method"] == "GET"
                         and f"/issues/{PR_NUMBER}/comments" in call["path"]
                         and status == 200
                         and isinstance(payload, list)
                     ):
-                        intent_readbacks.append(
-                            [
-                                c
-                                for c in payload
-                                if c.get("body") == intent_attempts[-1]
-                                and (c.get("performed_via_github_app") or {}).get(
-                                    "slug"
-                                )
-                                == "reviewsensei"
-                            ]
-                        )
+                        owned = {
+                            c["body"]
+                            for c in payload
+                            if (c.get("performed_via_github_app") or {}).get("slug")
+                            == "reviewsensei"
+                        }
+                        if intent_attempts and not usage_attempts:
+                            intent_readbacks.append(intent_attempts[-1] in owned)
+                        if usage_attempts:
+                            usage_readbacks.append(usage_attempts[-1] in owned)
                     return status, headers, payload
 
                 def handle_app(call):
@@ -1370,6 +1370,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                                 "fixture failed before storing the intent"
                             )
                     if call["method"] == "POST" and body.startswith(USAGE_PREFIX):
+                        usage_attempts.append(body)
                         state_on_usage_write.append([r["state"] for r in h.pr.reviews])
                         self.assertEqual(
                             sum(
@@ -1383,6 +1384,10 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                         if mode == "lost_response":
                             original(call)
                             raise TimeoutError("fixture lost usage response")
+                        if mode == "usage_not_committed":
+                            raise TimeoutError(
+                                "fixture failed before storing the usage part"
+                            )
                         if mode == "refused":
                             return (
                                 403,
@@ -1412,8 +1417,15 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 if mode == "intent_not_committed":
                     self.assertTrue(intent_readbacks)
                     self.assertFalse(any(intent_readbacks))
+                if mode in ("lost_response", "usage_not_committed"):
+                    self.assertTrue(usage_readbacks)
+                    self.assertIs(any(usage_readbacks), mode == "lost_response")
                 self.assertEqual(len(requests), 1)
-                retained = mode not in ("refused", "intent_not_committed")
+                retained = mode not in (
+                    "refused",
+                    "intent_not_committed",
+                    "usage_not_committed",
+                )
                 first_usage = first["provider_usage"]
                 self.assertIs(first_usage["dispatch_inventory_complete"], retained)
                 self.assertEqual(first_usage["dispatched_attempts"], int(retained))
@@ -1425,6 +1437,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 self.assertEqual(len(requests), 1)
                 self.assertEqual(replay["provider_usage"], first_usage)
                 self.assertEqual(len(state_on_usage_write), expected_posts)
+                self.assertEqual(len(intent_attempts), 1)
 
     def test_usage_keeps_the_unknown_first_transport_attempt(self):
         attempts = 0

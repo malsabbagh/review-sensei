@@ -1439,7 +1439,9 @@ Cached input is a subset of prompt tokens. Uncached input requires both
 counts. Chat completion output already includes its reasoning tokens.
 Gemini reports candidate and thought counts separately, so its inclusive
 output requires both. The summary keeps those provider-reported categories
-visible alongside inclusive output.
+visible alongside inclusive output. If a provider reports positive reasoning
+tokens without saying whether completion includes them, inclusive output and
+any estimate based on it stay unknown.
 
 For estimates, give `review-sensei-github v6-run --outcome` an optional local
 `--provider-rates` JSON file. This example uses illustrative rates.

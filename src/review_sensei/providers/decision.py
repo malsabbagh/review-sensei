@@ -23,6 +23,7 @@ from ..decision_execution import DecisionExecution
 from ..decision_provider import canonical
 from ..errors import ProviderError, ReviewInputError
 from ..provider_usage import (
+    mark_provider_response_received,
     mark_provider_sent,
     normalize_usage,
     ollama_token_usage,
@@ -141,6 +142,7 @@ class _DecisionHTTP:
                     # Sized HTTPResponse reads can return EOF with declared bytes outstanding.
                     if isinstance(response, HTTPResponse) and response.length:
                         raise ProviderError("decision HTTP response was truncated")
+                    mark_provider_response_received()
                     return raw.decode("utf-8", errors="strict")
             except HTTPError as exc:
                 exc.close()

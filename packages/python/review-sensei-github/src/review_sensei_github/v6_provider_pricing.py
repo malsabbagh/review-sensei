@@ -15,6 +15,7 @@ from review_sensei.provider_usage import (
     ProviderUsageObservation,
     currency_code,
     decimal_amount,
+    inclusive_completion_tokens,
     usage_identifier,
 )
 
@@ -70,17 +71,10 @@ class ProviderRate:
 
     def estimate(self, row: ProviderUsageObservation) -> Decimal | None:
         tokens = row.tokens
-        if (
-            tokens is None
-            or tokens.prompt_tokens is None
-            or tokens.completion_tokens is None
-        ):
+        outputs = inclusive_completion_tokens(tokens)
+        if tokens is None or tokens.prompt_tokens is None or outputs is None:
             return None
-        inputs, outputs = tokens.prompt_tokens, tokens.completion_tokens
-        if tokens.reasoning_in_completion is False:
-            if tokens.reasoning_tokens is None:
-                return None
-            outputs += tokens.reasoning_tokens
+        inputs = tokens.prompt_tokens
         cached = tokens.cached_prompt_tokens
         if cached is not None and cached > inputs:
             return None

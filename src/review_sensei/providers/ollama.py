@@ -21,6 +21,7 @@ import certifi
 from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
 from ..models import ProviderRequest, ProviderResponse
 from ..provider_usage import (
+    mark_provider_response_received,
     mark_provider_sent,
     ollama_token_usage,
     report_provider_usage,
@@ -312,6 +313,7 @@ class OllamaProvider:
                     request.max_response_bytes,
                     label="Ollama response",
                 )
+                mark_provider_response_received()
         except HTTPError as exc:
             transient = exc.code == 429 or 500 <= exc.code < 600
             failure = ProviderError if opened else ProviderHTTPRejected

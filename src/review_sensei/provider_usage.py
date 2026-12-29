@@ -79,6 +79,18 @@ def normalize_usage(
     )
 
 
+def inclusive_completion_tokens(tokens: ProviderTokenUsage | None) -> int | None:
+    if tokens is None or tokens.completion_tokens is None:
+        return None
+    output = tokens.completion_tokens
+    reasoning = tokens.reasoning_tokens
+    if tokens.reasoning_in_completion is False:
+        return output + reasoning if reasoning is not None else None
+    if tokens.reasoning_in_completion is None and reasoning:
+        return None
+    return output
+
+
 def _field(value: object, key: str) -> object:
     return value.get(key) if isinstance(value, dict) else None
 
