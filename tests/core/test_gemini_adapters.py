@@ -488,10 +488,14 @@ class GeminiAdapterTests(unittest.TestCase):
                 )
                 self.assertEqual(usage.total_tokens, expected)
 
-    def test_review_receipt_survives_json_and_utf8_decode_failures(self):
+    def test_review_receipt_survives_body_and_decode_failures(self):
+        class TimedOutBody(io.BytesIO):
+            def read(self, _size=-1):
+                raise TimeoutError("fixture body read timed out")
+
         provider = GeminiProvider(model="gemini-3.8-flash", api_key="synthetic")
-        for raw in (b"{invalid", b"\xff"):
-            response = io.BytesIO(raw)
+        for raw in (b"{invalid", b"\xff", None):
+            response = TimedOutBody() if raw is None else io.BytesIO(raw)
             response.status = 200
             opener = SimpleNamespace(open=lambda *_args, **_kwargs: response)
             with (
@@ -510,6 +514,7 @@ class GeminiAdapterTests(unittest.TestCase):
                 (row.state, row.dispatched_at_ms), ("response_received", 123_000)
             )
             self.assertIsNone(row.tokens)
+            self.assertIsNone(row.charge)
 
     def test_review_reads_visible_text_only_and_honors_per_call_limits(self):
         provider = GeminiProvider(

@@ -927,6 +927,8 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
             remaining = quota.limit - quota.observed_requests
         # Preserve room for the other authoritative workflow reads observed
         # during recovery, including the companion review scan and PR binding.
+        # The append fence uses the App credential and coordinator.
+        # Only its adaptive readback spends workflow-token quota.
         required = (
             rest_scan_request_bound(comment_count)
             + self.client.workflow_core_non_comment_reads

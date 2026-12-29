@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from review_sensei.decision_provider import sha256
 from review_sensei.errors import ReviewInputError
 from review_sensei.outcomes import ResourceBudgetTracker
 from review_sensei.request_packing import PACKING_POLICY, PlannedRequest
@@ -58,6 +59,30 @@ def part_confirmation_matches(
     confirmation: Sequence[Any], comment_id: int, proof: Mapping[str, Any]
 ) -> bool:
     return confirmation == [comment_id, canonical_sha256(dict(proof))]
+
+
+def reassessment_part_measurements(
+    proof: Mapping[str, Any],
+) -> tuple[int, int, int] | None:
+    """Verify the proof fields that are independent of the original excerpt."""
+    offset, length, output = (
+        proof.get(key) for key in ("offset", "length", "response_bytes")
+    )
+    if (
+        set(proof)
+        != {"piece", "offset", "length", "witness", "observation", "response_bytes"}
+        or not isinstance(proof["piece"], str)
+        or type(offset) is not int
+        or offset < 0
+        or type(length) is not int
+        or not 0 <= length <= 160
+        or type(output) is not int
+        or output <= 0
+        or not sha256(proof["witness"])
+        or proof["observation"] not in ("no_conflict", "needs_joint")
+    ):
+        return None
+    return offset, length, output
 
 
 @dataclass
@@ -164,29 +189,18 @@ class PartJournal:
         for i, confirmation in enumerate(ids):
             ident, _, exact = parts[i]
             actual, proof = self.data(str(i))
-            pos, length, out = (
-                proof.get(k) for k in ("offset", "length", "response_bytes")
-            )
+            measurements = reassessment_part_measurements(proof)
+            if measurements is None or not part_confirmation_matches(
+                confirmation, actual, proof
+            ):
+                raise refused()
+            pos, length, out = measurements
             if (
-                not part_confirmation_matches(confirmation, actual, proof)
-                or type(pos) is not int
-                or pos < 0
-                or type(length) is not int
-                or not min(10, len(exact)) <= length <= min(160, len(exact) - pos)
-                or type(out) is not int
-                or not 0 < out <= tracker.budget.max_output_bytes
-                or dict(proof)
-                != {
-                    "piece": ident,
-                    "offset": pos,
-                    "length": length,
-                    "witness": hashlib.sha256(
-                        exact[pos : pos + length].encode()
-                    ).hexdigest(),
-                    "observation": proof.get("observation"),
-                    "response_bytes": out,
-                }
-                or proof["observation"] not in ("no_conflict", "needs_joint")
+                proof["piece"] != ident
+                or not min(10, len(exact)) <= length <= len(exact) - pos
+                or out > tracker.budget.max_output_bytes
+                or proof["witness"]
+                != hashlib.sha256(exact[pos : pos + length].encode()).hexdigest()
             ):
                 raise refused()
             response_bytes += out

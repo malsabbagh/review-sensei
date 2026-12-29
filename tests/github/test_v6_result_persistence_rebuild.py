@@ -804,6 +804,9 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         "wrong-binding",
         "wrong-digest",
         "late-anchor",
+        "negative-offset",
+        "bad-witness",
+        "bad-observation",
     ],
 )
 def test_mention_usage_requires_the_anchored_cursor_confirmation(scenario, mode):  # noqa: F811
@@ -830,10 +833,10 @@ def test_mention_usage_requires_the_anchored_cursor_confirmation(scenario, mode)
         "0",
         {
             "piece": "piece",
-            "offset": 0,
+            "offset": -1 if mode == "negative-offset" else 0,
             "length": 12,
-            "witness": "b" * 64,
-            "observation": "no_conflict",
+            "witness": "invalid" if mode == "bad-witness" else "b" * 64,
+            "observation": "invalid" if mode == "bad-observation" else "no_conflict",
             "response_bytes": 7,
         },
         binding="c" * 64 if mode == "wrong-binding" else "a" * 64,

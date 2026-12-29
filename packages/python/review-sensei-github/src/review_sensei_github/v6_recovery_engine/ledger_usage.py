@@ -28,6 +28,7 @@ from ..v6_provider_usage import (
 from ..v6_reassessment_parts import (
     PartJournal,
     part_confirmation_matches,
+    reassessment_part_measurements,
     verified_part_confirmations,
 )
 from ..v6_recovery_ledger import (
@@ -371,13 +372,11 @@ def _read_usage_summary(
             if part is None:
                 break
             position = position_of(part)
-            size = part.part_payload.get("response_bytes")
             if (
                 part.operation_id != op
                 or part.binding != cursor.binding
-                or type(size) is not int
-                or size <= 0
                 or position <= previous
+                or reassessment_part_measurements(part.part_payload) is None
                 or not part_confirmation_matches(
                     confirmation, position, part.part_payload
                 )
