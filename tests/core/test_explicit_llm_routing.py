@@ -1280,20 +1280,18 @@ def test_pinned_deep_review_cli_dispatches_both_model_roles(
     tmp_path, monkeypatch, capsys
 ):
     from io import BytesIO
+    from types import SimpleNamespace
 
     from review_sensei.decision_configuration import (
         DEEPSEEK_CLOUD_CHOICE,
         DEEPSEEK_CLOUD_PIN,
     )
-    from review_sensei.providers.decision import (
-        DecisionRegistry,
-        DeepSeekCloudChoiceProvider,
-    )
     from review_sensei.providers.ollama import OllamaProvider
 
     _clear_route_env(monkeypatch)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("OLLAMA_API_KEY", "synthetic-key")
+    monkeypatch.setenv("OLLAMA_API_KEY", "synthetic-primary-key")
+    monkeypatch.setenv("TEST_DEEPSEEK_DECISION_KEY", "synthetic-decision-key")
     config = tmp_path / "review.yml"
     config.write_text(
         f"""schema: 1
@@ -1302,7 +1300,7 @@ decision:
   provider: {DEEPSEEK_CLOUD_CHOICE}
   model: {DEEPSEEK_CLOUD_PIN}
   allow_remote: true
-  api_key_env: OLLAMA_API_KEY
+  api_key_env: TEST_DEEPSEEK_DECISION_KEY
 """
     )
     diff = tmp_path / "pagination.patch"
@@ -1366,6 +1364,7 @@ decision:
 
     def decision_wire(request, *, timeout):
         assert request.full_url == "https://ollama.com/api/generate"
+        assert request.get_header("Authorization") == "Bearer synthetic-decision-key"
         payload = json.loads(request.data)
         assert payload["model"] == DEEPSEEK_CLOUD_PIN
         calls.append("categorical-decision")
@@ -1384,14 +1383,10 @@ decision:
         "review_sensei.providers.registry.OllamaProvider",
         lambda **settings: OllamaProvider(**settings, opener=primary_wire),
     )
-    registry = DecisionRegistry()
-    registry.register(
-        DEEPSEEK_CLOUD_CHOICE,
-        lambda cfg, environ: DeepSeekCloudChoiceProvider(
-            cfg, key=environ["OLLAMA_API_KEY"], opener=decision_wire
-        ),
+    monkeypatch.setattr(
+        "review_sensei.providers.decision.build_opener",
+        lambda *handlers: SimpleNamespace(open=decision_wire),
     )
-    monkeypatch.setattr(cli, "default_decision_registry", lambda: registry)
     monkeypatch.setattr(
         "socket.socket.connect", Mock(side_effect=AssertionError("network forbidden"))
     )

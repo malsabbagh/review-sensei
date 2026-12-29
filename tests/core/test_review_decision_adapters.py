@@ -11,8 +11,6 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler
 
-import pytest
-
 from review_sensei.decision_configuration import (
     DEEPSEEK_CLOUD_CHOICE,
     DEEPSEEK_CLOUD_PIN,
@@ -1008,50 +1006,51 @@ def test_pinned_deepseek_decision_uses_generate_and_categorical_answers():
     assert execution.calls == 1
 
 
-@pytest.mark.parametrize(
-    "replacement",
-    [
-        {"model": "deepseek-v4.1-flash:cloud"},
-        {"done": False},
-        {"done_reason": "length"},
-        {"error": "fixture"},
-        {"eval_count": 1025},
-        {"eval_count": True},
-        {"prompt_eval_count": None},
-        {"response": "{}"},
-        {"response": '{"concern":"made_up"}'},
-        {"response": '{"concern":"uncertain","confidence":1}'},
-        {"response": '{"concern":"uncertain","concern":"uncertain"}'},
-    ],
-)
-def test_pinned_deepseek_decision_rejects_invalid_envelope_without_retry(replacement):
-    cfg = deepseek_settings()
-    wire = Wire(deepseek_envelope(**replacement))
-    adapter = decision.DeepSeekCloudChoiceProvider(cfg, key="fixture", opener=wire)
-    execution = DecisionExecution(
-        ResourceBudgetTracker(ResourceBudget.create()), cfg, 8
-    )
-    with pytest.raises((DecisionAnswerError, ReviewInputError)):
-        adapter.evaluate(request_for(cfg), execution)
-    assert len(wire.requests) == execution.calls == 1
+class PinnedDeepSeekDecisionFailureTest(unittest.TestCase):
+    def test_invalid_envelope_is_rejected_without_retry(self):
+        for replacement in (
+            {"model": "deepseek-v4.1-flash:cloud"},
+            {"done": False},
+            {"done_reason": "length"},
+            {"error": "fixture"},
+            {"eval_count": 1025},
+            {"eval_count": True},
+            {"prompt_eval_count": None},
+            {"response": "{}"},
+            {"response": '{"concern":"made_up"}'},
+            {"response": '{"concern":"uncertain","confidence":1}'},
+            {"response": '{"concern":"uncertain","concern":"uncertain"}'},
+        ):
+            with self.subTest(replacement=replacement):
+                cfg = deepseek_settings()
+                wire = Wire(deepseek_envelope(**replacement))
+                adapter = decision.DeepSeekCloudChoiceProvider(
+                    cfg, key="fixture", opener=wire
+                )
+                execution = DecisionExecution(
+                    ResourceBudgetTracker(ResourceBudget.create()), cfg, 8
+                )
+                with self.assertRaises((DecisionAnswerError, ReviewInputError)):
+                    adapter.evaluate(request_for(cfg), execution)
+                self.assertEqual(len(wire.requests), 1)
+                self.assertEqual(execution.calls, 1)
 
+    def test_cannot_substitute_system_one_or_hosted_execution(self):
+        from review_sensei.hosted import validate_hosted_decision_credential
 
-def test_pinned_deepseek_decision_cannot_substitute_system_one_or_hosted_execution():
-    from review_sensei.hosted import validate_hosted_decision_credential
-
-    cfg = deepseek_settings()
-    with pytest.raises(ReviewInputError, match="exact Cloud model"):
-        replace(cfg, model="deepseek-v4.1-flash:cloud")
-    with pytest.raises(ReviewInputError, match="exact Cloud model"):
-        replace(cfg, verdict_mode="shadow")
-    with pytest.raises(ReviewInputError, match="fixed HTTPS endpoint"):
-        replace(cfg, base_url="https://ollama.com/v1")
-    with pytest.raises(ReviewInputError, match="standalone"):
-        validate_hosted_decision_credential(
-            cfg,
-            backend="cloud-ollama",
-            base_url="https://ollama.com/api",
-            credential_env="OLLAMA_API_KEY",
-        )
-    with pytest.raises(ReviewInputError, match="credential"):
-        default_decision_registry().create(cfg, {})
+        cfg = deepseek_settings()
+        with self.assertRaisesRegex(ReviewInputError, "exact Cloud model"):
+            replace(cfg, model="deepseek-v4.1-flash:cloud")
+        with self.assertRaisesRegex(ReviewInputError, "exact Cloud model"):
+            replace(cfg, verdict_mode="shadow")
+        with self.assertRaisesRegex(ReviewInputError, "fixed HTTPS endpoint"):
+            replace(cfg, base_url="https://ollama.com/v1")
+        with self.assertRaisesRegex(ReviewInputError, "standalone"):
+            validate_hosted_decision_credential(
+                cfg,
+                backend="cloud-ollama",
+                base_url="https://ollama.com/api",
+                credential_env="OLLAMA_API_KEY",
+            )
+        with self.assertRaisesRegex(ReviewInputError, "credential"):
+            default_decision_registry().create(cfg, {})
