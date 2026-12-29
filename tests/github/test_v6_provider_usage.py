@@ -9,7 +9,11 @@ from review_sensei_github.v6_credential_matrix import (
     GitHubEventKind,
     RepositoryVisibility,
 )
-from review_sensei_github.v6_pagination import rest_scan_request_bound
+from review_sensei_github.v6_pagination import (
+    NoProgressGuard,
+    StabilityVerifiedPaginator,
+    rest_scan_request_bound,
+)
 from review_sensei_github.v6_provider_pricing import RATE_SCHEMA, ProviderRateTable
 from review_sensei_github.v6_provider_usage import (
     ROWS_PER_PART,
@@ -530,7 +534,7 @@ def test_canonical_ledger_write_survives_annotation_failure():
         client=SimpleNamespace(execute=execute),
         mutation_bound=SimpleNamespace(consume=lambda *_args, **_kwargs: None),
         _execute_with_throttle=lambda **kwargs: kwargs["call_fn"](1000.0),
-        _make_write_pre_attempt_hook=lambda **_kwargs: (lambda: None),
+        _make_write_pre_attempt_hook=lambda **_kwargs: lambda: None,
     )
     request = SimpleNamespace(
         owner="o",
@@ -575,7 +579,9 @@ def test_canonical_ledger_write_survives_annotation_failure():
 def test_flush_usage_overflow_stops_at_release_deadline_margin():
     subject = UsageSubject(101, 12, HEAD)
     digest = "1" * 64
-    (line,) = subject.parts(digest, (row(1, "primary", tokens=normalize_usage(prompt=3)),))
+    (line,) = subject.parts(
+        digest, (row(1, "primary", tokens=normalize_usage(prompt=3)),)
+    )
     journal = UsageJournal(subject, OP, overflow=[line], scanned=True)
 
     calls: list[str] = []
@@ -597,7 +603,7 @@ def test_flush_usage_overflow_stops_at_release_deadline_margin():
         mutation_bound=SimpleNamespace(
             writes_attempted=0, consume=lambda *_args, **_kwargs: None
         ),
-        _make_write_pre_attempt_hook=lambda **_kwargs: (lambda: None),
+        _make_write_pre_attempt_hook=lambda **_kwargs: lambda: None,
         _usage_scan_can_fit=lambda *_args, **_kwargs: True,
     )
     request = SimpleNamespace(
@@ -612,8 +618,7 @@ def test_flush_usage_overflow_stops_at_release_deadline_margin():
         expected_bot_user_id=7,
         clock_margin_ms=5_000,
         # Already inside clock_margin_ms + USAGE_FLUSH_RELEASE_MARGIN_MS.
-        token_expires_at_ms=int(current_time[0] * 1000)
-        + USAGE_FLUSH_RELEASE_MARGIN_MS,
+        token_expires_at_ms=int(current_time[0] * 1000) + USAGE_FLUSH_RELEASE_MARGIN_MS,
     )
     V6RecoveryEngine._flush_usage_overflow(
         engine, request, SimpleNamespace(), journal, retained=0, scanned_comments=1
@@ -626,3 +631,117 @@ def test_flush_usage_overflow_stops_at_release_deadline_margin():
         engine, request, SimpleNamespace(), journal, retained=0, scanned_comments=1
     )
     assert calls == ["post"]
+
+
+def test_flush_usage_overflow_honors_remaining_job_seconds_and_readback_pages():
+    subject = UsageSubject(101, 12, HEAD)
+    digest = "1" * 64
+    (line,) = subject.parts(
+        digest, (row(1, "primary", tokens=normalize_usage(prompt=3)),)
+    )
+    journal = UsageJournal(subject, OP, overflow=[line], scanned=True)
+    calls: list[str] = []
+    current_time = [1000.0]
+
+    def execute_post_only(*_args, **_kwargs):
+        calls.append("post")
+        raise AssertionError("POST must not run inside job release margin")
+
+    engine = SimpleNamespace(
+        now_fn=lambda: current_time[0],
+        remaining_job_seconds=10.0,
+        client=SimpleNamespace(execute=execute_post_only),
+        paginator=SimpleNamespace(scan_rest=lambda **_kwargs: None),
+        mutation_bound=SimpleNamespace(
+            writes_attempted=0, consume=lambda *_args, **_kwargs: None
+        ),
+        _make_write_pre_attempt_hook=lambda **_kwargs: lambda: None,
+        _usage_scan_can_fit=lambda *_args, **_kwargs: True,
+    )
+    request = SimpleNamespace(
+        owner="o",
+        repo="r",
+        pull_request=12,
+        event=GitHubEventKind.PULL_REQUEST,
+        visibility=RepositoryVisibility.PUBLIC,
+        granted_scopes=("pull-requests: read", "contents: read", "issues: read"),
+        expected_app_id=42,
+        expected_bot_login="bot[bot]",
+        expected_bot_user_id=7,
+        clock_margin_ms=5_000,
+        token_expires_at_ms=int((current_time[0] + 3600.0) * 1000),
+    )
+    V6RecoveryEngine._flush_usage_overflow(
+        engine, request, SimpleNamespace(), journal, retained=0, scanned_comments=1
+    )
+    assert calls == []
+
+    # Crossing the cutoff after page 1 must stop a multi-page readback before page 2.
+    def transport_request(method, _path, **_kwargs):
+        if method == "POST":
+            calls.append("post")
+            raise TimeoutError("lost response")
+        calls.append("page")
+        page = sum(1 for item in calls if item == "page")
+        if page == 1:
+            current_time[0] += 60.0
+            return (
+                200,
+                {
+                    "X-RateLimit-Limit": "100",
+                    "X-RateLimit-Remaining": "100",
+                    "Link": '<https://api.github.com/repos/o/r/issues/12/comments?per_page=100&page=2>; rel="next"',
+                },
+                [{"id": 1, "body": "other"}],
+            )
+        raise AssertionError("page 2 must not start past flush deadline")
+
+    wire = SimpleNamespace(request=transport_request)
+    client = DualCredentialGitHubClient(
+        workflow_token_transport=wire, broker_app_transport=wire
+    )
+    engine.remaining_job_seconds = 120.0
+    engine.client = client
+    engine.paginator = StabilityVerifiedPaginator(client)
+    V6RecoveryEngine._flush_usage_overflow(
+        engine,
+        request,
+        NoProgressGuard(operation_id=OP),
+        journal,
+        retained=0,
+        scanned_comments=1,
+    )
+    assert calls == ["post", "page"]
+
+
+def test_usage_inline_admission_reserves_remaining_writes():
+    comment_count = 12
+    scan_bound = rest_scan_request_bound(comment_count)
+    caller_budget = scan_bound + 4
+
+    def ok_request(*_args, **_kwargs):
+        return (
+            200,
+            {"X-RateLimit-Limit": "100", "X-RateLimit-Remaining": "100"},
+            {},
+        )
+
+    wire = SimpleNamespace(request=ok_request)
+    client = DualCredentialGitHubClient(
+        workflow_token_transport=wire, broker_app_transport=wire
+    )
+    engine = SimpleNamespace(
+        client=client,
+        usage_caller_allowance=lambda: caller_budget,
+        usage_coordinator_requests=lambda: 4,
+    )
+    assert V6RecoveryEngine._usage_scan_can_fit(
+        engine, comment_count, remaining_writes=0
+    )
+    assert not V6RecoveryEngine._usage_scan_can_fit(
+        engine, comment_count, remaining_writes=2
+    )
+    caller_budget += 8
+    assert V6RecoveryEngine._usage_scan_can_fit(
+        engine, comment_count, remaining_writes=2
+    )

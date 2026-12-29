@@ -860,7 +860,12 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
             inline_allowed=lambda: (
                 bool(snapshots)
                 and self._usage_scan_can_fit(
-                    snapshots[0].issue_comment_count + self.mutation_bound.max_writes
+                    snapshots[0].issue_comment_count + self.mutation_bound.max_writes,
+                    remaining_writes=max(
+                        0,
+                        self.mutation_bound.max_writes
+                        - self.mutation_bound.writes_attempted,
+                    ),
                 )
             ),
         )
@@ -927,7 +932,9 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
             request.defer_usage_overflow(outcome.operation_id, flush)
         return replace(outcome, provider_usage=summary())
 
-    def _usage_scan_can_fit(self, comment_count: int, *, appends: int = 0) -> bool:
+    def _usage_scan_can_fit(
+        self, comment_count: int, *, appends: int = 0, remaining_writes: int = 0
+    ) -> bool:
         quota = self.client.workflow_quota
         remaining = quota.remaining
         if remaining is None:
@@ -952,8 +959,13 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
             + coordinator_reserve
         )
         # The hosted write fence needs a GitHub read and a two-request
-        # coordinator exchange. Each append adds the comment POST itself.
-        return scan_bound + caller_non_scan + appends * 4 <= self.usage_caller_allowance()
+        # coordinator exchange. Each append or remaining write adds its POST.
+        return (
+            scan_bound
+            + caller_non_scan
+            + (max(remaining_writes, 0) + max(appends, 0)) * 4
+            <= self.usage_caller_allowance()
+        )
 
     def _flush_usage_overflow(
         self,
@@ -967,27 +979,49 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
         """Settle optional usage appends without changing publication recovery."""
         started_at = float(self.now_fn())
         flush_deadline = started_at + USAGE_FLUSH_MAX_SECONDS
-        if type(request.token_expires_at_ms) is int and request.token_expires_at_ms > 0:
-            margin_ms = (
-                max(
-                    request.clock_margin_ms
-                    if type(request.clock_margin_ms) is int
-                    else 0,
-                    0,
-                )
-                + USAGE_FLUSH_RELEASE_MARGIN_MS
+        margin_ms = (
+            max(
+                request.clock_margin_ms if type(request.clock_margin_ms) is int else 0,
+                0,
             )
+            + USAGE_FLUSH_RELEASE_MARGIN_MS
+        )
+        if type(request.token_expires_at_ms) is int and request.token_expires_at_ms > 0:
             flush_deadline = min(
                 flush_deadline, (request.token_expires_at_ms - margin_ms) / 1000.0
+            )
+        remaining_job = getattr(self, "remaining_job_seconds", None)
+        if not isinstance(remaining_job, bool) and isinstance(
+            remaining_job, (int, float)
+        ):
+            flush_deadline = min(
+                flush_deadline,
+                started_at
+                + float(remaining_job)
+                - (USAGE_FLUSH_RELEASE_MARGIN_MS / 1000.0),
             )
 
         def has_flush_time() -> bool:
             return float(self.now_fn()) < flush_deadline
 
+        def bounded_readback_execute(
+            *args: Any, **kwargs: Any
+        ) -> DualCredentialResponse:
+            remaining_s = flush_deadline - float(self.now_fn())
+            if remaining_s <= 0:
+                raise TimeoutError("usage flush deadline reached")
+            kwargs["timeout_seconds"] = max(1.0, min(30.0, remaining_s))
+            return self.client.execute(*args, **kwargs)
+
         path = f"/repos/{request.owner}/{request.repo}/issues/{request.pull_request}/comments"
         endpoint = "write_intent_comment"
+        fenced_request = (
+            replace(request, clock_margin_ms=margin_ms)
+            if isinstance(request, RecoveryRequest)
+            else request
+        )
         fence = self._make_write_pre_attempt_hook(
-            request=request,
+            request=fenced_request,
             guard=guard,
             prior_durable_hint=None,
             endpoint_id=endpoint,
@@ -1056,6 +1090,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 progress_guard=guard,
                 phase_name="rescan_usage_append",
                 now_epoch=self.now_fn(),
+                execute_fn=bounded_readback_execute,
             )
             return next(
                 (

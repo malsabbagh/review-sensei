@@ -708,13 +708,13 @@ class OpenAICompatibleProvider:
                         raise ProviderError(
                             "Hosted Chat response lacks a deadline-bound HTTP reader"
                         )
+                    if evidence.status is None:
+                        mark_provider_response_received()
                     body = _read_chat_body(
                         response,
                         request.max_response_bytes,
                         hosted=self._require_completion_metadata,
                     )
-                    if evidence.status is None:
-                        mark_provider_response_received()
         except ProviderError:
             raise
         except HTTPError as exc:

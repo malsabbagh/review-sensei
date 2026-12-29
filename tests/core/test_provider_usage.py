@@ -27,6 +27,7 @@ from review_sensei.providers.decision import (
     OpenRouterDecisionProvider,
 )
 from review_sensei.providers.ollama import OllamaProvider
+from review_sensei.providers.openai_compatible import OpenAICompatibleProvider
 from review_sensei.providers.openrouter import (
     OpenRouterProvider,
     OpenRouterRoutingPolicy,
@@ -558,3 +559,29 @@ def test_timeout_cancellation_and_preflight_remain_distinct():
         (1, "outcome_unknown", None),
         (2, "outcome_unknown", None),
     ]
+
+
+def test_openai_compatible_statusless_body_timeout_marks_response_received():
+    class _StatuslessTimeoutResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self, *_args):
+            raise TimeoutError("body read timed out")
+
+    provider = OpenAICompatibleProvider(
+        base_url="https://api.example.invalid/v1",
+        model="local:1",
+        api_key="synthetic-key",
+        allow_custom_endpoint=True,
+        opener=lambda _req, timeout=None, context=None: _StatuslessTimeoutResponse(),
+    )
+    with capture_provider_usage() as scope:
+        with pytest.raises(ProviderError):
+            dispatch_primary(provider, ProviderRequest("synthetic"), tracker())
+    (row,) = scope.snapshot()
+    assert row.state == "response_received"
+    assert row.tokens is None
