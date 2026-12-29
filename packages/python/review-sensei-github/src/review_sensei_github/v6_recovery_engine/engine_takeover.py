@@ -2413,6 +2413,9 @@ class _V6TakeoverBase:
                 != cid
             ):
                 raise refuse_part_recovery()
+            journal = usage_journal.get()
+            if journal is not None:
+                journal.updated_mention_cursors[record.record_id] = (cid, record)
 
         records: dict[str, tuple[int, ReassessmentPartRecord]] = {}
         for record in collected.assessment_parts:

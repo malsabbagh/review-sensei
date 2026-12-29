@@ -23,6 +23,43 @@ def refused(code: str = "v6_reassessment_parts_unverified") -> ReviewInputError:
     )
 
 
+def verified_part_confirmations(
+    cursor_id: int,
+    anchor: Mapping[str, Any],
+    cursor: Mapping[str, Any],
+) -> tuple[int, list[list[Any]]]:
+    expires = anchor.get("expires_ms")
+    entries = cursor.get("confirmed")
+    if (
+        set(anchor) != {"cursor_id", "expires_ms"}
+        or type(anchor["cursor_id"]) is not int
+        or anchor["cursor_id"] != cursor_id
+        or type(expires) is not int
+        or not 0 < expires <= 2**53
+        or set(cursor) != {"confirmed", "pending", "expires_ms"}
+        or type(cursor["expires_ms"]) is not int
+        or cursor["expires_ms"] != expires
+        or not isinstance(entries, list)
+        or not all(
+            isinstance(v, list)
+            and len(v) == 2
+            and type(v[0]) is int
+            and v[0] > 0
+            and isinstance(v[1], str)
+            for v in entries
+        )
+        or len({v[0] for v in entries}) != len(entries)
+    ):
+        raise refused()
+    return expires, entries
+
+
+def part_confirmation_matches(
+    confirmation: Sequence[Any], comment_id: int, proof: Mapping[str, Any]
+) -> bool:
+    return confirmation == [comment_id, canonical_sha256(dict(proof))]
+
+
 @dataclass
 class PartJournal:
     operation: str
@@ -119,41 +156,19 @@ class PartJournal:
         self.uncertain = True
         _, anchor = self.data("anchor")
         self.cursor_id, cursor = self.data("cursor")
-        exp = anchor.get("expires_ms")
-        ids = cursor.get("confirmed")
-        if (
-            set(anchor) != {"cursor_id", "expires_ms"}
-            or type(anchor["cursor_id"]) is not int
-            or anchor["cursor_id"] != self.cursor_id
-            or type(exp) is not int
-            or not 0 < exp <= 2**53
-            or set(cursor) != {"confirmed", "pending", "expires_ms"}
-            or type(cursor["expires_ms"]) is not int
-            or cursor["expires_ms"] != exp
-            or not isinstance(ids, list)
-            or not all(
-                isinstance(v, list)
-                and len(v) == 2
-                and type(v[0]) is int
-                and v[0] > 0
-                and isinstance(v[1], str)
-                for v in ids
-            )
-            or len({v[0] for v in ids}) != len(ids)
-            or len(ids) > len(parts)
-        ):
+        exp, ids = verified_part_confirmations(self.cursor_id, anchor, cursor)
+        if len(ids) > len(parts):
             raise refused()
         self.expires_ms = exp
         response_bytes = 0
-        for i, (comment_id, proof_sha) in enumerate(ids):
+        for i, confirmation in enumerate(ids):
             ident, _, exact = parts[i]
             actual, proof = self.data(str(i))
             pos, length, out = (
                 proof.get(k) for k in ("offset", "length", "response_bytes")
             )
             if (
-                actual != comment_id
-                or canonical_sha256(dict(proof)) != proof_sha
+                not part_confirmation_matches(confirmation, actual, proof)
                 or type(pos) is not int
                 or pos < 0
                 or type(length) is not int

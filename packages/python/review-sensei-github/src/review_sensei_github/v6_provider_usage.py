@@ -28,6 +28,7 @@ from review_sensei.review_decision_contract import strict_json
 from .v6_provider_pricing import MONEY_PRECISION, ProviderRateTable
 from .v6_recovery_ledger import (
     MAX_MARKER_ENCODED_BYTES,
+    ReassessmentPartRecord,
     V6LedgerRecord,
     canonical_sha256,
     extract_v6_record_markers,
@@ -112,6 +113,9 @@ def _identifier(raw: object, maximum: int) -> str | None:
 
 
 def _row_doc(row: ProviderUsageObservation) -> dict[str, Any]:
+    charge = row.charge
+    if charge is not None:
+        charge = ProviderCharge.from_report(charge.amount, charge.currency)
     return {
         "ordinal": row.ordinal,
         "stage": row.stage,
@@ -129,10 +133,10 @@ def _row_doc(row: ProviderUsageObservation) -> dict[str, Any]:
         if row.tokens is not None
         else None,
         "charge": {
-            "amount": format(row.charge.amount, "f"),
-            "currency": row.charge.currency,
+            "amount": format(charge.amount, "f"),
+            "currency": charge.currency,
         }
-        if row.charge is not None
+        if charge is not None
         else None,
     }
 
@@ -401,6 +405,9 @@ class UsageJournal:
     operation: str
     records: list[V6LedgerRecord] = field(default_factory=list)
     comment_ids_by_digest: dict[str, int] = field(default_factory=dict)
+    updated_mention_cursors: dict[str, tuple[int, ReassessmentPartRecord]] = field(
+        default_factory=dict
+    )
     lines: set[str] = field(default_factory=set)
     standalone: dict[str, set[int]] = field(default_factory=dict)
     inline_sources: dict[str, set[str]] = field(default_factory=dict)

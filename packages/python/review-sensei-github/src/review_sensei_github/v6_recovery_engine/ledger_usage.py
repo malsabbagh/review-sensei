@@ -25,7 +25,11 @@ from ..v6_provider_usage import (
     source_digest,
     summarize_usage,
 )
-from ..v6_reassessment_parts import PartJournal
+from ..v6_reassessment_parts import (
+    PartJournal,
+    part_confirmation_matches,
+    verified_part_confirmations,
+)
 from ..v6_recovery_ledger import (
     BatchAttemptRecord,
     BatchDispatchRecord,
@@ -280,11 +284,18 @@ def _read_usage_summary(
             records[record.record_id] = record
         return {key: record for key, record in records.items() if key not in conflicts}
 
-    partitioned_origins: dict[tuple[str, int], str | None] = {}
+    partitioned_origins: dict[
+        tuple[str, int], tuple[str, Mapping[str, Any] | None] | None
+    ] = {}
 
-    def verify_origin(output: BatchOutputRecord, *, before: int) -> str | None:
+    def verify_origin(
+        output: BatchOutputRecord, *, before: int
+    ) -> tuple[str, Mapping[str, Any] | None] | None:
         if not output.summary.startswith("__partitioned__:"):
-            return originating_output_digest(output, output.decision_pass)
+            return (
+                originating_output_digest(output, output.decision_pass),
+                output.decision_pass,
+            )
         if output.findings or output.decision_pass is not None:
             return None
         key = (source_digest(output), before)
@@ -320,7 +331,7 @@ def _read_usage_summary(
                     or receipt["status"] != "incomplete"
                     or output.review_status != "complete"
                 ):
-                    commitment = originating_output_digest(output, receipt)
+                    commitment = originating_output_digest(output, receipt), receipt
             except (ReviewInputError, TypeError, ValueError, KeyError, IndexError):
                 # A failed proof excludes this packet and leaves other sources intact.
                 pass
@@ -328,6 +339,55 @@ def _read_usage_summary(
         return partitioned_origins[key]
 
     parts = unique_records("assessment_parts")
+    mention_confirmations: dict[str, set[str]] = {}
+
+    def confirmed_mention_parts(op: str) -> set[str]:
+        prefix = PartJournal.prefix(op)
+        anchor = parts.get(prefix + "anchor")
+        cursor = parts.get(prefix + "cursor")
+        cursor_id = position_of(cursor) if cursor is not None else 0
+        updated = journal.updated_mention_cursors.get(prefix + "cursor")
+        if updated is not None:
+            cursor_id, cursor = updated
+        confirmed: set[str] = set()
+        if (
+            anchor is None
+            or cursor is None
+            or anchor.operation_id != op
+            or cursor.operation_id != op
+            or cursor.pr_head_sha != head
+            or cursor.binding != anchor.binding
+            or not 0 < cursor_id < position_of(anchor)
+        ):
+            return confirmed
+        try:
+            _, confirmations = verified_part_confirmations(
+                cursor_id, anchor.part_payload, cursor.part_payload
+            )
+        except ReviewInputError:
+            return confirmed
+        previous = position_of(anchor)
+        for index, confirmation in enumerate(confirmations):
+            part = parts.get(prefix + str(index))
+            if part is None:
+                break
+            position = position_of(part)
+            size = part.part_payload.get("response_bytes")
+            if (
+                part.operation_id != op
+                or part.binding != cursor.binding
+                or type(size) is not int
+                or size <= 0
+                or position <= previous
+                or not part_confirmation_matches(
+                    confirmation, position, part.part_payload
+                )
+            ):
+                break
+            confirmed.add(part.record_id)
+            previous = position
+        return confirmed
+
     plan_positions: dict[str, int] = {}
     for field in ("batch_plans", "batch_plan_manifests"):
         for plan in exact[field]:
@@ -445,27 +505,57 @@ def _read_usage_summary(
                     < intent_position
                     < outcome_position
                 )
-                or origin_sha
-                != verify_origin(
-                    origin,
-                    before=plan_positions.get(op, 0)
-                    if origin.operation_id != op
-                    else window_position,
-                )
             ):
                 conflicted.add(op)
                 continue
+            cross_operation = origin.operation_id != op
+            origin_proof = verify_origin(
+                origin,
+                before=plan_positions.get(op, 0)
+                if cross_operation
+                else window_position,
+            )
+            if origin_proof is None or origin_sha != origin_proof[0]:
+                conflicted.add(op)
+                continue
+            adoption_checkpoint = None
+            plan_cutoff = window_position
+            if cross_operation:
+                adoption_checkpoint = parts.get(
+                    f"{deferred_decision_prefix(op)}origin:{origin.batch_id}"
+                )
+                if (
+                    adoption_checkpoint is None
+                    or adoption_checkpoint.operation_id != op
+                    or adoption_checkpoint.part_payload.get("kind") != "origin"
+                    or adoption_checkpoint.part_payload.get("originating_batch_id")
+                    != origin.batch_id
+                    or adoption_checkpoint.part_payload.get(
+                        "originating_output_record_id"
+                    )
+                    != origin.record_id
+                    or adoption_checkpoint.part_payload.get("originating_output_sha256")
+                    != origin_sha
+                    or not plan_positions.get(op, 0)
+                    < position_of(adoption_checkpoint)
+                    < window_position
+                ):
+                    conflicted.add(op)
+                    continue
+                # Remaining-work recovery records this immutable origin only
+                # after adopting the earlier batch into the destination plan.
+                plan_cutoff = position_of(adoption_checkpoint)
             destination = collected.verified_plan_and_prompts(
                 operation_id=op,
                 pr_head_sha=head,
-                before_comment_id=window_position,
+                before_comment_id=plan_cutoff,
                 comment_position=position_of,
             )
             if (
                 destination is None
                 or destination != verified_plans.get(op)
                 or (
-                    origin.operation_id != op
+                    cross_operation
                     and not verifies_adoption(
                         op, origin, window_position, destination[0]
                     )
@@ -477,9 +567,7 @@ def _read_usage_summary(
                 op,
                 ("packet", intent.record_id),
                 calls,
-                adoption=adoption_digest(record, origin)
-                if origin.operation_id != op
-                else None,
+                adoption=adoption_digest(record, origin) if cross_operation else None,
                 comment_id=outcome_position,
                 matches_decision_policy=partial(
                     deferred_usage_bindings_match,
@@ -487,12 +575,19 @@ def _read_usage_summary(
                     plan_sha256=destination[1],
                     window=window,
                     intent=intent,
+                    adoption_checkpoint=adoption_checkpoint,
+                    originating_receipt=origin_proof[1],
                 ),
             )
         elif (
             record.record_id.startswith(PartJournal.prefix(op))
             and "response_bytes" in payload
         ):
+            if op not in mention_confirmations:
+                mention_confirmations[op] = confirmed_mention_parts(op)
+            if record.record_id not in mention_confirmations[op]:
+                conflicted.add(op)
+                continue
             sources[digest] = UsageSource(
                 op,
                 ("mention-part", record.record_id),

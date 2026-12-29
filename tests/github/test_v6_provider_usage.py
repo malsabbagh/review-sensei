@@ -2,8 +2,14 @@
 
 from dataclasses import replace
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
+from review_sensei_github.v6_credential_matrix import (
+    GitHubEventKind,
+    RepositoryVisibility,
+)
+from review_sensei_github.v6_pagination import rest_scan_request_bound
 from review_sensei_github.v6_provider_pricing import RATE_SCHEMA, ProviderRateTable
 from review_sensei_github.v6_provider_usage import (
     ROWS_PER_PART,
@@ -13,12 +19,14 @@ from review_sensei_github.v6_provider_usage import (
     source_digest,
     summarize_usage,
 )
+from review_sensei_github.v6_recovery_engine import V6RecoveryEngine
 from review_sensei_github.v6_recovery_ledger import (
     MAX_MARKER_ENCODED_BYTES,
     BatchAttemptRecord,
     extract_v6_record_markers,
     format_v6_record_marker,
 )
+from review_sensei_github.v6_transport import DualCredentialGitHubClient
 
 from review_sensei.errors import ReviewInputError
 from review_sensei.provider_usage import (
@@ -90,6 +98,61 @@ def read_detached(journal, marker):
     )
     journal.read_body(intent, comment_id=previous + 1)
     journal.read_body(marker, comment_id=previous + 2)
+
+
+def test_invalid_direct_charge_preserves_the_attempt_without_formatting_it():
+    subject = UsageSubject(101, 12, HEAD)
+    attempt = row(
+        1,
+        "primary",
+        tokens=normalize_usage(prompt=3),
+        charge=ProviderCharge(Decimal("2e100000"), "USD"),
+    )
+    (marker,) = subject.parts("1" * 64, (attempt,))
+    parsed = subject.parse(marker)
+    assert parsed is not None
+    assert parsed.rows == (replace(attempt, charge=None),)
+
+
+def test_usage_quota_reserves_observed_non_comment_workflow_reads():
+    comment_count = 12
+    budget = rest_scan_request_bound(comment_count)
+
+    def wf_request(*_args, **_kwargs):
+        return (
+            200,
+            {"X-RateLimit-Limit": "100", "X-RateLimit-Remaining": str(budget)},
+            {},
+        )
+
+    wire = SimpleNamespace(request=wf_request)
+    client = DualCredentialGitHubClient(
+        workflow_token_transport=wire, broker_app_transport=wire
+    )
+    engine = SimpleNamespace(client=client)
+    auth = {
+        "event": GitHubEventKind.PULL_REQUEST,
+        "visibility": RepositoryVisibility.PUBLIC,
+        "granted_scopes": ("pull-requests: read", "contents: read", "issues: read"),
+    }
+    client.execute(
+        "pr_issue_comments",
+        method="GET",
+        path="/repos/o/r/issues/1/comments",
+        **auth,
+    )
+    assert V6RecoveryEngine._usage_scan_can_fit(engine, comment_count)
+    client.execute("pr_metadata", method="GET", path="/repos/o/r/pulls/1", **auth)
+    assert client.workflow_quota.remaining == budget
+    assert not V6RecoveryEngine._usage_scan_can_fit(engine, comment_count)
+    budget += 1
+    client.execute(
+        "pr_issue_comments",
+        method="GET",
+        path="/repos/o/r/issues/1/comments",
+        **auth,
+    )
+    assert V6RecoveryEngine._usage_scan_can_fit(engine, comment_count)
 
 
 def test_mixed_source_attempt_oracle_prices_cache_and_inclusive_output():

@@ -20,6 +20,7 @@ from review_sensei_github.v6_provider_usage import (
     adoption_digest,
     source_digest,
 )
+from review_sensei_github.v6_reassessment_parts import PartJournal
 from review_sensei_github.v6_recovery_engine import V6RecoveryEngine
 from review_sensei_github.v6_recovery_engine.batch_planning import (
     _evidence_binding_for_request,
@@ -457,6 +458,9 @@ def test_partitioned_batch_output_must_be_complete_and_authenticated(scenario): 
         "unproven-adoption-window",
         "matching-annotation-for-later-output",
         "valid-partitioned-adoption",
+        "missing-adoption-checkpoint",
+        "late-adoption-checkpoint",
+        "wrong-adoption-binding",
         "late-origin-parts",
         "valid-split-plan-adoption",
         "late-plan-parts",
@@ -479,6 +483,9 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
     adoption_cases = (
         "matching-annotation-for-later-output",
         "valid-partitioned-adoption",
+        "missing-adoption-checkpoint",
+        "late-adoption-checkpoint",
+        "wrong-adoption-binding",
         "late-origin-parts",
         "valid-split-plan-adoption",
         "late-plan-parts",
@@ -526,6 +533,30 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         "wire_sha256": "c" * 64,
         "wire_bytes": 140,
     }
+    adoption_checkpoints = ()
+    late_adoption_checkpoints = ()
+    if case in adoption_cases and case != "missing-adoption-checkpoint":
+        adoption_checkpoint = ReassessmentPartRecord(
+            record_id=f"{prefix}origin:{batch}",
+            operation_id=op,
+            pr_head_sha=HEAD_A,
+            binding="f" * 64
+            if case == "wrong-adoption-binding"
+            else canonical_sha256(
+                {"kind": "deferred-decision-origin-v1", **binding_scope}
+            ),
+            part_payload={
+                **origin,
+                "kind": "origin",
+                "schema_version": "1.0",
+                "absolute_deadline_ms": 1_000,
+                "candidates": {},
+            },
+        )
+        if case == "late-adoption-checkpoint":
+            late_adoption_checkpoints = (adoption_checkpoint,)
+        else:
+            adoption_checkpoints = (adoption_checkpoint,)
     windows = ()
     if case not in ("same-operation-missing-window", "unrelated-operation"):
         windows = (
@@ -590,7 +621,12 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
     )
     pr = _SimulatedPRSurface(head_sha=HEAD_A)
     late_destination_parts = ()
-    if case == "valid-partitioned-adoption":
+    if case in (
+        "valid-partitioned-adoption",
+        "missing-adoption-checkpoint",
+        "late-adoption-checkpoint",
+        "wrong-adoption-binding",
+    ):
         primary = (plans[0], dispatch, *parts, packed, plans[1])
     elif case == "late-origin-parts":
         primary = (plans[0], dispatch, packed, plans[1], *parts)
@@ -652,7 +688,14 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         packet = (intent, *windows, outcome)
         windows = ()
     after_scan = set()
-    for record in (*primary, *windows, *packet, *late_destination_parts):
+    for record in (
+        *primary,
+        *adoption_checkpoints,
+        *windows,
+        *packet,
+        *late_adoption_checkpoints,
+        *late_destination_parts,
+    ):
         body = format_v6_record_marker(record)
         if record in (packed, outcome):
             row = ProviderUsageObservation(
@@ -731,6 +774,107 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         assert result["tokens"]["prompt_tokens"]["known_subtotal"] == (
             18 if complete else 7
         )
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "confirmed",
+        "same-run",
+        "pending",
+        "wrong-binding",
+        "wrong-digest",
+        "late-anchor",
+    ],
+)
+def test_mention_usage_requires_the_anchored_cursor_confirmation(scenario, mode):  # noqa: F811
+    request = _source(scenario, packed=False).request
+    op = f"v6:{request.repository_id}:{request.pull_request}:issue_reply:9001"
+    subject = UsageSubject(request.repository_id, request.pull_request, HEAD_A)
+    journal = UsageJournal(subject, op)
+    pr = _SimulatedPRSurface(head_sha=HEAD_A)
+    prefix = PartJournal.prefix(op)
+
+    def record(suffix, payload, binding="a" * 64):
+        return ReassessmentPartRecord(f"{prefix}{suffix}", op, HEAD_A, binding, payload)
+
+    expires = 1_000
+    cursor = record(
+        "cursor", {"confirmed": [], "pending": "piece", "expires_ms": expires}
+    )
+    cursor_comment = pr.add_comment(format_v6_record_marker(cursor), is_app=True)
+    cursor_id = cursor_comment["id"]
+    anchor = record("anchor", {"cursor_id": cursor_id, "expires_ms": expires})
+    if mode != "late-anchor":
+        pr.add_comment(format_v6_record_marker(anchor), is_app=True)
+    part = record(
+        "0",
+        {
+            "piece": "piece",
+            "offset": 0,
+            "length": 12,
+            "witness": "b" * 64,
+            "observation": "no_conflict",
+            "response_bytes": 7,
+        },
+        binding="c" * 64 if mode == "wrong-binding" else "a" * 64,
+    )
+    row = ProviderUsageObservation(
+        1,
+        "mention",
+        "initial",
+        "response_received",
+        "fixture",
+        "m1",
+        tokens=normalize_usage(prompt=13),
+    )
+    (marker,) = subject.parts(source_digest(part), (row,))
+    part_body = format_v6_record_marker(part) + "\n" + marker
+    part_comment = pr.add_comment(part_body, is_app=True)
+    if mode == "late-anchor":
+        pr.add_comment(format_v6_record_marker(anchor), is_app=True)
+    proof = canonical_sha256(dict(part.part_payload))
+    confirmed_cursor = record(
+        "cursor",
+        {
+            "confirmed": [
+                [part_comment["id"], "f" * 64 if mode == "wrong-digest" else proof]
+            ],
+            "pending": None,
+            "expires_ms": expires,
+        },
+    )
+    if mode == "same-run":
+        journal.confirm(part, part_body, comment_id=part_comment["id"])
+        journal.updated_mention_cursors[cursor.record_id] = (
+            cursor_id,
+            confirmed_cursor,
+        )
+    elif mode != "pending":
+        cursor_comment["body"] = format_v6_record_marker(confirmed_cursor)
+    collected = V6RecoveryEngine._collect_full_ledger(
+        SimpleNamespace(throttle_ledger=None),
+        [
+            PaginatedRecord(c["id"], canonical_sha256(c), c)
+            for c in pr.comments
+            if mode != "same-run" or c["id"] != part_comment["id"]
+        ],
+        expected_app_id=request.expected_app_id,
+        expected_bot_login=request.expected_bot_login,
+        expected_bot_user_id=request.expected_bot_user_id,
+    )
+    result = recovery_usage_summary(
+        journal,
+        collected,
+        None,
+        operation=op,
+        repository=f"{request.owner}/{request.repo}",
+        expected_app_id=request.expected_app_id,
+    )
+    assert result["dispatched_attempts"] == int(mode in ("confirmed", "same-run"))
+    assert result["tokens"]["prompt_tokens"]["known_subtotal"] == (
+        13 if mode in ("confirmed", "same-run") else None
+    )
 
 
 def test_legacy_multipart_with_prior_findings_rebuilds_only_on_exact_match(scenario):  # noqa: F811

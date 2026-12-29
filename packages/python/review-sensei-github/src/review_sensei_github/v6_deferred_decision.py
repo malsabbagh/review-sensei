@@ -391,6 +391,8 @@ def deferred_usage_bindings_match(
     plan_sha256: str,
     window: ReassessmentPartRecord,
     intent: ReassessmentPartRecord,
+    adoption_checkpoint: ReassessmentPartRecord | None = None,
+    originating_receipt: Mapping[str, Any] | None = None,
 ) -> bool:
     """Check the window and packet bindings against the same verified plan."""
     if decision_policy_digest is None:
@@ -415,6 +417,15 @@ def deferred_usage_bindings_match(
         orig_output_record_id=payload["originating_output_record_id"],
         orig_output_sha256=payload["originating_output_sha256"],
     )
+    if adoption_checkpoint is not None and (
+        adoption_checkpoint.binding
+        != canonical_sha256({"kind": "deferred-decision-origin-v1", **scope})
+        or _validate_origin_provenance(
+            originating_receipt, adoption_checkpoint.part_payload
+        )
+        is None
+    ):
+        return False
     return window.binding == canonical_sha256(
         {"kind": "deferred-decision-window-v1", **scope}
     ) and intent.binding == canonical_sha256(

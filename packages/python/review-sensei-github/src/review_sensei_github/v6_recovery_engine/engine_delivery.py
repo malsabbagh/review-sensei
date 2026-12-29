@@ -925,7 +925,13 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
         remaining = quota.remaining
         if remaining is None:
             remaining = quota.limit - quota.observed_requests
-        return rest_scan_request_bound(comment_count) <= min(quota.limit, remaining)
+        # Preserve room for the other authoritative workflow reads observed
+        # during recovery, including the companion review scan and PR binding.
+        required = (
+            rest_scan_request_bound(comment_count)
+            + self.client.workflow_core_non_comment_reads
+        )
+        return required <= min(quota.limit, remaining)
 
     def _flush_usage_overflow(
         self,
