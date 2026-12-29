@@ -441,8 +441,6 @@ class OllamaCLIAdapterTests(unittest.TestCase):
                 self.assertEqual(encoded.model, configured)
 
     def test_revision_qualified_decision_requires_exact_inventory_model(self):
-        selected_model = "decision-example:27b-cloud"
-        inventory_model = "decision-example:27b"
         reply = {
             "answers": {
                 "q1": {
@@ -454,12 +452,13 @@ class OllamaCLIAdapterTests(unittest.TestCase):
             },
             "usage": {"input_tokens": 23, "output_tokens": 0},
         }
-        for returned_model in (
-            "decision-example",
-            "decision-example:47b",
-            inventory_model,
+        for selected_model, inventory_model, returned_model in (
+            ("decision-example:27b-cloud", "decision-example:27b", "decision-example"),
+            ("decision-example:27b-cloud", "decision-example:27b", "decision-example:47b"),
+            ("decision-example:27b-cloud", "decision-example:27b", "decision-example:27b"),
+            ("clef:cloud", "clef:27b", "clef"),
         ):
-            with self.subTest(returned_model=returned_model):
+            with self.subTest(selected_model=selected_model, returned_model=returned_model):
                 reply["model"] = returned_model
                 self.fake_cli(
                     model=selected_model,

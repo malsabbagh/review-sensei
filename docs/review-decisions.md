@@ -190,7 +190,7 @@ makes better verdicts.
 
 | `decision.provider` | Operation | Model example | Wire contract |
 | --- | --- | --- | --- |
-| `ollama-cli` | `ollama run` with `--ask`, `--choice` and `--format json` | `clef:cloud` | Standalone on POSIX. Native System One choices must report the exact registered model to complete a Decision. |
+| `ollama-cli` | `ollama run` with `--ask`, `--choice` and `--format json` | `clef:cloud` (unqualified on the observed wire) | Standalone on POSIX. A native verdict must report the registered model. Use the separate `cloud-ollama` API route for an independently configured Clef Decision. |
 | `cloud-ollama` | `POST https://ollama.com/v1/systemone` | `clef` | Structured `state` and keyed `questions`; returns keyed choice answers. No upstream router. |
 | `openrouter` | `POST https://openrouter.ai/api/v1/systemone` | `typesafe/jev-1.13` | System One plus explicit upstream and privacy policy. |
 | `openai` | `POST https://api.openai.com/v1/decisions` | `gpt-6-luna` | User `input_json` plus a list of named choice questions; answers and probabilities are lists. No chat, Responses API, or generated-JSON fallback. |
@@ -546,12 +546,13 @@ inference. Local Decision uses the same CLI provider with a locally provisioned
 Decision model and the default `allow_remote: false`. CLI configuration has no
 HTTP endpoint or API-key fields.
 
-Generative Ollama CLI output omits the daemon's stop reason. A standalone
-report's `review_status: complete` describes validated review coverage.
-After a CLI review call, ReviewSensei reports provider completion as
-unqualified on stderr and records `provider_completion: unqualified` in
-the structured `--outcome` file. Routes requiring authoritative completion
-metadata reject the native CLI before dispatch.
+Generative Ollama CLI output omits the daemon's stop reason. ReviewSensei
+reports an otherwise complete standalone result as partial. The default JSON
+result and the structured `--outcome` record `provider_completion: unqualified`.
+Findings and native Decision receipts remain available. The review exits with
+code 2, or code 1 with operational exit semantics. Local analysis checkpoints
+retain validated work for restart. Routes and publication artifacts requiring
+authoritative completion metadata reject the native CLI before dispatch.
 
 The CLI asks native questions about the supplied state, with one ordered
 `--ask` and its `--choice` flags per question. ReviewSensei checks the typed

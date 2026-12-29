@@ -39,7 +39,10 @@ model. A remote Decision requires explicit authorization in the Decision role.
 Generation leaves the Ollama output token allowance to the daemon. ReviewSensei
 continues bounding prompt bytes, response bytes, elapsed time and attempts.
 Generative CLI output may lack server-reported model or completion metadata.
-Missing observations remain unknown. Native Decision requires typed choices,
+Missing observations remain unknown. Standalone JSON reports unqualified
+provider completion and withholds a successful review exit. Local checkpoints
+retain validated evidence for restart. A route without completion evidence
+cannot create publication artifacts. Native Decision requires typed choices,
 reported probabilities, matching model identity and reported token counters.
 
 ## Alternatives considered

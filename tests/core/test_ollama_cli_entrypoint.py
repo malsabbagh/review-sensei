@@ -13,7 +13,9 @@ import pytest
 
 from review_sensei import cli
 from review_sensei.cli import review_command
+from review_sensei.models import ReviewResult
 from review_sensei.providers.ollama_cli import _OllamaCLI
+from review_sensei.schemas import validate_public_document
 from review_sensei.session import LocalSessionLedger, SessionIdentity
 from review_sensei.workspace_checkpoint import (
     PRODUCT_NAME,
@@ -233,12 +235,14 @@ def test_standalone_ollama_runs_only_the_configured_stages(
     output = capsys.readouterr()
     report = json.loads(output.out)
     outcome = json.loads(outcome_path.read_text(encoding="utf-8"))
+    assert report["provider_completion"] == "unqualified"
+    assert report["review_status"] == "partial"
+    assert outcome["status"] == "action_required"
     assert outcome["provider_completion"] == "unqualified"
     assert "Provider completion is unqualified." in output.err
+    assert rc == 2, output.err
     expected = [("primary", review_model)]
     if mode == "clean":
-        assert rc == 0, output.err
-        assert report["review_status"] == "complete"
         assert report["comments"] == []
     else:
         assert (report["comments"][0]["path"], report["comments"][0]["line"]) == (
@@ -251,7 +255,6 @@ def test_standalone_ollama_runs_only_the_configured_stages(
             expected.append(("decision", decision_model))
         if mode == "native":
             expected.append(("verification", review_model))
-            assert rc == 1, output.err
             assert decision["status"] == "complete"
             assert decision["verification_called"] is True
             assert decision["models"] == [
@@ -265,7 +268,6 @@ def test_standalone_ollama_runs_only_the_configured_stages(
                 }
             ]
         else:
-            assert rc == 2, output.err
             assert decision["status"] == "incomplete"
     assert calls() == expected
 
@@ -303,13 +305,16 @@ def test_registered_discovery_stage_uses_its_configured_ollama_model(
                 "json",
             ]
         )
-        == 0
+        == 2
     )
     assert json.loads(capsys.readouterr().out)["comments"] == []
     assert calls() == [("primary", stage_model)]
 
 
-def test_standalone_ollama_admits_native_think_option(ollama_fixture, capsys):
+@pytest.mark.parametrize(("exit_semantics", "expected_exit"), [("review", 2), ("operational", 1)])
+def test_standalone_ollama_admits_native_think_option(
+    ollama_fixture, capsys, exit_semantics, expected_exit
+):
     configure, calls = ollama_fixture
     config = configure("think-off")
     code = cli.main(
@@ -320,14 +325,48 @@ def test_standalone_ollama_admits_native_think_option(ollama_fixture, capsys):
             str(CLEAN),
             "--format",
             "json",
+            "--exit-semantics",
+            exit_semantics,
             "--provider-options",
             '{"ollama-cli":{"think":false}}',
         ]
     )
     output = capsys.readouterr()
-    assert code == 0, output.err
-    assert json.loads(output.out)["comments"] == []
+    assert code == expected_exit, output.err
+    report = json.loads(output.out)
+    validate_public_document(report, "review-result")
+    assert report["comments"] == []
+    assert report["review_status"] == "partial"
+    assert ReviewResult.from_dict(report).provider_completion == "unqualified"
     assert calls() == [("primary", REVIEW_MODEL)]
+
+
+@pytest.mark.parametrize(
+    "artifact_option",
+    ["--recovery-artifact", "--configuration-context-output", "--admission-context-output"],
+)
+def test_standalone_ollama_refuses_publication_artifacts_before_dispatch(
+    ollama_fixture, tmp_path, capsys, artifact_option
+):
+    configure, calls = ollama_fixture
+    config = configure("clean")
+    artifact = tmp_path / "publication.json"
+    assert cli.main(
+        [
+            "--config",
+            str(config),
+            "--diff",
+            str(CLEAN),
+            "--local-session",
+            "--session-ledger",
+            str(tmp_path / "ledger"),
+            artifact_option,
+            str(artifact),
+        ]
+    ) == 2
+    assert "cannot produce publication artifacts" in capsys.readouterr().err
+    assert not artifact.exists()
+    assert calls() == []
 
 
 @pytest.mark.parametrize("includes_source", [True, False])

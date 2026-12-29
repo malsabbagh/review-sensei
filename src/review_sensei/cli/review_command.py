@@ -382,6 +382,15 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
             ),
             configuration=work_configuration,
         )
+        if provider_settings.name == "ollama-cli" and (
+            args.recovery_artifact is not None
+            or args.configuration_context_output is not None
+            or args.admission_context_output is not None
+            or (args.transaction and not local_session)
+        ):
+            raise ReviewInputError(
+                "Ollama CLI cannot produce publication artifacts without a stop reason"
+            )
         if args.stages_dir and args.stage_overlays_dir:
             raise ReviewInputError(
                 "--stages-dir and --stage-overlays-dir cannot both be specified"
@@ -1848,8 +1857,6 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                 _print_cli_error("review-sensei:", run.error)
             return _review_exit_status(args, outcome)
         result = run.result
-        if result.provider == "ollama-cli" and outcome.provider_calls > 0:
-            outcome = replace(outcome, provider_completion="unqualified")
         if (
             prepared_transaction is not None
             and ledger is not None
@@ -2187,6 +2194,27 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
         elif args.admission_context_output is not None:
             raise ReviewInputError(
                 "admission context requires an admitted review transaction"
+            )
+        if result.provider == "ollama-cli" and outcome.provider_calls > 0:
+            # The local checkpoint retains validated work for restart. The
+            # standalone report cannot attest how the provider stopped.
+            result = replace(
+                result,
+                review_status=(
+                    "partial"
+                    if result.review_status == "complete"
+                    else result.review_status
+                ),
+                provider_completion="unqualified",
+                coverage_only_partial=False,
+                publication_selection=None,
+                transaction=None,
+            )
+            outcome = replace(
+                outcome,
+                status="action_required",
+                diagnostic=outcome.diagnostic or "qualification_unverified",
+                provider_completion="unqualified",
             )
         _facade().emit_host_outcome(outcome, output_path=args.outcome)
         _project_cli_local_workspace(
