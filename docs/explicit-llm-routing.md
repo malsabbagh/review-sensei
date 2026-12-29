@@ -115,7 +115,8 @@ transaction nor recovery operations accept changed stage bindings.
 `ollama-cli` selects the native `ollama run` transport for standalone review.
 Select an installed model explicitly with `--provider ollama-cli --model <id>`
 or `inference.backend` and `inference.model`. The adapter connects to the
-loopback Ollama daemon. Use `local-ollama` or `cloud-ollama` to select the
+loopback Ollama daemon. It reads the daemon's installed model inventory before
+passing the prompt to `ollama run`. Use `local-ollama` or `cloud-ollama` to select the
 respective HTTP API. Those backends keep their existing endpoint and credential
 settings.
 

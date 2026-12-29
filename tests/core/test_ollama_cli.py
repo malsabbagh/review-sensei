@@ -1,12 +1,14 @@
 """Native CLI adapter behavior with a bounded, counted executable double."""
 
+import io
 import json
 import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from time import monotonic
+from unittest.mock import Mock, patch
 
 from review_sensei.decision_configuration import DecisionConfiguration
 from review_sensei.decision_diagnostics import DecisionAnswerError
@@ -17,6 +19,7 @@ from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.providers.ollama_cli import (
     OllamaCLIDecisionProvider,
     OllamaCLIProvider,
+    _OllamaCLI,
 )
 from review_sensei.review_decision_contract import (
     ReviewDecisionQuestion,
@@ -49,11 +52,24 @@ class OllamaCLIAdapterTests(unittest.TestCase):
         thinking=True,
         response=None,
         run="print(response)",
+        patch_inventory=True,
     ):
-        info = "  Model\n"
+        model_row = {"name": model, "model": model}
         if remote_model is not None:
-            info += f"    Remote model    {remote_model}\n    Remote URL    https://ollama.com:443\n"
-        info += f"\n  Capabilities\n    {capability}\n"
+            model_row.update(
+                remote_model=remote_model, remote_host="https://ollama.com"
+            )
+        if patch_inventory:
+            inventory = patch.object(
+                _OllamaCLI,
+                "_inventory",
+                return_value={"models": [model_row] if installed else []},
+            )
+            inventory.start()
+            self.addCleanup(inventory.stop)
+
+        # A real `ollama show` can lack cloud identity in its formatted text.
+        info = f"  Model\n\n  Capabilities\n    {capability}\n"
         if thinking:
             info += "    thinking\n      levels    low, medium, high\n"
         if response is None:
@@ -62,17 +78,12 @@ class OllamaCLIAdapterTests(unittest.TestCase):
             f"#!{sys.executable}\n"
             "import json, os, sys, time\n"
             f"response = {response!r}\n"
-            f"installed = {installed!r}\n"
             "args = sys.argv[1:]\n"
             "stdin = sys.stdin.read() if args[0] == 'run' else None\n"
             f"with open({str(self.calls)!r}, 'a') as out:\n"
             "    print(json.dumps({'argv': args, 'stdin': stdin, 'pid': os.getpid(), 'host': os.environ['OLLAMA_HOST']}), file=out, flush=True)\n"
             "if args == ['--version']:\n"
             f"    print('ollama version is {version}')\n"
-            "elif args == ['list']:\n"
-            "    print('NAME ID SIZE MODIFIED')\n"
-            "    if installed:\n"
-            f"        print('{model} examplehash 1B now')\n"
             f"elif args == ['show', {model!r}]:\n"
             f"    print({info!r})\n"
             "elif args[0] == 'run':\n"
@@ -141,9 +152,8 @@ class OllamaCLIAdapterTests(unittest.TestCase):
         self.assertIsNone(result.observed_model)
         self.assertIsNone(result.token_usage)
         self.assertIsNone(result.finish_reason)
-        version, inventory, capability, run = self.observed()
+        version, capability, run = self.observed()
         self.assertEqual(version["argv"], ["--version"])
-        self.assertEqual(inventory["argv"], ["list"])
         self.assertEqual(capability["argv"], ["show", "review-example:latest"])
         self.assertEqual(
             run["argv"],
@@ -158,6 +168,63 @@ class OllamaCLIAdapterTests(unittest.TestCase):
         )
         self.assertEqual(run["stdin"], request.prompt)
         self.assertEqual(run["host"], "http://127.0.0.1:11445")
+
+    def test_inventory_is_a_read_only_loopback_get_and_rejects_redirects(self):
+        self.fake_cli(patch_inventory=False)
+        provider = OllamaCLIProvider(model="review-example:latest")
+        inventory = {
+            "models": [
+                {"name": "review-example:latest", "model": "review-example:latest"}
+            ]
+        }
+        for status in (200, 301):
+            with self.subTest(status=status):
+                response = io.BytesIO(json.dumps(inventory).encode())
+                response.status = status
+                response.length = 0
+                connection = Mock()
+                connection.getresponse.return_value = response
+                with patch(
+                    "review_sensei.providers.ollama_cli._CancellationSafeHTTPConnection",
+                    return_value=connection,
+                ) as factory:
+                    if status == 200:
+                        self.assertEqual(
+                            provider._inventory(monotonic() + 10), inventory
+                        )
+                    else:
+                        with self.assertRaisesRegex(
+                            ProviderError, "inventory is unavailable"
+                        ):
+                            provider._inventory(monotonic() + 10)
+                self.assertEqual(factory.call_args.args, ("127.0.0.1:11445",))
+                connection.request.assert_called_once_with("GET", "/api/tags")
+                connection.close.assert_called_once_with()
+                self.assertTrue(response.closed)
+
+    def test_inventory_conflicting_alias_and_unverified_cloud_origin_are_held(self):
+        model = "decision-example:cloud"
+        self.fake_cli(model=model, capability="decision")
+        provider, _, _ = self.decision(model)
+        good = {
+            "name": model,
+            "model": model,
+            "remote_model": "decision-example",
+            "remote_host": "https://ollama.com",
+        }
+        for models, message in (
+            ([good, dict(good)], "model identity conflicts"),
+            ([{**good, "model": "other"}], "model identity conflicts"),
+            (
+                [{**good, "remote_host": "https://other.invalid"}],
+                "cloud model origin is unverified",
+            ),
+        ):
+            with (
+                self.subTest(models=models),
+                self.assertRaisesRegex(ProviderError, message),
+            ):
+                provider._installed_model({"models": models})
 
     def test_preflight_refuses_missing_models_old_versions_and_wrong_capability(self):
         for options, message in (

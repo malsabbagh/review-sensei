@@ -18,6 +18,8 @@ Register `ollama-cli` for explicit standalone review and for explicitly enabled
 native System One Decision. Select models through existing configuration and
 supported stage settings. The CLI invokes the selected model through the existing
 loopback Ollama daemon. It uses stdin for review prompts and Decision state.
+Preflight reads the daemon's installed model inventory and checks CLI-reported
+capabilities before the inference command receives any input.
 Decision sends ordered `--ask` and `--choice` flags and validates the typed
 response against the complete request. Native System One on the direct Cloud
 API remains independently selectable. Retire the pinned categorical Decision

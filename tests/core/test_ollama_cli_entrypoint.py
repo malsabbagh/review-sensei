@@ -13,6 +13,7 @@ import pytest
 
 from review_sensei import cli
 from review_sensei.cli import review_command
+from review_sensei.providers.ollama_cli import _OllamaCLI
 from review_sensei.session import LocalSessionLedger, SessionIdentity
 from review_sensei.workspace_checkpoint import (
     PRODUCT_NAME,
@@ -40,12 +41,6 @@ args = sys.argv[1:]
 if args == ["--version"]:
     print("ollama version is 0.40.26")
     raise SystemExit
-if args == ["list"] or args == ["ls"]:
-    print("NAME                             ID              SIZE       MODIFIED")
-    for name in options["models"]:
-        print(f"{name}    123456abcdef    1 GB    1 day ago")
-    raise SystemExit
-
 command, model, *flags = args
 assert model in options["models"], model
 capability = options["models"][model]
@@ -144,6 +139,12 @@ def ollama_fixture(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "socket.socket.connect", Mock(side_effect=AssertionError("network forbidden"))
     )
+
+    def inventory(self, deadline):
+        options = json.loads((bin_dir / "fixture.json").read_text(encoding="utf-8"))
+        return {"models": [{"name": name, "model": name} for name in options["models"]]}
+
+    monkeypatch.setattr(_OllamaCLI, "_inventory", inventory)
 
     def configure(
         mode,
@@ -337,6 +338,12 @@ def test_standalone_ollama_restart_after_checkpoint_spends_no_more_calls(
     assert checkpoint["latest_native_operation_id"] is not None
     assert checkpoint["checkpoint_count"] >= 1
 
+    # Use the package under test even when pytest was launched with a relative
+    # PYTHONPATH and the isolated replay process starts in another directory.
+    replay_env = {
+        **os.environ,
+        "PYTHONPATH": str(Path(cli.__file__).resolve().parents[2]),
+    }
     for attempt in (1, 2):
         restarted = subprocess.run(
             [
@@ -350,9 +357,11 @@ def test_standalone_ollama_restart_after_checkpoint_spends_no_more_calls(
             ],
             capture_output=True,
             text=True,
+            env=replay_env,
             timeout=30,
         )
         assert restarted.returncode == 2, restarted.stderr
+        assert outcome(attempt).is_file(), restarted.stderr
         replay = json.loads(outcome(attempt).read_text())
         assert replay["provider_calls"] == 0
         assert replay["head_sha"] == initial["head_sha"]

@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 
 from .errors import ReviewInputError
 from .llm_capability_data import hosted_openrouter_qualification
+from .ollama_model import is_ollama_cloud_tag
 from .providers.gemini import (
     GEMINI_BASE_URL,
     require_gemini_endpoint,
@@ -496,7 +497,7 @@ def resolve_effective_provider_configuration(
         "base_url": resolved_base_url,
         "execution_location": "local",
         "inference_location": (
-            "remote" if resolved_model.endswith((":cloud", "-cloud")) else "local"
+            "remote" if is_ollama_cloud_tag(resolved_model) else "local"
         )
         if provider_name == "ollama-cli"
         else _inference_location(resolved_base_url),

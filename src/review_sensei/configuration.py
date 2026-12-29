@@ -37,6 +37,7 @@ from .llm_routing import (
     resolve_route,
     review_environment_layers,
 )
+from .ollama_model import is_ollama_cloud_tag
 from .outcomes import (
     DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS,
     RESOURCE_BUDGET_TIMEOUT_MS_CEILING,
@@ -2566,7 +2567,7 @@ def resolve_inference(
     local_inference = (
         backend == "fixture"
         or _is_loopback_url(base_url)
-        or (backend == "ollama-cli" and not model.endswith((":cloud", "-cloud")))
+        or (backend == "ollama-cli" and not is_ollama_cloud_tag(model))
     )
     credential_present = bool(
         not defer_credentials

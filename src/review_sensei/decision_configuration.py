@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from .decision_provider import digest
 from .errors import ReviewInputError
+from .ollama_model import is_ollama_cloud_tag
 
 if TYPE_CHECKING:
     from .outcomes import ResourceBudget
@@ -162,7 +163,7 @@ class DecisionConfiguration:
                     "Ollama CLI Decision uses daemon authentication and does not "
                     "accept an endpoint, credential variable, upstream, or shadow mode"
                 )
-            if self.model.endswith((":cloud", "-cloud")) and not self.allow_remote:
+            if is_ollama_cloud_tag(self.model) and not self.allow_remote:
                 raise ReviewInputError(
                     "Ollama CLI Decision with a cloud model requires allow_remote: true"
                 )

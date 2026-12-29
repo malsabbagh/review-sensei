@@ -7,7 +7,9 @@ import os
 import re
 import shutil
 import subprocess
+from contextlib import closing
 from hashlib import sha256
+from http.client import HTTPException
 from pathlib import Path
 from threading import Event, Thread, Timer
 from time import monotonic
@@ -23,6 +25,7 @@ from ..decision_execution import DecisionExecution
 from ..decision_provider import canonical
 from ..errors import ProviderError, ReviewInputError
 from ..models import ProviderRequest, ProviderResponse
+from ..ollama_model import is_ollama_cloud_tag
 from ..provider_usage import (
     mark_provider_sent,
     normalize_usage,
@@ -42,7 +45,12 @@ from ..review_decision_contract import (
 )
 from ..stage_limits import StageLimits
 from .systemone import decode_ollama_system_one_response
-from .transport import bounded_transport_timeout
+from .transport import (
+    _CancellationSafeHTTPConnection,
+    bounded_transport_timeout,
+    read_bounded_body,
+    response_read_deadline,
+)
 
 OLLAMA_CLI = "ollama-cli"
 OLLAMA_CLI_EFFORTS = frozenset({"true", "false", "low", "medium", "high"})
@@ -112,11 +120,6 @@ def _remaining(deadline: float) -> float:
     if remaining <= 0:
         raise _CLITimeout("Ollama CLI timed out")
     return remaining
-
-
-def _cloud_model(model: str) -> bool:
-    tag = model.rsplit("/", 1)[-1].partition(":")[2]
-    return tag == "cloud" or tag.endswith("-cloud")
 
 
 class _OllamaCLI:
@@ -230,6 +233,78 @@ class _OllamaCLI:
             raise ProviderError("Ollama CLI command did not complete successfully")
         return output
 
+    def _inventory(self, deadline: float) -> object:
+        """Read daemon metadata without submitting a model request."""
+        timeout = _remaining(deadline)
+        try:
+            with (
+                response_read_deadline(timeout),
+                closing(
+                    _CancellationSafeHTTPConnection(self._daemon, timeout=timeout)
+                ) as connection,
+            ):
+                connection.request("GET", "/api/tags")
+                with connection.getresponse() as response:
+                    if response.status != 200:
+                        raise ProviderError(
+                            "Ollama CLI daemon inventory is unavailable"
+                        )
+                    raw = read_bounded_body(
+                        response, 1_048_576, label="Ollama CLI inventory"
+                    )
+                    if response.length:
+                        raise ProviderError("Ollama CLI daemon inventory is incomplete")
+                return strict_json(raw.decode("utf-8"))
+        except TimeoutError:
+            raise _CLITimeout("Ollama CLI inventory timed out") from None
+        except (OSError, HTTPException, UnicodeError, ReviewInputError):
+            raise ProviderError("Ollama CLI daemon inventory is unavailable") from None
+
+    def _installed_model(self, inventory: object) -> str:
+        # `run` can pull a missing model or cloud stub. Require the exact
+        # selection to be installed before the CLI receives review state.
+        if not isinstance(inventory, dict) or not isinstance(
+            inventory.get("models"), list
+        ):
+            raise ProviderError("Ollama CLI daemon inventory is invalid")
+        aliases: tuple[str, ...] = (self._model,)
+        if ":" not in self._model.rsplit("/", 1)[-1]:
+            aliases = (*aliases, f"{self._model}:latest")
+        matches = [
+            row
+            for row in inventory["models"]
+            if isinstance(row, dict)
+            and (row.get("name") in aliases or row.get("model") in aliases)
+        ]
+        if not matches:
+            raise ProviderError(
+                "Ollama CLI model must already be installed on the daemon"
+            )
+        if len(matches) != 1 or any(
+            matches[0].get(key) not in aliases for key in ("name", "model")
+        ):
+            raise ProviderError("Ollama CLI daemon model identity conflicts")
+
+        # A local alias may point to a remote deployment. Require an explicit
+        # cloud tag and Ollama's cloud origin before admitting the latter.
+        remote_model = matches[0].get("remote_model", "")
+        remote_host = matches[0].get("remote_host", "")
+        if is_ollama_cloud_tag(self._model):
+            if remote_host not in ("https://ollama.com", "https://ollama.com:443"):
+                raise ProviderError(
+                    "llm_route_incompatible: Ollama CLI cloud model origin is unverified"
+                )
+            if not isinstance(remote_model, str) or not _MODEL.fullmatch(remote_model):
+                raise ProviderError(
+                    "llm_route_incompatible: Ollama CLI cloud model identity is unverified"
+                )
+            return remote_model
+        if remote_model != "" or remote_host != "":
+            raise ProviderError(
+                "llm_route_incompatible: Ollama CLI local selection resolves to a cloud model"
+            )
+        return self._model
+
     def _preflight(self, deadline: float, *, decision: bool, effort: str | None) -> str:
         version = self._command(["--version"], deadline=deadline, maximum=4096)
         daemon = _version(version, "ollama version is ")
@@ -239,52 +314,10 @@ class _OllamaCLI:
                 "Ollama CLI and its running daemon must be version 0.40.6 or later"
             )
 
-        # `run` can pull a missing model or cloud stub. Require the exact
-        # selection to be installed before the CLI receives review state.
-        models = self._command(["list"], deadline=deadline, maximum=1_048_576)
-        expected = (
-            self._model
-            if ":" in self._model.rsplit("/", 1)[-1]
-            else f"{self._model}:latest"
-        )
-        if not any(
-            line.split()[:1] == [expected.encode("ascii")]
-            for line in models.splitlines()[1:]
-        ):
-            raise ProviderError(
-                "Ollama CLI model must already be installed on the daemon"
-            )
+        observed = self._installed_model(self._inventory(deadline))
         info = self._command(
             ["show", self._model], deadline=deadline, maximum=64 * 1024
         )
-        # A local alias may point to a remote deployment. Require an explicit
-        # cloud tag and Ollama's cloud origin before admitting the latter.
-        remote_model = re.search(rb"^ +Remote model +([^\s]+)\s*$", info, re.MULTILINE)
-        remote_url = re.search(rb"^ +Remote URL +([^\s]+)\s*$", info, re.MULTILINE)
-        if _cloud_model(self._model):
-            if (
-                remote_model is None
-                or remote_url is None
-                or remote_url[1]
-                not in {
-                    b"https://ollama.com",
-                    b"https://ollama.com:443",
-                }
-            ):
-                raise ProviderError(
-                    "llm_route_incompatible: Ollama CLI cloud model origin is unverified"
-                )
-            observed = remote_model[1].decode("utf-8", errors="replace")
-            if not _MODEL.fullmatch(observed):
-                raise ProviderError(
-                    "llm_route_incompatible: Ollama CLI cloud model identity is unverified"
-                )
-        elif remote_model is not None or remote_url is not None:
-            raise ProviderError(
-                "llm_route_incompatible: Ollama CLI local selection resolves to a cloud model"
-            )
-        else:
-            observed = self._model
 
         after_header = info.partition(b"  Capabilities")[2].lstrip(b" \r\n")
         section = after_header.replace(b"\r\n", b"\n").split(b"\n\n", 1)[0]
@@ -409,7 +442,7 @@ class OllamaCLIDecisionProvider(_OllamaCLI):
             )
         super().__init__(settings.model or "")
         self.model = self._model
-        if _cloud_model(self.model) and not settings.allow_remote:
+        if is_ollama_cloud_tag(self.model) and not settings.allow_remote:
             raise ReviewInputError(
                 "Ollama CLI cloud Decision requires explicit remote permission"
             )

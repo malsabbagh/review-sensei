@@ -366,6 +366,13 @@ class ConfigurationResolutionTests(unittest.TestCase):
         self.assertEqual(resolved.inference_location, "remote")
         self.assertIsNone(resolved.limits.wire_output_tokens)
         self.assertIsNone(resolved.capability_profile)
+        local = resolve_inference(
+            default_configuration(),
+            cli_provider="ollama-cli",
+            cli_model="example-review-cloud",
+            environ={},
+        )
+        self.assertEqual(local.inference_location, "local")
         with self.assertRaisesRegex(
             ConfigurationError, "cannot enforce max_output_tokens"
         ):
