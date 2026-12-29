@@ -11,6 +11,7 @@ Process: `docs/process/adr-process.md`
 
 | ADR | Status | Decision | Related issue | Notes |
 | --- | --- | --- | --- | --- |
+| [0175](0175-standalone-native-cli-review.md) | Proposed | Bounded standalone native CLI review transport | [#930](https://github.com/malsabbagh/review-sensei/issues/930) | Preserve review validation, receipts and unsupported hosted boundaries |
 | [0172](0172-v6-provider-usage.md) | Proposed | Retain per-dispatch usage in the V6 PR ledger | [#927](https://github.com/malsabbagh/review-sensei/issues/927) | Exact-head reporting and optional offline prices. |
 | [0174](0174-configurable-ollama-cli-routing.md) | Proposed | Configurable Ollama CLI review and native decisions | [#931](https://github.com/malsabbagh/review-sensei/issues/931) | Independent review and Decision model selection. |
 | [0173](0173-pinned-deepseek-categorical-decision.md) | Superseded | Pinned standalone DeepSeek categorical Decision | #931 | Replaced by ADR 0174. |

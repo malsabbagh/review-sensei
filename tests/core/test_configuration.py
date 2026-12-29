@@ -335,6 +335,9 @@ class ConfigurationResolutionTests(unittest.TestCase):
                 "openai",
                 "openai-compatible",
                 "gemini",
+                "codex",
+                "gemini-cli",
+                "muse-cli",
             ),
         )
         for name in documented_backend_names():

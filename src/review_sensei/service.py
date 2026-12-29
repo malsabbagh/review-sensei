@@ -66,6 +66,7 @@ from .planning import (
 from .providers.base import ReviewProvider
 from .request_packing import (
     RequestHeld,
+    bind_primary_model,
     dispatch_primary,
     has_primary_wire_encoder,
     probe_primary_wire,
@@ -1994,7 +1995,10 @@ class ReviewService:
             stage_provider = self._provider_for_stage(stage, default=active_provider)
             stage_completed = False
             operational = provider_stage_limits(stage_provider)
-            correction_limit = tracker.budget.primary_output_retry_limit
+            allow_retry = getattr(stage_provider, "allow_automatic_retry", True)
+            correction_limit = (
+                tracker.budget.primary_output_retry_limit if allow_retry else 0
+            )
             if operational.max_retries is not None:
                 correction_limit = min(correction_limit, operational.max_retries)
             for attempt in range(correction_limit + 1):
@@ -2033,6 +2037,9 @@ class ReviewService:
                             request=request,
                             max_prompt_bytes=prompt_limit,
                             max_response_bytes=available_output,
+                        )
+                        provider_request = bind_primary_model(
+                            stage_provider, provider_request
                         )
                     except ReviewInputError as exc:
                         size = utf8_size(current_prompt, label="review prompt")
@@ -2150,7 +2157,7 @@ class ReviewService:
                                 repository=request.repository,
                                 pull_request_number=request.pull_request_number,
                             )
-                        if exc.transient:
+                        if exc.transient and allow_retry:
                             retry_diagnostic = tracker.admit_stage(
                                 operational, retry=True
                             ) or tracker.admit_transport_retry(exc.retry_after_seconds)
@@ -2680,6 +2687,7 @@ class ReviewService:
                 rendered = self._provider_request(
                     prompt, request=selected, max_prompt_bytes=window
                 )
+                rendered = bind_primary_model(provider, rendered)
                 fits, encoded = probe_primary_wire(provider, rendered, window=window)
                 return len(encoded.body) if fits and encoded is not None else window + 1
 

@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from review_sensei.cli import _parser, main
 from review_sensei.configuration import documented_backend_names
+from review_sensei.providers.native_cli import NATIVE_CLI_BACKENDS
 
 
 class CanonicalDiagnosticsTests(unittest.TestCase):
@@ -53,7 +54,11 @@ class CanonicalDiagnosticsTests(unittest.TestCase):
                 self.assertFalse(effective["credential_present"])
 
     def test_backend_precedence_matches_review_for_all_public_backends(self):
-        backends = documented_backend_names()
+        backends = [
+            name
+            for name in documented_backend_names()
+            if name not in NATIVE_CLI_BACKENDS
+        ]
         models = {
             "local-ollama": "qwen3.5:4b",
             "cloud-ollama": "deepseek-v4.1-flash:cloud",

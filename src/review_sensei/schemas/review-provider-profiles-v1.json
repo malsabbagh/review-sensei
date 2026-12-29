@@ -1,7 +1,7 @@
 {
   "schema": "reviewsensei.provider-profiles/1",
   "generation_policy": {
-    "optional_output_field": ["openai", "openai-compatible", "gemini", "openrouter", "local-ollama", "cloud-ollama", "ollama-cli"],
+    "optional_output_field": ["openai", "openai-compatible", "gemini", "openrouter", "local-ollama", "cloud-ollama", "ollama-cli", "codex", "gemini-cli", "muse-cli"],
     "bounded_by_default": ["openai", "openai-compatible", "gemini", "openrouter"],
     "default_output_tokens": 32768,
     "assessment_planning_tokens": 2304,

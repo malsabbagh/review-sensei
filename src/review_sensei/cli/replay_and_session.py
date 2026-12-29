@@ -377,6 +377,12 @@ def _transaction_provider_identity(
             else None
         ),
     }
+    if settings.native_cli_binding is not None:
+        # The frozen context shape already has one opaque destination identity.
+        # Bind the executable, operator home and effort without retaining paths.
+        provider_identity["base_url"] = settings.native_cli_binding.route_identity(
+            provider_name, settings.reasoning_effort
+        )
     return provider_identity, model
 
 

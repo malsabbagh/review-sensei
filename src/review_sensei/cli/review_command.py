@@ -1392,6 +1392,39 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                         if prior_committed_transaction is None:
                             prior_committed_transaction = prior.transaction
                         history = prior.convergence_history
+                        is_completed_local_checkpoint = (
+                            bool(getattr(args, "local_session", False))
+                            and prior.transaction is not None
+                            and prior.transaction.phase == "publication_pending"
+                            and prior.transaction.result_sha256 is not None
+                            and prior.last_committed_reservation_id
+                            == prior.transaction.reservation_id
+                        )
+                        if (
+                            provider_settings.native_cli_binding is not None
+                            and prior.transaction is not None
+                            and prior.transaction.head_sha == head_sha
+                            and (
+                                (
+                                    prior.transaction.phase
+                                    not in {
+                                        "publication_succeeded",
+                                        "publication_suppressed",
+                                    }
+                                    and not is_completed_local_checkpoint
+                                )
+                                or (
+                                    prior.failed_attempts > 0
+                                    and prior.failed_attempts_head_sha == head_sha
+                                )
+                            )
+                        ):
+                            raise ReviewInputError(
+                                "unfinished native CLI review transactions cannot be "
+                                "resumed because external operator account and "
+                                "administrator policy state cannot be independently "
+                                "verified"
+                            )
                         # Preserve idempotency for an unchanged legacy attempt
                         # whose current context is proved by its full baseline.
                         if prior.transaction is not None and isinstance(history, dict):
@@ -1730,6 +1763,13 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                     candidate_partial is not None
                     and getattr(candidate_partial, "review_status", None) == "partial"
                 ):
+                    if provider_settings.native_cli_binding is not None:
+                        raise ReviewInputError(
+                            "unfinished native CLI review transactions cannot be "
+                            "resumed because external operator account and "
+                            "administrator policy state cannot be independently "
+                            "verified"
+                        )
                     candidate_tx = getattr(candidate_partial, "transaction", None)
                     if candidate_tx is not None and (
                         not candidate_tx.logical_identity_matches(

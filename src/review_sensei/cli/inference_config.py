@@ -49,6 +49,7 @@ from ..provider_config import (
     validate_profile_provider_match,
 )
 from ..providers import ProviderSettings
+from ..providers.native_cli import NATIVE_CLI_BACKENDS, NativeCLIBinding
 from ..providers.openai_compatible import (
     DEFAULT_OPENAI_BASE_URL as DEFAULT_OPENAI_BASE_URL,
 )
@@ -413,6 +414,11 @@ def _provider_settings_from_args(
         timeout_seconds=args.timeout_seconds,
         allow_custom_endpoint=bool(getattr(args, "allow_custom_endpoint", False)),
         openrouter_policy=openrouter_policy,
+        native_cli_binding=(
+            NativeCLIBinding.from_environment(provider_name, os.environ)
+            if provider_name in NATIVE_CLI_BACKENDS
+            else None
+        ),
     )
 
 
@@ -432,6 +438,7 @@ def _canonical_backend_adapters() -> Mapping[str, str]:
         "openai": "openai",
         "openai-compatible": "openai-compatible",
         "fixture": "fixture",
+        **{name: name for name in NATIVE_CLI_BACKENDS},
     }
     missing = sorted(set(BACKEND_DEFAULTS) - set(adapters))
     if missing:
@@ -684,7 +691,21 @@ def resolve_review_inference(
                 "evaluation does not support the native Ollama CLI transport",
             )
     use_key = resolved.credential_required or cli_api_key_env is not None
-    bind_reasoning(resolved.reasoning_effort, args.base_url)
+    if resolved.backend in NATIVE_CLI_BACKENDS:
+        if (
+            not include_shared_routing
+            or stage not in {"primary"}
+            or cli_base_url is not None
+            or cli_api_key_env is not None
+            or args.allow_custom_endpoint
+        ):
+            raise LLMRouteError(
+                "llm_route_incompatible",
+                "native CLI supports standalone primary and verification only, without HTTP overrides",
+            )
+        args._sensei_reasoning_effort = resolved.reasoning_effort
+    else:
+        bind_reasoning(resolved.reasoning_effort, args.base_url)
     validate_evaluation_endpoint(args.base_url)
     configuration.validate_role_credentials(
         args.base_url, args.api_key_env if use_key else None
@@ -881,6 +902,7 @@ def _plan_primary_stage_routes(
             )
         if (
             selected.reasoning_effort is not None
+            and selected.backend not in NATIVE_CLI_BACKENDS
             and selected.backend != "ollama-cli"
             and endpoint is not None
             and not supports_first_party_chat_endpoint(endpoint)

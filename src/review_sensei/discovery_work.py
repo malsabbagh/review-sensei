@@ -62,7 +62,11 @@ from .planning import (
     plan_work,
 )
 from .providers.base import ReviewProvider
-from .request_packing import has_primary_wire_encoder, probe_primary_wire
+from .request_packing import (
+    bind_primary_model,
+    has_primary_wire_encoder,
+    probe_primary_wire,
+)
 from .review_decision_contract import strict_json
 from .review_decision_evidence import PinnedEvidenceExcerpt, original_head_range
 from .scope import (
@@ -225,13 +229,16 @@ def _render_stage_request(
     )
 
     def prepare(prompt: str) -> ProviderRequest:
-        return ProviderRequest(
-            prompt=prompt,
-            model=request.model,
-            limits=request.limits,
-            max_prompt_bytes=budgets.batch_prompt_bytes,
-            max_response_bytes=budgets.batch_output_bytes,
-            max_output_tokens=budgets.max_output_tokens,
+        return bind_primary_model(
+            provider,
+            ProviderRequest(
+                prompt=prompt,
+                model=request.model,
+                limits=request.limits,
+                max_prompt_bytes=budgets.batch_prompt_bytes,
+                max_response_bytes=budgets.batch_output_bytes,
+                max_output_tokens=budgets.max_output_tokens,
+            ),
         )
 
     wire_bytes: int | None = None
