@@ -959,7 +959,11 @@ def test_native_execute_bounded_reap_does_not_block_on_stuck_wait(
     fake = _StuckProcess()
     monkeypatch.setattr(native_cli.subprocess, "Popen", lambda *a, **kw: fake)
     monkeypatch.setattr(
-        native_cli, "_group_snapshot", lambda _pid: (False, False)
+        native_cli,
+        "_wait_leader_unreaped",
+        lambda _proc, _deadline: (_ for _ in ()).throw(
+            subprocess.TimeoutExpired("fake", 0)
+        ),
     )
     monkeypatch.setattr(
         native_cli.os, "killpg", lambda pid, sig: signals.append((pid, sig))

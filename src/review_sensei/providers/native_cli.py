@@ -184,48 +184,28 @@ class NativeCLIBinding:
         if not self.home.is_dir():
             digest.update(b"missing-home")
         else:
-            files_hashed = 0
-            bytes_hashed = 0
-            max_files = 128
-            max_bytes = 16 * 1024 * 1024
-            try:
-                entries = sorted(
-                    path
-                    for path in self.home.rglob("*")
-                    if path.is_file() or path.is_symlink()
-                )
-            except OSError:
-                digest.update(b"unreadable-home")
-                entries = []
-            for path in entries:
-                if files_hashed >= max_files:
-                    digest.update(b"file-limit")
-                    break
-                rel = os.fsencode(path.relative_to(self.home))
-                digest.update(b"F")
-                digest.update(len(rel).to_bytes(4, "big"))
-                digest.update(rel)
-                if path.is_symlink():
-                    try:
-                        target = os.fsencode(os.readlink(path))
-                    except OSError:
-                        target = b"<unreadable>"
-                    digest.update(b"L")
-                    digest.update(len(target).to_bytes(4, "big"))
-                    digest.update(target)
-                    files_hashed += 1
-                    continue
+            # Fixed O(1) descriptor list — avoids recursive crawl or stalling on large profiles.
+            for rel in (
+                ".codex/auth.json",
+                ".codex/config.toml",
+                ".gemini/settings.json",
+                "auth.json",
+                "config.toml",
+            ):
+                candidate = self.home / rel
+                digest.update(f"|{rel}=".encode("ascii"))
                 try:
-                    st = path.stat()
-                    digest.update(f":{st.st_size}:{st.st_mtime_ns}:".encode("ascii"))
-                    if bytes_hashed + st.st_size <= max_bytes and st.st_size <= 1024 * 1024:
-                        with path.open("rb") as handle:
-                            data = handle.read(1024 * 1024 + 1)
-                        digest.update(sha256(data).digest())
-                        bytes_hashed += len(data)
+                    resolved = candidate.resolve(strict=True)
+                    if resolved.is_file() and resolved.stat().st_size <= 65_536:
+                        digest.update(sha256(resolved.read_bytes()).digest())
+                    elif resolved.is_file():
+                        digest.update(b"oversized-file")
+                    else:
+                        digest.update(b"not-a-file")
+                except FileNotFoundError:
+                    digest.update(b"absent")
                 except OSError:
                     digest.update(b"unreadable-file")
-                files_hashed += 1
         for key in (
             "GEMINI_CLI_SYSTEM_SETTINGS_PATH",
             "GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
@@ -235,11 +215,8 @@ class NativeCLIBinding:
             if configured:
                 digest.update(sha256(os.fsencode(configured)).digest())
                 try:
-                    policy_path = Path(configured)
-                    if (
-                        policy_path.is_file()
-                        and policy_path.stat().st_size <= 1024 * 1024
-                    ):
+                    policy_path = Path(configured).resolve(strict=True)
+                    if policy_path.is_file() and policy_path.stat().st_size <= 65_536:
                         digest.update(sha256(policy_path.read_bytes()).digest())
                 except OSError:
                     digest.update(b"unreadable-policy")
@@ -346,36 +323,51 @@ class NativeCLIBinding:
         raise ProviderError("native CLI executable is unavailable")
 
 
-def _has_live_group_children(leader_pid: int) -> bool:
+def _has_live_group_children(leader_pid: int, deadline: float) -> bool:
     """Check whether another process shares leader_pid's PGID while unreaped."""
+    if deadline <= monotonic():
+        raise subprocess.TimeoutExpired("group-check", 0)
     proc_root = Path("/proc")
     if proc_root.is_dir():
         for entry in proc_root.iterdir():
+            if deadline <= monotonic():
+                raise subprocess.TimeoutExpired("group-check", 0)
             if not entry.name.isdigit():
                 continue
             pid = int(entry.name)
             if pid == leader_pid:
                 continue
             try:
-                stat_text = (entry / "stat").read_text(encoding="ascii", errors="ignore")
+                stat_text = (entry / "stat").read_text(
+                    encoding="ascii", errors="ignore"
+                )
                 after_comm = stat_text.rsplit(")", 1)[1].split()
                 if len(after_comm) > 2 and int(after_comm[2]) == leader_pid:
                     return True
             except (OSError, ValueError, IndexError):
                 continue
+        if deadline <= monotonic():
+            raise subprocess.TimeoutExpired("group-check", 0)
         return False
     ps_bin = "/bin/ps" if os.path.exists("/bin/ps") else "ps"
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired(ps_bin, 0)
     try:
         result = subprocess.run(
             (ps_bin, "-o", "pid=", "-g", str(leader_pid)),
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
-            timeout=2,
+            timeout=max(0.05, min(2.0, remaining)),
             check=False,
         )
+    except subprocess.TimeoutExpired:
+        raise
     except (OSError, subprocess.SubprocessError):
         return True
+    if deadline <= monotonic():
+        raise subprocess.TimeoutExpired(ps_bin, 0)
     for token in result.stdout.split():
         try:
             if int(token) != leader_pid:
@@ -385,8 +377,11 @@ def _has_live_group_children(leader_pid: int) -> bool:
     return False
 
 
-def _group_snapshot(leader_pid: int) -> tuple[bool, bool]:
+def _group_snapshot(leader_pid: int, deadline: float) -> tuple[bool, bool]:
     """Return (leader_exited, has_other_live_members) without reaping leader_pid."""
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired("ps", 0)
     ps_bin = "/bin/ps" if os.path.exists("/bin/ps") else "ps"
     try:
         result = subprocess.run(
@@ -394,9 +389,11 @@ def _group_snapshot(leader_pid: int) -> tuple[bool, bool]:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
-            timeout=2,
+            timeout=max(0.05, min(2.0, remaining)),
             check=False,
         )
+    except subprocess.TimeoutExpired:
+        raise
     except (OSError, subprocess.SubprocessError):
         return (False, True)
     leader_exited = False
@@ -440,12 +437,12 @@ def _wait_leader_unreaped(
                     if info.si_code == os.CLD_EXITED
                     else (-info.si_status if info.si_status > 0 else -1)
                 )
-                return (code, _has_live_group_children(process.pid))
+                return (code, _has_live_group_children(process.pid, deadline))
             sleep(min(0.01, max(0.0, deadline - monotonic())))
     while True:
         if deadline <= monotonic():
             raise subprocess.TimeoutExpired(process.args, 0)
-        leader_exited, other_live = _group_snapshot(process.pid)
+        leader_exited, other_live = _group_snapshot(process.pid, deadline)
         if leader_exited:
             return (None, other_live)
         sleep(min(0.02, max(0.0, deadline - monotonic())))
@@ -561,6 +558,8 @@ def _execute(
                 raise ProviderError(
                     "native CLI did not complete the admitted invocation"
                 )
+            if deadline <= monotonic():
+                raise ProviderError("native CLI time allowance was exhausted")
             return bytes(buffer)
     except subprocess.TimeoutExpired as exc:
         raise ProviderError("native CLI time allowance was exhausted") from exc
