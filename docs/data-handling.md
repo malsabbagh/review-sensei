@@ -178,6 +178,11 @@ and emergency revocation.
   not attached to requests unless `--api-key-env` names it.
 - `https://ollama.com/api` is explicit cloud opt-in and sends source data to
   Ollama Cloud.
+- `ollama-cli` sends the sanitized review prompt or Decision state to the
+  selected local executable through stdin. The executable uses a loopback
+  daemon. A Cloud-tagged model forwards data to Ollama Cloud using the daemon's
+  existing sign-in. ReviewSensei does not attach an HTTP credential to the
+  CLI invocation.
 - Any other private service URL sends source data to that configured service
   instead.
 

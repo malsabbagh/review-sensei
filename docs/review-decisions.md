@@ -190,6 +190,7 @@ makes better verdicts.
 
 | `decision.provider` | Operation | Model example | Wire contract |
 | --- | --- | --- | --- |
+| `ollama-cli` | `ollama run` with `--ask`, `--choice` and `--format json` | `clef:cloud` (unqualified on the observed wire) | Standalone on POSIX. A native verdict must report the registered model. Use the separate `cloud-ollama` API route for an independently configured Clef Decision. |
 | `cloud-ollama` | `POST https://ollama.com/v1/systemone` | `clef` | Structured `state` and keyed `questions`; returns keyed choice answers. No upstream router. |
 | `openrouter` | `POST https://openrouter.ai/api/v1/systemone` | `typesafe/jev-1.13` | System One plus explicit upstream and privacy policy. |
 | `openai` | `POST https://api.openai.com/v1/decisions` | `gpt-6-luna` | User `input_json` plus a list of named choice questions; answers and probabilities are lists. No chat, Responses API, or generated-JSON fallback. |
@@ -513,49 +514,73 @@ qualified delegation. Neither mode authorizes writing by itself. Setting
 `enabled: false` stops new work and leaves historical evidence intact.
 See [ADR 0156](adr/0156-code-role-routing.md).
 
-### Pinned DeepSeek categorical Decision (standalone candidate)
+### Standalone Ollama CLI review and Decision
 
-The explicitly selected `deep-verification` profile also admits
-[`deepseek-v4.1-flash:1214` on Ollama Cloud](https://ollama.com/library/deepseek-v4.1-flash:1214-cloud).
-When that exact revision is selected, the full standalone recipe requires a
-separately enabled categorical Decision on the same revision. The existing
-profile's `:cloud` route is unchanged. Selecting the exact model without this
-profile remains an ordinary primary review, not full DeepSeek-only qualification.
+Select the review and Decision transports independently. This example shows the
+inputs used to inspect the DeepSeek and Clef Cloud routes. The Clef CLI route
+holds its Decision when the daemon registers a revision and the reply names
+only the base alias.
 
 ```yaml
 schema: 1
 inference:
-  backend: cloud-ollama
-  model: deepseek-v4.1-flash:1214
+  backend: ollama-cli
+  model: deepseek-v4.1-flash:1214-cloud
 decision:
   enabled: true
-  provider: cloud-ollama-deepseek-choice
-  model: deepseek-v4.1-flash:1214
-  base_url: https://ollama.com/api
-  api_key_env: OLLAMA_API_KEY
+  provider: ollama-cli
+  model: clef:cloud
   allow_remote: true
 ```
 
 ```sh
-review-sensei plan --provider cloud-ollama --profile deep-verification \
-  --model deepseek-v4.1-flash:1214 --diff input.patch --json
-review-sensei config show --explain --provider cloud-ollama --profile deep-verification \
-  --model deepseek-v4.1-flash:1214
+review-sensei config show --config review.yml --explain
+review-sensei plan --config review.yml --diff input.patch --json
+review-sensei --config review.yml --diff input.patch --format json
 ```
 
-These commands send no requests. An authorized manual run on a synthetic diff
-uses the same arguments with the review entry point and
-`--allow-unqualified-profile`. A repository should not use this route merely
-because it appears in a local candidate. Hosted V6 and Decision shadow do not
-admit it. An explicit `--reasoning high` is unsupported on this exact route;
-the profile's name does not imply a reasoning setting.
+The first two commands resolve the requested routes without inference. The
+review command preflights the executable, daemon and model before dispatch.
+The daemon owns Cloud sign-in. Use an explicit Cloud model tag for remote
+inference. Local Decision uses the same CLI provider with a locally provisioned
+Decision model and the default `allow_remote: false`. CLI configuration has no
+HTTP endpoint or API-key fields.
 
-The adapter calls Ollama Cloud `/api/generate`, not the native `/v1/systemone`
-protocol. Its single bounded text reply must name every question exactly once
-and select an allowed choice. The host binds the result to the request digest
-and exact model reported by the provider; it requires a complete response and
-bounded token counters. Probabilities and confidence are absent, not inferred.
-A malformed, truncated or wrong-model reply leaves candidates unprocessed;
-model answers never establish proof. The existing independent verification,
-approval, Decision budget and recovery requirements still apply. There is no
-fallback, automatic model download, or credential sharing with another origin.
+Generative Ollama CLI output omits the daemon's stop reason. The review
+service keeps an otherwise complete result partial whenever its discovery or
+verification uses that output. The standalone JSON result and the structured
+`--outcome` record `provider_completion: unqualified`.
+Findings and native Decision receipts remain available. The review exits with
+code 2, or code 1 with operational exit semantics. Local analysis checkpoints
+retain the findings, Decision receipt and completion limitation together.
+A restart can report the retained result with zero inference calls. Routes and
+publication artifacts requiring authoritative completion metadata reject the
+native CLI before dispatch.
+
+The CLI asks native questions about the supplied state, with one ordered
+`--ask` and its `--choice` flags per question. ReviewSensei checks the typed
+answer inventory, probabilities, confidence, reported token usage, and the
+model identifier registered in the daemon. The reply must report that exact
+identifier. For an untagged local selection, the CLI uses the `:latest` tag.
+The receipt keeps the configured alias as the requested model and records the
+daemon's registered identifier as the observed model.
+Ollama's documented `clef:cloud` response reports `clef`. When the daemon
+registers `clef:27b`, that alias reply leaves the Decision incomplete with
+`invalid_response`. Attempt telemetry can record the observed alias and
+validated usage from a held reply. The Decision receipt requires a successfully
+matched wire identifier. Proof of an immutable serving revision requires
+separate provider evidence. Ollama documents a native alias smoke on synthetic
+state at 0.40.6 or newer:
+
+```sh
+ollama run clef:cloud --ask 'Does the evidence support the finding?' \
+  --choice supported --choice unsupported --format json < synthetic-state.json
+```
+
+To use the direct System One API, explicitly configure the `cloud-ollama`
+Decision block above with its own model and credential reference. The primary
+review configuration can use `ollama-cli`. Native CLI Decision is a standalone
+route. Hosted and shadow qualification are separate.
+
+[Ollama CLI reference](https://docs.ollama.com/cli) ·
+[Clef Cloud model card](https://ollama.com/library/clef:cloud)

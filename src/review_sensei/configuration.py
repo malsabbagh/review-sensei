@@ -37,6 +37,7 @@ from .llm_routing import (
     resolve_route,
     review_environment_layers,
 )
+from .ollama_model import is_ollama_cloud_tag
 from .outcomes import (
     DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS,
     RESOURCE_BUDGET_TIMEOUT_MS_CEILING,
@@ -384,6 +385,14 @@ BACKEND_DEFAULTS: Mapping[str, BackendDefaults] = {
         credential_env="OLLAMA_API_KEY",
         credential_required=True,
         runner_kind="hosted",
+        timeout_seconds=900.0,
+    ),
+    "ollama-cli": BackendDefaults(
+        backend="ollama-cli",
+        base_url="",
+        credential_env=None,
+        credential_required=False,
+        runner_kind="local",
         timeout_seconds=900.0,
     ),
     "openrouter": BackendDefaults(
@@ -2505,6 +2514,8 @@ def resolve_inference(
             effective_reasoning = native_cli_effort(
                 backend, model, reasoning, option_values
             )
+        elif backend == "ollama-cli":
+            effective_reasoning = _ollama_cli_thinking(reasoning, option_values)
         else:
             effective_reasoning = openai_chat_reasoning_effort(
                 model=model,
@@ -2578,9 +2589,18 @@ def resolve_inference(
             field=f"llm.{stage}",
             diagnostic="llm_route_incompatible",
         )
+    if backend == "ollama-cli" and operational_limits.wire_output_tokens is not None:
+        raise ConfigurationError(
+            "llm_route_incompatible: Ollama CLI cannot enforce max_output_tokens. "
+            "Select provider_default or an API backend.",
+            field=f"llm.{stage}",
+            diagnostic="llm_route_incompatible",
+        )
     timeout_seconds = operational_limits.timeout_seconds
-    inference_location = (
-        "local" if backend == "fixture" or _is_loopback_url(base_url) else "remote"
+    local_inference = (
+        backend == "fixture"
+        or _is_loopback_url(base_url)
+        or (backend == "ollama-cli" and not is_ollama_cloud_tag(model))
     )
     credential_present = bool(
         not defer_credentials
@@ -2597,7 +2617,7 @@ def resolve_inference(
         credential_required=defaults.credential_required,
         credential_present=credential_present,
         runner_kind=defaults.runner_kind,
-        inference_location=inference_location,
+        inference_location="local" if local_inference else "remote",
         upstream_provider=upstream_provider,
         timeout_seconds=timeout_seconds,
         provenance=provenance,
@@ -2607,15 +2627,33 @@ def resolve_inference(
         discarded_option_sources=tuple(discarded),
         capability_profile=(
             CHAT_PROFILE
-            if effective_reasoning is not None and backend in OPENAI_CHAT_BACKENDS
+            if backend in OPENAI_CHAT_BACKENDS and effective_reasoning is not None
             else None
         ),
         capability_catalog_digest=(
             capability_catalog_sha256()
-            if effective_reasoning is not None and backend in OPENAI_CHAT_BACKENDS
+            if backend in OPENAI_CHAT_BACKENDS and effective_reasoning is not None
             else None
         ),
     )
+
+
+def _ollama_cli_thinking(
+    reasoning: str | None, provider_options: Mapping[str, object]
+) -> str | None:
+    if reasoning is not None or set(provider_options) - {"think"}:
+        raise LLMRouteError(
+            "llm_route_incompatible",
+            "Ollama CLI accepts only provider_options.ollama-cli.think",
+        )
+    if not provider_options:
+        return None
+    value = provider_options["think"]
+    if type(value) is bool:
+        return str(value).lower()
+    if isinstance(value, str) and value in {"true", "false", "low", "medium", "high"}:
+        return value
+    raise LLMRouteError("llm_route_incompatible", "invalid Ollama CLI think value")
 
 
 def _first_non_empty(
@@ -2718,6 +2756,7 @@ _MODEL_REQUIREMENTS: Mapping[str, str] = {
         "not use the ':cloud' suffix"
     ),
     "cloud-ollama": ("cloud-ollama models are Ollama slugs without a vendor prefix"),
+    "ollama-cli": "ollama-cli requires an explicit Ollama model slug",
     "openrouter": (
         "openrouter models use a 'vendor/model' slug and must not use the "
         "':cloud' suffix"
@@ -2774,7 +2813,7 @@ def _validate_model(
                 "an Ollama model slug cannot be reinterpreted as an openrouter model",
             )
         return
-    if backend in {"local-ollama", "cloud-ollama"}:
+    if backend in {"local-ollama", "cloud-ollama", "ollama-cli"}:
         if "/" in model:
             raise _model_error(
                 configuration,
@@ -2848,6 +2887,14 @@ def _resolve_endpoint(
         raise ConfigurationError(
             "native CLI cannot inherit HTTP endpoint options",
             diagnostic="llm_route_incompatible",
+        )
+    if backend == "ollama-cli" and (
+        endpoint.base_url is not None or endpoint.allow_custom_endpoint
+    ):
+        raise _located(
+            configuration,
+            "advanced.endpoint.base_url",
+            "Ollama CLI uses the local daemon and does not take HTTP endpoint options",
         )
     if backend == "openai":
         try:
@@ -3506,8 +3553,13 @@ def render_route_options(
             if "provider_options" in resolved.provenance
             else "reasoning"
         )
+        label = (
+            "Ollama CLI think"
+            if resolved.backend == "ollama-cli"
+            else "OpenAI reasoning_effort"
+        )
         lines.append(
-            f"  OpenAI reasoning_effort: {resolved.reasoning_effort}"
+            f"  {label}: {resolved.reasoning_effort}"
             f"{_render_provenance(resolved, key, explain)}"
         )
     if resolved.capability_profile is not None:

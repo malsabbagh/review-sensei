@@ -196,6 +196,12 @@ def resolve_hosted_execution(
             "local-ollama, cloud-ollama, openrouter, openai, or openai-compatible",
             source=configuration.source,
         )
+    if resolved.backend == "ollama-cli":
+        raise ConfigurationError(
+            "Ollama CLI review is available only in standalone ReviewSensei",
+            source=configuration.source,
+            diagnostic="llm_route_incompatible",
+        )
     policy = _hosted_policy(configuration)
     decision = configuration.decision
     if decision.enabled:
@@ -248,14 +254,14 @@ def validate_hosted_decision_credential(
     credential_env: str | None,
 ) -> None:
     """Hosted review and remote decisions may reuse only the same origin's credential."""
+    if decision.enabled and decision.provider == "ollama-cli":
+        raise ConfigurationError(
+            "Ollama CLI Decision is available only in standalone ReviewSensei",
+            diagnostic="llm_route_incompatible",
+        )
     route = REMOTE_DECISION_ROUTES.get(decision.provider or "")
     if not decision.enabled or route is None:
         return
-    if not route.hosted_supported:
-        raise ConfigurationError(
-            "the selected Decision protocol is limited to standalone ReviewSensei",
-            diagnostic="llm_route_incompatible",
-        )
     try:
         origin = urlsplit(base_url)
         valid = (

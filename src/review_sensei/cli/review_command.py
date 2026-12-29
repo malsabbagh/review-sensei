@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import secrets
@@ -64,6 +65,7 @@ from ..providers.profiles import get_provider_profile
 from ..sanitization import sanitization_scope
 from ..service import ReviewRun, same_admitted_primary
 from ..session import (
+    LocalSessionLedger,
     SessionRecord,
     has_unconsumed_successor_grant,
 )
@@ -167,6 +169,65 @@ def _project_cli_local_workspace(
         adopted_from=adopted_from,
         provider_calls=provider_calls,
     )
+
+
+def _write_review_result(args: argparse.Namespace, result: ReviewResult) -> None:
+    rendered = render_review(result, output_format=args.format)
+    if args.output:
+        args.output.write_text(rendered, encoding="utf-8")
+    else:
+        sys.stdout.write(rendered)
+
+
+def _unqualified_ollama_outcome(outcome: RunOutcome) -> RunOutcome:
+    return replace(
+        outcome,
+        status="action_required",
+        diagnostic=outcome.diagnostic or "qualification_unverified",
+        provider_completion="unqualified",
+    )
+
+
+def _replay_unqualified_checkpoint(
+    args: argparse.Namespace,
+    ledger: object,
+    record: SessionRecord | None,
+    outcome: RunOutcome,
+    *,
+    provider_name: str,
+    model: str | None,
+    policy_digest: str,
+) -> RunOutcome:
+    if not args.local_session or not isinstance(ledger, LocalSessionLedger):
+        return outcome
+    transaction = record.transaction if record is not None else None
+    if (
+        record is None
+        or transaction is None
+        or transaction.result_sha256 is None
+        or record.last_committed_reservation_id != transaction.reservation_id
+        or transaction.base_sha != outcome.base_sha
+        or transaction.head_sha != outcome.head_sha
+        or transaction.policy_digest != policy_digest
+    ):
+        return outcome
+    retained = ledger.load_retained_checkpoint_result(
+        record.identity(), transaction=transaction, head_sha=outcome.head_sha
+    )
+    if (
+        retained is None
+        or retained.provider != provider_name
+        or retained.model != model
+        or retained.provider_completion != "unqualified"
+        or retained.transaction is None
+        or not retained.transaction.logical_identity_matches(transaction)
+        or retained.content_digest() != transaction.result_sha256
+    ):
+        return outcome
+    _write_review_result(args, replace(retained, transaction=None))
+    if outcome.diagnostic == "already_published":
+        outcome = replace(outcome, diagnostic=None)
+    return _unqualified_ollama_outcome(outcome)
 
 
 def main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) -> int:
@@ -382,6 +443,15 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
             ),
             configuration=work_configuration,
         )
+        if provider_settings.name == "ollama-cli" and (
+            args.recovery_artifact is not None
+            or args.configuration_context_output is not None
+            or args.admission_context_output is not None
+            or (args.transaction and not local_session)
+        ):
+            raise ReviewInputError(
+                "Ollama CLI cannot produce publication artifacts without a stop reason"
+            )
         if args.stages_dir and args.stage_overlays_dir:
             raise ReviewInputError(
                 "--stages-dir and --stage-overlays-dir cannot both be specified"
@@ -805,6 +875,15 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                         head_sha=resolved_head_sha,
                         diagnostic=admission_diagnostic(preflight_decision),
                         provider_calls=0,
+                    )
+                    outcome = _replay_unqualified_checkpoint(
+                        args,
+                        ledger,
+                        preflight.record,
+                        outcome,
+                        provider_name=provider_settings.name,
+                        model=provider_settings.model,
+                        policy_digest=policy.digest(),
                     )
                     _facade().emit_host_outcome(outcome, output_path=args.outcome)
                     return _review_exit_status(args, outcome)
@@ -1438,6 +1517,15 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                         else admission_diagnostic(prepared_round.decision)
                     ),
                     provider_calls=0,
+                )
+                outcome = _replay_unqualified_checkpoint(
+                    args,
+                    ledger,
+                    prepared_round.record,
+                    outcome,
+                    provider_name=provider_settings.name,
+                    model=provider_settings.model,
+                    policy_digest=policy.digest(),
                 )
                 _facade().emit_host_outcome(outcome, output_path=args.outcome)
                 _project_cli_local_workspace(
@@ -2186,6 +2274,8 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
             raise ReviewInputError(
                 "admission context requires an admitted review transaction"
             )
+        if result.provider_completion == "unqualified":
+            result = replace(result, transaction=None)
         _facade().emit_host_outcome(outcome, output_path=args.outcome)
         _project_cli_local_workspace(
             workspace_root=workspace_root,
@@ -2203,11 +2293,7 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
             head_sha=outcome.head_sha,
             provider_calls=outcome.provider_calls,
         )
-        rendered = render_review(result, output_format=args.format)
-        if args.output:
-            args.output.write_text(rendered, encoding="utf-8")
-        else:
-            sys.stdout.write(rendered)
+        _write_review_result(args, result)
         if args.recovery_artifact:
             if not args.repository or args.pull_request is None:
                 raise ReviewInputError(

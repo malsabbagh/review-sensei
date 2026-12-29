@@ -3,7 +3,6 @@ from __future__ import annotations
 import io
 import json
 import unittest
-from dataclasses import replace
 
 from review_sensei.budgets import (
     MIN_PROMPT_BYTES,
@@ -415,11 +414,24 @@ class QualifiedEndpointGuardTests(unittest.TestCase):
         self.assertNotEqual(
             provider_work_identity(instance), provider_work_identity(legacy)
         )
+
+        class QualifiedAdapter:
+            name = "ollama"
+            model = MODEL
+            completion_contract = CONTRACT
+            allow_model_override = False
+
+            def __init__(self, endpoint):
+                self.endpoint = endpoint
+
+            def complete(self, request):
+                raise AssertionError("work identity must not invoke the provider")
+
         self.assertNotEqual(
-            capability().endpoint,
-            replace(
-                capability(), endpoint="https://other.example/api/generate"
-            ).endpoint,
+            provider_work_identity(QualifiedAdapter(ENDPOINT)),
+            provider_work_identity(
+                QualifiedAdapter("https://other.example/api/generate")
+            ),
         )
 
     def test_false_candidate_keeps_configured_target_and_does_not_adopt(self):

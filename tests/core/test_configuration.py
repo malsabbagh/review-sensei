@@ -330,6 +330,7 @@ class ConfigurationResolutionTests(unittest.TestCase):
             (
                 "local-ollama",
                 "cloud-ollama",
+                "ollama-cli",
                 "openrouter",
                 "openai",
                 "openai-compatible",
@@ -342,7 +343,7 @@ class ConfigurationResolutionTests(unittest.TestCase):
         for name in documented_backend_names():
             defaults = BACKEND_DEFAULTS[name]
             self.assertEqual(defaults.backend, name)
-            self.assertTrue(defaults.base_url)
+            self.assertEqual(bool(defaults.base_url), name != "ollama-cli")
             self.assertFalse(defaults.internal)
 
     def test_no_override_uses_the_configuration_file(self):
@@ -354,6 +355,37 @@ class ConfigurationResolutionTests(unittest.TestCase):
         self.assertEqual(resolved.runner_kind, "hosted")
         self.assertEqual(resolved.inference_location, "remote")
         self.assertEqual(resolved.source_of("backend").source, "configuration file")
+
+    def test_ollama_cli_resolves_native_thinking_and_provider_default_output(self):
+        resolved = resolve_inference(
+            default_configuration(),
+            cli_provider="ollama-cli",
+            cli_model="example-review:revision-cloud",
+            cli_provider_options={"ollama-cli": {"think": False}},
+            cli_limits={"max_output_tokens": "provider_default"},
+            environ={},
+        )
+        self.assertEqual(resolved.reasoning_effort, "false")
+        self.assertEqual(resolved.inference_location, "remote")
+        self.assertIsNone(resolved.limits.wire_output_tokens)
+        self.assertIsNone(resolved.capability_profile)
+        local = resolve_inference(
+            default_configuration(),
+            cli_provider="ollama-cli",
+            cli_model="example-review-cloud",
+            environ={},
+        )
+        self.assertEqual(local.inference_location, "local")
+        with self.assertRaisesRegex(
+            ConfigurationError, "cannot enforce max_output_tokens"
+        ):
+            resolve_inference(
+                default_configuration(),
+                cli_provider="ollama-cli",
+                cli_model="example-review:latest",
+                cli_limits={"max_output_tokens": 1000},
+                environ={},
+            )
 
     def test_live_route_without_configuration_is_refused(self):
         with self.assertRaises(ConfigurationError) as error:

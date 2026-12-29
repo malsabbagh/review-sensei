@@ -38,14 +38,12 @@ from .convergence import (
 from .diff import analyze_diff
 from .errors import ReviewInputError, ReviewSenseiError
 from .llm_routing import LLMRouteError, review_route_environment_names
-from .local_decision_route import (
-    require_pinned_deep_verification,
-    resolve_local_decision_model,
-)
+from .local_decision_route import resolve_local_decision_model
 from .provider_config import (
     LOCAL_LOOPBACK_HOSTS,
     is_allowlisted_openrouter_endpoint,
     provider_mode_default,
+    require_ollama_cli_route_options,
     resolve_effective_provider_configuration,
 )
 from .providers.gemini import require_gemini_endpoint
@@ -160,10 +158,6 @@ def _diagnostic_provider_configuration(
             environ=environment,
             defer_credentials=True,
         )
-        if selected_profile is not None:
-            require_pinned_deep_verification(
-                selected_profile.name, resolved_profile.model, decision
-            )
         configuration = resolve_effective_provider_configuration(
             profile=profile,
             provider=(
@@ -191,6 +185,12 @@ def _diagnostic_provider_configuration(
                 configuration["base_url"],
                 configuration["credential_env"],
                 configuration["credential_required"],
+            )
+        if resolved_profile.backend == "ollama-cli":
+            configuration["executable"] = "ollama"
+            configuration["reasoning_effort"] = resolved_profile.reasoning_effort
+            mode = (
+                "local" if resolved_profile.inference_location == "local" else "cloud"
             )
         configuration["decision"] = decision.to_dict()
         if configuration_file.autofix.enabled:
@@ -225,6 +225,19 @@ def _diagnostic_provider_configuration(
     if resolved.backend == "openai-compatible":
         validate_openai_compatible_endpoint(endpoint, allow_custom_endpoint=permission)
     credential_env = api_key_env if api_key_env is not None else resolved.credential_env
+    if resolved.backend == "ollama-cli":
+        require_ollama_cli_route_options(
+            base_url=endpoint,
+            api_key_env=credential_env,
+            allow_custom_endpoint=permission,
+        )
+    inference_location = resolved.inference_location
+    if resolved.backend != "ollama-cli":
+        inference_location = (
+            "local"
+            if resolved.backend == "fixture" or _is_loopback_url(endpoint)
+            else "remote"
+        )
     mode = "local" if resolved.inference_location == "local" else "cloud"
     provenance = {
         key: {"source": value.source, "detail": value.detail}
@@ -252,10 +265,14 @@ def _diagnostic_provider_configuration(
         "base_url": endpoint,
         "allow_custom_endpoint": permission,
         "execution_location": "local",
-        "inference_location": (
-            "local"
-            if resolved.backend == "fixture" or _is_loopback_url(endpoint)
-            else "remote"
+        "inference_location": inference_location,
+        **(
+            {
+                "executable": "ollama",
+                "reasoning_effort": resolved.reasoning_effort,
+            }
+            if resolved.backend == "ollama-cli"
+            else {}
         ),
         "credential_env": credential_env,
         "credential_required": resolved.credential_required,
@@ -487,6 +504,11 @@ def _provider_network_probe_checks(
     allow_data_egress: bool,
     opener: Callable[..., Any],
 ) -> tuple[DiagnosticCheck, DiagnosticCheck]:
+    if provider == "ollama-cli":
+        return (
+            DiagnosticCheck("endpoint", "unknown", "Ollama CLI daemon not probed"),
+            DiagnosticCheck("model", "unknown", "Ollama CLI model not probed"),
+        )
     remote = not _is_loopback_url(base_url)
     if remote and not allow_data_egress:
         return (

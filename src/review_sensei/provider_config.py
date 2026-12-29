@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 
 from .errors import ReviewInputError
 from .llm_capability_data import hosted_openrouter_qualification
+from .ollama_model import is_ollama_cloud_tag
 from .providers.gemini import (
     GEMINI_BASE_URL,
     require_gemini_endpoint,
@@ -340,6 +341,21 @@ def _openrouter_policy_summary(
     return dict(policy.identity_fields())
 
 
+def require_ollama_cli_route_options(
+    *,
+    base_url: str | None,
+    api_key_env: str | None,
+    allow_custom_endpoint: bool = False,
+) -> None:
+    """The native process uses the configured Ollama daemon and its account."""
+    if base_url or api_key_env is not None or allow_custom_endpoint:
+        raise ReviewInputError(
+            "Ollama CLI uses daemon authentication and does not accept "
+            "a review endpoint, credential variable, or custom endpoint permission",
+            diagnostic="llm_route_incompatible",
+        )
+
+
 def resolve_effective_provider_configuration(
     *,
     profile: str | None = None,
@@ -383,16 +399,14 @@ def resolve_effective_provider_configuration(
         validate_profile_provider_match(profile_name=profile, provider_name=provider)
         selected_profile = get_provider_profile(profile)
         provider_name = selected_profile.provider
-        if not selected_profile.accepts_review_model(resolved_model):
+        if resolved_model != selected_profile.model:
             raise ReviewInputError(
                 "llm_route_incompatible: selected model is not qualified for the profile",
                 diagnostic="llm_route_incompatible",
             )
         resolved_base_url = selected_profile.base_url
         credential_env = selected_profile.api_key_env
-        qualification_status: str = selected_profile.qualification_for_model(
-            resolved_model
-        )
+        qualification_status: str = selected_profile.qualification_status
         openrouter_policy = selected_profile.openrouter_policy
         timeout_seconds = selected_profile.timeout_seconds
     else:
@@ -430,6 +444,12 @@ def resolve_effective_provider_configuration(
             timeout_seconds = openrouter_timeout_default()
         elif provider_name == "fixture":
             resolved_base_url = (base_url or "").strip()
+            credential_env = None
+            openrouter_policy = None
+            timeout_seconds = None
+        elif provider_name == "ollama-cli":
+            require_ollama_cli_route_options(base_url=base_url, api_key_env=api_key_env)
+            resolved_base_url = ""
             credential_env = None
             openrouter_policy = None
             timeout_seconds = None
@@ -476,7 +496,11 @@ def resolve_effective_provider_configuration(
         "model": resolved_model,
         "base_url": resolved_base_url,
         "execution_location": "local",
-        "inference_location": _inference_location(resolved_base_url),
+        "inference_location": (
+            "remote" if is_ollama_cloud_tag(resolved_model) else "local"
+        )
+        if provider_name == "ollama-cli"
+        else _inference_location(resolved_base_url),
         "credential_env": credential_env,
         "credential_required": credential_required,
         "credential_present": credential_present,

@@ -9,12 +9,10 @@ from urllib.parse import urlsplit
 
 from .decision_provider import digest
 from .errors import ReviewInputError
+from .ollama_model import is_ollama_cloud_tag
 
 if TYPE_CHECKING:
     from .outcomes import ResourceBudget
-
-DEEPSEEK_CLOUD_PIN = "deepseek-v4.1-flash:1214"
-DEEPSEEK_CLOUD_CHOICE = "cloud-ollama-deepseek-choice"
 
 _DEFAULT_CALLS = 4
 _DEFAULT_TIMEOUT_MS = 30_000
@@ -27,15 +25,11 @@ class RemoteDecisionRoute:
     hostname: str
     prefix: str
     review_backend: str
-    hosted_supported: bool = True
 
 
 # These are direct vendor endpoints, not arbitrary "compatible" servers.
 REMOTE_DECISION_ROUTES = {
     "cloud-ollama": RemoteDecisionRoute("ollama.com", "/v1", "cloud-ollama"),
-    DEEPSEEK_CLOUD_CHOICE: RemoteDecisionRoute(
-        "ollama.com", "/api", "cloud-ollama", hosted_supported=False
-    ),
     "openai": RemoteDecisionRoute("api.openai.com", "/v1", "openai-compatible"),
     "openrouter": RemoteDecisionRoute("openrouter.ai", "/api/v1", "openrouter"),
 }
@@ -158,6 +152,22 @@ class DecisionConfiguration:
             raise ReviewInputError("decision requires an explicit provider and model")
         if self.base_url is not None and not isinstance(self.base_url, str):
             raise ReviewInputError("decision endpoint is invalid")
+        if self.provider == "ollama-cli":
+            if (
+                self.base_url is not None
+                or self.api_key_env is not None
+                or self.upstream_provider is not None
+                or self.verdict_mode == "shadow"
+            ):
+                raise ReviewInputError(
+                    "Ollama CLI Decision uses daemon authentication and does not "
+                    "accept an endpoint, credential variable, upstream, or shadow mode"
+                )
+            if is_ollama_cloud_tag(self.model) and not self.allow_remote:
+                raise ReviewInputError(
+                    "Ollama CLI Decision with a cloud model requires allow_remote: true"
+                )
+            return
         endpoint = self.endpoint
         try:
             parsed = urlsplit(endpoint)
@@ -204,13 +214,6 @@ class DecisionConfiguration:
             ):
                 raise ReviewInputError(
                     "remote decisions require an explicit credential variable"
-                )
-            if self.provider == DEEPSEEK_CLOUD_CHOICE and (
-                self.model != DEEPSEEK_CLOUD_PIN or self.verdict_mode == "shadow"
-            ):
-                raise ReviewInputError(
-                    "categorical DeepSeek Decision requires the exact Cloud model "
-                    "revision and a non-shadow role"
                 )
             if self.provider == "openrouter":
                 from .providers.openrouter import OpenRouterRoutingPolicy
@@ -261,6 +264,8 @@ class DecisionConfiguration:
             return self.base_url
         if self.provider == "ollama":
             return "http://127.0.0.1:11434/api"
+        if self.provider == "ollama-cli":
+            return ""
         # The default object is disabled. Keep its historical inert endpoint.
         route = REMOTE_DECISION_ROUTES.get(
             self.provider or "", REMOTE_DECISION_ROUTES["openrouter"]

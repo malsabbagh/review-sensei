@@ -1132,7 +1132,7 @@ def verify_primary(
                 ),
             )
 
-    return DEFAULT_REQUEST_GATEWAY.execute(
+    text = DEFAULT_REQUEST_GATEWAY.execute(
         channel_limits=channel_limits,
         provider=str(provider_name),
         model=model_name,
@@ -1147,3 +1147,5 @@ def verify_primary(
         validate_cached=_validate_cached_text,
         serialize_for_cache=_serialize_text,
     )
+    work.tracker.record_review_output(provider)
+    return text

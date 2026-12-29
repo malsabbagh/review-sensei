@@ -270,6 +270,10 @@ def _canonical_recovery_result(result: Mapping[str, object]) -> str:
     if not isinstance(result, Mapping):
         raise ReviewInputError("recovery artifact result must be an object")
     document = dict(result)
+    if document.get("provider_completion") == "unqualified":
+        raise ReviewInputError(
+            "recovery artifact requires qualified provider completion"
+        )
     _json_value_depth(document)
     try:
         canonical = json.dumps(
@@ -425,6 +429,7 @@ class RunOutcome:
     response_bytes: int = 0
     elapsed_ms: int = 0
     diagnostic: str | None = None
+    provider_completion: str | None = None
 
     def __post_init__(self) -> None:
         if self.status not in RUN_STATUSES:
@@ -464,6 +469,8 @@ class RunOutcome:
             not isinstance(self.diagnostic, str) or len(self.diagnostic) > 512
         ):
             raise ReviewInputError("run outcome diagnostic is too long")
+        if self.provider_completion not in (None, "unqualified"):
+            raise ReviewInputError("run outcome provider completion is unsupported")
         _validate_stage_summary(self.stage_summary)
 
     def to_dict(self) -> dict[str, object]:
@@ -483,6 +490,8 @@ class RunOutcome:
             "elapsed_ms": self.elapsed_ms,
             "diagnostic": self.diagnostic,
         }
+        if self.provider_completion is not None:
+            value["provider_completion"] = self.provider_completion
         validate_public_document(value, "run-outcome")
         return value
 
@@ -765,6 +774,12 @@ def emit_host_outcome(outcome: RunOutcome, *, output_path: Path | None = None) -
             + (f": {reason}" if reason is not None else ""),
             file=sys.stderr,
         )
+    if outcome.provider_completion == "unqualified":
+        print(
+            "review-sensei: Provider completion is unqualified. "
+            "The transport omitted its stop reason.",
+            file=sys.stderr,
+        )
     document = json.dumps(outcome.to_dict(), indent=2) + "\n"
     if output_path is not None:
         output_path.write_text(document, encoding="utf-8")
@@ -849,10 +864,16 @@ class ResourceBudgetTracker:
     discovery_subdivision_remaining: int | None = field(default=None, init=False)
     # Unresolved response allowances share the same lifetime as observed bytes.
     response_bytes_reserved: int = field(default=0, init=False)
+    unqualified_review_outputs: int = field(default=0, init=False)
     # Hosts opt in only after binding this mode into the original operation.
     # Actual Decision API transport is counted but is not an LLM-cap debit.
     count_decision_api_against_call_limit: bool = field(default=True, init=False)
     decision_api_calls: int = field(default=0, init=False)
+
+    def record_review_output(self, provider: object) -> None:
+        if getattr(provider, "provider_completion", None) == "unqualified":
+            with self.dispatch_lock:
+                self.unqualified_review_outputs += 1
 
     @property
     def metered_provider_calls(self) -> int:

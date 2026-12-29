@@ -16,6 +16,7 @@ from .native_cli import (
     native_cli_endpoint,
 )
 from .ollama import OllamaProvider
+from .ollama_cli import OLLAMA_CLI, OllamaCLIProvider
 from .openai_compatible import (
     DEFAULT_OPENAI_BASE_URL,
     OPENAI_CHAT_BACKENDS,
@@ -173,6 +174,7 @@ class ProviderRegistry:
             settings.reasoning_effort is not None
             and name not in OPENAI_CHAT_BACKENDS
             and name not in NATIVE_CLI_BACKENDS
+            and name != OLLAMA_CLI
         ):
             raise ProviderError(
                 "llm_route_incompatible: adapter does not declare reasoning support"
@@ -215,7 +217,7 @@ class ProviderRegistry:
                 raise ProviderError("provider profile model cannot be overridden")
             if (
                 settings.model is not None
-                and not profile.accepts_review_model(settings.model)
+                and settings.model != profile.model
                 and not stage_routed
             ):
                 raise ProviderError(
@@ -295,6 +297,26 @@ def default_registry() -> ProviderRegistry:
         )
 
     registry.register("ollama", ollama_factory)
+
+    def ollama_cli_factory(settings: ProviderSettings) -> ReviewProvider:
+        if (
+            settings.base_url
+            or settings.api_key is not None
+            or settings.allow_custom_endpoint
+            or settings.require_chat_metadata
+        ):
+            raise ProviderError("ollama-cli does not accept HTTP transport settings")
+        return OllamaCLIProvider(
+            model=_required_live_model(settings),
+            timeout_seconds=(
+                900 if settings.timeout_seconds is None else settings.timeout_seconds
+            ),
+            reasoning_effort=settings.reasoning_effort,
+            max_output_tokens=settings.wire_output_tokens,
+            stage_limits=settings.stage_limits,
+        )
+
+    registry.register("ollama-cli", ollama_cli_factory)
 
     def gemini_factory(settings: ProviderSettings) -> ReviewProvider:
         if settings.allow_custom_endpoint:

@@ -1,7 +1,7 @@
 {
   "schema": "reviewsensei.provider-profiles/1",
   "generation_policy": {
-    "optional_output_field": ["openai", "openai-compatible", "gemini", "openrouter", "local-ollama", "cloud-ollama", "codex", "gemini-cli", "muse-cli"],
+    "optional_output_field": ["openai", "openai-compatible", "gemini", "openrouter", "local-ollama", "cloud-ollama", "ollama-cli", "codex", "gemini-cli", "muse-cli"],
     "bounded_by_default": ["openai", "openai-compatible", "gemini", "openrouter"],
     "default_output_tokens": 32768,
     "assessment_planning_tokens": 2304,
@@ -35,7 +35,6 @@
     "deep-verification": {
       "provider": "ollama",
       "model": "deepseek-v4.1-flash:cloud",
-      "review_model_revisions": ["deepseek-v4.1-flash:1214"],
       "base_url": "https://ollama.com/api",
       "endpoint_scope": "remote",
       "timeout_seconds": 900,
