@@ -375,6 +375,9 @@ def provider_work_identity(provider: ReviewProvider) -> str:
     contract = getattr(provider, "completion_contract", None)
     if contract is not None:
         identity["completion_contract"] = contract
+    completion = getattr(provider, "provider_completion", None)
+    if completion == "unqualified":
+        identity["provider_completion"] = completion
         identity["endpoint"] = getattr(provider, "endpoint", None)
     return evidence_digest(identity)
 

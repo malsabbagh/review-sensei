@@ -546,9 +546,10 @@ inference. Local Decision uses the same CLI provider with a locally provisioned
 Decision model and the default `allow_remote: false`. CLI configuration has no
 HTTP endpoint or API-key fields.
 
-Generative Ollama CLI output omits the daemon's stop reason. ReviewSensei
-reports an otherwise complete standalone result as partial. The default JSON
-result and the structured `--outcome` record `provider_completion: unqualified`.
+Generative Ollama CLI output omits the daemon's stop reason. The review
+service keeps an otherwise complete result partial whenever its discovery or
+verification uses that output. The standalone JSON result and the structured
+`--outcome` record `provider_completion: unqualified`.
 Findings and native Decision receipts remain available. The review exits with
 code 2, or code 1 with operational exit semantics. Local analysis checkpoints
 retain the findings, Decision receipt and completion limitation together.

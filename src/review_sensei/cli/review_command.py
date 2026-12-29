@@ -188,12 +188,13 @@ def _unqualified_ollama_outcome(outcome: RunOutcome) -> RunOutcome:
     )
 
 
-def _replay_local_ollama_checkpoint(
+def _replay_unqualified_checkpoint(
     args: argparse.Namespace,
     ledger: object,
     record: SessionRecord | None,
     outcome: RunOutcome,
     *,
+    provider_name: str,
     model: str | None,
     policy_digest: str,
 ) -> RunOutcome:
@@ -215,7 +216,7 @@ def _replay_local_ollama_checkpoint(
     )
     if (
         retained is None
-        or retained.provider != "ollama-cli"
+        or retained.provider != provider_name
         or retained.model != model
         or retained.provider_completion != "unqualified"
         or retained.transaction is None
@@ -875,15 +876,15 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                         diagnostic=admission_diagnostic(preflight_decision),
                         provider_calls=0,
                     )
-                    if provider_settings.name == "ollama-cli":
-                        outcome = _replay_local_ollama_checkpoint(
-                            args,
-                            ledger,
-                            preflight.record,
-                            outcome,
-                            model=provider_settings.model,
-                            policy_digest=policy.digest(),
-                        )
+                    outcome = _replay_unqualified_checkpoint(
+                        args,
+                        ledger,
+                        preflight.record,
+                        outcome,
+                        provider_name=provider_settings.name,
+                        model=provider_settings.model,
+                        policy_digest=policy.digest(),
+                    )
                     _facade().emit_host_outcome(outcome, output_path=args.outcome)
                     return _review_exit_status(args, outcome)
             if not transaction_requested:
@@ -1517,15 +1518,15 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                     ),
                     provider_calls=0,
                 )
-                if provider_settings.name == "ollama-cli":
-                    outcome = _replay_local_ollama_checkpoint(
-                        args,
-                        ledger,
-                        prepared_round.record,
-                        outcome,
-                        model=provider_settings.model,
-                        policy_digest=policy.digest(),
-                    )
+                outcome = _replay_unqualified_checkpoint(
+                    args,
+                    ledger,
+                    prepared_round.record,
+                    outcome,
+                    provider_name=provider_settings.name,
+                    model=provider_settings.model,
+                    policy_digest=policy.digest(),
+                )
                 _facade().emit_host_outcome(outcome, output_path=args.outcome)
                 _project_cli_local_workspace(
                     workspace_root=workspace_root,
@@ -1935,20 +1936,6 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                 _print_cli_error("review-sensei:", run.error)
             return _review_exit_status(args, outcome)
         result = run.result
-        if result.provider == "ollama-cli" and outcome.provider_calls > 0:
-            result = replace(
-                result,
-                review_status=(
-                    "partial"
-                    if result.review_status == "complete"
-                    else result.review_status
-                ),
-                provider_completion="unqualified",
-                coverage_only_partial=False,
-                publication_selection=None,
-                transaction=None,
-            )
-            outcome = _unqualified_ollama_outcome(outcome)
         if (
             prepared_transaction is not None
             and ledger is not None

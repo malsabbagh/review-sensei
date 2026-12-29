@@ -416,6 +416,7 @@ class _OllamaCLI:
 class OllamaCLIProvider(_OllamaCLI):
     allow_model_override = False
     max_output_tokens = None
+    provider_completion = "unqualified"
     model: str | None
 
     def __init__(

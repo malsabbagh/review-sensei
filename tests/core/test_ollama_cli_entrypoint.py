@@ -12,11 +12,17 @@ from unittest.mock import Mock
 import pytest
 
 from review_sensei import cli
+from review_sensei.budgets import ReviewWorkBudgets
 from review_sensei.cli import review_command
-from review_sensei.models import ReviewResult
-from review_sensei.providers.ollama_cli import _OllamaCLI
+from review_sensei.decision_configuration import DecisionConfiguration
+from review_sensei.models import ReviewRequest, ReviewResult
+from review_sensei.providers.fixture import FixtureProvider
+from review_sensei.providers.ollama_cli import OllamaCLIDecisionProvider, _OllamaCLI
+from review_sensei.providers.registry import ProviderSettings, default_registry
 from review_sensei.schemas import validate_public_document
+from review_sensei.service import ReviewService
 from review_sensei.session import LocalSessionLedger, SessionIdentity
+from review_sensei.stages import Stage
 from review_sensei.workspace_checkpoint import (
     PRODUCT_NAME,
     inspect_workspace_run,
@@ -195,6 +201,73 @@ decision:
         return [tuple(json.loads(row)) for row in log.read_text().splitlines()]
 
     return configure, calls
+
+
+@pytest.mark.parametrize("route", ["native", "mixed", "unified"])
+def test_review_service_preserves_unqualified_cli_generation(
+    ollama_fixture, tmp_path, route
+):
+    configure, calls = ollama_fixture
+    configure("clean")
+    provider = default_registry().create(
+        ProviderSettings(name="ollama-cli", model=REVIEW_MODEL)
+    )
+    if route == "mixed":
+        response = tmp_path / "review.json"
+        response.write_text(
+            '{"summary":"Fixture review.","comments":[]}', encoding="utf-8"
+        )
+        service = ReviewService(
+            FixtureProvider(response),
+            stages=(
+                Stage("Native summary", "{diff}", ("summary",)),
+                Stage("Fixture review", "{diff}", ("summary", "comments")),
+            ),
+            stage_providers={"Native summary": provider},
+        )
+    else:
+        service = ReviewService(
+            provider,
+            work_budgets=ReviewWorkBudgets(mode="unified")
+            if route == "unified"
+            else None,
+        )
+    run = service.run(ReviewRequest(CLEAN.read_text(encoding="utf-8")))
+    assert run.error is None
+    assert run.result is not None
+    assert run.result.provider == ("fixture" if route == "mixed" else "ollama-cli")
+    assert run.result.review_status == "partial"
+    assert run.result.provider_completion == "unqualified"
+    assert run.result.comments == ()
+    assert run.outcome.status == "action_required"
+    assert run.outcome.provider_completion == "unqualified"
+    assert calls() == [("primary", REVIEW_MODEL)]
+
+
+def test_review_service_holds_unqualified_verification_only(ollama_fixture):
+    configure, calls = ollama_fixture
+    configure("native")
+    verification = default_registry().create(
+        ProviderSettings(name="ollama-cli", model=REVIEW_MODEL)
+    )
+    decision = DecisionConfiguration(
+        enabled=True, provider="ollama-cli", model=DECISION_MODEL
+    )
+    service = ReviewService(
+        FixtureProvider(BLOCKING.with_suffix(".json")),
+        decision_configuration=decision,
+        decision_provider=OllamaCLIDecisionProvider(decision),
+        verification_provider=verification,
+    )
+    run = service.run(ReviewRequest(BLOCKING.read_text(encoding="utf-8")))
+    assert run.result is not None and run.result.decision_pass is not None
+    assert run.result.provider == "fixture"
+    assert run.result.review_status == "partial"
+    assert run.result.provider_completion == "unqualified"
+    assert run.result.decision_pass["status"] == "complete"
+    assert run.result.decision_pass["verification_called"] is True
+    assert run.outcome.status == "action_required"
+    assert calls() == [("decision", DECISION_MODEL), ("verification", REVIEW_MODEL)]
 
 
 @pytest.mark.parametrize(

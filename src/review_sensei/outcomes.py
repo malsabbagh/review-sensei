@@ -776,8 +776,8 @@ def emit_host_outcome(outcome: RunOutcome, *, output_path: Path | None = None) -
         )
     if outcome.provider_completion == "unqualified":
         print(
-            "review-sensei: Ollama CLI omits the stop reason. "
-            "Provider completion is unqualified.",
+            "review-sensei: Provider completion is unqualified. "
+            "The transport omitted its stop reason.",
             file=sys.stderr,
         )
     document = json.dumps(outcome.to_dict(), indent=2) + "\n"
@@ -864,10 +864,16 @@ class ResourceBudgetTracker:
     discovery_subdivision_remaining: int | None = field(default=None, init=False)
     # Unresolved response allowances share the same lifetime as observed bytes.
     response_bytes_reserved: int = field(default=0, init=False)
+    unqualified_review_outputs: int = field(default=0, init=False)
     # Hosts opt in only after binding this mode into the original operation.
     # Actual Decision API transport is counted but is not an LLM-cap debit.
     count_decision_api_against_call_limit: bool = field(default=True, init=False)
     decision_api_calls: int = field(default=0, init=False)
+
+    def record_review_output(self, provider: object) -> None:
+        if getattr(provider, "provider_completion", None) == "unqualified":
+            with self.dispatch_lock:
+                self.unqualified_review_outputs += 1
 
     @property
     def metered_provider_calls(self) -> int:
