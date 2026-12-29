@@ -98,7 +98,7 @@ does not grant hosted access or enable Decision.
 | --- | --- | --- |
 | Primary review | `primary` | `config show --explain` reports route provenance without inference. |
 | Named discovery stage | `primary-<id>` | A registered stable stage ID forms the stage suffix; punctuation maps to underscores. Prompt-only stages without an ID inherit primary. Duplicate/colliding IDs fail. |
-| Enabled local Decision | `decision` | Can choose a different model on an already admitted literal-loopback Ollama Decision route, without changing its endpoint, credentials, or enablement. Remote, shadow, and transaction/recovery model changes are refused. |
+| Enabled standalone Decision | `decision` | Configure the native provider and model in `decision`. An admitted literal-loopback Ollama API Decision additionally permits the existing local model override. Remote, shadow, and transaction/recovery model changes are refused. |
 | Live evaluation | `evaluation` | Requires existing live and, for remote calls, egress approvals. Fixture evaluation does not resolve a model. |
 | Semantic architecture audit | `architecture-semantic` | Explicit `--provider-profile` and matching model required when enabling live inference. Existing endpoint permits remain. Plan/verify and deterministic checks are not inference stages. |
 
@@ -111,6 +111,23 @@ admitted primary provider or model. A different provider cannot borrow the
 primary model. A named remote run can narrow a stage to its declared
 `local-private` profile with an explicit, matching local route. Neither
 transaction nor recovery operations accept changed stage bindings.
+
+`ollama-cli` selects the native `ollama run` transport for standalone review.
+Select an installed model explicitly with `--provider ollama-cli --model <id>`
+or `inference.backend` and `inference.model`. The adapter connects to the
+loopback Ollama daemon. Use `local-ollama` or `cloud-ollama` to select the
+respective HTTP API. Those backends keep their existing endpoint and credential
+settings.
+
+The CLI accepts a native `think` value in `provider_options.ollama-cli`. The
+allowed flag values are `true`, `false`, `low`, `medium` and `high`, subject to
+the selected model's capabilities. The CLI uses the daemon's output token
+allowance. An explicit numeric `max_output_tokens` requires an API backend.
+Timeout, response byte limits and review work budgets still apply. Standalone
+evidence verification uses the review adapter. The separately enabled
+[Decision role](review-decisions.md#standalone-ollama-cli-review-and-decision)
+has its own settings. Hosted inference and live evaluation do not admit this
+CLI backend.
 
 Use the same `--stages-dir` or `--stage-overlays-dir` and optional
 `--categories-dir` on `config validate`, `config show --explain` and review.

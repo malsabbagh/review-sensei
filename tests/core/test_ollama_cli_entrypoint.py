@@ -1,0 +1,373 @@
+"""Exercise the standalone CLI against a counted synthetic Ollama executable."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+from review_sensei import cli
+from review_sensei.cli import review_command
+from review_sensei.session import LocalSessionLedger, SessionIdentity
+from review_sensei.workspace_checkpoint import (
+    PRODUCT_NAME,
+    inspect_workspace_run,
+    rebuild_derived_status,
+)
+
+ROOT = Path(__file__).resolve().parents[2]
+BLOCKING = ROOT / "tests/fixtures/standalone-smoke/blocking-review.patch"
+CLEAN = ROOT / "evaluation/v1/diffs/clean-guard.patch"
+REVIEW_MODEL = "review-fixture-a:latest"
+DECISION_MODEL = "decision-fixture-a:latest"
+
+# This executable owns no server and knows nothing about the ReviewSensei
+# adapter. It records actual model invocations and rejects unexpected commands.
+FAKE_OLLAMA = r"""
+import json
+import sys
+from pathlib import Path
+
+root = Path(__file__).resolve().parent
+options = json.loads((root / "fixture.json").read_text())
+args = sys.argv[1:]
+
+if args == ["--version"]:
+    print("ollama version is 0.40.26")
+    raise SystemExit
+if args == ["list"] or args == ["ls"]:
+    print("NAME                             ID              SIZE       MODIFIED")
+    for name in options["models"]:
+        print(f"{name}    123456abcdef    1 GB    1 day ago")
+    raise SystemExit
+
+command, model, *flags = args
+assert model in options["models"], model
+capability = options["models"][model]
+if command == "show":
+    print(f"  Capabilities\n    {capability}\n")
+    raise SystemExit
+assert command == "run"
+assert "--format=json" in flags or flags[flags.index("--format") + 1] == "json"
+prompt = sys.stdin.read()
+question_options = []
+for index, flag in enumerate(flags):
+    key, _, value = flag.partition("=")
+    if key == "--ask":
+        question_options.append([])
+    elif key == "--choice":
+        question_options[-1].append((value or flags[index + 1]).split("=", 1)[0])
+
+if question_options:
+    assert capability == "decision"
+    assert isinstance(json.loads(prompt), dict)
+    role = "decision"
+    answers = {}
+    choices = ("behavioral_defect", "supported", "verify_further", "different_concern")
+    for index, (labels, choice) in enumerate(zip(question_options, choices, strict=True), 1):
+        assert choice in labels, labels
+        answers[f"q{index}"] = {
+            "type": "choice",
+            "choice": choice,
+            "probabilities": {label: float(label == choice) for label in labels},
+            "confidence": 1,
+        }
+    if options["mode"] == "lookalike":
+        response = {
+            "model": model,
+            "response": json.dumps({name: item["choice"] for name, item in answers.items()}),
+            "done": True,
+            "done_reason": "stop",
+            "prompt_eval_count": 15,
+            "eval_count": 8,
+        }
+    else:
+        response = {
+            "model": model,
+            "answers": answers,
+            "usage": {"input_tokens": 15, "output_tokens": 0},
+        }
+else:
+    assert capability == "completion"
+    packet = json.loads(prompt) if prompt.lstrip().startswith("{") else {}
+    if "candidates" in packet and "instructions" in packet:
+        role = "verification"
+        response = {
+            candidate["candidate_id"]: {
+                "outcome": "supported",
+                "evidence_sha256": [
+                    entry if isinstance(entry, str) else entry["sha256"]
+                    for entry in candidate["evidence"][:1]
+                ],
+            }
+            for candidate in packet["candidates"]
+        }
+    else:
+        role = "primary"
+        response = {"summary": "Reviewed the supplied fixture.", "comments": []}
+        if options["mode"] != "clean":
+            assert "start + page_size - 2" in prompt
+            response["comments"].append({
+                "path": "src/pagination.py",
+                "line": 3,
+                "side": "RIGHT",
+                "body": "page_bounds(2, 10) returns (10, 18), omitting the last two entries.",
+                "severity": "high",
+                "category": "correctness",
+            })
+
+with (root / "calls.jsonl").open("a") as stream:
+    stream.write(json.dumps([role, model]) + "\n")
+print(json.dumps(response))
+"""
+
+
+@pytest.fixture
+def ollama_fixture(tmp_path, monkeypatch):
+    if os.name != "posix":
+        pytest.skip("the fake Ollama entry point is a POSIX executable")
+    monkeypatch.chdir(tmp_path)
+    for name in tuple(os.environ):
+        if name.startswith(("OLLAMA_", "REVIEWSENSEI_", "SENSEI_")):
+            monkeypatch.delenv(name)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    executable = bin_dir / "ollama"
+    executable.write_text(f"#!{sys.executable}\n" + FAKE_OLLAMA, encoding="utf-8")
+    executable.chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join((str(bin_dir), os.defpath)))
+    monkeypatch.setattr(
+        "socket.socket.connect", Mock(side_effect=AssertionError("network forbidden"))
+    )
+
+    def configure(
+        mode,
+        *,
+        review_model=REVIEW_MODEL,
+        decision_model=DECISION_MODEL,
+        decision_capability="decision",
+        stage_model=None,
+    ):
+        models = {review_model: "completion", decision_model: decision_capability}
+        if stage_model is not None:
+            models[stage_model] = "completion"
+        (bin_dir / "fixture.json").write_text(
+            json.dumps({"mode": mode, "models": models}),
+            encoding="utf-8",
+        )
+        path = tmp_path / ".reviewsensei.yml"
+        path.write_text(
+            f"""schema: 1
+inference:
+  backend: ollama-cli
+  model: {review_model}
+decision:
+  enabled: true
+  provider: ollama-cli
+  model: {decision_model}
+""",
+            encoding="utf-8",
+        )
+        return path
+
+    def calls():
+        log = bin_dir / "calls.jsonl"
+        if not log.exists():
+            return []
+        return [tuple(json.loads(row)) for row in log.read_text().splitlines()]
+
+    return configure, calls
+
+
+@pytest.mark.parametrize(
+    ("mode", "review_model", "decision_model", "decision_capability"),
+    [
+        ("native", REVIEW_MODEL, DECISION_MODEL, "decision"),
+        ("native", "review-fixture-b:latest", DECISION_MODEL, "decision"),
+        ("native", REVIEW_MODEL, "decision-fixture-b:latest", "decision"),
+        ("lookalike", REVIEW_MODEL, DECISION_MODEL, "decision"),
+        ("unsupported", REVIEW_MODEL, DECISION_MODEL, "completion"),
+        ("clean", REVIEW_MODEL, DECISION_MODEL, "decision"),
+    ],
+)
+def test_standalone_ollama_runs_only_the_configured_stages(
+    ollama_fixture, capsys, mode, review_model, decision_model, decision_capability
+):
+    configure, calls = ollama_fixture
+    config = configure(
+        mode,
+        review_model=review_model,
+        decision_model=decision_model,
+        decision_capability=decision_capability,
+    )
+    diff = CLEAN if mode == "clean" else BLOCKING
+    rc = cli.main(["--config", str(config), "--diff", str(diff), "--format", "json"])
+    output = capsys.readouterr()
+    report = json.loads(output.out)
+    expected = [("primary", review_model)]
+    if mode == "clean":
+        assert rc == 0, output.err
+        assert report["comments"] == []
+    else:
+        assert (report["comments"][0]["path"], report["comments"][0]["line"]) == (
+            "src/pagination.py",
+            3,
+        )
+        decision = report["decision_pass"]
+        assert decision["provider"] == "ollama-cli"
+        if mode != "unsupported":
+            expected.append(("decision", decision_model))
+        if mode == "native":
+            expected.append(("verification", review_model))
+            assert rc == 1, output.err
+            assert decision["status"] == "complete"
+            assert decision["verification_called"] is True
+            assert decision["models"] == [
+                {
+                    "provider": "ollama-cli",
+                    "requested_model": decision_model,
+                    "actual_model": decision_model,
+                    "actual_provider": None,
+                    "input_tokens": 15,
+                    "output_tokens": 0,
+                }
+            ]
+        else:
+            assert rc == 2, output.err
+            assert decision["status"] == "incomplete"
+    assert calls() == expected
+
+
+def test_registered_discovery_stage_uses_its_configured_ollama_model(
+    ollama_fixture, tmp_path, monkeypatch, capsys
+):
+    configure, calls = ollama_fixture
+    stage_model = "discovery-fixture:latest"
+    config = configure("clean", stage_model=stage_model)
+    stages = tmp_path / "stages"
+    stages.mkdir()
+    (stages / "discovery.json").write_text(
+        json.dumps(
+            {
+                "id": "discovery",
+                "name": "Discovery",
+                "prompt_template": "{diff}",
+                "outputs": ["summary", "comments"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_DISCOVERY_MODEL", stage_model)
+    assert (
+        cli.main(
+            [
+                "--config",
+                str(config),
+                "--diff",
+                str(CLEAN),
+                "--stages-dir",
+                str(stages),
+                "--format",
+                "json",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["comments"] == []
+    assert calls() == [("primary", stage_model)]
+
+
+def test_standalone_ollama_restart_after_checkpoint_spends_no_more_calls(
+    ollama_fixture, tmp_path, monkeypatch, capsys
+):
+    configure, calls = ollama_fixture
+    config = configure("native")
+    workspace = tmp_path / "workspace"
+    ledger_path = tmp_path / "ledger"
+    common = [
+        "--config",
+        str(config),
+        "--diff",
+        str(BLOCKING),
+        "--format",
+        "json",
+        "--no-learning-proposals",
+        "--local-session",
+        "--session-ledger",
+        str(ledger_path),
+        "--sensei-dir",
+        str(workspace),
+    ]
+    project = review_command._project_cli_local_workspace
+
+    def interrupt_after_checkpoint(**kwargs):
+        project(**kwargs)
+        raise KeyboardInterrupt
+
+    def outcome(attempt):
+        return tmp_path / f"outcome-{attempt}.json"
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(
+            review_command, "_project_cli_local_workspace", interrupt_after_checkpoint
+        )
+        assert cli.main([*common, "--outcome", str(outcome(0))]) == 130
+        assert "cancelled" in capsys.readouterr().err
+
+    initial = json.loads(outcome(0).read_text())
+    assert initial["provider_calls"] == 3
+    ledger = LocalSessionLedger(ledger_path)
+    identity = SessionIdentity(initial["repository"], initial["pull_request_number"])
+    settled = ledger.load(identity)
+    assert settled.status == "ok"
+    assert settled.record is not None and settled.record.transaction is not None
+    assert settled.record.transaction.head_sha == initial["head_sha"]
+    status = rebuild_derived_status(workspace, verify_artifacts=True)
+    assert status["issues"] == []
+    runs = status["products"][PRODUCT_NAME]["runs"]
+    assert len(runs) == 1
+    namespace = runs[0]["run_namespace"]
+    checkpoint = inspect_workspace_run(workspace, namespace)
+    assert checkpoint["latest_acknowledgment_state"] == "acknowledged"
+    assert checkpoint["latest_native_operation_id"] is not None
+    assert checkpoint["checkpoint_count"] >= 1
+
+    for attempt in (1, 2):
+        restarted = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "review_sensei",
+                *common,
+                "--outcome",
+                str(outcome(attempt)),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert restarted.returncode == 2, restarted.stderr
+        replay = json.loads(outcome(attempt).read_text())
+        assert replay["provider_calls"] == 0
+        assert replay["head_sha"] == initial["head_sha"]
+        assert replay["base_sha"] == initial["base_sha"]
+        projected = inspect_workspace_run(workspace, namespace)
+        assert (
+            projected["latest_native_operation_id"]
+            == checkpoint["latest_native_operation_id"]
+        )
+        assert ledger.load(identity).record == settled.record
+        assert projected["artifact_errors"] == []
+        assert projected["authoritative_approval"] is False
+
+    assert calls() == [
+        ("primary", REVIEW_MODEL),
+        ("decision", DECISION_MODEL),
+        ("verification", REVIEW_MODEL),
+    ]

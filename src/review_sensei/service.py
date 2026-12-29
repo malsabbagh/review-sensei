@@ -602,7 +602,12 @@ class ReviewService:
             decision=self.decision_configuration,
             generated_mirrors=self.generated_mirrors,
         )
-        if not self._uses_stage_limits:
+        decision_transport = getattr(self.decision_provider, "transport_identity", None)
+        if (
+            not self._uses_stage_limits
+            and getattr(self.provider, "transport_identity", None) is None
+            and decision_transport is None
+        ):
             return policy
         providers = {
             stage.name: self._provider_for_stage(stage) for stage in self.stages
@@ -619,6 +624,11 @@ class ReviewService:
                     for stage, adapter in providers.items()
                 },
                 "resource_budget": asdict(self.budget),
+                **(
+                    {"decision_transport": decision_transport}
+                    if decision_transport
+                    else {}
+                ),
             }
         )
 

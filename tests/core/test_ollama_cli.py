@@ -1,0 +1,280 @@
+"""Native CLI adapter behavior with a bounded, counted executable double."""
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from review_sensei.decision_configuration import DecisionConfiguration
+from review_sensei.decision_diagnostics import DecisionAnswerError
+from review_sensei.decision_execution import DecisionExecution
+from review_sensei.errors import ProviderError
+from review_sensei.models import ProviderRequest
+from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+from review_sensei.providers.ollama_cli import (
+    OllamaCLIDecisionProvider,
+    OllamaCLIProvider,
+)
+from review_sensei.review_decision_contract import (
+    ReviewDecisionQuestion,
+    ReviewDecisionRequest,
+)
+
+
+@unittest.skipUnless(os.name == "posix", "fake native CLI uses an executable script")
+class OllamaCLIAdapterTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        self.executable = self.directory / "ollama"
+        self.calls = self.directory / "calls.jsonl"
+        environment = patch.dict(
+            os.environ, {"PATH": temporary.name, "OLLAMA_HOST": "127.0.0.1:11445"}
+        )
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def fake_cli(
+        self,
+        *,
+        model="review-example:latest",
+        capability="completion",
+        remote_model=None,
+        installed=True,
+        version="0.40.26",
+        thinking=True,
+        response=None,
+        run="print(response)",
+    ):
+        info = "  Model\n"
+        if remote_model is not None:
+            info += f"    Remote model    {remote_model}\n    Remote URL    https://ollama.com:443\n"
+        info += f"\n  Capabilities\n    {capability}\n"
+        if thinking:
+            info += "    thinking\n      levels    low, medium, high\n"
+        if response is None:
+            response = '{"findings": []}'
+        self.executable.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys, time\n"
+            f"response = {response!r}\n"
+            f"installed = {installed!r}\n"
+            "args = sys.argv[1:]\n"
+            "stdin = sys.stdin.read() if args[0] == 'run' else None\n"
+            f"with open({str(self.calls)!r}, 'a') as out:\n"
+            "    print(json.dumps({'argv': args, 'stdin': stdin, 'pid': os.getpid(), 'host': os.environ['OLLAMA_HOST']}), file=out, flush=True)\n"
+            "if args == ['--version']:\n"
+            f"    print('ollama version is {version}')\n"
+            "elif args == ['list']:\n"
+            "    print('NAME ID SIZE MODIFIED')\n"
+            "    if installed:\n"
+            f"        print('{model} examplehash 1B now')\n"
+            f"elif args == ['show', {model!r}]:\n"
+            f"    print({info!r})\n"
+            "elif args[0] == 'run':\n"
+            f"    {run}\n"
+            "else:\n"
+            "    raise SystemExit(2)\n",
+            encoding="utf-8",
+        )
+        self.executable.chmod(0o755)
+
+    def observed(self):
+        if not self.calls.exists():
+            return []
+        return [json.loads(line) for line in self.calls.read_text().splitlines()]
+
+    def decision(self, model):
+        config = DecisionConfiguration(
+            enabled=True,
+            provider="ollama-cli",
+            model=model,
+            allow_remote=model.endswith(":cloud"),
+        )
+        request = ReviewDecisionRequest(
+            '{"subject":"synthetic evidence"}',
+            (
+                ReviewDecisionQuestion(
+                    "finding",
+                    "c1",
+                    "Classify the evidence.",
+                    ("supported", "unsupported"),
+                ),
+                ReviewDecisionQuestion(
+                    "scope", "c2", "Classify the scope.", ("in_scope", "out_of_scope")
+                ),
+            ),
+            "ollama-cli",
+            model,
+        )
+        return (
+            OllamaCLIDecisionProvider(config),
+            request,
+            DecisionExecution(
+                ResourceBudgetTracker(ResourceBudget.create()), config, 8
+            ),
+        )
+
+    def test_review_uses_pinned_executable_model_stdin_and_effort(self):
+        self.fake_cli()
+        provider = OllamaCLIProvider(
+            model="review-example:latest", reasoning_effort="medium"
+        )
+        request = ProviderRequest(
+            prompt="synthetic prompt", model="inherited-default:latest"
+        )
+        binding = provider.encode_request(request)
+        self.assertEqual(provider.executable, str(self.executable.resolve()))
+        self.assertEqual(provider.transport_identity, binding.endpoint)
+        self.assertNotIn(str(self.directory), binding.endpoint)
+        self.assertFalse(self.observed())
+
+        result = provider.complete(request)
+        self.assertEqual(json.loads(result.text), {"findings": []})
+        self.assertEqual(
+            (result.provider, result.model), ("ollama-cli", "review-example:latest")
+        )
+        self.assertIsNone(result.observed_model)
+        self.assertIsNone(result.token_usage)
+        self.assertIsNone(result.finish_reason)
+        version, inventory, capability, run = self.observed()
+        self.assertEqual(version["argv"], ["--version"])
+        self.assertEqual(inventory["argv"], ["list"])
+        self.assertEqual(capability["argv"], ["show", "review-example:latest"])
+        self.assertEqual(
+            run["argv"],
+            [
+                "run",
+                "review-example:latest",
+                "--format",
+                "json",
+                "--hidethinking",
+                "--think=medium",
+            ],
+        )
+        self.assertEqual(run["stdin"], request.prompt)
+        self.assertEqual(run["host"], "http://127.0.0.1:11445")
+
+    def test_preflight_refuses_missing_models_old_versions_and_wrong_capability(self):
+        for options, message in (
+            ({"installed": False}, "already be installed"),
+            ({"version": "0.40.5"}, "0.40.6 or later"),
+            ({"capability": "decision"}, "requested capability"),
+            ({"remote_model": "other-model"}, "resolves to a cloud model"),
+        ):
+            with self.subTest(options=options):
+                self.fake_cli(**options)
+                provider = OllamaCLIProvider(model="review-example:latest")
+                with self.assertRaisesRegex(ProviderError, message):
+                    provider.complete(ProviderRequest(prompt="synthetic prompt"))
+        self.assertFalse(any(call["argv"][0] == "run" for call in self.observed()))
+
+    def test_incompatible_route_fails_before_any_process_starts(self):
+        with self.assertRaisesRegex(ProviderError, "executable is unavailable"):
+            OllamaCLIProvider(model="review-example:latest")
+        self.fake_cli()
+        with patch.dict(os.environ, {"OLLAMA_HOST": "https://example.invalid"}):
+            with self.assertRaisesRegex(ProviderError, "loopback daemon"):
+                OllamaCLIProvider(model="review-example:latest")
+        with self.assertRaisesRegex(ProviderError, "output token cap"):
+            OllamaCLIProvider(model="review-example:latest", max_output_tokens=1024)
+        provider = OllamaCLIProvider(model="review-example:latest")
+        with self.assertRaisesRegex(ProviderError, "media path"):
+            provider.complete(ProviderRequest(prompt="synthetic path ./test-image.png"))
+        self.fake_cli(response='{"updated": true}')
+        with self.assertRaisesRegex(ProviderError, "executable changed"):
+            provider.complete(ProviderRequest(prompt="synthetic prompt"))
+        self.assertFalse(self.observed())
+
+    def test_malformed_oversized_and_timed_out_output_remain_held(self):
+        for fake, request_limits, message in (
+            ({"response": '{"findings":['}, {}, "one complete JSON"),
+            ({"run": "print('a' * 1000000)"}, {"max_response_bytes": 80}, "byte limit"),
+            ({"run": "time.sleep(30)"}, {"timeout_seconds": 2}, "timed out"),
+        ):
+            with self.subTest(fake=fake):
+                self.fake_cli(**fake)
+                provider = OllamaCLIProvider(model="review-example:latest")
+                with self.assertRaisesRegex(ProviderError, message):
+                    provider.complete(
+                        ProviderRequest(prompt="synthetic prompt", **request_limits)
+                    )
+                run = self.observed()[-1]
+                self.assertEqual(run["argv"][0], "run")
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(run["pid"], 0)
+
+    def test_native_decision_binds_ordered_questions_actual_model_and_usage(self):
+        model = "decision-example:cloud"
+
+        def answer(choice, other):
+            return {
+                "type": "choice",
+                "choice": choice,
+                "probabilities": {choice: 0.8, other: 0.2},
+                "confidence": 0.6,
+            }
+
+        reply = {
+            "model": "decision-example",
+            "answers": {
+                "q2": answer("in_scope", "out_of_scope"),
+                "q1": answer("supported", "unsupported"),
+            },
+            "usage": {"input_tokens": 23, "output_tokens": 0},
+        }
+        self.fake_cli(
+            model=model,
+            capability="decision",
+            remote_model="decision-example",
+            response=json.dumps(reply),
+            thinking=False,
+        )
+        provider, request, work = self.decision(model)
+        encoded = provider.encode_request(request)
+        self.assertFalse(self.observed())
+        result = provider.evaluate(request, work)
+        self.assertEqual(
+            (result.requested_model, result.actual_model), (model, "decision-example")
+        )
+        self.assertEqual(result.request_sha256, request.digest())
+        self.assertEqual(
+            {a.name: a.choice for a in result.answers},
+            {"finding": "supported", "scope": "in_scope"},
+        )
+        self.assertEqual((result.input_tokens, result.output_tokens), (23, 0))
+        self.assertEqual((work.calls, work.input_bytes), (1, len(encoded.body)))
+        run = self.observed()[-1]
+        self.assertEqual(run["argv"], json.loads(encoded.body)["argv"])
+        self.assertEqual(run["argv"].count("--ask"), 2)
+        self.assertEqual(run["argv"].count("--choice"), 4)
+        self.assertEqual(run["stdin"], request.state)
+
+        reply["model"] = "unbound-model"
+        self.fake_cli(
+            model=model,
+            capability="decision",
+            remote_model="decision-example",
+            response=json.dumps(reply),
+            thinking=False,
+        )
+        provider, request, work = self.decision(model)
+        with self.assertRaises(DecisionAnswerError):
+            provider.evaluate(request, work)
+
+    def test_generative_choice_lookalike_is_not_a_native_decision(self):
+        model = "decision-example:latest"
+        self.fake_cli(
+            model=model,
+            capability="decision",
+            response='{"finding":"supported","scope":"in_scope"}',
+        )
+        provider, request, work = self.decision(model)
+        with self.assertRaises(DecisionAnswerError):
+            provider.evaluate(request, work)
+        self.assertEqual(work.calls, 1)
+        self.assertEqual(sum(call["argv"][0] == "run" for call in self.observed()), 1)

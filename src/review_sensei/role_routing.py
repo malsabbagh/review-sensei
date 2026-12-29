@@ -19,6 +19,7 @@ from .errors import ReviewInputError
 _DECISION_PROFILES: dict[str, tuple[str, str | None]] = {
     "local-ollama": ("ollama", None),
     "cloud-ollama": ("cloud-ollama", "OLLAMA_API_KEY"),
+    "ollama-cli": ("ollama-cli", None),
     "openrouter": ("openrouter", "OPENROUTER_API_KEY"),
     "openai-compatible": ("openai", "OPENAI_API_KEY"),
     "openai": ("openai", "OPENAI_API_KEY"),

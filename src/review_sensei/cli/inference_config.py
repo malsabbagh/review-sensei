@@ -45,6 +45,7 @@ from ..provider_config import (
     openrouter_policy_from_env,
     openrouter_timeout_default,
     openrouter_upstream_default,
+    require_ollama_cli_route_options,
     validate_profile_provider_match,
 )
 from ..providers import ProviderSettings
@@ -352,7 +353,7 @@ def _validate_unqualified_profile_gate(args: argparse.Namespace) -> None:
     if not profile_name:
         return
     profile = get_provider_profile(profile_name)
-    if profile.qualification_for_model(getattr(args, "model", None)) != "unqualified":
+    if profile.qualification_status != "unqualified":
         return
     if getattr(args, "allow_unqualified_profile", False):
         return
@@ -425,6 +426,7 @@ def _canonical_backend_adapters() -> Mapping[str, str]:
     adapters = {
         "local-ollama": "ollama",
         "cloud-ollama": "ollama",
+        "ollama-cli": "ollama-cli",
         "gemini": "gemini",
         "openrouter": "openrouter",
         "openai": "openai",
@@ -579,8 +581,10 @@ def resolve_review_inference(
                 "llm_route_incompatible",
                 "reasoning is not supported by the current transaction or recovery identity",
             )
-        if effort is not None and not is_allowlisted_openai_compatible_endpoint(
-            endpoint
+        if (
+            effort is not None
+            and args._sensei_backend != "ollama-cli"
+            and not is_allowlisted_openai_compatible_endpoint(endpoint)
         ):
             raise LLMRouteError(
                 "llm_route_incompatible",
@@ -621,18 +625,11 @@ def resolve_review_inference(
         resolved_profile = apply_profile_limits(resolved_profile, profile)
         args._sensei_backend = resolved_profile.backend
         args.model = resolved_profile.model
-        _validate_unqualified_profile_gate(args)
         args.base_url = profile.base_url
-        if not profile.accepts_review_model(args.model):
+        if args.model != profile.model:
             raise LLMRouteError(
                 "llm_route_incompatible",
                 f"selected model is not the qualified model for profile '{profile.name}'",
-            )
-        if stage == "primary":
-            from ..local_decision_route import require_pinned_deep_verification
-
-            require_pinned_deep_verification(
-                profile.name, args.model, configuration.decision
             )
         bind_reasoning(resolved_profile.reasoning_effort, profile.base_url)
         validate_evaluation_endpoint(profile.base_url)
@@ -675,6 +672,17 @@ def resolve_review_inference(
     args.api_key_env = (
         cli_api_key_env if isinstance(cli_api_key_env, str) else None
     ) or resolved.credential_env
+    if resolved.backend == "ollama-cli":
+        require_ollama_cli_route_options(
+            base_url=args.base_url,
+            api_key_env=args.api_key_env,
+            allow_custom_endpoint=args.allow_custom_endpoint,
+        )
+        if stage == "evaluation":
+            raise LLMRouteError(
+                "llm_route_incompatible",
+                "evaluation does not support the native Ollama CLI transport",
+            )
     use_key = resolved.credential_required or cli_api_key_env is not None
     bind_reasoning(resolved.reasoning_effort, args.base_url)
     validate_evaluation_endpoint(args.base_url)
@@ -873,6 +881,7 @@ def _plan_primary_stage_routes(
             )
         if (
             selected.reasoning_effort is not None
+            and selected.backend != "ollama-cli"
             and endpoint is not None
             and not supports_first_party_chat_endpoint(endpoint)
         ):
