@@ -512,3 +512,50 @@ considering a separate confirmation. `apply` permits evaluating a separately
 qualified delegation. Neither mode authorizes writing by itself. Setting
 `enabled: false` stops new work and leaves historical evidence intact.
 See [ADR 0156](adr/0156-code-role-routing.md).
+
+### Pinned DeepSeek categorical Decision (standalone candidate)
+
+The explicitly selected `deep-verification` profile also admits
+[`deepseek-v4.1-flash:1214` on Ollama Cloud](https://ollama.com/library/deepseek-v4.1-flash:1214-cloud).
+When that exact revision is selected, the full standalone recipe requires a
+separately enabled categorical Decision on the same revision. The existing
+profile's `:cloud` route is unchanged. Selecting the exact model without this
+profile remains an ordinary primary review, not full DeepSeek-only qualification.
+
+```yaml
+schema: 1
+inference:
+  backend: cloud-ollama
+  model: deepseek-v4.1-flash:1214
+decision:
+  enabled: true
+  provider: cloud-ollama-deepseek-choice
+  model: deepseek-v4.1-flash:1214
+  base_url: https://ollama.com/api
+  api_key_env: OLLAMA_API_KEY
+  allow_remote: true
+```
+
+```sh
+review-sensei plan --provider cloud-ollama --profile deep-verification \
+  --model deepseek-v4.1-flash:1214 --diff input.patch --json
+review-sensei config show --explain --provider cloud-ollama --profile deep-verification \
+  --model deepseek-v4.1-flash:1214
+```
+
+These commands send no requests. An authorized manual run on a synthetic diff
+uses the same arguments with the review entry point and
+`--allow-unqualified-profile`. A repository should not use this route merely
+because it appears in a local candidate. Hosted V6 and Decision shadow do not
+admit it. An explicit `--reasoning high` is unsupported on this exact route;
+the profile's name does not imply a reasoning setting.
+
+The adapter calls Ollama Cloud `/api/generate`, not the native `/v1/systemone`
+protocol. Its single bounded text reply must name every question exactly once
+and select an allowed choice. The host binds the result to the request digest
+and exact model reported by the provider; it requires a complete response and
+bounded token counters. Probabilities and confidence are absent, not inferred.
+A malformed, truncated or wrong-model reply leaves candidates unprocessed;
+model answers never establish proof. The existing independent verification,
+approval, Decision budget and recovery requirements still apply. There is no
+fallback, automatic model download, or credential sharing with another origin.

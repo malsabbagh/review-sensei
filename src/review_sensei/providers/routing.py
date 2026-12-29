@@ -221,7 +221,15 @@ def bind_stage_providers(
         ):
             continue
         profile = get_provider_profile(resolved)
-        if model not in (profile.model, profile.model_for_stage(stage.name)):
+        inherits_review_revision = (
+            resolved == run_profile_name
+            and model == settings.model
+            and profile.accepts_review_model(model)
+        )
+        if not (
+            inherits_review_revision
+            or model in (profile.model, profile.model_for_stage(stage.name))
+        ):
             raise ProviderError(
                 "llm_route_incompatible: model is not qualified for the named stage profile"
             )
@@ -231,7 +239,7 @@ def bind_stage_providers(
             run_settings=settings,
             run_profile_name=run_profile_name,
         ).with_limits(operational)
-        if model != profile.model:
+        if not profile.accepts_review_model(model):
             mapping[stage.name] = registry.create_for_stage(stage_settings)
         else:
             mapping[stage.name] = registry.create(stage_settings)

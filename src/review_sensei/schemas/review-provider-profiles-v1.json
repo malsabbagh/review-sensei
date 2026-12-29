@@ -35,6 +35,7 @@
     "deep-verification": {
       "provider": "ollama",
       "model": "deepseek-v4.1-flash:cloud",
+      "review_model_revisions": ["deepseek-v4.1-flash:1214"],
       "base_url": "https://ollama.com/api",
       "endpoint_scope": "remote",
       "timeout_seconds": 900,

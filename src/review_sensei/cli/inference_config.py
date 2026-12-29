@@ -352,7 +352,7 @@ def _validate_unqualified_profile_gate(args: argparse.Namespace) -> None:
     if not profile_name:
         return
     profile = get_provider_profile(profile_name)
-    if profile.qualification_status != "unqualified":
+    if profile.qualification_for_model(getattr(args, "model", None)) != "unqualified":
         return
     if getattr(args, "allow_unqualified_profile", False):
         return
@@ -621,11 +621,18 @@ def resolve_review_inference(
         resolved_profile = apply_profile_limits(resolved_profile, profile)
         args._sensei_backend = resolved_profile.backend
         args.model = resolved_profile.model
+        _validate_unqualified_profile_gate(args)
         args.base_url = profile.base_url
-        if args.model != profile.model:
+        if not profile.accepts_review_model(args.model):
             raise LLMRouteError(
                 "llm_route_incompatible",
                 f"selected model is not the qualified model for profile '{profile.name}'",
+            )
+        if stage == "primary":
+            from ..local_decision_route import require_pinned_deep_verification
+
+            require_pinned_deep_verification(
+                profile.name, args.model, configuration.decision
             )
         bind_reasoning(resolved_profile.reasoning_effort, profile.base_url)
         validate_evaluation_endpoint(profile.base_url)
