@@ -30,9 +30,10 @@ later rejected. A cache hit uses an existing result and creates no observation.
 The optional `reviewsensei:usage:v1` comment marker binds each part to the
 digest of its canonical V6 source record and to the repository ID, PR number
 and full head SHA. The source record supplies the operation and batch attempt,
-deferred packet, or mention identity. A batch attempt or output needs a prior
-matching dispatch in the App-authored comment history. Part indexes, row counts
-and digests support lossless partitioning and exact duplicate readback. Oversized
+deferred packet, or mention identity. The App-authored comment history must
+show a complete plan before a matching dispatch, followed by its batch attempt
+or output. Part indexes, row counts and digests support lossless partitioning
+and exact duplicate readback. Oversized
 annotations and annotations for whole-body-verified result roots use
 ancillary App comments after normal delivery writes. A reporting-only intent
 commits to the exact source and part. An authenticated readback can settle an
@@ -45,11 +46,12 @@ REST comment page per PR. Before attaching or appending usage, the writer
 checks that the workflow read quota can cover the comment scan through every
 adaptive page size. Inline admission includes the existing maximum mutation
 allowance for the operation. The reader verifies cross-operation adoption
-against the retained coverage available when the destination plan was posted. The source,
-window, intent and outcome must appear in order. Any source partitions must
-already exist when the destination plan is posted. For same-operation packets,
-the source and its partitions must predate the intent, which precedes the outcome.
-Plan partitions must also precede a destination that adopts the plan.
+against the retained coverage available when the destination plan was posted.
+The source, window, intent and outcome must appear in order. Any source
+partitions must already exist when the destination plan is posted. For
+same-operation packets, the source and its partitions must predate the window,
+which precedes the intent and outcome. Plan partitions must also precede a
+destination that adopts the plan.
 The summary can retain verified portions of a missing manifest. Its complete
 totals require the whole inventory. Canonical V6 records and resource
 accounting still govern recovery, allowance and approval.

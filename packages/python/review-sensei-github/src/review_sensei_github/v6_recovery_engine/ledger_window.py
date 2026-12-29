@@ -171,24 +171,41 @@ class _CollectedLedger:
     issue_comment_count: int = 0
 
     def verified_plan_and_prompts(
-        self, *, operation_id: str, pr_head_sha: str
+        self,
+        *,
+        operation_id: str,
+        pr_head_sha: str,
+        before_comment_id: int | None = None,
     ) -> tuple[BatchPlanRecord, str, dict[str, str]] | None:
         """Return the unique verified batch plan, digest, and prompt digests or ``None``."""
+
+        def recorded_before(record_id: str) -> bool:
+            return before_comment_id is None or (
+                0 < self.comment_ids_by_record_id.get(record_id, 0) < before_comment_id
+            )
 
         plans = [
             p
             for p in self.batch_plans
-            if p.operation_id == operation_id and p.pr_head_sha == pr_head_sha
+            if p.operation_id == operation_id
+            and p.pr_head_sha == pr_head_sha
+            and recorded_before(p.record_id)
         ]
+        plan_parts = (
+            self.batch_plan_parts
+            if before_comment_id is None
+            else tuple(p for p in self.batch_plan_parts if recorded_before(p.record_id))
+        )
         for manifest in self.batch_plan_manifests:
             if (
                 manifest.operation_id == operation_id
                 and manifest.pr_head_sha == pr_head_sha
+                and recorded_before(manifest.record_id)
             ):
                 try:
                     plans.append(
                         reconstruct_split_batch_plan(
-                            manifest_rec=manifest, plan_parts=self.batch_plan_parts
+                            manifest_rec=manifest, plan_parts=plan_parts
                         )
                     )
                 except ReviewInputError:

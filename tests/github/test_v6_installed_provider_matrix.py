@@ -23,13 +23,16 @@ from urllib.response import addinfourl
 
 from review_sensei_github import v6_pilot_runner
 from review_sensei_github.errors import GitHubResponseTooLargeError
+from review_sensei_github.v6_pagination import NoProgressGuard
 from review_sensei_github.v6_provider_usage import (
     USAGE_APPEND_PREFIX,
     USAGE_PREFIX,
     UsageSubject,
 )
+from review_sensei_github.v6_recovery_engine import V6RecoveryEngine
 from review_sensei_github.v6_recovery_ledger import (
     MAX_MARKER_ENCODED_BYTES,
+    AdvisoryProgressHint,
     BatchDispatchRecord,
     BatchOutputRecord,
     BatchPlanRecord,
@@ -38,6 +41,7 @@ from review_sensei_github.v6_recovery_ledger import (
     UnresolvedResultRecord,
     WriteIntentRecord,
     extract_v6_record_markers,
+    format_v6_record_marker,
     record_to_dict,
 )
 from review_sensei_github.v6_workflow_event import plan_workflow
@@ -1355,6 +1359,19 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 self.subTest(mode=mode),
                 self.matrix_fixture(on_provider_prompt=with_usage) as (h, requests),
             ):
+                if mode == "lost_response":
+                    hint = AdvisoryProgressHint(
+                        operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A[:12]}:pr_review_publish",
+                        recovery_phase="fixture_resume",
+                        cursor_hint=None,
+                        verified_prefix_count=0,
+                        verified_prefix_digest="",
+                        last_verified_id=None,
+                        stall_count=0,
+                        last_progress_digest="",
+                        transient_error_count=1,
+                    )
+                    h.pr.add_comment(format_v6_record_marker(hint), is_app=True)
                 if mode == "capacity_exhausted":
                     prior = UsageSubject(REPO_ID, PR_NUMBER, HEAD_B)
                     (part,) = prior.parts(
@@ -1377,6 +1394,10 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                     h.pr.add_comment(part, is_app=True)
                 original = h.pr.handle_app
                 original_read = h.pr.handle_wf
+                original_restore = NoProgressGuard.from_advisory_hint
+                original_flush = V6RecoveryEngine._flush_usage_overflow
+                restored_guards = []
+                flushed_guards = []
                 state_on_usage_write = []
                 intent_attempts = []
                 intent_readbacks = []
@@ -1390,6 +1411,15 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                     "adaptive_read_budget_exhausted": "4",
                     "inline_growth_reserved": "100",
                 }.get(mode)
+
+                def restore_guard(*args, **kwargs):
+                    guard = original_restore(*args, **kwargs)
+                    restored_guards.append(guard)
+                    return guard
+
+                def flush_usage(engine, request, guard, journal, **kwargs):
+                    flushed_guards.append(guard)
+                    return original_flush(engine, request, guard, journal, **kwargs)
 
                 def handle_read(call):
                     issue_comments = (
@@ -1478,6 +1508,12 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 # Exercise ancillary storage while keeping the canonical GitHub
                 # comment bound and ordinary publication flow intact.
                 with (
+                    patch.object(
+                        NoProgressGuard, "from_advisory_hint", side_effect=restore_guard
+                    ),
+                    patch.object(
+                        V6RecoveryEngine, "_flush_usage_overflow", new=flush_usage
+                    ),
                     patch(
                         "review_sensei_github.v6_provider_usage.MAX_MARKER_ENCODED_BYTES",
                         MAX_MARKER_ENCODED_BYTES if read_limit is not None else 900,
@@ -1510,6 +1546,11 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 if mode in ("lost_response", "usage_not_committed"):
                     self.assertTrue(usage_readbacks)
                     self.assertIs(any(usage_readbacks), mode == "lost_response")
+                if mode == "lost_response":
+                    (effective_guard,) = flushed_guards
+                    self.assertTrue(
+                        any(guard is effective_guard for guard in restored_guards)
+                    )
                 self.assertEqual(len(requests), 1)
                 retained = mode in (
                     "retained",
@@ -1624,6 +1665,12 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                     self.assertIsNone(
                         usage["tokens"]["prompt_tokens"]["known_subtotal"]
                     )
+                    h.pr.run_status = "completed"
+                    _, replay = self.invoke_v6(
+                        h, "pull_request", run_id=5003, plan_sha=plan["plan_sha"]
+                    )
+                    self.assertEqual(len(requests), 1)
+                    self.assertEqual(replay["provider_usage"], usage)
                     continue
                 self.assertEqual(rc, 0, outcome)
                 self.assertEqual(

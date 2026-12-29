@@ -195,6 +195,7 @@ def _read_usage_summary(
             record.attempt,
         )
 
+    positions = collected.comment_ids_by_record_id
     dispatches: dict[tuple[str, str, str, int], BatchDispatchRecord] = {}
     conflicting_dispatches: set[tuple[str, str, str, int]] = set()
     for dispatch in collected.batch_dispatches:
@@ -204,6 +205,14 @@ def _read_usage_summary(
                 conflicted.add(dispatch.operation_id)
             continue
         if dispatch.plan_sha256 != plan[1]:
+            continue
+        historical_plan = collected.verified_plan_and_prompts(
+            operation_id=dispatch.operation_id,
+            pr_head_sha=head,
+            before_comment_id=positions.get(dispatch.record_id, 0),
+        )
+        if historical_plan is None or historical_plan[1] != dispatch.plan_sha256:
+            conflicted.add(dispatch.operation_id)
             continue
         key = batch_key(dispatch)
         if plan[2].get(dispatch.batch_id) != dispatch.prompt_sha256 or (
@@ -215,7 +224,6 @@ def _read_usage_summary(
     for key in conflicting_dispatches:
         dispatches.pop(key)
     exact["batch_dispatches"] = tuple(dispatches.values())
-    positions = collected.comment_ids_by_record_id
     sources: dict[str, UsageSource] = {}
     canonical_outputs: dict[str, BatchOutputRecord] = {}
     for field in ("batch_attempts", "batch_outputs"):
@@ -324,63 +332,23 @@ def _read_usage_summary(
     adopted_by_operation: dict[str, dict[str, Mapping[str, Any]]] = {}
 
     def verifies_adoption(
-        outcome: ReassessmentPartRecord,
-        intent: ReassessmentPartRecord,
+        op: str,
         origin: BatchOutputRecord,
-        origin_sha: str,
+        window_position: int,
     ) -> bool:
-        op = outcome.operation_id
         start = plan_positions.get(op, 0)
-        window = parts.get(f"{deferred_decision_prefix(op)}window:{origin.batch_id}")
         destination = verified_plans.get(op)
         if (
             destination is None
-            or window is None
-            or window.operation_id != op
-            or window.part_payload.get("kind") != "window"
-            or window.part_payload.get("originating_batch_id") != origin.batch_id
-            or window.part_payload.get("originating_output_record_id")
-            != origin.record_id
-            or window.part_payload.get("originating_output_sha256") != origin_sha
+            or not 0 < positions.get(origin.record_id, 0) < start < window_position
             or any(
                 dispatch.operation_id == op and dispatch.batch_id == origin.batch_id
                 for dispatch in collected.batch_dispatches
             )
         ):
             return False
-        source_position = positions.get(origin.record_id, 0)
-        window_position = positions.get(window.record_id, 0)
-        intent_position = positions.get(intent.record_id, 0)
-        outcome_position = positions.get(outcome.record_id, 0)
-        if (
-            not 0
-            < source_position
-            < start
-            < window_position
-            < intent_position
-            < outcome_position
-        ):
-            return False
         if op not in adopted_by_operation:
             plan = destination[0]
-            prior_ledger = replace(
-                collected,
-                batch_plans=tuple(
-                    item
-                    for item in collected.batch_plans
-                    if 0 < positions.get(item.record_id, 0) < start
-                ),
-                batch_plan_manifests=tuple(
-                    item
-                    for item in collected.batch_plan_manifests
-                    if 0 < positions.get(item.record_id, 0) < start
-                ),
-                batch_plan_parts=tuple(
-                    item
-                    for item in collected.batch_plan_parts
-                    if 0 < positions.get(item.record_id, 0) < start
-                ),
-            )
             earlier_plans = [
                 earlier[0]
                 for source, position in sorted(
@@ -388,8 +356,10 @@ def _read_usage_summary(
                 )
                 if position < start
                 and (
-                    earlier := prior_ledger.verified_plan_and_prompts(
-                        operation_id=source, pr_head_sha=head
+                    earlier := collected.verified_plan_and_prompts(
+                        operation_id=source,
+                        pr_head_sha=head,
+                        before_comment_id=start,
                     )
                 )
                 is not None
@@ -438,7 +408,13 @@ def _read_usage_summary(
             calls = charge.get("calls") if isinstance(charge, Mapping) else None
             origin_sha = intent.part_payload.get("originating_output_sha256")
             packet = _packet_key(intent)
+            window = (
+                parts.get(f"{deferred_decision_prefix(op)}window:{origin.batch_id}")
+                if origin is not None
+                else None
+            )
             origin_position = positions.get(origin.record_id, 0) if origin else 0
+            window_position = positions.get(window.record_id, 0) if window else 0
             intent_position = positions.get(intent.record_id, 0)
             outcome_position = positions.get(record.record_id, 0)
             if (
@@ -453,17 +429,30 @@ def _read_usage_summary(
                 or not isinstance(origin_sha, str)
                 or type(calls) is not int
                 or calls < 0
-                or not (0 < origin_position < intent_position < outcome_position)
+                or window is None
+                or window.operation_id != op
+                or window.part_payload.get("kind") != "window"
+                or window.part_payload.get("originating_batch_id") != origin.batch_id
+                or window.part_payload.get("originating_output_record_id")
+                != origin.record_id
+                or window.part_payload.get("originating_output_sha256") != origin_sha
+                or not (
+                    0
+                    < origin_position
+                    < window_position
+                    < intent_position
+                    < outcome_position
+                )
                 or origin_sha
                 != verify_origin(
                     origin,
                     before=plan_positions.get(op, 0)
                     if origin.operation_id != op
-                    else intent_position,
+                    else window_position,
                 )
                 or (
                     origin.operation_id != op
-                    and not verifies_adoption(record, intent, origin, origin_sha)
+                    and not verifies_adoption(op, origin, window_position)
                 )
             ):
                 conflicted.add(op)

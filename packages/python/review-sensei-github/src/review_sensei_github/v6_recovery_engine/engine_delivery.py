@@ -859,12 +859,18 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 )
             ),
         )
+
+        def retain_guard(restored: NoProgressGuard) -> None:
+            nonlocal guard
+            guard = restored
+
         token = usage_journal.set(journal)
         try:
             outcome = self._recover_and_publish(
                 request,
                 guard=guard,
                 on_scan=snapshots.append,
+                on_restore_guard=retain_guard,
                 restore_progress=progress_guard is None,
             )
         finally:
@@ -1030,6 +1036,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
         *,
         guard: NoProgressGuard,
         on_scan: Callable[[_CollectedLedger], None],
+        on_restore_guard: Callable[[NoProgressGuard], None],
         restore_progress: bool,
     ) -> RecoveryOutcome:
         if (request.slot_key is not None or request.owner_marker is not None) and (
@@ -1131,6 +1138,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                         max_stall_steps=guard.max_stall_steps,
                         max_transient_retries=guard.max_transient_retries,
                     )
+                    on_restore_guard(guard)
                 else:
                     guard.stall_count = max(
                         guard.stall_count, persisted_hint.stall_count

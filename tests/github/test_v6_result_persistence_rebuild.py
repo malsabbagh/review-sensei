@@ -441,8 +441,12 @@ def test_partitioned_batch_output_must_be_complete_and_authenticated(scenario): 
         "wrong-batch",
         "different-packet",
         "dispatch-after-source",
+        "plan-part-after-dispatch",
         "outcome-precedes-intent",
         "same-operation-late-parts",
+        "same-operation-missing-window",
+        "same-operation-conflicting-window",
+        "window-after-intent",
         "unproven-adoption-window",
         "matching-annotation-for-later-output",
         "valid-partitioned-adoption",
@@ -469,6 +473,7 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         "late-origin-parts",
         "valid-split-plan-adoption",
         "late-plan-parts",
+        "plan-part-after-dispatch",
     )
     if case in (*adoption_cases, "unproven-adoption-window", "unrelated-operation"):
         op = op.removesuffix(":7001") + ":7002"
@@ -492,14 +497,22 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         ),
     }
     windows = ()
-    if case in (*adoption_cases, "unproven-adoption-window"):
+    if case not in ("same-operation-missing-window", "unrelated-operation"):
         windows = (
             ReassessmentPartRecord(
                 record_id=f"{prefix}window:{batch}",
                 operation_id=op,
                 pr_head_sha=HEAD_A,
                 binding="d" * 64,
-                part_payload={**origin, "kind": "window"},
+                part_payload={
+                    **origin,
+                    "kind": "window",
+                    **(
+                        {"originating_output_sha256": "c" * 64}
+                        if case == "same-operation-conflicting-window"
+                        else {}
+                    ),
+                },
             ),
         )
     intent = ReassessmentPartRecord(
@@ -535,17 +548,21 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         primary = (plans[0], dispatch, *parts, packed, plans[1])
     elif case == "late-origin-parts":
         primary = (plans[0], dispatch, packed, plans[1], *parts)
-    elif case in ("valid-split-plan-adoption", "late-plan-parts"):
+    elif case in (
+        "valid-split-plan-adoption",
+        "late-plan-parts",
+        "plan-part-after-dispatch",
+    ):
         plan_sha, plan_parts, manifest = _split_batch_plan_into_parts(
             plans[0], input_digest="a" * 64
         )
         assert plan_sha == dispatch.plan_sha256
-        primary = (manifest, dispatch, *parts, packed, plans[1])
-        primary = (
-            (*plan_parts, *primary)
-            if case == "valid-split-plan-adoption"
-            else (*primary, *plan_parts)
-        )
+        if case == "valid-split-plan-adoption":
+            primary = (*plan_parts, manifest, dispatch, *parts, packed, plans[1])
+        elif case == "plan-part-after-dispatch":
+            primary = (manifest, dispatch, *plan_parts, *parts, packed, plans[1])
+        else:
+            primary = (manifest, dispatch, *parts, packed, plans[1], *plan_parts)
     elif case == "same-operation-late-parts":
         primary = (*plans, dispatch, packed)
     elif case == "dispatch-after-source":
@@ -557,6 +574,9 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         packet = (outcome, intent)
     elif case == "same-operation-late-parts":
         packet = (intent, *parts, outcome)
+    elif case == "window-after-intent":
+        packet = (intent, *windows, outcome)
+        windows = ()
     after_scan = set()
     for record in (*primary, *windows, *packet):
         body = format_v6_record_marker(record)
@@ -611,7 +631,7 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         "valid-split-plan-adoption",
     )
     assert result["dispatch_inventory_complete"] is complete
-    if case == "dispatch-after-source":
+    if case in ("dispatch-after-source", "late-plan-parts", "plan-part-after-dispatch"):
         assert result["dispatched_attempts"] == 0
         assert result["tokens"]["prompt_tokens"]["known_subtotal"] is None
     else:
