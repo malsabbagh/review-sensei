@@ -1577,7 +1577,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 if replay_small_pages:
                     self.assertEqual(replay_page_sizes, {100, 12, 5, 1})
 
-    def test_usage_distinguishes_rejection_from_unknown_transport_retry(self):
+    def test_usage_keeps_the_unknown_first_transport_attempt(self):
         for rejected in (True, False):
             attempts = 0
 
